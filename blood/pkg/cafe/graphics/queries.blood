@@ -1,0 +1,204 @@
+/// Query records and stream positions are little-endian. Results come from the visible bytes,
+/// even after the guest copied them.
+namespace cafe.graphics
+
+const PENDING: u64 = 0x8000_0000_0000_0000
+/// Counters have 63 bits.
+const COUNT: u64 = 0x7fff_ffff_ffff_ffff
+
+@derive(Copy)
+pub struct Counters { passed: u64 = 0, needed: u64 = 0, written: u64 = 0 }
+
+@derive(Copy)
+struct Query { kind: u32, data: Binding }
+
+@derive(Copy)
+struct Condition { query: Query, no_wait: bool, nonzero: bool }
+
+@derive(Copy)
+pub struct Queries { active: [Option<Query>; 2] = [.None; 2], condition: Option<Condition> = .None }
+
+fn Query.new(kind: u32, base: u32) -> Query fails { cafe.Failure } {
+    require(kind < 4)?
+    Query { kind, data: Binding.new(base, 64) }
+}
+
+fn Query.free(mut q: Query, base: u32, size: u32) { q.data.free(base, size) }
+
+fn Query.read(q: Query, m: cafe.Memory, arg: u32, write: bool) -> [u64; 8] fails { cafe.Failure } {
+    q.data.check(m, arg, write)?
+    aligned(m, arg, q.data.base, 64, 8, write)?
+    let bytes: [u8; 64] = [0; 64]
+    if !m.read(q.data.base, mut bytes) { fail cafe.unreadable(arg, q.data.base, 64, false) }
+    let out: [u64; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = std.bytes.load_u64_le(bytes, 8 * i) }
+    out
+}
+
+/// The result, or nothing while the record is incomplete.
+fn Query.ready(q: Query, m: cafe.Memory, arg: u32, conditional: bool) -> Option<u64> fails { cafe.Failure } {
+    let data = q.read(m, arg, false)?
+    let tag = data[7]
+    if tag == 0 { return .None }
+    if conditional { require(tag == q.kind.to_u64() + 1)? } else if tag != 1 && tag != 3 { return .None }
+    let count: u64 = if q.kind & 1 == 0 { 2 } else { 4 }
+    for i in 0..7u64 { if (if i < count { data[i] & PENDING } else { data[i] }) != 0 { return .None } }
+    if count == 2 { return .Some(data[1].wrapping_sub(data[0]) & COUNT) }
+    .Some(if data[2].wrapping_sub(data[0]) & COUNT > data[3].wrapping_sub(data[1]) & COUNT { 1 } else { 0 })
+}
+
+fn store_counter(mut m: cafe.Memory, at: u32, value: u64) {
+    put_words(mut m, at, [value.to_u32().swap_bytes(), (value >> 32).to_u32().swap_bytes()])
+}
+
+fn Query.update(q: Query, mut m: cafe.Memory, c: Counters, begin: bool) fails { cafe.Failure } {
+    let _ = q.read(m, 2, true)?
+    let base = q.data.base
+    let samples = q.kind & 1 == 0
+    if begin {
+        let data: [u64; 8] = [0; 8]
+        data[7] = q.kind.to_u64() + 1
+        if samples { data[0] = c.passed; data[1] = PENDING } else { data[0] = c.needed; data[1] = c.written; data[2] = PENDING; data[3] = PENDING }
+        for i in 0..8u32 { store_counter(mut m, base + 8 * i, data[i.to_u64()]) }
+    } else if samples { store_counter(mut m, base + 8, c.passed) } else {
+        store_counter(mut m, base + 16, c.needed)
+        store_counter(mut m, base + 24, c.written)
+    }
+}
+
+fn Queries.free(mut q: Queries, base: u32, size: u32) {
+    for i in 0..2u64 { if q.active[i] is .Some(a) { let b = a; b.free(base, size); q.active[i] = .Some(b) } }
+    if q.condition is .Some(c) { let b = c; b.query.free(base, size); q.condition = .Some(b) }
+}
+
+/// Whether draws go ahead, or nothing while the condition is unknown.
+pub fn Queries.allows(q: Queries, m: cafe.Memory) -> Option<bool> fails { cafe.Failure } {
+    let c = q.condition ?? return .Some(true)
+    if c.query.ready(m, 0, true)? is .Some(value) { return .Some((value != 0) == c.nonzero) }
+    if c.no_wait { .Some(true) } else { .None }
+}
+
+fn Queries.update(mut q: Queries, mut m: cafe.Memory, c: Counters, kind: u32, base: u32, begin: bool) fails { cafe.Failure } {
+    let query = Query.new(kind, base)?
+    let i = (kind & 1).to_u64()
+    if begin {
+        require(q.active[i].is_none())?
+        if q.active[1 - i] is .Some(other) { require(!cafe.overlaps(other.data.base, 64, base, 64))? }
+        query.update(mut m, c, true)?
+        q.active[i] = .Some(query)
+    } else {
+        let active = q.active[i] ?? fail cafe.argument()
+        require(active.kind == kind && active.data.base == base)?
+        active.update(mut m, c, false)?
+        q.active[i] = .None
+    }
+}
+
+fn query_implemented(symbol: str) -> bool {
+    match symbol {
+        "GX2QueryBegin" | "GX2QueryEnd" | "GX2QueryGetOcclusionResult" | "GX2QueryBeginConditionalRender" |
+            "GX2QueryEndConditionalRender" | "GX2SetStreamOutBuffer" | "GX2SetStreamOutContext" | "GX2SaveStreamOutContext" => true
+        _ => false
+    }
+}
+
+fn stream_range(w: [u32]) -> Binding fails { cafe.Failure } {
+    let b = if w[1] != 0 { Binding.new(w[1], w[0]) } else { Binding.new(w[6], round_up(times(w[4], w[5])?, 64)?) }
+    require((b.size | w[2]) & 3 == 0)?
+    b
+}
+
+fn State.query(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let b = s.args[1]
+    let c = s.args[2]
+    let payload: Vec<u32> = match symbol {
+        "GX2QueryGetOcclusionResult" => {
+            own.active()?
+            let result = Query.new(0, a)?.ready(s.memory, 1, false)?
+            aligned(s.memory, 2, b, 8, 8, true)?
+            if result is .Some(value) { s.put_double(b, value) }
+            return .Word(if result.is_some() { 1 } else { 0 })
+        }
+        "GX2QueryBegin" | "GX2QueryEnd" => {
+            require(a < 4)?
+            [if symbol == "GX2QueryBegin" { 0x138 } else { 0x140 }, a, b]
+        }
+        "GX2QueryBeginConditionalRender" => {
+            require(a < 4)?
+            [0x13c, a, b, c, s.args[3]]
+        }
+        "GX2QueryEndConditionalRender" => [0x144]
+        "GX2SaveStreamOutContext" => {
+            require(a < 4)?
+            [0x180, a, record(s, 2, 8, false)?[7]]
+        }
+        "GX2SetStreamOutContext" => {
+            require(a < 4 && c <= 2)?
+            let data: Vec<u32> = [0x288, a]
+            if c == 0 { data.append_move(record(s, 2, 8, false)?) } else { data.push(if c == 1 { 0 } else { b }) }
+            data.push(c)
+            data
+        }
+        "GX2SetStreamOutBuffer" => {
+            require(a < 4)?
+            let stream = record(s, 2, 8, false)?
+            let range = stream_range(stream)?
+            if stream[1] == 0 && range.size != 0 { let _ = own.embedded_buffer(b + 12, stream[3..7], 2)? }
+            let data: Vec<u32> = [0x284, a]
+            data.append_move(stream)
+            data
+        }
+        _ => fail cafe.argument()
+    }
+    own.operation(mut s, payload)?
+}
+
+fn State.execute_query(mut own: State, mut m: cafe.Memory, p: [u32]) fails { cafe.Failure } {
+    own.active()?
+    let n = p.len
+    match p[0] {
+        0x138 | 0x140 if n == 3 => own.session.queries.update(mut m, own.counters, p[1], p[2], p[0] == 0x138)?
+        0x13c if n == 5 => {
+            require(own.session.queries.condition.is_none())?
+            let query = Query.new(p[1], p[2])?
+            let _ = query.ready(m, 2, true)?
+            own.session.queries.condition = .Some(Condition { query, no_wait: p[3] != 0, nonzero: p[4] != 0 })
+        }
+        0x144 if n == 1 => {
+            require(own.session.queries.condition.is_some())?
+            own.session.queries.condition = .None
+        }
+        0x284 if n == 10 && p[1] < 4 => {
+            let range = stream_range(p[2..])?
+            let register = 0x28ad0 + p[1] * 16
+            let changes: Vec<(u32, u32)> = [(register, range.size / 4), (register + 8, if range.size == 0 { 0 } else { range.base >> 8 })]
+            if range.size != 0 {
+                aligned(m, 2, range.base, range.size, 256, true)?
+                own.session.regs.unlocked(range.base, range.size)?
+            }
+            if p[4] != 0 { changes.push((register + 4, p[4] / 4)) }
+            let repeated = range.size != 0 && own.session.regs.holds(changes)
+            own.session.regs.write(mut m, changes)?
+            own.redundancy(repeated)
+        }
+        0x288 if n > 2 && p[1] < 4 => {
+            let register = 0x28ad0 + p[1] * 16
+            let mode = p[n - 1]
+            let cursor: u32 = 0
+            if mode == 0 && n == 11 {
+                aligned(m, 2, p[9], 4, 4, false)?
+                cursor = (m.word(p[9]) ?? 0).swap_bytes()
+            } else if mode == 1 && n == 4 && p[2] == 0 { cursor = 0 }
+            else if mode == 2 && n == 4 { cursor = p[2] }
+            else { fail cafe.argument() }
+            require(cursor <= own.session.regs.get(register))?
+            own.session.regs.write(mut m, [(register + 12, cursor)])?
+        }
+        0x180 if n == 3 && p[1] < 4 => {
+            aligned(m, 2, p[2], 4, 4, true)?
+            put_words(mut m, p[2], [own.session.regs.get(0x28adc + p[1] * 16).swap_bytes()])
+        }
+        _ => fail cafe.argument()
+    }
+}

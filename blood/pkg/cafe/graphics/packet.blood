@@ -72,3 +72,149 @@ pub fn command_fault(move error: cafe.Failure, list: bool) -> cafe.Failure {
         other => other
     }
 }
+
+struct Cursor { range: Option<(u32, u32)>, data: Vec<u32>, refs: ProgramRefs, pc: u64 = 0 }
+
+/// Packets being executed, possibly across several polls.
+pub struct Job { stack: Vec<Cursor> = [], remaining: u32 = MAX_WORDS, list: bool = false, submit: bool = false }
+
+@derive(Copy)
+enum Step { Next, End, Enter { base: u32, size: u32 }, Blocked }
+
+fn Job.enter(mut job: Job, m: cafe.Memory, base: u32, bytes: u32, refs: ProgramRefs) fails { cafe.Failure } {
+    if bytes == 0 { return }
+    require(bytes & 3 == 0 && bytes / 4 <= job.remaining)?
+    let depth: u64 = 0
+    for f in job.stack { if f.range.is_some() { depth += 1 } }
+    require(depth < 32)?
+    for f in job.stack { if f.range is .Some(r) { require(!cafe.overlaps(base, bytes, r.0, r.1))? } }
+    let data = words(m, base, bytes / 4, 1)?
+    job.remaining -= bytes / 4
+    job.stack.push(Cursor { range: .Some((base, bytes)), data, refs: refs.read(base, bytes) })
+}
+
+/// Execute one packet. False means it has to wait.
+fn State.step(mut own: State, mut m: cafe.Memory, cycle: u64, mut job: Job) -> bool fails { cafe.Failure } {
+    let top = job.stack.len() - 1
+    let pc = job.stack[top].pc
+    let header = job.stack[top].data[pc]
+    let kind = header >> 30
+    if kind == 2 { job.stack[top].pc = pc + 1; return true }
+    require(kind != 1)?
+    let count = ((header >> 16) & 0x3fff) + 1
+    let end = pc + 1 + count.to_u64()
+    require(end <= job.stack[top].data.len())?
+    if kind == 0 {
+        let address = (header & 0xffff) * 4
+        let b = BANKS[bank(address)?]
+        let _ = b.start((address - b.base) / 4, count)?
+        own.write_registers(mut m, address, job.stack[top].data[pc + 1..end])?
+        job.stack[top].pc = end
+        return true
+    }
+    let opcode = (header >> 8) & 255
+    let conditional = header & 1 != 0
+    require(header & 0xfe == 0 && (!conditional || opcode == 0x27 || opcode == 0x29 || opcode == 0x2b || opcode == 0x2d || opcode == 0x2e))?
+    // Validate at the actual packet, so earlier writes stay committed and a wait observes the
+    // current lock state.
+    let source: Option<(u32, ShaderInput)> = .None
+    if opcode == 0x69 {
+        source = job.stack[top].refs.source((pc * 4 + 8).to_u32(), job.stack[top].data[pc + 1..end])?
+        if source is .Some(from) { from.1.check(own.session.regs, m, 1)? }
+    }
+    let step = own.type3(mut m, cycle, opcode, job.stack[top].data[pc + 1..end], conditional)?
+    if source is .Some(from) { own.session.regs.shader_inputs.insert(from.0, from.1) }
+    match step {
+        .Blocked => return false
+        .Next => job.stack[top].pc = end
+        .End => job.stack.truncate(top)
+        .Enter { base, size } => {
+            job.stack[top].pc = end
+            job.list = true
+            job.enter(m, base, size, own.program_refs)?
+        }
+    }
+    true
+}
+
+fn State.run(mut own: State, mut m: cafe.Memory, cycle: u64, mut job: Job) -> bool fails { cafe.Failure } {
+    while !job.stack.is_empty() {
+        let top = job.stack.len() - 1
+        if job.stack[top].pc == job.stack[top].data.len() { job.stack.truncate(top); continue }
+        own.active()?
+        if own.blocked() { return false }
+        if !own.step(mut m, cycle, mut job)? { return false }
+    }
+    if job.submit { own.submit(m, cycle)? }
+    true
+}
+
+fn State.write_registers(mut own: State, mut m: cafe.Memory, address: u32, values: [u32]) fails { cafe.Failure } {
+    let repeated = own.check_binding(m, address, values)? || own.check_program_words(m, address, values)?
+    let changes = sequential(address, values)
+    if address <= 0x288e0 && 0x288e0 - address < values.len.to_u32() * 4 {
+        let mask = values[((0x288e0 - address) / 4).to_u64()]
+        for i in 0..32u32 { if mask & (1 << i) != 0 { changes.push((0x28380 + 4 * i, 0xff)) } }
+    }
+    own.active()?
+    own.session.regs.write(mut m, changes)?
+    own.redundancy(repeated)
+}
+
+fn State.type3(mut own: State, mut m: cafe.Memory, cycle: u64, opcode: u32, p: [u32], conditional: bool) -> Step fails { cafe.Failure } {
+    own.active()?
+    let n = p.len
+    if opcode >= 0x68 && opcode <= 0x6f {
+        let b = BANKS[(opcode - 0x68).to_u64()]
+        own.write_registers(mut m, b.start(p[0], n.to_u32() - 1)?, p[1..])?
+        return .Next
+    }
+    match opcode {
+        0x10 => {}
+        0x17 if n == 1 && p[0] == 0 => return .End
+        0x32 | 0x3f if n == 3 && p[1] == 0 => return .Enter { base: p[0], size: times(p[2], 4)? }
+        0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => own.session.regs.load(mut m, (opcode - 0x60).to_u64(), p)?
+        0x27 | 0x29 | 0x2b | 0x2d | 0x2e => if !own.draw_packet(mut m, cycle, opcode, conditional, p)? { return .Blocked }
+        0x2a if n == 1 && (p[0] == 0 || p[0] == 1 || p[0] == 4 || p[0] == 9) => own.session.regs.index_type = p[0]
+        0x2f if n == 1 => own.session.regs.instances = p[0]
+        0x3c if n == 6 && p[2] == 0 => {
+            require(p[0] & ~0x17 == 0)?
+            if p[0] & 16 != 0 { own.execute_event(mut m, cycle, [0x200, p[1], p[4], p[0] & 7, p[3]])? } else {
+                let register = times(p[1], 4)?
+                let _ = bank(register)?
+                own.register_fence(register, p[4], p[0] & 7, p[3])?
+            }
+        }
+        0x3d if n > 2 && p[1] == 0 => {
+            aligned(m, 1, p[0], (n.to_u32() - 2) * 4, 4, true)?
+            put_words(mut m, p[0], p[2..])
+        }
+        0x43 if n == 4 => {
+            if p[1] == 0xffff_ffff && p[2] == 0 { invalidation(m, p[0], 0, 0xffff_ffff)? }
+            else { invalidation(m, p[0], times(p[2], 256)?, times(p[1], 256)?)? }
+        }
+        0x46 if n == 1 => {}
+        0x46 if n == 3 && p[0] == 0x15 && p[2] == 0 => {
+            aligned(m, 1, p[1], 8, 8, true)?
+            put_double(mut m, p[1], own.counters.passed)
+        }
+        0x47 if n == 5 => {
+            require(p[2] & ~0xe300_0000 == 0)?
+            match p[2] >> 29 {
+                1 => { aligned(m, 1, p[1], 4, 4, true)?; put_words(mut m, p[1], [p[3]]) }
+                2 => { aligned(m, 1, p[1], 8, 8, true)?; put_double(mut m, p[1], cafe.pair(p[4], p[3])) }
+                3 => own.execute_event(mut m, cycle, [0x178, p[1]])?
+                _ => fail cafe.argument()
+            }
+            if p[2] & 0x0300_0000 != 0 { own.events.queue(1, 1, cycle) }
+        }
+        0xf0 => {
+            if n == 2 && p[0] == 0x1c8 {
+                if own.session.regs.switch(mut m, p[1])? is .Some(list) { return .Enter { base: list.0, size: list.1 } }
+            } else if !own.execute(mut m, cycle, p)? { return .Blocked }
+        }
+        0xf1 => own.execute_view(mut m, expand_texture(p)?)?
+        _ => fail cafe.argument()
+    }
+    .Next
+}

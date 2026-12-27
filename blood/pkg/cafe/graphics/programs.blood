@@ -1,0 +1,322 @@
+/// Shader records become the same packets that guest lists carry. Only constants, linkage and
+/// launch words are captured. Program bytes always come from the program's live address.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+enum Stage { Fetch, Vertex, Export, Pixel, Geometry, Copy, Compute }
+
+/// Name the failed check, unless a more specific one is already named. Memory faults stay as they are.
+fn rejection(move error: cafe.Failure, condition: str) -> cafe.Failure {
+    if error is .Fault { detail } { if detail.name("kind") == "service_argument" && detail.get("condition").is_none() { return cafe.violated(condition, []) } }
+    error
+}
+
+fn record_count(count: u32, max: u32) fails { cafe.Failure } { if count > max { fail cafe.violated("program_count", [("count", count)]) } }
+
+fn program_size(size: u32, arg: u32) fails { cafe.Failure } {
+    if size != 0 && size % 8 == 0 { return }
+    if arg == 1 { fail cafe.violated("program_size", [("program_bytes", size)]) }
+    fail cafe.argument()
+}
+
+/// The program register, and the one that resets its count.
+fn Stage.location(stage: Stage) -> (u32, u32) {
+    match stage {
+        .Fetch => (0x28894, 0x288dc)
+        .Vertex | .Copy => (0x28858, 0x288d0)
+        .Export | .Compute => (0x28880, 0x288d8)
+        .Pixel => (0x28840, 0x288cc)
+        .Geometry => (0x2886c, 0x288d4)
+    }
+}
+
+fn Stage.bytes(stage: Stage) -> u32 {
+    match stage { .Fetch => 0x20, .Vertex | .Export => 0x134, .Pixel => 0xe8, .Geometry | .Copy => 0xb0, .Compute => 0x84 }
+}
+
+fn Stage.allocation(stage: Stage) -> u32 { if stage == .Geometry || stage == .Copy { 0 } else { 0x100000 } }
+
+struct Shader { base: u32, stage: Stage, data: Vec<u32> }
+
+fn Shader.read(s: cafe.System, arg: u32, stage: Stage) -> Shader fails { cafe.Failure } {
+    let base = s.arg(arg)?
+    // Stage setters accept packed read-only records. A list patch needs word alignment.
+    if arg == 1 { s.span(arg, base, stage.bytes(), false)? } else { s.aligned(arg, base, stage.bytes(), false)? }
+    let data: Vec<u32> = []
+    for i in 0..stage.bytes() / 4 { data.push(s.word(base + 4 * i)) }
+    let export = stage == .Vertex && data[0xd8 / 4] == 2
+    Shader { base, stage: if export { .Export } else { stage }, data }
+}
+
+@inline
+fn Shader.get(r: Shader, offset: u32) -> u32 { r.data[(offset / 4).to_u64()] }
+
+/// The program's storage. A patch only redirects an existing packet, so its size can supply an
+/// omitted length but never enlarge a short one.
+fn Shader.program(r: Shader, own: State, m: cafe.Memory, stage: Stage, patch: Option<u32>) -> (Binding, Option<ShaderInput>) fails { cafe.Failure } {
+    let arg: u32 = if patch.is_some() { 4 } else { 1 }
+    let (size, buffer): (u32, u32) = match stage {
+        .Fetch => (0x08, 0)
+        .Vertex | .Export => (0xd0, 0x124)
+        .Pixel => (0xa4, 0xd8)
+        .Geometry => (0x4c, 0xa0)
+        .Copy => (0x54, 0xa0)
+        .Compute => (0x30, 0x74)
+    }
+    let length = r.get(size)
+    let pointer = r.get(size + 4)
+    let input: Option<ShaderInput> = .None
+    let b = Binding.new(pointer, if length == 0 { patch ?? 0 } else { length })
+    if pointer == 0 {
+        require(buffer != 0)?
+        let i = (buffer / 4).to_u64()
+        let (storage, copied) = own.shader_buffer(r.base + buffer, r.data[i..i + 4], arg)?
+        require(storage.size != 0)?
+        if copied is .Some(source) { source.check(own.session.regs, m, arg)? }
+        input = copied
+        b = storage
+        if (stage == .Geometry || stage == .Copy) && r.get(0x58) == 0 {
+            let main = r.get(0x4c)
+            let copy = r.get(0x54)
+            program_size(main, arg)?
+            program_size(copy, arg)?
+            let offset = round_up(main, 256)?
+            require(offset <= storage.size && copy <= storage.size - offset)?
+            b = if stage == .Copy { Binding.new(add(storage.base, offset)?, copy) } else { Binding.new(storage.base, main) }
+        }
+    }
+    program_size(b.size, arg)?
+    (b, input)
+}
+
+fn Shader.push_packet(r: Shader, mut out: Vec<u32>, stage: Stage, b: Binding) fails { cafe.Failure } {
+    let resources = r.get(match stage { .Fetch => 4, .Copy => 0x10, _ => 0 })
+    let allocation = stage.allocation()
+    let values: Vec<u32> = [b.base >> 8, b.size / 8, allocation, allocation, resources]
+    if stage == .Pixel { values.push(r.get(4)) }
+    push_set(mut out, stage.location().0, values)?
+}
+
+fn Shader.array(r: Shader, mut changes: Vec<(u32, u32)>, offset: u32, register: u32, max: u32) fails { cafe.Failure } {
+    record_count(r.get(offset), max)?
+    let i = (offset / 4 + 1).to_u64()
+    push_sequential(mut changes, register, r.data[i..i + r.get(offset).to_u64()])
+}
+
+fn Shader.strides(r: Shader, mut changes: Vec<(u32, u32)>, flag: u32) fails { cafe.Failure } {
+    if r.get(flag) == 0 { return }
+    for i in 0..4u32 {
+        let stride = r.get(flag + 4 + i * 4)
+        if stride % 4 != 0 { fail cafe.violated("program_alignment", []) }
+        changes.push((0x28ad4 + i * 16, stride / 4))
+    }
+}
+
+fn Shader.loops(r: Shader, m: cafe.Memory, mut changes: Vec<(u32, u32)>) fails { cafe.Failure } {
+    let (offset, bank): (u32, u32) = match r.stage {
+        .Fetch | .Copy => return
+        .Pixel => (0xc8, 0)
+        .Vertex | .Export => (0xf4, 1)
+        .Geometry => (0x78, 2)
+        .Compute => (0x50, 1)
+    }
+    let count = r.get(offset)
+    record_count(count, 32)?
+    if count == 0 { return }
+    // The loop table may be packed on its own. Read it in full before using any index.
+    let base = r.get(offset + 4)
+    if !m.check(base, count * 8, false) { fail cafe.unreadable(1, base, count * 8, false) }
+    let updates: [Option<u32>; 32] = [.None; 32]
+    for i in 0..count {
+        let index = m.word(base + 8 * i) ?? 0
+        if index >= 32 { fail cafe.violated("program_index", [("index", index)]) }
+        updates[index.to_u64()] = m.word(base + 8 * i + 4)
+    }
+    for i in 0..32u32 { if updates[i.to_u64()] is .Some(value) { changes.push((0x3e200 + 128 * bank + 4 * i, value)) } }
+}
+
+fn Shader.registers(r: Shader, m: cafe.Memory) -> Vec<(u32, u32)> fails { cafe.Failure } {
+    let changes: Vec<(u32, u32)> = [(r.stage.location().1, 0)]
+    let map: Vec<(u32, u32)> = []
+    match r.stage {
+        // Only the two instance divisors take part in a later binding.
+        .Fetch => map = [(0x18, 0x28aa0), (0x1c, 0x28aa4)]
+        .Vertex | .Export => {
+            r.array(mut changes, 0x40, 0x28380, 32)?
+            map = [(4, 0x28a84), (0xc8, 0x28c58), (0xcc, 0x28a20), (0x10c, 0x288a8)]
+            if r.stage == .Vertex {
+                r.array(mut changes, 0xc, 0x28614, 10)?
+                r.strides(mut changes, 0x110)?
+                map.push((8, 0x286c4))
+                map.push((0x38, 0x2881c))
+                map.push((0xc4, 0x28b20))
+            }
+        }
+        .Pixel => {
+            r.array(mut changes, 0x10, 0x28644, 32)?
+            map = [(8, 0x286cc), (0xc, 0x286d0), (0x94, 0x2823c), (0x98, 0x287a0), (0x9c, 0x2880c), (0xa0, 0x286d8)]
+        }
+        .Geometry => {
+            r.array(mut changes, 0x1c, 0x28614, 10)?
+            r.strides(mut changes, 0x8c)?
+            changes.push((Stage.location(.Copy).1, 0))
+            map = [(4, 0x28a6c), (8, 0x28a40), (0xc, 0x2881c), (0x18, 0x286c4), (0x14, 0x288c8), (0x48, 0x28b20), (0x88, 0x288ac)]
+        }
+        .Compute => {
+            let product: u32 = 1
+            for i in 0..3u32 { product = times(product, r.get(0x60 + 4 * i))? }
+            require(product >= 1 && product <= 1024)?
+            push_sequential(mut changes, 0x28f00, r.data[0..12])
+            push_sequential(mut changes, 0x28f30, r.data[0x60 / 4..0x74 / 4])
+        }
+        .Copy => fail cafe.argument()
+    }
+    for (offset, register) in map { changes.push((register, r.get(offset))) }
+    r.loops(m, mut changes)?
+    changes
+}
+
+fn shader_mode(a: [u32; 8]) -> Vec<u32> fails { cafe.Failure } {
+    let (v, vs, g, gs, p, ps) = (a[1], a[2], a[3], a[4], a[5], a[6])
+    require(v | g | p <= 255 && vs | gs | ps <= 4095)?
+    let geometry: u32 = 0
+    let config: [u32; 6] = [0; 6]
+    match a[0] {
+        0 | 1 => config = [0x1b00_000c ^ a[0] << 2, p | v << 16, 0, 0x0404_3088, ps | vs << 16, 0]
+        2 => { config = [0x1b00_0008, p | 0x4040_0000, g | v << 16, 0x1c08_207c, ps, gs | vs << 16]; geometry = 2 }
+        3 => { config = [0xe400_0008, 0x4000_0000, 0x00f8_0000, 0xbd01_0101, 0, 0x0100_0000]; geometry = 0x2c003 }
+        _ => fail cafe.argument()
+    }
+    let out = set(0x8c00, config)?
+    push_set(mut out, 0x28a40, [geometry])?
+    out
+}
+
+fn program_implemented(symbol: str) -> bool {
+    match symbol {
+        "GX2SetShaderModeEx" | "GX2SetFetchShader" | "GX2SetVertexShader" | "GX2SetPixelShader" | "GX2SetGeometryShader" |
+            "GX2SetComputeShader" | "GX2SetGeometryShaderInputRingBuffer" | "GX2SetGeometryShaderOutputRingBuffer" |
+            "GX2PatchDisplayList" => true
+        _ => false
+    }
+}
+
+fn State.validate_program(own: State, m: cafe.Memory, b: Binding, arg: u32) fails { cafe.Failure } {
+    aligned(m, arg, b.base, b.size, 256, false)?
+    own.active()?
+    own.session.regs.unlocked(b.base, b.size)?
+}
+
+fn State.place_program(own: State, m: cafe.Memory, r: Shader, stage: Stage, direct: bool, mut out: Vec<u32>, mut refs: ProgramRefs) fails { cafe.Failure } {
+    let (b, input) = match move (try r.program(own, m, stage, .None)) { .Ok(v) => v, .Err(e) => fail rejection(e, "program_source") }
+    if direct { own.validate_program(m, b, 1)? } else if b.base & 255 != 0 { fail cafe.unreadable(1, b.base, b.size, false) }
+    refs.set(out.len().to_u32() * 4 + 8, stage.location().0, b, input)
+    r.push_packet(mut out, stage, b)?
+}
+
+fn State.bind_program(own: State, s: cafe.System, stage: Stage) -> (Vec<u32>, ProgramRefs) fails { cafe.Failure } {
+    let r = Shader.read(s, 1, stage)?
+    let direct = !own.recording(s.thread)?
+    let refs = ProgramRefs {}
+    let out: Vec<u32> = []
+    own.place_program(s.memory, r, r.stage, direct, mut out, mut refs)?
+    if r.stage == .Geometry { own.place_program(s.memory, r, .Copy, direct, mut out, mut refs)? }
+    else if r.stage == .Vertex || r.stage == .Export { push_set(mut out, 0x288e0, [r.get(0x3c)])? }
+    out.append_move(setters(r.registers(s.memory)?)?)
+    (out, refs)
+}
+
+/// Point a program packet in a recorded list at another program.
+fn State.patch(mut own: State, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let base = s.args[0]
+    let kind = s.args[1]
+    let offset = s.args[2]
+    let stage: Stage = match kind { 1 => .Fetch, 2 => .Vertex, 3 => .Copy, 4 => .Geometry, 5 => .Pixel, _ => fail cafe.argument() }
+    let size: u32 = if kind == 5 { 32 } else { 28 }
+    require(offset & 3 == 0)?
+    let at = base.wrapping_add(offset)
+    if at < base { fail cafe.unreadable(1, at, size, true) }
+    s.aligned(1, at, size, false)?
+    s.aligned(1, at + 8, 4, true)?
+    own.active()?
+    own.check_patch(at, size)?
+    require(s.word(at) == (if kind == 5 { 0xc006_6900 } else { 0xc005_6900 }))?
+    let r = Shader.read(s, 4, stage)?
+    let register = r.stage.location().0
+    require(s.word(at + 4) == (register - 0x28000) / 4)?
+    let allocation = r.stage.allocation()
+    require(s.word(at + 16) == allocation && s.word(at + 20) == allocation)?
+    let bytes = times(s.word(at + 12), 8)?
+    require(bytes != 0)?
+    let (b, input) = r.program(own, s.memory, r.stage, .Some(bytes))?
+    require(b.size >= bytes)?
+    own.validate_program(s.memory, b, 4)?
+    s.put_word(at + 8, b.base >> 8)
+    own.program_refs.set(at + 8, register, b, input)
+    .Void
+}
+
+fn State.bind_ring(own: State, s: cafe.System, input: bool) -> Vec<u32> fails { cafe.Failure } {
+    let address = s.args[0]
+    let size = s.args[1]
+    let (register, slot): (u32, u32) = if input { (0x8c40, 495) } else { (0x8c48, 319) }
+    require(size % 256 == 0)?
+    let values: [u32; 7] = [0; 7]
+    if size != 0 {
+        if !own.recording(s.thread)? { own.check_ring(s.memory, register, address, size)? }
+        else if address % 256 != 0 { fail cafe.unreadable(1, address, size, true) }
+        values = [address, size - 1, 0x0238_0400, 4, 0, 0, 0xc000_0000]
+    }
+    let out = set(register, [values[0] >> 8, size >> 8])?
+    push_set(mut out, resource(slot), values)?
+    out
+}
+
+/// The two rings may not share storage.
+fn State.check_ring(own: State, m: cafe.Memory, register: u32, base: u32, size: u32) fails { cafe.Failure } {
+    aligned(m, 1, base, size, 256, true)?
+    own.active()?
+    own.session.regs.unlocked(base, size)?
+    let other = register ^ 8
+    let address = times(own.session.regs.get(other), 256)?
+    let bytes = times(own.session.regs.get(other + 4), 256)?
+    require(bytes == 0 || !cafe.overlaps(base, size, address, bytes))?
+}
+
+/// Check a packet that binds a program or a ring. Answers whether it was already bound.
+fn State.check_program_words(own: State, m: cafe.Memory, address: u32, values: [u32]) -> bool fails { cafe.Failure } {
+    let n = values.len
+    match address {
+        0x28840 if n == 6 => {}
+        0x28858 | 0x2886c | 0x28880 | 0x28894 if n == 5 => {}
+        0x8c40 | 0x8c48 if n == 2 && values[1] != 0 => {
+            own.check_ring(m, address, times(values[0], 256)?, times(values[1], 256)?)?
+            return same(own.session.regs.run(address, 2), values)
+        }
+        _ => return false
+    }
+    if values[1] == 0 { return false }
+    own.validate_program(m, Binding.new(times(values[0], 256)?, times(values[1], 8)?), 1)?
+    same(own.session.regs.run(address, n.to_u32()), values)
+}
+
+fn State.program(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let stage: Stage = match symbol {
+        "GX2SetFetchShader" => .Fetch
+        "GX2SetVertexShader" => .Vertex
+        "GX2SetGeometryShader" => .Geometry
+        "GX2SetPixelShader" => .Pixel
+        "GX2SetComputeShader" => .Compute
+        "GX2SetShaderModeEx" => return own.issue(mut s, shader_mode(s.args)?)?
+        "GX2SetGeometryShaderInputRingBuffer" => return own.issue(mut s, own.bind_ring(s, true)?)?
+        "GX2SetGeometryShaderOutputRingBuffer" => return own.issue(mut s, own.bind_ring(s, false)?)?
+        "GX2PatchDisplayList" => return own.patch(mut s)?
+        _ => fail cafe.argument()
+    }
+    match move (try own.set_program(mut s, stage)) { .Ok(done) => done, .Err(e) => fail rejection(e, "program_state") }
+}
+
+fn State.set_program(mut own: State, mut s: cafe.System, stage: Stage) -> cafe.Return fails { cafe.Failure } {
+    let (commands, refs) = own.bind_program(s, stage)?
+    own.issue_with(mut s, commands, refs, true)?
+}

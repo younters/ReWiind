@@ -1,0 +1,246 @@
+/// Rebuild image views from raw register writes. An exposed context is editable guest data and
+/// keeps its meaning after a plain copy.
+namespace cafe.graphics
+
+const TARGETS: u64 = 0x1ff
+const TEXTURES: u32 = 9
+
+priv fn storage_mode(field: u32) -> u32 { if field == 0 { 16 } else { field } }
+
+/// Combine a register's address with the bits it cannot hold.
+priv fn raw_origin(units: u32, original: u32, swizzle: u32) -> u32 fails { cafe.Failure } { times(units, 256)? ^ (swizzle & ~255) | original & 255 }
+
+priv fn texel_format(base: u32, components: u32, extra: u32) -> u32 fails { cafe.Failure } {
+    let signed = components & 255
+    let integer = components & 256 != 0
+    let srgb = components & 2048 != 0
+    let markers = (extra >> 8) & 3
+    require(signed == 0 || signed == 0x55)?
+    let plain = signed == 0 && !integer && !srgb
+    if markers != 0 {
+        if markers == 1 && base == 0x11 && plain { return 0x811 }
+        if markers == 2 && base == 1 && plain { return 0x81 }
+        fail cafe.argument()
+    }
+    let float = match base { 6 | 0xe | 0x10 | 0x16 | 0x1e | 0x20 | 0x23 => true, 0x1c => !integer, _ => false }
+    let class: u32 = 0
+    if float {
+        require(plain)?
+        class = 8
+    } else if srgb {
+        require(signed == 0 && !integer)?
+        class = 4
+    } else { class = (if integer { 1 } else { 0 }) + (if signed != 0 { 2 } else { 0 }) }
+    Format.parse(base | class << 8)?.code
+}
+
+fn raw_texture(m: cafe.Memory, saved: [u32], raw: [u32]) -> Option<Texture> fails { cafe.Failure } {
+    let words = texture_record(saved)
+    let supplied = !zero(saved)
+    if !supplied && zero(raw) { return .None }
+    let geometry = raw[0]
+    let extent = raw[1]
+    let components = raw[4]
+    let span = raw[5]
+    let extra = raw[6]
+    require(extra >> 30 == 2)?
+    let dim = geometry & 7
+    let changed = !supplied || (extent ^ saved[35]) >> 26 != 0 || (components ^ saved[36]) & 0x9ff != 0 || (extra ^ saved[38]) & 0x300 != 0
+    let code = if changed { texel_format(extent >> 26, components, extra)? } else { saved[5] }
+    let texel = Format.parse(code)?
+    let markers = extra & 0xc00
+    require(match markers { 0 => true, 0x400 => (dim == 1 || dim == 5) && span & 15 != 0, 0x800 => dim == 6 || dim == 7, _ => false })?
+    let aa = if supplied && saved[34] & 7 == dim && (saved[37] ^ span) & 15 == 0 && (saved[38] ^ extra) & 0xc00 == 0 { saved[6] }
+        else if markers == 0x400 || (dim == 6 || dim == 7) && markers != 0x800 { span & 15 } else { 0 }
+    let first = components >> 28
+    let last = if aa == 0 { span & 15 } else { 0 }
+    let slice = (span >> 4) & 0x1fff
+    let end = (span >> 17) & 0x1fff
+    require(first <= last && slice <= end)?
+    let depth = ((extent >> 13) & 0x1fff) + 1
+    words[0] = dim
+    words[1] = (geometry >> 19) + 1
+    words[2] = (extent & 0x1fff) + 1
+    words[3] = if dim == 3 { depth * 6 } else { depth }
+    if !supplied { words[4] = last + 1 }
+    words[5] = code
+    words[6] = aa
+    words[7] = words[7] & ~4 | (geometry >> 5) & 4
+    words[12] = storage_mode((geometry >> 3) & 15)
+    if !supplied || (geometry ^ saved[34]) & 0x7ff00 != 0 {
+        let pitch = 8 * (((geometry >> 8) & 2047) + 1)
+        words[15] = if texel.bc() { pitch / 4 } else { pitch }
+    }
+    words[29] = first
+    words[30] = last - first + 1
+    words[31] = slice
+    words[32] = end - slice + 1
+    words[33] = 0
+    for i in 0..4u32 { words[33] = words[33] << 8 | (components >> (16 + 3 * i)) & 7 }
+    let layout = Layout.new(surface_words(words), true)?
+    if !supplied {
+        words[8] = layout.surface[8]
+        words[10] = layout.surface[10]
+    }
+    words[9] = raw_origin(raw[2], words[9], layout.swizzle(0))?
+    words[11] = if raw[3] == 0 { 0 } else { raw_origin(raw[3], words[11], layout.swizzle(1))? }
+    .Some(Texture.bind(m, words, 0)?)
+}
+
+priv fn target_format(info: u32, depth: bool) -> u32 fails { cafe.Failure } {
+    if depth { return match info & 7 { 1 => 5, 3 => 0x11, 6 => 0x80e, 5 => 0x811, 7 => 0x81c, _ => fail cafe.argument() } }
+    let class: u32 = match (info >> 12) & 7 { 0 => 0, 4 => 1, 1 => 2, 5 => 3, 6 => 4, 7 => 8, _ => fail cafe.argument() }
+    Format.parse(class << 8 | (info >> 2) & 63)?.code
+}
+
+struct RawTarget { size: u32, span: u32, info: u32, address: u32, auxiliary: u32, aa: u32 }
+
+fn RawTarget.decode(t: RawTarget, m: cafe.Memory, saved: [u32], depth: bool) -> Option<Target> fails { cafe.Failure } {
+    let supplied = !zero(saved)
+    let info = t.info
+    if !supplied && info | t.address | t.size | t.span | t.auxiliary == 0 { return .None }
+    let words: [u32; 43] = [0; 43]
+    for i in 0..saved.len { words[i] = saved[i] }
+    let tile = storage_mode(if depth { (info >> 15) & 15 } else { (info >> 8) & 15 })
+    let code = target_format(info, depth)?
+    let first = t.span & 2047
+    let last = (t.span >> 13) & 2047
+    if supplied && !depth && tile == 16 && t.span == 0 {
+        first = words[30]
+        last = add(first, std.num.max(words[31], 1) - 1)?
+    }
+    require(first <= last && last < 2048)?
+    // A mip can switch to small tiles below a parent with large ones. The info word describes
+    // this mip, not the parent.
+    let (old_info, mode_mask): (u32, u32) = if depth { (words[38], 15 << 15) } else { (words[35], 15 << 8) }
+    let resize = !supplied || words[if depth { 36 } else { 34 }] != t.size
+    if resize || (info ^ old_info) & mode_mask != 0 { words[12] = tile }
+    if resize {
+        let pitch = 8 * ((t.size & 1023) + 1)
+        let rows = 64 * (((t.size >> 10) & 0xfffff) + 1) / pitch
+        require(rows > 0)?
+        let slices = last + 1
+        // The address of a raw target already includes its level.
+        let shape: [u32; 8] = [if slices > 1 { 5 } else { 1 }, pitch, rows, slices, 1, code, t.aa, if depth { 4 } else { 2 }]
+        for i in 0..8u64 { words[i] = shape[i] }
+        words[15] = pitch
+        for i in 16..30u64 { words[i] = 0 }
+    }
+    words[5] = code
+    words[30] = first
+    words[31] = last - first + 1
+    words[32] = if t.auxiliary == 0 { 0 } else { raw_origin(t.auxiliary, words[32], 0)? }
+    if depth { words[38] = info }
+    let layout = Layout.new(surface_words(words), true)?
+    let mip = words[29]
+    let level = layout.level(mip)?
+    let storage: u64 = if mip == 0 { 9 } else { 11 }
+    let base = raw_origin(t.address, words[storage].wrapping_add(level.offset), layout.swizzle(mip))?
+    require(base >= level.offset)?
+    words[storage] = base - level.offset
+    if !supplied {
+        words[8] = level.size
+        words[33] = Auxiliary.new(level.main, depth)?.bytes
+    }
+    .Some(Target.bind(m, words, depth, 0, true)?)
+}
+
+/// One bit per colour, depth and texture unit. A partial update can adjust a view, but never
+/// make an expired allocation live again.
+@derive(Copy)
+pub struct Dirty { touched: u64 = 0, base: u64 = 0, second: u64 = 0 }
+
+fn Dirty.targets() -> Dirty { Dirty { touched: TARGETS, base: TARGETS, second: TARGETS } }
+
+@inline
+fn Dirty.touch(mut d: Dirty, address: u32) {
+    match address {
+        0x28000 | 0x28004 | 0x2800c | 0x28010 | 0x28014 => d.mark(8, address == 0x2800c, address == 0x28014)
+        0x28c04 => d.touched = d.touched | TARGETS
+        _ => {
+            if address >= 0x28040 && address <= 0x2811c {
+                d.mark(((address - 0x28040) & 31) / 4, address < 0x28060, address >= 0x280c0 && address < 0x28100)
+            } else if address >= RESOURCES && address <= 0x3b674 { d.touch_texture(address) }
+        }
+    }
+}
+
+fn Dirty.touch_texture(mut d: Dirty, address: u32) {
+    let slot = (address - RESOURCES) / 28
+    for stage in 0..3u32 {
+        let first = TEXTURE[stage.to_u64()]
+        let unit = slot.wrapping_sub(first)
+        let bits = TEXTURES + stage * 18
+        if unit < 18 {
+            let i = (address - resource(slot)) / 4
+            d.mark(bits + unit, i == 2, i == 3)
+            return
+        }
+        let offset = address.wrapping_sub(resource(first + 18))
+        if offset < 18 * 156 {
+            let i = offset % 156 / 4
+            d.mark(bits + offset / 156, i == 9, i == 11)
+            return
+        }
+    }
+}
+
+fn Dirty.mark(mut d: Dirty, at: u32, base: bool, second: bool) {
+    let bit = 1u64 << at.to_u64()
+    d.touched = d.touched | bit
+    if base { d.base = d.base | bit }
+    if second { d.second = d.second | bit }
+}
+
+fn Dirty.refresh(d: Dirty, mut r: Registers, m: cafe.Memory) {
+    let left = d.touched
+    while left != 0 {
+        let at = left.trailing_zeros().to_u32()
+        left = left & (left - 1)
+        let unchanged = (d.base >> at.to_u64()) & 1 == 0
+        let same_second = (d.second >> at.to_u64()) & 1 == 0
+        if at >= TEXTURES { r.refresh_texture(m, at - TEXTURES, unchanged, same_second) } else { r.refresh_target(m, at, unchanged, same_second) }
+    }
+}
+
+fn Registers.refresh_texture(mut r: Registers, m: cafe.Memory, index: u32, unchanged: bool, same_second: bool) {
+    let stage = index / 18
+    let unit = index % 18
+    let i = index.to_u64()
+    let found = try { raw_texture(m, r.run(supplement(stage, unit), 39), r.run(resource(TEXTURE[stage.to_u64()] + unit), 7))? } catch { _ => .None }
+    let value: Option<Texture> = .None
+    if move found is .Some(t) {
+        let now = t
+        if r.views.textures[i] is .Some(old) { now.inherit_stale(old, unchanged, same_second) }
+        now.check_locks(r.locks)
+        value = .Some(move now)
+    }
+    r.views.textures[i] = move value
+}
+
+fn Registers.refresh_target(mut r: Registers, m: cafe.Memory, slot: u32, unchanged: bool, same_second: bool) {
+    let aa = r.get(0x28c04) & 3
+    let depth = slot == 8
+    let i = slot.to_u64()
+    let raw = if depth {
+        RawTarget { size: r.get(DEPTH[0]), span: r.get(DEPTH[1]), address: r.get(DEPTH[2]), info: r.get(DEPTH[3]), auxiliary: r.get(DEPTH[4]), aa }
+    } else {
+        let at = 4 * slot
+        RawTarget { address: r.get(COLOUR[0] + at), size: r.get(COLOUR[1] + at), span: r.get(COLOUR[2] + at), info: r.get(COLOUR[3] + at),
+            auxiliary: r.get(COLOUR[5] + at), aa }
+    }
+    let result = if depth { try raw.decode(m, r.depth_record, true) } else { try raw.decode(m, r.colour_records[i], false) }
+    let old = if depth { r.views.depth } else { r.views.colours[i] }
+    let value: Option<Target> = .None
+    match move result {
+        .Ok(found) => { value = found; r.views.invalid = r.views.invalid & ~(1 << slot) }
+        .Err(_) => r.views.invalid = r.views.invalid | 1 << slot
+    }
+    if value is .Some(found) { if old is .Some(before) {
+        let now = found
+        if unchanged && before.image.storage.stale { now.image.storage.stale = true }
+        if same_second { if before.auxiliary is .Some(was) { if was.stale { if now.auxiliary is .Some(aux) { now.auxiliary = .Some(Binding { stale: true, ..aux }) } } } }
+        value = .Some(now)
+    } }
+    if depth { r.views.depth = value } else { r.views.colours[i] = value }
+}

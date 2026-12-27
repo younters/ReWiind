@@ -1,5 +1,56 @@
-/// Buffer ownership is independent of the graphics session.
+/// Buffer ownership is independent of the graphics session. The flags a guest can edit are
+/// never proof that it owns an allocation.
 namespace cafe.graphics
+
+const MEM1: u32 = 1 << 17
+const MEM2: u32 = 1 << 18
+const READ_ONLY: u32 = 1 << 22
+const RETAIN: u32 = 1 << 23
+const OWNED: u32 = 1 << 29
+const LOCKED: u32 = 1 << 30
+const STATUS: u32 = 0x6040_0000
+const OPTIONS: u32 = 0xf << 20
+
+fn buffer_alignment(flags: u32) -> u32 { if flags & 0x5c0 == 0 && flags & 0x230 != 0 { 64 } else { 256 } }
+
+@derive(Copy, Eq, Hash)
+pub struct Descriptor { flags: u32, width: u32, count: u32, address: u32 }
+
+fn Descriptor.from_words(w: [u32]) -> Descriptor { Descriptor { flags: w[0], width: w[1], count: w[2], address: w[3] } }
+
+fn Descriptor.read(s: cafe.System, arg: u32, write: bool) -> Descriptor fails { cafe.Failure } {
+    Descriptor.from_words(record(s, arg, 4, write)?)
+}
+
+/// Bytes in use, and bytes to allocate.
+fn Descriptor.size(d: Descriptor) -> Option<(u32, u32)> {
+    let size = d.width.to_u64() * d.count.to_u64()
+    if size > 0xffff_ffc0 { return .None }
+    .Some((size.to_u32(), (size.to_u32() + 63) & ~63))
+}
+
+fn Descriptor.store(d: Descriptor, mut s: cafe.System) {
+    let at = s.args[0]
+    s.put_word(at, d.flags)
+    s.put_word(at + 12, d.address)
+}
+
+@derive(Copy)
+struct Resource { buffer: Descriptor, storage: Binding }
+
+@derive(Copy)
+struct Origin { buffer: Descriptor, allocated: u32, identity: Option<u64> }
+
+pub struct Buffers {
+    /// By descriptor address.
+    live: Map<u32, Resource> = Map.new()
+    /// An allocation can outlive its descriptor's location. Four copied words identify only
+    /// the first generation of an exact descriptor.
+    seen: Set<Descriptor> = Set.new()
+    /// By allocation address.
+    origins: Map<u32, Origin> = Map.new()
+    issued: u64 = 0
+}
 
 /// Evidence of a shader input, never a resource handle. Keeping it in a command or a register
 /// does not keep the allocation alive.
@@ -17,4 +68,209 @@ pub fn ShaderInput.check(input: ShaderInput, regs: Registers, m: cafe.Memory, ar
     aligned(m, arg, b.base, b.size, 256, false)?
     regs.unlocked(b.base, b.size)?
     require(!regs.read_locks.any({ l => cafe.overlaps(b.base, b.size, l.base, l.size) }))?
+}
+
+/// A cleared location can describe a new allocation. The old resource keeps its authority until
+/// a successful insertion replaces it, and clearing the bytes cannot erase a CPU lock.
+fn Buffers.empty(b: Buffers, location: u32, d: Descriptor) -> bool {
+    if d.address != 0 || d.flags & STATUS != 0 { return false }
+    if b.live.lookup(location) is .Some(r) { return r.storage.stale || r.buffer.flags & LOCKED == 0 }
+    true
+}
+
+fn State.free_buffers(mut own: State, base: u32, size: u32) {
+    let gone: Vec<u32> = []
+    for at in own.buffers.origins.keys_view() {
+        if own.buffers.origins.lookup(at) is .Some(o) { if cafe.overlaps(at, o.allocated, base, size) { gone.push(at) } }
+    }
+    for at in gone {
+        if own.buffers.origins.remove(at) is .Some(o) { if o.identity is .Some(id) { let _ = own.session.regs.identities.remove(id) } }
+    }
+    gone.clear()
+    for at in own.buffers.live.keys_view() {
+        let r = own.buffers.live.lookup(at) ?? continue
+        if cafe.overlaps(at, 16, base, size) || cafe.overlaps(r.storage.base, r.storage.size, base, size) { gone.push(at) }
+    }
+    for at in gone {
+        let r = own.buffers.live.lookup(at) ?? continue
+        r.storage.free(base, size)
+        if cafe.overlaps(at, 16, base, size) { let _ = own.buffers.live.remove(at) } else { own.buffers.live.insert(at, r) }
+    }
+}
+
+fn State.create(mut own: State, mut s: cafe.System, buffer: Descriptor, owned: bool) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let supplied = s.args[1]
+    let flags = buffer.flags
+    let (used, size) = buffer.size() ?? return .Word(0)
+    if used == 0 || flags & (MEM1 | MEM2) == MEM1 | MEM2 || !own.buffers.empty(at, buffer) { return .Word(0) }
+    let align = buffer_alignment(flags)
+    if owned {
+        return own.allocate(mut s, Request { object: .Buffer(at), mem1: flags & MEM1 != 0, size, align, inputs: [(at, 16)], supply: .Buffer(buffer) })?
+    }
+    if s.args[2] < used || supplied == 0 || supplied % align != 0 || cafe.overlaps(at, 16, supplied, used) { return .Word(0) }
+    s.span(2, supplied, used, true)?
+    let now = Descriptor { address: supplied, ..buffer }
+    own.buffers.live.insert(at, Resource { buffer: now, storage: Binding.new(supplied, used) })
+    now.store(mut s)
+    .Word(1)
+}
+
+fn State.buffer_supplied(mut own: State, mut s: cafe.System, original: Descriptor, base: u32, size: u32) -> cafe.Return fails { cafe.Failure } {
+    require(Descriptor.read(s, 1, true)? == original)?
+    if base == 0 { return .Word(0) }
+    let at = s.args[0]
+    require(own.buffers.empty(at, original))?
+    let now = Descriptor { address: base, flags: original.flags | OWNED, ..original }
+    s.fill(base, size, 0)
+    // The former backing stays protected from overlapping allocations until its allocator
+    // actually frees it.
+    let identity: Option<u64> = .None
+    if own.buffers.seen.insert(now) {
+        own.buffers.issued += 1
+        identity = .Some(own.buffers.issued)
+        let _ = own.session.regs.identities.insert(own.buffers.issued)
+    }
+    if own.buffers.origins.lookup(base) is .Some(old) { if old.identity is .Some(id) { let _ = own.session.regs.identities.remove(id) } }
+    own.buffers.origins.insert(base, Origin { buffer: now, allocated: size, identity })
+    own.buffers.live.insert(at, Resource { buffer: now, storage: Binding.new(base, size) })
+    now.store(mut s)
+    .Word(1)
+}
+
+fn State.destroyed(mut own: State, mut s: cafe.System, buffer: Descriptor) -> cafe.Return fails { cafe.Failure } {
+    require(Descriptor.read(s, 1, true)? == buffer)?
+    let _ = own.buffers.live.remove(s.args[0])
+    Descriptor { flags: buffer.flags & ~STATUS, address: 0, ..buffer }.store(mut s)
+    .Void
+}
+
+fn State.buffer_extent(own: State, at: u32, buffer: Descriptor, arg: u32, write: bool, lifetime: bool) -> Binding fails { cafe.Failure } {
+    let (used, _) = buffer.size() ?? fail cafe.argument()
+    require(used != 0 && buffer.address != 0 && !cafe.overlaps(at, 16, buffer.address, used))?
+    let b = Binding.new(buffer.address, used)
+    if own.buffers.live.lookup(at) is .Some(old) {
+        // Invalidation and retention options are not extent or ownership.
+        let original = Descriptor { flags: old.buffer.flags & ~OPTIONS | buffer.flags & OPTIONS, ..old.buffer }
+        require(original == buffer && (buffer.flags ^ old.buffer.flags) & READ_ONLY == 0)?
+        b.stale = old.storage.stale
+        if lifetime && b.stale { fail cafe.unreadable(arg, buffer.address, used, write) }
+    } else { require(buffer.flags & (OWNED | LOCKED) == 0)? }
+    b
+}
+
+fn State.check_buffer(own: State, s: cafe.System, arg: u32, buffer: Descriptor, write: bool) -> Binding fails { cafe.Failure } {
+    let b = own.buffer_extent(s.arg(arg)?, buffer, arg, write, true)?
+    aligned(s.memory, arg, b.base, b.size, buffer_alignment(buffer.flags), write)?
+    b
+}
+
+/// A buffer argument's storage, element width and count.
+pub fn State.buffer_range(own: State, s: cafe.System, arg: u32, check: bool) -> (Binding, u32, u32) fails { cafe.Failure } {
+    let buffer = Descriptor.read(s, arg, false)?
+    let b = Binding.new(0, 0)
+    if check {
+        require(buffer.flags & (LOCKED | READ_ONLY) != LOCKED)?
+        b = own.check_buffer(s, arg, buffer, false)?
+    } else { b = own.buffer_extent(s.arg(arg)?, buffer, arg, false, false)? }
+    (b, buffer.width, buffer.count)
+}
+
+fn State.embedded_buffer(own: State, at: u32, w: [u32], arg: u32) -> Binding fails { cafe.Failure } {
+    let buffer = Descriptor.from_words(w)
+    let (used, _) = buffer.size() ?? fail cafe.argument()
+    if used == 0 { return Binding.new(buffer.address, 0) }
+    own.buffer_extent(at, buffer, arg, false, true)?
+}
+
+/// The storage behind a descriptor inside a shader record, which may be a copy.
+fn State.shader_buffer(own: State, at: u32, w: [u32], arg: u32) -> (Binding, Option<ShaderInput>) fails { cafe.Failure } {
+    let buffer = Descriptor.from_words(w)
+    if own.buffers.live.contains(at) { return (own.buffer_extent(at, buffer, arg, false, true)?, .None) }
+    if buffer.flags & OWNED == 0 {
+        // Clearing the owner bit cannot turn an owned copy into a separate user buffer.
+        require(!own.buffers.origins.contains(buffer.address) || !own.owned.contains(buffer.address))?
+        return (own.buffer_extent(at, buffer, arg, false, true)?, .None)
+    }
+    let origin = own.buffers.origins.lookup(buffer.address) ?? fail cafe.argument()
+    require(origin.buffer == buffer && own.owned.contains(buffer.address))?
+    let identity = origin.identity ?? fail cafe.argument()
+    let (used, _) = buffer.size() ?? fail cafe.argument()
+    require(!cafe.overlaps(at, 16, buffer.address, used))?
+    let storage = Binding.new(buffer.address, used)
+    (storage, .Some(ShaderInput { storage, identity }))
+}
+
+/// Refresh the locked ranges after a lock changes, backing goes away or a session starts, so
+/// draws and register packets do not walk every buffer.
+fn State.sync_locks(mut own: State) {
+    own.session.regs.locks.clear()
+    own.session.regs.read_locks.clear()
+    if !own.live { return }
+    for at in own.buffers.live.keys_view() {
+        let r = own.buffers.live.lookup(at) ?? continue
+        if r.buffer.flags & LOCKED == 0 || r.storage.stale { continue }
+        let b = Binding.new(r.storage.base, r.buffer.width * r.buffer.count)
+        if r.buffer.flags & READ_ONLY != 0 { own.session.regs.read_locks.push(b) } else { own.session.regs.locks.push(b) }
+    }
+    own.session.regs.lock_views()
+}
+
+fn buffer_implemented(symbol: str) -> bool {
+    match symbol {
+        "GX2RGetBufferAlignment" | "GX2RGetBufferAllocationSize" | "GX2RCreateBuffer" | "GX2RCreateBufferUserMemory" |
+            "GX2RDestroyBufferEx" | "GX2RInvalidateBuffer" | "GX2RLockBufferEx" | "GX2RUnlockBufferEx" => true
+        _ => false
+    }
+}
+
+fn State.buffer(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let options = s.args[1]
+    if symbol == "GX2RGetBufferAlignment" { return .Word(buffer_alignment(at)) }
+    let sizing = symbol == "GX2RGetBufferAllocationSize"
+    let buffer = Descriptor.read(s, 1, !sizing && symbol != "GX2RInvalidateBuffer")?
+    if sizing { return .Word(if buffer.size() is .Some(sizes) { sizes.1 } else { 0 }) }
+    match symbol {
+        "GX2RCreateBuffer" | "GX2RCreateBufferUserMemory" => {
+            own.available(.Buffer(at))?
+            return own.create(mut s, buffer, symbol == "GX2RCreateBuffer")?
+        }
+        "GX2RDestroyBufferEx" => {
+            own.available(.Buffer(at))?
+            if buffer.address == 0 {
+                require(own.buffers.empty(at, buffer))?
+                return .Void
+            }
+        }
+        "GX2RLockBufferEx" => if buffer.address == 0 || buffer.flags & LOCKED != 0 { return .Word(0) }
+        _ => {}
+    }
+    let b = own.check_buffer(s, 1, buffer, symbol == "GX2RLockBufferEx" && options & READ_ONLY == 0)?
+    let result: cafe.Return = .Void
+    match symbol {
+        "GX2RInvalidateBuffer" => return .Void
+        "GX2RDestroyBufferEx" => {
+            require(buffer.flags & LOCKED == 0)?
+            if buffer.flags & OWNED != 0 {
+                if (options | buffer.flags) & RETAIN == 0 { return own.release(mut s, buffer)? }
+                let _ = own.owned.remove(buffer.address)
+            }
+            return own.destroyed(mut s, buffer)?
+        }
+        "GX2RLockBufferEx" => {
+            buffer.flags = buffer.flags & ~READ_ONLY | LOCKED | options & READ_ONLY
+            result = .Word(buffer.address)
+        }
+        "GX2RUnlockBufferEx" => {
+            require(buffer.flags & LOCKED != 0)?
+            buffer.flags = buffer.flags & ~(READ_ONLY | LOCKED)
+        }
+        _ => fail cafe.fault("unresolved_import")
+    }
+    let r = own.buffers.live.lookup(at) ?? Resource { buffer, storage: b }
+    own.buffers.live.insert(at, Resource { buffer, storage: r.storage })
+    buffer.store(mut s)
+    own.sync_locks()
+    result
 }
