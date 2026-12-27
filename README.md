@@ -10,10 +10,10 @@ ReWiind runs GameCube and Wii games on your computer or in a browser. It recompi
 - Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
 - Set the resolution, aspect ratio and filtering for each game.
 
-[<img src="docs/images/library.png" alt="ReWiind library with sample games" width="49%">](docs/images/library.png)
-[<img src="docs/images/display.png" alt="Per-game display settings in dark mode" width="49%">](docs/images/display.png)
+[<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and Twin icons in the empty slots" width="49%">](docs/images/rewiind-library.png)
+[<img src="docs/images/rewiind-home.png" alt="Dark HOME menu with the ReWiind button selected" width="49%">](docs/images/rewiind-home.png)
 
-The screenshots use fictional games. Compatibility and performance vary by title.
+The screenshots use sample data. Compatibility and performance vary by title.
 
 ## Getting started
 
