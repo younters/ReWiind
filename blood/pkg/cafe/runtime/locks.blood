@@ -1,0 +1,169 @@
+/// Locks and pointer cells of the C runtime. The process lock and stream locks have no guest
+/// record. Pool mutexes share the ordinary mutex fields.
+namespace cafe.runtime
+
+const PROCESS: u32 = 1
+const FIRST_FILE: u32 = 2
+const FILES: u32 = 100
+const STREAMS: u32 = 0x0140_0900
+const STREAM_CELLS: u32 = 0x0141_0100
+const POOL: u32 = 0x0168_0000
+const MUTEX: u32 = 0x2c
+const SLOTS: u32 = 1024
+const TAG: u32 = 0x6d55_7458
+const DEEPEST: u32 = 0x7fff_ffff
+
+@derive(Copy)
+struct Lock { owner: u32 = 0, depth: u32 = 0 }
+
+struct Locks { process: Lock = Lock {}, files: Vec<Option<Lock>> = [], allocated: Vec<bool> = [] }
+
+fn install_locks(mut s: cafe.System) fails { cafe.Failure, cafe.Error } {
+    let cells: Vec<u8> = []
+    for i in 0..32u32 { cells.push_u32_be(if i < 3 { i } else { 0xffff_ffff }) }
+    s.memory.map(STREAM_CELLS, cells, .Write)?
+    s.memory.map_zero(POOL, (SLOTS * MUTEX).to_u64())?
+    for i in 0..FILES { s.runtime.locks.files.push(if i < 3 { .Some(Lock {}) } else { .None }) }
+    s.runtime.locks.allocated = Vec.filled(SLOTS.to_u64(), false)
+}
+
+fn stream_cell(stream: u32) -> u32 {
+    let offset = stream.wrapping_sub(STREAMS)
+    if offset < 512 && offset & 15 == 0 { STREAM_CELLS + offset / 4 } else { 0 }
+}
+
+fn Locks.backing(l: Locks, start: u32, end: u32, mut out: Vec<(u32, u32)>) {
+    if start >= POOL + SLOTS * MUTEX || end <= POOL { return }
+    for i in 0..SLOTS {
+        let at = POOL + i * MUTEX
+        if l.allocated[i.to_u64()] && at < end && at + MUTEX > start { out.push((at, MUTEX)) }
+    }
+}
+
+fn Locks.slot(l: Locks, at: u32) -> u64 fails { cafe.Failure } {
+    let offset = at.wrapping_sub(POOL)
+    let i = (offset / MUTEX).to_u64()
+    if offset % MUTEX != 0 || i >= l.allocated.len() || !l.allocated[i] { fail cafe.argument() }
+    i
+}
+
+fn file(key: u32) -> Option<u64> { if key >= FIRST_FILE && key < FIRST_FILE + FILES { .Some((key - FIRST_FILE).to_u64()) } else { .None } }
+
+fn lock(s: cafe.System, key: u32) -> Lock fails { cafe.Failure } {
+    if key == PROCESS { return s.runtime.locks.process }
+    if file(key) is .Some(i) { return s.runtime.locks.files[i] ?? fail cafe.argument() }
+    let _ = s.runtime.locks.slot(key)?
+    if !s.memory.check(key, MUTEX, true) { fail cafe.unreadable(1, key, MUTEX, true) }
+    let owner = s.word(key + 0x1c)
+    let depth = s.word(key + 0x20)
+    if s.word(key) != TAG || (owner == 0) != (depth == 0) || depth > DEEPEST { fail cafe.argument() }
+    Lock { owner, depth }
+}
+
+fn store(mut s: cafe.System, key: u32, to: Lock) {
+    if key == PROCESS { s.runtime.locks.process = to; return }
+    if file(key) is .Some(i) { s.runtime.locks.files[i] = .Some(to); return }
+    s.put_word(key + 0x1c, to.owner)
+    s.put_word(key + 0x20, to.depth)
+}
+
+/// Whether the thread now holds the lock.
+fn acquire(mut s: cafe.System, key: u32, thread: u32) -> bool fails { cafe.Failure } {
+    let held = lock(s, key)?
+    if held.owner != 0 && held.owner != thread { return false }
+    if held.depth == DEEPEST { fail cafe.argument() }
+    store(mut s, key, Lock { owner: thread, depth: held.depth + 1 })
+    true
+}
+
+/// Whether the lock is now free.
+fn unlock(mut s: cafe.System, key: u32) -> bool fails { cafe.Failure } {
+    let held = lock(s, key)?
+    if held.owner != s.thread || held.depth == 0 { fail cafe.argument() }
+    let depth = held.depth - 1
+    store(mut s, key, Lock { owner: if depth == 0 { 0 } else { held.owner }, depth })
+    depth == 0
+}
+
+/// Give up an exiting thread's private locks. The scheduler hands the returned keys on.
+pub fn release_private_locks(mut s: cafe.System, owner: u32) -> Vec<u32> {
+    let released: Vec<u32> = []
+    if s.runtime.locks.process.owner == owner {
+        s.runtime.locks.process = Lock {}
+        released.push(PROCESS)
+    }
+    for i in 0..s.runtime.locks.files.len() {
+        if s.runtime.locks.files[i] is .Some(held) { if held.owner == owner {
+            s.runtime.locks.files[i] = .Some(Lock {})
+            released.push(FIRST_FILE + i.to_u32())
+        } }
+    }
+    released
+}
+
+/// Complete the first waiter's acquisition.
+pub fn grant_lock(mut s: cafe.System, key: u32, owner: u32) fails { cafe.Failure } {
+    if !acquire(mut s, key, owner)? { fail cafe.argument() }
+}
+
+fn new_mutex(mut s: cafe.System) fails { cafe.Failure } {
+    let out = s.output(1)?
+    let i = s.runtime.locks.allocated.find_index({ busy => !busy }) ?? { s.put_word(out, 0); return }
+    let at = POOL + MUTEX * i.to_u32()
+    s.runtime.locks.allocated[i] = true
+    s.fill(at, MUTEX, 0)
+    s.put_word(at, TAG)
+    // The wait queue's parent.
+    s.put_word(at + 0x14, at)
+    s.put_word(out, at)
+}
+
+fn runtime_lock(mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let key: u32 = PROCESS
+    match symbol {
+        "__ghsLock" | "__ghsUnlock" => {}
+        "__ghs_mtx_init" => { new_mutex(mut s)?; return .Void }
+        "__ghs_mtx_dst" => {
+            let cell = s.output(1)?
+            let at = s.word(cell)
+            if at == 0 { return .Void }
+            let i = s.runtime.locks.slot(at)?
+            if lock(s, at)?.depth != 0 { fail cafe.argument() }
+            s.runtime.locks.allocated[i] = false
+            s.runtime.freed.push((at, MUTEX))
+            s.put_word(cell, 0)
+            return .Void
+        }
+        "__ghs_mtx_lock" | "__ghs_mtx_unlock" => {
+            s.aligned(1, a, 4, false)?
+            key = s.word(a)
+            let _ = s.runtime.locks.slot(key)?
+        }
+        "__ghs_flock_ptr" => return .Word(stream_cell(a))
+        "__ghs_flock_create" => {
+            let out = s.output(1)?
+            let slot = s.runtime.locks.files.find_index({ f => f.is_none() })
+            if slot is .Some(i) { s.runtime.locks.files[i] = .Some(Lock {}) }
+            s.put_word(out, if slot is .Some(i) { i.to_u32() } else { 0xffff_ffff })
+            return .Void
+        }
+        "__ghs_flock_destroy" => {
+            if a >= FILES { fail cafe.argument() }
+            let held = s.runtime.locks.files[a.to_u64()] ?? fail cafe.argument()
+            if held.depth != 0 { fail cafe.argument() }
+            s.runtime.locks.files[a.to_u64()] = .None
+            return .Void
+        }
+        _ => {
+            if a >= FILES { fail cafe.argument() }
+            key = FIRST_FILE + a
+        }
+    }
+    if symbol == "__ghsLock" || symbol == "__ghs_mtx_lock" || symbol == "__ghs_flock_file" {
+        let thread = s.thread
+        if !acquire(mut s, key, thread)? { s.effects.push(.BlockLock(key)); return .Wait }
+        if key >= POOL { s.effects.push(.AcquiredMutex(key)) }
+    } else if unlock(mut s, key)? { s.effects.push(.WakeLock(key)) }
+    .Void
+}
