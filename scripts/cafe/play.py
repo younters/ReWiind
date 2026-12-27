@@ -1,4 +1,4 @@
-"""Play a synthetic title in a real window: picture, sound, speed, saves and system files. Shows windows for about 30 seconds."""
+"""Play a synthetic title in a real window: picture, sound, speed, saves and system files. Shows windows for about 15 seconds."""
 import argparse
 import os
 from pathlib import Path
