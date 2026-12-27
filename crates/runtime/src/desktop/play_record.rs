@@ -17,7 +17,7 @@ use std::{
 
 /// The folder to record into. An environment variable for the same reason as
 /// [`super::RESUME_ENV`].
-pub const RECORD_ENV: &str = "ALCHEMII_RECORD";
+pub const RECORD_ENV: &str = "REWIIND_RECORD";
 
 const ABOUT: &str = "recording.json";
 const INPUT: &str = "input.txt";
@@ -129,7 +129,7 @@ impl PlayRecord {
                 "clock_start": run.hardware.clock_start,
                 "clock_bias": run.hardware.clock_bias,
                 "started": started,
-                "revision": option_env!("ALCHEMII_REVISION"),
+                "revision": option_env!("REWIIND_REVISION"),
                 "app": std::env::current_exe().ok(),
                 "library": super::artifact().ok(),
                 "disc": request.disc,
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_recording_holds_the_saves_and_settings_of_its_start() {
-        let root = std::env::temp_dir().join(format!("alchemii-record-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-record-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let area = root.join("area");
         fs::create_dir_all(&area).unwrap();
@@ -260,7 +260,7 @@ mod tests {
             scale: Some(2),
             ..Arguments::default()
         };
-        args.settings.region = Some(alchemii_wii::Region::Jpn);
+        args.settings.region = Some(rewiind_wii::Region::Jpn);
         args.remote_extensions[1].motion_plus = true;
         let config = Config::new(Profile::Wii);
         let hardware = HardwareConfig {
@@ -306,7 +306,7 @@ mod tests {
              --card-a {storage}/card-a.raw"
         );
         let settings = super::super::Settings::load(&folder.join(SETTINGS)).unwrap();
-        assert_eq!(settings.region, Some(alchemii_wii::Region::Jpn));
+        assert_eq!(settings.region, Some(rewiind_wii::Region::Jpn));
         let resolved = settings.resolved_hardware(false);
         assert_eq!(json!(resolved), json!(hardware));
 

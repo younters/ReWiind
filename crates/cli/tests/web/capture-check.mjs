@@ -10,10 +10,10 @@
 // the renderer the page selected ("gpu" or "software") and, for the GPU renderer, how many
 // guest reads waited for a pending copy's readback (`copy_reads`).
 //
-// With ALCHEMII_SERVED=1 the disc is the one the site's server offers for the title page at <url>.
+// With REWIIND_SERVED=1 the disc is the one the site's server offers for the title page at <url>.
 //
-// Run it with Node 22 or later and a local Chrome or Chromium (ALCHEMII_CHROME). Extra Chrome
-// switches come from ALCHEMII_CHROME_FLAGS; ALCHEMII_CHROME_HEADED=1 runs a headed browser (on
+// Run it with Node 22 or later and a local Chrome or Chromium (REWIIND_CHROME). Extra Chrome
+// switches come from REWIIND_CHROME_FLAGS; REWIIND_CHROME_HEADED=1 runs a headed browser (on
 // Linux, headless Chrome may not create a WebGPU swap-chain image).
 import { holdServedStart } from "../../../../scripts/chrome-launch.mjs";
 import { gpuFailure } from "../../../../scripts/chrome-smoothness.mjs";
@@ -26,17 +26,17 @@ const [url, disc, out, mode, fields, cycles, script] = process.argv.slice(2);
 if (!cycles || !["exact", "play"].includes(mode)) {
     throw new Error("usage: capture-check.mjs <url> <disc> <out-dir> <exact|play> <fields> <cycles> [script]");
 }
-const served = process.env.ALCHEMII_SERVED === "1";
-const chrome = process.env.ALCHEMII_CHROME ?? "google-chrome-stable";
+const served = process.env.REWIIND_SERVED === "1";
+const chrome = process.env.REWIIND_CHROME ?? "google-chrome-stable";
 mkdirSync(out, { recursive: true });
 const stderr = join(out, "chrome.stderr.log");
 writeFileSync(stderr, "");
 const { browser, profile, close } = startChrome(chrome, [
-    ...(process.env.ALCHEMII_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
+    ...(process.env.REWIIND_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
     "--enable-unsafe-webgpu", "--ignore-gpu-blocklist", "--remote-debugging-port=0",
     "--no-first-run", "--disable-background-networking", "--no-proxy-server",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
-    ...(process.env.ALCHEMII_CHROME_FLAGS ?? "").split(" ").filter(Boolean),
+    ...(process.env.REWIIND_CHROME_FLAGS ?? "").split(" ").filter(Boolean),
 ]);
 setTimeout(() => { console.error("capture-check: not finished after 30 min, stopped"); process.exit(1); }, 30 * 60_000).unref();
 let browserLog = "";
@@ -139,7 +139,7 @@ try {
     })()`);
     if (selected !== mode) throw new Error(`mode is ${selected}, not ${mode}`);
     await until(() => evaluate(`!document.querySelector("#start").disabled`), "start button");
-    if (served) await evaluate("window.alchemiiDriverStart = true");
+    if (served) await evaluate("window.rewiindDriverStart = true");
     await evaluate(`document.querySelector("#start").click()`);
     await until(async () => {
         const status = await evaluate(`document.querySelector("#status").textContent`);

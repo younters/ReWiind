@@ -1,4 +1,4 @@
-use alchemii_pixel::{Registers, StageInput};
+use rewiind_pixel::{Registers, StageInput};
 
 mod common;
 

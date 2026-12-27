@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use alchemii_gx::{Decoder, Memory, Primitive, Sink, State, Vertex};
-use alchemii_render::{Clear, Copy, Image, Rect};
+use rewiind_gx::{Decoder, Memory, Primitive, Sink, State, Vertex};
+use rewiind_render::{Clear, Copy, Image, Rect};
 
 use super::*;
 
@@ -18,7 +18,7 @@ impl Sink for Null {
     fn draw(&mut self, _: &State, _: Primitive, _: &[Vertex]) {}
     fn bp_write(&mut self, _: &State, _: u8, _: u32) {}
     fn display_list(&mut self, _: u32, _: u32) {}
-    fn problem(&mut self, problem: alchemii_gx::Problem) {
+    fn problem(&mut self, problem: rewiind_gx::Problem) {
         panic!("{problem:?}");
     }
 }

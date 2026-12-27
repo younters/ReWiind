@@ -1,4 +1,4 @@
-use alchemii_accelerator::{Accelerator, Memory, Overflow};
+use rewiind_accelerator::{Accelerator, Memory, Overflow};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default, PartialEq, Eq)]

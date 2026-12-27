@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_picture_belongs_to_one_state_and_replaces_the_slots_older_ones() {
-        let directory = std::env::temp_dir().join(format!("alchemii-shots-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("rewiind-shots-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let pictures = Pictures::default();

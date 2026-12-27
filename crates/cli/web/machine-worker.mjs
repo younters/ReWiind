@@ -134,7 +134,7 @@ function runError(error) {
 
 async function moduleStore() {
     return new Promise((resolve, reject) => {
-        const req = indexedDB.open("alchemii-modules", 1);
+        const req = indexedDB.open("rewiind-modules", 1);
         req.onupgradeneeded = () => req.result.createObjectStore("modules");
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
@@ -183,7 +183,7 @@ function moduleFor(settings) {
     const play = build.playModule && settings.play === true;
     const key = play ? build.playModule : build.module;
     if (!modules.has(key)) {
-        const promise = compile(key, play ? "alchemii-game-play.wasm" : "alchemii-game.wasm", failedModules.has(key));
+        const promise = compile(key, play ? "rewiind-game-play.wasm" : "rewiind-game.wasm", failedModules.has(key));
         modules.set(key, promise);
         promise.catch(() => {
             failedModules.add(key);
@@ -546,7 +546,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
 }
 
 function warmProfile(run, module) {
-    if (!WebAssembly.Module.exports(module).some(e => e.name === "alchemii_warm_profile")) return;
+    if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
     let worker;
     try {
         worker = new Worker("./warm-worker.mjs", { type: "module" });

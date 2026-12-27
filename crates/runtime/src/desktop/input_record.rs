@@ -1,5 +1,5 @@
 use crate::{AudioBlock, Controller};
-use alchemii_wii::remote::{self, ClassicButtons};
+use rewiind_wii::remote::{self, ClassicButtons};
 use std::{
     fmt::Write as _,
     fs::File,
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_recording_is_on_disk_every_second_and_its_checks_follow_the_sound() {
-        let path = std::env::temp_dir().join(format!("alchemii-input-{}.txt", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rewiind-input-{}.txt", std::process::id()));
         let record = |sample: i16| {
             let mut rec = InputRecorder::new(path.clone());
             rec.boot_extensions([remote::ExtensionKind::Nunchuk; 4]);

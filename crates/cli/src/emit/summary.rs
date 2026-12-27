@@ -4,7 +4,7 @@
 //! Computes for every `CompiledRegion`:
 //! - which GPRs, FPRs, CR, LR, CTR, XER, FP control regs, and GQRs the region and its
 //!   transitive callees may read or write;
-//! - whether the region can be invoked via the lean direct-call ABI `@alchemii_play_f{id}`;
+//! - whether the region can be invoked via the lean direct-call ABI `@rewiind_play_f{id}`;
 //! - whether the region participates in a call-graph cycle (Tarjan SCC) and therefore
 //!   needs a host stack depth check;
 //! - whether the region is a small acyclic leaf eligible for LLVM inlining.
@@ -14,7 +14,7 @@ use super::{
     analysis::{self, RegionLocals},
 };
 use crate::lift::{CompiledRegion, PLAY_REGION_BLOCK_BITS};
-use alchemii_ppc::{FloatOp, Op, Special, Target, TransferKind};
+use rewiind_ppc::{FloatOp, Op, Special, Target, TransferKind};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FuncSummary {

@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use alchemii_runtime::desktop::ending::DIRECTORY_ENV;
-pub const FRAME_ENV: &str = "ALCHEMII_RUNE_WINDOW_FRAME";
+pub use rewiind_runtime::desktop::ending::DIRECTORY_ENV;
+pub const FRAME_ENV: &str = "REWIIND_RUNE_WINDOW_FRAME";
 /// Beside a picture that does not fill its window.
 pub(crate) const BACKDROP: rune::Color = rune::Color::BLACK;
 
@@ -171,7 +171,7 @@ impl Handoff {
     /// The game was refused memory while this menu still had its window.
     pub fn starved(&self) -> bool {
         self.0
-            .join(alchemii_runtime::desktop::ending::STARVED)
+            .join(rewiind_runtime::desktop::ending::STARVED)
             .is_file()
     }
 
@@ -229,7 +229,7 @@ impl Handoff {
             "menu-presented",
             "switching",
             "trouble",
-            alchemii_runtime::desktop::ending::STARVED,
+            rewiind_runtime::desktop::ending::STARVED,
             "main-screen",
             "main-screen.tmp",
             "disc",
@@ -250,5 +250,5 @@ impl Handoff {
 }
 
 pub(crate) fn log(event: &str, frame: Option<WindowFrame>) {
-    alchemii_runtime::desktop::trace_handoff(format_args!("{event}: {frame:?}"));
+    rewiind_runtime::desktop::trace_handoff(format_args!("{event}: {frame:?}"));
 }

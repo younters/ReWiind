@@ -1,6 +1,6 @@
-use alchemii_gfx::{Aspect, Backend, Format, List, Read, ReadSlot, ReadState, Rect, Roles};
-use alchemii_gx::State;
-use alchemii_render::{CopyPixels, Frame, HEIGHT, WIDTH};
+use rewiind_gfx::{Aspect, Backend, Format, List, Read, ReadSlot, ReadState, Rect, Roles};
+use rewiind_gx::State;
+use rewiind_render::{CopyPixels, Frame, HEIGHT, WIDTH};
 
 use crate::{Picture, blit::quantize, owned::GpuTexture};
 
@@ -97,7 +97,7 @@ fn stride<B: Backend>(texture: &GpuTexture<B>) -> u32 {
 }
 
 /// Submits the reads recorded into `list`, at once.
-fn submit_reads<B: Backend>(gfx: &B, list: &List) -> alchemii_gfx::Serial {
+fn submit_reads<B: Backend>(gfx: &B, list: &List) -> rewiind_gfx::Serial {
     gfx.submit(list)
 }
 
@@ -242,7 +242,7 @@ impl<B: Backend> CopyRead<B> {
     }
 }
 
-fn begin_capture<B: Backend>(texture: &GpuTexture<B>) -> (alchemii_gfx::Serial, Transfer<B>) {
+fn begin_capture<B: Backend>(texture: &GpuTexture<B>) -> (rewiind_gfx::Serial, Transfer<B>) {
     let mut list = List::new();
     let transfer = Transfer::encode(&mut list, texture, Aspect::All);
     (submit_reads(texture.backend(), &list), transfer)
@@ -468,7 +468,7 @@ pub(crate) fn finish_without_pixels<B: Backend>(
 #[derive(Default)]
 pub(crate) struct FieldLag {
     /// The serial of the previous field's end.
-    previous: Option<alchemii_gfx::Serial>,
+    previous: Option<rewiind_gfx::Serial>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -478,7 +478,7 @@ impl FieldLag {
     /// marks the field's end without another submission.
     pub(crate) fn finish<B: Backend>(
         &mut self,
-        submitted: Option<alchemii_gfx::Serial>,
+        submitted: Option<rewiind_gfx::Serial>,
         picture: Picture<B>,
         waits: &mut crate::FieldWaits,
     ) -> Frame {
@@ -509,7 +509,7 @@ impl FieldLag {
         }
     }
 
-    fn wait<B: Backend>(gfx: &B, serial: alchemii_gfx::Serial, waits: &mut crate::FieldWaits) {
+    fn wait<B: Backend>(gfx: &B, serial: rewiind_gfx::Serial, waits: &mut crate::FieldWaits) {
         if gfx.completed() < serial {
             waits.blocked += 1;
             gfx.wait(serial);
@@ -554,7 +554,7 @@ fn decode<B: Backend>(picture: Picture<B>, transfer: &Transfer<B>) -> Frame {
 #[cfg(target_arch = "wasm32")]
 async fn pop_error_scope<B: Backend>(gfx: &B) -> Option<String> {
     use std::{cell::RefCell, rc::Rc};
-    let state: Rc<RefCell<(Option<alchemii_gfx::Settlement>, Option<std::task::Waker>)>> =
+    let state: Rc<RefCell<(Option<rewiind_gfx::Settlement>, Option<std::task::Waker>)>> =
         Rc::default();
     let settled = Rc::clone(&state);
     gfx.pop_error_scope(Box::new(move |settlement| {
@@ -578,7 +578,7 @@ async fn pop_error_scope<B: Backend>(gfx: &B) -> Option<String> {
         }
     })
     .await;
-    (settlement.status != alchemii_gfx::Status::Ok).then_some(settlement.message)
+    (settlement.status != rewiind_gfx::Status::Ok).then_some(settlement.message)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -591,7 +591,7 @@ async fn checked_readback<B: Backend, T>(
     // Dropping the group destroys all its transfers, including valid ones.
     let mut retry = false;
     loop {
-        gfx.push_error_scope(alchemii_gfx::ErrorFilter::OutOfMemory);
+        gfx.push_error_scope(rewiind_gfx::ErrorFilter::OutOfMemory);
         let transfers = allocate(retry);
         let Some(error) = pop_error_scope(gfx).await else {
             return Ok(transfers);
@@ -678,13 +678,13 @@ impl<B: Backend> CopyRead<B> {
         gfx: &B,
         copies: impl Iterator<
             Item = (
-                alchemii_render::Range,
+                rewiind_render::Range,
                 &'a crate::owned::OwnedTexture<B>,
                 [u32; 2],
             ),
         >,
         scale: u32,
-    ) -> Result<Vec<(alchemii_render::Range, Self)>, String>
+    ) -> Result<Vec<(rewiind_render::Range, Self)>, String>
     where
         B: 'a,
     {

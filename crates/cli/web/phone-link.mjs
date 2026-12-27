@@ -1,7 +1,7 @@
 // Phone remote protocol (spec 06b), shared by the game page and the phone controller page.
 //
 // Setup messages (join, offer, answer, ICE candidates) travel through a signalling mailbox:
-// `alchemii serve --phone` locally, or a hosted service when deployed. Input then travels
+// `rewiind serve --phone` locally, or a hosted service when deployed. Input then travels
 // directly from the phone to the game page over an unordered WebRTC data channel that never
 // retransmits, so one lost packet never holds up the next. Each state packet carries the whole
 // controller state; the next packet repairs a lost one.
@@ -95,7 +95,7 @@ export function fromBase64(text) {
 
 // A mailbox client: `send` posts one JSON message and `receive` long-polls for the next batch.
 export function mailbox(base, headers) {
-    const common = { "Alchemii-Phone": "1", ...headers };
+    const common = { "ReWiind-Phone": "1", ...headers };
     return {
         async send(message) {
             const response = await fetch(base + "send", {

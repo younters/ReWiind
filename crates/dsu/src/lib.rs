@@ -2,7 +2,7 @@
 //! GameCube/Wii Remote input mapping (spec 06c).
 //!
 //! No UI code and no wasm dependency. Both the native desktop runtime and the loopback
-//! `alchemii serve` web relay use this crate. `scan` finds phones on the local network.
+//! `rewiind serve` web relay use this crate. `scan` finds phones on the local network.
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 

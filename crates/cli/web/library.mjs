@@ -3,9 +3,9 @@
 // IndexedDB where the browser has no OPFS, under the site title it matches. A title page
 // finds its disc here when the server serves none. The list itself lives in localStorage.
 
-const directory = "alchemii-games";
-const listKey = "alchemii-added";
-const database = "alchemii-games";
+const directory = "rewiind-games";
+const listKey = "rewiind-added";
+const database = "rewiind-games";
 const decoder = new TextDecoder();
 
 function stored(key) {
@@ -138,7 +138,7 @@ export async function addGame(file, titles, base) {
     };
     if (title) {
         entry.where = await keep(id, file);
-        if (header.name && !stored("alchemii-disc-name:" + title.key)) store("alchemii-disc-name:" + title.key, header.name);
+        if (header.name && !stored("rewiind-disc-name:" + title.key)) store("rewiind-disc-name:" + title.key, header.name);
     }
     saveList([...addedGames().filter(other => other.id !== id), entry]);
     return entry;

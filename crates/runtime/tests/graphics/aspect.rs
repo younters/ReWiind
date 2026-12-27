@@ -1,5 +1,5 @@
 use super::*;
-use alchemii_runtime::{
+use rewiind_runtime::{
     AudioBlock, Controller, Frame,
     hw::{DSP, SI, VI},
 };
@@ -143,9 +143,9 @@ pub(super) fn run(
     m.attach_gamecube(HardwareConfig::default(), Vec::new(), None, host.clone());
     if let Some(widescreen) = wii_preference {
         m.initialize_wii_services(
-            alchemii_runtime::wii::DiscInfo::extracted([0; 32], 0, 58),
+            rewiind_runtime::wii::DiscInfo::extracted([0; 32], 0, 58),
             &Default::default(),
-            &alchemii_wii::ConsoleSettings {
+            &rewiind_wii::ConsoleSettings {
                 widescreen,
                 ..Default::default()
             },

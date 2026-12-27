@@ -5,10 +5,10 @@ mod eligibility;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range as PixelRange;
 
-use alchemii_gfx::{Backend, CompareFunction};
-use alchemii_gx::State;
-use alchemii_render::{Clear, Copy, Draw, HEIGHT, Present, Range, Rect, WIDTH, WindowAspect};
-use alchemii_transform::HorizontalMapping;
+use rewiind_gfx::{Backend, CompareFunction};
+use rewiind_gx::State;
+use rewiind_render::{Clear, Copy, Draw, HEIGHT, Present, Range, Rect, WIDTH, WindowAspect};
+use rewiind_transform::HorizontalMapping;
 
 use crate::{
     ImageConfig, Options, Renderer, ReplacementViews,
@@ -139,7 +139,7 @@ impl<B: Backend> Widescreen<B> {
         self.eligibility.reset();
         self.copies.clear();
         for image in self.image.iter_mut().chain(&mut self.single_sample) {
-            image.push(alchemii_render::Command::Reset);
+            image.push(rewiind_render::Command::Reset);
         }
     }
 

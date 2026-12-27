@@ -1,9 +1,9 @@
 use super::indirect::{Indirect, Lookup, signed24};
 use super::sampler::Sampler;
 use super::{Format, HEIGHT, Memory, Pixel, Renderer, WIDTH, Z24};
-use alchemii_gx::{Primitive, State, Vertex};
-use alchemii_pixel::{Combiner, Fog, Registers, alpha_test, output};
-use alchemii_transform::{Point, Shape, transform};
+use rewiind_gx::{Primitive, State, Vertex};
+use rewiind_pixel::{Combiner, Fog, Registers, alpha_test, output};
+use rewiind_transform::{Point, Shape, transform};
 
 const SUBPIXELS: i64 = 16;
 

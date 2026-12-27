@@ -513,7 +513,7 @@ pub fn parse_host_port(text: &str) -> Result<(String, u16), &'static str> {
 }
 
 /// Whether `ip` is loopback or on the local network (private, link-local, CGNAT, or IPv6 ULA).
-/// Matches Alchemii's local-network check in spec 06b §5.3 and spec 06c §3.
+/// Matches ReWiind's local-network check in spec 06b §5.3 and spec 06c §3.
 pub fn is_local_or_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {

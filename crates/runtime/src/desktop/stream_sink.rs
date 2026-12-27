@@ -7,7 +7,7 @@ use super::worker_graphics::{
     CAPTURE, COMMANDS, CONFIGURE, COPY, FIELD, PEEK, RESET, WINDOW_FIELD,
 };
 use crate::rendering::{Command, Range, Sink, WindowField, stream::Reader};
-use alchemii_gx::State;
+use rewiind_gx::State;
 use std::io::Cursor;
 
 /// Render packets in, replies out: what a host does with `render_submit`.
@@ -79,7 +79,7 @@ impl<S: Sink> PacketSink for StreamSink<S> {
                 }
                 // The reply depends on the pixel format alone (BP 0x43, as the browser's
                 // `EfbSnapshot::read_format`).
-                let mut state = alchemii_gx::Decoder::new().state().clone();
+                let mut state = rewiind_gx::Decoder::new().state().clone();
                 let bp_start = State::REGISTER_SNAPSHOT_WORDS - 257;
                 state.apply_register_changes_mut(&[(bp_start + 0x43, format & 7)]);
                 let value = self.sink.read_efb(&state, &pe, address);

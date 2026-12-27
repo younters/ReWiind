@@ -28,24 +28,24 @@ pub enum Accent {
 
 type Key = &'static str;
 const APPEARANCE: Key = if cfg!(target_arch = "wasm32") {
-    "alchemii-rune-appearance"
+    "rewiind-rune-appearance"
 } else {
     "rune_appearance"
 };
 const ACCENT: Key = if cfg!(target_arch = "wasm32") {
-    "alchemii-rune-color"
+    "rewiind-rune-color"
 } else {
     "rune_color"
 };
 /// The one choice from before appearance and colour were separate. Games built then still read
 /// it, so every change also writes the nearest name they know.
 const THEME: Key = if cfg!(target_arch = "wasm32") {
-    "alchemii-rune-theme"
+    "rewiind-rune-theme"
 } else {
     "rune_theme"
 };
 const REDUCE: Key = if cfg!(target_arch = "wasm32") {
-    "alchemii-rune-reduce-motion"
+    "rewiind-rune-reduce-motion"
 } else {
     "rune_reduce_motion"
 };
@@ -224,7 +224,7 @@ mod tests {
 
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
 pub(crate) mod storage {
-    use alchemii_runtime::desktop::{save_user_setting, user_setting};
+    use rewiind_runtime::desktop::{save_user_setting, user_setting};
 
     pub fn read(key: super::Key) -> Option<String> {
         Some(user_setting(key).ok()??.as_str()?.to_owned())

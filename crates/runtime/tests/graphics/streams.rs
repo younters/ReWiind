@@ -1,6 +1,6 @@
 //! Records the graphics worker packets of the synthetic programs for the pixel comparison
 //! harness (docs/zig-webgpu.md, scripts/zig-gpu-compare.mjs). Runs only when
-//! ALCHEMII_RECORD_STREAMS names an output directory; a relative one is taken from the
+//! REWIIND_RECORD_STREAMS names an output directory; a relative one is taken from the
 //! workspace root. Each file is a list of packets: kind and length (u32 little endian), the
 //! bytes, zeros to a multiple of 8.
 //!
@@ -13,8 +13,8 @@
 
 use super::*;
 use super::{aspect, guest};
-use alchemii_gx::{Primitive, State as GxState, VertexBatch};
-use alchemii_runtime::{
+use rewiind_gx::{Primitive, State as GxState, VertexBatch};
+use rewiind_runtime::{
     Frame, RenderMode,
     desktop::{
         FastMode,
@@ -72,7 +72,7 @@ impl Settings {
 
 /// A two-level design over the five settings: every value of each appears four times.
 fn settings() -> Vec<Settings> {
-    let all = std::env::var_os("ALCHEMII_RECORD_ALL").is_some();
+    let all = std::env::var_os("REWIIND_RECORD_ALL").is_some();
     (0..if all { 32 } else { 8 })
         .map(|i: u32| {
             let [a, b, c] = [i & 1, i >> 1 & 1, i >> 2 & 1];
@@ -444,14 +444,14 @@ fn guest_machine() -> Machine {
     let program: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
     m.write_physical(0x3100, &program).unwrap();
     m.map_boot_memory();
-    m.cpu.msr = alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR;
+    m.cpu.msr = rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR;
     m.cpu.pc = 0x8000_3100;
     m.force_fallback(true);
     m
 }
 
 fn physical(m: &mut Machine) {
-    m.cpu.msr &= !(alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR);
+    m.cpu.msr &= !(rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR);
     m.cpu.pc &= 0x1fff_ffff;
 }
 
@@ -744,7 +744,7 @@ fn copy_boundary(run: &Run, consumer: usize) {
         m.write_physical(TILE, &[0x80; 32]).unwrap();
     } else if one_left || identical {
         let count = if one_left { 31 } else { 32 };
-        m.cpu.msr = alchemii_runtime::ppc::MSR_DR;
+        m.cpu.msr = rewiind_runtime::ppc::MSR_DR;
         for (i, &byte) in copy_bytes[..count].iter().enumerate() {
             let alias = if i % 2 == 0 { 0x8000_0000 } else { 0xc000_0000 };
             put(&mut m, alias + TILE + i as u32, 1, byte.into());
@@ -806,7 +806,7 @@ fn fixture(run: &Run, mode: RenderMode, body: fn()) {
 
 #[test]
 fn record_graphics_worker_streams() {
-    let Some(directory) = std::env::var_os("ALCHEMII_RECORD_STREAMS") else {
+    let Some(directory) = std::env::var_os("REWIIND_RECORD_STREAMS") else {
         return;
     };
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))

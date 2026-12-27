@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn a_backup_gives_the_files_of_its_newest_whole_superblock() {
-        let folder = std::env::temp_dir().join(format!("alchemii-flash-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rewiind-flash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("nand.bin");

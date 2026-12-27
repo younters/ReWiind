@@ -3,7 +3,7 @@
 use super::registers::{float_read_mask, float_writes_fpr};
 use super::uses_block_body;
 use crate::lift::{Instruction, RegionBlock};
-use alchemii_ppc::{Float, FloatOp, Op, Precision, TransferKind};
+use rewiind_ppc::{Float, FloatOp, Op, Precision, TransferKind};
 
 /// Operand registers that must hold proven singles for binary32 arithmetic (spec 05 §10.3).
 /// For `ps_sum0`/`ps_sum1`, only `a` and `b` participate in the sum; `c` is copied raw.
@@ -305,7 +305,7 @@ mod tests {
                     .iter()
                     .map(|&word| Instruction {
                         word,
-                        op: alchemii_ppc::lower(word),
+                        op: rewiind_ppc::lower(word),
                     })
                     .collect(),
                 fast: true,

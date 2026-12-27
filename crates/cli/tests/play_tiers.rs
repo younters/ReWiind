@@ -151,9 +151,9 @@ fn crossing_guest() -> Guest {
     Guest { code, park, hot }
 }
 
-/// `alchemii build` with `args`; the build directory and the build's log.
+/// `rewiind build` with `args`; the build directory and the build's log.
 fn build(disc: &Path, out: &Path, args: &[&str]) -> (PathBuf, String) {
-    let output = common::alchemii()
+    let output = common::rewiind()
         .arg("build")
         .arg(disc)
         .arg("--out")
@@ -181,7 +181,7 @@ fn run(dir: &Path, disc: &Path, extra: &[&str]) -> (Value, Vec<String>) {
 /// `run` with a cycle limit.
 fn run_for(dir: &Path, disc: &Path, cycles: u64, extra: &[&str]) -> (Value, Vec<String>) {
     let report = dir.join("report.json");
-    let output = Command::new(dir.join("alchemii-game"))
+    let output = Command::new(dir.join("rewiind-game"))
         .current_dir(dir)
         .arg(disc)
         .args(["--headless", "--max-cycles"])
@@ -324,8 +324,8 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
     let root = temp.path();
     let disc = root.join("crossing.iso");
     fs::write(&disc, fixture(root, &guest.code, &[]).iso).unwrap();
-    let alchemii = || {
-        let mut command = common::alchemii();
+    let rewiind = || {
+        let mut command = common::rewiind();
         command.arg("build").arg(&disc);
         command.arg("--storage").arg(root.join("library"));
         command
@@ -335,7 +335,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
     {
         let policy = "profile";
         let out = root.join(format!("none-{policy}"));
-        let output = alchemii()
+        let output = rewiind()
             .arg("--out")
             .arg(&out)
             .args(["--play", "--play-tiers", policy])
@@ -349,7 +349,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         );
     }
     // `--play-tiers` needs `--play`, and a missing profile file is an error.
-    let output = alchemii()
+    let output = rewiind()
         .arg("--out")
         .arg(root.join("no-v2"))
         .args(["--play-tiers", "compact"])
@@ -357,7 +357,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--play-tiers needs --play"));
-    let output = alchemii()
+    let output = rewiind()
         .arg("--out")
         .arg(root.join("missing"))
         .args(["--play", "--play-tiers", "compact", "--play-profile"])
@@ -391,7 +391,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         list.push(entry);
     }
     fs::write(&recorded, serde_json::to_vec(&list).unwrap()).unwrap();
-    let output = alchemii()
+    let output = rewiind()
         .arg("--out")
         .arg(root.join("plain"))
         .args(["--play", "--play-tiers", "profile"])
@@ -458,13 +458,13 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         })
         .collect();
     for (target, cuts_alike) in [
-        ("alchemii-unknown-unknown", true),
-        ("wasm32-alchemii-unknown", false),
+        ("rewiind-unknown-unknown", true),
+        ("wasm32-rewiind-unknown", false),
     ] {
         let out = root.join(target);
         // Our own compiler refuses a target it does not know before the selection.
-        let output = alchemii()
-            .env("ALCHEMII_COMPILER", "llvm")
+        let output = rewiind()
+            .env("REWIIND_COMPILER", "llvm")
             .arg("--out")
             .arg(&out)
             .args(["--play", "--play-tiers", "profile", "--target", target])
@@ -514,7 +514,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         .iter()
         .map(|entry| {
             let mut entry = entry.clone();
-            entry["section_sha256"] = alchemii_runtime::section_sha256(&bytes).into();
+            entry["section_sha256"] = rewiind_runtime::section_sha256(&bytes).into();
             entry
         })
         .collect();
@@ -524,7 +524,7 @@ fn play_tiers_profile_selects_regions_and_stops_without_one() {
         .collect();
     let stale_path = root.join("stale.json");
     fs::write(&stale_path, serde_json::to_vec(&stale).unwrap()).unwrap();
-    let output = alchemii()
+    let output = rewiind()
         .arg("--out")
         .arg(root.join("stale"))
         .args(["--play", "--play-tiers", "profile", "--play-profile"])
@@ -577,7 +577,7 @@ fn section_template(code: &[u32]) -> Value {
     serde_json::json!({
         "module": 0,
         "section": 0,
-        "section_sha256": alchemii_runtime::section_sha256(&bytes),
+        "section_sha256": rewiind_runtime::section_sha256(&bytes),
     })
 }
 
@@ -686,7 +686,7 @@ fn drawing_checksum(y: u8, check_widening: bool) -> u32 {
     if check_widening {
         words.extend([pair, pair]);
         for bits in WIDENING_INPUTS {
-            let wide = alchemii_ppc::widen_single(bits);
+            let wide = rewiind_ppc::widen_single(bits);
             words.extend([bits, bits, (wide >> 32) as u32, wide as u32]);
         }
     }
@@ -701,7 +701,7 @@ fn drawing_checksum(y: u8, check_widening: bool) -> u32 {
 /// loads are folded into LR.
 fn drawing_guest(check_widening: bool, enable_pse: bool) -> (Vec<u32>, Vec<usize>) {
     use guest::*;
-    use alchemii_runtime::hw::{CP, FIFO, PE, PI, VI};
+    use rewiind_runtime::hw::{CP, FIFO, PE, PI, VI};
     const PALETTE: u32 = 0x9800;
     const TEXTURE: u32 = PALETTE + 32;
     let address = |physical: u32| {
@@ -793,7 +793,7 @@ fn drawing_guest(check_widening: bool, enable_pse: bool) -> (Vec<u32>, Vec<usize
         store(&mut code, VI + offset, value, false);
     }
     if enable_pse {
-        load_word(&mut code, 9, alchemii_ppc::HID2_PSE);
+        load_word(&mut code, 9, rewiind_ppc::HID2_PSE);
         code.push(mtspr(9, 920));
     }
     calls.push((code.len(), "loads"));
@@ -900,7 +900,7 @@ fn play_tiers_copies_and_store_hooks_from_cold_code_match_full() {
     // runs it.
     let gpu = {
         let (_, full) = &builds[1];
-        let output = Command::new(full.join("alchemii-game"))
+        let output = Command::new(full.join("rewiind-game"))
             .current_dir(full)
             .arg(&disc)
             .args(["--headless", "--renderer", "gpu", "--frames", "1"])
@@ -915,7 +915,7 @@ fn play_tiers_copies_and_store_hooks_from_cold_code_match_full() {
         output.status.success()
     };
     let observe = |dir: &Path, play: bool, renderer: &str, exact_copies: bool| {
-        let mut command = Command::new(dir.join("alchemii-game"));
+        let mut command = Command::new(dir.join("rewiind-game"));
         command
             .current_dir(dir)
             .arg(&disc)
@@ -993,10 +993,10 @@ fn play_tiers_copies_and_store_hooks_from_cold_code_match_full() {
 /// Spec 05c §8 items 4 and 5 on the GPU renderer through the web page: the drawing guest
 /// built for the web under each policy and captured in a WebGPU browser. Play tiers
 /// must agree on the pending bytes. After the store, every tier must match Exact.
-/// Set ALCHEMII_CHROME (and ALCHEMII_CHROME_FLAGS, ALCHEMII_CHROME_HEADED as the
-/// host needs); ALCHEMII_WEB_FIXTURE keeps the builds and captures.
+/// Set REWIIND_CHROME (and REWIIND_CHROME_FLAGS, REWIIND_CHROME_HEADED as the
+/// host needs); REWIIND_WEB_FIXTURE keeps the builds and captures.
 #[test]
-#[ignore = "requires offline wasm32 tooling, Node and a WebGPU Chrome (ALCHEMII_CHROME)"]
+#[ignore = "requires offline wasm32 tooling, Node and a WebGPU Chrome (REWIIND_CHROME)"]
 fn play_tiers_web_gpu_copies_and_store_hooks_match_full() {
     for enable_pse in [false, true] {
         check_web_gpu_copies(enable_pse);
@@ -1008,11 +1008,11 @@ fn check_web_gpu_copies(enable_pse: bool) {
     use std::process::Stdio;
 
     assert!(
-        std::env::var_os("ALCHEMII_CHROME").is_some(),
-        "set ALCHEMII_CHROME to a Chrome with WebGPU"
+        std::env::var_os("REWIIND_CHROME").is_some(),
+        "set REWIIND_CHROME to a Chrome with WebGPU"
     );
     let temp = Scratch::new();
-    let root = std::env::var_os("ALCHEMII_WEB_FIXTURE")
+    let root = std::env::var_os("REWIIND_WEB_FIXTURE")
         .map(PathBuf::from)
         .unwrap_or_else(|| temp.path().join("web"))
         .join(if enable_pse { "pse-on" } else { "pse-off" });
@@ -1035,7 +1035,7 @@ fn check_web_gpu_copies(enable_pse: bool) {
     }
     let attempt = |name: &str, dir: &Path| -> (Output, PathBuf) {
         let log = root.join(format!("serve-{name}.log"));
-        let mut server = common::alchemii()
+        let mut server = common::rewiind()
             .arg("serve")
             .arg(dir)
             .args(["--port", "0", "--storage"])
@@ -1412,7 +1412,7 @@ fn play_tiers_events_in_cold_code_keep_the_full_builds_cycles() {
     fs::write(&disc, fixture(root, &code, &[]).iso).unwrap();
     let builds = policy_builds(root, &disc, &[], &code, &[0]);
     let stopped = |dir: &Path, play: bool| -> String {
-        let output = Command::new(dir.join("alchemii-game"))
+        let output = Command::new(dir.join("rewiind-game"))
             .current_dir(dir)
             .arg(&disc)
             .args(["--headless", "--guest-result", "--max-cycles", "2000000"])
@@ -1659,7 +1659,7 @@ fn play_tiers_site_builds_name_titles_built_without_tiers() {
         .iter()
         .flat_map(|word| word.to_be_bytes())
         .collect();
-    let sha256 = alchemii_runtime::section_sha256(&section);
+    let sha256 = rewiind_runtime::section_sha256(&section);
     let named = root.join("named.json");
     profile(
         &named,
@@ -1672,14 +1672,14 @@ fn play_tiers_site_builds_name_titles_built_without_tiers() {
         disc[..6].copy_from_slice(code);
         let image = root.join(format!("{}.iso", std::str::from_utf8(code).unwrap()));
         fs::write(&image, &disc).unwrap();
-        let mut command = common::alchemii();
+        let mut command = common::rewiind();
         command
             .arg("build")
             .arg(&image)
             .args(["--target", "web", "--site"])
             .arg(&site)
             // The Rune shell bundle is its own build (web.rs, build_shell).
-            .env("ALCHEMII_WEB_SHELL", "off")
+            .env("REWIIND_WEB_SHELL", "off")
             .arg("--storage")
             .arg(root.join("library"))
             .arg("--play");
@@ -1772,7 +1772,7 @@ fn play_tiers_web_default_is_full_without_a_given_profile() {
     let hot_profile = hot_profile.to_str().unwrap();
     let notice = "so this build is full";
     let notices = |log: &str| log.matches(notice).count();
-    let module = |dir: &Path| fs::read(dir.join("alchemii-game.wasm")).unwrap();
+    let module = |dir: &Path| fs::read(dir.join("rewiind-game.wasm")).unwrap();
 
     let (none, log) = build(
         &disc,
@@ -1791,7 +1791,7 @@ fn play_tiers_web_default_is_full_without_a_given_profile() {
         "no profile: not the full module"
     );
     // A list in the web build's own cache does not change that.
-    let cache = root.join("web-none/.alchemii-web-cache/.cache");
+    let cache = root.join("web-none/.rewiind-web-cache/.cache");
     fs::copy(hot_profile, cache.join("sampled-offsets.json")).unwrap();
     let (listed, log) = build(
         &disc,

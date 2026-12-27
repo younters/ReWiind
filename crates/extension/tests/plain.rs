@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_extension::{Block, ClassicButtons, Input, KeySource, Kind, Port, Tables};
+use rewiind_extension::{Block, ClassicButtons, Input, KeySource, Kind, Port, Tables};
 
 fn no_keys() -> KeySource<'static> {
     &|_| None

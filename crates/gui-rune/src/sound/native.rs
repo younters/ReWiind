@@ -2,8 +2,8 @@
 //! opening a device nor rendering ever holds up the window.
 
 use super::{Message, Place, Sink};
-use alchemii_runtime::desktop::ui_audio;
-use alchemii_ui_sound::{Command, Desk, Levels, Mixer, Request};
+use rewiind_runtime::desktop::ui_audio;
+use rewiind_ui_sound::{Command, Desk, Levels, Mixer, Request};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -209,7 +209,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_ui_sound::Cue;
+    use rewiind_ui_sound::Cue;
 
     /// Over a game: nothing runs until the HOME screen sounds; then the worker mixes into the
     /// game's output and lets go afterwards. Only the overlay is used, so no device opens.

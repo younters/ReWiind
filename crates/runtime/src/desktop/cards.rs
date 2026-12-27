@@ -1,5 +1,5 @@
 use super::{Arguments, save_writer, session::SessionMachine};
-use alchemii_card::{Diverged, Merged, Slot, flash_identifier, format, megabits};
+use rewiind_card::{Diverged, Merged, Slot, flash_identifier, format, megabits};
 use std::{
     ffi::OsStr,
     fs, io,

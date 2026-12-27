@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     AudioBlock, Config, HardwareConfig, Host, INTERFACE_VERSION, Machine, NullBus, Profile, Region,
     RuntimeTable, Stop,
     hw::{AI, DSP, PI},
@@ -1241,18 +1241,18 @@ fn check_ax_return(
 // The test program is supplied by the owner from the SHA-identified local discs.
 // The test writes its own voice blocks, ARAM samples, lists and return buffers.
 #[test]
-#[ignore = "requires ALCHEMII_EARLY_AX and ALCHEMII_LATER_AX paths to local uploads"]
+#[ignore = "requires REWIIND_EARLY_AX and REWIIND_LATER_AX paths to local uploads"]
 fn ax_reference_rom_list_fixtures() {
     for (variable, digest, list_bytes, ramp, constant) in [
         (
-            "ALCHEMII_EARLY_AX",
+            "REWIIND_EARLY_AX",
             "be04d4ee80c858c79a5a140379095f13e86ae3a3a575a0a08683b1dcda4d1c77",
             0x180,
             0x0008,
             0x0000,
         ),
         (
-            "ALCHEMII_LATER_AX",
+            "REWIIND_LATER_AX",
             "ccfb81d9afa40688deff1a70e5da4bba1038a23713b4813a22ad900689a79e22",
             0x040,
             0x000b,
@@ -1922,7 +1922,7 @@ fn dsp_recurrence_cannot_skip_a_register_write_that_changes_accelerator_state() 
 #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
 #[test]
 fn fast_dsp_shortens_quanta_during_serial_mailbox_traffic() {
-    use alchemii_runtime::desktop::{attach_fast_dsp, finish_fast_dsp};
+    use rewiind_runtime::desktop::{attach_fast_dsp, finish_fast_dsp};
 
     const NOMINAL: u64 = 498;
     const SHORT: u64 = 96;
@@ -2014,8 +2014,8 @@ fn changing_dsp_state_is_never_skipped() {
 #[test]
 #[ignore = "local early AX upload; full-state and late delay comparison"]
 fn qualify_relaxed_ax_handoff() {
-    let dir = std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_HANDOFF_DIR").unwrap());
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("REWIIND_AX_HANDOFF_DIR").unwrap());
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = upload
         .as_chunks::<2>()
         .0
@@ -2270,7 +2270,7 @@ fn start_qualified_ax_list(m: &mut Machine, words: &[u16]) {
 #[test]
 #[ignore = "requires the locally identified early AX program"]
 fn early_ax_unsupported_shapes_and_reset_handoff() {
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = upload
         .as_chunks::<2>()
         .0
@@ -2359,7 +2359,7 @@ fn early_ax_unsupported_shapes_and_reset_handoff() {
             let _ = half(&mut m, 0);
             if case == "overlap" {
                 let capture =
-                    std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_HANDOFF_DIR").unwrap());
+                    std::path::PathBuf::from(std::env::var_os("REWIIND_AX_HANDOFF_DIR").unwrap());
                 for (label, addr, size) in [
                     ("voice-a", 0xa100, 192),
                     ("voice-b", 0xa300, 192),
@@ -2435,8 +2435,8 @@ fn early_ax_unsupported_shapes_and_reset_handoff() {
 #[test]
 #[ignore = "measures the locally identified early AX program"]
 fn measure_early_ax_command_07() {
-    let out = std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_CMD07_DIR").unwrap());
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("REWIIND_AX_CMD07_DIR").unwrap());
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = upload
         .as_chunks::<2>()
         .0
@@ -2484,9 +2484,9 @@ fn measure_early_ax_command_07() {
 #[test]
 #[ignore = "measures Melee operands using the local early AX program"]
 fn measure_melee_delay_operands() {
-    let out = std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_MELEE_DIR").unwrap());
-    let source_control = std::env::var_os("ALCHEMII_AX_SOURCE_CONTROL").is_some();
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("REWIIND_AX_MELEE_DIR").unwrap());
+    let source_control = std::env::var_os("REWIIND_AX_SOURCE_CONTROL").is_some();
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = upload
         .as_chunks::<2>()
         .0
@@ -2646,8 +2646,8 @@ fn measure_melee_stopped_delay_scratch() {
     const STOPPED: u16 = 0xa280;
     const HISTORY: u32 = 0x20040;
     const STOPPED_HISTORY: u32 = 0x20340;
-    let out = std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_MELEE_DIR").unwrap());
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("REWIIND_AX_MELEE_DIR").unwrap());
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words = upload
         .as_chunks::<2>()
         .0
@@ -2779,8 +2779,8 @@ fn measure_melee_stopped_delay_scratch() {
 #[test]
 #[ignore = "measures scratch before the first active voice in the local early AX program"]
 fn measure_melee_stopped_before_first_active() {
-    let out = std::path::PathBuf::from(std::env::var_os("ALCHEMII_AX_MELEE_DIR").unwrap());
-    let upload = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("REWIIND_AX_MELEE_DIR").unwrap());
+    let upload = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words = upload
         .as_chunks::<2>()
         .0
@@ -2853,7 +2853,7 @@ fn measure_melee_stopped_before_first_active() {
 #[ignore = "uses the locally identified early AX program for Melee handoff"]
 fn melee_delay_state_survives_checkpoint_and_task_switch() {
     use sha2::{Digest, Sha256};
-    let image = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let image = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = image
         .as_chunks::<2>()
         .0
@@ -3048,7 +3048,7 @@ fn covered_ax_lists_preserve_live_ai_reloads() {
     use sha2::{Digest, Sha256};
     const T: u32 = 0x14000;
     const INITIAL: u32 = 0x30000;
-    let image = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let image = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words = image
         .as_chunks::<2>()
         .0
@@ -3190,7 +3190,7 @@ fn covered_ax_lists_preserve_live_ai_reloads() {
 #[test]
 #[ignore = "requires the locally identified early AX program"]
 fn early_ax_mail_intake_matches_exact_for_early_and_late_stores() {
-    let image = std::fs::read(std::env::var_os("ALCHEMII_EARLY_AX").unwrap()).unwrap();
+    let image = std::fs::read(std::env::var_os("REWIIND_EARLY_AX").unwrap()).unwrap();
     let words: Vec<_> = image
         .as_chunks::<2>()
         .0

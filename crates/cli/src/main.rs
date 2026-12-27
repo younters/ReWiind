@@ -27,7 +27,7 @@ mod wasm_host;
 mod web;
 mod web_server;
 
-use alchemii_disc::Disc;
+use rewiind_disc::Disc;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -35,16 +35,16 @@ use std::{
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("alchemii: {error}");
+        eprintln!("rewiind: {error}");
         // For the home screen that started a game; a cause already given stays.
-        alchemii_runtime::desktop::ending::trouble(
-            alchemii_runtime::desktop::ending::Cause::of(&error.to_string()),
+        rewiind_runtime::desktop::ending::trouble(
+            rewiind_runtime::desktop::ending::Cause::of(&error.to_string()),
             &error,
         );
         std::process::exit(1);
     }
     // Closed because the system asked for it.
-    if let Some(status) = alchemii_runtime::desktop::ending::status() {
+    if let Some(status) = rewiind_runtime::desktop::ending::status() {
         std::process::exit(status.into());
     }
 }
@@ -58,7 +58,7 @@ fn import_backup(
     replace: &[String],
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let backup = alchemii_runtime::desktop::console_backup::Backup::open(image, keys)?;
+    let backup = rewiind_runtime::desktop::console_backup::Backup::open(image, keys)?;
     let mut items = std::collections::BTreeSet::new();
     for code in replace {
         let named = backup.named(code);
@@ -89,7 +89,7 @@ fn import_backup(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: alchemii inspect <disc> [--json] | alchemii build <disc|wad> [--target triple|web] [--out dir | --site dir] [--storage dir] [--config file] [--pal | --ntsc] [--cycles n] [--desktop [--wasm]] [--register] [--gpu] [--no-cache] [--no-translate] [--fast-float] [--play [--split] [--compiler alchemii|llvm] [--play-tiers full|profile|compact]] [--play-profile file]... | alchemii run <disc|wad> [--out dir] [--config file] [--pal | --ntsc] [--cycles n] [--desktop] [--gpu] [--no-cache] [--no-translate] [--fast-float] [--play | --fast | --fast=names] [--play-tiers full|profile|compact] [--play-profile file]... [--display-widescreen off|aspect|auto] [--widescreen-hud center|stretch] [--anisotropy level] [--msaa samples] [--display-fit fill|whole] [--display-filter nearest|bilinear|sharp-bilinear|spatial] [--sharpness 0..1] [--texture-pack name|off] [--texture-dump on|off] [--vsync default|on|off] [--frame-pacing default|guest|immediate] | alchemii home [--storage dir] [--config file] [--real-remotes] [--folder dir]... | alchemii library [remove <code>] [--storage dir] | alchemii import-backup <image> [--keys file] [--replace code]... [--storage dir] [--yes] | alchemii remotes [--seconds n] [--trace] | alchemii serve <dir> [--port port] [--storage dir] [--disc path]... [--phone] [--phone-port port] [--phone-address ip] | alchemii replay-render <stream> [--scale 1..4] [--from-cycle cycle] [--measure-anisotropy level] [--measure-msaa samples] | alchemii graphics-worker <dir> [--target-dir dir]";
+    let usage = "usage: rewiind inspect <disc> [--json] | rewiind build <disc|wad> [--target triple|web] [--out dir | --site dir] [--storage dir] [--config file] [--pal | --ntsc] [--cycles n] [--desktop [--wasm]] [--register] [--gpu] [--no-cache] [--no-translate] [--fast-float] [--play [--split] [--compiler rewiind|llvm] [--play-tiers full|profile|compact]] [--play-profile file]... | rewiind run <disc|wad> [--out dir] [--config file] [--pal | --ntsc] [--cycles n] [--desktop] [--gpu] [--no-cache] [--no-translate] [--fast-float] [--play | --fast | --fast=names] [--play-tiers full|profile|compact] [--play-profile file]... [--display-widescreen off|aspect|auto] [--widescreen-hud center|stretch] [--anisotropy level] [--msaa samples] [--display-fit fill|whole] [--display-filter nearest|bilinear|sharp-bilinear|spatial] [--sharpness 0..1] [--texture-pack name|off] [--texture-dump on|off] [--vsync default|on|off] [--frame-pacing default|guest|immediate] | rewiind home [--storage dir] [--config file] [--real-remotes] [--folder dir]... | rewiind library [remove <code>] [--storage dir] | rewiind import-backup <image> [--keys file] [--replace code]... [--storage dir] [--yes] | rewiind remotes [--seconds n] [--trace] | rewiind serve <dir> [--port port] [--storage dir] [--disc path]... [--phone] [--phone-port port] [--phone-address ip] | rewiind replay-render <stream> [--scale 1..4] [--from-cycle cycle] [--measure-anisotropy level] [--measure-msaa samples] | rewiind graphics-worker <dir> [--target-dir dir]";
     let mut args = std::env::args_os().skip(1);
     let command = args.next().ok_or(usage)?;
     if command == "home" {
@@ -109,7 +109,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(usage.into()),
             }
         }
-        let root = root.map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+        let root = root.map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
         #[cfg(feature = "gui")]
         for folder in &folders {
             rune_home::add_folder(&root, folder)?;
@@ -122,7 +122,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .as_deref()
             .map(launcher::read_handover)
             .transpose()?
-            .filter(|title| *title != alchemii_runtime::desktop::HOME_TITLE)
+            .filter(|title| *title != rewiind_runtime::desktop::HOME_TITLE)
             .map(|title| {
                 format!(
                     "Launch requested for {:08x}-{:08x}.",
@@ -144,7 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(usage.into()),
             }
         }
-        let root = root.map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+        let root = root.map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
         return match remove {
             Some(code) => library::remove(&root, code.to_str().ok_or(usage)?),
             None => library::list(&root),
@@ -171,7 +171,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(usage.into()),
             }
         }
-        let root = root.map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+        let root = root.map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
         return import_backup(&image.ok_or(usage)?, keys.as_deref(), &root, &replace, yes);
     }
     #[cfg(feature = "window-shell")]
@@ -188,22 +188,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(usage.into()),
             }
         }
-        return Ok(alchemii_runtime::desktop::watch_remotes(seconds, trace)?);
+        return Ok(rewiind_runtime::desktop::watch_remotes(seconds, trace)?);
     }
     let input = PathBuf::from(args.next().ok_or(usage)?);
     // Not in the usage line: the home menu plays its game libraries this way (spec 01b).
     #[cfg(unix)]
     if command == "play" {
-        let disc = PathBuf::from(args.next().ok_or("usage: alchemii play <library> <disc>")?);
+        let disc = PathBuf::from(args.next().ok_or("usage: rewiind play <library> <disc>")?);
         let options: Vec<_> = args.collect();
         if let Some(warning) = DEBUG_WARNING {
-            eprintln!("alchemii: {warning}");
+            eprintln!("rewiind: {warning}");
         }
         let window = cfg!(feature = "window") && !options.iter().any(|arg| arg == "--headless");
         #[cfg(feature = "gui")]
-        alchemii_gui_rune::install();
-        alchemii_runtime::desktop::ending::report_panics();
-        let status = alchemii_runtime::game_library::play(&input, &disc, options, window)?;
+        rewiind_gui_rune::install();
+        rewiind_runtime::desktop::ending::report_panics();
+        let status = rewiind_runtime::game_library::play(&input, &disc, options, window)?;
         std::process::exit(status.into());
     }
     if command == "serve" {
@@ -282,7 +282,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(usage.into()),
             }
         }
-        alchemii_runtime::desktop::replay_with_presentation(
+        rewiind_runtime::desktop::replay_with_presentation(
             &input, scale, from_cycle, anisotropy, msaa,
         )?;
         return Ok(());
@@ -387,7 +387,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let config_args = config_path
             .iter()
             .flat_map(|path| [OsString::from("--config"), path.as_os_str().to_owned()]);
-        play_codegen = alchemii_runtime::desktop::play_requested(
+        play_codegen = rewiind_runtime::desktop::play_requested(
             config_args.chain(shell_args.iter().cloned()),
         )?;
     }
@@ -443,7 +443,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--wasm builds a desktop game: use it with build --desktop".into());
                 }
                 let root =
-                    storage.map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+                    storage.map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
                 let module = wasm_host::build(&input, &out, &options, &tier_options, policy)?;
                 let host = wasm_host::binary(&root)?;
                 wasm_host::precompile(&host, &module)?;
@@ -487,16 +487,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     launch.arg("--config").arg(path);
                 }
                 let root = launcher::storage_argument(&shell_args)
-                    .map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+                    .map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
                 launcher::run(&root, config_path.as_deref(), launch, &shell_args)?;
             } else {
                 let root =
-                    storage.map_or_else(alchemii_runtime::desktop::default_storage_path, Ok)?;
+                    storage.map_or_else(rewiind_runtime::desktop::default_storage_path, Ok)?;
                 let artifact = if target == "web" {
                     executable.with_file_name(if fast_float && site.is_some() {
                         web::PLAY_MODULE
                     } else {
-                        "alchemii-game.wasm"
+                        "rewiind-game.wasm"
                     })
                 } else {
                     executable.clone()
@@ -512,7 +512,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let listed = register || (window && !explicit_out) || managed || site.is_some();
                 launcher::remember(&root, listed)?;
                 if listed {
-                    let interface = split.then_some(alchemii_runtime::PLAY_INTERFACE_VERSION);
+                    let interface = split.then_some(rewiind_runtime::PLAY_INTERFACE_VERSION);
                     library::register(
                         &root, &input, &artifact, &target, &options, None, interface,
                     )?;
@@ -545,7 +545,7 @@ use home::run as home;
 /// The app's own runtime plays the game libraries (spec 01b), so how it was built decides
 /// their speed.
 const DEBUG_WARNING: Option<&str> = if cfg!(debug_assertions) {
-    Some("This is a debug build of Alchemii, so games will be very slow. Build it with --release.")
+    Some("This is a debug build of ReWiind, so games will be very slow. Build it with --release.")
 } else {
     None
 };

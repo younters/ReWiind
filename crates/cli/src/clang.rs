@@ -13,9 +13,9 @@ use std::{
     },
 };
 
-/// `ALCHEMII_CLANG`, else Homebrew's clang, else the one on the search path.
+/// `REWIIND_CLANG`, else Homebrew's clang, else the one on the search path.
 pub fn path() -> String {
-    env::var("ALCHEMII_CLANG").unwrap_or_else(|_| {
+    env::var("REWIIND_CLANG").unwrap_or_else(|_| {
         [
             "/opt/homebrew/opt/llvm/bin/clang",
             "/usr/local/opt/llvm/bin/clang",
@@ -62,7 +62,7 @@ pub fn files(directory: &Path, extension: &str) -> io::Result<Vec<PathBuf>> {
 
 /// Compiles LLVM modules into `out`, up to `workers` at a time, and returns the objects in
 /// order. `with_token(worker, work)` runs a worker's loop, when it may run at all.
-/// `ALCHEMII_PROGRESS=<file>` (set by the home menu) names a file for "<done> <total>".
+/// `REWIIND_PROGRESS=<file>` (set by the home menu) names a file for "<done> <total>".
 pub fn compile(
     clang: &str,
     target: &str,
@@ -89,7 +89,7 @@ pub fn compile(
         .filter_map(|module| Some(out.join(module.file_name()?).with_extension("o")))
         .collect();
     let next = AtomicUsize::new(0);
-    let progress = env::var_os("ALCHEMII_PROGRESS").map(PathBuf::from);
+    let progress = env::var_os("REWIIND_PROGRESS").map(PathBuf::from);
     let compiled = AtomicUsize::new(0);
     let report = |done: usize| {
         if let Some(path) = &progress {
@@ -133,7 +133,7 @@ pub fn compile(
                     String::from_utf8_lossy(&output.stderr)
                 ),
                 Err(error) => {
-                    format!("cannot run {clang} ({error}); install clang or set ALCHEMII_CLANG")
+                    format!("cannot run {clang} ({error}); install clang or set REWIIND_CLANG")
                 }
             };
             *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);

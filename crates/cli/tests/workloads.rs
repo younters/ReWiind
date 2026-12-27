@@ -135,7 +135,7 @@ fn process_tree_rss(pid: u32) -> u64 {
 
 fn measure_build(root: &Path, disc: &Path, out: &Path) {
     let log = root.join("build-stages.log");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(disc)
         .arg("--out")
@@ -200,7 +200,7 @@ fn stress_and_workload_budgets() {
         fixture.iso.resize(fixture.payload_offset + 32, 0);
         fixture.iso[fixture.payload_offset] = selector;
         fs::write(&disc, &fixture.iso).unwrap();
-        let run = Command::new(output.join("alchemii-game"))
+        let run = Command::new(output.join("rewiind-game"))
             .arg(&disc)
             .arg("--guest-result")
             .output()

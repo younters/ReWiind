@@ -4,7 +4,7 @@ use crate::menu::State;
 use crate::settings::tests::{Files, metal_like, open_with};
 use crate::settings::{Offered, Page};
 use crate::sound::Message;
-use alchemii_ui_sound::{Cue as Sound, Piece, Request};
+use rewiind_ui_sound::{Cue as Sound, Piece, Request};
 use rune::{Key, KeyEvent, Runtime};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -275,7 +275,7 @@ fn the_menu_asks_for_the_right_sounds() {
     );
 }
 
-/// `ALCHEMII_DESIGN=<dir>`: the page at a few window shapes.
+/// `REWIIND_DESIGN=<dir>`: the page at a few window shapes.
 #[test]
 #[ignore]
 fn design_sounds() {

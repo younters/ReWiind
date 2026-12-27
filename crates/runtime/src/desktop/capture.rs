@@ -6,7 +6,7 @@ use super::{
     Arguments, Config, Disc, HardwareConfig, Host, RuntimeTable, Stop, boot_with_settings, complete,
 };
 use crate::{AudioBlock, Controller, Frame};
-use alchemii_wii::{remote, storage::Change};
+use rewiind_wii::{remote, storage::Change};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -770,9 +770,9 @@ pub(super) fn run(
             machine.cpu.pc, machine.time
         );
     };
-    // `ALCHEMII_HEADLESS_PACE=1` runs at the console's speed, to measure power and late fields
+    // `REWIIND_HEADLESS_PACE=1` runs at the console's speed, to measure power and late fields
     // without a window.
-    let mut pace = std::env::var_os("ALCHEMII_HEADLESS_PACE")
+    let mut pace = std::env::var_os("REWIIND_HEADLESS_PACE")
         .is_some_and(|value| value != "0")
         .then(|| (Instant::now(), machine.time));
     let outcome = (|| loop {
@@ -1011,17 +1011,17 @@ pub(super) fn run(
                 .print();
             gpu.submit_statistics().print();
             gpu.statistics.print_draws();
-            let banks = alchemii_gx::BankStatistics::current();
+            let banks = rewiind_gx::BankStatistics::current();
             eprintln!(
                 "gx_bank_copies={} gx_bank_reuses={} gx_bank_recycled={} gx_bank_returned={} gx_bank_released={}",
                 banks.copies, banks.reuses, banks.recycled, banks.returned, banks.released
             );
-            let lists = alchemii_gx::ListStatistics::current();
+            let lists = rewiind_gx::ListStatistics::current();
             eprintln!(
                 "gx_list_found={} gx_list_promoted={} gx_list_inserted={}",
                 lists.found, lists.promoted, lists.inserted
             );
-            let gather = alchemii_gx::GatherStatistics::current();
+            let gather = rewiind_gx::GatherStatistics::current();
             eprintln!(
                 "gx_gather_planned_draws={} gx_gather_unrolled_draws={} gx_gather_planned_vertices={}",
                 gather.planned_draws, gather.unrolled_draws, gather.planned_vertices
@@ -1110,7 +1110,7 @@ pub(super) fn run(
 }
 
 /// Adds this run's entries to a list in the game's local build cache (`.cache` beside the
-/// executable or library), which the next `alchemii build` into the same directory reads: the
+/// executable or library), which the next `rewiind build` into the same directory reads: the
 /// `not_discovered` entries as discovery roots (spec 05 section 3.1 item 4), the sampled
 /// offsets to choose which code to optimise (spec 05 section 6).
 fn learn(name: &str, entries: &[crate::LearnedEntry]) -> Result<(), String> {
@@ -1435,7 +1435,7 @@ mod tests {
 
     #[test]
     fn script_and_arguments_configure_remote_extensions() {
-        use alchemii_wii::remote::ExtensionKind;
+        use rewiind_wii::remote::ExtensionKind;
 
         let script = parse_script(
             "3 remote 2 - - 0 1 0 nunchuk -0.5 1 C Z rates -720 1 10\n5 remote 2 - - nunchuk 0 0 -",
@@ -1825,7 +1825,7 @@ mod tests {
             hw::{SI, VI},
             ppc::{Access, State, Store},
         };
-        use alchemii_real_remote::{
+        use rewiind_real_remote::{
             FakeDevice, IrPoint, RealRemote, framing::Bluetooth, output, test_reports::*,
         };
 

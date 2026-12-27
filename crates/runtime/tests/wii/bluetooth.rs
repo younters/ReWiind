@@ -384,7 +384,7 @@ fn roundtrip(m: &mut Machine) {
 }
 
 fn check_camera_projection(m: &mut Machine, log: &Log, initial: u64) {
-    use alchemii_wii::remote::{Input, Pointer};
+    use rewiind_wii::remote::{Input, Pointer};
 
     let send = |m: &mut Machine, report: &[u8]| acl_write(m, 0x21, &l2cap_frame(0x41, report));
     let read_next = |m: &mut Machine, report: &[u8]| {
@@ -404,7 +404,7 @@ fn check_camera_projection(m: &mut Machine, log: &Log, initial: u64) {
     read_next(m, &data);
 
     open(m, "/shared2/sys/SYSCONF", 1);
-    let config = alchemii_wii::sysconf(&Default::default());
+    let config = rewiind_wii::sysconf(&Default::default());
     let write_setting = |m: &mut Machine, name: &[u8], value| {
         let offset = config
             .windows(name.len())
@@ -456,7 +456,7 @@ fn check_camera_projection(m: &mut Machine, log: &Log, initial: u64) {
 
 #[test]
 fn remote_usb_link_fragmented_hid_and_reconnect_match_in_both_executors() {
-    use alchemii_wii::remote::{Buttons, Input};
+    use rewiind_wii::remote::{Buttons, Input};
 
     let mut logs = Vec::new();
     for fallback in [false, true] {
@@ -632,7 +632,7 @@ fn guest_link_commands(m: &mut Machine) {
 
 #[test]
 fn remote_overlapping_channels_and_rejection_match_in_both_executors() {
-    use alchemii_wii::remote::{Buttons, Input};
+    use rewiind_wii::remote::{Buttons, Input};
 
     for fallback in [false, true] {
         let log = Log::default();
@@ -761,7 +761,7 @@ fn remote_overlapping_channels_and_rejection_match_in_both_executors() {
 
 #[test]
 fn dedicated_radio_orders_sync_and_bulk_without_emulated_completions() {
-    use alchemii_runtime::hw::Radio;
+    use rewiind_runtime::hw::Radio;
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},

@@ -1,5 +1,5 @@
 //! The desktop window's Vulkan surface (stage 6 of docs/rust-no-wgpu.md): the default on
-//! Linux and Windows, and on macOS through MoltenVK with `ALCHEMII_DESKTOP_GFX=vulkan` for
+//! Linux and Windows, and on macOS through MoltenVK with `REWIIND_DESKTOP_GFX=vulkan` for
 //! development (the shipped macOS build draws with Metal).
 //!
 //! Like the Metal surface: the picture is drawn into an offscreen BGRA8 surface texture, and
@@ -8,8 +8,8 @@
 //! presenter thread. The swapchain keeps two frames in flight and the window waits for a free
 //! one instead of dropping fields. The guest's recording thread calls `release_deferred`.
 
-use alchemii_gfx::{Backend, Format, Texture};
-use alchemii_vulkan::{
+use rewiind_gfx::{Backend, Format, Texture};
+use rewiind_vulkan::{
     Device, Options, Vulkan,
     presenter::Presenter,
     raw_window_handle::{RawDisplayHandle, RawWindowHandle},
@@ -30,17 +30,17 @@ pub fn open(display: Option<RawDisplayHandle>) -> Result<Vulkan, String> {
         options.surface_extensions =
             surface::instance_extensions(display).map_err(|e| e.to_string())?;
     }
-    alchemii_vulkan::executor::on_fatal(|error| {
+    rewiind_vulkan::executor::on_fatal(|error| {
         super::ending::trouble(super::ending::Cause::of(&error.to_string()), error);
     });
-    alchemii_vulkan::device::on_refused(|| {
+    rewiind_vulkan::device::on_refused(|| {
         super::ending::starved();
         #[cfg(target_os = "linux")]
         super::disc_cache::give_way();
     });
     // One start without memory for the file named here, to check what the player sees then.
-    if std::env::var_os("ALCHEMII_REFUSE_START").is_some_and(|f| std::fs::remove_file(f).is_ok()) {
-        return Err(format!("Vulkan: {}", alchemii_vulkan::Error::OutOfMemory));
+    if std::env::var_os("REWIIND_REFUSE_START").is_some_and(|f| std::fs::remove_file(f).is_ok()) {
+        return Err(format!("Vulkan: {}", rewiind_vulkan::Error::OutOfMemory));
     }
     let device = Device::new(&options).map_err(|e| format!("Vulkan: {e}"))?;
     Ok(Vulkan::new(Arc::new(device)))
@@ -62,7 +62,7 @@ pub struct Surface {
     vulkan: Vulkan,
     presenter: Presenter,
     size: [u32; 2],
-    /// Frames shown; with `ALCHEMII_VULKAN_MEMORY_LOG` set, device memory is logged every 60.
+    /// Frames shown; with `REWIIND_VULKAN_MEMORY_LOG` set, device memory is logged every 60.
     shown: u64,
     memory_log: bool,
 }
@@ -95,7 +95,7 @@ impl Surface {
             presenter,
             size: [0, 0],
             shown: 0,
-            memory_log: std::env::var_os("ALCHEMII_VULKAN_MEMORY_LOG").is_some(),
+            memory_log: std::env::var_os("REWIIND_VULKAN_MEMORY_LOG").is_some(),
         };
         surface.resize(size);
         Ok(surface)
@@ -168,8 +168,8 @@ pub(super) use window::*;
 
 #[cfg(feature = "window-shell")]
 mod window {
-    use alchemii_gfx::Backend;
-    use alchemii_vulkan::Vulkan;
+    use rewiind_gfx::Backend;
+    use rewiind_vulkan::Vulkan;
     use winit::{
         raw_window_handle::{HasDisplayHandle, HasWindowHandle},
         window::Window,
@@ -195,26 +195,26 @@ mod window {
     }
 
     /// What the GUI may offer on Vulkan: FIFO, and immediate or mailbox without vsync.
-    pub fn vulkan_capabilities(gfx: &Vulkan) -> alchemii_gui::display::Capabilities {
+    pub fn vulkan_capabilities(gfx: &Vulkan) -> rewiind_gui::display::Capabilities {
         let caps = gfx.caps();
-        let policy = alchemii_gui::display::Surface {
+        let policy = rewiind_gui::display::Surface {
             vsync_on: true,
             vsync_off: true,
         };
-        alchemii_gui::display::Capabilities {
-            gpu: Some(alchemii_gui::display::Gpu {
+        rewiind_gui::display::Capabilities {
+            gpu: Some(rewiind_gui::display::Gpu {
                 max_texture_size: caps.max_texture_size,
                 samples: sample_counts(caps.sample_counts),
                 anisotropy: true,
                 surface: policy.clone(),
             }),
             software: policy,
-            upscaler: alchemii_gui::display::Upscaler::Fsr1,
+            upscaler: rewiind_gui::display::Upscaler::Fsr1,
         }
     }
 
     /// The capabilities without a window (the device alone).
-    pub fn probe() -> Result<alchemii_gui::display::Capabilities, String> {
+    pub fn probe() -> Result<rewiind_gui::display::Capabilities, String> {
         Ok(vulkan_capabilities(&open(None)?))
     }
 
@@ -225,10 +225,10 @@ mod window {
             &mut self,
             _: &Vulkan,
             blit: impl FnOnce(
-                alchemii_gfx::Texture,
-                alchemii_gfx::Format,
+                rewiind_gfx::Texture,
+                rewiind_gfx::Format,
                 [u32; 2],
-                Option<alchemii_gfx::Texture>,
+                Option<rewiind_gfx::Texture>,
             ),
         ) -> Result<bool, String> {
             Surface::show(self, blit)

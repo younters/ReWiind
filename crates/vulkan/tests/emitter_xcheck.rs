@@ -1,8 +1,8 @@
 //! Cross-check of the SPIR-V emitter (stage 1, lane A) against this back end: for the 500 random
-//! keys of `alchemii-shader`'s WGSL digest test, every variant module plus the general and
+//! keys of `rewiind-shader`'s WGSL digest test, every variant module plus the general and
 //! utility modules passes `spirv-val --target-env vulkan1.1` and builds a pipeline for each of
 //! its fragment entry points through `create_pipeline` with its real binding list, with zero
-//! validation messages. Runs only when `ALCHEMII_SHADER_XCHECK` names an output directory; it
+//! validation messages. Runs only when `REWIIND_SHADER_XCHECK` names an output directory; it
 //! writes `keys.bin` there (the inputs of every key, for the Zig emitter) and `rust.bin` (every
 //! module, in order, each as a word count and its words) for a byte comparison with Zig.
 #![allow(clippy::unwrap_used)]
@@ -13,16 +13,16 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Backend, Binding, BindingType, CompareFunction, DepthState, Id, PipelineDesc, PipelineKind,
     ShaderCode, VertexAttribute, VertexFormat, VertexLayout,
 };
-use alchemii_shader::{
+use rewiind_shader::{
     EfbOutput, Key, Utility, efb_spirv, enhanced_efb_spirv, general_spirv, spirv,
     trimmed_efb_spirv, utility_spirv,
 };
-use alchemii_vulkan::device::Validation;
-use alchemii_vulkan::{Device, Options, Vulkan};
+use rewiind_vulkan::device::Validation;
+use rewiind_vulkan::{Device, Options, Vulkan};
 
 struct Random(u32);
 
@@ -255,8 +255,8 @@ fn spirv_val(path: &Path) -> Option<String> {
 
 #[test]
 fn emitter_modules_validate_and_build() {
-    let Ok(directory) = std::env::var("ALCHEMII_SHADER_XCHECK") else {
-        eprintln!("skipped: ALCHEMII_SHADER_XCHECK is not set");
+    let Ok(directory) = std::env::var("REWIIND_SHADER_XCHECK") else {
+        eprintln!("skipped: REWIIND_SHADER_XCHECK is not set");
         return;
     };
     let directory = Path::new(&directory);

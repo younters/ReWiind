@@ -3,7 +3,7 @@
 //! plugs an automatic Nunchuk in when the player first uses one.
 
 use super::{dsu::DsuPose, preferences};
-use alchemii_dsu::mapping::{NUNCHUK_C, NUNCHUK_Z};
+use rewiind_dsu::mapping::{NUNCHUK_C, NUNCHUK_Z};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn each_game_keeps_its_own_players() {
-        let dir = std::env::temp_dir().join(format!("alchemii-players-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rewiind-players-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"volume": 0.5}"#).unwrap();

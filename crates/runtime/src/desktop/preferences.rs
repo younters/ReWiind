@@ -2,7 +2,7 @@
 
 use std::{io::ErrorKind, path::Path};
 
-use alchemii_gui::display::{self, Preferences, Values};
+use rewiind_gui::display::{self, Preferences, Values};
 use serde_json::{Value, json};
 
 pub(super) fn read(path: &Path) -> Result<Value, String> {
@@ -170,11 +170,11 @@ pub(super) fn resolve_args(
     args.settings.widescreen_hud = settings.widescreen_hud;
     args.settings.texture_pack = settings.texture_pack;
     args.settings.texture_dump = settings.texture_dump;
-    args.filter = alchemii_render::display::Options {
+    args.filter = rewiind_render::display::Options {
         filter: settings.display_filter,
         sharpness: settings
             .sharpness
-            .map_or(alchemii_render::display::DEFAULT_SHARPNESS, |v| v as f32),
+            .map_or(rewiind_render::display::DEFAULT_SHARPNESS, |v| v as f32),
         fit: settings.display_fit,
     };
     args.presentation.vsync = settings.vsync;
@@ -185,14 +185,14 @@ pub(super) fn resolve_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_gui::display::{Capabilities, Gpu, Source, Surface};
+    use rewiind_gui::display::{Capabilities, Gpu, Source, Surface};
 
     struct Scratch(std::path::PathBuf);
 
     impl Scratch {
         fn new(name: &str) -> Self {
             let root = std::env::temp_dir()
-                .join(format!("alchemii-display-{}-{name}", std::process::id()));
+                .join(format!("rewiind-display-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
@@ -217,7 +217,7 @@ mod tests {
             vsync_off: true,
         };
         Capabilities {
-            upscaler: alchemii_gui::display::Upscaler::Fsr1,
+            upscaler: rewiind_gui::display::Upscaler::Fsr1,
             gpu: Some(Gpu {
                 max_texture_size: 8_192,
                 samples: vec![1, 4],

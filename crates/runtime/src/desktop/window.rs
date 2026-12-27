@@ -26,8 +26,8 @@ use super::storage::{StorageArea, persist};
 use super::{Arguments, Config, Disc, DisplayWidescreen, HardwareConfig, Host, Stop};
 use super::{gpu::picture_bounds, screen::Screen};
 use crate::{Controller, Frame, Switches};
-use alchemii_gui::{display, ports};
-use alchemii_wii::{remote, storage::Change};
+use rewiind_gui::{display, ports};
+use rewiind_wii::{remote, storage::Change};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -192,7 +192,7 @@ impl ApplicationHandler for Shell {
             return;
         }
         let mut attributes = Window::default_attributes()
-            .with_title("Alchemii")
+            .with_title("ReWiind")
             .with_inner_size(LogicalSize::new(640.0, 480.0));
         if let Some(position) = self.center.and_then(|center| centred(event_loop, center)) {
             attributes = attributes.with_position(position);
@@ -697,7 +697,7 @@ fn remote_buttons(buttons: u16) -> remote::Buttons {
     )
 }
 
-use alchemii_gui::controls::{
+use rewiind_gui::controls::{
     AXES, BUTTONS, DEFAULT_KEYS, DEFAULT_PAD, DEFAULT_SWING, MOTION_KEYS, MOVEMENT, PAD,
     PAD_EXTRA_DEST, SWING,
 };
@@ -1071,7 +1071,7 @@ fn sample_player_slot(
         let key_only = mapping.sample(gc_keys, None, None);
         let key_axis = |raw: u8| (f32::from(raw) - 128.0) / 127.0;
         let combine = |dsu_val: f32, key_raw: u8| {
-            alchemii_dsu::mapping::axis_to_u8(dsu_val + key_axis(key_raw))
+            rewiind_dsu::mapping::axis_to_u8(dsu_val + key_axis(key_raw))
         };
         Controller {
             buttons: key_only.controller.buttons | gc.mapped.buttons,
@@ -1221,8 +1221,8 @@ fn dsu_routes(dsu: &DsuManager) -> Vec<ports::DsuRoute> {
         for (slot, row) in config.slots.iter().enumerate() {
             let index = usize::from(row.target.player.wrapping_sub(1));
             let target = (active[slot] && index < 4).then(|| match row.target.kind {
-                alchemii_dsu::DsuTargetKind::WiiRemote => ports::Port::remote(index),
-                alchemii_dsu::DsuTargetKind::GameCube => ports::Port::gamecube(index),
+                rewiind_dsu::DsuTargetKind::WiiRemote => ports::Port::remote(index),
+                rewiind_dsu::DsuTargetKind::GameCube => ports::Port::gamecube(index),
             });
             routes.push(ports::DsuRoute {
                 server: server as u8,
@@ -1364,7 +1364,7 @@ fn read_controller_settings(
             .ok()
     };
     let mapping = Mapping::new(map("keyboard"), map("controller"))?;
-    let controls = alchemii_gui::controls::Controls::read(&config);
+    let controls = rewiind_gui::controls::Controls::read(&config);
     Ok(ControllerReload {
         ports: controls.ports,
         mapping,
@@ -1462,7 +1462,7 @@ struct MenuGate {
 
 impl MenuGate {
     fn apply(&mut self, player: Option<&mut Player>, real: Option<&mut remote::Input>, open: bool) {
-        use alchemii_dsu::mapping::{GC_A, GC_B, GC_L, GC_R};
+        use rewiind_dsu::mapping::{GC_A, GC_B, GC_L, GC_R};
         let mut none = Player::default();
         let player = player.unwrap_or(&mut none);
         let pad = &mut player.controller;
@@ -1894,7 +1894,7 @@ pub(super) fn run<G: Guest>(
     link.set_settings_context(context);
     thread::scope(|scope| {
         let session = thread::Builder::new()
-            .name("alchemii session".into())
+            .name("rewiind session".into())
             .spawn_scoped(scope, || {
                 let outcome = run_session(
                     disc,
@@ -2038,11 +2038,11 @@ fn run_session<G: Guest>(
     let recording = args.play_record.is_some() || args.record_input.is_some();
     let radio: Option<Arc<dyn crate::hw::Radio>> = None;
     #[cfg(target_os = "linux")]
-    let radio = if is_wii && let Some(id) = std::env::var_os("ALCHEMII_WII_USB") {
+    let radio = if is_wii && let Some(id) = std::env::var_os("REWIIND_WII_USB") {
         if recording {
             return Err("USB Bluetooth cannot record replay input".into());
         }
-        let id = id.to_str().ok_or("ALCHEMII_WII_USB requires VID:PID")?;
+        let id = id.to_str().ok_or("REWIIND_WII_USB requires VID:PID")?;
         Some(super::usb_radio::open(id)?)
     } else {
         radio
@@ -2087,7 +2087,7 @@ fn run_session<G: Guest>(
     let mut motion = [MotionProcessor::new(orientation); SLOTS];
     let mut swing_strength = args.settings.swing_strength.unwrap_or(1.0);
     let mut nunchuk_plugged =
-        args.remote_extensions[0].kind == alchemii_wii::remote::ExtensionKind::Nunchuk;
+        args.remote_extensions[0].kind == rewiind_wii::remote::ExtensionKind::Nunchuk;
     let mut event_loop = if link.is_none() {
         Some(EventLoop::new().map_err(|error| format!("window system: {error}"))?)
     } else {
@@ -2849,14 +2849,14 @@ fn run_session<G: Guest>(
                     }
                     Stop::Stm(action, argument) => {
                         lines.line(format!("stm action={action:?} argument={argument:#010x}"));
-                        if input.guest_home && action == alchemii_wii::services::StmAction::HotReset
+                        if input.guest_home && action == rewiind_wii::services::StmAction::HotReset
                         {
                             restart = true;
                             continue;
                         }
                         if super::disc_title(disc) == super::HOME_TITLE {
                             leaving(super::HOME_TITLE);
-                            let restarts = action == alchemii_wii::services::StmAction::HotReset;
+                            let restarts = action == rewiind_wii::services::StmAction::HotReset;
                             return Ok(Some(if restarts {
                                 super::HOME_TITLE
                             } else {
@@ -3335,7 +3335,7 @@ fn run_session<G: Guest>(
             let home_held = pad_samples
                 .iter()
                 .flatten()
-                .any(|sample| sample.values[alchemii_gui::pads::HOME] > 0.5)
+                .any(|sample| sample.values[rewiind_gui::pads::HOME] > 0.5)
                 || dsu.guide_held();
             // Without a shell there are no menus: Escape quits, F1 returns to the home screen
             // (spec 07 section 2).
@@ -3528,7 +3528,7 @@ fn run_session<G: Guest>(
                             let status = match action {
                                 super::host::DsuCalibration::MotionSign => dsu
                                     .calibrate_motion(server, slot)
-                                    .map(|_| alchemii_dsu::LEVEL_SAVED.to_owned()),
+                                    .map(|_| rewiind_dsu::LEVEL_SAVED.to_owned()),
                                 super::host::DsuCalibration::Bounds(a, b) => dsu
                                     .calibrate_touch_corners(server, slot, a, b)
                                     .map(|_| "Touch bounds saved.".to_owned()),
@@ -4038,32 +4038,32 @@ fn run_session<G: Guest>(
     }
 }
 
-/// `ALCHEMII_RUNE_STATS`: the guest thread's pause and resume steps (docs/rune-gui-rust.md).
+/// `REWIIND_RUNE_STATS`: the guest thread's pause and resume steps (docs/rune-gui-rust.md).
 fn pause_log(step: &str) {
     if rune_stats() {
         eprintln!("{step}");
     }
 }
 
-/// `ALCHEMII_RUNE_STATS`, read once.
+/// `REWIIND_RUNE_STATS`, read once.
 fn rune_stats() -> bool {
     static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STATS.get_or_init(|| std::env::var_os("ALCHEMII_RUNE_STATS").is_some())
+    *STATS.get_or_init(|| std::env::var_os("REWIIND_RUNE_STATS").is_some())
 }
 
-/// With `ALCHEMII_RUNE_STATS`, times the stages of one session loop pass and reports a pass
+/// With `REWIIND_RUNE_STATS`, times the stages of one session loop pass and reports a pass
 /// slower than 50 ms with where the time went.
 static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STAGE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("start");
 
-/// With `ALCHEMII_RUNE_STATS`, a thread that prints the session loop's pass count and current
+/// With `REWIIND_RUNE_STATS`, a thread that prints the session loop's pass count and current
 /// stage every second, so a stalled pass shows where it stopped.
 fn spawn_session_watch(link: Option<Arc<HostLink>>) {
     if !rune_stats() {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("alchemii session watch".into())
+        .name("rewiind session watch".into())
         .spawn(move || {
             let mut last = u64::MAX;
             loop {
@@ -4175,7 +4175,7 @@ mod tests {
     fn reload_settings_resolves_presentation_and_audio_for_the_running_renderer() {
         use serde_json::json;
         let dir =
-            std::env::temp_dir().join(format!("alchemii-reload-display-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-reload-display-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let surface = display::Surface {
             vsync_on: true,
@@ -4237,13 +4237,13 @@ mod tests {
         );
         assert!(matches!(
             options.image.hud,
-            Some(alchemii_gpu::WidescreenHud::Stretch)
+            Some(rewiind_gpu::WidescreenHud::Stretch)
         ));
         assert!(options.aspect == DisplayWidescreen::Auto);
-        assert_eq!(options.filter.fit, alchemii_render::display::Fit::Whole);
+        assert_eq!(options.filter.fit, rewiind_render::display::Fit::Whole);
         assert_eq!(
             options.filter.filter,
-            alchemii_render::display::Filter::Spatial
+            rewiind_render::display::Filter::Spatial
         );
         assert_eq!(options.filter.sharpness, 0.75);
         assert_eq!(options.timing.vsync, super::super::presentation::Vsync::Off);
@@ -4284,7 +4284,7 @@ mod tests {
 
     #[test]
     fn saved_controller_settings_read_back_as_a_running_session_applies_them() {
-        let dir = std::env::temp_dir().join(format!("alchemii-reload-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rewiind-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.json");
         std::fs::write(
@@ -4703,7 +4703,7 @@ mod tests {
         assert!(replay.clone().eq(live.iter().copied()));
         let reports =
             |samples: &mut dyn Iterator<Item = (remote::ExtensionKind, remote::Input)>| {
-                use alchemii_real_remote::output;
+                use rewiind_real_remote::output;
                 let mut emulated = remote::Remote::new();
                 emulated.output(&output::ir_enable_1(true, false));
                 emulated.output(&output::ir_enable_2(true, false));
@@ -4825,7 +4825,7 @@ mod tests {
     fn calibration_preferences_roundtrip_outside_explicit_config() {
         use serde_json::json;
         let root =
-            std::env::temp_dir().join(format!("alchemii-pointer-settings-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-pointer-settings-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let preferences = root.join("settings.json");
         let explicit = root.join("config.json");

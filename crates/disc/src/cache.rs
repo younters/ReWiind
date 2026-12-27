@@ -327,7 +327,7 @@ impl ReadCache {
         });
         let thread = shared.clone();
         let worker = std::thread::Builder::new()
-            .name("alchemii-disc-read-ahead".into())
+            .name("rewiind-disc-read-ahead".into())
             .spawn(move || read_ahead(&thread, open))
             .ok();
         Self { shared, worker }

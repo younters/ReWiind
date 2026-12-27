@@ -8,13 +8,13 @@
 
 use std::sync::Arc;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Aspect, Backend, Binding, CompareFunction, DepthState, Entry, Fill, Format, Id, List, PassDesc,
     PipelineDesc, PipelineKind, Read, ReadSlot, ReadState, Rect, Ring, Roles, ShaderCode, Start,
     Texture, TextureDesc, VertexAttribute, VertexFormat, VertexLayout,
 };
-use alchemii_vulkan::device::Validation;
-use alchemii_vulkan::{Device, Error, Options, Vulkan};
+use rewiind_vulkan::device::Validation;
+use rewiind_vulkan::{Device, Error, Options, Vulkan};
 
 const W: u32 = 64;
 const H: u32 = 32;
@@ -191,11 +191,11 @@ fn lists_run_with_sync_validation() {
 /// Modules from the Zig emitter (`scripts/zig-vulkan-smoke.py` on zig/port writes them to
 /// `target/zig-vulkan/spv`): the GX smoke module draws with a dynamic uniform block and a vertex
 /// buffer, and the EFB-copy module takes its four specialization constants. Runs only when
-/// `ALCHEMII_SPIRV_DIR` names that directory; stands in until lane A's emitter lands.
+/// `REWIIND_SPIRV_DIR` names that directory; stands in until lane A's emitter lands.
 #[test]
 fn emitter_modules_build_and_draw() {
-    let Ok(directory) = std::env::var("ALCHEMII_SPIRV_DIR") else {
-        eprintln!("skipped: ALCHEMII_SPIRV_DIR is not set");
+    let Ok(directory) = std::env::var("REWIIND_SPIRV_DIR") else {
+        eprintln!("skipped: REWIIND_SPIRV_DIR is not set");
         return;
     };
     let module = |name: &str| {
@@ -265,7 +265,7 @@ fn emitter_modules_build_and_draw() {
         &mut list,
         Ring::Uniform,
         1024,
-        gpu.limit(alchemii_gfx::Limit::UniformAlignment),
+        gpu.limit(rewiind_gfx::Limit::UniformAlignment),
     );
     gpu.span_mut(&mut list, uniforms).fill(0);
     let mut pass = PassDesc::load(target, Texture::NONE);

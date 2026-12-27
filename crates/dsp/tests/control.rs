@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use alchemii_dsp::{Core, Event};
+use rewiind_dsp::{Core, Event};
 
 #[test]
 fn every_condition_selects_the_expected_branch() {

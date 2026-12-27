@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use alchemii_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
-use alchemii_transform::{Point, Shape, transform};
+use rewiind_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
+use rewiind_transform::{Point, Shape, transform};
 
 pub struct Null;
 

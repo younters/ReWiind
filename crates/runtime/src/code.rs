@@ -183,7 +183,7 @@ impl UnopenedKinds {
     /// A kind's mnemonic, followed by `:` and the register number for `mfspr`, `mtspr` and
     /// `mftb`.
     pub fn describe(kind: u32) -> String {
-        let name = alchemii_ppc::mnemonic(kind);
+        let name = rewiind_ppc::mnemonic(kind);
         let spr = (kind >> 11) & 0x3ff;
         if kind >> 26 == 31 && matches!((kind >> 1) & 0x3ff, 339 | 371 | 467) {
             format!("{name}:{}", (spr >> 5) | ((spr & 31) << 5))
@@ -212,7 +212,7 @@ impl UnopenedKinds {
 /// `ppc::lower` depends on nothing but the word, so a small direct-mapped table keeps the
 /// decode instead of repeating it.
 pub(crate) struct LoweredOps {
-    entries: Box<[Option<(u32, alchemii_ppc::Op)>; LOWERED_SLOTS]>,
+    entries: Box<[Option<(u32, rewiind_ppc::Op)>; LOWERED_SLOTS]>,
 }
 
 const LOWERED_SLOTS: usize = 64;
@@ -228,7 +228,7 @@ impl Default for LoweredOps {
 impl LoweredOps {
     /// `ppc::lower(word)`.
     #[inline]
-    pub(crate) fn get(&mut self, word: u32) -> &alchemii_ppc::Op {
+    pub(crate) fn get(&mut self, word: u32) -> &rewiind_ppc::Op {
         let slot = (word ^ (word >> 15)).wrapping_mul(0x9e37_79b1) >> 26;
         let entry = &mut self.entries[slot as usize];
         if !matches!(entry, Some((key, _)) if *key == word) {
@@ -273,8 +273,8 @@ impl StartWords {
 
 #[cold]
 #[inline(never)]
-fn lower(word: u32) -> alchemii_ppc::Op {
-    alchemii_ppc::lower(word)
+fn lower(word: u32) -> rewiind_ppc::Op {
+    rewiind_ppc::lower(word)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2090,7 +2090,7 @@ mod tests {
             .collect();
         for _ in 0..2 {
             for &word in &words {
-                assert_eq!(*ops.get(word), alchemii_ppc::lower(word), "{word:#010x}");
+                assert_eq!(*ops.get(word), rewiind_ppc::lower(word), "{word:#010x}");
             }
         }
     }
@@ -2156,7 +2156,7 @@ mod tests {
         let mut m = Machine::new(config, crate::NullBus);
         m.install(&LOOKUP_TABLE).unwrap();
         m.map_boot_memory();
-        m.cpu.msr = alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR;
+        m.cpu.msr = rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR;
         for &start in starts {
             m.write_physical(start, LOOKUP_WORDS[0].as_flattened())
                 .unwrap();
@@ -2174,7 +2174,7 @@ mod tests {
     }
 
     fn icbi(m: &mut Machine, physical: u32) {
-        alchemii_ppc::State::invalidate(m, 0x8000_0000 + physical).unwrap();
+        rewiind_ppc::State::invalidate(m, 0x8000_0000 + physical).unwrap();
     }
 
     #[test]
@@ -2251,7 +2251,7 @@ mod tests {
         let mut m = Machine::new(config, crate::NullBus);
         m.install(table).unwrap();
         m.map_boot_memory();
-        m.cpu.msr = alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR;
+        m.cpu.msr = rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR;
         for address in (0..0x2_0000).step_by(4) {
             m.write_physical(address, &0x6000_0000u32.to_be_bytes())
                 .unwrap();
@@ -2380,7 +2380,7 @@ mod tests {
             let mut m = Machine::new(config, crate::NullBus);
             m.install(&TABLE).unwrap();
             m.map_boot_memory();
-            m.cpu.msr = alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR;
+            m.cpu.msr = rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR;
             m.write_physical(START, LOOKUP_WORDS[0].as_flattened())
                 .unwrap();
             m.write_physical(START + 40, &word.to_be_bytes()).unwrap();
@@ -2409,7 +2409,7 @@ mod tests {
             let mut m = Machine::new(config, crate::NullBus);
             m.install(&TABLE).unwrap();
             m.map_boot_memory();
-            m.cpu.msr = alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR;
+            m.cpu.msr = rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR;
             m.write_physical(START, LOOKUP_WORDS[0].as_flattened())
                 .unwrap();
             m.write_physical(START + 36, &[0; 4]).unwrap();
@@ -2475,7 +2475,7 @@ mod tests {
         let mut m = Machine::new(crate::Config::new(crate::Profile::Wii), crate::NullBus);
         m.install(&EMPTY).unwrap();
         m.map_boot_memory();
-        m.cpu.msr = alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR;
+        m.cpu.msr = rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR;
         for &line in lines {
             m.write_physical(line, &0x3860_0001u32.to_be_bytes())
                 .unwrap();

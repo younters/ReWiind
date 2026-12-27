@@ -1,8 +1,8 @@
 //! Save names and pictures with layouts checked against scratch runs (specs 02b and 07).
 
 use super::Picture;
-use alchemii_card::DirectoryEntry;
-use alchemii_texture::{Format, Palette, PaletteFormat, decode};
+use rewiind_card::DirectoryEntry;
+use rewiind_texture::{Format, Palette, PaletteFormat, decode};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},

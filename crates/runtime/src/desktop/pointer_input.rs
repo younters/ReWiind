@@ -4,7 +4,7 @@
 //! the press that calibration samples, and mouse swing motion (spec 06 §7.2).
 
 use super::pointer_calibration::ButtonGate;
-use alchemii_wii::remote;
+use rewiind_wii::remote;
 
 /// Standard gravity, m/s².
 const G0: f64 = 9.80665;

@@ -1,8 +1,8 @@
 //! The disc in the drive while the player's own Wii Menu runs (spec 03h sections 3.5 and 5).
 
 use crate::library::{self, Entry, Platform};
-use alchemii_gui_rune::panels::Discs;
-use alchemii_runtime::desktop::wii_menu::Region;
+use rewiind_gui_rune::panels::Discs;
+use rewiind_runtime::desktop::wii_menu::Region;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
@@ -117,7 +117,7 @@ mod tests {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let meta = file.metadata().unwrap();
         let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
-        let mut banner = alchemii_disc::banner::Banner::default();
+        let mut banner = rewiind_disc::banner::Banner::default();
         banner.default.name = id.to_owned();
         serde_json::from_value(serde_json::json!({
             "code": id,
@@ -127,7 +127,7 @@ mod tests {
             "built": at(built), "last_played": played.map(at), "window": true,
             "fast_float": true, "play_v2": true, "banner": banner,
             "artifact_modified": meta.modified().unwrap(), "artifact_size": meta.len(),
-            "superseded": false, "alchemii": "",
+            "superseded": false, "rewiind": "",
         }))
         .unwrap()
     }

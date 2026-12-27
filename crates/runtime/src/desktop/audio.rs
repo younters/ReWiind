@@ -1,5 +1,5 @@
 use crate::AudioBlock;
-use alchemii_audio::{Config, Stream};
+use rewiind_audio::{Config, Stream};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -208,7 +208,7 @@ pub(super) mod device {
         traits::{DeviceTrait, HostTrait, StreamTrait},
     };
     use crossbeam_queue::ArrayQueue;
-    use alchemii_audio::Stream;
+    use rewiind_audio::Stream;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},

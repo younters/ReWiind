@@ -1,6 +1,6 @@
 use super::Memory;
-use alchemii_gx::State;
-use alchemii_texture::{Format, Palette, PaletteFormat, decode, level_dimensions, level_size};
+use rewiind_gx::State;
+use rewiind_texture::{Format, Palette, PaletteFormat, decode, level_dimensions, level_size};
 use std::borrow::Cow;
 
 #[derive(Default)]

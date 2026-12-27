@@ -1,5 +1,5 @@
 //! Every screen and state of the shell, visited in turn: once to check that each fits every
-//! window shape, and on request to draw it (`ALCHEMII_DESIGN`, see `design.rs`). The visits
+//! window shape, and on request to draw it (`REWIIND_DESIGN`, see `design.rs`). The visits
 //! themselves are beside the windows they open: the home menu's in `settings.rs`, the game
 //! window's in `game.rs`, the browser's in `page.rs`. A new screen belongs in one of them.
 
@@ -52,8 +52,8 @@ pub(crate) fn picture(n: usize, w: usize, h: usize) -> Vec<u8> {
     bytes
 }
 
-/// Draws each screen into `<dir>/<screen>@<shape>@<look>.png`. `ALCHEMII_SHAPE`,
-/// `ALCHEMII_LOOK` and `ALCHEMII_SCREEN` (a part of the name) narrow it down.
+/// Draws each screen into `<dir>/<screen>@<shape>@<look>.png`. `REWIIND_SHAPE`,
+/// `REWIIND_LOOK` and `REWIIND_SCREEN` (a part of the name) narrow it down.
 struct Shots(std::path::PathBuf);
 
 impl Visit for Shots {
@@ -61,11 +61,11 @@ impl Visit for Shots {
         let wanted = |name: &str, value: &str| {
             std::env::var(name).is_ok_and(|list| list.split(',').any(|one| one == value))
         };
-        if std::env::var("ALCHEMII_SCREEN").is_ok_and(|part| !screen.contains(&part)) {
+        if std::env::var("REWIIND_SCREEN").is_ok_and(|part| !screen.contains(&part)) {
             return;
         }
         for (shape, w, h) in SHAPES {
-            if !wanted("ALCHEMII_SHAPE", shape) {
+            if !wanted("REWIIND_SHAPE", shape) {
                 continue;
             }
             rt.set_viewport((w, h), 1.);
@@ -79,7 +79,7 @@ impl Visit for Shots {
                 ("green-dark", Appearance::Dark, Accent::Green),
                 ("silver-dark", Appearance::Dark, Accent::Silver),
             ] {
-                if !wanted("ALCHEMII_LOOK", look) {
+                if !wanted("REWIIND_LOOK", look) {
                     continue;
                 }
                 theme::choose(appearance, accent).unwrap();

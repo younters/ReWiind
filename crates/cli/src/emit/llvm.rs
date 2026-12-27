@@ -12,12 +12,12 @@ use super::{
     analysis::{self, DIRTY_CR, DIRTY_CTR, DIRTY_LR, DIRTY_XER, RegionLocals},
 };
 use crate::lift::{CompiledRegion, Instruction, PLAY_REGION_BLOCK_BITS, RegionBlock, region_bits};
-use alchemii_ppc::{
+use rewiind_ppc::{
     Address, Alu, Assign, Branch, Cache, Float, FloatOp, HID2_PSE, MSR_DR, MSR_EE, MSR_FP,
     MSR_MASK, MSR_PR, MSR_RI, Op, Precision, Special, Target, Transfer, TransferKind, Value,
     recipe::{self, Bin, Emit, Reg, Un},
 };
-use alchemii_runtime::region_abi::{COMPACT_FLOAT, IDLE_POLLS, Layout};
+use rewiind_runtime::region_abi::{COMPACT_FLOAT, IDLE_POLLS, Layout};
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -181,7 +181,7 @@ define internal i32 @quantized_integer(i64 %bits, double %factor, i32 %min, i32 
 const EPILOGUE: &str = r#"attributes #0 = { nounwind }
 attributes #1 = { cold nounwind }
 attributes #2 = { alwaysinline nounwind }
-!0 = !{!"alchemii"}
+!0 = !{!"rewiind"}
 !1 = !{!"machine", !0, i64 0}
 !2 = !{!"guest", !0, i64 0}
 !3 = !{!1, !1, i64 0}
@@ -1665,7 +1665,7 @@ impl Func<'_> {
             self.add_fast_float_count(&status, 1);
             self.br(&done);
             self.at(&exact);
-            let at = alchemii_runtime::region_abi::inline_float_fallback_offset();
+            let at = rewiind_runtime::region_abi::inline_float_fallback_offset();
             self.add_float_stat(at, 1);
         }
         // A following arithmetic instruction can now leave flags untouched.
@@ -1694,7 +1694,7 @@ impl Func<'_> {
     }
 
     fn add_fast_float_count(&mut self, status: &str, increment: usize) {
-        let at = alchemii_runtime::region_abi::fast_float_count_offset();
+        let at = rewiind_runtime::region_abi::fast_float_count_offset();
         let base = self.mptr(at);
         let ni = val!(self, "and i32 {status}, 4");
         let ni = val!(self, "lshr i32 {ni}, 2");
@@ -2098,14 +2098,14 @@ impl Func<'_> {
                 let (fallback, done) = (self.label("paired_fallback"), self.label("paired_done"));
                 plan.emit(self, &fallback);
                 self.add_float_stat(
-                    alchemii_runtime::region_abi::paired_batch_count_offset(true),
+                    rewiind_runtime::region_abi::paired_batch_count_offset(true),
                     1,
                 );
                 self.commit();
                 self.br(&done);
                 self.at(&fallback);
                 self.add_float_stat(
-                    alchemii_runtime::region_abi::paired_batch_count_offset(false),
+                    rewiind_runtime::region_abi::paired_batch_count_offset(false),
                     1,
                 );
                 self.body_range(cx, ops, start..end);
@@ -3039,11 +3039,11 @@ fn compact_float(op: Float, dead: bool) -> Option<(String, Vec<u8>)> {
 /// Resolve a guest link-register or count-register call using the active runtime
 /// binding. Entry zero has the direct ABI's base PC; other entries use dispatch.
 ///
-/// Also `alchemii_play_resume`, which maps a dispatch id that `pprt_play_rfi` or the driver
+/// Also `rewiind_play_resume`, which maps a dispatch id that `pprt_play_rfi` or the driver
 /// returned to the direct function of its region and that function's base PC, for any of
 /// its blocks: `{ null, 0 }` when the region has no direct function. A region with a block
 /// that takes library options is entered at its first block alone, and only if that is not
-/// such a block: dispatch offers those to the runtime's routine first. `alchemii_play_call`,
+/// such a block: dispatch offers those to the runtime's routine first. `rewiind_play_call`,
 /// for looked-up calls and transfers, enters such a first block too, as linked ones do.
 ///
 /// Also the driver every direct function's trampoline calls (`play_direct::play_drive`).
@@ -3057,7 +3057,7 @@ pub(super) fn play_indirect_table(
     let mut module = String::from("declare i32 @pprt_dispatch_next_id(ptr, i32)\n");
     let mut entries = vec!["ptr null".to_owned()];
     for (i, summary) in summaries.iter().enumerate() {
-        // Also a library entry, as in `alchemii_play_call`.
+        // Also a library entry, as in `rewiind_play_call`.
         if summary.direct_callable {
             let symbol = play_direct::play_symbol(i + 1);
             writeln!(module, "declare i32 {symbol}(ptr, i32, i32, i32, i32, i32)")
@@ -3072,7 +3072,7 @@ pub(super) fn play_indirect_table(
     writeln!(
         module,
         "@targets = private constant [{count} x ptr] [{entries}]
-define hidden ptr @alchemii_play_indirect(ptr %m, i32 %target) nounwind {{
+define hidden ptr @rewiind_play_indirect(ptr %m, i32 %target) nounwind {{
 start:
   %id = call i32 @pprt_dispatch_next_id(ptr %m, i32 %target)
   %region = lshr i32 %id, {bits}
@@ -3097,7 +3097,7 @@ miss:
     module
 }
 
-/// `alchemii_play_resume`, `alchemii_play_call` and their tables, for `play_indirect_table`.
+/// `rewiind_play_resume`, `rewiind_play_call` and their tables, for `play_indirect_table`.
 fn play_resume_table(
     compiled: &[&CompiledRegion],
     summaries: &[super::summary::FuncSummary],
@@ -3152,7 +3152,7 @@ fn play_resume_table(
         writeln!(
             module,
             "@{name}.blocks = private constant [{count} x i32] [{}]
-define hidden {{ ptr, i32 }} @alchemii_play_{name}(i32 %id, i32 %target) nounwind {{
+define hidden {{ ptr, i32 }} @rewiind_play_{name}(i32 %id, i32 %target) nounwind {{
 start:
   %region = lshr i32 %id, {bits}
   %block = and i32 %id, {mask}
@@ -3187,9 +3187,9 @@ miss:
 }
 
 /// A region function's symbol. Host profiles name regions by it, in the form a Rust module
-/// path would take (`alchemii_shard3::f12`).
+/// path would take (`rewiind_shard3::f12`).
 fn symbol(shard: usize, id: usize) -> String {
-    format!("@\"alchemii_shard{shard}::f{id}\"")
+    format!("@\"rewiind_shard{shard}::f{id}\"")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3392,11 +3392,11 @@ fn write_region(
             val!(f, "and i1 {active}, {hit}")
         }
     };
-    let looks = library_blocks(alchemii_runtime::LIBRARY_LOOKS);
+    let looks = library_blocks(rewiind_runtime::LIBRARY_LOOKS);
     if looks != 0 {
         // The runtime only reads the arguments, so it is asked however the block is entered.
         let options = f.mload("i8", lay.library_options);
-        let selected = library_selected(&mut f, &options, alchemii_runtime::LIBRARY_LOOKS, looks);
+        let selected = library_selected(&mut f, &options, rewiind_runtime::LIBRARY_LOOKS, looks);
         f.br_if(&selected, "library.look", "library.looked", UNLIKELY);
         f.at("library.look");
         let ran = val!(f, "call i32 @pprt_try_library_entry(ptr %m, i64 %deadline)");
@@ -3405,8 +3405,8 @@ fn write_region(
         f.at("library.looked");
     }
     let library_masks = [
-        alchemii_runtime::RESERVED_ENTRY,
-        alchemii_runtime::LIBRARY_MEMORY,
+        rewiind_runtime::RESERVED_ENTRY,
+        rewiind_runtime::LIBRARY_MEMORY,
     ]
     .map(|option| (option, library_blocks(option)));
     if library_masks.iter().any(|&(_, mask)| mask != 0) {
@@ -3428,7 +3428,7 @@ fn write_region(
         f.at("library");
         let mut enough = "false".to_owned();
         for (option, selected) in selected_options {
-            let register = if option == alchemii_runtime::RESERVED_ENTRY {
+            let register = if option == rewiind_runtime::RESERVED_ENTRY {
                 4
             } else {
                 5
@@ -3437,7 +3437,7 @@ fn write_region(
             let guard = val!(
                 f,
                 "icmp uge i32 {amount}, {}",
-                alchemii_runtime::LIBRARY_MIN_ARGUMENT
+                rewiind_runtime::LIBRARY_MIN_ARGUMENT
             );
             let worthwhile = val!(f, "and i1 {selected}, {guard}");
             enough = val!(f, "or i1 {enough}, {worthwhile}");
@@ -3831,7 +3831,7 @@ pub(super) fn shard_with_copies(
         .collect();
     writeln!(
         out,
-        "@alchemii_shard{index}_regions = constant [{} x ptr] [{}]\n",
+        "@rewiind_shard{index}_regions = constant [{} x ptr] [{}]\n",
         table.len(),
         table.join(", ")
     )
@@ -3910,8 +3910,8 @@ pub(super) fn shard_with_copies(
 /// The declarations every Play shard starts with, and the driver's.
 #[cfg(test)]
 pub(super) fn play_declarations() -> String {
-    let lay = alchemii_runtime::region_abi::layout();
-    let play_lay = alchemii_runtime::region_abi::play_layout();
+    let lay = rewiind_runtime::region_abi::layout();
+    let play_lay = rewiind_runtime::region_abi::play_layout();
     let play = PlayConfig { play_lay };
     let shard = shard(0, 0..0, &[], &[], &[], 1, false, true, Some(play), &lay);
     let driver = play_direct::play_drive(&lay, play);

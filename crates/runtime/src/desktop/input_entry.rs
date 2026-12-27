@@ -4,7 +4,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use crate::Controller;
-use alchemii_wii::remote::{self, ExtensionKind};
+use rewiind_wii::remote::{self, ExtensionKind};
 
 /// Entry bytes after the presence byte.
 pub(super) const BYTES: usize = 52;
@@ -111,7 +111,7 @@ pub(super) fn remote(b: &[u8; BYTES]) -> RemoteEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_wii::remote::Remote;
+    use rewiind_wii::remote::Remote;
 
     /// Spec 06 section 7.5 check 1: an entry's accelerations reach the Remote's and the
     /// Nunchuk's report bytes as the 03c and 03d encodings of the clamped values.

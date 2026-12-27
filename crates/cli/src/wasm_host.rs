@@ -9,7 +9,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const NAME: &str = "alchemii-wasm-host";
+const NAME: &str = "rewiind-wasm-host";
 
 /// Builds the game's module into `out` and returns it: the same file a site serves.
 pub(crate) fn build(
@@ -24,7 +24,7 @@ pub(crate) fn build(
     module.window = false;
     module.gpu = false;
     let executable = pipeline::build(input, out, "web", &module, tier_options, policy, None)?;
-    Ok(executable.with_file_name("alchemii-game.wasm"))
+    Ok(executable.with_file_name("rewiind-game.wasm"))
 }
 
 /// The host executable: next to this one when built with it, else built once from this

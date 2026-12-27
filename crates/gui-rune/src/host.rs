@@ -3,9 +3,9 @@
 //! carries the same shapes here and the page's message boundary fills them (`web.rs`).
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use alchemii_runtime::desktop::dsu;
+pub use rewiind_runtime::desktop::dsu;
 #[cfg(not(target_arch = "wasm32"))]
-pub use alchemii_runtime::desktop::host::{HostCommand, Navigate, PointerAction, SessionStats};
+pub use rewiind_runtime::desktop::host::{HostCommand, Navigate, PointerAction, SessionStats};
 
 #[cfg(target_arch = "wasm32")]
 pub use web_types::*;
@@ -39,7 +39,7 @@ mod web_types {
     }
 
     /// Menu navigation (shared with the desktop's controller mapping).
-    pub use alchemii_gui::pads::Navigate;
+    pub use rewiind_gui::pads::Navigate;
 
     /// The session's speed figures (spec 06 section 4).
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,7 +52,7 @@ mod web_types {
     }
 
     pub mod dsu {
-        pub use alchemii_dsu::*;
+        pub use rewiind_dsu::*;
         use serde::{Deserialize, Serialize};
 
         /// Live status of one configured DSU server (the desktop's `desktop::dsu`).
@@ -68,10 +68,10 @@ mod web_types {
     }
 }
 
-/// A step of the shared controller mapping (`alchemii_gui::pads`) as the shell's [`Navigate`]
+/// A step of the shared controller mapping (`rewiind_gui::pads`) as the shell's [`Navigate`]
 /// (the runtime's own type on the desktop).
-pub(crate) fn pad_step(step: alchemii_gui::pads::Navigate) -> Navigate {
-    use alchemii_gui::pads::Navigate as Pad;
+pub(crate) fn pad_step(step: rewiind_gui::pads::Navigate) -> Navigate {
+    use rewiind_gui::pads::Navigate as Pad;
     match step {
         Pad::Left => Navigate::Left,
         Pad::Right => Navigate::Right,

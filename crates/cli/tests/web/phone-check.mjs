@@ -1,5 +1,5 @@
 // Phone remote check (spec 06b section 6). Run with Node 22+ and a local Chromium:
-//   node phone-check.mjs <alchemii executable> <site directory>
+//   node phone-check.mjs <rewiind executable> <site directory>
 // Serves the site with `--phone`, opens a title page and the phone page from its QR link in
 // headless Chromium, and checks that the phone joins, connects directly over WebRTC, that its
 // buttons, pointer and motion reach the title's shared input block, and that its layout sets
@@ -12,12 +12,12 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { INPUT_ENTRY_BYTES } from "../../web/shared.mjs";
 
-const [alchemii, site, path = "/"] = process.argv.slice(2);
-// ALCHEMII_PHONE_TITLE=1: `path` is a title page whose disc the default library serves; wait for
+const [rewiind, site, path = "/"] = process.argv.slice(2);
+// REWIIND_PHONE_TITLE=1: `path` is a title page whose disc the default library serves; wait for
 // the title to run before connecting the phone.
-const title = !!process.env.ALCHEMII_PHONE_TITLE;
-const chromium = process.env.ALCHEMII_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const scratch = mkdtempSync(join(tmpdir(), "alchemii-phone-"));
+const title = !!process.env.REWIIND_PHONE_TITLE;
+const chromium = process.env.REWIIND_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const scratch = mkdtempSync(join(tmpdir(), "rewiind-phone-"));
 const port = 18_000 + Math.floor(Math.random() * 2000);
 const children = [];
 const cleanup = () => {
@@ -51,14 +51,14 @@ async function until(test, description, timeout = 20_000) {
     throw new Error(`Timed out waiting for ${description}${last ? `: ${last.message}` : ""}\n${logs}`);
 }
 
-const server = spawn(alchemii, [
+const server = spawn(rewiind, [
     "serve", site, "--port", String(port), "--phone", "--phone-port", String(port + 1),
     ...(title ? [] : ["--storage", join(scratch, "storage")]),
 ], { stdio: ["ignore", "pipe", "inherit"] });
 children.push(server);
 let serverOutput = "";
 server.stdout.on("data", chunk => { serverOutput += chunk; });
-await until(() => serverOutput.includes("Phone remotes: on"), "alchemii serve --phone");
+await until(() => serverOutput.includes("Phone remotes: on"), "rewiind serve --phone");
 
 const browser = spawn(chromium, [
     "--headless=new", "--enable-unsafe-webgpu", "--remote-debugging-port=0", "--no-first-run", "--disable-background-networking",
@@ -117,15 +117,15 @@ const entry = INPUT_ENTRY_BYTES;
 await game.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     const store = Atomics.store;
     Atomics.store = function (array, index, value) {
-        if (array instanceof Uint8Array && array.length === ${8 * entry}) window.alchemiiInput = array;
+        if (array instanceof Uint8Array && array.length === ${8 * entry}) window.rewiindInput = array;
         return store.call(this, array, index, value);
     };
-    window.alchemiiToasts = [];
+    window.rewiindToasts = [];
     addEventListener("DOMContentLoaded", () => {
         const toast = document.getElementById("toast");
         // One entry per notice shown: the observer sees its text and its visibility change.
         new MutationObserver(() => {
-            if (!toast.hidden && toast.textContent !== window.alchemiiToasts.at(-1)) window.alchemiiToasts.push(toast.textContent);
+            if (!toast.hidden && toast.textContent !== window.rewiindToasts.at(-1)) window.rewiindToasts.push(toast.textContent);
         })
             .observe(toast, { attributes: true, childList: true });
     });` });
@@ -146,12 +146,12 @@ if (title) {
     await until(() => game.evaluate(`document.getElementById("status").textContent === "Running"`), "the title to run", 180_000);
     console.log(`Title running after ${Math.round((Date.now() - started) / 1000)} s`);
 }
-if (process.env.ALCHEMII_PHONE_SHOTS) {
+if (process.env.REWIIND_PHONE_SHOTS) {
     const { writeFileSync } = await import("node:fs");
     await game.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await delay(300);
     const { data } = await game.send("Page.captureScreenshot", { format: "png" });
-    writeFileSync(join(process.env.ALCHEMII_PHONE_SHOTS, "title-page.png"), Buffer.from(data, "base64"));
+    writeFileSync(join(process.env.REWIIND_PHONE_SHOTS, "title-page.png"), Buffer.from(data, "base64"));
 }
 
 // The phone page, opened from the QR link on the local network address.
@@ -169,7 +169,7 @@ console.log(`Phone connected directly, round trip ${rtt} ms`);
 // Wii Remote layout: press A and check the guest's Remote 1 entry.
 const remote = 4 * entry;
 const readRemote = () => game.evaluate(`(() => {
-    const block = window.alchemiiInput;
+    const block = window.rewiindInput;
     if (!block) return;
     const view = new DataView(block.buffer, block.byteOffset);
     const at = ${remote};
@@ -243,17 +243,17 @@ await until(async () => (await readRemote()).pointer[0] < 0.3, "pointer moves le
 // The Wii Remote layout leaves the port empty; Remote + Nunchuk plugs a Nunchuk and switching
 // back unplugs it: one change each (spec 06 section 7.3).
 await until(async () => (await readRemote()).extension === 1, "no extension in the Wii Remote layout");
-const toastsBefore = (await game.evaluate("window.alchemiiToasts")).length;
+const toastsBefore = (await game.evaluate("window.rewiindToasts")).length;
 await phone.evaluate(`document.querySelector('#menu [data-layout="nunchuk"]').click()`);
 await until(async () => (await readRemote()).extension === 2, "a Nunchuk in the Remote + Nunchuk layout");
 await phone.evaluate(`document.querySelector('#menu [data-layout="remote"]').click()`);
 await until(async () => (await readRemote()).extension === 1, "no extension after switching back");
 await delay(300);
-const changes = (await game.evaluate("window.alchemiiToasts")).slice(toastsBefore);
+const changes = (await game.evaluate("window.rewiindToasts")).slice(toastsBefore);
 assert.deepEqual(changes, ["Remote 1: Nunchuk plugged in", "Remote 1: Nunchuk unplugged"]);
 
 // Optional screenshots of each layout in the orientation it is held in.
-const shots = process.env.ALCHEMII_PHONE_SHOTS;
+const shots = process.env.REWIIND_PHONE_SHOTS;
 const portrait = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
 const landscape = { width: 844, height: 390, deviceScaleFactor: 2, mobile: true };
 if (shots) {
@@ -271,7 +271,7 @@ if (shots) {
 await phone.send("Emulation.setDeviceMetricsOverride", landscape);
 await phone.evaluate(`document.querySelector('#menu [data-layout="gamecube"]').click()`);
 await press('#gamecube [data-g="b"]', "pointerdown");
-await until(() => game.evaluate(`(window.alchemiiInput[1] | (window.alchemiiInput[2] << 8)) & 2`), "B on GameCube port 1");
+await until(() => game.evaluate(`(window.rewiindInput[1] | (window.rewiindInput[2] << 8)) & 2`), "B on GameCube port 1");
 await press('#gamecube [data-g="b"]', "pointerup");
 
 const errors = [...game.logs, ...phone.logs].filter(line => /error|exception/i.test(line));

@@ -7,8 +7,8 @@
 mod common;
 
 use common::{Scratch, fixture};
-use alchemii_disc::Disc;
-use alchemii_runtime::desktop::executable_hash;
+use rewiind_disc::Disc;
+use rewiind_runtime::desktop::executable_hash;
 use serde_json::json;
 use std::{
     fs::{self, File, FileTimes, OpenOptions, Permissions},
@@ -23,7 +23,7 @@ use std::{
 const A: &str = "a";
 const B: &str = "b";
 const UNKNOWN: &str = "f";
-const ACCESS: &str = "Alchemii-Disc: 1\r\n";
+const ACCESS: &str = "ReWiind-Disc: 1\r\n";
 const RANGE: &str = "Range: bytes=0-0\r\n";
 
 fn key(title: &str) -> String {
@@ -31,7 +31,7 @@ fn key(title: &str) -> String {
 }
 
 fn route(title: &str) -> String {
-    format!("/__alchemii/disc/{}", key(title))
+    format!("/__rewiind/disc/{}", key(title))
 }
 
 struct Server {
@@ -43,7 +43,7 @@ struct Server {
 impl Server {
     fn start(root: &Path, overrides: &[&Path]) -> Self {
         let log = root.join("serve.log");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_alchemii"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rewiind"));
         command
             .arg("serve")
             .arg(root.join("site"))
@@ -272,7 +272,7 @@ fn site_built_with_group_writable_umask_serves_discs() {
     let build = |input: &str| {
         let output = Command::new("sh")
             .args(["-c", r#"umask 0002 && exec "$@""#, "build-site"])
-            .arg(env!("CARGO_BIN_EXE_alchemii"))
+            .arg(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(root.join(input))
             .args([
@@ -286,7 +286,7 @@ fn site_built_with_group_writable_umask_serves_discs() {
             .arg(&site)
             .arg("--storage")
             .arg(root.join("library"))
-            .env("ALCHEMII_WEB_SHELL", "off")
+            .env("REWIIND_WEB_SHELL", "off")
             .output()
             .unwrap();
         assert!(
@@ -306,7 +306,7 @@ fn site_built_with_group_writable_umask_serves_discs() {
             }
         }
     }
-    let entries = root.join(".alchemii-web-cache/.cache");
+    let entries = root.join(".rewiind-web-cache/.cache");
     check_tree(&entries);
     check_tree(&site);
     assert!(entries.join("play-tiers.json").is_file());
@@ -325,7 +325,7 @@ fn site_built_with_group_writable_umask_serves_discs() {
         server
             .request(
                 "GET",
-                &format!("/__alchemii/disc/{key}"),
+                &format!("/__rewiind/disc/{key}"),
                 &format!("{ACCESS}{RANGE}"),
             )
             .bytes(&image, 0, 0);
@@ -336,8 +336,8 @@ fn site_built_with_group_writable_umask_serves_discs() {
     // The first title's module is retained, not rewritten by this build.
     let titles = site.join("titles");
     let first = titles.join(key);
-    assert!(first.join("alchemii-game-play.wasm").is_file());
-    let module = first.join("alchemii-game.wasm");
+    assert!(first.join("rewiind-game-play.wasm").is_file());
+    let module = first.join("rewiind-game.wasm");
     for path in [&site, &titles, &first, &module] {
         let mode = fs::metadata(path).unwrap().permissions().mode();
         fs::set_permissions(path, Permissions::from_mode(mode | 0o022)).unwrap();
@@ -359,7 +359,7 @@ fn single_title_repairs_the_selected_directory_and_rebuilds_writable_assets() {
     let link = root.join("selected");
     symlink(&site, &link).unwrap();
     let build = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        let output = Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(root.join("disc.iso"))
             .args(["--target", "web", "--no-translate", "--out"])
@@ -377,7 +377,7 @@ fn single_title_repairs_the_selected_directory_and_rebuilds_writable_assets() {
     build();
     let page = site.join("page.mjs");
     let original = fs::read(&page).unwrap();
-    let cache = root.join(".alchemii-web-cache");
+    let cache = root.join(".rewiind-web-cache");
     let entries = cache.join(".cache");
     for path in [&cache, &entries] {
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
@@ -643,7 +643,7 @@ fn loopback_authority_access_order_and_site_safety() {
         .empty(400);
     server
         .raw(&packet(
-            &format!("/__alchemii/\x1b/{}", "z".repeat(300)),
+            &format!("/__rewiind/\x1b/{}", "z".repeat(300)),
             &format!("Host: localhost:{port}\x1b\r\n"),
         ))
         .empty(400);
@@ -652,7 +652,7 @@ fn loopback_authority_access_order_and_site_safety() {
             .unwrap()
             .lines()
             .any(|line| {
-                line.contains("target=\"/__alchemii/\\u{1b}")
+                line.contains("target=\"/__rewiind/\\u{1b}")
                     && line.contains("\\u{1b}")
                     && line.len() < 256
                     && !line.contains('\x1b')
@@ -661,15 +661,15 @@ fn loopback_authority_access_order_and_site_safety() {
 
     for headers in [
         "",
-        "Alchemii-Disc: 0\r\n",
-        "Alchemii-Disc: 1\r\nAlchemii-Disc: 1\r\n",
-        "Alchemii-Disc: 1\r\nSec-Fetch-Site: cross-site\r\n",
-        "Alchemii-Disc: 1\r\nSec-Fetch-Site: same-site\r\n",
-        "Alchemii-Disc: 1\r\nSec-Fetch-Site: none\r\n",
-        "Alchemii-Disc: 1\r\nSec-Fetch-Site: example\r\n",
-        "Alchemii-Disc: 1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
-        "Alchemii-Disc: 1\r\nOrigin: http://other.test\r\n",
-        "Alchemii-Disc: 1\r\nOrigin: null\r\n",
+        "ReWiind-Disc: 0\r\n",
+        "ReWiind-Disc: 1\r\nReWiind-Disc: 1\r\n",
+        "ReWiind-Disc: 1\r\nSec-Fetch-Site: cross-site\r\n",
+        "ReWiind-Disc: 1\r\nSec-Fetch-Site: same-site\r\n",
+        "ReWiind-Disc: 1\r\nSec-Fetch-Site: none\r\n",
+        "ReWiind-Disc: 1\r\nSec-Fetch-Site: example\r\n",
+        "ReWiind-Disc: 1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
+        "ReWiind-Disc: 1\r\nOrigin: http://other.test\r\n",
+        "ReWiind-Disc: 1\r\nOrigin: null\r\n",
     ] {
         let registered = server.request("GET", &path, &format!("{headers}{RANGE}"));
         registered.empty(403);
@@ -692,7 +692,7 @@ fn loopback_authority_access_order_and_site_safety() {
         .request(
             "OPTIONS",
             &path,
-            "Origin: http://other.test\r\nAccess-Control-Request-Headers: alchemii-disc\r\n",
+            "Origin: http://other.test\r\nAccess-Control-Request-Headers: rewiind-disc\r\n",
         )
         .empty(403);
     for method in ["HEAD", "OPTIONS"] {
@@ -704,10 +704,10 @@ fn loopback_authority_access_order_and_site_safety() {
     for target in [
         &route(UNKNOWN),
         &format!("{path}?query"),
-        "/__alchemii/disc/../index.html",
-        "/__alchemii/disc/%2e%2e/index.html",
-        "/__alchemii/disc/",
-        &format!("/__alchemii/disc/%61{}", "a".repeat(63)),
+        "/__rewiind/disc/../index.html",
+        "/__rewiind/disc/%2e%2e/index.html",
+        "/__rewiind/disc/",
+        &format!("/__rewiind/disc/%61{}", "a".repeat(63)),
     ] {
         server
             .request("GET", target, &format!("{ACCESS}{RANGE}"))
@@ -781,10 +781,10 @@ fn loopback_authority_access_order_and_site_safety() {
     }
 }
 
-const DSU_ACCESS: &str = "Alchemii-Phone: 1\r\n";
-const DSU_CONNECT: &str = "/__alchemii/dsu/connect";
-const DSU_STATUS: &str = "/__alchemii/dsu/status";
-const DSU_STREAM: &str = "/__alchemii/dsu/stream";
+const DSU_ACCESS: &str = "ReWiind-Phone: 1\r\n";
+const DSU_CONNECT: &str = "/__rewiind/dsu/connect";
+const DSU_STATUS: &str = "/__rewiind/dsu/status";
+const DSU_STREAM: &str = "/__rewiind/dsu/stream";
 
 fn dsu_connect(server: &Server, body: &str) -> Response {
     server.raw(&format!(
@@ -813,12 +813,12 @@ fn dsu_relay_checks_origin_method_and_connect_arguments_without_phone() {
     ] {
         for headers in [
             "",
-            "Alchemii-Phone: 0\r\n",
-            "Alchemii-Phone: 1\r\nAlchemii-Phone: 1\r\n",
-            "Alchemii-Phone: 1\r\nOrigin: http://foreign.test\r\n",
-            "Alchemii-Phone: 1\r\nOrigin: null\r\n",
-            "Alchemii-Phone: 1\r\nSec-Fetch-Site: same-site\r\n",
-            "Alchemii-Phone: 1\r\nSec-Fetch-Site: cross-site\r\n",
+            "ReWiind-Phone: 0\r\n",
+            "ReWiind-Phone: 1\r\nReWiind-Phone: 1\r\n",
+            "ReWiind-Phone: 1\r\nOrigin: http://foreign.test\r\n",
+            "ReWiind-Phone: 1\r\nOrigin: null\r\n",
+            "ReWiind-Phone: 1\r\nSec-Fetch-Site: same-site\r\n",
+            "ReWiind-Phone: 1\r\nSec-Fetch-Site: cross-site\r\n",
         ] {
             server.request(method, path, headers).empty(403);
         }
@@ -828,7 +828,7 @@ fn dsu_relay_checks_origin_method_and_connect_arguments_without_phone() {
         assert!(response.head.contains(allow));
     }
     server
-        .request("GET", "/__alchemii/dsu/unknown", DSU_ACCESS)
+        .request("GET", "/__rewiind/dsu/unknown", DSU_ACCESS)
         .empty(404);
     for body in [
         "",
@@ -869,7 +869,7 @@ fn dsu_relay_checks_origin_method_and_connect_arguments_without_phone() {
     );
 }
 
-const DSU_FRAME_BYTES: usize = 1 + alchemii_dsu::PAD_BODY_BYTES;
+const DSU_FRAME_BYTES: usize = 1 + rewiind_dsu::PAD_BODY_BYTES;
 type DsuFrame = [u8; DSU_FRAME_BYTES];
 
 fn dsu_stream(server: &Server, selection: &serde_json::Value) -> BufReader<TcpStream> {
@@ -892,7 +892,7 @@ fn dsu_stream(server: &Server, selection: &serde_json::Value) -> BufReader<TcpSt
     assert!(head.contains("Content-Type: application/octet-stream\r\n"));
     assert!(head.contains("Cache-Control: no-store\r\n"));
     assert_eq!(head.matches("Connection: close\r\n").count(), 1);
-    assert!(head.contains(&format!("Alchemii-DSU-Selection: {selection}\r\n")));
+    assert!(head.contains(&format!("ReWiind-DSU-Selection: {selection}\r\n")));
     stream
 }
 
@@ -916,8 +916,8 @@ fn send_dsu_pad(
     counter: u32,
     live: bool,
     battery: u8,
-) -> [u8; alchemii_dsu::PAD_BODY_BYTES] {
-    use alchemii_dsu::{MSG_PAD_DATA, PAD_PACKET_BYTES, crc32};
+) -> [u8; rewiind_dsu::PAD_BODY_BYTES] {
+    use rewiind_dsu::{MSG_PAD_DATA, PAD_PACKET_BYTES, crc32};
     let mut packet = [0; PAD_PACKET_BYTES];
     packet[..4].copy_from_slice(b"DSUS");
     packet[4..6].copy_from_slice(&1001u16.to_le_bytes());

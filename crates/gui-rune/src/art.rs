@@ -13,7 +13,7 @@ pub(crate) enum Picture {
     Mail,
     Options,
     Disc,
-    Fin,
+    Twin,
     Arrow,
     Sd,
     Lines,
@@ -31,7 +31,7 @@ const PICTURES: &[&[u8]] = &[
     include_bytes!("../art/mail.png"),
     include_bytes!("../art/options.png"),
     include_bytes!("../art/disc.png"),
-    include_bytes!("../art/fin.png"),
+    include_bytes!("../art/twin.png"),
     include_bytes!("../art/arrow.png"),
     include_bytes!("../art/sd.png"),
     include_bytes!("../art/lines.png"),
@@ -68,7 +68,7 @@ impl Art {
                 .collect(),
         };
         #[cfg(all(test, not(target_arch = "wasm32")))]
-        if std::env::var_os("ALCHEMII_DESIGN").is_some() {
+        if std::env::var_os("REWIIND_DESIGN").is_some() {
             for image in &art.images {
                 image.source.wait().expect("decode design artwork");
             }

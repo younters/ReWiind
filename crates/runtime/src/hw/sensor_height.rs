@@ -4,7 +4,7 @@
 //! the origin's y, and the scale it computed from that y. The scale's formula checks the value, and
 //! four of them at one spacing identify the array without knowing the title or library version.
 
-use alchemii_wii::remote::library_scale;
+use rewiind_wii::remote::library_scale;
 
 /// Bytes searched per sampled field: all of main memory in under a second, well under a
 /// millisecond at a time.

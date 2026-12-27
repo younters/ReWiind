@@ -146,7 +146,7 @@ mod tests {
     use aes::cipher::BlockModeEncrypt;
     use nod::read::{DiscOptions, DiscReader, PartitionOptions};
 
-    const KEY: [u8; 16] = *b"alchemii-sectors";
+    const KEY: [u8; 16] = *b"rewiind-sectors!";
 
     /// Encrypt `plain` (a multiple of 0x7c00 bytes) into raw sectors after `base` bytes of padding.
     fn image(plain: &[u8], base: usize) -> Vec<u8> {
@@ -206,10 +206,10 @@ mod tests {
         assert!(crypt.cache.len() <= CACHED);
     }
 
-    /// Set ALCHEMII_WII_ISO to a plain encrypted Wii ISO to compare against nod.
+    /// Set REWIIND_WII_ISO to a plain encrypted Wii ISO to compare against nod.
     #[test]
     fn matches_nod_on_a_real_iso_when_given_one() {
-        let Some(path) = std::env::var_os("ALCHEMII_WII_ISO") else {
+        let Some(path) = std::env::var_os("REWIIND_WII_ISO") else {
             return;
         };
         let file: Box<dyn ByteSource> = Box::new(std::fs::File::open(&path).unwrap());

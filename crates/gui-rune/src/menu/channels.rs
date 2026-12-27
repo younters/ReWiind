@@ -117,9 +117,9 @@ pub(super) fn tile(s: &State, slot: usize, u: f32, focused: bool) -> El {
             );
         }
         empty.child(
-            s.pic(Picture::Fin)
-                .size(68. * u, 48. * u)
-                .absolute(92. * u, 44. * u)
+            s.pic(Picture::Twin)
+                .size(68. * u, 68. * u)
+                .absolute(92. * u, 34. * u)
                 .opacity(0.24),
         )
     };

@@ -40,13 +40,13 @@ export async function clearSaveSlots(storage, scope) {
 
 // Opens a title's page with the disc that the site's server offers, which only a page that
 // starts by itself asks for. Its start is held back until the driver has made the settings and
-// sets `alchemiiDriverStart`.
+// sets `rewiindDriverStart`.
 export async function holdServedStart(url, send) {
     url.searchParams.set("play", "");
     await send("Page.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", { source: `
         addEventListener("click", event => {
-            if (event.target.id === "start" && !window.alchemiiDriverStart) event.stopImmediatePropagation();
+            if (event.target.id === "start" && !window.rewiindDriverStart) event.stopImmediatePropagation();
         }, true);
     ` });
 }

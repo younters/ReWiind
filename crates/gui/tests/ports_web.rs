@@ -1,5 +1,5 @@
 //! The browser's mirror of the port resolver (`crates/cli/web/gamepads.mjs`) resolves the
-//! shared vectors as `alchemii_gui::ports::resolve` does (spec 06d §6).
+//! shared vectors as `rewiind_gui::ports::resolve` does (spec 06d §6).
 #![allow(clippy::unwrap_used)]
 
 use std::{path::Path, process::Command};

@@ -1,9 +1,9 @@
-use alchemii_gfx::{
+use rewiind_gfx::{
     Backend, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, DepthState,
     PipelineDesc, PipelineKind, Shader, VertexLayout, color_write,
 };
-use alchemii_render::Draw;
-use alchemii_shader::{EfbOutput, Key, VertexInputs, writes_frag_depth};
+use rewiind_render::Draw;
+use rewiind_shader::{EfbOutput, Key, VertexInputs, writes_frag_depth};
 
 use crate::formats::bitwise_logic;
 use crate::geometry;
@@ -49,7 +49,7 @@ pub(crate) enum Pass {
 pub struct Plan {
     pub general: bool,
     /// The render pipelines with the depth buffer, by [`Pass`], where already looked up.
-    pub compiled: [Option<alchemii_gfx::Pipeline>; 3],
+    pub compiled: [Option<rewiind_gfx::Pipeline>; 3],
     pub main: Pipeline,
     pub alpha: Option<Pipeline>,
     pub early: Option<Pipeline>,
@@ -403,7 +403,7 @@ impl Pipeline {
         samples: u32,
         depth_buffer: bool,
         replacements: bool,
-    ) -> alchemii_gfx::Pipeline {
+    ) -> rewiind_gfx::Pipeline {
         gfx.create_pipeline(&self.desc(module, samples, depth_buffer, replacements))
     }
 
@@ -596,7 +596,7 @@ impl Fixed {
                 module,
                 "vs_main",
                 self.fragment,
-                alchemii_gfx::Binding::gx(replacements),
+                rewiind_gfx::Binding::gx(replacements),
             )
         }
     }
@@ -681,8 +681,8 @@ fn blending(mode: u32, has_alpha: bool) -> (Option<BlendState>, bool) {
 
 #[cfg(test)]
 mod tests {
-    use alchemii_gx::Primitive;
-    use alchemii_shader::trimmed_efb_wgsl;
+    use rewiind_gx::Primitive;
+    use rewiind_shader::trimmed_efb_wgsl;
 
     use super::*;
     use crate::fast_tests::state;
@@ -716,7 +716,7 @@ mod tests {
     /// The main pipeline's shader for a one-stage draw that samples map 0 through coordinate 0,
     /// with sampler mode `mode` and LOD word `lod`, from an image of `levels` levels.
     fn textured_shader(mode: u32, lod: u32, levels: usize) -> String {
-        let image = alchemii_render::Image {
+        let image = rewiind_render::Image {
             id: 1,
             size: [8, 8],
             format: 6,
@@ -727,7 +727,7 @@ mod tests {
             key_unavailable: false,
             retained_mips: None,
         };
-        let mut images: [Option<std::sync::Arc<alchemii_render::Image>>; 8] = Default::default();
+        let mut images: [Option<std::sync::Arc<rewiind_render::Image>>; 8] = Default::default();
         images[0] = Some(std::sync::Arc::new(image));
         let draw = Draw {
             state: state(

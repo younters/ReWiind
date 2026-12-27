@@ -13,8 +13,8 @@ mod common;
 use common::{
     ENTRY, NAMED_PLAY_BUILDS, Scratch, d, fixture_with_data_address, load_word, mtspr, x,
 };
-use alchemii_disc::Disc;
-use alchemii_runtime::{Config, HardwareConfig, Host, Profile, desktop};
+use rewiind_disc::Disc;
+use rewiind_runtime::{Config, HardwareConfig, Host, Profile, desktop};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 const DATA: u32 = 0x8004_0000;
@@ -1104,7 +1104,7 @@ fn program() -> (Vec<u32>, Vec<String>) {
     load_word(
         &mut asm.code,
         5,
-        alchemii_ppc::HID2_PSE | alchemii_ppc::HID2_LCE,
+        rewiind_ppc::HID2_PSE | rewiind_ppc::HID2_LCE,
     );
     asm.push([mtspr(5, 920), li(5, 0), mtspr(5, 912)]);
     // Install the handler, and a stub for each vector that records r3 up first.
@@ -1385,7 +1385,7 @@ fn loops_publish_every_register_wherever_they_stop() {
     let disc = root.join("extracted");
     for (name, play, tiers) in NAMED_PLAY_BUILDS {
         let out = root.join(name);
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -1446,7 +1446,7 @@ fn loops_publish_every_register_wherever_they_stop() {
 }
 
 fn shared_target() -> std::path::PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_alchemii"))
+    Path::new(env!("CARGO_BIN_EXE_rewiind"))
         .parent()
         .expect("binary directory")
         .join("direct-wasm-games")

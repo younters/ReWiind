@@ -1,5 +1,5 @@
 use super::{Context, HardwareConfig, ReadRequest, merge, micros, read_word, write_word};
-use alchemii_wii::disc_timing::positioning_us;
+use rewiind_wii::disc_timing::positioning_us;
 use serde::{Deserialize, Serialize};
 
 const ADDRESS_MASK: u32 = 0x03ff_ffe0;

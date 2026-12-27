@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use alchemii_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
+use rewiind_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {

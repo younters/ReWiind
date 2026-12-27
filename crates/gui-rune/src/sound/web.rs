@@ -3,7 +3,7 @@
 //! then effects are dropped and the music waits (`web/bridge.js`).
 
 use super::{Message, Place, Sink};
-use alchemii_ui_sound::{Clip, Command, Desk, Levels, Mixer, Request, gain};
+use rewiind_ui_sound::{Clip, Command, Desk, Levels, Mixer, Request, gain};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -84,7 +84,7 @@ impl Speaker {
                 next
             }
         };
-        let wait = f64::from(wait) / f64::from(alchemii_ui_sound::RATE);
+        let wait = f64::from(wait) / f64::from(rewiind_ui_sound::RATE);
         play(id, wait, gain(self.effects), clip.ducks);
     }
 
@@ -108,7 +108,7 @@ impl Speaker {
                 let mut frames = vec![[0.; 2]; CHUNK];
                 self.mixer.mix(&mut frames);
                 music(frames.as_flattened());
-                queued += CHUNK as f64 / f64::from(alchemii_ui_sound::RATE);
+                queued += CHUNK as f64 / f64::from(rewiind_ui_sound::RATE);
             }
         }
         if !self.prepared {

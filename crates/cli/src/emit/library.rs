@@ -1,13 +1,13 @@
 //! What a game library holds besides the shards (spec 01b): the descriptor the app reads and
 //! the runtime calls that go through the app's functions. It uses only the symbols every
-//! emitter defines (`alchemii_shard<n>_regions`) and calls (`pprt_*`).
+//! emitter defines (`rewiind_shard<n>_regions`) and calls (`pprt_*`).
 
 use super::Emission;
 use crate::lift::Region;
-use alchemii_codegen::ir::Linkage;
-use alchemii_codegen::tables::{Record, Tables};
-use alchemii_disc::Identity;
-use alchemii_runtime::{Config, PLAY_INTERFACE_VERSION, Profile, game_library};
+use rewiind_codegen::ir::Linkage;
+use rewiind_codegen::tables::{Record, Tables};
+use rewiind_disc::Identity;
+use rewiind_runtime::{Config, PLAY_INTERFACE_VERSION, Profile, game_library};
 use std::fmt::Write as _;
 
 /// An LLVM array constant of `bytes`.
@@ -39,7 +39,7 @@ impl Items {
     }
 }
 
-/// What a game library holds besides the shards: `GameDescriptor` as `alchemii_game`, and each
+/// What a game library holds besides the shards: `GameDescriptor` as `rewiind_game`, and each
 /// runtime function as a jump through the slot the app fills.
 #[derive(Default)]
 pub(super) struct Module {
@@ -113,7 +113,7 @@ define hidden {result} @{name}({arguments}) nounwind {{
         }
         for (_, record, _) in &self.tables.constants {
             for (_, to) in &record.pointers {
-                if to.starts_with("alchemii_shard") {
+                if to.starts_with("rewiind_shard") {
                     line(format_args!("@{to} = external hidden constant ptr"));
                 }
             }
@@ -162,7 +162,7 @@ pub(super) fn module(
     boundary: &[u8],
 ) -> Module {
     let mut m = Module::default();
-    // The structures of `alchemii_runtime::game_library`, field by field.
+    // The structures of `rewiind_runtime::game_library`, field by field.
     let mut slots = Vec::new();
     for import in game_library::imports() {
         let slot = format!("slot.{}", import.name);
@@ -189,7 +189,7 @@ pub(super) fn module(
         .enumerate()
         .map(|(shard, count)| {
             let mut record = Record::default();
-            Items(Some((format!("alchemii_shard{shard}_regions"), *count))).add_to(&mut record);
+            Items(Some((format!("rewiind_shard{shard}_regions"), *count))).add_to(&mut record);
             record
         })
         .collect();
@@ -269,7 +269,7 @@ pub(super) fn module(
 
 #[cfg(test)]
 mod tests {
-    use alchemii_runtime::game_library;
+    use rewiind_runtime::game_library;
     use std::collections::BTreeMap;
 
     /// Every `declare` of a `pprt_*` function in `text`, by name.

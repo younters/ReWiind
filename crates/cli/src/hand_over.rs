@@ -1,9 +1,9 @@
 //! What comes after a title that ended: the rules of the main screen (spec 07 sections 2 and 3).
-//! With the player's own Wii Menu as the main screen, games go back to it instead of Alchemii's
+//! With the player's own Wii Menu as the main screen, games go back to it instead of ReWiind's
 //! home menu.
 
-use alchemii_gui_rune::main_screen::MainScreen;
-use alchemii_runtime::desktop::{HOME_TITLE, SWITCHED_OFF};
+use rewiind_gui_rune::main_screen::MainScreen;
+use rewiind_runtime::desktop::{HOME_TITLE, SWITCHED_OFF};
 
 /// How a title ended.
 #[derive(Clone, Copy, Default)]
@@ -18,17 +18,17 @@ pub(crate) struct Ended {
     pub again: bool,
     /// It got as far as a picture.
     pub shown: bool,
-    /// The player chose Alchemii in the Wii Menu's window.
-    pub alchemii: bool,
+    /// The player chose ReWiind in the Wii Menu's window.
+    pub rewiind: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// Alchemii's own home menu.
+    /// ReWiind's own home menu.
     Home,
     WiiMenu,
     Title(u64),
-    /// The main screen was closed, and Alchemii with it.
+    /// The main screen was closed, and ReWiind with it.
     Quit,
 }
 
@@ -44,8 +44,8 @@ impl Ended {
 /// What follows `ended`, and the main screen from then on.
 pub(crate) fn after(main: MainScreen, ended: Ended) -> (Next, MainScreen) {
     let stays = |next| (next, main);
-    if ended.wii_menu && ended.alchemii || ended.menu_failed() && ended.again {
-        return (Next::Home, MainScreen::Alchemii);
+    if ended.wii_menu && ended.rewiind || ended.menu_failed() && ended.again {
+        return (Next::Home, MainScreen::ReWiind);
     }
     match (ended.next, main) {
         // The player switched the console off. The main screen stays what it is.
@@ -54,7 +54,7 @@ pub(crate) fn after(main: MainScreen, ended: Ended) -> (Next, MainScreen) {
         (_, MainScreen::WiiMenu) if ended.failed => stays(Next::WiiMenu),
         _ if ended.failed => stays(Next::Home),
         (Some(title), _) if title != HOME_TITLE => stays(Next::Title(title)),
-        (_, MainScreen::Alchemii) => stays(Next::Home),
+        (_, MainScreen::ReWiind) => stays(Next::Home),
         (None, MainScreen::WiiMenu) if ended.wii_menu => stays(Next::Quit),
         (_, MainScreen::WiiMenu) => stays(Next::WiiMenu),
     }
@@ -63,7 +63,7 @@ pub(crate) fn after(main: MainScreen, ended: Ended) -> (Next, MainScreen) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use MainScreen::{Alchemii, WiiMenu};
+    use MainScreen::{ReWiind, WiiMenu};
 
     const GAME: u64 = 0x0001_0000_5445_5354;
 
@@ -75,7 +75,7 @@ mod tests {
                 shown: true,
                 ..Ended::default()
             };
-            assert_eq!(after(Alchemii, ended), (Next::Home, Alchemii));
+            assert_eq!(after(ReWiind, ended), (Next::Home, ReWiind));
             assert_eq!(after(WiiMenu, ended), (Next::WiiMenu, WiiMenu));
         }
         let other = Ended {
@@ -91,7 +91,7 @@ mod tests {
                 ..Ended::default()
             };
             let next = match main {
-                Alchemii => Next::Home,
+                ReWiind => Next::Home,
                 WiiMenu => Next::WiiMenu,
             };
             assert_eq!(after(main, failed), (next, main));
@@ -116,18 +116,18 @@ mod tests {
     }
 
     #[test]
-    fn choosing_alchemii_or_a_wii_menu_that_fails_twice_leads_to_alchemiis_own() {
+    fn choosing_rewiind_or_a_wii_menu_that_fails_twice_leads_to_rewiinds_own() {
         let ended = Ended {
             wii_menu: true,
             next: Some(HOME_TITLE),
             shown: true,
             ..Ended::default()
         };
-        let alchemii = Ended {
-            alchemii: true,
+        let rewiind = Ended {
+            rewiind: true,
             ..ended
         };
-        assert_eq!(after(WiiMenu, alchemii), (Next::Home, Alchemii));
+        assert_eq!(after(WiiMenu, rewiind), (Next::Home, ReWiind));
         for failed in [
             Ended {
                 failed: true,
@@ -145,7 +145,7 @@ mod tests {
                 again: true,
                 ..failed
             };
-            assert_eq!(after(WiiMenu, again), (Next::Home, Alchemii));
+            assert_eq!(after(WiiMenu, again), (Next::Home, ReWiind));
         }
     }
 }

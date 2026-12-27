@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use alchemii_render::Range;
+use rewiind_render::Range;
 
 /// Copies of a place read in a row before the next one is read early.
 const TRUST: u8 = 2;

@@ -3,13 +3,13 @@
 #[path = "support/mod.rs"]
 mod gpu_test;
 
-use alchemii_gfx::{Backend, Format, Roles, TextureDesc};
-use alchemii_gpu::{Options, OwnedTexture};
-use alchemii_gx::{Decoder, Memory, Primitive, Sink, State, Vertex};
-use alchemii_render::{Band, Clear, Command, Copy, Frame, Present, Range, Rect};
+use rewiind_gfx::{Backend, Format, Roles, TextureDesc};
+use rewiind_gpu::{Options, OwnedTexture};
+use rewiind_gx::{Decoder, Memory, Primitive, Sink, State, Vertex};
+use rewiind_render::{Band, Clear, Command, Copy, Frame, Present, Range, Rect};
 
-type Renderer = alchemii_gpu::Renderer<gpu_test::Gfx>;
-type Picture = alchemii_gpu::Picture<gpu_test::Gfx>;
+type Renderer = rewiind_gpu::Renderer<gpu_test::Gfx>;
+type Picture = rewiind_gpu::Picture<gpu_test::Gfx>;
 
 /// Presents `picture` into a new RGBA8 target of its window size and reads it back.
 fn window_rgba(gpu: &mut Renderer, picture: &Picture) -> Vec<u8> {
@@ -48,7 +48,7 @@ pub fn state(cp: &[(u8, u32)], xf: &[(u16, u32)], bp: &[(u8, u32)]) -> State {
         fn draw(&mut self, _: &State, _: Primitive, _: &[Vertex]) {}
         fn bp_write(&mut self, _: &State, _: u8, _: u32) {}
         fn display_list(&mut self, _: u32, _: u32) {}
-        fn problem(&mut self, issue: alchemii_gx::Problem) {
+        fn problem(&mut self, issue: rewiind_gx::Problem) {
             panic!("{issue:?}");
         }
     }
@@ -150,11 +150,11 @@ fn draws_and_clears_then_reads_back_a_scaled_frame() {
     let pic = gpu.push(present(newer, None)).unwrap();
     assert_eq!(gpu.capture(pic).unwrap().rgb, [1, 2, 3].repeat(64));
     let mut bytes = Vec::new();
-    alchemii_render::stream::Writer::new(&mut bytes)
+    rewiind_render::stream::Writer::new(&mut bytes)
         .unwrap()
         .push(&mut present(newer, Some(yuyv)))
         .unwrap();
-    let replayed = alchemii_render::stream::Reader::new(bytes.as_slice())
+    let replayed = rewiind_render::stream::Reader::new(bytes.as_slice())
         .unwrap()
         .read()
         .unwrap()
@@ -278,7 +278,7 @@ fn picture(gpu: &mut Renderer, state: &State, size: [u32; 2]) -> Picture {
 
 #[test]
 fn draws_from_retained_texture_and_from_rewritten_ram() {
-    use alchemii_render::{Draw, Image};
+    use rewiind_render::{Draw, Image};
     use std::sync::Arc;
 
     let Some(mut gpu) = gpu(1) else {
@@ -372,7 +372,7 @@ fn draws_from_retained_texture_and_from_rewritten_ram() {
 
 #[test]
 fn samples_retained_mips_at_guest_resolution() {
-    use alchemii_render::{Draw, Image};
+    use rewiind_render::{Draw, Image};
     use std::sync::Arc;
     for scale in [1, 2] {
         let Some(mut gpu) = gpu(scale) else {
@@ -451,7 +451,7 @@ fn samples_retained_mips_at_guest_resolution() {
 
 #[test]
 fn samples_cropped_ia8_and_rgba8_copies_at_guest_resolution() {
-    use alchemii_render::{Draw, Image};
+    use rewiind_render::{Draw, Image};
     use std::sync::Arc;
 
     for (format, tile_bytes) in [(3, 32), (6, 64)] {
@@ -604,7 +604,7 @@ fn a_swapped_depth_copy_holds_the_top_byte_as_intensity() {
 #[test]
 #[ignore = "release GPU throughput measurement"]
 fn heavy_scene() {
-    use alchemii_render::{Draw, Image};
+    use rewiind_render::{Draw, Image};
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -660,7 +660,7 @@ fn heavy_scene() {
     // these same packets, with disk I/O and decoding timed separately by the caller.
     let mut recording = Vec::new();
     {
-        use alchemii_render::stream::Writer;
+        use rewiind_render::stream::Writer;
         let mut writer = Writer::new(&mut recording).unwrap();
         for draw in scene {
             writer.push(&mut Command::Draw(Box::new(draw))).unwrap();
@@ -668,7 +668,7 @@ fn heavy_scene() {
         writer.flush().unwrap();
     }
     let mut reader =
-        alchemii_render::stream::Reader::new(std::io::Cursor::new(&recording)).unwrap();
+        rewiind_render::stream::Reader::new(std::io::Cursor::new(&recording)).unwrap();
     let mut scene = Vec::new();
     while let Some(Command::Draw(draw)) = reader.read().unwrap() {
         scene.push(draw);
@@ -689,10 +689,10 @@ fn heavy_scene() {
             }
             let pic = picture(&mut gpu, &states[0], [640, 480]);
             gpu.backend()
-                .wait(gpu.backend().submit(&alchemii_gfx::List::new()));
+                .wait(gpu.backend().submit(&rewiind_gfx::List::new()));
             timings.push(start.elapsed());
             if frame_index + 1 == FRAMES
-                && let Some(directory) = std::env::var_os("ALCHEMII_HEAVY_SCENE_CAPTURE_DIR")
+                && let Some(directory) = std::env::var_os("REWIIND_HEAVY_SCENE_CAPTURE_DIR")
             {
                 let path = std::path::PathBuf::from(directory).join(format!("scale-{scale}.rgb"));
                 std::fs::write(path, gpu.capture(pic).unwrap().rgb).unwrap();
@@ -718,7 +718,7 @@ fn heavy_scene() {
 
 #[test]
 fn early_depth_updates_survive_alpha_rejection() {
-    use alchemii_render::Draw;
+    use rewiind_render::Draw;
 
     let Some(mut gpu) = gpu(1) else {
         println!("Depth test skipped: no GPU device");
@@ -799,7 +799,7 @@ fn early_depth_updates_survive_alpha_rejection() {
 
 #[test]
 fn batching_preserves_overlapping_colour_and_depth() {
-    use alchemii_render::Draw;
+    use rewiind_render::Draw;
 
     let Some(mut gpu) = gpu(1) else {
         println!("GPU batch comparison skipped: no GPU device");
@@ -872,7 +872,7 @@ fn batching_preserves_overlapping_colour_and_depth() {
 
 #[test]
 fn batch_reuses_an_earlier_identical_uniform_block() {
-    use alchemii_render::Draw;
+    use rewiind_render::Draw;
 
     let Some(mut gpu) = gpu(1) else {
         println!("GPU uniform reuse skipped: no GPU device");
@@ -936,7 +936,7 @@ fn batch_reuses_an_earlier_identical_uniform_block() {
 
 #[test]
 fn mip_selection_matches_expanded_triangles() {
-    use alchemii_render::{Draw, Image};
+    use rewiind_render::{Draw, Image};
     use std::sync::Arc;
 
     let Some(mut gpu) = gpu(1) else {
@@ -1115,7 +1115,7 @@ fn display_weaves_interlaced_rows_without_changing_field_capture() {
 
 #[test]
 fn passes_without_depth_keep_the_depth_buffer_and_carry_fills_past_copies() {
-    use alchemii_render::Draw;
+    use rewiind_render::Draw;
 
     let Some(mut gpu) = gpu(1) else {
         println!("GPU depth-free pass test skipped: no GPU device");
@@ -1309,7 +1309,7 @@ fn fills_in_a_copys_filter_rows_are_not_carried_past_it() {
 /// shows what one that waits shows, before, while and after.
 #[test]
 fn a_new_state_draws_the_same_while_its_pipeline_compiles() {
-    use alchemii_render::Draw;
+    use rewiind_render::Draw;
 
     let (Some(mut waits), Some(mut goes_on)) = (gpu(1), gpu(1)) else {
         println!("First-visit comparison skipped: no GPU device");

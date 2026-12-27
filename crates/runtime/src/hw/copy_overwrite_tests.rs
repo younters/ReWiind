@@ -80,8 +80,8 @@ fn issue_strided(m: &mut Machine, destination: u32, bytes: usize, stride: usize)
         };
         let mut copy = Copy {
             pending_ram: true,
-            state: alchemii_gx::State::from_register_words(
-                &[0; alchemii_gx::State::REGISTER_SNAPSHOT_WORDS],
+            state: rewiind_gx::State::from_register_words(
+                &[0; rewiind_gx::State::REGISTER_SNAPSHOT_WORDS],
             )
             .unwrap(),
             control: 1 << 4,

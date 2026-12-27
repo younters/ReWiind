@@ -10,7 +10,7 @@ use crate::{Machine, PLAY_INTERFACE_VERSION, RegionFn};
 use std::ffi::c_char;
 
 /// The symbol a game library exports: a constant `GameDescriptor`.
-pub const SYMBOL: &str = "alchemii_game";
+pub const SYMBOL: &str = "rewiind_game";
 pub const MAGIC: [u8; 8] = *b"PPGAME\0\x01";
 
 /// `count` items at `data`. The app reads it only while the count is not zero.
@@ -280,7 +280,7 @@ pub enum Refused {
 }
 
 impl Refused {
-    /// The status `alchemii play` ends with, which the home menu reads.
+    /// The status `rewiind play` ends with, which the home menu reads.
     pub const OLDER_STATUS: u8 = 43;
     pub const NEWER_STATUS: u8 = 44;
     pub const BROKEN_STATUS: u8 = 45;
@@ -311,7 +311,7 @@ impl std::fmt::Display for Refused {
         match self {
             Self::Older => f.write_str("This game was built for an older version. Build it again."),
             Self::Newer => f.write_str(
-                "This game was built by a newer Alchemii. Update Alchemii, or build it again.",
+                "This game was built by a newer ReWiind. Update ReWiind, or build it again.",
             ),
             Self::Broken(_) => f.write_str("This game's files are damaged. Build it again."),
             Self::NoRoom => f.write_str(crate::guest_ram::NO_ROOM),
@@ -443,7 +443,7 @@ mod host {
                 && game.profile != 0
                 && let Err(why) = crate::guest_ram::available()
             {
-                eprintln!("alchemii: {why}");
+                eprintln!("rewiind: {why}");
                 return Err(Refused::NoRoom);
             }
         }
@@ -600,7 +600,7 @@ mod host {
                 if let Refused::Broken(why) = &refused {
                     eprintln!("game library {}: {why}", library.display());
                 }
-                eprintln!("alchemii: {refused}");
+                eprintln!("rewiind: {refused}");
                 return Ok(refused.status());
             }
         };

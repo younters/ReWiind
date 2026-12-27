@@ -10,14 +10,14 @@
 
 use std::sync::Arc;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Aspect, Backend, Binding, BindingType, Blit, Entry, Format, Id, List, PassDesc, Pipeline,
     PipelineDesc, PipelineKind, Read, ReadState, Rect, Ring, Roles, Sampler, SamplerDesc,
     ShaderCode, Start, Texture, TextureDesc,
 };
-use alchemii_shader::Utility;
-use alchemii_vulkan::device::Validation;
-use alchemii_vulkan::{Device, Error, Options, Vulkan};
+use rewiind_shader::Utility;
+use rewiind_vulkan::device::Validation;
+use rewiind_vulkan::{Device, Error, Options, Vulkan};
 
 const FRAMES: u32 = 300;
 const ALL: Roles =
@@ -40,7 +40,7 @@ fn device(validation: Validation) -> Option<Arc<Device>> {
 
 /// A pipeline that shows one texture in another.
 fn show(gpu: &Vulkan, format: Format) -> Pipeline {
-    let words = alchemii_shader::utility_spirv(Utility::Present);
+    let words = rewiind_shader::utility_spirv(Utility::Present);
     let shader = gpu.create_shader(ShaderCode::SpirV(&words));
     let bindings = vec![Binding::image(0), Binding::new(1, BindingType::Sampler)];
     let mut desc = PipelineDesc::new(PipelineKind::Blit, shader, "vs_main", "fs_main", bindings);

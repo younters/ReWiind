@@ -1,8 +1,8 @@
 // The Rune shell's message boundary with the page (docs/rune-gui-rust.md, slice 6). The page
-// installs `globalThis.alchemiiShell` (crates/cli/web/shell.mjs); every call carries JSON both
+// installs `globalThis.rewiindShell` (crates/cli/web/shell.mjs); every call carries JSON both
 // ways, and a thrown error comes back as `{ "error": message }`.
 export function call(name, arg) {
-    const shell = globalThis.alchemiiShell;
+    const shell = globalThis.rewiindShell;
     const f = shell?.[name];
     if (typeof f !== "function") return JSON.stringify({ error: `The page has no ${name}.` });
     try {

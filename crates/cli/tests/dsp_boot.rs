@@ -179,7 +179,7 @@ fn dsp_startup_loader_report_and_audio_capture_match_in_both_paths() {
     let out = path.join("out");
     let config = path.join("config.json");
     fs::write(&config, br#"{"core_hz":1000000}"#).unwrap();
-    let build = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let build = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -199,7 +199,7 @@ fn dsp_startup_loader_report_and_audio_capture_match_in_both_paths() {
     let run = |fallback, fast: Option<&str>| {
         let report = path.join("report.json");
         let audio = path.join("audio.json");
-        let mut command = Command::new(out.join("alchemii-game"));
+        let mut command = Command::new(out.join("rewiind-game"));
         command
             .arg(&disc)
             .args(["--guest-result", "--max-cycles", "4000", "--report"])

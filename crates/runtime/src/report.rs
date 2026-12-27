@@ -551,7 +551,7 @@ impl Machine {
             dsp_program_mails: &'a [u32],
             unknown_extension_keys: [u64; 4],
             hci_commands: &'a [(u16, u64)],
-            bluetooth: Option<&'a alchemii_wii::bluetooth::Traffic>,
+            bluetooth: Option<&'a rewiind_wii::bluetooth::Traffic>,
             dsp_unknown_loader_commands: Option<&'a std::collections::BTreeSet<u32>>,
             dsp_unmapped_uploads: u64,
             dsp_unmapped_aux_transfers: u64,
@@ -667,7 +667,7 @@ impl Machine {
             frames,
             card_commands: self.memory_cards().and_then(|cards| {
                 let counts =
-                    std::array::from_fn(|i| cards[i].as_ref().map(alchemii_card::Card::counts));
+                    std::array::from_fn(|i| cards[i].as_ref().map(rewiind_card::Card::counts));
                 counts.iter().any(Option::is_some).then_some(counts)
             }),
             termination_error,

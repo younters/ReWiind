@@ -1,7 +1,7 @@
 #![cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
 #![allow(clippy::unwrap_used)]
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Config, HardwareConfig, Host, Machine, NullBus, Profile, Stop,
     desktop::{attach_fast_dsp, finish_fast_dsp},
     hw::{DSP, PI, dsp_dry_statistics},

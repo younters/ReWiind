@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use alchemii_render::{Clear, Copy, Draw, HEIGHT, Rect, WIDTH};
+use rewiind_render::{Clear, Copy, Draw, HEIGHT, Rect, WIDTH};
 
 use super::{Ineligible, contains, defines_pixels, orthographic};
 
@@ -482,7 +482,7 @@ fn independent_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_render::Range;
+    use rewiind_render::Range;
 
     #[test]
     fn copy_producers_stay_flat_across_repeated_fields() {
@@ -502,7 +502,7 @@ mod tests {
         };
         let mut copy = Copy {
             pending_ram: false,
-            state: alchemii_gx::Decoder::new().state().clone(),
+            state: rewiind_gx::Decoder::new().state().clone(),
             control: 0,
             rect: Rect {
                 x: 0,

@@ -21,7 +21,7 @@ fn checked(output: Output) -> Output {
 }
 
 fn build(disc: &Path, dir: &Path, extra: &[&str]) -> Output {
-    common::alchemii()
+    common::rewiind()
         .arg("build")
         .arg(disc)
         .arg("--out")
@@ -46,7 +46,7 @@ fn guest_can_invalidate_and_use_the_locked_cache() {
     code.extend([mtspr(5, 543), mtspr(5, 542)]);
     code.push(x(0, 0, 4, 470, false)); // dcbi
 
-    load_word(&mut code, 5, alchemii_ppc::HID2_LCE);
+    load_word(&mut code, 5, rewiind_ppc::HID2_LCE);
     code.push(mtspr(5, 920));
     load_word(&mut code, 5, 0x1122_3344);
     code.extend([
@@ -81,7 +81,7 @@ fn guest_can_invalidate_and_use_the_locked_cache() {
     checked(build(&disc, &out, &[]));
     for args in [&[][..], &["--fallback"][..]] {
         let run = checked(
-            Command::new(out.join("alchemii-game"))
+            Command::new(out.join("rewiind-game"))
                 .arg(&disc)
                 .args(["--guest-result", "--max-cycles", "1000"])
                 .args(args)
@@ -135,7 +135,7 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
     fs::write(&disc, &fixture.iso).unwrap();
     checked(build(&disc, &first, &[]));
     let run = checked(
-        Command::new(first.join("alchemii-game"))
+        Command::new(first.join("rewiind-game"))
             .arg(&disc)
             .arg("--guest-result")
             .output()
@@ -148,7 +148,7 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
 
     let inspect = |extra: &[&str]| {
         checked(
-            common::alchemii()
+            common::rewiind()
                 .arg("inspect")
                 .arg(&disc)
                 .args(extra)
@@ -169,7 +169,7 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
     let mut bytes = fixture.iso;
     bytes[0] = b'Z';
     fs::write(&other, &bytes).unwrap();
-    let run = Command::new(first.join("alchemii-game"))
+    let run = Command::new(first.join("rewiind-game"))
         .arg(&other)
         .output()
         .unwrap();
@@ -179,7 +179,7 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
     bytes[0] = b'P';
     bytes[common::DOL_OFFSET + 0x100 + fixture_program(0).len() * 4 + 3] = 10;
     fs::write(&other, bytes).unwrap();
-    let run = Command::new(first.join("alchemii-game"))
+    let run = Command::new(first.join("rewiind-game"))
         .arg(&other)
         .output()
         .unwrap();
@@ -239,7 +239,7 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
     } else {
         assert!(output.status.success(), "{stderr}");
         assert!(stderr.contains("stage 5: built"), "{stderr}");
-        let wasm = fs::read(first.join("alchemii-game.wasm")).unwrap();
+        let wasm = fs::read(first.join("rewiind-game.wasm")).unwrap();
         assert_eq!(&wasm[..4], b"\0asm");
         let repeat = checked(build(&disc, &first, &target));
         let stderr = String::from_utf8_lossy(&repeat.stderr);
@@ -276,8 +276,8 @@ fn builds_and_runs_a_headless_executable_with_atomic_caches() {
 
 #[test]
 fn direct_boot_places_bi2_below_the_reserved_fst() {
-    use alchemii_disc::Disc;
-    use alchemii_runtime::{Config, HardwareConfig, Host, Profile, desktop};
+    use rewiind_disc::Disc;
+    use rewiind_runtime::{Config, HardwareConfig, Host, Profile, desktop};
 
     struct HostWithoutDevices;
     impl Host for HostWithoutDevices {}
@@ -331,8 +331,8 @@ fn direct_boot_places_bi2_below_the_reserved_fst() {
 
 #[test]
 fn direct_boot_entry_can_push_a_frame_below_boot_data() {
-    use alchemii_disc::Disc;
-    use alchemii_runtime::{Config, HardwareConfig, Host, Profile, Stop, desktop};
+    use rewiind_disc::Disc;
+    use rewiind_runtime::{Config, HardwareConfig, Host, Profile, Stop, desktop};
 
     struct HostWithoutDevices;
     impl Host for HostWithoutDevices {}

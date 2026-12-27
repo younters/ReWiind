@@ -12,14 +12,14 @@ use super::{
     complete, complete_wii_reads, configure_remotes, executable_hash, worker_graphics,
 };
 use crate::{AudioBlock, Config, Controller, Frame, Host, Machine, RuntimeTable, Stop, Switches};
-pub use alchemii_audio as audio_stream;
-use alchemii_card::{Diverged, Merged, Slot, flash_identifier, format as format_card};
-use alchemii_disc::{ByteSource, Disc};
-use alchemii_wii::{remote, storage::Change};
+pub use rewiind_audio as audio_stream;
+use rewiind_card::{Diverged, Merged, Slot, flash_identifier, format as format_card};
+use rewiind_disc::{ByteSource, Disc};
+use rewiind_wii::{remote, storage::Change};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
 
-#[link(wasm_import_module = "alchemii")]
+#[link(wasm_import_module = "rewiind")]
 unsafe extern "C" {
     fn open_file(name: *const u8, length: usize) -> i32;
     fn file_size(file: i32) -> i64;
@@ -71,7 +71,7 @@ impl worker_graphics::Port for GraphicsPort {
 const OPTIONS: i32 = -1;
 const WII_STORAGE: i32 = -2;
 const CARD_A: i32 = -3;
-/// A slot file the page gives `alchemii_command(5)` (spec 06e section 7).
+/// A slot file the page gives `rewiind_command(5)` (spec 06e section 7).
 const STATE: i32 = -5;
 /// Send kind of a slot file.
 const SEND_STATE: u32 = 15;
@@ -448,7 +448,7 @@ fn open_disc(directory: bool, channel: bool) -> Result<Disc, String> {
     } else if channel {
         Source::open("")
             .and_then(|source| source.contents().map_err(io::Error::other))
-            .and_then(|bytes| alchemii_disc::Wad::from_bytes(&bytes))
+            .and_then(|bytes| rewiind_disc::Wad::from_bytes(&bytes))
             .and_then(Disc::from_wad)
     } else {
         Source::open("").and_then(|source| Disc::from_source(Box::new(source)))
@@ -493,7 +493,7 @@ impl Run {
         if options.site
             && !options.capture
             && let Some(banner) =
-                alchemii_disc::banner::read(&mut disc, options.settings.language())
+                rewiind_disc::banner::read(&mut disc, options.settings.language())
         {
             json(8, &banner)?;
         }
@@ -552,7 +552,7 @@ impl Run {
             storage,
             live: options.live,
             capture: options.capture,
-            wii: disc.identity.console == alchemii_disc::Console::Wii,
+            wii: disc.identity.console == rewiind_disc::Console::Wii,
             state: Rc::clone(&live),
         };
         let mut machine = boot_with_settings(
@@ -666,7 +666,7 @@ impl Run {
         let view = live.calibration.view();
         if live.reported_view != Some(view) {
             live.reported_view = Some(view);
-            let menu = alchemii_gui::MenuItems {
+            let menu = rewiind_gui::MenuItems {
                 home: self.options.site,
                 mouse_picture_pointer: view.available,
                 auto_pointer_calibration: view.auto_available,

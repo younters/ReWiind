@@ -5,7 +5,7 @@
 //! compared with `null_hashes.txt`. A change of a hash shows exactly which streams record
 //! differently, before any GPU runs them. Window-image settings (`PREPARE_*`) are left out: the
 //! pixel gate covers them. To pin new hashes after an intended change, run with
-//! `ALCHEMII_PIN_NULL_HASHES=1`.
+//! `REWIIND_PIN_NULL_HASHES=1`.
 
 use std::{
     fmt::Write as _,
@@ -14,8 +14,8 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use alchemii_gfx::null::Null;
-use alchemii_render::{Range, WindowField, stream};
+use rewiind_gfx::null::Null;
+use rewiind_render::{Range, WindowField, stream};
 
 use crate::{Options, Renderer};
 
@@ -115,7 +115,7 @@ fn v1_streams_record_the_pinned_lists() {
         .expect("gzip blob");
         writeln!(hashes, "{name} {:016x}", stream_hash(&raw)).expect("string write");
     }
-    if std::env::var_os("ALCHEMII_PIN_NULL_HASHES").is_some() {
+    if std::env::var_os("REWIIND_PIN_NULL_HASHES").is_some() {
         std::fs::write(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/null_hashes.txt"),
             &hashes,

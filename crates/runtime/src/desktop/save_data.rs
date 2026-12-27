@@ -14,9 +14,9 @@ pub use history::{RecoveryCopy, earlier_copies};
 pub(super) use individual::keep_for_menu;
 #[cfg(any(feature = "window-shell", test))]
 pub use individual::{Undo, delete_one, restore_one, undo_one};
-use alchemii_wii::storage::Change;
+use rewiind_wii::storage::Change;
 #[cfg(any(feature = "window-shell", test))]
-use alchemii_wii::storage::Storage;
+use rewiind_wii::storage::Storage;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "window-shell", test))]
 use serde_json::Value;
@@ -31,12 +31,12 @@ pub(super) use transaction::recover;
 
 const MIIS: &str = "/shared2/menu/FaceLib/RFL_DB.dat";
 #[cfg(any(feature = "window-shell", test))]
-const LEGACY: &[u8] = b"Alchemii desktop backup v1\n";
+const LEGACY: &[u8] = b"ReWiind desktop backup v1\n";
 #[cfg(any(feature = "window-shell", test))]
-const WHOLE: &[u8] = b"Alchemii desktop backup v2\n";
-const SINGLE: &[u8] = b"Alchemii save data v1\n";
+const WHOLE: &[u8] = b"ReWiind desktop backup v2\n";
+const SINGLE: &[u8] = b"ReWiind save data v1\n";
 #[cfg(any(feature = "window-shell", test))]
-const RECOVERY: &[u8] = b"Alchemii desktop recovery v1\n";
+const RECOVERY: &[u8] = b"ReWiind desktop recovery v1\n";
 const LIMIT: usize = 512 * 1024 * 1024;
 const CARD_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -147,7 +147,7 @@ pub(super) fn nand_id(path: &str) -> Option<Id> {
     ))
 }
 
-/// Whether the console has this file. The storage area also holds what Alchemii remembers beside
+/// Whether the console has this file. The storage area also holds what ReWiind remembers beside
 /// them, under names that are no paths, such as where a game has its key for extensions.
 pub(super) fn is_console_file(change: &Change) -> bool {
     change_path(change).starts_with('/')
@@ -259,8 +259,8 @@ pub fn list(root: &Path) -> io::Result<List> {
     let card_path = card_path(root)?;
     match optional(bounded_read(&card_path, CARD_LIMIT)) {
         Ok(Some(card)) => {
-            result.free_blocks = alchemii_card::free_blocks(&card);
-            if let Some(entries) = alchemii_card::directory(&card) {
+            result.free_blocks = rewiind_card::free_blocks(&card);
+            if let Some(entries) = rewiind_card::directory(&card) {
                 let changed = fs::metadata(card_path)
                     .and_then(|metadata| metadata.modified())
                     .ok()
@@ -353,7 +353,7 @@ fn verified_body(bytes: &[u8]) -> io::Result<&[u8]> {
 
 #[cfg(any(feature = "window-shell", test))]
 fn invalid_backup() -> io::Error {
-    io::Error::other("Invalid or incomplete Alchemii backup.")
+    io::Error::other("Invalid or incomplete ReWiind backup.")
 }
 
 #[cfg(any(feature = "window-shell", test))]
@@ -365,7 +365,7 @@ fn archive_parts(body: &[u8]) -> io::Result<(&[u8], &[u8])> {
     Ok((&body[..split], &body[split + 1..]))
 }
 
-fn card_id(entry: &alchemii_card::DirectoryEntry<'_>) -> Id {
+fn card_id(entry: &rewiind_card::DirectoryEntry<'_>) -> Id {
     Id::GameCube {
         code: entry.code(),
         file_name: entry.file_name(),
@@ -374,7 +374,7 @@ fn card_id(entry: &alchemii_card::DirectoryEntry<'_>) -> Id {
 
 fn export_card_save(root: &Path, id: Id, file: &Path) -> io::Result<()> {
     let card = bounded_read(&card_path(root)?, CARD_LIMIT)?;
-    let entries = alchemii_card::directory(&card)
+    let entries = rewiind_card::directory(&card)
         .ok_or_else(|| io::Error::other("The memory card directory could not be read."))?;
     let entry = entries
         .iter()
@@ -443,7 +443,7 @@ fn export_all(root: &Path, config: Value, settings: Value, file: &Path) -> Resul
             .filter(|record| nand_id(change_path(record)).is_some())
             .collect();
         let card = optional(bounded_read(&card_path(root)?, CARD_LIMIT))?.unwrap_or_default();
-        if !card.is_empty() && alchemii_card::free_blocks(&card).is_none() {
+        if !card.is_empty() && rewiind_card::free_blocks(&card).is_none() {
             return Err(io::Error::other("The memory card could not be read."));
         }
         write_archive(
@@ -505,7 +505,7 @@ fn restore_all(
         if !config.is_object() || !settings.is_object() {
             return Err(invalid_backup());
         }
-        if !card.is_empty() && alchemii_card::free_blocks(card).is_none() {
+        if !card.is_empty() && rewiind_card::free_blocks(card).is_none() {
             return Err(io::Error::other(
                 "The backup contains a damaged memory card.",
             ));

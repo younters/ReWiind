@@ -9,12 +9,12 @@
 
 use std::{cell::RefCell, ops::Deref, sync::Arc};
 
-use alchemii_gfx::{Backend, Format, Roles, TextureDesc};
+use rewiind_gfx::{Backend, Format, Roles, TextureDesc};
 
 /// A texture with its description and the id lists name it by.
 #[derive(Debug)]
 pub struct GpuTexture<B: Backend> {
-    pub id: alchemii_gfx::Texture,
+    pub id: rewiind_gfx::Texture,
     pub desc: TextureDesc,
     gfx: B,
 }
@@ -114,7 +114,7 @@ impl<B: Backend> OwnedTexture<B> {
     }
 
     /// A texture made elsewhere (a surface's), let go with the last clone.
-    pub fn adopt(gfx: &B, id: alchemii_gfx::Texture, desc: TextureDesc) -> Self {
+    pub fn adopt(gfx: &B, id: rewiind_gfx::Texture, desc: TextureDesc) -> Self {
         Self(Arc::new(GpuTexture {
             id,
             desc,
@@ -142,7 +142,7 @@ impl<B: Backend> Deref for OwnedTexture<B> {
 
 /// A sampled view of every level of a texture, with the texture it keeps alive. Lists name
 /// the texture by id; there are no view objects.
-pub struct ImageView<B: Backend>(Option<OwnedTexture<B>>, alchemii_gfx::Texture);
+pub struct ImageView<B: Backend>(Option<OwnedTexture<B>>, rewiind_gfx::Texture);
 
 // By id, without asking the back end for `Debug`.
 impl<B: Backend> std::fmt::Debug for ImageView<B> {
@@ -159,17 +159,17 @@ impl<B: Backend> Clone for ImageView<B> {
 
 impl<B: Backend> ImageView<B> {
     /// A view of a texture someone else keeps alive.
-    pub fn unowned(id: alchemii_gfx::Texture) -> Self {
+    pub fn unowned(id: rewiind_gfx::Texture) -> Self {
         Self(None, id)
     }
 
-    pub fn id(&self) -> alchemii_gfx::Texture {
+    pub fn id(&self) -> rewiind_gfx::Texture {
         self.1
     }
 
     /// The binding of this view at `binding` in a `bind` record.
-    pub fn entry(&self, binding: u32) -> alchemii_gfx::Entry {
-        alchemii_gfx::Entry::texture(binding, self.1, 0, 0)
+    pub fn entry(&self, binding: u32) -> rewiind_gfx::Entry {
+        rewiind_gfx::Entry::texture(binding, self.1, 0, 0)
     }
 }
 

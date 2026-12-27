@@ -1,4 +1,4 @@
-//! Metal back end for the `alchemii-gfx` command lists (macOS).
+//! Metal back end for the `rewiind-gfx` command lists (macOS).
 //!
 //! Ported from the Zig back end on `origin/zig/port`: `zig/gfx/metal/*` and the kept half of
 //! `zig/metal/*` (device, resources, pipeline creation, MSL compile, depth-stencil states).
@@ -6,7 +6,7 @@
 //! is `docs/rust-no-wgpu.md`, stage 4.
 //!
 //! What lives here:
-//! - [`backend`]: [`Metal`], the `alchemii_gfx::Backend` executor over the modules below.
+//! - [`backend`]: [`Metal`], the `rewiind_gfx::Backend` executor over the modules below.
 //! - [`device`]: the system device and its queue, capability queries and limits.
 //! - [`library`]: MSL libraries compiled with fast math off, functions with constants.
 //! - [`pipeline`]: render pipeline descriptors, synchronous and background compiles, and the

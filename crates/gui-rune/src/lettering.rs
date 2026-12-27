@@ -1,6 +1,6 @@
 //! The texts in the titles' banners, in the menu's own font (spec 07, tile contents). The
 //! console's fonts, which the banners ask for, are its own.
-use alchemii_disc::icon::{Lettering, Line};
+use rewiind_disc::icon::{Lettering, Line};
 use rune_font::{FontRef, GlyphScratch, OutlineSink};
 use rune_text_fonts::default_fonts::native_inter_bytes;
 

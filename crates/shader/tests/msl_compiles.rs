@@ -7,7 +7,7 @@
 mod common;
 
 use common::Random;
-use alchemii_shader::{
+use rewiind_shader::{
     EfbOutput, Key, ModuleOptions, NativeFeatures, Utility, VertexInputs, efb_msl,
     enhanced_efb_msl, general_msl, msl, msl_with_features, trimmed_efb_msl, utility_msl,
     vertex_inputs, writes_frag_depth,
@@ -258,7 +258,7 @@ fn generated_msl_compiles() {
     }
     assert!(modules.len() > 100, "expected over a hundred modules");
 
-    let dir = std::env::temp_dir().join(format!("alchemii-msl-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rewiind-msl-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     let checker = dir.join("check.swift");

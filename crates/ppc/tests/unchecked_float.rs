@@ -1,4 +1,4 @@
-use alchemii_ppc::{Cpu, Float, FloatOp, HID2_PSE, MSR_FP, Precision, float};
+use rewiind_ppc::{Cpu, Float, FloatOp, HID2_PSE, MSR_FP, Precision, float};
 use std::{hint::black_box, time::Instant};
 
 #[inline(always)]

@@ -1,6 +1,6 @@
 //! Each game's list of the draw states whose pipelines it needed, kept in the storage area.
 //! The next run compiles them in the background from the start
-//! ([`alchemii_gpu::Renderer::compile_ahead`]), so scenes seen before do not wait for shaders.
+//! ([`rewiind_gpu::Renderer::compile_ahead`]), so scenes seen before do not wait for shaders.
 //! The list only ever saves time: a missing, damaged or outdated file changes no picture.
 
 use std::{
@@ -91,7 +91,7 @@ impl PipelineList {
             self.unwritten = None;
             let (path, bytes) = (self.path.clone(), encode(&self.states));
             self.writer = std::thread::Builder::new()
-                .name("alchemii-save-shaders".into())
+                .name("rewiind-save-shaders".into())
                 .spawn(move || write(&path, &bytes))
                 .ok();
         }
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn a_list_survives_a_run_and_damage_empties_it() {
-        let root = std::env::temp_dir().join(format!("alchemii-pipes-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-pipes-{}", std::process::id()));
         let path = root.join("game.pppipes");
         let mut list = PipelineList::open(path.clone());
         assert!(list.states().is_empty());

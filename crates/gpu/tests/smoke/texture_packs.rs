@@ -2,8 +2,8 @@
 
 use super::*;
 use gpu_test::wait;
-use alchemii_gpu::{PresentationOptions, texture_packs::Paths};
-use alchemii_render::{Draw, Image, Palette};
+use rewiind_gpu::{PresentationOptions, texture_packs::Paths};
+use rewiind_render::{Draw, Image, Palette};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -24,7 +24,7 @@ impl Fixture {
     fn new() -> Self {
         let n = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("alchemii-pack-test-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-pack-test-{}-{n}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -46,7 +46,7 @@ fn digest(bytes: &[u8]) -> String {
 fn indexed_key(levels: &[Vec<u8>], entry_one: u8) -> String {
     // C4, 9 × 5, 3 levels. Only index 1 is in bounds in either base tile.
     // Mips use index 2 and absent index 4. Index 3 appears in base padding only.
-    let mut input = b"AlchemiiTexture\x01\x08\x00\x09\x00\x05\x03".to_vec();
+    let mut input = b"ReWiindTexture\x01\x08\x00\x09\x00\x05\x03".to_vec();
     for level in levels {
         input.extend(level);
     }
@@ -55,7 +55,7 @@ fn indexed_key(levels: &[Vec<u8>], entry_one: u8) -> String {
 }
 
 fn intensity_key(byte: u8) -> String {
-    let mut input = b"AlchemiiTexture\x01\x01\x00\x08\x00\x04\x01".to_vec();
+    let mut input = b"ReWiindTexture\x01\x01\x00\x08\x00\x04\x01".to_vec();
     input.extend([byte; 32]);
     input.extend([255, 0, 0]);
     digest(&input)
@@ -247,7 +247,7 @@ fn texture_pack_is_used_in_the_widened_multisample_image() {
         dumps: Some(dumps.clone()),
     });
     wait(enhanced.configure_widescreen(
-        alchemii_gpu::WidescreenHud::Stretch,
+        rewiind_gpu::WidescreenHud::Stretch,
         PresentationOptions {
             anisotropy: 16,
             msaa: 4,
@@ -362,7 +362,7 @@ fn indexed_mip_pack_matches_by_content_and_dumps_original_levels() {
         vec![0x44; 32],
     ];
     let key = indexed_key(&original, 40);
-    let mut base_key = b"AlchemiiTexture\x01\x08\x00\x09\x00\x05\x01".to_vec();
+    let mut base_key = b"ReWiindTexture\x01\x08\x00\x09\x00\x05\x01".to_vec();
     base_key.extend(&original[0]);
     base_key.extend([0, 0, 1, 0, 1, 1, 255, 40]);
     png(

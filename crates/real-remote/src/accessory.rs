@@ -2,7 +2,7 @@
 //! accesses to the Remote one at a time, as the guest wrote them, and hands the Remote's
 //! answers back whole. Log lines name addresses, sizes, results and times, never data.
 
-use alchemii_wii::remote::{Accessory, AccessoryRequest, accessory_bytes};
+use rewiind_wii::remote::{Accessory, AccessoryRequest, accessory_bytes};
 
 /// How long the Remote may take for each answer before the next access goes out.
 pub(crate) const ANSWER_MS: u64 = 1_000;
@@ -161,10 +161,10 @@ impl OwnAccessory {
             // Another program, or the system's own driver, uses this Remote too.
             self.log(logs, || match address {
                 Some(address) => format!(
-                    "{name}: answer to a read Alchemii did not send, address {address:04x}, result {result}"
+                    "{name}: answer to a read ReWiind did not send, address {address:04x}, result {result}"
                 ),
                 None => format!(
-                    "{name}: answer to a write Alchemii did not send, result {result}"
+                    "{name}: answer to a write ReWiind did not send, result {result}"
                 ),
             });
             return;

@@ -2,8 +2,8 @@ use crate::{
     emit::{self, native::Compiler},
     lift,
 };
-use alchemii_disc::{Disc, Metadata, Wad};
-use alchemii_runtime::{Config, INTERFACE_VERSION};
+use rewiind_disc::{Disc, Metadata, Wad};
+use rewiind_runtime::{Config, INTERFACE_VERSION};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,9 +18,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub use alchemii_runtime::desktop::Settings as Options;
+pub use rewiind_runtime::desktop::Settings as Options;
 
-/// The `--jobs` value for a Cargo build Alchemii starts (spec 05 section 8.4), or `None`
+/// The `--jobs` value for a Cargo build ReWiind starts (spec 05 section 8.4), or `None`
 /// when `CARGO_BUILD_JOBS` is set and Cargo uses that.
 pub(crate) fn cargo_jobs() -> Option<usize> {
     std::env::var_os("CARGO_BUILD_JOBS")
@@ -85,11 +85,11 @@ pub(crate) fn clang() -> Result<(String, String)> {
         .arg("--version")
         .output()
         .map_err(|error| {
-            format!("clang unavailable ({error}). Install it with {install}, or set ALCHEMII_CLANG")
+            format!("clang unavailable ({error}). Install it with {install}, or set REWIIND_CLANG")
         })?;
     if !result.status.success() {
         return Err(format!(
-            "clang unavailable ({path} --version: {}). Install it with {install}, or set ALCHEMII_CLANG",
+            "clang unavailable ({path} --version: {}). Install it with {install}, or set REWIIND_CLANG",
             String::from_utf8_lossy(&result.stderr).trim()
         )
         .into());
@@ -545,19 +545,19 @@ fn remove_objects(source: &Path) -> io::Result<()> {
 
 fn output_file(out: &Path, target: &str) -> PathBuf {
     out.join(if target.starts_with("wasm32") {
-        "alchemii-game.wasm"
+        "rewiind-game.wasm"
     } else if target.contains("windows") {
-        "alchemii-game.exe"
+        "rewiind-game.exe"
     } else {
-        "alchemii-game"
+        "rewiind-game"
     })
 }
 
 /// The file name of a game library (spec 01b).
 const LIBRARY_FILE: &str = if cfg!(target_os = "macos") {
-    "alchemii-game.dylib"
+    "rewiind-game.dylib"
 } else {
-    "alchemii-game.so"
+    "rewiind-game.so"
 };
 
 /// Whether the game library of `source` needs clang: to compile what our own code generator did
@@ -585,7 +585,7 @@ fn link_library(
     modules.extend(crate::clang::files(&library, "ll")?);
     ready.extend(crate::clang::files(&library, "o")?);
     let number = |name| std::env::var(name).ok()?.parse::<usize>().ok();
-    let jobs = number("ALCHEMII_LLVM_JOBS")
+    let jobs = number("REWIIND_LLVM_JOBS")
         .or_else(|| number("CARGO_BUILD_JOBS"))
         .unwrap_or_else(crate::jobs::clang_jobs)
         .max(1);
@@ -593,7 +593,7 @@ fn link_library(
         crate::clang::compile(clang, target, &modules, scratch, jobs, &|_, work| work())?;
     // Objects an emitter wrote without going through clang.
     objects.extend(ready);
-    let symbol = alchemii_runtime::game_library::SYMBOL;
+    let symbol = rewiind_runtime::game_library::SYMBOL;
     let mut linker = if cfg!(target_os = "macos") {
         // Apple's driver knows where the system libraries are.
         let mut linker = Command::new("cc");
@@ -638,7 +638,7 @@ fn link_library(
 }
 
 /// A list a run wrote to the build cache, and the digest of its bytes (empty when absent).
-fn run_list(cache_root: &Path, name: &str) -> (Vec<alchemii_runtime::LearnedEntry>, String) {
+fn run_list(cache_root: &Path, name: &str) -> (Vec<rewiind_runtime::LearnedEntry>, String) {
     let path = cache_root.join(".cache").join(name);
     let bytes = fs::read(&path).unwrap_or_default();
     let list = if bytes.is_empty() {
@@ -665,19 +665,19 @@ pub struct BuildPolicy {
 /// What compiled a game library, in `LIBRARY_RECORD` beside it.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Compiled {
-    /// `alchemii` (our own code generator) or `llvm`.
+    /// `rewiind` (our own code generator) or `llvm`.
     pub compiler: String,
     pub version: String,
     /// The clang that compiled the functions our own code generator refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clang: Option<String>,
-    /// Functions each of the two compiled, when `compiler` is `alchemii`.
+    /// Functions each of the two compiled, when `compiler` is `rewiind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub functions: Option<emit::native::Summary>,
 }
 
 /// The file beside a game library that says what compiled it.
-const LIBRARY_RECORD: &str = "alchemii-game.json";
+const LIBRARY_RECORD: &str = "rewiind-game.json";
 
 impl Compiled {
     /// `source` is stage 4's output, `clang` the version text of the clang that stage 5 ran and
@@ -687,7 +687,7 @@ impl Compiled {
         let summary = source.join(emit::native::SUMMARY);
         Ok(if summary.is_file() {
             Self {
-                compiler: "alchemii".into(),
+                compiler: "rewiind".into(),
                 version: format!("{} ({})", env!("CARGO_PKG_VERSION"), &seed[..12]),
                 clang,
                 functions: Some(serde_json::from_slice(&fs::read(summary)?)?),
@@ -799,7 +799,7 @@ pub fn build(
         if fingerprint(input)? != digest {
             return Err("input changed while reading metadata".into());
         }
-        let hash = alchemii_runtime::desktop::executable_hash(&disc);
+        let hash = rewiind_runtime::desktop::executable_hash(&disc);
         Ok((disc.into_metadata(), hash))
     };
     let channel = Wad::is_path(input);
@@ -888,8 +888,8 @@ pub fn build(
             }
         };
         // Lowering takes a second at most, reading gigabytes of its result back far more.
-        // `ALCHEMII_KEEP_PROGRAM` writes it to the cache to look at.
-        let program: lift::Program = if std::env::var_os("ALCHEMII_KEEP_PROGRAM").is_some() {
+        // `REWIIND_KEEP_PROGRAM` writes it to the cache to look at.
+        let program: lift::Program = if std::env::var_os("REWIIND_KEEP_PROGRAM").is_some() {
             cache.json(3, &key3, || Ok(lower()))?
         } else {
             let started = Instant::now();
@@ -1087,18 +1087,18 @@ pub fn build(
         .then(clang)
         .transpose()?;
     let gpu = options.window || options.gpu;
-    // The GUI build's windows are Rune's (docs/rune-gui-rust.md); ALCHEMII_GAME_ONLY=1 or a
+    // The GUI build's windows are Rune's (docs/rune-gui-rust.md); REWIIND_GAME_ONLY=1 or a
     // CLI built without `gui` makes game-only executables with the winit window.
     let gui = options.window
         && cfg!(feature = "gui")
-        && std::env::var_os("ALCHEMII_GAME_ONLY").is_none_or(|value| value == "0");
+        && std::env::var_os("REWIIND_GAME_ONLY").is_none_or(|value| value == "0");
     let backend = match &clang {
         Some((_, version)) => format!("{version}llvm-opt=-O1,"),
         None if own => "own-code,".to_owned(),
         None if translate => "direct-wasm,".to_owned(),
         None => String::new(),
     };
-    let keep_names = web && std::env::var_os("ALCHEMII_WASM_KEEP_NAMES").is_some();
+    let keep_names = web && std::env::var_os("REWIIND_WASM_KEEP_NAMES").is_some();
     // Stage 5 compiles the runtime and the shell crates from this source tree, so a change
     // there must give a new key even when it leaves the CLI executable (the cache seed) as it is.
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1145,13 +1145,13 @@ pub fn build(
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(output.join(".alchemii-build.lock"))?;
+                .open(output.join(".rewiind-build.lock"))?;
             lock.lock()?;
             (output, Some(lock))
         } else {
             let output = temp.0.canonicalize()?.join("target");
             if output.to_string_lossy().contains(char::is_whitespace) {
-                let target = Temporary::new(&std::env::temp_dir(), "alchemii-target")?;
+                let target = Temporary::new(&std::env::temp_dir(), "rewiind-target")?;
                 let output = target.0.join("target");
                 _spaced_target = Some(target);
                 (output, None)
@@ -1168,7 +1168,7 @@ pub fn build(
         if web {
             crate::web::prepare(&generated, &disc, executable_hash, config)?;
             cargo.args(["--bins", "--features"]);
-            cargo.arg("alchemii-runtime/desktop");
+            cargo.arg("rewiind-runtime/desktop");
         } else {
             let features = [("window", options.window), ("gpu", gpu), ("gui", gui)]
                 .into_iter()
@@ -1195,7 +1195,7 @@ pub fn build(
             cargo.env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", rustflags);
         }
         if let Some((path, _)) = &clang {
-            cargo.env("ALCHEMII_CLANG", path);
+            cargo.env("REWIIND_CLANG", path);
         }
         let status = cargo
             .current_dir(&generated)
@@ -1339,7 +1339,7 @@ fn report_tiers(
     }
     if web {
         let module = |suffix: &str| {
-            fs::metadata(build.join(format!("alchemii-game.wasm{suffix}"))).map(|meta| meta.len())
+            fs::metadata(build.join(format!("rewiind-game.wasm{suffix}"))).map(|meta| meta.len())
         };
         let sizes = [module(""), module(".br"), module(".gz")];
         let shown: Vec<_> = sizes
@@ -1358,11 +1358,11 @@ fn report_tiers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_runtime::Profile;
+    use rewiind_runtime::Profile;
 
     #[test]
     fn source_digest_follows_compiled_sources_only() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("alchemii-sources-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-sources-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (path, text) in [
             ("runtime/src/lib.rs", "a"),

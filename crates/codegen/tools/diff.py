@@ -47,5 +47,5 @@ for obj, lib in ((a, "liba.dylib"), (b, "libb.dylib")):
     # Two-level lookups keep each library's calls inside itself.
     run("clang", "-dynamiclib", "-w", "-o", f"{work}/{lib}", obj, "-undefined", "dynamic_lookup")
 with open(f"{work}/names", "w") as f:
-    f.write("\n".join(n[1:] for n in names(b, "-gjU") if n.startswith("_alchemii_play_f")))
+    f.write("\n".join(n[1:] for n in names(b, "-gjU") if n.startswith("_rewiind_play_f")))
 sys.exit(subprocess.run([f"{work}/diff", f"{work}/liba.dylib", f"{work}/libb.dylib", f"{work}/names", *sys.argv[3:]]).returncode)

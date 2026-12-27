@@ -591,11 +591,11 @@ impl Cursor {
 mod tests {
     use super::*;
 
-    /// Lists the routine's places in the program at `ALCHEMII_CURSOR_PROGRAM`.
+    /// Lists the routine's places in the program at `REWIIND_CURSOR_PROGRAM`.
     #[test]
     #[ignore = "needs a program of the user's own"]
     fn find_in_a_program() {
-        let bytes = std::fs::read(std::env::var("ALCHEMII_CURSOR_PROGRAM").unwrap()).unwrap();
+        let bytes = std::fs::read(std::env::var("REWIIND_CURSOR_PROGRAM").unwrap()).unwrap();
         for start in 0..4 {
             let words: Vec<u32> = bytes[start..]
                 .as_chunks()

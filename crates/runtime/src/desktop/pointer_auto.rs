@@ -1,6 +1,6 @@
 //! The picture observer has no access to the machine or to guest input state.
 use super::pointer_calibration::{Fit, Point};
-use alchemii_wii::remote::PictureRow;
+use rewiind_wii::remote::PictureRow;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -947,7 +947,7 @@ fn marked_positions(offset: Point, extent: Point, used: &[Point]) -> Option<[Poi
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use alchemii_wii::remote::PictureSettings;
+    use rewiind_wii::remote::PictureSettings;
 
     const SIZE: [usize; 2] = [400, 400];
 

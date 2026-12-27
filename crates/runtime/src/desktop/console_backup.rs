@@ -8,11 +8,11 @@ use super::{
     storage::StorageArea,
     wii_menu::{Plan, SETTINGS as CONSOLE, menu_region, region_name},
 };
-use alchemii_disc::{
+use rewiind_disc::{
     Wad, banner,
     flash::{self, Flash, Title, title_number},
 };
-use alchemii_wii::storage::{Attributes, Change, Storage};
+use rewiind_wii::storage::{Attributes, Change, Storage};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -306,7 +306,7 @@ impl Backup {
                 && changes
                 && let Some(new) = menu_region(version)
                 && let Some(set) = plan.file(CONSOLE).and_then(|old| old.try_into().ok())
-                && let Some(set) = alchemii_wii::region_of_setting_txt(set)
+                && let Some(set) = rewiind_wii::region_of_setting_txt(set)
                 && set != new
             {
                 notes.push(format!(
@@ -386,7 +386,7 @@ fn read_item(flash: &mut Flash, item: Item) -> Result<Option<Mine>, String> {
             let damaged = |_| format!("{path} is damaged");
             match item {
                 Item::Settings => {
-                    let Some(new) = alchemii_wii::sysconf_from_backup(&bytes).map_err(damaged)?
+                    let Some(new) = rewiind_wii::sysconf_from_backup(&bytes).map_err(damaged)?
                     else {
                         return Err("the console was never set up".into());
                     };
@@ -395,7 +395,7 @@ fn read_item(flash: &mut Flash, item: Item) -> Result<Option<Mine>, String> {
                 Item::Console => {
                     let old = bytes.as_slice().try_into();
                     let old = old.map_err(|_| format!("{path} is damaged"))?;
-                    bytes = alchemii_wii::without_serial(old).map_err(damaged)?.into();
+                    bytes = rewiind_wii::without_serial(old).map_err(damaged)?.into();
                 }
                 Item::Save(_) if path.ends_with("/data/banner.bin") => {
                     name = wii_name(&bytes).flatten();

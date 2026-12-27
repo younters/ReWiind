@@ -5,7 +5,7 @@
 //! in the block (`plan_pointers`) or in one run of instructions under one test (`run`).
 use super::registers::int_masks;
 use crate::lift::Instruction;
-use alchemii_ppc::{Alu, Assign, Op, Special, Transfer, TransferKind, Value};
+use rewiind_ppc::{Alu, Assign, Op, Special, Transfer, TransferKind, Value};
 use std::ops::Range;
 
 /// What a backend's checks can cover.
@@ -334,7 +334,7 @@ mod tests {
         words
             .iter()
             .map(|&word| Instruction {
-                op: alchemii_ppc::lower(word),
+                op: rewiind_ppc::lower(word),
                 word,
             })
             .collect()

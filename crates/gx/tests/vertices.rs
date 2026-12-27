@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Event, Log, Mem, cp, one_vertex, points, setup};
-use alchemii_gx::{Decoder, Problem, Vertex};
+use rewiind_gx::{Decoder, Problem, Vertex};
 
 fn float_bytes(values: &[u32]) -> Vec<u8> {
     values
@@ -518,7 +518,7 @@ fn unreadable_vertex_data_reports_only_first_failure_per_draw() {
 
 #[test]
 fn queued_vertices_keep_the_state_and_bytes_at_issue() {
-    use alchemii_gx::{Primitive, Sink, State, VertexBatch};
+    use rewiind_gx::{Primitive, Sink, State, VertexBatch};
 
     #[derive(Default)]
     struct Queue(Vec<(State, VertexBatch)>);
@@ -574,7 +574,7 @@ fn queued_vertices_keep_the_state_and_bytes_at_issue() {
 
 #[test]
 fn borrowed_vertex_arrays_match_reads_in_both_ram_regions() {
-    use alchemii_gx::{Memory, VertexMemory};
+    use rewiind_gx::{Memory, VertexMemory};
     use std::cell::Cell;
 
     struct Ram {
@@ -596,7 +596,7 @@ fn borrowed_vertex_arrays_match_reads_in_both_ram_regions() {
 
         fn with_vertex_memory(
             &self,
-            _arrays: alchemii_gx::VertexArrays<'_>,
+            _arrays: rewiind_gx::VertexArrays<'_>,
             decode: &mut dyn FnMut(VertexMemory<'_>),
         ) {
             if self.lend {

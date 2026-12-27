@@ -1,6 +1,6 @@
 //! A title in the storage area as the input of a build (spec 03h section 1.3): the record of
 //! its title metadata stands for it, and its contents are read from beside it. Records are as
-//! `alchemii_runtime::desktop::storage` writes them: one file for each path of the console's
+//! `rewiind_runtime::desktop::storage` writes them: one file for each path of the console's
 //! storage, `n` and the path in hexadecimal, with a header before the contents.
 
 #[cfg(feature = "nod-formats")]
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn an_installed_title_opens_with_its_shared_contents() {
-        let root = std::env::temp_dir().join(format!("alchemii-installed-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-installed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let contents = [(3u32, 0u16, 1u16, &b"own"[..]), (7, 2, 0x8001, b"shared")];

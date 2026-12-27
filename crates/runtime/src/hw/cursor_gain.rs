@@ -2,7 +2,7 @@
 //! gain"), from its calls of the library's own routine.
 
 use crate::library::CursorCall;
-use alchemii_wii::remote::{PictureSettings, Pointer, library_scale};
+use rewiind_wii::remote::{PictureSettings, Pointer, library_scale};
 
 /// How close a call's position is to Remote 1's to be that. Titles pass it on unchanged, but a
 /// moving mouse is a sample or two ahead.

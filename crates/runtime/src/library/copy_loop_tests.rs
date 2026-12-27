@@ -894,7 +894,7 @@ fn a_loop_whose_instructions_could_not_all_be_read_is_discovered_again() {
 }
 
 /// The host cost of an entry, not a fixture. Run it optimised, on its own:
-/// `cargo test --release -p alchemii-runtime --lib copy_loop_entry_cost -- --ignored --nocapture`.
+/// `cargo test --release -p rewiind-runtime --lib copy_loop_entry_cost -- --ignored --nocapture`.
 /// It prints nanoseconds and 2.4 GHz cycles per call and per byte for qualified entries of the
 /// two counted forms, with the output mirror attached and nothing watched, as a game runs:
 /// `steady` keeps one mapping, `alternating` switches the source between two views each

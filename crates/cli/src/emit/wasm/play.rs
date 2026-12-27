@@ -11,8 +11,8 @@ use crate::emit::wasm::{
     play_targets::{ACCESS, DIRECT, DRIVE, MASK, PAIRS, compact_accesses},
 };
 use crate::lift::PLAY_REGION_BLOCK_BITS as BITS;
-use alchemii_ppc::{MSR_EE, MSR_RI};
-use alchemii_runtime::region_abi::{PLAY_SERVICE_EDGE, PlayUnwind as Cause};
+use rewiind_ppc::{MSR_EE, MSR_RI};
+use rewiind_runtime::region_abi::{PLAY_SERVICE_EDGE, PlayUnwind as Cause};
 use std::{collections::HashMap, ops::Range};
 
 pub(super) const CD: u32 = 2;
@@ -87,7 +87,7 @@ impl<'a> Shard<'a> {
                 let id = (edge >> BITS) as usize;
                 if id != 0 && !range.contains(&(id - 1)) && play.summaries[id - 1].direct_callable {
                     functions.entry(id).or_insert_with(|| {
-                        obj.import_func(&format!("alchemii_play_f{id}"), DIRECT, &[I32])
+                        obj.import_func(&format!("rewiind_play_f{id}"), DIRECT, &[I32])
                     });
                 }
             }
@@ -109,13 +109,13 @@ impl<'a> Shard<'a> {
             compact,
             signature: obj.intern_type(DIRECT, &[I32]),
             table: obj.indirect_table_sym(),
-            drive: obj.import_func("alchemii_play_drive", DRIVE, &[I32]),
-            indirect: obj.import_func("alchemii_play_indirect", &[I32, I32], &[I32]),
-            tail_lookup: obj.import_func("alchemii_play_tail_lookup", &[I32; 5], &[I32]),
-            call_lookup: obj.import_func("alchemii_play_call_lookup", &[I32; 5], &[I32]),
-            resume: obj.import_func("alchemii_play_resume", &[I32, I32], &[I32, I32]),
-            unwind: obj.import_func("alchemii_play_unwind", &[I32; 5], &[I32]),
-            abort: obj.import_func("alchemii_play_abort", &[I32; 6], &[I32]),
+            drive: obj.import_func("rewiind_play_drive", DRIVE, &[I32]),
+            indirect: obj.import_func("rewiind_play_indirect", &[I32, I32], &[I32]),
+            tail_lookup: obj.import_func("rewiind_play_tail_lookup", &[I32; 5], &[I32]),
+            call_lookup: obj.import_func("rewiind_play_call_lookup", &[I32; 5], &[I32]),
+            resume: obj.import_func("rewiind_play_resume", &[I32, I32], &[I32, I32]),
+            unwind: obj.import_func("rewiind_play_unwind", &[I32; 5], &[I32]),
+            abort: obj.import_func("rewiind_play_abort", &[I32; 6], &[I32]),
             block_service: obj.import_func(
                 "pprt_play_block_service",
                 &[I32, I32, I64, I32, I32, I32],
@@ -125,17 +125,17 @@ impl<'a> Shard<'a> {
             sync: obj.import_func("pprt_play_sync_exit", &[I32, I32], &[]),
             enter: obj.import_func("pprt_play_enter_slice", &[I32, I64], &[I32]),
             mtmsr: obj.import_func("pprt_play_mtmsr_ee", &[I32, I32, I32, I64], &[I32]),
-            quantized_single: obj.import_func("alchemii_play_quantized_single", &[I64], &[I32]),
+            quantized_single: obj.import_func("rewiind_play_quantized_single", &[I64], &[I32]),
             fma_fixup: obj.import_func(
-                "alchemii_play_fma_fixup",
+                "rewiind_play_fma_fixup",
                 &[ValType::V128; 3],
                 &[ValType::V128],
             ),
-            rsqrte_odd: obj.import_func("alchemii_play_rsqrte_odd", &[I64, I64], &[I32]),
-            check_singles: obj.import_func("alchemii_play_check_singles", &[I32, I32], &[I32]),
-            load_cold: obj.import_func("alchemii_play_load_cold", &[I32; 5], &[I32, I64]),
+            rsqrte_odd: obj.import_func("rewiind_play_rsqrte_odd", &[I64, I64], &[I32]),
+            check_singles: obj.import_func("rewiind_play_check_singles", &[I32, I32], &[I32]),
+            load_cold: obj.import_func("rewiind_play_load_cold", &[I32; 5], &[I32, I64]),
             store_cold: obj.import_func(
-                "alchemii_play_store_cold",
+                "rewiind_play_store_cold",
                 &[I32, I32, I64, I32, I32, I32, I32],
                 &[I32],
             ),
@@ -234,7 +234,7 @@ impl<'a> Shard<'a> {
             if self.play.summaries[i].direct_callable {
                 let id = i + 1;
                 let (slot, sym, idx) = obj.declare_defined_func_hidden(
-                    &format!("alchemii_play_f{id}"),
+                    &format!("rewiind_play_f{id}"),
                     DIRECT,
                     &[I32],
                 );
@@ -616,7 +616,7 @@ impl<'a> Lowerer<'a> {
     ) {
         self.f.local_get(DEPTH);
         self.f
-            .i32_const(alchemii_runtime::WASM_PLAY_CALL_DEPTH as i32);
+            .i32_const(rewiind_runtime::WASM_PLAY_CALL_DEPTH as i32);
         self.f.i32_ge_u();
         self.f.if_(BlockType::Empty);
         if self.direct().play.config.warm_profile {
@@ -972,7 +972,7 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         if b.fallthrough_target.is_some()
-            && alchemii_runtime::mem_loop(b.offset, next - 4, |pc| {
+            && rewiind_runtime::mem_loop(b.offset, next - 4, |pc| {
                 b.insns.get(((pc - b.offset) / 4) as usize).map(|i| i.word)
             })
             .is_some()
@@ -1790,7 +1790,7 @@ impl<'a> Lowerer<'a> {
         }
         let latch_pc = latch_b.offset + 4 * (latch_b.insns.len() - 1) as u32;
         if latch_b.fallthrough_target.is_some()
-            && alchemii_runtime::mem_loop(blocks[head].offset, latch_pc, |pc| {
+            && rewiind_runtime::mem_loop(blocks[head].offset, latch_pc, |pc| {
                 let slice = &blocks[head..=latch];
                 let block = &slice[slice.partition_point(|b| b.offset <= pc).checked_sub(1)?];
                 block
@@ -3271,7 +3271,7 @@ impl<'a> Lowerer<'a> {
             .then(|| analysis::idle_shape(&b.insns))
             .flatten();
         let copy = if idle.is_none() && b.fallthrough_target.is_some() {
-            alchemii_runtime::mem_loop(start, latch, |pc| {
+            rewiind_runtime::mem_loop(start, latch, |pc| {
                 let body = &blocks[head..=index];
                 let block = &body[body.partition_point(|b| b.offset <= pc).checked_sub(1)?];
                 block
@@ -3331,7 +3331,7 @@ impl<'a> Lowerer<'a> {
         self.play_reload_mem_mask();
         self.f.end();
         if let (Some(shape), Some(exit), Some(local)) = (copy, b.fallthrough_target, disarmed) {
-            use alchemii_runtime::MemLoopGate;
+            use rewiind_runtime::MemLoopGate;
             self.f.block(BlockType::Empty);
             self.f.local_get(local);
             self.f.br_if(0);
@@ -3339,7 +3339,7 @@ impl<'a> Lowerer<'a> {
             self.f.local_set(local);
             self.store_pending();
             self.mload_i8(self.lay.library_options);
-            self.f.i32_const(alchemii_runtime::LIBRARY_LOOPS.into());
+            self.f.i32_const(rewiind_runtime::LIBRARY_LOOPS.into());
             self.f.i32_and();
             self.f.i32_eqz();
             self.f.br_if(0);

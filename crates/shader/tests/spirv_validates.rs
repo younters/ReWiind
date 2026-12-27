@@ -5,7 +5,7 @@
 mod common;
 
 use common::Random;
-use alchemii_shader::{
+use rewiind_shader::{
     EfbOutput, Key, ModuleOptions, NativeFeatures, Utility, VertexInputs, efb_spirv,
     enhanced_efb_spirv, general_spirv, spirv, spirv_with_features, trimmed_efb_spirv,
     utility_spirv, vertex_inputs, writes_frag_depth,
@@ -64,15 +64,15 @@ fn find_validator() -> Option<PathBuf> {
 #[test]
 fn generated_spirv_validates() {
     let Some(validator) = find_validator() else {
-        if std::env::var_os("ALCHEMII_SKIP_SPIRV_VAL").is_some_and(|value| value == "1") {
+        if std::env::var_os("REWIIND_SKIP_SPIRV_VAL").is_some_and(|value| value == "1") {
             println!(
-                "note: spirv-val not found; skipping SPIR-V validation (ALCHEMII_SKIP_SPIRV_VAL=1)"
+                "note: spirv-val not found; skipping SPIR-V validation (REWIIND_SKIP_SPIRV_VAL=1)"
             );
             return;
         }
         panic!(
             "spirv-val not found at /opt/homebrew/bin/spirv-val or on PATH; \
-             set ALCHEMII_SKIP_SPIRV_VAL=1 to skip SPIR-V validation"
+             set REWIIND_SKIP_SPIRV_VAL=1 to skip SPIR-V validation"
         );
     };
 
@@ -223,7 +223,7 @@ fn generated_spirv_validates() {
     }
     assert!(modules.len() > 100, "expected over a hundred modules");
 
-    let dir = std::env::temp_dir().join(format!("alchemii-spirv-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rewiind-spirv-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     let mut paths = Vec::new();

@@ -10,13 +10,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { INPUT_ENTRY_BYTES } from "../../web/shared.mjs";
 
 const [mode, base, extra, pickerFile, log] = process.argv.slice(2);
-const chromium = process.env.ALCHEMII_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const chromium = process.env.REWIIND_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const { profile, close } = startChrome(chromium, [
-    ...(process.env.ALCHEMII_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
-    ...(process.env.ALCHEMII_CHROME_FLAGS ?? "").split(" ").filter(Boolean),
+    ...(process.env.REWIIND_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
+    ...(process.env.REWIIND_CHROME_FLAGS ?? "").split(" ").filter(Boolean),
     "--enable-unsafe-webgpu", "--remote-debugging-port=0",
     "--no-first-run", "--disable-background-networking", "--no-proxy-server",
-    "--host-resolver-rules=MAP alchemii-cross.test 127.0.0.1",
+    "--host-resolver-rules=MAP rewiind-cross.test 127.0.0.1",
 ]);
 
 setTimeout(() => { console.error("served-disc-check: not finished after 15 min, stopped"); process.exit(1); }, 15 * 60_000).unref();
@@ -90,7 +90,7 @@ async function firstField() {
 async function automatic(url, title) {
     await tile(url, title);
     const ms = await firstField();
-    assert(network.some(response => response.status === 206 && response.url.endsWith(`/__alchemii/disc/${title.key}`)));
+    assert(network.some(response => response.status === 206 && response.url.endsWith(`/__rewiind/disc/${title.key}`)));
     assert(!chooser && await evaluate(`[...document.querySelectorAll('input[type=file]')].every(input => !input.files.length)`));
     console.log(`${title.code}: direct launch, first field ${Math.round(ms)} ms`);
 }
@@ -105,7 +105,7 @@ async function changeSettings(changes) {
 
 async function waitForRun(after) {
     try {
-        await until(() => evaluate(`window.alchemiiTestRuns > ${after}`), "new machine run");
+        await until(() => evaluate(`window.rewiindTestRuns > ${after}`), "new machine run");
     } catch (error) {
         const status = await evaluate(`document.querySelector("#status").textContent`);
         throw new Error(`${error.message}: ${status}`);
@@ -113,23 +113,23 @@ async function waitForRun(after) {
 }
 
 async function runReport() {
-    await evaluate(`window.alchemiiTestReport = undefined; window.alchemiiTestWorker.postMessage({ type: "report" })`);
-    return until(() => evaluate("window.alchemiiTestReport"), "machine run report");
+    await evaluate(`window.rewiindTestReport = undefined; window.rewiindTestWorker.postMessage({ type: "report" })`);
+    return until(() => evaluate("window.rewiindTestReport"), "machine run report");
 }
 
 async function settingsRetry() {
-    const runs = await evaluate("window.alchemiiTestRuns");
+    const runs = await evaluate("window.rewiindTestRuns");
     await changeSettings({ play: true, dsp_silent: true });
     await until(() => evaluate(`document.querySelector("#status").textContent === "play-audio conflicts with dsp_silent"`), "settings error");
     assert(await evaluate(`!document.querySelector("#start").disabled && !document.querySelector("#disc").files.length`));
     await changeSettings({ dsp_silent: false });
-    await until(() => evaluate(`window.alchemiiTestSettings.dsp_silent === false &&
+    await until(() => evaluate(`window.rewiindTestSettings.dsp_silent === false &&
         !document.querySelector("#start").disabled`), "settings correction");
     await evaluate(`document.querySelector("#start").click()`);
     await waitForRun(runs);
     // The report is queued behind Start, including any unintended second boot.
     await runReport();
-    assert.equal(await evaluate("window.alchemiiTestRuns"), runs + 1, "settings retry boots once");
+    assert.equal(await evaluate("window.rewiindTestRuns"), runs + 1, "settings retry boots once");
     assert(!chooser);
     console.log("Served disc: corrected settings and retried Start without selecting a file");
 }
@@ -173,13 +173,13 @@ async function displayRestart() {
         await press("Cancel");
         return;
     }
-    let runs = await evaluate("window.alchemiiTestRuns");
+    let runs = await evaluate("window.rewiindTestRuns");
     await pick("renderer", "software");
     await press("Apply and restart");
     await until(() => evaluate(`document.querySelector("${form}").textContent.includes("Restarting while the game is saving")`),
         "restart confirmation");
     await press("Keep playing");
-    assert.equal(await evaluate("window.alchemiiTestRuns"), runs, "cancel does not restart");
+    assert.equal(await evaluate("window.rewiindTestRuns"), runs, "cancel does not restart");
     assert.equal(await renderer(), "gpu", "the running renderer is unchanged until confirmed");
     await press("Apply and restart");
     await press("Restart from boot");
@@ -187,7 +187,7 @@ async function displayRestart() {
     await waitForRun(runs);
     await until(async () => (await renderer()) === "software", "software renderer after restart");
     // Restore the automatic renderer, which restarts again.
-    runs = await evaluate("window.alchemiiTestRuns");
+    runs = await evaluate("window.rewiindTestRuns");
     await open();
     await pick("renderer", null);
     await press("Apply and restart");
@@ -198,7 +198,7 @@ async function displayRestart() {
 }
 
 async function executionMode(paired) {
-    let runs = await evaluate("window.alchemiiTestRuns");
+    let runs = await evaluate("window.rewiindTestRuns");
     await changeSettings({ play: false, fast: true, fast_dsp_quantum: 1 });
     await waitForRun(runs);
     assert.equal(await evaluate(`document.querySelector("#play-mode").value`), "custom");
@@ -207,7 +207,7 @@ async function executionMode(paired) {
     assert(!custom.fast.float);
     assert.equal(custom.play_display, undefined);
 
-    runs = await evaluate("window.alchemiiTestRuns");
+    runs = await evaluate("window.rewiindTestRuns");
     await evaluate(`(() => {
         const mode = document.querySelector("#play-mode");
         mode.value = "exact";
@@ -225,7 +225,7 @@ async function executionMode(paired) {
     // 05 §10.2.2 requires the v2 module for the entire Play preset.
     assert.equal(await evaluate(`document.querySelector('#play-mode [value="play"]').disabled`), !paired);
     if (paired) {
-        runs = await evaluate("window.alchemiiTestRuns");
+        runs = await evaluate("window.rewiindTestRuns");
         await changeSettings({ play: true, fast: true });
         await waitForRun(runs);
         assert.equal(await evaluate(`document.querySelector("#play-mode").value`), "play");
@@ -235,7 +235,7 @@ async function executionMode(paired) {
         assert.deepEqual(play.play_display, { cable_type: 1, progressive: true });
         assert.equal(await evaluate('document.querySelector("#progressive").checked'), true);
     } else {
-        runs = await evaluate("window.alchemiiTestRuns");
+        runs = await evaluate("window.rewiindTestRuns");
         await changeSettings({ play: true });
         await waitForRun(runs);
         assert.equal(await evaluate(`document.querySelector("#play-mode").value`), "exact");
@@ -243,14 +243,14 @@ async function executionMode(paired) {
     }
 
     await evaluate(`(() => {
-        window.alchemiiTestReport = undefined;
+        window.rewiindTestReport = undefined;
         document.querySelector("#cycles").value = 1000000;
         document.querySelector("#start").click();
     })()`);
     const capture = await until(() => evaluate(`document.querySelector("#status").textContent === "Capture complete"
-        && window.alchemiiTestReport`), "exact capture report");
+        && window.rewiindTestReport`), "exact capture report");
     assert.equal(capture.fast, undefined);
-    assert.equal(await evaluate("window.alchemiiTestMode"), "exact");
+    assert.equal(await evaluate("window.rewiindTestMode"), "exact");
     console.log(`${paired ? "Dual" : "Single"} module: available modes and exact capture match machine reports`);
 }
 
@@ -269,10 +269,10 @@ async function progressiveControl() {
     // executionMode ended with an exact capture. Settings changes restart the
     // last run, including its capture limits and forced Exact mode. Start a live
     // run before inspecting the Play hardware selected at boot.
-    let runs = await evaluate("window.alchemiiTestRuns");
+    let runs = await evaluate("window.rewiindTestRuns");
     await evaluate(`document.querySelector("#cycles").value = ""; document.querySelector("#start").click()`);
     await waitForRun(runs);
-    runs = await evaluate("window.alchemiiTestRuns");
+    runs = await evaluate("window.rewiindTestRuns");
     await changeSettings({
         play: true, progressive_scan: true,
         hardware: { cable_type: 0, progressive: false, video_mode: 1 },
@@ -281,12 +281,12 @@ async function progressiveControl() {
     assert.deepEqual(await boot(), { cable_type: 0, progressive: false });
     assert.equal(await checked(), false);
     for (const progressive of [true, false]) {
-        runs = await evaluate("window.alchemiiTestRuns");
+        runs = await evaluate("window.rewiindTestRuns");
         await evaluate('document.querySelector("#progressive").click()');
         await waitForRun(runs);
         assert.deepEqual(await boot(), { cable_type: 1, progressive });
         assert.equal(await checked(), progressive);
-        const settings = await evaluate("window.alchemiiTestSettings");
+        const settings = await evaluate("window.rewiindTestSettings");
         assert.deepEqual(settings.hardware, { cable_type: 1, progressive, video_mode: 1 });
         assert.equal(settings.progressive_scan, undefined);
     }
@@ -297,7 +297,7 @@ async function progressiveControl() {
     assert.deepEqual(await boot(), { cable_type: 1, progressive: false });
     assert.equal(await checked(), false);
     // Leave the dual build in play with defaults for the retry check.
-    runs = await evaluate("window.alchemiiTestRuns");
+    runs = await evaluate("window.rewiindTestRuns");
     await changeSettings({ hardware: null });
     await waitForRun(runs);
     assert.deepEqual(await boot(), { cable_type: 1, progressive: true });
@@ -305,7 +305,7 @@ async function progressiveControl() {
 }
 
 async function compileRetry(url, title, root) {
-    const path = join(root, "titles", title.key, "alchemii-game-play.wasm");
+    const path = join(root, "titles", title.key, "rewiind-game-play.wasm");
     const files = [path, path + ".br", path + ".gz"].filter(existsSync);
     const moved = [];
     try {
@@ -340,7 +340,7 @@ async function pointerMapping() {
         const points = await evaluate(`(() => {
             const screen = document.querySelector("canvas:not([hidden])");
             const rect = screen.getBoundingClientRect();
-            const bytes = window.alchemiiTestInput;
+            const bytes = window.rewiindTestInput;
             const remote = 4 * ${INPUT_ENTRY_BYTES};
             const input = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             const move = (x, y) => {
@@ -376,7 +376,7 @@ async function pointerMapping() {
 async function picker(url, title) {
     await tile(url, title);
     await until(() => evaluate(`document.querySelector("#status").textContent.startsWith("Choose or drop")`), "picker fallback");
-    assert(!network.some(response => response.status === 206 && response.url.includes("/__alchemii/disc/")));
+    assert(!network.some(response => response.status === 206 && response.url.includes("/__rewiind/disc/")));
     const { root } = await send("DOM.getDocument");
     const { nodeId } = await send("DOM.querySelector", { nodeId: root.nodeId, selector: "#disc" });
     assert(nodeId);
@@ -436,12 +436,12 @@ async function calibrationFlow(title) {
         return Math.abs(r.x + r.width/2 - c.x - ${x} * c.width) < 1
             && Math.abs(r.y + r.height/2 - c.y - ${y} * c.height) < 1;
     })()`);
-    const mask = () => evaluate(`window.alchemiiTestInput[4 * ${INPUT_ENTRY_BYTES} + 1]`);
-    const updated = () => evaluate(`window.alchemiiTestFields`);
+    const mask = () => evaluate(`window.rewiindTestInput[4 * ${INPUT_ENTRY_BYTES} + 1]`);
+    const updated = () => evaluate(`window.rewiindTestFields`);
     const guestImage = () => evaluate(`document.querySelector("canvas:not([hidden])").toDataURL()`);
     const recording = async () => {
-        await evaluate(`window.alchemiiTestRecording = undefined; document.querySelector("#record").click()`);
-        return until(() => evaluate(`window.alchemiiTestRecording`), "input recording");
+        await evaluate(`window.rewiindTestRecording = undefined; document.querySelector("#record").click()`);
+        return until(() => evaluate(`window.rewiindTestRecording`), "input recording");
     };
     await directoryPicker(base, title);
     await until(async () => (await updated()) > 1, "guest canvas painted");
@@ -503,7 +503,7 @@ async function calibrationFlow(title) {
     assert.deepEqual(await evaluate(`JSON.parse(document.querySelector("#settings").value).pointer_calibrations[0]`), saved);
 
     await click("export");
-    const archive = await until(() => evaluate(`window.alchemiiTestArchive`), "storage export");
+    const archive = await until(() => evaluate(`window.rewiindTestArchive`), "storage export");
     const other = new URL(base);
     other.hostname = other.hostname === "localhost" ? "127.0.0.1" : "localhost";
     await directoryPicker(other.href, title);
@@ -535,7 +535,7 @@ async function calibrationFlow(title) {
     assert.equal((await runReport()).automatic_pointer_calibration, undefined);
     await click("pause");
     assert(await evaluate(`document.querySelector("#menu-auto-calibrate-pointer") !== null`), "play mode always offers it");
-    const runs = await evaluate("window.alchemiiTestRuns");
+    const runs = await evaluate("window.rewiindTestRuns");
     // The retired opt-in key in an old settings file changes nothing.
     await changeSettings({ play: true, automatic_pointer_calibration: false });
     await waitForRun(runs);
@@ -569,13 +569,13 @@ async function listen(handler) {
 }
 
 async function security(url, title) {
-    const target = new URL(`/__alchemii/disc/${title.key}`, url).href;
+    const target = new URL(`/__rewiind/disc/${title.key}`, url).href;
     const outsider = await listen((_req, res) => res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html><title>Other origin</title>"));
     const port = outsider.address().port;
     const refused = () => readFileSync(log, "utf8").split("\n")
         .filter(line => line.includes("HTTP refusal: disc access headers") && line.includes(title.key.slice(0, 48))).length;
     try {
-        for (const host of ["localhost", "alchemii-cross.test"]) {
+        for (const host of ["localhost", "rewiind-cross.test"]) {
             const other = `http://${host}:${port}/`;
             await navigate(other);
             const before = refused();
@@ -587,7 +587,7 @@ async function security(url, title) {
                         try {
                             response = await fetch(${targetJS}, {
                                 mode: ${JSON.stringify(fetchMode)}, cache: "no-store",
-                                headers: ${JSON.stringify({ Range: "bytes=0-0", ...(custom ? { "Alchemii-Disc": "1" } : {}) })},
+                                headers: ${JSON.stringify({ Range: "bytes=0-0", ...(custom ? { "ReWiind-Disc": "1" } : {}) })},
                             });
                         } catch { return true; }
                         return response.type === "opaque" && !response.headers.get("content-range")
@@ -645,23 +645,23 @@ try {
         const workerPost = Worker.prototype.postMessage;
         Worker.prototype.postMessage = function (data, ...args) {
             if (data.type === "setup") {
-                window.alchemiiTestInput = new Uint8Array(data.input);
-                window.alchemiiTestWorker = this;
-                window.alchemiiTestRuns = 0;
-                window.alchemiiTestFields = 0;
+                window.rewiindTestInput = new Uint8Array(data.input);
+                window.rewiindTestWorker = this;
+                window.rewiindTestRuns = 0;
+                window.rewiindTestFields = 0;
                 this.addEventListener("message", ({ data }) => {
                     if (data.type === "running") {
-                        window.alchemiiTestRuns++;
-                        window.alchemiiTestMode = data.mode;
+                        window.rewiindTestRuns++;
+                        window.rewiindTestMode = data.mode;
                     }
-                    if (data.type === "settings") window.alchemiiTestSettings = data.settings;
-                    if (data.type === "field") window.alchemiiTestFields++;
-                    if (data.type === "archive") window.alchemiiTestArchive = Array.from(data.data);
+                    if (data.type === "settings") window.rewiindTestSettings = data.settings;
+                    if (data.type === "field") window.rewiindTestFields++;
+                    if (data.type === "archive") window.rewiindTestArchive = Array.from(data.data);
                     if (data.type === "capture" && data.kind === 7) {
-                        window.alchemiiTestRecording = new TextDecoder().decode(data.data);
+                        window.rewiindTestRecording = new TextDecoder().decode(data.data);
                     }
                     if (data.type === "capture" && data.kind === 4) {
-                        window.alchemiiTestReport = JSON.parse(new TextDecoder().decode(data.data));
+                        window.rewiindTestReport = JSON.parse(new TextDecoder().decode(data.data));
                     }
                 });
             }

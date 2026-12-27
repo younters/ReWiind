@@ -118,7 +118,7 @@ export function resolveDisplay(global, settings, id, capability) {
     return { request, effective, reasons, override };
 }
 
-const fileName = "alchemii-display-settings.json";
+const fileName = "rewiind-display-settings.json";
 export async function readGlobalDisplay() {
     try {
         const root = await navigator.storage.getDirectory();

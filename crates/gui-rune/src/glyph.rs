@@ -39,8 +39,8 @@ pub(crate) enum Glyph {
     Letter,
     /// Recording.
     Record,
-    /// Alchemii's own: a fin over a wave.
-    Fin,
+    /// The dotted rewind arrows of the ReWiind logo.
+    Twin,
     /// The HOME button's house.
     Home,
     /// More opens below.
@@ -210,12 +210,16 @@ pub(crate) fn view(glyph: Glyph, size: f32, color: C, hole: C) -> El {
             "M50 10 L94 50 L81 50 L81 90 L59 90 L59 62 L41 62 L41 90 L19 90 L19 50 L6 50 Z",
             color,
         ),
-        Glyph::Fin => line(
-            shape.fill_svg("M22 66 C36 50 40 22 74 10 C64 30 66 50 78 66 Z", color),
-            "M8 84 C20 74 30 74 42 84 C54 94 64 94 76 84 C82 79 87 77 92 78",
-            10.,
-            color,
-        ),
+        Glyph::Twin => {
+            let shape = dot(dot(shape, 34.5, 20., 10.5, color), 86., 20., 10.5, color);
+            shape.fill_svg(
+                concat!(
+                    "M5.28 56.47 L35.03 37.47 C39.35 34.71 45 37.82 45 42.94 L45 81.06 C45 86.18 39.35 89.29 35.03 86.53 L5.28 67.53 C1.24 64.95 1.24 59.05 5.28 56.47 Z ",
+                    "M56.78 56.47 L86.53 37.47 C90.85 34.71 96.5 37.82 96.5 42.94 L96.5 81.06 C96.5 86.18 90.85 89.29 86.53 86.53 L56.78 67.53 C52.74 64.95 52.74 59.05 56.78 56.47 Z",
+                ),
+                color,
+            )
+        }
         Glyph::Disc => {
             let shape = dot(shape, 50., 50., 43., color);
             let shape = dot(dot(shape, 50., 50., 16., hole), 50., 50., 9., color);

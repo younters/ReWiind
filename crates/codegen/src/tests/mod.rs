@@ -434,7 +434,7 @@ declare i32 @rare_int(ptr, i32, i32) #1
 declare void @rare_none(ptr, i64) #1
 attributes #0 = { nounwind }
 attributes #1 = { cold nounwind }
-!0 = !{!"alchemii"}
+!0 = !{!"rewiind"}
 !1 = !{!"machine", !0, i64 0}
 !3 = !{!1, !1, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 4095}
@@ -469,7 +469,7 @@ start:
   ret i32 %x
 }
 attributes #0 = { nounwind }
-!0 = !{!"alchemii"}
+!0 = !{!"rewiind"}
 !1 = !{!"machine", !0, i64 0}
 !3 = !{!1, !1, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 4095}
@@ -524,7 +524,7 @@ end:
 declare void @rare_none(ptr, i64) #1
 attributes #0 = { nounwind }
 attributes #1 = { cold nounwind }
-!0 = !{!"alchemii"}
+!0 = !{!"rewiind"}
 !1 = !{!"machine", !0, i64 0}
 !3 = !{!1, !1, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 4095}

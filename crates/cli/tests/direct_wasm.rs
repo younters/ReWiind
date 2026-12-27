@@ -6,8 +6,8 @@
 mod common;
 
 use common::{ENTRY, Scratch, branch, d, fixture, load_word, mtspr, x};
-use alchemii_disc::Disc;
-use alchemii_runtime::{Config, HardwareConfig, Host, Profile, desktop};
+use rewiind_disc::Disc;
+use rewiind_runtime::{Config, HardwareConfig, Host, Profile, desktop};
 use std::{
     collections::BTreeMap,
     fs,
@@ -55,10 +55,10 @@ fn direct_wasm_program(expected_checksum: Option<u32>) -> (Vec<u32>, u32) {
     load_word(
         &mut code,
         3,
-        alchemii_ppc::MSR_FP | alchemii_ppc::MSR_ME | alchemii_ppc::MSR_IR | alchemii_ppc::MSR_DR,
+        rewiind_ppc::MSR_FP | rewiind_ppc::MSR_ME | rewiind_ppc::MSR_IR | rewiind_ppc::MSR_DR,
     );
     code.push(x(3, 0, 0, 146, false)); // mtmsr r3
-    load_word(&mut code, 3, alchemii_ppc::HID2_PSE);
+    load_word(&mut code, 3, rewiind_ppc::HID2_PSE);
     code.push(mtspr(3, 920)); // HID2
     load_word(&mut code, 28, 0x8001_0000);
 
@@ -271,10 +271,10 @@ fn builds_and_runs_exact_fixture_without_clang_matching_fallback() {
     let web_fallback = root.path().join("web-fallback");
     let shared_target = shared_target();
 
-    // Build twice with ALCHEMII_CLANG pointing to a nonexistent binary to prove zero clang dependency.
+    // Build twice with REWIIND_CLANG pointing to a nonexistent binary to prove zero clang dependency.
     for out in [&web_direct_a, &web_direct_b] {
         checked(
-            Command::new(env!("CARGO_BIN_EXE_alchemii"))
+            Command::new(env!("CARGO_BIN_EXE_rewiind"))
                 .arg("build")
                 .arg(&disc)
                 .args(["--target", "web", "--out"])
@@ -282,14 +282,14 @@ fn builds_and_runs_exact_fixture_without_clang_matching_fallback() {
                 .arg("--storage")
                 .arg(root.path().join("library"))
                 .env("CARGO_TARGET_DIR", &shared_target)
-                .env("ALCHEMII_CLANG", "/nonexistent/alchemii-clang")
+                .env("REWIIND_CLANG", "/nonexistent/rewiind-clang")
                 .output()
                 .unwrap(),
         );
     }
 
     let objects = |site: &Path| {
-        let files = collect_files(&site.parent().unwrap().join(".alchemii-web-cache"));
+        let files = collect_files(&site.parent().unwrap().join(".rewiind-web-cache"));
         assert!(
             !files
                 .keys()
@@ -304,9 +304,9 @@ fn builds_and_runs_exact_fixture_without_clang_matching_fallback() {
     assert!(!a.is_empty());
     assert!(a == objects(&web_direct_b), "Stage 4 objects differ");
 
-    // Both fresh direct-Wasm builds must emit byte-identical `alchemii-game.wasm`.
-    let wasm_a = fs::read(web_direct_a.join("alchemii-game.wasm")).unwrap();
-    let wasm_b = fs::read(web_direct_b.join("alchemii-game.wasm")).unwrap();
+    // Both fresh direct-Wasm builds must emit byte-identical `rewiind-game.wasm`.
+    let wasm_a = fs::read(web_direct_a.join("rewiind-game.wasm")).unwrap();
+    let wasm_b = fs::read(web_direct_b.join("rewiind-game.wasm")).unwrap();
     assert!(
         wasm_a == wasm_b,
         "direct-Wasm output must be byte-identical across fresh builds"
@@ -314,7 +314,7 @@ fn builds_and_runs_exact_fixture_without_clang_matching_fallback() {
 
     // Build reference `--no-translate` web module for differential execution in Node.
     checked(
-        Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(&disc)
             .args(["--target", "web", "--no-translate", "--out"])
@@ -390,7 +390,7 @@ fn missing_wasm_features_name_the_requirement_before_startup() {
 }
 
 fn shared_target() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_alchemii"))
+    Path::new(env!("CARGO_BIN_EXE_rewiind"))
         .parent()
         .expect("binary directory")
         .join("direct-wasm-games")
@@ -590,20 +590,20 @@ fn play_build(root: &Path, name: &str, policy: Option<&str>) -> PlayBuild {
     let checksum = reference.cpu.gpr[1];
     assert_ne!(checksum, 0);
     let out = root.join(name);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alchemii"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rewiind"));
     cmd.arg("build")
         .arg(&disc)
         .args(["--target", "web", "--play", "--out"])
         .arg(&out)
         .arg("--storage")
         .arg(root.join("library"))
-        .env("ALCHEMII_CLANG", "/nonexistent/alchemii-clang")
+        .env("REWIIND_CLANG", "/nonexistent/rewiind-clang")
         .env("CARGO_TARGET_DIR", shared_target());
     if let Some(policy) = policy {
         cmd.args(["--play-tiers", policy]);
         if policy == "profile" {
             let bytes: Vec<_> = code.iter().flat_map(|word| word.to_be_bytes()).collect();
-            let hash = alchemii_runtime::section_sha256(&bytes);
+            let hash = rewiind_runtime::section_sha256(&bytes);
             // A hot caller, cold child and hot grandchild in the acyclic chain.
             let profile: Vec<_> = [0, pc + 4 - ENTRY, pc + 68 - ENTRY]
                 .into_iter()
@@ -627,7 +627,7 @@ fn play_build(root: &Path, name: &str, policy: Option<&str>) -> PlayBuild {
             "{log}"
         );
     }
-    let cache = collect_files(&out.join(".alchemii-web-cache"));
+    let cache = collect_files(&out.join(".rewiind-web-cache"));
     assert!(
         !cache
             .keys()
@@ -646,7 +646,7 @@ fn play_build(root: &Path, name: &str, policy: Option<&str>) -> PlayBuild {
         .sum();
     assert!(shard_size > 0);
     let site = out.join("play-v2");
-    let wasm = fs::read(site.join("alchemii-game.wasm")).expect("linked module");
+    let wasm = fs::read(site.join("rewiind-game.wasm")).expect("linked module");
     eprintln!(
         "{name}: shards {shard_size} bytes, module {} bytes",
         wasm.len()

@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_dsp::{Bus, Core, Event, ProgramSwitch, RomRoutine};
+use rewiind_dsp::{Bus, Core, Event, ProgramSwitch, RomRoutine};
 
 const AR0: u8 = 0;
 const AR1: u8 = 1;

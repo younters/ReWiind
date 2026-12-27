@@ -1,17 +1,17 @@
-//! ALCHEMII_GX_TRACE records draws, texture resources and video events in FIFO order.
+//! REWIIND_GX_TRACE records draws, texture resources and video events in FIFO order.
 //! Binary records contain three little-endian u64 words. See perf/README.md.
 
-use alchemii_gx::{Primitive, Vertex};
-use alchemii_render::Image;
+use rewiind_gx::{Primitive, Vertex};
+use rewiind_render::Image;
 use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
 
-/// Whether `ALCHEMII_GX_TRACE` asks for a trace.
+/// Whether `REWIIND_GX_TRACE` asks for a trace.
 pub(super) fn requested() -> bool {
-    !cfg!(target_arch = "wasm32") && std::env::var_os("ALCHEMII_GX_TRACE").is_some()
+    !cfg!(target_arch = "wasm32") && std::env::var_os("REWIIND_GX_TRACE").is_some()
 }
 
 /// A hash of one draw's primitive and vertices.

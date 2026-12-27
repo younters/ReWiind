@@ -51,7 +51,7 @@ struct Game(PathBuf);
 impl Game {
     fn new(name: &str) -> Game {
         let root =
-            std::env::temp_dir().join(format!("alchemii-jobserver-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-jobserver-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for directory in ["src", "llvm", "dependency/src"] {
             fs::create_dir_all(root.join(directory)).unwrap();
@@ -93,7 +93,7 @@ impl Game {
             .arg(self.path("target"))
             .current_dir(&self.0)
             .env("CARGO_BUILD_JOBS", jobs.to_string())
-            .env("ALCHEMII_CLANG", self.path("clang"))
+            .env("REWIIND_CLANG", self.path("clang"))
             .env("RUSTC_WRAPPER", self.path("rustc"))
             .env("JOBS_LOG", self.path("log"))
             .env("JOBS_OVERLAP", "1");
@@ -101,7 +101,7 @@ impl Game {
             "CARGO_MAKEFLAGS",
             "MAKEFLAGS",
             "MFLAGS",
-            "ALCHEMII_LLVM_JOBS",
+            "REWIIND_LLVM_JOBS",
             "RUSTC_WORKSPACE_WRAPPER",
         ] {
             cargo.env_remove(variable);
@@ -176,7 +176,7 @@ fn clang_and_rustc_share_cargos_job_count() {
 fn one_cargo_job_runs_one_clang_whatever_the_pool_size() {
     let game = Game::new("single");
     let mut cargo = game.cargo(1);
-    run(cargo.env("ALCHEMII_LLVM_JOBS", "4").env("JOBS_OVERLAP", ""));
+    run(cargo.env("REWIIND_LLVM_JOBS", "4").env("JOBS_OVERLAP", ""));
     assert_eq!(game.peaks(), (1, 1));
 }
 

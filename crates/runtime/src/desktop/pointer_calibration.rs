@@ -1,7 +1,7 @@
 //! Host-only picture pointer calibration (spec 03c §1).
 use super::pointer_auto::{Attempt, Diagnostics, Failure, MarkError};
-use alchemii_disc::{Console, Disc};
-use alchemii_wii::remote::{PictureRow, PictureSettings, PictureView, Pointer};
+use rewiind_disc::{Console, Disc};
+use rewiind_wii::remote::{PictureRow, PictureSettings, PictureView, Pointer};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -746,7 +746,7 @@ impl Calibration {
         &mut self,
         point: Option<[f32; 2]>,
         guest: f64,
-        input: &mut alchemii_wii::remote::Input,
+        input: &mut rewiind_wii::remote::Input,
     ) {
         if let Some(auto) = &mut self.auto
             && let Some(attempt) = &mut auto.attempt
@@ -982,8 +982,8 @@ impl ButtonGate {
 mod tests {
     use super::*;
     use crate::desktop::{capture::parse_script, input_record::InputRecorder};
-    use alchemii_real_remote::output;
-    use alchemii_wii::remote::{self, Remote};
+    use rewiind_real_remote::output;
+    use rewiind_wii::remote::{self, Remote};
 
     const FIRST_ROW: PictureSettings = PictureSettings {
         bar_above: false,

@@ -3,8 +3,8 @@
 //! fills the slots inside Rune's own pass, one textured quad for each piece of the picture.
 //! Textures go to the GPU once, and nothing here lays the page out again.
 use super::State;
-use alchemii_disc::icon::blend::{BENDS, COORDS, MAPS, MATRICES, Mix, STAGES};
-use alchemii_disc::icon::{Icon, Quad, Texture};
+use rewiind_disc::icon::blend::{BENDS, COORDS, MAPS, MATRICES, Mix, STAGES};
+use rewiind_disc::icon::{Icon, Quad, Texture};
 use rune::compose::{Compositor, CpuFrame, DeviceKey, Frame};
 use rune::render::KIND_EFFECT;
 use rune::{El, effect, wgpu};
@@ -1066,7 +1066,7 @@ fn halved(pixels: &[u8], from: wgpu::Extent3d, to: wgpu::Extent3d) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::menu::title::Title;
-    use alchemii_disc::icon::Banner;
+    use rewiind_disc::icon::Banner;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn colour_stages_come_out_as_they_should() {
-        use alchemii_disc::icon::blend::{Bend, Stages};
+        use rewiind_disc::icon::blend::{Bend, Stages};
         let Some(on) = device() else {
             return;
         };
@@ -1372,13 +1372,13 @@ mod tests {
         assert!(varied > 50, "only {varied} show anything");
     }
 
-    /// `ALCHEMII_BANNERS=<folder of opening.bnr files> cargo test -p alchemii-gui-rune -- --ignored
+    /// `REWIIND_BANNERS=<folder of opening.bnr files> cargo test -p rewiind-gui-rune -- --ignored
     /// banners`: the GPU's picture is the one that `Icon::draw` makes, all through each loop.
-    /// With `ALCHEMII_DESIGN=<folder>` too, writes 24 frames of each loop there.
+    /// With `REWIIND_DESIGN=<folder>` too, writes 24 frames of each loop there.
     #[test]
     #[ignore = "needs the owner's own files"]
     fn banners_look_the_same_on_the_gpu() {
-        let folder = std::env::var_os("ALCHEMII_BANNERS").expect("ALCHEMII_BANNERS");
+        let folder = std::env::var_os("REWIIND_BANNERS").expect("REWIIND_BANNERS");
         let on = device().expect("a GPU");
         let mut gpu = Gpu::new(&on.0, &on.1);
         for entry in std::fs::read_dir(folder).unwrap() {
@@ -1501,7 +1501,7 @@ mod tests {
             true
         }
         fn records(&self) -> bool {
-            std::env::var_os("ALCHEMII_DESIGN_RECORD").is_some()
+            std::env::var_os("REWIIND_DESIGN_RECORD").is_some()
         }
         fn folders(&self) -> Vec<String> {
             Vec::new()
@@ -1509,7 +1509,7 @@ mod tests {
         fn settings(&mut self) -> Result<crate::settings::Data, String> {
             Err(String::new())
         }
-        fn save_display(&mut self, _: &alchemii_gui::display::Edits) -> Result<(), String> {
+        fn save_display(&mut self, _: &rewiind_gui::display::Edits) -> Result<(), String> {
             Ok(())
         }
         fn save_sound(&mut self, _: crate::settings::Sound) -> Result<(), String> {
@@ -1597,7 +1597,7 @@ mod tests {
         };
         let title = Title {
             picture: picture(crate::menu::title::SIZE),
-            sound: Some(alchemii_disc::jingle::Sound {
+            sound: Some(rewiind_disc::jingle::Sound {
                 rate: 32_000,
                 frames: vec![[0; 2]; 100],
                 repeats: None,
@@ -1610,7 +1610,7 @@ mod tests {
         let sounds = || {
             let asked = std::mem::take(&mut *heard.borrow_mut());
             let sound = |message| match message {
-                crate::sound::Message::Ask(alchemii_ui_sound::Request::Title(title)) => {
+                crate::sound::Message::Ask(rewiind_ui_sound::Request::Title(title)) => {
                     Some(title.is_some())
                 }
                 _ => None,
@@ -1652,7 +1652,7 @@ mod tests {
     #[test]
     #[ignore = "needs the owner's own files"]
     fn banners_fill_a_page() {
-        let folder = std::env::var_os("ALCHEMII_BANNERS").expect("ALCHEMII_BANNERS");
+        let folder = std::env::var_os("REWIIND_BANNERS").expect("REWIIND_BANNERS");
         let mut files: Vec<_> = std::fs::read_dir(folder)
             .unwrap()
             .map(|entry| entry.unwrap().path())

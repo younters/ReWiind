@@ -34,7 +34,7 @@ use crate::rings::Buffer;
 use crate::shared::Shared;
 use crate::texture::{self, MtlSampler, MtlTexture, Rect};
 
-/// Opt-in presentation trace: with `ALCHEMII_PRESENT_TIMING` naming a file, every window
+/// Opt-in presentation trace: with `REWIIND_PRESENT_TIMING` naming a file, every window
 /// presentation records how long `nextDrawable` blocked and when the drawable reached the
 /// screen (`presentedTime`, 0 if it never did). Written when the presenter stops. Host-only:
 /// it changes neither guest timing nor output.
@@ -45,7 +45,7 @@ struct PresentTrace {
 }
 
 static PRESENT_TRACE: LazyLock<Option<Mutex<PresentTrace>>> = LazyLock::new(|| {
-    let path = std::env::var_os("ALCHEMII_PRESENT_TIMING")?;
+    let path = std::env::var_os("REWIIND_PRESENT_TIMING")?;
     Some(Mutex::new(PresentTrace {
         path: path.into(),
         rows: Vec::new(),
@@ -242,7 +242,7 @@ impl Presenter {
         let device = Shared(device.clone());
         let event = Shared(event);
         let thread = std::thread::Builder::new()
-            .name("alchemii-metal-presenter".into())
+            .name("rewiind-metal-presenter".into())
             .spawn(move || {
                 let mut ring = export.map(Ring::new);
                 let mut upscaler = Upscaler::default();

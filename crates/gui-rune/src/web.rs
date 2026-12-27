@@ -5,7 +5,7 @@
 //! canvas and draws the HOME screen and the stats overlay there ([`WebGame`]); the game's
 //! frames, workers and WebGPU canvas stay the page's own, on their hand-written imports.
 //!
-//! Everything crosses one small message boundary, `globalThis.alchemiiShell` (`web/bridge.js`,
+//! Everything crosses one small message boundary, `globalThis.rewiindShell` (`web/bridge.js`,
 //! installed by the page's `shell.mjs`): JSON calls from Rust to the page, and the `game_*`
 //! exports from the page to Rust. The page keeps its storage (OPFS, falling back to IndexedDB,
 //! and `localStorage`) and answers from caches it loads before starting Rune.
@@ -24,7 +24,7 @@ extern "C" {
     fn bridge_call(name: &str, arg: &str) -> Option<String>;
 }
 
-/// `globalThis.alchemiiShell`.
+/// `globalThis.rewiindShell`.
 struct Bridge;
 
 impl PageLink for Bridge {
@@ -44,7 +44,7 @@ impl PageLink for Bridge {
     }
 }
 
-/// Starts the home menu, full window. The page has installed `alchemiiShell` and loaded its
+/// Starts the home menu, full window. The page has installed `rewiindShell` and loaded its
 /// caches first.
 #[wasm_bindgen]
 pub fn start_home() -> Result<(), JsValue> {

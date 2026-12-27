@@ -1,7 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_gx::{Decoder, Primitive, Vertex};
-use alchemii_render::{
+use rewiind_gx::{Decoder, Primitive, Vertex};
+use rewiind_render::{
     Command, Draw, Frame, Image, Present, Range,
     stream::{Reader, Writer},
 };

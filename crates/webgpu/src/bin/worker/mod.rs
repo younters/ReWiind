@@ -12,13 +12,13 @@ use std::{
     time::Duration,
 };
 
-use alchemii_gfx::{Backend, ErrorFilter, Format, Limit, Settlement, Status};
-use alchemii_gpu::{
+use rewiind_gfx::{Backend, ErrorFilter, Format, Limit, Settlement, Status};
+use rewiind_gpu::{
     DisplayPicture, DisplayRead, EfbSnapshot, Options, Picture, PipelineMode, PreparedImage,
     Presenter, Renderer, WidescreenHud, WindowImage,
 };
-use alchemii_render::{Command, Range, WindowAspect, WindowField, display, stream};
-use alchemii_webgpu::WebGpu;
+use rewiind_render::{Command, Range, WindowAspect, WindowField, display, stream};
+use rewiind_webgpu::WebGpu;
 
 mod executor;
 
@@ -390,9 +390,9 @@ fn fence(gfx: &WebGpu) {
 
 /// `Graphics::create`.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_create(job: u32, width: u32, height: u32) {
+pub extern "C" fn rewiind_gpu_create(job: u32, width: u32, height: u32) {
     stop_on_panic();
-    alchemii_webgpu::set_after_settled(executor::run_ready);
+    rewiind_webgpu::set_after_settled(executor::run_ready);
     let gfx = WebGpu::new();
     let Some(format) = gfx.surface_format() else {
         return reject(job, "No supported WebGPU canvas format");
@@ -452,7 +452,7 @@ pub extern "C" fn alchemii_gpu_create(job: u32, width: u32, height: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_input(length: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_input(length: u32) -> u32 {
     INPUT.with_borrow_mut(|input| {
         input.resize(length as usize, 0);
         address(input.as_ptr())
@@ -460,22 +460,22 @@ pub extern "C" fn alchemii_gpu_input(length: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_message() -> u32 {
+pub extern "C" fn rewiind_gpu_message() -> u32 {
     MESSAGE.with_borrow(|message| address(message.as_ptr()))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_message_length() -> u32 {
+pub extern "C" fn rewiind_gpu_message_length() -> u32 {
     MESSAGE.with_borrow(|message| length(message.as_bytes()))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_max_texture_size() -> u32 {
+pub extern "C" fn rewiind_gpu_max_texture_size() -> u32 {
     graphics().borrow().gfx.limit(Limit::MaxTextureSize)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_prepare_start(
+pub extern "C" fn rewiind_gpu_prepare_start(
     job: u32,
     scale: u32,
     anisotropy: u32,
@@ -529,7 +529,7 @@ pub extern "C" fn alchemii_gpu_prepare_start(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_prepare_display(
+pub extern "C" fn rewiind_gpu_prepare_display(
     job: u32,
     scale: u32,
     anisotropy: u32,
@@ -554,12 +554,12 @@ pub extern "C" fn alchemii_gpu_prepare_display(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_apply_display() {
+pub extern "C" fn rewiind_gpu_apply_display() {
     graphics().borrow_mut().commit = true;
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_window_field(length: u32) -> i32 {
+pub extern "C" fn rewiind_gpu_window_field(length: u32) -> i32 {
     match serde_json::from_slice(&input(length)) {
         Ok(metadata) => {
             graphics().borrow_mut().metadata = metadata;
@@ -572,7 +572,7 @@ pub extern "C" fn alchemii_gpu_window_field(length: u32) -> i32 {
 /// Processes one record batch; each ends at a command boundary. Returns 1 at a display
 /// boundary, 0 otherwise, or -1 with a message.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_commands(length: u32) -> i32 {
+pub extern "C" fn rewiind_gpu_commands(length: u32) -> i32 {
     let mut bytes = INPUT.take();
     bytes.truncate(length as usize);
     let result = graphics().borrow_mut().commands(bytes);
@@ -586,7 +586,7 @@ pub extern "C" fn alchemii_gpu_commands(length: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_configure(depth: u32, transform: u32) {
+pub extern "C" fn rewiind_gpu_configure(depth: u32, transform: u32) {
     let graphics = graphics();
     let mut graphics = graphics.borrow_mut();
     graphics.depth = depth != 0;
@@ -602,7 +602,7 @@ pub extern "C" fn alchemii_gpu_configure(depth: u32, transform: u32) {
 /// report that alone before this resolves. Catching both names the cause. The next scopes
 /// open in the same call, so no work falls between two checks.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_check_field(reply: u32, job: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_check_field(reply: u32, job: u32) -> u32 {
     let graphics = graphics();
     let graphics = graphics.borrow();
     if reply == 0 && graphics.display.is_none() {
@@ -621,7 +621,7 @@ pub extern "C" fn alchemii_gpu_check_field(reply: u32, job: u32) -> u32 {
 
 /// A pointer to the next pipeline description's words, or 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_take_pipeline_description() -> u32 {
+pub extern "C" fn rewiind_gpu_take_pipeline_description() -> u32 {
     let Some(description) = graphics().borrow_mut().renderer.take_pipeline_description() else {
         return 0;
     };
@@ -630,12 +630,12 @@ pub extern "C" fn alchemii_gpu_take_pipeline_description() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_description_words() -> u32 {
+pub extern "C" fn rewiind_gpu_description_words() -> u32 {
     DESCRIPTION.with_borrow(|description| description.len() as u32)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_warm_pipeline(words: u32) {
+pub extern "C" fn rewiind_gpu_warm_pipeline(words: u32) {
     let bytes = input(words * 4);
     let words: Vec<u32> = bytes
         .as_chunks::<4>()
@@ -647,18 +647,18 @@ pub extern "C" fn alchemii_gpu_warm_pipeline(words: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_service_pipelines() {
+pub extern "C" fn rewiind_gpu_service_pipelines() {
     graphics().borrow_mut().renderer.service_pipelines();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_general_draws() -> f64 {
+pub extern "C" fn rewiind_gpu_general_draws() -> f64 {
     graphics().borrow().renderer.statistics().general_draws as f64
 }
 
 /// Moves the displayed field to JavaScript: its id, or 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_take_display() -> u32 {
+pub extern "C" fn rewiind_gpu_take_display() -> u32 {
     let Some(field) = graphics().borrow_mut().display.take() else {
         return 0;
     };
@@ -684,17 +684,17 @@ fn with_field<R>(id: u32, f: impl FnOnce(&GraphicsField) -> R) -> Option<R> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_field_cycle(id: u32) -> f64 {
+pub extern "C" fn rewiind_gpu_field_cycle(id: u32) -> f64 {
     with_field(id, |field| field.cycle).unwrap_or(0.0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_field_wide(id: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_field_wide(id: u32) -> u32 {
     with_field(id, |field| u32::from(field.wide)).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_field_native_size(id: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_field_native_size(id: u32) -> u32 {
     with_field(id, |field| {
         ((field.native[0] as u32) << 16) | (field.native[1] as u32)
     })
@@ -702,14 +702,14 @@ pub extern "C" fn alchemii_gpu_field_native_size(id: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_free_field(id: u32) {
+pub extern "C" fn rewiind_gpu_free_field(id: u32) {
     drop(take_field(id));
 }
 
 /// The last filtered picture's size (`place` 0) or its place's on the canvas (1), as width in
 /// the upper half and height in the lower; 0 before the first.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_shown_size(place: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_shown_size(place: u32) -> u32 {
     let sizes = graphics().borrow().placed;
     sizes.map_or(0, |sizes| {
         let [width, height] = sizes[usize::from(place != 0)];
@@ -720,7 +720,7 @@ pub extern "C" fn alchemii_gpu_shown_size(place: u32) -> u32 {
 /// Shows and consumes a live field. Invalid handles return 0, and so does a field shown
 /// while a readback or display change holds the renderer: it is dropped.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_show(
+pub extern "C" fn rewiind_gpu_show(
     id: u32,
     width: u32,
     height: u32,
@@ -769,7 +769,7 @@ pub extern "C" fn alchemii_gpu_show(
 /// A job that resolves once at most `in_flight` presented fields are still on the GPU, or
 /// 0 if that is already so.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_settled(in_flight: u32, job: u32) -> u32 {
+pub extern "C" fn rewiind_gpu_settled(in_flight: u32, job: u32) -> u32 {
     FENCES.with_borrow_mut(|fences| {
         let target = fences.shown.saturating_sub(u64::from(in_flight));
         if fences.finished >= target {
@@ -781,7 +781,7 @@ pub extern "C" fn alchemii_gpu_settled(in_flight: u32, job: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_set_observation(interval: u32) {
+pub extern "C" fn rewiind_gpu_set_observation(interval: u32) {
     graphics().borrow_mut().observation = (interval != 0).then_some(Observation {
         interval: u64::from(interval),
         next: 0,
@@ -791,7 +791,7 @@ pub extern "C" fn alchemii_gpu_set_observation(interval: u32) {
 
 /// A pointer to the next observation's bytes (time, width, height, RGB rows), or 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_take_observation() -> u32 {
+pub extern "C" fn rewiind_gpu_take_observation() -> u32 {
     let graphics = graphics();
     let mut graphics = graphics.borrow_mut();
     let graphics = &mut *graphics;
@@ -820,12 +820,12 @@ pub extern "C" fn alchemii_gpu_take_observation() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_observation_length() -> u32 {
+pub extern "C" fn rewiind_gpu_observation_length() -> u32 {
     length(&graphics().borrow().observed)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_capture(job: u32) {
+pub extern "C" fn rewiind_gpu_capture(job: u32) {
     spawn(async move {
         let graphics = graphics();
         let mut graphics = graphics.borrow_mut();
@@ -853,7 +853,7 @@ fn efb_request(request: &[u8]) -> Result<(u32, u32, [u16; 5]), &'static str> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_peek(job: u32, length: u32) {
+pub extern "C" fn rewiind_gpu_peek(job: u32, length: u32) {
     let request = input(length);
     spawn(async move {
         let (format, address, pe) = match efb_request(&request) {
@@ -883,7 +883,7 @@ pub extern "C" fn alchemii_gpu_peek(job: u32, length: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_gpu_copy(job: u32, length: u32) {
+pub extern "C" fn rewiind_gpu_copy(job: u32, length: u32) {
     let request = input(length);
     spawn(async move {
         let range: Range = match serde_json::from_slice(&request) {

@@ -80,7 +80,7 @@ fn broken(frozen: &Lines, now: &Lines) -> Vec<String> {
 ///   and new functions beside the old ones), or raise `INTERFACE_VERSION`, which makes every
 ///   built game need a rebuild;
 /// - only new lines are missing, or the version went up: run this test with
-///   `ALCHEMII_BLESS=1` and commit the file.
+///   `REWIIND_BLESS=1` and commit the file.
 #[test]
 fn the_interface_is_frozen() {
     let (version, frozen) = parse(&std::fs::read_to_string(FILE).unwrap_or_default());
@@ -92,7 +92,7 @@ fn the_interface_is_frozen() {
         broken.join("\n")
     );
     assert!(version <= crate::INTERFACE_VERSION, "the version went down");
-    if std::env::var_os("ALCHEMII_BLESS").is_some() {
+    if std::env::var_os("REWIIND_BLESS").is_some() {
         let mut text = format!("{HEADER}version {}\n", crate::INTERFACE_VERSION);
         for (name, what) in &now {
             text.push_str(&format!("{name} {what}\n"));
@@ -102,7 +102,7 @@ fn the_interface_is_frozen() {
     }
     assert!(
         version == crate::INTERFACE_VERSION && frozen == now,
-        "game_interface.txt is out of date: run this test with ALCHEMII_BLESS=1 and commit it"
+        "game_interface.txt is out of date: run this test with REWIIND_BLESS=1 and commit it"
     );
 }
 

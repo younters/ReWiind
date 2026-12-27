@@ -1,7 +1,7 @@
 //! Play v2 direct calls and back-edge service at guest event deadlines.
 //!
 //! Each `direct_callable` Play region is emitted once as an external-linkage function:
-//!   `define i32 @alchemii_play_f{id}(ptr %m, i32 %entry, i32 %cd, i32 %base_pc, i32 %expected_lr, i32 %host_depth)`
+//!   `define i32 @rewiind_play_f{id}(ptr %m, i32 %entry, i32 %cd, i32 %base_pc, i32 %expected_lr, i32 %host_depth)`
 //!
 //! The run deadline isn't passed. The driver stores it in `PlayState`, and direct code reads
 //! it on the cold paths that need it. Nor does a function read the code generation at its
@@ -15,10 +15,10 @@
 
 use super::super::summary::FuncSummary;
 use super::*;
-use alchemii_runtime::region_abi::{PLAY_SERVICE_EDGE, PlayUnwind};
+use rewiind_runtime::region_abi::{PLAY_SERVICE_EDGE, PlayUnwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const PRELUDE: &str = r#"declare hidden ptr @alchemii_play_indirect(ptr, i32)
+pub(super) const PRELUDE: &str = r#"declare hidden ptr @rewiind_play_indirect(ptr, i32)
 declare i32 @pprt_play_enter_slice(ptr, i64) #0
 declare void @pprt_play_sync_exit(ptr, i32) #0
 declare i32 @pprt_play_service(ptr, i32, i64, i32, i32) #1
@@ -30,9 +30,9 @@ declare i64 @pprt_play_time_base(ptr, i32, i32) #0
 declare i32 @pprt_play_mtmsr_ee(ptr, i32, i32, i64) #0
 declare i32 @pprt_play_rfi(ptr, i32, i64, i32, i32) #0
 declare i32 @pprt_play_rfi_enter(ptr, i64, i32, i32) #0
-declare hidden { ptr, i32 } @alchemii_play_resume(i32, i32)
-declare hidden { ptr, i32 } @alchemii_play_call(i32, i32)
-declare hidden i32 @alchemii_play_drive(ptr, ptr, i32, i32, i64, i32)
+declare hidden { ptr, i32 } @rewiind_play_resume(i32, i32)
+declare hidden { ptr, i32 } @rewiind_play_call(i32, i32)
+declare hidden i32 @rewiind_play_drive(ptr, ptr, i32, i32, i64, i32)
 
 define internal i1 @play_check_fpr_mask(ptr noalias noundef nonnull %fpr_base, i32 noundef %mask) cold noinline nounwind {
 entry:
@@ -273,7 +273,7 @@ pub(super) struct CopyLoopSite {
     exit: usize,
     uses: u64,
     writes: u64,
-    gate: Option<alchemii_runtime::MemLoopGate>,
+    gate: Option<rewiind_runtime::MemLoopGate>,
 }
 
 /// The registers each block may read or write, as `DIRTY_*` bits.
@@ -317,7 +317,7 @@ fn copy_loop_sites(region: &CompiledRegion) -> Vec<Option<CopyLoopSite>> {
         }
         let start = blocks[head].offset;
         let latch = next - 4;
-        let shape = alchemii_runtime::mem_loop(start, latch, |at| {
+        let shape = rewiind_runtime::mem_loop(start, latch, |at| {
             words.get((at.checked_sub(start)? / 4) as usize).copied()
         })?;
         let body = &blocks[head..=index];
@@ -354,7 +354,7 @@ impl Func<'_> {
         let memory = val!(
             self,
             "and i8 {options}, {}",
-            alchemii_runtime::LIBRARY_LOOPS
+            rewiind_runtime::LIBRARY_LOOPS
         );
         ins!(self, "%copy_loops_on = icmp ne i8 {memory}, 0");
         for index in 0..self.copy_loops.len() {
@@ -371,8 +371,8 @@ impl Func<'_> {
 
     /// Whether the entry state lets `gate` pass: it fails only for entries the runtime
     /// rejects as below break-even.
-    fn copy_loop_gate(&mut self, gate: alchemii_runtime::MemLoopGate) -> String {
-        use alchemii_runtime::MemLoopGate;
+    fn copy_loop_gate(&mut self, gate: rewiind_runtime::MemLoopGate) -> String {
+        use rewiind_runtime::MemLoopGate;
         match gate {
             MemLoopGate::Ctr { minimum } => {
                 let ctr = self.read(Reg::Ctr);
@@ -461,7 +461,7 @@ impl Func<'_> {
 const PLAY_UNWIND: &str = "-2147483648";
 
 pub(super) fn play_symbol(id: usize) -> String {
-    format!("@alchemii_play_f{id}")
+    format!("@rewiind_play_f{id}")
 }
 
 impl Func<'_> {
@@ -942,7 +942,7 @@ impl Func<'_> {
             let (function, entry, base) = if self.compact {
                 let function = val!(
                     self,
-                    "call ptr @alchemii_play_indirect(ptr %m, i32 {target})"
+                    "call ptr @rewiind_play_indirect(ptr %m, i32 {target})"
                 );
                 (function, "0".to_owned(), target.to_owned())
             } else {
@@ -1268,7 +1268,7 @@ impl Func<'_> {
         );
         let resume = val!(
             self,
-            "call {{ ptr, i32 }} @alchemii_play_call(i32 {id}, i32 {target})"
+            "call {{ ptr, i32 }} @rewiind_play_call(i32 {id}, i32 {target})"
         );
         let function = val!(self, "extractvalue {{ ptr, i32 }} {resume}, 0");
         let base = val!(self, "extractvalue {{ ptr, i32 }} {resume}, 1");
@@ -1281,7 +1281,7 @@ impl Func<'_> {
     }
 
     /// Continue at a target known only at run time, as `play_tail_target` does at a static
-    /// one: through the table of direct functions (`alchemii_play_call`), which enters any
+    /// one: through the table of direct functions (`rewiind_play_call`), which enters any
     /// block of a function. Without a direct function there, or with the budget exhausted,
     /// leave the slow path open for the caller to unwind.
     fn play_tail_lookup(&mut self, target: &str, cd: &str) {
@@ -1315,7 +1315,7 @@ impl Func<'_> {
     /// (`pprt_play_rfi`), which decides as dispatch would whether translated code may go on at
     /// the target (SRR0, or the next instruction after `isync`), and then transfer there in
     /// this host frame, as a native tail transfer does: through the table of direct functions
-    /// (`alchemii_play_resume`), entering any block of the target's function with a fresh
+    /// (`rewiind_play_resume`), entering any block of the target's function with a fresh
     /// slice. The caller's return check stays with the transfer, so a later `blr` back to it
     /// returns here as usual. Everything else unwinds to dispatch with the machine already
     /// where dispatch goes on.
@@ -1348,7 +1348,7 @@ impl Func<'_> {
         let target = self.mload("i32", self.lay.pc);
         let resume = val!(
             self,
-            "call {{ ptr, i32 }} @alchemii_play_resume(i32 {id}, i32 {target})"
+            "call {{ ptr, i32 }} @rewiind_play_resume(i32 {id}, i32 {target})"
         );
         let function = val!(self, "extractvalue {{ ptr, i32 }} {resume}, 0");
         let base = val!(self, "extractvalue {{ ptr, i32 }} {resume}, 1");
@@ -1508,7 +1508,7 @@ pub(super) fn count_leaf_copy() {
     INLINE_STATS[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Emit a direct-callable Play function `@alchemii_play_f{id}` AND its thin `RegionFn` trampoline.
+/// Emit a direct-callable Play function `@rewiind_play_f{id}` AND its thin `RegionFn` trampoline.
 /// Native functions use precise register tracking (`Precise`) unless a branch the tracking
 /// did not foresee makes the emitter fall back to the plain form.
 ///
@@ -1632,7 +1632,7 @@ fn write_direct_play_function(
         }
     }
 
-    // 1. Direct-call Play function `@alchemii_play_f{id}`.
+    // 1. Direct-call Play function `@rewiind_play_f{id}`.
     let attr = if compact {
         "#4"
     } else if inline_leaf(summary) {
@@ -1995,7 +1995,7 @@ fn write_direct_play_function(
     // (`play_drive`).
     let next = val!(
         t,
-        "tail call i32 @alchemii_play_drive(ptr %m, ptr {psym}, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth)"
+        "tail call i32 @rewiind_play_drive(ptr %m, ptr {psym}, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth)"
     );
     t.ret(&next);
     t.at("nothing");
@@ -2006,7 +2006,7 @@ fn write_direct_play_function(
     true
 }
 
-/// `@alchemii_play_drive`, which every direct Play function's trampoline calls once it has
+/// `@rewiind_play_drive`, which every direct Play function's trampoline calls once it has
 /// checked the entry: what each trampoline did before, and the dispatch loop of
 /// `run_regions` for the direct functions that follow.
 ///
@@ -2016,7 +2016,7 @@ fn write_direct_play_function(
 /// `pprt_play_redispatch`, does what the trampoline then did and returns the next dispatch
 /// id. At dispatch depth zero, with entry checks off, it has also started the slice that
 /// the next region's trampoline would start first (`Machine::play_redispatch`): when that
-/// region has a direct function (`alchemii_play_resume`) the driver goes on with it here,
+/// region has a direct function (`rewiind_play_resume`) the driver goes on with it here,
 /// exactly as `run_regions` would after calling its trampoline, which would have checked
 /// nothing else. Every other id goes back to the caller.
 ///
@@ -2038,7 +2038,7 @@ pub(super) fn play_drive(lay: &Layout, play: PlayConfig) -> String {
 declare void @pprt_boundary_step(ptr, i64)
 declare i64 @pprt_play_return(ptr, i32, i32, i64, i32)
 declare i64 @pprt_play_redispatch(ptr, i64, i32)
-define hidden i32 @alchemii_play_drive(ptr noalias noundef nonnull %m, ptr %function, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth) nounwind {{
+define hidden i32 @rewiind_play_drive(ptr noalias noundef nonnull %m, ptr %function, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth) nounwind {{
 start:
   %deadline_slot = getelementptr inbounds i8, ptr %m, i64 {deadline}
   %saved_deadline = load i64, ptr %deadline_slot
@@ -2085,7 +2085,7 @@ after:
 lookup:
   %pc_slot = getelementptr inbounds i8, ptr %m, i64 {pc}
   %target = load i32, ptr %pc_slot
-  %found = call {{ ptr, i32 }} @alchemii_play_resume(i32 %next, i32 %target)
+  %found = call {{ ptr, i32 }} @rewiind_play_resume(i32 %next, i32 %target)
   %next_function = extractvalue {{ ptr, i32 }} %found, 0
   %direct = icmp ne ptr %next_function, null
   br i1 %direct, label %resume, label %leave, !prof !0
@@ -2124,7 +2124,7 @@ mod tests {
                 .iter()
                 .map(|&word| Instruction {
                     word,
-                    op: alchemii_ppc::lower(word),
+                    op: rewiind_ppc::lower(word),
                 })
                 .collect(),
             fast: true,

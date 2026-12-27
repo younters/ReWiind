@@ -1,6 +1,6 @@
 //! Passive op log for moving the GPU tests to the Zig renderer (graphics step 8c).
 //!
-//! With the `record-ops` feature and `ALCHEMII_RECORD_OPS=<dir>`, each renderer made by
+//! With the `record-ops` feature and `REWIIND_RECORD_OPS=<dir>`, each renderer made by
 //! [`crate::Renderer::new`] writes `<dir>/<test thread>-<n>.ops`: every public call the
 //! tests make, then what the back end returned. Nothing the renderer receives changes: commands
 //! are encoded for the worker as the browser does, and the encoder restores what it
@@ -8,7 +8,7 @@
 //! Records use the stream framing: kind and length (u32 little endian), bytes, zeros to 8.
 //! `tests/port/R2/README.md` describes the kinds and their Zig replay.
 
-use alchemii_render::{Command, Range, WindowField, stream::Writer};
+use rewiind_render::{Command, Range, WindowField, stream::Writer};
 
 use std::{
     io::Write,
@@ -51,7 +51,7 @@ pub struct Log {
 
 impl Log {
     pub fn open(scale: u32, efb_readbacks: bool) -> Option<Box<Self>> {
-        let directory = PathBuf::from(std::env::var_os("ALCHEMII_RECORD_OPS")?);
+        let directory = PathBuf::from(std::env::var_os("REWIIND_RECORD_OPS")?);
         std::fs::create_dir_all(&directory).expect("create op log directory");
         let thread = std::thread::current();
         let name: String = thread
@@ -87,7 +87,7 @@ impl Log {
         self.packet(kind, &text);
     }
 
-    fn sidecars(&mut self, images: &[Option<std::sync::Arc<alchemii_render::Image>>; 8]) {
+    fn sidecars(&mut self, images: &[Option<std::sync::Arc<rewiind_render::Image>>; 8]) {
         if images
             .iter()
             .flatten()
@@ -132,7 +132,7 @@ impl Log {
             .push_worker_draw_parts(
                 &draw.state,
                 draw.primitive,
-                &alchemii_gx::VertexBatch::Decoded(draw.vertices.clone()),
+                &rewiind_gx::VertexBatch::Decoded(draw.vertices.clone()),
                 draw.colours,
                 draw.constants,
                 &draw.images,
@@ -147,7 +147,7 @@ impl Log {
         &mut self,
         kind: u32,
         picture: u64,
-        result: &Result<alchemii_render::Frame, String>,
+        result: &Result<rewiind_render::Frame, String>,
     ) {
         self.json(kind, &serde_json::json!({ "picture": picture }));
         match result {
@@ -176,7 +176,7 @@ impl Log {
         }
     }
 
-    pub fn copy(&mut self, range: Range, pixels: Option<&alchemii_render::CopyPixels>) {
+    pub fn copy(&mut self, range: Range, pixels: Option<&rewiind_render::CopyPixels>) {
         self.range(READ_COPY, range);
         match pixels {
             Some(pixels) => {
@@ -187,7 +187,7 @@ impl Log {
         }
     }
 
-    pub fn copies(&mut self, ready: &[(Range, alchemii_render::CopyPixels)]) {
+    pub fn copies(&mut self, ready: &[(Range, rewiind_render::CopyPixels)]) {
         self.packet(TAKE_COPIES, &[]);
         for (range, pixels) in ready {
             self.packet(EXPECT_BYTES, &pixels.rgba);
@@ -236,12 +236,12 @@ impl Log {
     }
 
     /// Reads the target back after presenting, as the tests do, tightly packed.
-    pub fn present_to<B: alchemii_gfx::Backend>(
+    pub fn present_to<B: rewiind_gfx::Backend>(
         &mut self,
         picture: u64,
         target: &crate::owned::OwnedTexture<B>,
     ) {
-        use alchemii_gfx::{Aspect, Format, List, Read, ReadState, Rect, Roles};
+        use rewiind_gfx::{Aspect, Format, List, Read, ReadState, Rect, Roles};
         let [width, height] = target.size();
         if !target.roles().contains(Roles::COPY_SOURCE) || target.format() == Format::Depth32f {
             self.unsupported("present_to an unreadable target");

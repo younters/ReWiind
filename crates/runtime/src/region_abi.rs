@@ -124,7 +124,7 @@ pub(crate) struct PlayState {
     /// the time base or the fraction changes (`Machine::play_forget_time_base`).
     pub tb_ticks: u64,
     pub tb_quot: u64,
-    /// The run deadline of the innermost active driver (`alchemii_play_drive`), which direct
+    /// The run deadline of the innermost active driver (`rewiind_play_drive`), which direct
     /// functions read here instead of taking it as an argument. Stored by the driver before
     /// it calls a function, and put back when the driver returns.
     pub deadline: u64,

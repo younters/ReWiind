@@ -9,7 +9,7 @@ mod text;
 
 use crate::{Disc, jingle::Sound};
 use blend::{Mix, Parts, Shading};
-use alchemii_texture::{Format, Palette, PaletteFormat, decode};
+use rewiind_texture::{Format, Palette, PaletteFormat, decode};
 use std::collections::{BTreeMap, BTreeSet};
 pub use text::{Lettering, Line};
 

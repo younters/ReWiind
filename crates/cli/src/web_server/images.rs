@@ -3,8 +3,8 @@ use super::{
     site::{BuildIdentity, Site, open_source},
     valid_key,
 };
-use alchemii_disc::Disc;
-use alchemii_runtime::desktop::executable_hash;
+use rewiind_disc::Disc;
+use rewiind_runtime::desktop::executable_hash;
 use std::{
     collections::HashMap,
     fs::{File, Metadata},
@@ -167,7 +167,7 @@ pub(super) fn resolve(
     }
 
     let entries = match storage
-        .map_or_else(alchemii_runtime::desktop::default_storage_path, |path| {
+        .map_or_else(rewiind_runtime::desktop::default_storage_path, |path| {
             Ok(path.to_owned())
         })
         .map_err(Into::<Box<dyn std::error::Error>>::into)

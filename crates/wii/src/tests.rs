@@ -187,7 +187,7 @@ fn expected_default_values() -> Vec<(&'static str, Value)> {
     let mut product_code = vec![0; 0x4A];
     product_code[2] = 0x14;
     let nickname = vec![
-        0, b'P', 0, b'o', 0, b'r', 0, b'p', 0, b'o', 0, b'i', 0, b's', 0, b'e', 0, 0, 0, 0, 0, 8,
+        0, b'R', 0, b'e', 0, b'W', 0, b'i', 0, b'i', 0, b'n', 0, b'd', 0, 0, 0, 0, 0, 0, 0, 7,
     ];
 
     vec![
@@ -320,8 +320,8 @@ fn rule_8_item_bytes_match_hand_computed_encodings() {
     assert!(bytes[5934..6005].iter().all(|byte| *byte == 0));
 
     let expected_nickname = [
-        0x46, b'I', b'P', b'L', b'.', b'N', b'I', b'K', 0x15, 0, b'P', 0, b'o', 0, b'r', 0, b'p',
-        0, b'o', 0, b'i', 0, b's', 0, b'e', 0, 0, 0, 0, 0, 8,
+        0x46, b'I', b'P', b'L', b'.', b'N', b'I', b'K', 0x15, 0, b'R', 0, b'e', 0, b'W', 0, b'i',
+        0, b'i', 0, b'n', 0, b'd', 0, 0, 0, 0, 0, 0, 0, 7,
     ];
     assert_eq!(&bytes[6005..6036], &expected_nickname);
 }

@@ -608,13 +608,13 @@ mod tests {
     #[test]
     fn memory_lines_and_cards_come_back_from_both_formats() {
         let mut played = machine();
-        let card = alchemii_card::format(
-            &alchemii_card::flash_identifier(alchemii_card::Slot::A, 4),
+        let card = rewiind_card::format(
+            &rewiind_card::flash_identifier(rewiind_card::Slot::A, 4),
             4,
         )
         .unwrap();
         played
-            .insert_memory_card(alchemii_card::Slot::A, card.clone())
+            .insert_memory_card(rewiind_card::Slot::A, card.clone())
             .unwrap();
         let last = played.mem1.len() - 1;
         played.mem1[last] = 7;

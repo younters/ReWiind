@@ -3,7 +3,7 @@
 mod common;
 
 use common::Random;
-use alchemii_shader::{
+use rewiind_shader::{
     EfbOutput, Key, ModuleOptions, NativeFeatures, UNIFORM_SIZE, VertexInputs, enhanced_efb_wgsl,
     trimmed_efb_wgsl, uniforms, wgsl, writes_frag_depth,
 };
@@ -371,7 +371,7 @@ fn two_stage_example() {
 #[test]
 fn general_modules() {
     for multisampled in [false, true] {
-        let text = alchemii_shader::general_wgsl(multisampled);
+        let text = rewiind_shader::general_wgsl(multisampled);
         validate(&text);
         assert!(text.contains("struct Uniforms"), "{text}");
     }
@@ -393,7 +393,7 @@ fn native_feature_guards() {
         ..NativeFeatures::default()
     };
     assert!(
-        std::panic::catch_unwind(|| alchemii_shader::wgsl_with_features(&key, options, dual))
+        std::panic::catch_unwind(|| rewiind_shader::wgsl_with_features(&key, options, dual))
             .is_err()
     );
     let early = NativeFeatures {
@@ -401,14 +401,14 @@ fn native_feature_guards() {
         ..NativeFeatures::default()
     };
     assert!(
-        std::panic::catch_unwind(|| alchemii_shader::wgsl_with_features(&key, options, early))
+        std::panic::catch_unwind(|| rewiind_shader::wgsl_with_features(&key, options, early))
             .is_err()
     );
     assert!(
-        alchemii_shader::msl_with_features(&key, options, early)
+        rewiind_shader::msl_with_features(&key, options, early)
             .contains("[[early_fragment_tests]]")
     );
-    assert!(!alchemii_shader::spirv_with_features(&key, options, early).is_empty());
+    assert!(!rewiind_shader::spirv_with_features(&key, options, early).is_empty());
     let depth_options = ModuleOptions {
         efb: EfbOutput {
             truncate_depth: true,
@@ -417,11 +417,11 @@ fn native_feature_guards() {
         ..options
     };
     assert!(
-        std::panic::catch_unwind(|| alchemii_shader::msl_with_features(&key, depth_options, early))
+        std::panic::catch_unwind(|| rewiind_shader::msl_with_features(&key, depth_options, early))
             .is_err()
     );
     assert!(
-        std::panic::catch_unwind(|| alchemii_shader::spirv_with_features(
+        std::panic::catch_unwind(|| rewiind_shader::spirv_with_features(
             &key,
             depth_options,
             early

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use alchemii_pixel::{Combiner, Registers};
+use rewiind_pixel::{Combiner, Registers};
 
 #[derive(Clone, Copy)]
 pub struct Bp(pub [u32; 256]);

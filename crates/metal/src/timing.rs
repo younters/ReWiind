@@ -1,4 +1,4 @@
-//! GPU time by kind of command buffer, for measurement. `ALCHEMII_GPU_TIMING=<file>` writes
+//! GPU time by kind of command buffer, for measurement. `REWIIND_GPU_TIMING=<file>` writes
 //! one line per finished command buffer: its serial, what it did, when it was committed and
 //! when the GPU started and finished it, in microseconds since the first line's clock
 //! (`mach_absolute_time`, the clock Metal's timestamps use). `scripts/gpu_time.py` reads it.
@@ -12,15 +12,15 @@ use objc2_metal::MTLCommandBuffer as _;
 use crate::Serial;
 use crate::queue::CommandBuffer;
 
-/// Whether `ALCHEMII_GPU_TIMING` names a file.
+/// Whether `REWIIND_GPU_TIMING` names a file.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ALCHEMII_GPU_TIMING").is_some())
+    *ENABLED.get_or_init(|| std::env::var_os("REWIIND_GPU_TIMING").is_some())
 }
 
-/// The trace, open while `ALCHEMII_GPU_TIMING` names a file that can be created.
+/// The trace, open while `REWIIND_GPU_TIMING` names a file that can be created.
 pub(crate) fn open() -> Option<BufWriter<File>> {
-    let path = std::env::var_os("ALCHEMII_GPU_TIMING")?;
+    let path = std::env::var_os("REWIIND_GPU_TIMING")?;
     match File::create(path) {
         Ok(file) => {
             let mut out = BufWriter::with_capacity(1 << 20, file);

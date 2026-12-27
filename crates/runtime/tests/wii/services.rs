@@ -165,7 +165,7 @@ fn es_launch_validates_the_ticket_view_and_stops_without_reply() {
 fn es_wii_menu_ticket_view_allows_a_guest_to_request_the_launcher() {
     let mut m = boot(Log::default(), false);
     open(&mut m, "/dev/es", 0);
-    let target = alchemii_wii::services::WII_MENU_TITLE;
+    let target = rewiind_wii::services::WII_MENU_TITLE;
     let title = target.to_be_bytes();
     let one = 1u32.to_be_bytes();
     let mut view = [0; 0xd8];
@@ -513,7 +513,7 @@ fn async_scenario(fallback: bool, restore: bool) -> Vec<String> {
     file_call(&mut m, 3, 3, OUTPUT, 7, 7);
     assert_eq!(m.ram(OUTPUT, 7).unwrap(), b"unsaved");
     file_call(&mut m, 2, 3, 0, 0, 0);
-    use alchemii_wii::storage::Change;
+    use rewiind_wii::storage::Change;
     assert!(matches!(m.wii_storage_changes(false).as_slice(),
         [Change::File { path, contents, .. }] if path == "/tmp/file" && contents == b"unsaved"));
 

@@ -3,8 +3,8 @@ use crate::desktop::{
     storage::{encode, record_parts},
     wii_menu::region_set,
 };
-use alchemii_disc::fake::{self, FAKE_KEYS, FakeContent, FakeFlash};
-use alchemii_wii::{ConsoleSettings, Region, Value};
+use rewiind_disc::fake::{self, FAKE_KEYS, FakeContent, FakeFlash};
+use rewiind_wii::{ConsoleSettings, Region, Value};
 use std::path::PathBuf;
 
 const MII_CHANNEL: u64 = 0x0001_0002_4841_4341;
@@ -48,7 +48,7 @@ fn title(image: &mut Image, title: u64, version: u16, own: &[u8], shared: Option
 fn settings(region: Region) -> Vec<u8> {
     let (mut info, _) = region.settings(None);
     info.serial = SERIAL.into();
-    alchemii_wii::setting_txt(&info).unwrap().into()
+    rewiind_wii::setting_txt(&info).unwrap().into()
 }
 
 fn image() -> Image {
@@ -71,7 +71,7 @@ fn image() -> Image {
     put(&format!("{MENU_DATA}/state.dat"), b"state");
     put(CONSOLE, &settings(Region::Usa));
     put("/shared2/menu/FaceLib/RFL_DB.dat", b"faces");
-    let mut config = alchemii_wii::sysconf(&ConsoleSettings {
+    let mut config = rewiind_wii::sysconf(&ConsoleSettings {
         widescreen: false,
         ..ConsoleSettings::default()
     });
@@ -88,7 +88,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let name = format!("alchemii-console-backup-{name}-{}", std::process::id());
+        let name = format!("rewiind-console-backup-{name}-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -165,7 +165,7 @@ fn no_secrets(folder: &Path, report: &Report) {
             check(&bytes, &path.display().to_string());
             // The settings are scrambled.
             if path.ends_with(encode(CONSOLE)) {
-                let text = alchemii_wii::decode_setting_txt(bytes[19..].try_into().unwrap());
+                let text = rewiind_wii::decode_setting_txt(bytes[19..].try_into().unwrap());
                 assert!(text.unwrap().contains("SERNO=000000000\r\n"));
             }
         }
@@ -224,7 +224,7 @@ fn a_backup_imports_once_and_never_over_the_players_own() {
         ] {
             assert!(read(&root, path).is_none(), "{path}");
         }
-        let config = alchemii_wii::Sysconf::parse(&read(&root, SYSCONF).unwrap()).unwrap();
+        let config = rewiind_wii::Sysconf::parse(&read(&root, SYSCONF).unwrap()).unwrap();
         assert_eq!(config.get("IPL.AR"), Some(&Value::Byte(0)));
         assert_eq!(config.get("NET.WCFG"), Some(&Value::Long(0)));
         // The save belongs to its title's number here.

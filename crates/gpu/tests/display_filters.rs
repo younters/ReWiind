@@ -8,9 +8,9 @@ mod gpu_test;
 #[path = "support/fsr1.rs"]
 mod fsr1;
 
-use alchemii_gfx::{Backend, Roles, TextureDesc};
-use alchemii_gpu::{DisplayPicture, OwnedTexture, Presenter};
-use alchemii_render::display::{Filter, Fit, Options};
+use rewiind_gfx::{Backend, Roles, TextureDesc};
+use rewiind_gpu::{DisplayPicture, OwnedTexture, Presenter};
+use rewiind_render::display::{Filter, Fit, Options};
 
 const SOURCE: [u32; 2] = [32, 24];
 
@@ -63,7 +63,7 @@ impl<B: Backend> TestDisplay<B> {
         self.presenter
             .present_display_in(&picture, target.id, target.format(), viewport);
         let pixels = gpu_test::read_texture(&self.gfx, target.id, output);
-        alchemii_gpu::retire_dropped_textures();
+        rewiind_gpu::retire_dropped_textures();
         pixels
     }
 }
@@ -205,7 +205,7 @@ fn standard<B: Backend>(display: &mut TestDisplay<B>) {
         }
         // Metal's Spatial is MetalFX, which falls back to Sharp bilinear (and only the
         // presenter thread runs MetalFX at all).
-        let fallback = if B::KIND.language == alchemii_gfx::Language::Msl {
+        let fallback = if B::KIND.language == rewiind_gfx::Language::Msl {
             Filter::SharpBilinear
         } else {
             Filter::Bilinear
@@ -488,9 +488,9 @@ fn fsr1_reference<B: Backend>(display: &mut TestDisplay<B>) {
 /// Replays the same CPU-authored XFB fields for every filter, also drawing the last
 /// woven picture at a new size during a run. Capture stays on the original fields.
 fn oracle_and_overlay<B: Backend>(display: &mut TestDisplay<B>) {
-    use alchemii_gfx::{List, PassDesc, Start, Texture};
-    use alchemii_gpu::{Options as RendererOptions, Renderer};
-    use alchemii_render::{Command, Frame, Present};
+    use rewiind_gfx::{List, PassDesc, Start, Texture};
+    use rewiind_gpu::{Options as RendererOptions, Renderer};
+    use rewiind_render::{Command, Frame, Present};
     use sha2::{Digest as _, Sha256};
 
     let mut reference = None;
@@ -607,7 +607,7 @@ fn oracle_and_overlay<B: Backend>(display: &mut TestDisplay<B>) {
                 captured.rgb,
             ));
             previous = Some(field);
-            alchemii_gpu::retire_dropped_textures();
+            rewiind_gpu::retire_dropped_textures();
         }
         if let Some(reference) = &reference {
             assert_eq!(
@@ -660,16 +660,16 @@ fn check<B: Backend>(gfx: B, backend: &str, sub_texel_bits: Option<u32>) {
     let mut display = TestDisplay::new(gfx, sub_texel_bits);
     standard(&mut display);
     // The Spatial shader; Metal uses MetalFX instead.
-    if B::KIND.language != alchemii_gfx::Language::Msl {
+    if B::KIND.language != rewiind_gfx::Language::Msl {
         fsr1_reference(&mut display);
         spatial_edges(&mut display, false);
         spatial_edges(&mut display, true);
     }
     oracle_and_overlay(&mut display);
-    if let Some(base) = std::env::var_os("ALCHEMII_DISPLAY_FILTER_IMAGES") {
+    if let Some(base) = std::env::var_os("REWIIND_DISPLAY_FILTER_IMAGES") {
         let path = std::path::PathBuf::from(base);
         write_samples(&mut display, &path.join(backend));
-        use alchemii_shader::{Utility, utility_msl, utility_wgsl};
+        use rewiind_shader::{Utility, utility_msl, utility_wgsl};
         for (kind, name) in [
             (Utility::DisplayNearest, "nearest"),
             (Utility::DisplaySharp, "sharp-bilinear"),
@@ -684,19 +684,19 @@ fn check<B: Backend>(gfx: B, backend: &str, sub_texel_bits: Option<u32>) {
 
 #[test]
 fn final_picture_filters() {
-    if std::env::var("ALCHEMII_DESKTOP_GFX").is_ok_and(|v| v == "vulkan")
+    if std::env::var("REWIIND_DESKTOP_GFX").is_ok_and(|v| v == "vulkan")
         || !cfg!(target_os = "macos")
     {
-        let device = alchemii_vulkan::Device::new(&alchemii_vulkan::Options::for_build());
-        let vulkan = |device: alchemii_vulkan::Device| {
+        let device = rewiind_vulkan::Device::new(&rewiind_vulkan::Options::for_build());
+        let vulkan = |device: rewiind_vulkan::Device| {
             let bits = device.limits().sub_texel_precision_bits;
             check(
-                alchemii_vulkan::Vulkan::new(std::sync::Arc::new(device)),
+                rewiind_vulkan::Vulkan::new(std::sync::Arc::new(device)),
                 "vulkan",
                 Some(bits),
             );
         };
-        if std::env::var_os("ALCHEMII_DESKTOP_GFX").is_some() {
+        if std::env::var_os("REWIIND_DESKTOP_GFX").is_some() {
             vulkan(device.unwrap());
         } else if let Ok(device) = device {
             vulkan(device);
@@ -730,7 +730,7 @@ fn metal_presenter_thread_uses_filter_parameters() {
         });
         let surface = gfx.acquire_surface();
         let viewport = picture.viewport(output, false, Fit::Fill);
-        presenter.present_display_in(&picture, surface, alchemii_gfx::Format::Bgra8, viewport);
+        presenter.present_display_in(&picture, surface, rewiind_gfx::Format::Bgra8, viewport);
         let (pixels, pitch) = gfx.surface_pixels(surface).unwrap();
         let compact = pixels
             .chunks_exact(pitch as usize)
@@ -751,7 +751,7 @@ fn metal_presenter_thread_uses_filter_parameters() {
 }
 
 /// Off the presenter thread Metal draws Spatial as Sharp bilinear, so this now times that
-/// pipeline; MetalFX itself is timed by `alchemii-metal`'s `metalfx_spatial_cost`.
+/// pipeline; MetalFX itself is timed by `rewiind-metal`'s `metalfx_spatial_cost`.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "standalone 4K GPU timing run"]
@@ -768,11 +768,11 @@ fn metal_spatial_4k_cost() {
         }
     });
     let source = DisplayPicture::from_rgb(&gfx, [960, 540], &rgb);
-    gfx.wait(gfx.submit(&alchemii_gfx::List::new()));
+    gfx.wait(gfx.submit(&rewiind_gfx::List::new()));
     let target = OwnedTexture::new(
         &gfx,
         TextureDesc {
-            format: alchemii_gfx::Format::Bgra8,
+            format: rewiind_gfx::Format::Bgra8,
             ..TextureDesc::new(3840, 2160, Roles::TARGET)
         },
     );
@@ -839,7 +839,7 @@ fn render_engine_ns() -> u64 {
 
 /// Item 9's cost fixture through each filter at 1920 × 1080 and 3840 × 2160. Vulkan has no
 /// command buffer timestamps here, so each picture is timed by the engine time the kernel
-/// charges for its submission, which is submitted and awaited alone. `ALCHEMII_DISPLAY_FILTER`
+/// charges for its submission, which is submitted and awaited alone. `REWIIND_DISPLAY_FILTER`
 /// (`nearest`, `bilinear`, `sharp-bilinear`, `spatial`) times one filter only. On V3D,
 /// Spatial has a 3 ms p95 budget at 1920 × 1080.
 #[cfg(target_os = "linux")]
@@ -858,14 +858,14 @@ fn vulkan_filter_cost() {
         }
     });
     let source = DisplayPicture::from_rgb(&gfx, [960, 540], &rgb);
-    gfx.wait(gfx.submit(&alchemii_gfx::List::new()));
-    let only = std::env::var("ALCHEMII_DISPLAY_FILTER").ok();
+    gfx.wait(gfx.submit(&rewiind_gfx::List::new()));
+    let only = std::env::var("REWIIND_DISPLAY_FILTER").ok();
     let mut spatial_1080p = 0.0;
     for [width, height] in [[1920, 1080], [3840, 2160]] {
         let target = OwnedTexture::new(
             &gfx,
             TextureDesc {
-                format: alchemii_gfx::Format::Bgra8,
+                format: rewiind_gfx::Format::Bgra8,
                 ..TextureDesc::new(width, height, Roles::TARGET)
             },
         );

@@ -1,13 +1,13 @@
 //! The Controllers screen's model (spec 06d §5): what each port card says, the sources a
 //! port's picker lists, and keeping the DSU rows in step when a port picks a DSU slot. The
 //! drawing is in `settings.rs`; the shared assignment model and resolver are
-//! `alchemii_gui::ports`.
+//! `rewiind_gui::ports`.
 
 use crate::host::dsu::{
     Battery, DsuExtension, DsuServerConfig, DsuServerStatus, DsuTargetKind, SlotConnectionState,
 };
-use alchemii_gui::controls::Controls;
-use alchemii_gui::ports::{
+use rewiind_gui::controls::Controls;
+use rewiind_gui::ports::{
     self as model, DsuRoute, Extension, Feed, Gamepad, Kind, Live, Port, Resolved, Source,
 };
 

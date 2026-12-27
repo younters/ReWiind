@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use alchemii_audio::{Config, Stream};
+use rewiind_audio::{Config, Stream};
 
 const RATE_32K: u32 = 32_000;
 const RATE_48K: u32 = 48_000;

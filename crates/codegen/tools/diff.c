@@ -63,7 +63,7 @@ uint64_t stub(int id, uint64_t *args) {
     uint64_t r = onext();
     if ((r & 3) == 0) ((uint32_t *)state)[r >> 8 & 31] = onext();
     const char *name = stub_name(id);
-    if (strstr(name, "alchemii_play_f") || strstr(name, "service")) {
+    if (strstr(name, "rewiind_play_f") || strstr(name, "service")) {
         if (r >> 16 & 1) return 0x80000000u;
         return r >> 32 & 0xffff;
     }

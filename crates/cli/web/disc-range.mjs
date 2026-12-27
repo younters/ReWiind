@@ -18,7 +18,7 @@ async function range(url, first, last, probing = false, tryMs = PATIENCE.tryMs) 
     const response = await noAnswer(fetch(url, {
         mode: "same-origin", redirect: "error", cache: "no-store",
         signal: AbortSignal.timeout(tryMs),
-        headers: { "Alchemii-Disc": "1", Range: `bytes=${first}-${last}` },
+        headers: { "ReWiind-Disc": "1", Range: `bytes=${first}-${last}` },
     }));
     if (response.status !== 206) {
         await response.body?.cancel();
@@ -55,7 +55,7 @@ async function range(url, first, last, probing = false, tryMs = PATIENCE.tryMs) 
 
 export async function probeDisc(key) {
     if (!/^[0-9a-f]{64}$/i.test(key)) return;
-    const url = new URL(`/__alchemii/disc/${key}`, location.href).href;
+    const url = new URL(`/__rewiind/disc/${key}`, location.href).href;
     const result = await range(url, 0, 0, true);
     if (result) return { url, length: result.total };
 }
@@ -75,7 +75,7 @@ export async function readDisc({ url, length }, first, last, patience = {}) {
             const waited = performance.now() - began;
             if (waited + pauseMs >= totalMs) {
                 throw new Error(`The disc did not answer in ${tries} tries over ${Math.round(waited / 1000)} seconds (${error.message}). `
-                    + "Check that its drive is connected and that alchemii serve is running.");
+                    + "Check that its drive is connected and that rewiind serve is running.");
             }
         }
         await new Promise(resolve => setTimeout(resolve, pauseMs));

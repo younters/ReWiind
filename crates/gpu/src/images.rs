@@ -4,11 +4,11 @@ use std::{
     sync::Arc,
 };
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     AddressMode, Backend, FilterMode, List, Rect, Ring, Roles, SamplerDesc, TextureDesc,
 };
-use alchemii_render::Image;
-use alchemii_texture::{Format, Palette, PaletteFormat, decode, level_dimensions};
+use rewiind_render::Image;
+use rewiind_texture::{Format, Palette, PaletteFormat, decode, level_dimensions};
 
 use crate::{
     FastBuildHasher, FastMap,
@@ -271,7 +271,7 @@ impl Sampling {
         Self((self.0 & 15) | linear | (linear >> 3), 1 << 16)
     }
 
-    pub fn sampler<B: Backend>(self, gfx: &B) -> alchemii_gfx::Sampler {
+    pub fn sampler<B: Backend>(self, gfx: &B) -> rewiind_gfx::Sampler {
         let Self(mode, _) = self;
         let wrap = |mode| match mode {
             1 => AddressMode::Repeat,
@@ -305,7 +305,7 @@ impl Sampling {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_render::{Palette, Range};
+    use rewiind_render::{Palette, Range};
 
     fn image(id: u64, texel: u8, colour: u8) -> Arc<Image> {
         let mut level = vec![0; 32];
@@ -418,7 +418,7 @@ mod tests {
 
     /// A release-build measurement of finding a texture's decoded contents again under a new
     /// snapshot id, as each image bind does: hashing and comparing every byte. Run with
-    /// `cargo test --release -p alchemii-gpu contents_lookup_speed -- --ignored --nocapture`.
+    /// `cargo test --release -p rewiind-gpu contents_lookup_speed -- --ignored --nocapture`.
     #[test]
     #[ignore = "release measurement"]
     fn contents_lookup_speed() {

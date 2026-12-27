@@ -1,7 +1,7 @@
 //! Title banners read from the owner's media (spec 07 section 3).
 
 use crate::{Console, Disc};
-use alchemii_texture::{Format, decode};
+use rewiind_texture::{Format, decode};
 use serde::{Deserialize, Serialize};
 
 const GC_TEXT: usize = 0x1820;

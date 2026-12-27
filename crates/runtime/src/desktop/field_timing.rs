@@ -1,4 +1,4 @@
-//! Per-field host timing (spec 05 sections 7 and 8). When `ALCHEMII_FIELD_TIMING` names a
+//! Per-field host timing (spec 05 sections 7 and 8). When `REWIIND_FIELD_TIMING` names a
 //! file, the GPU worker timestamps each field just before handing it to the machine
 //! thread and writes one line after the handoff. This keeps trace I/O out of the handoff.
 //! The lines collect in a 1 MiB `BufWriter`, which holds a whole timed run (about 530 KB for
@@ -17,7 +17,7 @@
 //! timestamp follows submission of N and completion of N-1. Fast depth snapshots
 //! have their own completion path.
 
-use alchemii_gpu::Statistics;
+use rewiind_gpu::Statistics;
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -40,7 +40,7 @@ pub(super) struct FieldTrace {
 
 impl FieldTrace {
     pub(super) fn from_environment() -> Option<Self> {
-        let path = std::env::var_os("ALCHEMII_FIELD_TIMING")?;
+        let path = std::env::var_os("REWIIND_FIELD_TIMING")?;
         let opened = File::create(path).and_then(|file| {
             let mut out = BufWriter::with_capacity(BUFFER, file);
             writeln!(out, "{HEADER}")?;

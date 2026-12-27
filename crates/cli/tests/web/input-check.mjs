@@ -30,7 +30,7 @@ const source = {
         }
     },
 };
-const module = await WebAssembly.compile(readFileSync(resolve(site, "alchemii-game.wasm")));
+const module = await WebAssembly.compile(readFileSync(resolve(site, "rewiind-game.wasm")));
 
 // Gamepad slots follow connection order.
 const slots = padSlots();

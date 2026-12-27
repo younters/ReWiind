@@ -4,7 +4,7 @@
 //! and presents, with two frames in flight. On macOS it runs through MoltenVK (the shipped macOS build draws with
 //! Metal).
 //!
-//! `cargo run -p alchemii-runtime --features vulkan --example vulkan-window [-- frames]`
+//! `cargo run -p rewiind-runtime --features vulkan --example vulkan-window [-- frames]`
 //!
 //! Exits after `frames` presented frames (default 120) and fails on any validation message
 //! (debug builds validate when the layer is installed).
@@ -18,9 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alchemii_gfx::{Backend, List, PassDesc, Start};
-use alchemii_runtime::desktop::vulkan::{self as display, Surface};
-use alchemii_vulkan::Vulkan;
+use rewiind_gfx::{Backend, List, PassDesc, Start};
+use rewiind_runtime::desktop::vulkan::{self as display, Surface};
+use rewiind_vulkan::Vulkan;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -64,7 +64,7 @@ impl App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Alchemii Vulkan window smoke")
+                        .with_title("ReWiind Vulkan window smoke")
                         .with_inner_size(winit::dpi::LogicalSize::new(640.0, 480.0)),
                 )
                 .map_err(|e| e.to_string())?,
@@ -97,7 +97,7 @@ impl App {
                                     // The stand-in picture: an animated clear.
                                     let mut list = List::new();
                                     let mut pass =
-                                        PassDesc::load(target, alchemii_gfx::Texture::NONE);
+                                        PassDesc::load(target, rewiind_gfx::Texture::NONE);
                                     pass.colour_start = Start::Clear;
                                     pass.clear_colour =
                                         [0.1, 0.2 + 0.2 * f64::from(t.sin()).abs(), 0.4, 1.0];

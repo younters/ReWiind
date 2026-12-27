@@ -17,7 +17,7 @@
 //! addresses into memory that stays alive until the stream has run (or, for a read, until
 //! its map settles).
 //!
-//! Asynchronous answers come back through the export `alchemii_webgpu_settled`, which runs
+//! Asynchronous answers come back through the export `rewiind_webgpu_settled`, which runs
 //! the registered callback and then the host's [`set_after_settled`] hook (the worker's task
 //! executor). Natively the crate is empty apart from the token table.
 
@@ -39,7 +39,7 @@ thread_local! {
     static AFTER_SETTLED: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
-/// A token JavaScript passes back to [`alchemii_webgpu_settled`] with a status and a value.
+/// A token JavaScript passes back to [`rewiind_webgpu_settled`] with a status and a value.
 pub fn new_token(callback: impl FnOnce(i32, u32) + 'static) -> u32 {
     let token = NEXT_TOKEN.with(|next| {
         let token = next.get();
@@ -59,7 +59,7 @@ pub fn set_after_settled(hook: fn()) {
 /// Called by JavaScript when an asynchronous call settles. Status: 0 ok, 1 validation, 2
 /// out of memory, 3 internal, -1 failed.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_webgpu_settled(token: u32, status: i32, value: u32) {
+pub extern "C" fn rewiind_webgpu_settled(token: u32, status: i32, value: u32) {
     let callback = TOKENS.with_borrow_mut(|tokens| tokens.remove(&token));
     if let Some(callback) = callback {
         callback(status, value);

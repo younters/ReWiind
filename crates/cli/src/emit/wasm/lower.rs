@@ -23,12 +23,12 @@ use crate::emit::{
 };
 use crate::lift::{CompiledRegion, Instruction, RegionBlock};
 use integer::{KnownGprs, Recipe, Val};
-use alchemii_ppc::{
+use rewiind_ppc::{
     Address, Assign, Branch, Cache, Float, FloatOp, HID2_PSE, MSR_DR, MSR_FP, MSR_MASK, MSR_PR, Op,
     Precision, Special, Target, Transfer, TransferKind, Value,
     recipe::{self, Bin, Emit, Reg, Un},
 };
-use alchemii_runtime::region_abi::Layout;
+use rewiind_runtime::region_abi::Layout;
 use residency::SinglePlan;
 use std::rc::Rc;
 
@@ -1203,11 +1203,11 @@ impl Lowerer<'_> {
                 acc | (u64::from(link.library_options & option != 0) << slot)
             })
         };
-        let looks = library_blocks(alchemii_runtime::LIBRARY_LOOKS);
+        let looks = library_blocks(rewiind_runtime::LIBRARY_LOOKS);
         if looks != 0 {
             // The runtime only reads the arguments, so it is asked however the block is entered.
             self.mload_i8(self.lay.library_options);
-            self.f.i32_const(alchemii_runtime::LIBRARY_LOOKS.into());
+            self.f.i32_const(rewiind_runtime::LIBRARY_LOOKS.into());
             self.f.i32_and();
             self.library_block_hit(blocks, looks);
             self.f.if_(BlockType::Empty);
@@ -1221,8 +1221,8 @@ impl Lowerer<'_> {
             self.f.end();
         }
         let library_masks = [
-            alchemii_runtime::RESERVED_ENTRY,
-            alchemii_runtime::LIBRARY_MEMORY,
+            rewiind_runtime::RESERVED_ENTRY,
+            rewiind_runtime::LIBRARY_MEMORY,
         ]
         .map(|option| (option, library_blocks(option)));
         if library_masks.iter().any(|&(_, mask)| mask != 0) {
@@ -1245,14 +1245,14 @@ impl Lowerer<'_> {
                 self.f.if_(BlockType::Empty);
                 self.f.i32_const(1);
                 self.f.local_set(self.loc.tmp_i32_b);
-                let register = if option == alchemii_runtime::RESERVED_ENTRY {
+                let register = if option == rewiind_runtime::RESERVED_ENTRY {
                     4
                 } else {
                     5
                 };
                 self.mload_i32(self.lay.gpr + 4 * register);
                 self.f
-                    .i32_const(alchemii_runtime::LIBRARY_MIN_ARGUMENT as i32);
+                    .i32_const(rewiind_runtime::LIBRARY_MIN_ARGUMENT as i32);
                 self.f.i32_ge_u();
                 self.f.if_(BlockType::Empty);
                 self.f.i32_const(1);

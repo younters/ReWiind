@@ -4,8 +4,8 @@ use super::moving::{self, TilePicture};
 use super::{Screen, State};
 use crate::theme;
 use crate::tokens::{self as ui, motion};
-use alchemii_disc::jingle::Sound;
-use alchemii_ui_sound::Recording;
+use rewiind_disc::jingle::Sound;
+use rewiind_ui_sound::Recording;
 use rune::{Color as C, El, Image, Transition, el};
 use std::sync::{
     Arc,

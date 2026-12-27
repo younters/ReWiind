@@ -2,10 +2,10 @@
 // stacked over the game's canvas draws the HOME screen (over the dimmed, paused game, without
 // blur) and the stats overlay. The game's frames, workers and WebGPU canvas are untouched.
 // The boundary is small: the page calls the bundle's `game_*` exports, and the bundle calls
-// `globalThis.alchemiiShell` with JSON (pause, resume, reset, menu, slots, overlay
+// `globalThis.rewiindShell` with JSON (pause, resume, reset, menu, slots, overlay
 // preferences).
 
-export const overlayKey = "alchemii-overlay";
+export const overlayKey = "rewiind-overlay";
 
 export function overlayPreferences() {
     try {
@@ -38,7 +38,7 @@ export async function mountShell({ site, display, screen, calibrating, commands,
     const base = await bundle(site);
     if (!base) return undefined;
     let open = false;
-    globalThis.alchemiiShell = {
+    globalThis.rewiindShell = {
         ...calls,
         overlay: () => overlayPreferences(),
         saveOverlay(value) {

@@ -2,7 +2,7 @@
 //! (spec 05g §1, §3).
 //!
 //! Produces standard `.o` object files that `rust-lld` (`wasm-ld`) links directly with
-//! `alchemii-runtime` and the generated game crate without invoking `clang`.
+//! `rewiind-runtime` and the generated game crate without invoking `clang`.
 
 use std::collections::HashMap;
 

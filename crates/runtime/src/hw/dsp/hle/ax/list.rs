@@ -2,7 +2,7 @@
 use super::super::Fallback;
 use super::*;
 use crate::hw::Context;
-use alchemii_accelerator::Memory;
+use rewiind_accelerator::Memory;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,7 +654,7 @@ mod tests {
         let play = List::decode(&words, true).unwrap();
         let mut machine = Machine::new(Config::new(Profile::GameCube), NullBus);
         machine.attach_gamecube(HardwareConfig::default(), vec![], None, SilentHost);
-        let core = alchemii_dsp::Core::new();
+        let core = rewiind_dsp::Core::new();
         machine
             .hardware_operation(0, |_, cx| {
                 let mut base = [0u16; 96];

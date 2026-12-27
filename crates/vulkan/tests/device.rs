@@ -2,11 +2,11 @@
 //! tracking across submissions, dynamic rendering, an upload and a read-back. Skips when no
 //! Vulkan loader is installed.
 
-use alchemii_vulkan::barrier::{self, Use};
-use alchemii_vulkan::device::Validation;
-use alchemii_vulkan::memory::Class;
-use alchemii_vulkan::resource::{Buffer, Image, ImageDesc, ImageUsage};
-use alchemii_vulkan::{Device, Error, Options, vk};
+use rewiind_vulkan::barrier::{self, Use};
+use rewiind_vulkan::device::Validation;
+use rewiind_vulkan::memory::Class;
+use rewiind_vulkan::resource::{Buffer, Image, ImageDesc, ImageUsage};
+use rewiind_vulkan::{Device, Error, Options, vk};
 
 const W: u32 = 64;
 const H: u32 = 32;

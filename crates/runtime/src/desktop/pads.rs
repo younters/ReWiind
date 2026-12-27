@@ -182,7 +182,7 @@ impl Pads {
         };
         pads.load_mappings();
         let gamepads = pads.subsystem.gamepads().unwrap_or_default();
-        if std::env::var_os("ALCHEMII_PAD_LOG").is_some() {
+        if std::env::var_os("REWIIND_PAD_LOG").is_some() {
             let joysticks = pads
                 ._sdl
                 .joystick()
@@ -283,7 +283,7 @@ impl Pads {
                 Event::GamepadRemoved { which, .. } => self.disconnect(which),
                 Event::Quit { .. } => QUIT.store(true, Ordering::Relaxed),
                 Event::GamepadButtonDown { which, button, .. }
-                    if std::env::var_os("ALCHEMII_PAD_LOG").is_some() =>
+                    if std::env::var_os("REWIIND_PAD_LOG").is_some() =>
                 {
                     self.logs
                         .push(format!("controller {which}: {button:?} down"));
@@ -327,11 +327,11 @@ impl Pads {
     }
 
     /// The connected controllers by position, for the port resolver (spec 06d).
-    pub fn devices(&self) -> Vec<Option<alchemii_gui::ports::Gamepad>> {
+    pub fn devices(&self) -> Vec<Option<rewiind_gui::ports::Gamepad>> {
         self.slots
             .iter()
             .map(|pad| {
-                pad.as_ref().map(|pad| alchemii_gui::ports::Gamepad {
+                pad.as_ref().map(|pad| rewiind_gui::ports::Gamepad {
                     name: pad.name.clone(),
                     guid: pad.guid.clone(),
                     motion: pad.accelerometer || pad.gyroscope,

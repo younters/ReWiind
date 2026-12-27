@@ -354,16 +354,16 @@ offline.close();
 
 for (const qr of [false, true]) {
     fakeDocument();
-    localStorage.setItem("alchemii-dsu", JSON.stringify({ address: "localhost", sign: -1, turned: true }));
+    localStorage.setItem("rewiind-dsu", JSON.stringify({ address: "localhost", sign: -1, turned: true }));
     const availableSlots = [0, 1, 2, 3].map(slot => ({ slot, enabled: true, state: "receiving" }));
     let selected = { address: "localhost", selection_id: 3, slots: availableSlots, receiving: true };
     let stream, opens = 0, posts = 0, receivedPhone = false;
     globalThis.fetch = async (route, { signal, headers } = {}) => {
         switch (route) {
-            case "/__alchemii/phone/room":
+            case "/__rewiind/phone/room":
                 return qr ? Response.json({ room: "room", host: "host", peers: ["phone"], qr: "<svg/>", url: "https://example.test/" })
                     : new Response(null, { status: 404 });
-            case "/__alchemii/phone/recv":
+            case "/__rewiind/phone/recv":
                 if (!receivedPhone) {
                     receivedPhone = true;
                     const state = Buffer.from(encodeState({ ...phone, remote: REMOTE.home }, 1)).toString("base64");
@@ -373,13 +373,13 @@ for (const qr of [false, true]) {
                     ]);
                 }
                 return new Promise(() => {});
-            case "/__alchemii/dsu/status":
-                assert.equal(headers["Alchemii-Phone"], "1");
+            case "/__rewiind/dsu/status":
+                assert.equal(headers["ReWiind-Phone"], "1");
                 return Response.json(selected);
-            case "/__alchemii/dsu/connect":
+            case "/__rewiind/dsu/connect":
                 posts++;
                 return Response.json(selected);
-            case "/__alchemii/dsu/stream": {
+            case "/__rewiind/dsu/stream": {
                 opens++;
                 const response = new ReadableStream({
                     start(controller) {
@@ -387,7 +387,7 @@ for (const qr of [false, true]) {
                         signal.addEventListener("abort", () => controller.error(new Error("Aborted")), { once: true });
                     },
                 });
-                return new Response(response, { headers: { "Alchemii-DSU-Selection": selected.selection_id } });
+                return new Response(response, { headers: { "ReWiind-DSU-Selection": selected.selection_id } });
             }
             default: throw new Error(`Unexpected request for ${route}`);
         }
@@ -409,7 +409,7 @@ for (const qr of [false, true]) {
         assert.equal(aside.dataset.dsuOnly === "true", !qr);
         assert.ok(aside.querySelector(".dsu"));
         assert.equal(posts, 0);
-        const migrated = JSON.parse(localStorage.getItem("alchemii-dsu"));
+        const migrated = JSON.parse(localStorage.getItem("rewiind-dsu"));
         assert.ok(migrated.slots.every(slot => slot.sign === -1 && slot.turned));
         assert.equal(migrated.sign, undefined);
 

@@ -26,7 +26,7 @@ const MAX_LINE: usize = 8192;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
-const DISC_PREFIX: &str = "/__alchemii/disc/";
+const DISC_PREFIX: &str = "/__rewiind/disc/";
 const RESPONSE_HEADERS: &str = concat!(
     "Connection: close\r\n",
     "Cross-Origin-Opener-Policy: same-origin\r\n",
@@ -38,7 +38,7 @@ const RESPONSE_HEADERS: &str = concat!(
     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n",
 );
 
-/// Phone remotes for `alchemii serve --phone` (spec 06b).
+/// Phone remotes for `rewiind serve --phone` (spec 06b).
 #[derive(Default)]
 pub struct PhoneOptions {
     pub address: Option<std::net::IpAddr>,
@@ -62,7 +62,7 @@ pub fn serve(
         Some(options) => {
             let storage = match storage {
                 Some(path) => path.to_owned(),
-                None => alchemii_runtime::desktop::default_storage_path()?,
+                None => rewiind_runtime::desktop::default_storage_path()?,
             };
             Some(phone::start(
                 options.address,
@@ -74,7 +74,7 @@ pub fn serve(
     };
     #[cfg(not(feature = "phone"))]
     if phone.is_some() {
-        return Err("this alchemii was built without the phone feature".into());
+        return Err("this rewiind was built without the phone feature".into());
     }
     let server = Arc::new(Server {
         site,
@@ -272,7 +272,7 @@ impl Server {
                 "status" | "stream" => ("GET", "Allow: GET\r\n"),
                 _ => return empty(stream, "404 Not Found", ""),
             };
-            if !request.same_origin("Alchemii-Phone", authority, self.port) {
+            if !request.same_origin("ReWiind-Phone", authority, self.port) {
                 return refuse(stream, "403 Forbidden", "DSU access headers", "");
             }
             if request.method != method {
@@ -299,7 +299,7 @@ impl Server {
         if let Some(phone) = &self.phone
             && path.starts_with(phone::HOST_PREFIX)
         {
-            if !request.same_origin("Alchemii-Phone", authority, self.port) {
+            if !request.same_origin("ReWiind-Phone", authority, self.port) {
                 return refuse(stream, "403 Forbidden", "phone access headers", "");
             }
             let Some(body) = read_body(stream, &request, rest) else {
@@ -308,8 +308,8 @@ impl Server {
             let reply = phone.host_request(request.method, path, &request, &body);
             return json_response(stream, reply.status, &reply.body);
         }
-        if path == "/__alchemii" || path.starts_with("/__alchemii/") {
-            if !request.same_origin("Alchemii-Disc", authority, self.port) {
+        if path == "/__rewiind" || path.starts_with("/__rewiind/") {
+            if !request.same_origin("ReWiind-Disc", authority, self.port) {
                 return refuse(stream, "403 Forbidden", "disc access headers", "");
             }
             let image = target

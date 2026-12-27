@@ -823,7 +823,7 @@ fn the_emitters_gate_skips_only_entries_the_runtime_rejects_as_below_break_even(
 }
 
 /// The host cost of an entry, not a fixture. Run it optimised, on its own:
-/// `cargo test --release -p alchemii-runtime --lib fill_loop_entry_cost -- --ignored --nocapture`.
+/// `cargo test --release -p rewiind-runtime --lib fill_loop_entry_cost -- --ignored --nocapture`.
 /// It prints 2.4 GHz cycles per qualified entry and per byte, with the output mirror attached
 /// and nothing watched, as a game runs, next to the cycles the translated guest loop spends
 /// at 3.5 cycles a guest instruction.

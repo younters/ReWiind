@@ -93,7 +93,7 @@ function physicalKey(name) {
 // keys), under the title's own settings.
 export function withControls(settings, saved) {
     if (saved === undefined) {
-        try { saved = JSON.parse(localStorage.getItem("alchemii-controls") ?? "{}"); } catch { /* none */ }
+        try { saved = JSON.parse(localStorage.getItem("rewiind-controls") ?? "{}"); } catch { /* none */ }
     }
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) return settings;
     return {
@@ -323,7 +323,7 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
     }
 }
 
-const learnedKey = "alchemii-pad-mappings";
+const learnedKey = "rewiind-pad-mappings";
 
 function loadLearned() {
     try {
@@ -353,7 +353,7 @@ function download(name, data) {
 
 async function remembered(scope, value) {
     return new Promise(resolve => {
-        const open = indexedDB.open("alchemii-disc-handles", 1);
+        const open = indexedDB.open("rewiind-disc-handles", 1);
         open.onupgradeneeded = () => open.result.createObjectStore("discs");
         open.onerror = () => resolve();
         open.onsuccess = () => {
@@ -377,7 +377,7 @@ async function remembered(scope, value) {
 const embedded = typeof window !== "undefined" && window.parent !== window
     && new URLSearchParams(location.search).has("embed");
 const toParent = message => {
-    if (embedded) window.parent.postMessage({ alchemii: true, ...message }, location.origin);
+    if (embedded) window.parent.postMessage({ rewiind: true, ...message }, location.origin);
 };
 if (embedded) document.documentElement.dataset.embed = "";
 
@@ -436,7 +436,7 @@ async function main() {
     Atomics.store(control, AUDIO_VOLUME, 1000);
     // Volume and mute from the Rune home's Sound page (slice 6), when it saved them.
     try {
-        const sound = JSON.parse(localStorage.getItem("alchemii-sound") ?? "null");
+        const sound = JSON.parse(localStorage.getItem("rewiind-sound") ?? "null");
         if (sound && Number.isFinite(sound.volume)) {
             ui.volume.value = String(Math.round(Math.min(Math.max(sound.volume, 0), 1) * 1000));
             Atomics.store(control, AUDIO_VOLUME, Number(ui.volume.value));
@@ -872,16 +872,16 @@ async function main() {
                     for (const [number, device] of devices) announceRemote(number, device);
                 }
                 hasRun = true;
-                store("alchemii-played:", Date.now());
+                store("rewiind-played:", Date.now());
                 playClock ??= setInterval(() => {
                     // Play time for the home menu: running, not paused, page visible.
                     if (!running || Atomics.load(control, PAUSED) || document.hidden) return;
                     let seconds = 0;
-                    try { seconds = Number(localStorage.getItem("alchemii-play-seconds:" + handleKey)) || 0; } catch { /* none yet */ }
-                    store("alchemii-play-seconds:", seconds + 10);
+                    try { seconds = Number(localStorage.getItem("rewiind-play-seconds:" + handleKey)) || 0; } catch { /* none yet */ }
+                    store("rewiind-play-seconds:", seconds + 10);
                 }, 10_000);
                 if (selected?.length) {
-                    store("alchemii-disc-name:", directory ?
+                    store("rewiind-disc-name:", directory ?
                         selected[0].file.webkitRelativePath.split("/")[0] : selected[0].file.name);
                 }
                 say("Running");
@@ -937,10 +937,10 @@ async function main() {
                 break;
             }
             case "save-size":
-                store("alchemii-save-size:", data.bytes);
+                store("rewiind-save-size:", data.bytes);
                 break;
             case "banner":
-                store("alchemii-banner:", data.banner);
+                store("rewiind-banner:", data.banner);
                 break;
             case "navigate": {
                 if (embedded) {
@@ -992,7 +992,7 @@ async function main() {
                 }
                 break;
             case "archive":
-                download(`${build.id}.alchemii-storage`, data.data);
+                download(`${build.id}.rewiind-storage`, data.data);
                 break;
         }
     };
@@ -1070,7 +1070,7 @@ async function main() {
                 audioContext.audioWorklet.addModule("./audio-worklet.mjs"),
                 WebAssembly.compileStreaming(fetch("./audio-stream.wasm")),
             ]).then(([, module]) => {
-                const worklet = new AudioWorkletNode(audioContext, "alchemii-audio", {
+                const worklet = new AudioWorkletNode(audioContext, "rewiind-audio", {
                     numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
                     processorOptions: { module, audio: audio.buffer, control: control.buffer },
                 });
@@ -1815,7 +1815,7 @@ async function main() {
     };
     // The page's side of the Rune shell's pages (phone pairing, pointer calibration, pad
     // learning, Nunchuk and swing, storage, downloads): JSON calls through
-    // `globalThis.alchemiiShell` (shell.mjs), answered from the page's own state.
+    // `globalThis.rewiindShell` (shell.mjs), answered from the page's own state.
     function shellCalls() {
         const encode = bytes => {
             let text = "";
@@ -1853,8 +1853,8 @@ async function main() {
                     volume: Atomics.load(control, AUDIO_VOLUME) / 1000,
                     mute: !!Atomics.load(control, AUDIO_MUTE),
                 },
-                overlay: storedJson("alchemii-overlay") ?? {},
-                dsu: storedJson("alchemii-dsu") ?? {},
+                overlay: storedJson("rewiind-overlay") ?? {},
+                dsu: storedJson("rewiind-dsu") ?? {},
             }),
             pictureSize: () => nativePictureSize ?? null,
             pictureShown: () => (gpuActive ? shownPicture : paint.shown()) ?? null,
@@ -1885,17 +1885,17 @@ async function main() {
                 worker.postMessage({ type: "display-edit", allGames: useGlobal, edits: changes, effective: next.effective });
             },
             saveSound(sound) {
-                localStorage.setItem("alchemii-sound", JSON.stringify(sound));
+                localStorage.setItem("rewiind-sound", JSON.stringify(sound));
                 ui.volume.value = String(Math.round(sound.volume * 1000));
                 ui.mute.checked = sound.mute;
                 Atomics.store(control, AUDIO_VOLUME, Number(ui.volume.value));
                 Atomics.store(control, AUDIO_MUTE, Number(sound.mute));
             },
-            overlay: () => storedJson("alchemii-overlay") ?? {},
-            saveOverlay(value) { localStorage.setItem("alchemii-overlay", JSON.stringify(value)); },
-            controls: () => storedJson("alchemii-controls") ?? {},
+            overlay: () => storedJson("rewiind-overlay") ?? {},
+            saveOverlay(value) { localStorage.setItem("rewiind-overlay", JSON.stringify(value)); },
+            controls: () => storedJson("rewiind-controls") ?? {},
             saveControls(config) {
-                localStorage.setItem("alchemii-controls", JSON.stringify(config));
+                localStorage.setItem("rewiind-controls", JSON.stringify(config));
                 const controls = withControls(displaySettings, config);
                 bindings = mapping(controls);
                 ui["swing-strength"].value = ui["swing-strength-value"].value = bindings.swingStrength;
@@ -1908,8 +1908,8 @@ async function main() {
                 hid: !!navigator.hid,
             }),
             saveDsu(server) {
-                if (server) localStorage.setItem("alchemii-dsu", JSON.stringify(server));
-                else localStorage.removeItem("alchemii-dsu");
+                if (server) localStorage.setItem("rewiind-dsu", JSON.stringify(server));
+                else localStorage.removeItem("rewiind-dsu");
             },
             setExtension({ slot, kind }) {
                 if (kind !== "none" && kind !== "nunchuk") throw new Error("Unknown extension.");

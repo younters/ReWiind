@@ -8,8 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub use alchemii_wii::services::WII_MENU_TITLE as HOME_TITLE;
-/// In place of a title: the player switched the console off in the Wii Menu, and Alchemii's own
+pub use rewiind_wii::services::WII_MENU_TITLE as HOME_TITLE;
+/// In place of a title: the player switched the console off in the Wii Menu, and ReWiind's own
 /// home screen comes next (spec 03h section 5.6).
 pub const SWITCHED_OFF: u64 = 0;
 /// Exit status indicating that a title has written a hand-over record.
@@ -29,11 +29,11 @@ pub struct Handover {
     reason: Reason,
 }
 
-/// With `ALCHEMII_RUNE_HANDOFF_TRACE`, writes when a step of a hand-over between the home
+/// With `REWIIND_RUNE_HANDOFF_TRACE`, writes when a step of a hand-over between the home
 /// screen and a game happened, in milliseconds both processes share.
 pub fn trace_handoff(step: impl std::fmt::Display) {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *WANTED.get_or_init(|| std::env::var_os("ALCHEMII_RUNE_HANDOFF_TRACE").is_some()) {
+    if *WANTED.get_or_init(|| std::env::var_os("REWIIND_RUNE_HANDOFF_TRACE").is_some()) {
         use std::io::Write as _;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -76,7 +76,7 @@ pub(super) fn finish(
         .ok()
         .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok())
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("alchemii"));
+        .unwrap_or_else(|| PathBuf::from("rewiind"));
     let mut command = Command::new(launcher);
     command
         .arg("home")
@@ -92,7 +92,7 @@ pub(super) fn finish(
     }
     if let Err(error) = command.spawn() {
         let _ = fs::remove_file(record);
-        return Err(format!("start Alchemii home: {error}"));
+        return Err(format!("start ReWiind home: {error}"));
     }
     Ok(HANDOVER_STATUS)
 }
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn guest_wii_menu_launch_writes_a_handover_instead_of_starting_a_title() {
         let scratch =
-            std::env::temp_dir().join(format!("alchemii-home-handover-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-home-handover-{}", std::process::id()));
         fs::create_dir_all(&scratch).unwrap();
         let path = scratch.join("handover.json");
         assert_eq!(

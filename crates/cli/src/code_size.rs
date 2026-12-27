@@ -23,7 +23,7 @@ pub struct CodeSize {
 }
 
 /// The objects of the generated crate's last build under `release`, which its build script
-/// lists in its output (`build/alchemii-game-<hash>/output`, or `build/alchemii-game/<hash>/
+/// lists in its output (`build/rewiind-game-<hash>/output`, or `build/rewiind-game/<hash>/
 /// run/stdout` in Cargo's newer build directory layout).
 pub fn objects(release: &Path) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
@@ -31,12 +31,12 @@ pub fn objects(release: &Path) -> Result<Vec<PathBuf>> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name == "alchemii-game" && entry.file_type()?.is_dir() {
+        if name == "rewiind-game" && entry.file_type()?.is_dir() {
             for build in fs::read_dir(entry.path())? {
                 let build = build?.path();
                 outputs.extend([build.join("run/stdout"), build.join("output")]);
             }
-        } else if name.starts_with("alchemii-game-") {
+        } else if name.starts_with("rewiind-game-") {
             outputs.push(entry.path().join("output"));
         }
     }
@@ -94,12 +94,12 @@ fn owner(name: &str) -> Option<Owner> {
     if name.starts_with("play_compact_") {
         return Some(Owner::CompactShared);
     }
-    let id = if let Some(rest) = name.strip_prefix("alchemii_play_f") {
+    let id = if let Some(rest) = name.strip_prefix("rewiind_play_f") {
         rest
     } else if let Some(rest) = name.strip_prefix("play_flush_") {
         rest
     } else {
-        name.strip_prefix("alchemii_shard")?.split_once("::f")?.1
+        name.strip_prefix("rewiind_shard")?.split_once("::f")?.1
     };
     let digits = id.split(|c: char| !c.is_ascii_digit()).next()?;
     let id: usize = digits.parse().ok()?;
@@ -345,24 +345,24 @@ mod tests {
     #[test]
     fn owners_follow_symbol_names() {
         assert!(matches!(
-            owner("alchemii_play_f12"),
+            owner("rewiind_play_f12"),
             Some(Owner::Region(11))
         ));
         assert!(matches!(
-            owner("alchemii_shard3::f7"),
+            owner("rewiind_shard3::f7"),
             Some(Owner::Region(6))
         ));
         assert!(matches!(owner("play_flush_5"), Some(Owner::Region(4))));
         // What rarely runs of a function has a symbol of its own.
         assert!(matches!(
-            owner("alchemii_play_f12.rare"),
+            owner("rewiind_play_f12.rare"),
             Some(Owner::Region(11))
         ));
         assert!(matches!(
             owner("play_compact_load4"),
             Some(Owner::CompactShared)
         ));
-        assert!(owner("alchemii_play_drive").is_none());
+        assert!(owner("rewiind_play_drive").is_none());
         assert!(owner("pprt_load_slow").is_none());
     }
 }

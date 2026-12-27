@@ -3,7 +3,7 @@
 //! over the session API and the menu window; in the browser ([`web`], slice 6) the same views
 //! draw the site's home page and an overlay canvas stacked over the game's WebGPU canvas.
 //!
-//! The game executable calls [`install`] before `alchemii_runtime::desktop::run`; the runtime
+//! The game executable calls [`install`] before `rewiind_runtime::desktop::run`; the runtime
 //! then opens its window through `game::GameHost` and runs the guest on a session thread.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
@@ -62,5 +62,5 @@ mod wheel;
 /// Makes the desktop window a Rune window (the GUI build of a game executable).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install() {
-    alchemii_runtime::desktop::host::install(Box::new(game::GameHost));
+    rewiind_runtime::desktop::host::install(Box::new(game::GameHost));
 }

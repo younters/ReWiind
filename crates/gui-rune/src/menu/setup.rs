@@ -13,7 +13,7 @@ use rune::{El, Tx, el};
 impl Titled for State {
     fn choices(&self) -> Choices {
         let home = match &self.wii_menu {
-            WiiMenu::Ready { .. } => Home::At(MainScreen::Alchemii),
+            WiiMenu::Ready { .. } => Home::At(MainScreen::ReWiind),
             // The wait goes on in the title bar once its dialog is closed.
             WiiMenu::Installing { progress, .. } => Home::Adding(progress.map_or_else(
                 || "Adding the Wii Menu…".to_owned(),
@@ -46,7 +46,7 @@ impl Titled for State {
                 main_screen::focus_on(self, false);
             }
             // It is this one.
-            Choice::Home(MainScreen::Alchemii) => self.title_open = false,
+            Choice::Home(MainScreen::ReWiind) => self.title_open = false,
             Choice::Home(MainScreen::WiiMenu) | Choice::Add => {
                 self.title_open = false;
                 add(self);
@@ -219,7 +219,7 @@ pub(super) fn dialog(s: &State, w: f32, h: f32, u: f32) -> El {
         ),
         WiiMenu::Looking => tell(
             "Looking for the Wii Menu…",
-            "Alchemii looks in the place you chose.",
+            "ReWiind looks in the place you chose.",
             "Cancel",
         ),
         WiiMenu::Found { disc, note } => ask(
@@ -421,7 +421,7 @@ mod tests {
         assert!(rt.state.title_open);
         assert_eq!(
             rt.state.focus.focused().as_deref(),
-            Some("title-home-alchemii")
+            Some("title-home-rewiind")
         );
         let page = rt.state.page();
         for key in [Key::PageDown, Key::Right, Key::Down, Key::Down] {
@@ -465,7 +465,7 @@ mod tests {
             guest() && rt.state.title_open,
             "it stays open to show the mark"
         );
-        rt.click("title-guest-alchemii");
+        rt.click("title-guest-rewiind");
         assert!(!guest());
         // A press beside it closes it.
         rt.click("title-away");
@@ -512,7 +512,7 @@ mod tests {
         rt.click("title-menu");
         rt.frame(1. / 60.);
         assert!(rt.find("title-guest-wii").is_some());
-        assert!(rt.find("title-home-alchemii").is_none());
+        assert!(rt.find("title-home-rewiind").is_none());
         assert!(rt.find("title-home-add").is_none());
         drop(files);
     }

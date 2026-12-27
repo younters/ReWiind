@@ -1,10 +1,10 @@
-//! Turns on the disc's decoded-block cache and read-ahead (see `alchemii_disc::CacheOptions`)
+//! Turns on the disc's decoded-block cache and read-ahead (see `rewiind_disc::CacheOptions`)
 //! with the shell's "Memory for game data" setting, and keeps each game's read profile: which
 //! blocks it read and when it first read them. The next run decodes those blocks ahead in that
 //! order. Reads return the same bytes at the same guest times; the cache and the profile only
 //! keep the machine thread from waiting on host storage and decompression.
 
-use alchemii_disc::{CacheOptions, Disc, Profile};
+use rewiind_disc::{CacheOptions, Disc, Profile};
 use std::path::{Path, PathBuf};
 
 /// Memory left for everything else when the whole disc is loaded or Auto sizes the cache.
@@ -54,8 +54,8 @@ pub(super) fn give_way() {
 /// Lets Auto's budget follow free memory while the game runs. The game itself, its picture and
 /// other apps take memory after the start.
 #[cfg(target_os = "linux")]
-fn follow(limit: alchemii_disc::CacheLimit) {
-    let log = std::env::var_os("ALCHEMII_MEMORY_LOG").is_some();
+fn follow(limit: rewiind_disc::CacheLimit) {
+    let log = std::env::var_os("REWIIND_MEMORY_LOG").is_some();
     let watch = move || {
         let _ = FOLLOWER.set(std::thread::current());
         let mut starved = None::<std::time::Instant>;
@@ -91,7 +91,7 @@ fn follow(limit: alchemii_disc::CacheLimit) {
         }
     };
     let _ = std::thread::Builder::new()
-        .name("alchemii-disc-limit".into())
+        .name("rewiind-disc-limit".into())
         .spawn(watch);
 }
 

@@ -6,7 +6,7 @@ pub(crate) mod output;
 mod raster;
 mod sampler;
 
-use alchemii_gx::State;
+use rewiind_gx::State;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const EFB: u32 = 0x0800_0000;
@@ -39,7 +39,7 @@ pub(crate) struct Renderer {
     buffer: Vec<Pixel>,
     texture: Vec<u8>,
     #[serde(default)]
-    combiner: alchemii_pixel::Registers,
+    combiner: rewiind_pixel::Registers,
     #[serde(default)]
     fog_range_reported: bool,
 }
@@ -315,7 +315,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_gx::{Primitive, Vertex};
+    use rewiind_gx::{Primitive, Vertex};
 
     struct Ram(Vec<u8>);
 
@@ -330,7 +330,7 @@ mod tests {
         }
     }
 
-    impl alchemii_gx::Memory for Ram {
+    impl rewiind_gx::Memory for Ram {
         fn read(&self, address: u32, out: &mut [u8]) -> bool {
             if let Some(bytes) = Memory::read(self, address, out.len()) {
                 out.copy_from_slice(bytes);
@@ -344,10 +344,10 @@ mod tests {
 
     struct Loads<'a>(&'a mut Renderer, &'a mut Ram);
 
-    impl alchemii_gx::Sink for Loads<'_> {
+    impl rewiind_gx::Sink for Loads<'_> {
         fn draw(&mut self, _: &State, _: Primitive, _: &[Vertex]) {}
         fn display_list(&mut self, _: u32, _: u32) {}
-        fn problem(&mut self, problem: alchemii_gx::Problem) {
+        fn problem(&mut self, problem: rewiind_gx::Problem) {
             panic!("{problem:?}");
         }
         fn bp_write(&mut self, state: &State, register: u8, value: u32) {
@@ -359,7 +359,7 @@ mod tests {
     fn palette_and_preload_write_tmem_banks_and_survive_serialization() {
         let mut memory = Ram([1, 2, 3, 4, 5].into_iter().flat_map(|i| [i; 32]).collect());
         let mut renderer = Renderer::default();
-        let mut decoder = alchemii_gx::Decoder::new();
+        let mut decoder = rewiind_gx::Decoder::new();
         let mut write = |writes: &[(u8, u32)]| {
             let stream: Vec<_> = writes
                 .iter()

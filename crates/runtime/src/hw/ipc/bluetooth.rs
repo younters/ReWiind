@@ -1,5 +1,5 @@
 use super::{Context, HeldRequest, IpcCall, PendingResponse};
-use alchemii_wii::bluetooth::{Adapter, DEFAULT_ADDRESS};
+use rewiind_wii::bluetooth::{Adapter, DEFAULT_ADDRESS};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 

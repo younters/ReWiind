@@ -2,7 +2,7 @@
 //!
 //! Replaces LLVM IR text and `clang` on WebAssembly builds by encoding each shard directly
 //! into a standard linking-v2 relocatable WebAssembly object file that `rust-lld` links with
-//! `alchemii-runtime`.
+//! `rewiind-runtime`.
 
 mod lower;
 mod object;
@@ -15,12 +15,12 @@ use object::{
     ValType::{I32, I64},
 };
 pub(super) use play_targets::play_targets;
-use alchemii_runtime::region_abi::{COMPACT_FLOAT, Layout};
+use rewiind_runtime::region_abi::{COMPACT_FLOAT, Layout};
 use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy)]
 pub(super) struct PlayConfig {
-    pub play_lay: alchemii_runtime::region_abi::PlayLayout,
+    pub play_lay: rewiind_runtime::region_abi::PlayLayout,
     pub warm_profile: bool,
     pub cost: u64,
 }
@@ -183,21 +183,21 @@ fn runtime_imports(obj: &mut ObjectBuilder) -> Imports {
 fn exact_helpers(obj: &mut ObjectBuilder, index: usize) -> Helpers {
     // Declare internal shard helpers.
     let (h_widen_slot, h_widen_sym, h_widen_idx) = obj.declare_defined_func(
-        &format!("alchemii_shard{index}_widen_single"),
+        &format!("rewiind_shard{index}_widen_single"),
         &[I32],
         &[I64],
     );
     let (h_narrow_slot, h_narrow_sym, h_narrow_idx) = obj.declare_defined_func(
-        &format!("alchemii_shard{index}_narrow_single"),
+        &format!("rewiind_shard{index}_narrow_single"),
         &[I64],
         &[I32],
     );
     let (h_bswap16_slot, h_bswap16_sym, h_bswap16_idx) =
-        obj.declare_defined_func(&format!("alchemii_shard{index}_bswap16"), &[I32], &[I32]);
+        obj.declare_defined_func(&format!("rewiind_shard{index}_bswap16"), &[I32], &[I32]);
     let (h_bswap32_slot, h_bswap32_sym, h_bswap32_idx) =
-        obj.declare_defined_func(&format!("alchemii_shard{index}_bswap32"), &[I32], &[I32]);
+        obj.declare_defined_func(&format!("rewiind_shard{index}_bswap32"), &[I32], &[I32]);
     let (h_bswap64_slot, h_bswap64_sym, h_bswap64_idx) =
-        obj.declare_defined_func(&format!("alchemii_shard{index}_bswap64"), &[I64], &[I64]);
+        obj.declare_defined_func(&format!("rewiind_shard{index}_bswap64"), &[I64], &[I64]);
     let helpers = Helpers {
         widen_single: (h_widen_sym, h_widen_idx),
         narrow_single: (h_narrow_sym, h_narrow_idx),
@@ -254,7 +254,7 @@ pub(super) fn shard(
 
         // Keep the local name and append the region owner marker used by
         // code_size::measure for both direct trampolines and standard bodies.
-        let mut name = format!("alchemii_shard{index}_r{id}");
+        let mut name = format!("rewiind_shard{index}_r{id}");
         if play.is_some() {
             name.push_str(&format!("::f{id}"));
         }
@@ -263,7 +263,7 @@ pub(super) fn shard(
         region_syms.push(sym);
     }
 
-    // Build the global `alchemii_shard{index}_regions` table of function pointers.
+    // Build the global `rewiind_shard{index}_regions` table of function pointers.
     let table_bytes = vec![0u8; range.len() * 4];
     let table_relocs: Vec<(u32, SymIdx)> = region_syms
         .iter()
@@ -271,8 +271,8 @@ pub(super) fn shard(
         .map(|(k, &sym)| ((k as u32) * 4, sym))
         .collect();
     obj.add_data_segment(
-        &format!(".rodata.alchemii_shard{index}_regions"),
-        &format!("alchemii_shard{index}_regions"),
+        &format!(".rodata.rewiind_shard{index}_regions"),
+        &format!("rewiind_shard{index}_regions"),
         2,
         true,
         table_bytes,
@@ -298,8 +298,8 @@ pub(super) fn shard(
         None
     } else {
         Some(obj.add_data_segment(
-            &format!(".rodata.alchemii_shard{index}_offsets"),
-            &format!("alchemii_shard{index}_offsets"),
+            &format!(".rodata.rewiind_shard{index}_offsets"),
+            &format!("rewiind_shard{index}_offsets"),
             2,
             false,
             offsets_data,
@@ -342,8 +342,8 @@ pub(super) fn shard(
         None
     } else {
         Some(obj.add_data_segment(
-            &format!(".rodata.alchemii_shard{index}_single_checks"),
-            &format!("alchemii_shard{index}_single_checks"),
+            &format!(".rodata.rewiind_shard{index}_single_checks"),
+            &format!("rewiind_shard{index}_single_checks"),
             2,
             false,
             single_checks_data,
@@ -406,8 +406,8 @@ pub(super) fn shard(
 mod tests {
     use super::*;
     use crate::lift::{CompiledRegion, Instruction, RegionBlock};
-    use alchemii_ppc::{Alu, Assign, Op, Value};
-    use alchemii_runtime::region_abi;
+    use rewiind_ppc::{Alu, Assign, Op, Value};
+    use rewiind_runtime::region_abi;
 
     fn sample_region() -> CompiledRegion {
         let insns = vec![
@@ -426,8 +426,8 @@ mod tests {
             },
             Instruction {
                 word: 0x4e80_0020,
-                op: Op::Branch(alchemii_ppc::Branch {
-                    target: alchemii_ppc::Target::Link,
+                op: Op::Branch(rewiind_ppc::Branch {
+                    target: rewiind_ppc::Target::Link,
                     link: false,
                     options: 20,
                     condition: 0,
@@ -470,7 +470,7 @@ mod tests {
             "missing target_features section"
         );
         assert!(
-            as_str.contains("alchemii_shard0_regions"),
+            as_str.contains("rewiind_shard0_regions"),
             "missing exported shard table symbol"
         );
     }

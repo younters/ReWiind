@@ -1,4 +1,4 @@
-use alchemii_pixel::{Combiner, Registers, alpha_test, fog, output};
+use rewiind_pixel::{Combiner, Registers, alpha_test, fog, output};
 
 mod common;
 

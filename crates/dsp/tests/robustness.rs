@@ -1,5 +1,5 @@
 mod common;
-use alchemii_dsp::{Bus, Core};
+use rewiind_dsp::{Bus, Core};
 
 struct SilentBus([u16; 256]);
 

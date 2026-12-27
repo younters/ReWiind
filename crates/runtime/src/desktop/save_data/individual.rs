@@ -5,8 +5,8 @@ use super::{
     change_path, history, invalid_backup, is_console_file, nand_id, optional, stage_records,
     transaction, verified_body, write_archive,
 };
-use alchemii_card::{Slot, directory, edit_save, flash_identifier, format};
-use alchemii_wii::storage::{Change, Storage};
+use rewiind_card::{Slot, directory, edit_save, flash_identifier, format};
+use rewiind_wii::storage::{Change, Storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

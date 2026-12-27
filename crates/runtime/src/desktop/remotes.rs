@@ -1,8 +1,8 @@
 //! Real Wii Remotes on the desktop (spec 03f, spec 09 section 3): one scanner per platform,
-//! each feeding the shared driver of `alchemii-real-remote`.
+//! each feeding the shared driver of `rewiind-real-remote`.
 
-use alchemii_real_remote::{RealRemote, RealRemoteManager, Transport};
-use alchemii_wii::remote;
+use rewiind_real_remote::{RealRemote, RealRemoteManager, Transport};
+use rewiind_wii::remote;
 
 /// What the window loop needs from a platform's real-remote scanner.
 pub(super) trait RealRemotes {

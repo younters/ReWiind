@@ -2,7 +2,7 @@
 //! settings rows (`display`), the controller settings (`controls`), the in-game menu's entries
 //! (`menu`, which the browser page lists), the shared pad navigation (`pads`) and the library
 //! entry (`Title`). The Rune shell
-//! (`alchemii-gui-rune`) draws them on the desktop and in the browser.
+//! (`rewiind-gui-rune`) draws them on the desktop and in the browser.
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 

@@ -6,7 +6,7 @@ mod processor;
 pub(crate) mod quantum;
 
 use super::{AudioBlock, Context, micros, spans};
-use alchemii_dsp::Core;
+use rewiind_dsp::Core;
 use processor::Registers;
 pub(crate) use processor::{DspExecution, dry_statistics};
 use serde::{Deserialize, Serialize};

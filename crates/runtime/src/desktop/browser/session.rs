@@ -10,12 +10,12 @@ use super::super::{
 };
 use super::Source;
 use crate::{AudioBlock, Config, Controller, Frame, Host, Machine, RuntimeTable, Stop, Switches};
-use alchemii_card::Slot;
-use alchemii_disc::Disc;
-use alchemii_wii::{remote, storage::Change};
+use rewiind_card::Slot;
+use rewiind_disc::Disc;
+use rewiind_wii::{remote, storage::Change};
 use std::cell::RefCell;
 
-#[link(wasm_import_module = "alchemii")]
+#[link(wasm_import_module = "rewiind")]
 unsafe extern "C" {
     fn send(kind: u32, data: *const u8, length: usize) -> i32;
     fn render_submit(kind: u32, data: *const u8, length: usize) -> usize;
@@ -200,7 +200,7 @@ fn buffered<T>(length: usize, operation: impl FnOnce(&[u8]) -> T) -> T {
     BUFFER.with_borrow(|buffer| operation(&buffer[..length.min(buffer.len())]))
 }
 
-/// `alchemii_buffer`: room for `length` bytes from the host, until the next export call.
+/// `rewiind_buffer`: room for `length` bytes from the host, until the next export call.
 pub fn buffer(length: usize) -> *mut u8 {
     BUFFER.with_borrow_mut(|buffer| {
         buffer.clear();
@@ -209,7 +209,7 @@ pub fn buffer(length: usize) -> *mut u8 {
     })
 }
 
-/// `alchemii_describe`.
+/// `rewiind_describe`.
 pub fn describe(expected: &DiscIdentity, config: Config) -> i32 {
     status(
         json(
@@ -249,7 +249,7 @@ fn open_disc(boot: &Boot, expected: &DiscIdentity) -> Result<Disc, String> {
     Ok(disc)
 }
 
-/// `alchemii_machine_boot`: boots from the request in the buffer.
+/// `rewiind_machine_boot`: boots from the request in the buffer.
 pub fn boot(
     expected: &DiscIdentity,
     config: Config,
@@ -296,7 +296,7 @@ pub fn boot(
     })())
 }
 
-/// `alchemii_machine_graphics`: the machine's display commands go out as the render stream.
+/// `rewiind_machine_graphics`: the machine's display commands go out as the render stream.
 pub fn graphics(render_scale: u32, flags: u32) -> i32 {
     with(-1, |session| {
         let fast = super::super::FastMode {
@@ -312,7 +312,7 @@ pub fn graphics(render_scale: u32, flags: u32) -> i32 {
     })
 }
 
-/// `alchemii_machine_run`.
+/// `rewiind_machine_run`.
 pub fn run(budget: u64) -> i32 {
     with(abi::RUN_FATAL, |session| {
         let stop = session.machine.run(budget);
@@ -348,7 +348,7 @@ pub fn run(budget: u64) -> i32 {
     })
 }
 
-/// `alchemii_machine_metric`.
+/// `rewiind_machine_metric`.
 pub fn metric(which: u32) -> u64 {
     with(0, |session| {
         let machine = &session.machine;
@@ -367,7 +367,7 @@ pub fn metric(which: u32) -> u64 {
     })
 }
 
-/// `alchemii_machine_plug`.
+/// `rewiind_machine_plug`.
 pub fn plug(index: usize, kind: u32, motion_plus: bool) {
     with((), |session| {
         session
@@ -376,24 +376,24 @@ pub fn plug(index: usize, kind: u32, motion_plus: bool) {
     });
 }
 
-/// `alchemii_machine_aspect`.
+/// `rewiind_machine_aspect`.
 pub fn aspect(enabled: bool) {
     with((), |session| {
         session.machine.set_display_aspect_detection(enabled)
     });
 }
 
-/// `alchemii_machine_fallback`.
+/// `rewiind_machine_fallback`.
 pub fn fallback(force: bool) {
     with((), |session| session.machine.force_fallback(force));
 }
 
-/// `alchemii_machine_enable_report`.
+/// `rewiind_machine_enable_report`.
 pub fn enable_report(samples: bool) {
     with((), |session| session.machine.enable_report(samples));
 }
 
-/// `alchemii_machine_storage`.
+/// `rewiind_machine_storage`.
 pub fn storage(flush: bool) -> i32 {
     with(-1, |session| {
         let changes = session.machine.wii_storage_changes(flush);
@@ -405,7 +405,7 @@ pub fn storage(flush: bool) -> i32 {
     })
 }
 
-/// `alchemii_machine_state`: op 0 sends the machine state (kind 15); op 1 loads the state
+/// `rewiind_machine_state`: op 0 sends the machine state (kind 15); op 1 loads the state
 /// held in the buffer, op 2 as a resume (spec 06e section 7).
 pub fn state(operation: u32, length: usize) -> i32 {
     match operation {
@@ -434,7 +434,7 @@ pub fn state(operation: u32, length: usize) -> i32 {
     }
 }
 
-/// `alchemii_machine_card`.
+/// `rewiind_machine_card`.
 pub fn card(slot: usize, operation: u32) -> i32 {
     with(-1, |session| {
         let Some(card) = session
@@ -462,7 +462,7 @@ pub fn card(slot: usize, operation: u32) -> i32 {
     })
 }
 
-/// `alchemii_machine_insert_card`: inserts the image in the buffer.
+/// `rewiind_machine_insert_card`: inserts the image in the buffer.
 pub fn insert_card(slot: usize, length: usize) -> i32 {
     let image = buffered(length, <[u8]>::to_vec);
     with(-1, |session| {
@@ -471,7 +471,7 @@ pub fn insert_card(slot: usize, length: usize) -> i32 {
     })
 }
 
-/// `alchemii_machine_diagnostics`.
+/// `rewiind_machine_diagnostics`.
 pub fn diagnostics() {
     with((), |session| {
         for line in std::mem::take(&mut session.machine.diagnostics) {
@@ -480,7 +480,7 @@ pub fn diagnostics() {
     });
 }
 
-/// `alchemii_machine_report`: the run report for the request in the buffer.
+/// `rewiind_machine_report`: the run report for the request in the buffer.
 pub fn report(length: usize) -> i32 {
     let request: ReportRequest = match buffered(length, |bytes| serde_json::from_slice(bytes)) {
         Ok(request) => request,

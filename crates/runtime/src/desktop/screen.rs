@@ -5,7 +5,7 @@
 
 use super::gpu::WindowSurface;
 use crate::Frame;
-use alchemii_gpu::{DisplayPicture, Presenter};
+use rewiind_gpu::{DisplayPicture, Presenter};
 use std::sync::Arc;
 use winit::window::Window;
 
@@ -14,7 +14,7 @@ struct Native<S: WindowSurface> {
     gfx: S::Gfx,
     surface: S,
     presenter: Presenter<S::Gfx>,
-    filter: alchemii_render::display::Options,
+    filter: rewiind_render::display::Options,
     /// The last picture, redrawn under menu changes.
     picture: Option<(DisplayPicture<S::Gfx>, bool)>,
 }
@@ -24,7 +24,7 @@ impl<S: WindowSurface> Native<S> {
         gfx: S::Gfx,
         mut surface: S,
         options: super::presentation::Options,
-        filter: alchemii_render::display::Options,
+        filter: rewiind_render::display::Options,
     ) -> Self {
         surface.policy(&gfx, options);
         let mut presenter = Presenter::new(&gfx);
@@ -76,8 +76,8 @@ impl<S: WindowSurface> Native<S> {
         if let (Ok(true), Some(bounds)) = (&shown, bounds) {
             self.surface.shown(picture.size(), bounds);
         }
-        alchemii_gfx::Backend::release_deferred(&self.gfx);
-        alchemii_gpu::retire_dropped_textures();
+        rewiind_gfx::Backend::release_deferred(&self.gfx);
+        rewiind_gpu::retire_dropped_textures();
         match shown {
             Ok(shown) => shown,
             Err(error) => {
@@ -121,7 +121,7 @@ impl Screen {
         window: Arc<Window>,
         size: [u32; 2],
         options: super::presentation::Options,
-        filter: alchemii_render::display::Options,
+        filter: rewiind_render::display::Options,
     ) -> Result<Self, String> {
         let size = [size[0].max(1), size[1].max(1)];
         Self::native(&window, size, options, filter).map(Self)
@@ -132,7 +132,7 @@ impl Screen {
         link: Arc<super::host::HostLink>,
         size: [u32; 2],
         options: super::presentation::Options,
-        filter: alchemii_render::display::Options,
+        filter: rewiind_render::display::Options,
     ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         if !super::gpu::vulkan_desktop() {
@@ -153,7 +153,7 @@ impl Screen {
         window: &Window,
         size: [u32; 2],
         options: super::presentation::Options,
-        filter: alchemii_render::display::Options,
+        filter: rewiind_render::display::Options,
     ) -> Result<Surface, String> {
         #[cfg(target_os = "macos")]
         if !super::gpu::vulkan_desktop() {
@@ -234,7 +234,7 @@ mod tests {
     fn hosted_software_redraws_the_retained_frame_with_new_picture_settings() {
         use super::*;
         use crate::desktop::{Arguments, gpu::WindowOptions, host::HostLink};
-        use alchemii_render::display::{Filter, Fit};
+        use rewiind_render::display::{Filter, Fit};
 
         let size = [160, 120];
         let link = Arc::new(HostLink::new("Software presentation test"));

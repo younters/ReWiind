@@ -5,7 +5,7 @@ use super::{
     mix_channels, mix_early_channels, seed_planes, stereo_output,
 };
 use crate::hw::Context;
-use alchemii_accelerator::Memory;
+use rewiind_accelerator::Memory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -170,7 +170,7 @@ impl Ax {
             }
         }
         static COEF: OnceLock<Vec<u16>> = OnceLock::new();
-        let coefficients = COEF.get_or_init(|| alchemii_dsp::Core::new().coefficients().to_vec());
+        let coefficients = COEF.get_or_init(|| rewiind_dsp::Core::new().coefficients().to_vec());
         let mut records = updates.as_chunks::<2>().0;
         let mut history = [0; 32];
         let mut active = false;
@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn adpcm_uses_both_predictor_terms() {
-        use alchemii_accelerator::Accelerator;
+        use rewiind_accelerator::Accelerator;
         let mut source = Source(vec![0x02, 0x78, 0x13, 0x42, 0x7e, 0x05, 0x65, 0x10]);
         let mut decoder = Accelerator::default();
         decoder.write(0xffd7, 15, &mut source);

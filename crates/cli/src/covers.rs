@@ -1,8 +1,8 @@
 //! Tile pictures for the games without a GameCube banner (spec 07, tile contents): the picture on
 //! the game's own disc, else its cover from gametdb.com. Only a game's code is sent. Each cover
 //! is asked for once and kept in `covers` under the library's root.
-use alchemii_disc::{Disc, icon};
-use alchemii_gui_rune::{
+use rewiind_disc::{Disc, icon};
+use rewiind_gui_rune::{
     cover,
     lettering::Letters,
     menu::{TilePicture, title},
@@ -191,7 +191,7 @@ fn load(directory: &Path, code: &str, online: bool) -> io::Result<Option<Vec<u8>
     fs::create_dir_all(directory)?;
     let partial = path.with_extension("partial");
     for address in addresses(code) {
-        // Every system Alchemii's menu runs on comes with curl.
+        // Every system ReWiind's menu runs on comes with curl.
         let output = Command::new("curl")
             .args(["--silent", "--show-error", "--proto", "=https"])
             .args(["--max-time", "30", "--max-filesize", "8000000"])
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(addresses("RSPE01").len(), 4);
 
         let directory =
-            std::env::temp_dir().join(format!("alchemii-covers-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-covers-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join("RSPE01.png"), b"kept").unwrap();
         fs::write(directory.join("WGOE.png"), b"").unwrap();

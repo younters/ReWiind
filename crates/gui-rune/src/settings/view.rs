@@ -16,8 +16,8 @@ use crate::host::dsu::{DsuServerConfig, DsuTargetKind, MAX_SERVERS};
 use crate::panels::Kind;
 use crate::theme::{self, Accent, Appearance};
 use crate::tokens::{self as ui, label, motion};
-use alchemii_gui::display::Row;
-use alchemii_gui::ports::{Kind as PortKind, Port, Source};
+use rewiind_gui::display::Row;
+use rewiind_gui::ports::{Kind as PortKind, Port, Source};
 use rune::{Color as C, El, Tx, el, row};
 use std::rc::Rc;
 

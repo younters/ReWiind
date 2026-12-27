@@ -1,5 +1,5 @@
 use super::save_writer;
-use alchemii_wii::storage::{Attributes, Change};
+use rewiind_wii::storage::{Attributes, Change};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const LOCK_FILE: &str = ".alchemii-install.lock";
+pub(super) const LOCK_FILE: &str = ".rewiind-install.lock";
 
 pub(super) struct StorageArea {
     root: PathBuf,
@@ -260,7 +260,7 @@ pub(super) fn atomic_write(
     fs::create_dir_all(root)?;
     let (temp, file) = (0..)
         .find_map(|index| {
-            let temp = root.join(format!(".alchemii-pending-{}-{index}", std::process::id()));
+            let temp = root.join(format!(".rewiind-pending-{}-{index}", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&temp) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
                 result => Some(result.map(|file| (temp, file))),

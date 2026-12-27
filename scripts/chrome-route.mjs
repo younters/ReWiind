@@ -26,7 +26,7 @@
 // The page is driven like a person would drive it: the disc image and input script go into
 // the file inputs, the run defaults to unpaced, and the mode is Play. The result's `mode` is the mode the
 // worker reports once running. The disc must be a plain image, or with --served 1 the one that
-// `alchemii serve --disc` offers for a title of a multi-title site, which may be compressed. The
+// `rewiind serve --disc` offers for a title of a multi-title site, which may be compressed. The
 // URL is then the title's page.
 //
 // The page posts guest fields and worker-elapsed seconds about every 500 ms. The window rate
@@ -50,7 +50,7 @@ for (const key of ["url", ...(served ? [] : ["disc"]), "script", "from", "to"]) 
 }
 const from = Number(args.from), to = Number(args.to);
 const timeoutMs = Number(args.timeout ?? 900) * 1000;
-const chrome = args.chrome ?? process.env.ALCHEMII_CHROME ?? "google-chrome-stable";
+const chrome = args.chrome ?? process.env.REWIIND_CHROME ?? "google-chrome-stable";
 
 const paced = args.paced === "1";
 const inputField = Number(args["input-field"]);
@@ -82,7 +82,7 @@ if (!["cold", "warm"].includes(launch) || (launch === "warm" && !sharedProfile))
 }
 // Only reset saves in a disposable profile prepared by this driver. Consume
 // the marker before starting Chrome so a failed replay cannot become a third visit.
-const marker = sharedProfile && join(sharedProfile, "alchemii-cold-launch");
+const marker = sharedProfile && join(sharedProfile, "rewiind-cold-launch");
 if (launch === "warm") {
     if (!existsSync(marker) || readFileSync(marker, "utf8") !== args.url) {
         throw new Error("Warm launch requires a completed cold run on this URL");
@@ -92,7 +92,7 @@ if (launch === "warm") {
 } else if (sharedProfile && readdirSync(sharedProfile).length) {
     throw new Error("Cold launch requires an empty temporary profile");
 }
-const flags = (args.flags ?? process.env.ALCHEMII_CHROME_FLAGS ?? "").split(" ").filter(Boolean);
+const flags = (args.flags ?? process.env.REWIIND_CHROME_FLAGS ?? "").split(" ").filter(Boolean);
 if (flags.includes("--ozone-platform=wayland") && flags.includes("--enable-features=Vulkan")
     && !flags.some(flag => flag.startsWith("--use-angle="))) {
     flags.push("--use-angle=vulkan");
@@ -195,7 +195,7 @@ try {
             message.error ? fail(new Error(message.error.message)) : ok(message.result);
         } else if (message.method === "Tracing.dataCollected") {
             for (const { name, ts, tts } of message.params.value) {
-                if (name === "Display::FrameDisplayed" || name.startsWith("alchemii-")) events.push({ name, ts, tts });
+                if (name === "Display::FrameDisplayed" || name.startsWith("rewiind-")) events.push({ name, ts, tts });
             }
         } else if (message.method === "Tracing.tracingComplete") {
             finishTrace(message.params);
@@ -223,7 +223,7 @@ try {
             }
             resume().catch(error => errors.push(error.message));
         } else if (message.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(message.params.type)) {
-            if (message.params.args[0]?.value === "alchemii-gpu-error") {
+            if (message.params.args[0]?.value === "rewiind-gpu-error") {
                 gpuError ??= message.params.args[1]?.value || "uncaptured WebGPU error";
             }
             if (args["worker-console"] && message.sessionId) console.error(`worker: ${message.params.args.map(arg => arg.value ?? arg.description ?? "").join(" ")}`);
@@ -279,7 +279,7 @@ try {
         tracing = true;
     }
     if (measure && from < 500) await startTrace();
-    if (served) await evaluate("window.alchemiiDriverStart = true");
+    if (served) await evaluate("window.rewiindDriverStart = true");
     const pressed = performance.now() - navigated;
     await evaluate(`document.querySelector("#start").click()`);
 
@@ -314,7 +314,7 @@ try {
                         prototype.getCurrentTexture = function() {
                             const { device } = this.getConfiguration();
                             device.addEventListener("uncapturederror",
-                                event => console.error("alchemii-gpu-error", event.error.message), { once: true });
+                                event => console.error("rewiind-gpu-error", event.error.message), { once: true });
                             prototype.getCurrentTexture = get;
                             return get.call(this);
                         };
@@ -407,7 +407,7 @@ try {
         for (const [session, url] of workers) {
             if (!url.includes("machine-worker")) continue;
             const probe = await send("Runtime.evaluate", {
-                expression: "globalThis.alchemiiInstantiateMs", returnByValue: true,
+                expression: "globalThis.rewiindInstantiateMs", returnByValue: true,
             }, session);
             if (probe.result.value !== undefined) result.instantiate_ms = probe.result.value;
         }

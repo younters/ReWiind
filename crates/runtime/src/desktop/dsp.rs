@@ -65,7 +65,7 @@ pub(super) fn attach(machine: &mut Machine, quantum_ms: f64) -> Result<(), Strin
     let cancel = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::clone(&cancel);
     let join = thread::Builder::new()
-        .name("alchemii-dsp".into())
+        .name("rewiind-dsp".into())
         .spawn(move || {
             while let Ok(mut job) = jobs.recv() {
                 if cancelled.load(Ordering::Relaxed) {

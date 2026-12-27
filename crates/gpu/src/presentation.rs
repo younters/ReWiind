@@ -1,7 +1,7 @@
 //! A second EFB for presentation. The ordinary renderer owns all guest observations and copy inputs.
 
-use alchemii_gfx::{Backend, ErrorFilter};
-use alchemii_render::{Clear, Copy, Image, Present, WIDTH, WindowField};
+use rewiind_gfx::{Backend, ErrorFilter};
+use rewiind_render::{Clear, Copy, Image, Present, WIDTH, WindowField};
 
 use crate::{
     BoundImage, FastMap, ImageConfig, Picture, Renderer,

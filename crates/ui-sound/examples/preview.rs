@@ -1,7 +1,7 @@
-//! Writes the music and effects as WAV files: `cargo run --release -p alchemii-ui-sound
+//! Writes the music and effects as WAV files: `cargo run --release -p rewiind-ui-sound
 //! --example preview -- <directory>`.
 
-use alchemii_ui_sound::{Cue, HOVERS, Piece, RATE, Style};
+use rewiind_ui_sound::{Cue, HOVERS, Piece, RATE, Style};
 use std::{fs, io, path::Path, time::Instant};
 
 fn main() -> io::Result<()> {

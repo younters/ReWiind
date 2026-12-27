@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Event, Log, Mem, bp, cp};
-use alchemii_gx::{Decoder, Memory};
+use rewiind_gx::{Decoder, Memory};
 
 fn long_stream() -> (Vec<u8>, Mem) {
     let mut stream = Vec::new();

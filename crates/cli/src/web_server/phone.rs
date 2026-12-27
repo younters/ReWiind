@@ -22,7 +22,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Rooms<'a> = std::sync::MutexGuard<'a, HashMap<String, Room>>;
 
-pub const HOST_PREFIX: &str = "/__alchemii/phone/";
+pub const HOST_PREFIX: &str = "/__rewiind/phone/";
 const PHONE_PREFIX: &str = "/__phone/";
 const MAX_BODY: usize = 64 * 1024;
 const MAX_ROOMS: usize = 16;
@@ -223,7 +223,7 @@ mod certificate {
             .as_secs();
         let name = sequence(&[&der(
             0x31,
-            &sequence(&[COMMON_NAME, &der(0x0c, b"Alchemii phone remote")]),
+            &sequence(&[COMMON_NAME, &der(0x0c, b"ReWiind phone remote")]),
         )]);
         let address = match ip {
             IpAddr::V4(ip) => ip.octets().to_vec(),
@@ -446,8 +446,8 @@ impl Phone {
     }
 
     fn host_room<'a>(&'a self, request: &Request<'_>) -> Option<(String, Rooms<'a>)> {
-        let id = request.single("Alchemii-Room").ok().flatten()?;
-        let secret = request.single("Alchemii-Token").ok().flatten()?;
+        let id = request.single("ReWiind-Room").ok().flatten()?;
+        let secret = request.single("ReWiind-Token").ok().flatten()?;
         let mut rooms = self.rooms.lock().expect("phone rooms lock");
         let room = rooms.get_mut(id).filter(|room| same(&room.host, secret))?;
         room.touched = Instant::now();
@@ -651,7 +651,7 @@ impl Phone {
         let path = request.target.split('?').next().unwrap_or("");
         if let Some(route) = path.strip_prefix(PHONE_PREFIX) {
             let origin = format!("https://{authority}");
-            let same_origin = request.single("Alchemii-Phone") == Ok(Some("1"))
+            let same_origin = request.single("ReWiind-Phone") == Ok(Some("1"))
                 && matches!(
                     request.single("Sec-Fetch-Site"),
                     Ok(None | Some("same-origin"))
@@ -757,9 +757,9 @@ impl Phone {
     }
 
     fn phone_peer<'a>(&'a self, request: &Request<'_>) -> Option<(String, String, Rooms<'a>)> {
-        let id = request.single("Alchemii-Room").ok().flatten()?;
-        let peer = request.single("Alchemii-Peer").ok().flatten()?;
-        let secret = request.single("Alchemii-Token").ok().flatten()?;
+        let id = request.single("ReWiind-Room").ok().flatten()?;
+        let peer = request.single("ReWiind-Peer").ok().flatten()?;
+        let secret = request.single("ReWiind-Token").ok().flatten()?;
         let mut rooms = self.rooms.lock().expect("phone rooms lock");
         let known = rooms
             .get_mut(id)?

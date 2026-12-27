@@ -135,7 +135,7 @@ mod tests {
             ("_play_flush_1", 0x0e, 2, 0x118u64),
             ("ltmp0", 0x0e, 2, 0x100),
             ("_other", 0x0f, 2, 0x110),
-            ("_alchemii_play_f1", 0x0f, 2, 0x100),
+            ("_rewiind_play_f1", 0x0f, 2, 0x100),
             ("_data", 0x0e, 1, 0x104),
             ("_debug", 0xee, 2, 0x108),
         ];
@@ -178,7 +178,7 @@ mod tests {
             [
                 ("other".into(), 8),
                 ("play_flush_1".into(), 8),
-                ("alchemii_play_f1".into(), 16)
+                ("rewiind_play_f1".into(), 16)
             ]
         );
         assert!(super::super::functions(&bytes[..bytes.len() - 1]).is_err());

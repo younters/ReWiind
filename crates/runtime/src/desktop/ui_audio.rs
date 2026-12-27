@@ -246,7 +246,7 @@ mod tests {
     }
 
     /// Opens this machine's output with a source of zeros, so nothing is audible:
-    /// `cargo test -p alchemii-runtime --features window-shell -- --ignored silent --nocapture`.
+    /// `cargo test -p rewiind-runtime --features window-shell -- --ignored silent --nocapture`.
     #[test]
     #[ignore = "opens the audio device"]
     fn silent_device_asks_for_frames_in_time() {

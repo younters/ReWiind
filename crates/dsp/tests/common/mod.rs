@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use alchemii_dsp::{Bus, Core, Event};
+use rewiind_dsp::{Bus, Core, Event};
 
 pub const FLAGS: u16 = 0x00FF;
 

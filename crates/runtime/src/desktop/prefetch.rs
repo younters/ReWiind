@@ -19,7 +19,7 @@ const ENOUGH: u64 = 2 << 30;
 pub(super) fn start() {
     // Dropping the handle detaches the thread; the process does not wait for it at exit.
     let _ = std::thread::Builder::new()
-        .name("alchemii-prefetch".into())
+        .name("rewiind-prefetch".into())
         .spawn(read_build);
 }
 
@@ -31,7 +31,7 @@ fn read_build() {
         return;
     };
     let mut buffer = vec![0u8; CHUNK];
-    let enough = std::env::var("ALCHEMII_PREFETCH_ABOVE_MB")
+    let enough = std::env::var("REWIIND_PREFETCH_ABOVE_MB")
         .ok()
         .and_then(|mb| mb.parse::<u64>().ok())
         .map_or(ENOUGH, |mb| mb << 20);

@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Config, HardwareConfig, Host, INTERFACE_VERSION, Machine, NullBus, Profile, Region,
     RuntimeTable, Stop,
     hw::{CP, FIFO, PE, PI},
@@ -505,7 +505,7 @@ fn polling_for_a_finish_with_its_interrupt_disabled_is_reported_once() {
 fn wpe_gathers_cache_inhibited_stores_to_the_programmed_ram_address() {
     let mut m = machine(Profile::GameCube);
     m.map_boot_memory();
-    m.cpu.msr = alchemii_runtime::ppc::MSR_DR;
+    m.cpu.msr = rewiind_runtime::ppc::MSR_DR;
     m.write_spr(921, 0x8000).unwrap();
     put(&mut m, 0xc000_8000, 4, 0xfade_bead);
     assert_eq!(m.ram(0x8000, 4).unwrap(), 0xfade_beadu32.to_be_bytes());
@@ -829,17 +829,17 @@ fn copy_data_is_visible_to_a_later_display_list_in_the_same_block() {
 }
 
 #[derive(Clone, Default)]
-struct Display(std::rc::Rc<std::cell::RefCell<Vec<alchemii_runtime::Frame>>>);
+struct Display(std::rc::Rc<std::cell::RefCell<Vec<rewiind_runtime::Frame>>>);
 
 impl Host for Display {
-    fn present(&mut self, frame: alchemii_runtime::Frame) {
+    fn present(&mut self, frame: rewiind_runtime::Frame) {
         self.0.borrow_mut().push(frame);
     }
 }
 
 #[test]
 fn two_guest_clear_copies_display_the_previous_clear_colour_across_restore() {
-    use alchemii_runtime::hw::VI;
+    use rewiind_runtime::hw::VI;
     use sha2::{Digest, Sha256};
 
     const REGION: Region = Region {
@@ -1243,7 +1243,7 @@ fn textured_fullscreen_four_stage_release_speed() {
     m.write_physical(start_pc, &bytes).unwrap();
     m.cpu.gpr[4] = FIFO;
     m.force_fallback(true);
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, Sink},
     };
@@ -1543,7 +1543,7 @@ fn guest_draws_lit_paletted_triangles_with_blend_and_depth_then_displays() {
         m.attach_gamecube(HardwareConfig::default(), Vec::new(), None, host);
         m.write_physical(START & 0x1fff_ffff, original).unwrap();
         m.map_boot_memory();
-        m.cpu.msr = alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR;
+        m.cpu.msr = rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR;
         m.cpu.pc = START;
         m.install(table).unwrap();
         m
@@ -1704,8 +1704,8 @@ fn arithmetic_fallback_release_speed() {
 
 #[test]
 fn vi_defers_owned_interlaced_fields_only_in_external_mode() {
-    use alchemii_render::{Command, Present, Sink, decode_yuyv};
-    use alchemii_runtime::{Frame, RenderMode, hw::VI};
+    use rewiind_render::{Command, Present, Sink, decode_yuyv};
+    use rewiind_runtime::{Frame, RenderMode, hw::VI};
     use std::{cell::RefCell, rc::Rc};
 
     #[derive(Clone, Default)]
@@ -1785,7 +1785,7 @@ fn vi_defers_owned_interlaced_fields_only_in_external_mode() {
 
 #[test]
 fn render_packets_own_draw_inputs_and_follow_copy_clear_order() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, Sink},
     };
@@ -1861,7 +1861,7 @@ mod streams;
 
 #[test]
 fn a_guest_load_requests_texture_copy_and_uses_completed_bytes() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, CopyPixels, Range, Sink},
     };
@@ -1912,18 +1912,18 @@ fn a_guest_load_requests_texture_copy_and_uses_completed_bytes() {
     assert_eq!(get(&mut m, COPY_OUT, 1), 92);
 }
 
-type CapturedDraws = std::rc::Rc<std::cell::RefCell<Vec<alchemii_runtime::rendering::Draw>>>;
+type CapturedDraws = std::rc::Rc<std::cell::RefCell<Vec<rewiind_runtime::rendering::Draw>>>;
 
 struct GxCopyReadback {
-    copies: Vec<(alchemii_runtime::rendering::Range, [usize; 2], [u8; 32])>,
+    copies: Vec<(rewiind_runtime::rendering::Range, [usize; 2], [u8; 32])>,
     responses: std::collections::VecDeque<[u8; 32]>,
     retained_textures: bool,
     draws: CapturedDraws,
 }
 
-impl alchemii_runtime::rendering::Sink for GxCopyReadback {
-    fn submit(&mut self, command: alchemii_runtime::rendering::Command) {
-        use alchemii_runtime::rendering::Command;
+impl rewiind_runtime::rendering::Sink for GxCopyReadback {
+    fn submit(&mut self, command: rewiind_runtime::rendering::Command) {
+        use rewiind_runtime::rendering::Command;
         match command {
             Command::Copy(copy) => {
                 let size = [copy.rect.width as usize, copy.rect.height as usize];
@@ -1956,11 +1956,11 @@ impl alchemii_runtime::rendering::Sink for GxCopyReadback {
 
     fn read_copy(
         &mut self,
-        range: alchemii_runtime::rendering::Range,
-    ) -> Option<alchemii_runtime::rendering::CopyPixels> {
+        range: rewiind_runtime::rendering::Range,
+    ) -> Option<rewiind_runtime::rendering::CopyPixels> {
         let index = self.copies.iter().position(|copy| copy.0 == range).unwrap();
         let (_, size, bytes) = self.copies.remove(index);
-        Some(alchemii_runtime::rendering::CopyPixels {
+        Some(rewiind_runtime::rendering::CopyPixels {
             size,
             rgba: bytes
                 .into_iter()
@@ -1979,7 +1979,7 @@ fn gx_copy_machine(
     let mut m = machine(Profile::GameCube);
     let draws = std::rc::Rc::default();
     m.set_render_sink(
-        alchemii_runtime::RenderMode::External,
+        rewiind_runtime::RenderMode::External,
         GxCopyReadback {
             copies: Vec::new(),
             responses: responses.into_iter().collect(),
@@ -2356,7 +2356,7 @@ fn indexed_xf_reads_both_copies_after_a_partial_overwrite() {
 
 #[test]
 fn texture_key_capture_tracks_guest_mips_tlut_and_preloads() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, Sink},
     };
@@ -2506,7 +2506,7 @@ fn save_state_contains_unobserved_copy_bytes() {
 fn direct_store_and_physical_write_preserve_other_copy_bytes() {
     let (mut m, _) = gx_copy_machine([[71; 32], [72; 32]], false);
     issue_copy(&mut m, COPY_OUT);
-    m.cpu.msr |= alchemii_runtime::ppc::MSR_DR;
+    m.cpu.msr |= rewiind_runtime::ppc::MSR_DR;
     m.map_boot_memory();
     put(&mut m, COPY_OUT | 0x8000_0000, 1, 91);
     assert_eq!(get(&mut m, (COPY_OUT + 1) | 0x8000_0000, 1), 71);
@@ -2533,7 +2533,7 @@ fn cold_instruction_fetch_sees_completed_copy() {
 
 #[test]
 fn auxiliary_dma_reads_pending_copy_and_lands_after_pending_copy() {
-    use alchemii_runtime::hw::DSP;
+    use rewiind_runtime::hw::DSP;
 
     let (mut m, _) = gx_copy_machine([[71; 32], [72; 32]], false);
     let dest = COPY_OUT + 32;
@@ -2561,12 +2561,12 @@ fn auxiliary_dma_reads_pending_copy_and_lands_after_pending_copy() {
 
 #[derive(Clone, Default)]
 struct CopyDmaHost {
-    audio: std::rc::Rc<std::cell::RefCell<Vec<alchemii_runtime::AudioBlock>>>,
+    audio: std::rc::Rc<std::cell::RefCell<Vec<rewiind_runtime::AudioBlock>>>,
     lines: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 impl Host for CopyDmaHost {
-    fn audio(&mut self, block: alchemii_runtime::AudioBlock) {
+    fn audio(&mut self, block: rewiind_runtime::AudioBlock) {
         self.audio.borrow_mut().push(block);
     }
 
@@ -2577,7 +2577,7 @@ impl Host for CopyDmaHost {
 
 #[test]
 fn audio_dma_fetch_reads_pending_copy() {
-    use alchemii_runtime::hw::DSP;
+    use rewiind_runtime::hw::DSP;
 
     let (mut m, _) = gx_copy_machine([[71; 32]], false);
     let host = CopyDmaHost::default();
@@ -2592,7 +2592,7 @@ fn audio_dma_fetch_reads_pending_copy() {
 
 #[test]
 fn exi_dma_reads_pending_copy() {
-    use alchemii_runtime::hw::EXI;
+    use rewiind_runtime::hw::EXI;
 
     let mut copied = [b'.'; 32];
     copied[..3].copy_from_slice(b"OK\r");
@@ -2631,7 +2631,7 @@ fn a_single_load_resolves_both_adjacent_copies() {
 
 #[test]
 fn stores_and_cache_zero_replace_pending_prefixes_without_a_readback() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, CopyPixels, Range, Sink},
     };
@@ -2721,7 +2721,7 @@ fn locked_cache_dma_reads_pending_copy() {
 
 #[test]
 fn quantized_pair_and_reservation_loads_see_copy_bytes() {
-    use alchemii_runtime::ppc::{HID2_PSE, MSR_FP};
+    use rewiind_runtime::ppc::{HID2_PSE, MSR_FP};
 
     let (mut m, _) = gx_copy_machine([[71; 32], [72; 32]], false);
     m.cpu.msr = MSR_FP;
@@ -2754,7 +2754,7 @@ fn quantized_pair_and_reservation_loads_see_copy_bytes() {
 
 #[test]
 fn vi_scanout_reads_pending_texture_copy_from_ram() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         hw::VI,
         rendering::{Command, CopyPixels, Range, Sink},
@@ -2794,8 +2794,8 @@ fn vi_scanout_reads_pending_texture_copy_from_ram() {
 
 #[test]
 fn memory_card_dma_programs_pending_copy_bytes() {
-    use alchemii_card::{Slot, flash_identifier, format};
-    use alchemii_runtime::hw::EXI;
+    use rewiind_card::{Slot, flash_identifier, format};
+    use rewiind_runtime::hw::EXI;
 
     let (mut m, _) = gx_copy_machine([[71; 32]], false);
     m.insert_memory_card(Slot::A, format(&flash_identifier(Slot::A, 4), 4).unwrap())
@@ -2826,7 +2826,7 @@ fn memory_card_dma_programs_pending_copy_bytes() {
 
 #[test]
 fn disc_dma_overwrites_only_the_destination_half_of_a_copy() {
-    use alchemii_runtime::hw::DI;
+    use rewiind_runtime::hw::DI;
 
     let (mut m, _) = gx_copy_machine([[71; 32]], false);
     registers(
@@ -2848,7 +2848,7 @@ fn disc_dma_overwrites_only_the_destination_half_of_a_copy() {
 
 #[test]
 fn a_covering_strided_copy_supersedes_an_older_copy_at_a_different_base() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, CopyPixels, Range, Sink},
     };
@@ -2892,7 +2892,7 @@ fn a_covering_strided_copy_supersedes_an_older_copy_at_a_different_base() {
 
 #[test]
 fn partial_overlap_reads_only_the_generations_that_own_the_requested_bytes() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, CopyPixels, Range, Sink},
     };
@@ -2969,7 +2969,7 @@ fn partial_overlap_reads_only_the_generations_that_own_the_requested_bytes() {
 
 #[test]
 fn a_pixel_budget_keeps_small_pending_copies_resident_until_full() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         RenderMode,
         rendering::{Command, CopyPixels, Range, Sink},
     };

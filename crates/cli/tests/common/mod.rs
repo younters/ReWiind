@@ -29,11 +29,11 @@ pub const OWN_COMPILER: bool = cfg!(all(
 
 /// The command line tool. Its native Play code comes from our own compiler where that can, as
 /// in the libraries people play, and a function it refuses fails the test. `--compiler llvm`,
-/// or `ALCHEMII_COMPILER` for a whole run of the tests, takes clang.
-pub fn alchemii() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_alchemii"));
-    if OWN_COMPILER && std::env::var_os("ALCHEMII_COMPILER").is_none() {
-        command.env("ALCHEMII_COMPILER", "alchemii-strict");
+/// or `REWIIND_COMPILER` for a whole run of the tests, takes clang.
+pub fn rewiind() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rewiind"));
+    if OWN_COMPILER && std::env::var_os("REWIIND_COMPILER").is_none() {
+        command.env("REWIIND_COMPILER", "rewiind-strict");
     }
     command
 }
@@ -113,8 +113,8 @@ pub fn display_shell_probes(root: &Path, disc: &Path, exact: u32, play: u32) {
     let config = root.join("shell-probe.json");
     let report = root.join("shell-report.json");
     for (enabled, mode) in [
-        ("ALCHEMII_DISPLAY_BROWSER", ["--target", "web"].as_slice()),
-        ("ALCHEMII_DISPLAY_DESKTOP", ["--desktop"].as_slice()),
+        ("REWIIND_DISPLAY_BROWSER", ["--target", "web"].as_slice()),
+        ("REWIIND_DISPLAY_DESKTOP", ["--desktop"].as_slice()),
     ] {
         if std::env::var_os(enabled).is_none() {
             continue;
@@ -125,7 +125,7 @@ pub fn display_shell_probes(root: &Path, disc: &Path, exact: u32, play: u32) {
         } else {
             "desktop-probe"
         });
-        let build = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        let build = Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(disc)
             .arg("--out")
@@ -158,7 +158,7 @@ pub fn display_shell_probes(root: &Path, disc: &Path, exact: u32, play: u32) {
                     String::from_utf8_lossy(&output.stderr)
                 );
             } else {
-                let mut command = Command::new(out.join("alchemii-game"));
+                let mut command = Command::new(out.join("rewiind-game"));
                 command
                     .arg(disc)
                     .args(["--max-cycles", "2000000", "--no-audio", "--config"])

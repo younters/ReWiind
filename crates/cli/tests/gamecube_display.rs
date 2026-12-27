@@ -264,7 +264,7 @@ fn draws_scripted_ntsc_and_pal_fields_through_the_build_pipeline() {
         let disc = root.join("disc.iso");
         let out = root.join("out");
         checked(
-            common::alchemii()
+            common::rewiind()
                 .arg("build")
                 .arg(&disc)
                 .args(["--out"])
@@ -276,7 +276,7 @@ fn draws_scripted_ntsc_and_pal_fields_through_the_build_pipeline() {
         let execute = |name: &str, extra: &[&str]| {
             let result = root.join(name);
             let output = checked(
-                Command::new(out.join("alchemii-game"))
+                Command::new(out.join("rewiind-game"))
                     .arg(&disc)
                     .args(["--headless", "--input"])
                     .arg(root.join("input.txt"))
@@ -410,7 +410,7 @@ fn display_defaults_gamecube_guest() {
     }
     fs::write(&disc, common::fixture(root, &code, &[]).iso).unwrap();
     checked(
-        common::alchemii()
+        common::rewiind()
             .arg("build")
             .arg(&disc)
             .arg("--out")
@@ -461,7 +461,7 @@ fn display_defaults_gamecube_guest() {
         )
         .unwrap();
         let output = checked(
-            Command::new(out.join("alchemii-game"))
+            Command::new(out.join("rewiind-game"))
                 .arg(&disc)
                 .args([
                     "--headless",
@@ -523,7 +523,7 @@ fn card_file_persists_between_generated_executable_processes() {
     code.push(0x4800_0c02); // ba 0xc00
     fs::write(&disc, common::fixture(root, &code, &[]).iso).unwrap();
     checked(
-        common::alchemii()
+        common::rewiind()
             .arg("build")
             .arg(&disc)
             .arg("--out")
@@ -534,7 +534,7 @@ fn card_file_persists_between_generated_executable_processes() {
     );
 
     checked(
-        common::alchemii()
+        common::rewiind()
             .arg("build")
             .arg(&disc)
             .arg("--out")
@@ -545,9 +545,9 @@ fn card_file_persists_between_generated_executable_processes() {
     );
     let run = |fast: bool| {
         let mut cmd = Command::new(out.join(if fast {
-            "fast-float/alchemii-game"
+            "fast-float/rewiind-game"
         } else {
-            "alchemii-game"
+            "rewiind-game"
         }));
         cmd.arg(&disc);
         if fast {
@@ -568,7 +568,7 @@ fn card_file_persists_between_generated_executable_processes() {
     let image = fs::read(&card).unwrap();
     assert_eq!(image.len(), 0x80000);
     assert_eq!(image[0xa000], 0x55);
-    let interrupted = root.join(".alchemii-pending-interrupted");
+    let interrupted = root.join(".rewiind-pending-interrupted");
     fs::write(&interrupted, b"partial replacement").unwrap();
     let before = fs::metadata(&card).unwrap().modified().unwrap();
     assert!(String::from_utf8_lossy(&run(false).stdout).contains("result=1426063360 "));
@@ -586,7 +586,7 @@ fn card_file_persists_between_generated_executable_processes() {
         }
         expected_options.extend(["loose-copy-loads", "leaf-depth", "quiet-nan-widen"]);
         let report = root.join("play-report.json");
-        let mut command = common::alchemii();
+        let mut command = common::rewiind();
         command
             .arg("run")
             .arg(&disc)
@@ -622,17 +622,17 @@ fn card_file_persists_between_generated_executable_processes() {
 }
 
 #[test]
-#[ignore = "requires offline wasm32 toolchain and Node; optionally set ALCHEMII_WEB_FIXTURE to retain artifacts"]
+#[ignore = "requires offline wasm32 toolchain and Node; optionally set REWIIND_WEB_FIXTURE to retain artifacts"]
 fn browser_machine_matches_native_capture() {
     let scratch = Scratch::new();
-    let root = std::env::var_os("ALCHEMII_WEB_FIXTURE")
+    let root = std::env::var_os("REWIIND_WEB_FIXTURE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| scratch.path().join("web"));
     generate(&root, MODES[0]);
     let disc = root.join("disc.iso");
     let native = root.join("native");
     let web = root.join("site");
-    let cli = env!("CARGO_BIN_EXE_alchemii");
+    let cli = env!("CARGO_BIN_EXE_rewiind");
     for (out, target) in [(&native, None), (&web, Some("web"))] {
         let mut command = Command::new(cli);
         command
@@ -649,7 +649,7 @@ fn browser_machine_matches_native_capture() {
     }
     let prefix = |kind: &str| root.join(format!("native-{kind}.json"));
     checked(
-        Command::new(native.join("alchemii-game"))
+        Command::new(native.join("rewiind-game"))
             .arg(&disc)
             .args(["--frames", "6", "--frame-hashes", "--input"])
             .arg(root.join("input.txt"))
@@ -720,7 +720,7 @@ fn browser_webhid_remote_and_input_recording_replay() {
     let disc = root.join("disc.iso");
     let web = root.join("site");
     checked(
-        common::alchemii()
+        common::rewiind()
             .arg("build")
             .arg(&disc)
             .arg("--out")
@@ -740,10 +740,10 @@ fn browser_webhid_remote_and_input_recording_replay() {
 }
 
 #[test]
-#[ignore = "requires offline wasm32 tooling; set ALCHEMII_CHROME for browser acceptance"]
+#[ignore = "requires offline wasm32 tooling; set REWIIND_CHROME for browser acceptance"]
 fn web_site_keeps_both_titles_and_has_no_local_cache() {
     let scratch = Scratch::new();
-    let root = std::env::var_os("ALCHEMII_WEB_FIXTURE")
+    let root = std::env::var_os("REWIIND_WEB_FIXTURE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| scratch.path().join("site-fixture"));
     generate(&root, MODES[0]);
@@ -755,13 +755,13 @@ fn web_site_keeps_both_titles_and_has_no_local_cache() {
         disc[..6].copy_from_slice(code);
         let image = root.join(format!("{title}.iso"));
         fs::write(&image, &disc).unwrap();
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(image)
             .args(["--target", "web", "--site"])
             .arg(&site)
-            .env("ALCHEMII_WEB_SHELL", "off")
+            .env("REWIIND_WEB_SHELL", "off")
             .arg("--storage")
             .arg(root.join("library"));
         if title == "PWSA00" {
@@ -779,14 +779,14 @@ fn web_site_keeps_both_titles_and_has_no_local_cache() {
         let path = site.join("titles").join(title["key"].as_str().unwrap());
         assert!(path.join("index.html").is_file());
         assert!(path.join("handover.mjs").is_file());
-        assert!(path.join("alchemii-game.wasm").is_file());
+        assert!(path.join("rewiind-game.wasm").is_file());
         let manifest = path.join("build.json");
         let mut build: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(build["site"], true);
         assert_eq!(build["id"], title["code"]);
         let paired = title["code"] == "PWSA00";
-        assert_eq!(path.join("alchemii-game-play.wasm").is_file(), paired);
+        assert_eq!(path.join("rewiind-game-play.wasm").is_file(), paired);
         assert_eq!(build["playModule"].is_string(), paired);
         assert_ne!(build["module"], build["playModule"]);
         if !paired {
@@ -795,9 +795,9 @@ fn web_site_keeps_both_titles_and_has_no_local_cache() {
         }
     }
     assert_eq!(fs::read_dir(site.join("titles")).unwrap().count(), 2);
-    assert!(root.join(".alchemii-web-cache").is_dir());
+    assert!(root.join(".rewiind-web-cache").is_dir());
 
-    if std::env::var_os("ALCHEMII_CHROME").is_some() {
+    if std::env::var_os("REWIIND_CHROME").is_some() {
         use std::io::{BufRead as _, BufReader};
         use std::process::Stdio;
 
@@ -805,7 +805,7 @@ fn web_site_keeps_both_titles_and_has_no_local_cache() {
         let picker = root.join("picker.iso");
         fs::rename(root.join("PWSB00.iso"), &picker).unwrap();
         let log = root.join("serve.log");
-        let mut server = common::alchemii()
+        let mut server = common::rewiind()
             .arg("serve")
             .arg(&site)
             .args(["--port", "0", "--storage"])

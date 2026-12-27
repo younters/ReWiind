@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 use ash::vk;
-use alchemii_gfx::{
+use rewiind_gfx::{
     self as gfx, Backend, Binding, BindingType, Caps, Entry, EntryKind, ErrorFilter, Format, Id,
     Ids, Kind, Language, Limit, List, PassDesc, Pipeline, PipelineDesc, ReadSlot, ReadState,
     Record, Rect, Ring, Sampler, SamplerDesc, Serial, Settled, Settlement, Shader, ShaderCode,

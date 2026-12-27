@@ -14,11 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alchemii_gpu::{EfbSnapshot, Options, Renderer, alchemii_gfx};
-use alchemii_gx::{DeltaStatistics, Primitive, RegisterMirror, ReturnedBanks, State, VertexBatch};
+use rewiind_gpu::{EfbSnapshot, Options, Renderer, rewiind_gfx};
+use rewiind_gx::{DeltaStatistics, Primitive, RegisterMirror, ReturnedBanks, State, VertexBatch};
 #[cfg(feature = "window-shell")]
-use alchemii_render::WindowAspect;
-use alchemii_render::{Command, CopyPixels, Draw, Image, Range, Sink, WindowField, stream::Reader};
+use rewiind_render::WindowAspect;
+use rewiind_render::{Command, CopyPixels, Draw, Image, Range, Sink, WindowField, stream::Reader};
 
 use crate::{Frame, Machine, RenderMode, waits, waits::Phase};
 
@@ -78,13 +78,13 @@ pub(super) fn picture_bounds([width, height]: [u32; 2], wide: bool) -> [f32; 4] 
 /// Set (to anything but `0`), the GPU renderer refuses to start, as when its device or
 /// pipelines fail: windows fall back to the software renderer presented through the back end
 /// (spec 09 section 3) and headless GPU runs fail. For testing that path.
-const GPU_UNAVAILABLE: &str = "ALCHEMII_GPU_UNAVAILABLE";
+const GPU_UNAVAILABLE: &str = "REWIIND_GPU_UNAVAILABLE";
 
 /// Set (to anything but `0`), the desktop window's back end refuses to start, as on a system
 /// without a Metal device or a Vulkan 1.3 driver: the window does not open (spec 09 section
 /// 3). For testing that error.
 #[cfg(feature = "window-shell")]
-const BACK_END_UNAVAILABLE: &str = "ALCHEMII_BACK_END_UNAVAILABLE";
+const BACK_END_UNAVAILABLE: &str = "REWIIND_BACK_END_UNAVAILABLE";
 
 fn set(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| value != "0")
@@ -129,16 +129,16 @@ pub(super) fn back_end_refused() -> Result<(), String> {
 }
 
 /// The platform's GPU back end: Metal on macOS (Vulkan through MoltenVK with
-/// `ALCHEMII_DESKTOP_GFX=vulkan`, for development), Vulkan elsewhere.
+/// `REWIIND_DESKTOP_GFX=vulkan`, for development), Vulkan elsewhere.
 pub(super) enum NativeGfx {
     #[cfg(target_os = "macos")]
-    Metal(alchemii_metal::Metal),
-    Vulkan(alchemii_vulkan::Vulkan),
+    Metal(rewiind_metal::Metal),
+    Vulkan(rewiind_vulkan::Vulkan),
 }
 
 /// Whether this run draws with Vulkan rather than the platform's default back end.
 pub(super) fn vulkan_desktop() -> bool {
-    let setting = std::env::var("ALCHEMII_DESKTOP_GFX").ok();
+    let setting = std::env::var("REWIIND_DESKTOP_GFX").ok();
     !cfg!(target_os = "macos") || setting.as_deref() == Some("vulkan")
 }
 
@@ -147,76 +147,76 @@ pub(super) fn native_gfx() -> Result<NativeGfx, String> {
     gpu_refused()?;
     #[cfg(target_os = "macos")]
     if !vulkan_desktop() {
-        let device = alchemii_metal::Device::new().ok_or("no Metal device")?;
-        return alchemii_metal::Metal::new(device, alchemii_metal::Options::new(1, 1))
+        let device = rewiind_metal::Device::new().ok_or("no Metal device")?;
+        return rewiind_metal::Metal::new(device, rewiind_metal::Options::new(1, 1))
             .map(NativeGfx::Metal)
             .map_err(|error| error.to_string());
     }
-    let device = alchemii_vulkan::Device::new(&alchemii_vulkan::Options::for_build())
+    let device = rewiind_vulkan::Device::new(&rewiind_vulkan::Options::for_build())
         .map_err(|error| format!("Vulkan: {error}"))?;
-    Ok(NativeGfx::Vulkan(alchemii_vulkan::Vulkan::new(Arc::new(
+    Ok(NativeGfx::Vulkan(rewiind_vulkan::Vulkan::new(Arc::new(
         device,
     ))))
 }
 
 /// A Metal executor presenting into a new layer on `window`'s view. Frames in flight default
-/// to the executor's three; `ALCHEMII_METAL_FRAMES_IN_FLIGHT` sets another count.
+/// to the executor's three; `REWIIND_METAL_FRAMES_IN_FLIGHT` sets another count.
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 pub(super) fn metal_for_window(
     window: &winit::window::Window,
     [width, height]: [u32; 2],
-) -> Result<(alchemii_metal::Metal, alchemii_metal::presenter::Layer), String> {
+) -> Result<(rewiind_metal::Metal, rewiind_metal::presenter::Layer), String> {
     use winit::raw_window_handle::HasWindowHandle;
     back_end_refused()?;
-    let device = alchemii_metal::Device::new().ok_or_else(|| back_end_error("no Metal device"))?;
+    let device = rewiind_metal::Device::new().ok_or_else(|| back_end_error("no Metal device"))?;
     let handle = window
         .window_handle()
         .map_err(|error| error.to_string())?
         .as_raw();
     // SAFETY: the window's view outlives the layer's use (the view retains the layer), and
     // windows are opened and handled on the main thread, where this runs.
-    let layer = unsafe { alchemii_metal::presenter::Layer::from_window(handle, &device) }
+    let layer = unsafe { rewiind_metal::presenter::Layer::from_window(handle, &device) }
         .map_err(|error| error.to_string())?;
     layer.set_contents_scale(window.scale_factor());
-    let mut options = alchemii_metal::Options::new(width.max(1), height.max(1));
-    if let Ok(setting) = std::env::var("ALCHEMII_METAL_FRAMES_IN_FLIGHT") {
+    let mut options = rewiind_metal::Options::new(width.max(1), height.max(1));
+    if let Ok(setting) = std::env::var("REWIIND_METAL_FRAMES_IN_FLIGHT") {
         options.frames_in_flight = setting
             .parse()
             .ok()
             .filter(|frames| *frames > 0)
-            .ok_or("invalid ALCHEMII_METAL_FRAMES_IN_FLIGHT")?;
+            .ok_or("invalid REWIIND_METAL_FRAMES_IN_FLIGHT")?;
     }
     options.layer = Some(layer.clone());
-    let gfx = alchemii_metal::Metal::new(device, options).map_err(back_end_error)?;
+    let gfx = rewiind_metal::Metal::new(device, options).map_err(back_end_error)?;
     Ok((gfx, layer))
 }
 
 /// What the GUI may offer on the Metal executor: a layer switches vsync on and off.
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 pub(super) fn metal_capabilities(
-    gfx: &alchemii_metal::Metal,
-) -> alchemii_gui::display::Capabilities {
-    let caps = alchemii_gfx::Backend::caps(gfx);
-    let policy = alchemii_gui::display::Surface {
+    gfx: &rewiind_metal::Metal,
+) -> rewiind_gui::display::Capabilities {
+    let caps = rewiind_gfx::Backend::caps(gfx);
+    let policy = rewiind_gui::display::Surface {
         vsync_on: true,
         vsync_off: true,
     };
-    alchemii_gui::display::Capabilities {
-        gpu: Some(alchemii_gui::display::Gpu {
+    rewiind_gui::display::Capabilities {
+        gpu: Some(rewiind_gui::display::Gpu {
             max_texture_size: caps.max_texture_size,
             samples: sample_counts(caps.sample_counts),
             anisotropy: true,
             surface: policy.clone(),
         }),
         software: policy,
-        upscaler: alchemii_gui::display::Upscaler::MetalFx {
-            available: alchemii_metal::metalfx::supported(&gfx.device()),
+        upscaler: rewiind_gui::display::Upscaler::MetalFx {
+            available: rewiind_metal::metalfx::supported(&gfx.device()),
         },
     }
 }
 
 #[cfg(feature = "window-shell")]
-pub(super) fn probe_display() -> Result<alchemii_gui::display::Capabilities, String> {
+pub(super) fn probe_display() -> Result<rewiind_gui::display::Capabilities, String> {
     back_end_refused()?;
     let mut capabilities = probe_back_end().map_err(back_end_error)?;
     // Only the GPU renderer refused: the software renderer still shows through the back end.
@@ -227,14 +227,14 @@ pub(super) fn probe_display() -> Result<alchemii_gui::display::Capabilities, Str
 }
 
 #[cfg(feature = "window-shell")]
-fn probe_back_end() -> Result<alchemii_gui::display::Capabilities, String> {
+fn probe_back_end() -> Result<rewiind_gui::display::Capabilities, String> {
     if vulkan_desktop() {
         return super::vulkan::probe();
     }
     #[cfg(target_os = "macos")]
     {
-        let device = alchemii_metal::Device::new().ok_or("no Metal device")?;
-        let gfx = alchemii_metal::Metal::new(device, alchemii_metal::Options::new(1, 1))
+        let device = rewiind_metal::Device::new().ok_or("no Metal device")?;
+        let gfx = rewiind_metal::Metal::new(device, rewiind_metal::Options::new(1, 1))
             .map_err(|error| error.to_string())?;
         Ok(metal_capabilities(&gfx))
     }
@@ -245,24 +245,24 @@ fn probe_back_end() -> Result<alchemii_gui::display::Capabilities, String> {
 #[cfg(feature = "window-shell")]
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct WindowOptions {
-    pub image: alchemii_gpu::WindowImage,
+    pub image: rewiind_gpu::WindowImage,
     pub timing: super::presentation::Options,
     pub aspect: super::DisplayWidescreen,
-    pub filter: alchemii_render::display::Options,
+    pub filter: rewiind_render::display::Options,
 }
 
 #[cfg(feature = "window-shell")]
 impl WindowOptions {
     pub fn from_args(args: &Arguments) -> Self {
         Self {
-            image: alchemii_gpu::WindowImage {
+            image: rewiind_gpu::WindowImage {
                 scale: args.scale.unwrap_or(1),
                 anisotropy: args.anisotropy.unwrap_or(1),
                 msaa: args.msaa.unwrap_or(1),
                 hud: (args.display_widescreen == super::DisplayWidescreen::Auto).then_some(
                     match args.settings.widescreen_hud {
-                        super::WidescreenHud::Center => alchemii_gpu::WidescreenHud::Center,
-                        super::WidescreenHud::Stretch => alchemii_gpu::WidescreenHud::Stretch,
+                        super::WidescreenHud::Center => rewiind_gpu::WidescreenHud::Center,
+                        super::WidescreenHud::Stretch => rewiind_gpu::WidescreenHud::Stretch,
                     },
                 ),
             },
@@ -294,9 +294,9 @@ enum FirstVisits {
 }
 
 impl FirstVisits {
-    /// `ALCHEMII_FIRST_VISITS=wait|general|always-general` chooses for a measurement.
+    /// `REWIIND_FIRST_VISITS=wait|general|always-general` chooses for a measurement.
     fn of(play: bool) -> Result<Self, String> {
-        const VARIABLE: &str = "ALCHEMII_FIRST_VISITS";
+        const VARIABLE: &str = "REWIIND_FIRST_VISITS";
         match std::env::var(VARIABLE).as_deref() {
             Err(_) if play => Ok(Self::General),
             Err(_) | Ok("wait") => Ok(Self::Wait),
@@ -307,7 +307,7 @@ impl FirstVisits {
     }
 }
 
-fn instrument<B: alchemii_gfx::Backend>(renderer: &mut Renderer<B>) {
+fn instrument<B: rewiind_gfx::Backend>(renderer: &mut Renderer<B>) {
     let start = Instant::now();
     renderer.set_clock(move || start.elapsed());
     renderer.set_diagnostic(|line| eprintln!("{line}"));
@@ -337,7 +337,7 @@ pub struct ReadStatistics {
 }
 
 impl ReadStatistics {
-    fn publish_draws(&self, layouts: alchemii_gx::LayoutCacheStatistics, scratch: &DirectScratch) {
+    fn publish_draws(&self, layouts: rewiind_gx::LayoutCacheStatistics, scratch: &DirectScratch) {
         self.layout_hits.store(layouts.hits, Ordering::Relaxed);
         self.layout_misses.store(layouts.misses, Ordering::Relaxed);
         self.scratch_draws.store(scratch.draws, Ordering::Relaxed);
@@ -345,7 +345,7 @@ impl ReadStatistics {
         self.applied_deltas
             .store(scratch.applied_deltas, Ordering::Relaxed);
         self.worker_bank_copies.store(
-            alchemii_gx::BankStatistics::current().copies,
+            rewiind_gx::BankStatistics::current().copies,
             Ordering::Relaxed,
         );
     }
@@ -389,7 +389,7 @@ impl ReadStatistics {
 pub struct FieldStatistics {
     /// Fields the worker finished.
     pub fields: u64,
-    pub renderer: alchemii_gpu::Statistics,
+    pub renderer: rewiind_gpu::Statistics,
 }
 
 impl FieldStatistics {
@@ -797,7 +797,7 @@ impl DirectDraw {
         &self,
         state: State,
         resources: &[DrawResources],
-        vertices: Vec<alchemii_gx::Vertex>,
+        vertices: Vec<rewiind_gx::Vertex>,
     ) -> Draw {
         let resources = &resources[self.resources];
         Draw {
@@ -1375,12 +1375,12 @@ trait PendingRead: Send {
 }
 
 #[cfg(feature = "window-shell")]
-impl<B: alchemii_gfx::Backend> PendingRead for alchemii_gpu::DisplayRead<B>
+impl<B: rewiind_gfx::Backend> PendingRead for rewiind_gpu::DisplayRead<B>
 where
-    alchemii_gpu::DisplayRead<B>: Send,
+    rewiind_gpu::DisplayRead<B>: Send,
 {
     fn completed(&self) -> Option<Result<Vec<u8>, String>> {
-        alchemii_gpu::DisplayRead::completed(self)
+        rewiind_gpu::DisplayRead::completed(self)
     }
 }
 
@@ -1410,12 +1410,12 @@ impl Observer {
         }
     }
 
-    fn presented<B: alchemii_gfx::Backend>(
+    fn presented<B: rewiind_gfx::Backend>(
         &mut self,
         cycle: u64,
-        picture: &alchemii_gpu::DisplayPicture<B>,
+        picture: &rewiind_gpu::DisplayPicture<B>,
     ) where
-        alchemii_gpu::DisplayRead<B>: Send,
+        rewiind_gpu::DisplayRead<B>: Send,
     {
         // Between attempts this flag is all a presented picture costs.
         if !self.observing.load(Ordering::Relaxed) {
@@ -1456,9 +1456,9 @@ impl Observer {
     }
 }
 
-/// `ALCHEMII_PICTURE_SIZE=<n>`: logs the n-th presented picture's size as the renderer made
+/// `REWIIND_PICTURE_SIZE=<n>`: logs the n-th presented picture's size as the renderer made
 /// it, at the rendering scale and before the window's filter fits it to the window (the
-/// upscaling gate, docs/rune-gui-rust.md). Counted like `ALCHEMII_METAL_CAPTURE`, whose capture
+/// upscaling gate, docs/rune-gui-rust.md). Counted like `REWIIND_METAL_CAPTURE`, whose capture
 /// of the same present shows what the window drew from it.
 #[cfg(feature = "window-shell")]
 struct PictureSize {
@@ -1469,11 +1469,11 @@ struct PictureSize {
 #[cfg(feature = "window-shell")]
 impl PictureSize {
     fn requested() -> Option<Self> {
-        let at = std::env::var("ALCHEMII_PICTURE_SIZE").ok()?.parse().ok()?;
+        let at = std::env::var("REWIIND_PICTURE_SIZE").ok()?.parse().ok()?;
         Some(Self { at, shown: 0 })
     }
 
-    fn shown<B: alchemii_gfx::Backend>(&mut self, picture: &alchemii_gpu::DisplayPicture<B>) {
+    fn shown<B: rewiind_gfx::Backend>(&mut self, picture: &rewiind_gpu::DisplayPicture<B>) {
         self.shown += 1;
         if self.shown == self.at {
             let [width, height] = picture.size();
@@ -1485,7 +1485,7 @@ impl PictureSize {
 /// A window surface the presenter thread draws fields into.
 #[cfg(feature = "window-shell")]
 pub(super) trait WindowSurface: Send + 'static {
-    type Gfx: alchemii_gfx::Backend + Send;
+    type Gfx: rewiind_gfx::Backend + Send;
 
     /// Draws the next frame with `blit`, which records the picture into the target and
     /// submits it (the interface texture argument is always `None`: menus are Rune's). False when
@@ -1494,10 +1494,10 @@ pub(super) trait WindowSurface: Send + 'static {
         &mut self,
         gfx: &Self::Gfx,
         blit: impl FnOnce(
-            alchemii_gfx::Texture,
-            alchemii_gfx::Format,
+            rewiind_gfx::Texture,
+            rewiind_gfx::Format,
             [u32; 2],
-            Option<alchemii_gfx::Texture>,
+            Option<rewiind_gfx::Texture>,
         ),
     ) -> Result<bool, String>;
 
@@ -1527,9 +1527,9 @@ pub(super) trait WindowSurface: Send + 'static {
 /// the picture into the next drawable (the game-only window, which has no menus).
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 pub(super) struct MetalSurface {
-    layer: alchemii_metal::presenter::Layer,
+    layer: rewiind_metal::presenter::Layer,
     size: [u32; 2],
-    /// `ALCHEMII_METAL_CAPTURE=<file.png>@<n>`: the n-th presentation's drawable, read back.
+    /// `REWIIND_METAL_CAPTURE=<file.png>@<n>`: the n-th presentation's drawable, read back.
     capture: Option<(std::path::PathBuf, u64)>,
     shown: u64,
 }
@@ -1537,12 +1537,12 @@ pub(super) struct MetalSurface {
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 impl MetalSurface {
     pub(super) fn new(
-        _: &alchemii_metal::Metal,
-        layer: alchemii_metal::presenter::Layer,
+        _: &rewiind_metal::Metal,
+        layer: rewiind_metal::presenter::Layer,
         size: [u32; 2],
     ) -> Self {
         layer.resize(size[0], size[1]);
-        let capture = std::env::var("ALCHEMII_METAL_CAPTURE")
+        let capture = std::env::var("REWIIND_METAL_CAPTURE")
             .ok()
             .and_then(|value| {
                 let (path, at) = value.rsplit_once('@')?;
@@ -1562,16 +1562,16 @@ impl MetalSurface {
 
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 impl WindowSurface for MetalSurface {
-    type Gfx = alchemii_metal::Metal;
+    type Gfx = rewiind_metal::Metal;
 
     fn show(
         &mut self,
-        gfx: &alchemii_metal::Metal,
+        gfx: &rewiind_metal::Metal,
         blit: impl FnOnce(
-            alchemii_gfx::Texture,
-            alchemii_gfx::Format,
+            rewiind_gfx::Texture,
+            rewiind_gfx::Format,
             [u32; 2],
-            Option<alchemii_gfx::Texture>,
+            Option<rewiind_gfx::Texture>,
         ),
     ) -> Result<bool, String> {
         let [width, height] = self.size;
@@ -1579,7 +1579,7 @@ impl WindowSurface for MetalSurface {
             return Ok(false);
         }
         gfx.set_canvas(width, height);
-        let target = alchemii_gfx::Backend::acquire_surface(gfx);
+        let target = rewiind_gfx::Backend::acquire_surface(gfx);
         self.shown += 1;
         let capture = self
             .capture
@@ -1589,15 +1589,15 @@ impl WindowSurface for MetalSurface {
         if capture.is_some() {
             gfx.capture_next_present();
         }
-        blit(target, alchemii_gfx::Format::Bgra8, self.size, None);
+        blit(target, rewiind_gfx::Format::Bgra8, self.size, None);
         if let Some(path) = capture {
             capture_drawable(gfx, target, self.size, &path)?;
         }
-        alchemii_gfx::Backend::release_surface(gfx, target);
+        rewiind_gfx::Backend::release_surface(gfx, target);
         Ok(true)
     }
 
-    fn resize(&mut self, _: &alchemii_metal::Metal, size: [u32; 2]) {
+    fn resize(&mut self, _: &rewiind_metal::Metal, size: [u32; 2]) {
         if self.size != size {
             self.size = size;
             if size[0] != 0 && size[1] != 0 {
@@ -1606,7 +1606,7 @@ impl WindowSurface for MetalSurface {
         }
     }
 
-    fn policy(&mut self, _: &alchemii_metal::Metal, options: super::presentation::Options) {
+    fn policy(&mut self, _: &rewiind_metal::Metal, options: super::presentation::Options) {
         self.layer.set_vsync(options.vsync_on());
     }
 }
@@ -1615,8 +1615,8 @@ impl WindowSurface for MetalSurface {
 /// drawable size) as a PNG.
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 fn capture_drawable(
-    gfx: &alchemii_metal::Metal,
-    target: alchemii_gfx::Texture,
+    gfx: &rewiind_metal::Metal,
+    target: rewiind_gfx::Texture,
     [width, height]: [u32; 2],
     path: &Path,
 ) -> Result<(), String> {
@@ -1647,7 +1647,7 @@ fn capture_drawable(
 pub(super) struct ExportSurface {
     link: Arc<super::host::HostLink>,
     size: [u32; 2],
-    /// `ALCHEMII_METAL_CAPTURE=<file.png>@<n>`, as for the layer.
+    /// `REWIIND_METAL_CAPTURE=<file.png>@<n>`, as for the layer.
     capture: Option<(std::path::PathBuf, u64)>,
     shown: u64,
 }
@@ -1656,13 +1656,13 @@ pub(super) struct ExportSurface {
 pub(super) fn metal_for_host(
     link: Arc<super::host::HostLink>,
     size: [u32; 2],
-) -> Result<(alchemii_metal::Metal, ExportSurface), String> {
+) -> Result<(rewiind_metal::Metal, ExportSurface), String> {
     back_end_refused()?;
-    let device = alchemii_metal::Device::new().ok_or_else(|| back_end_error("no Metal device"))?;
-    let mut options = alchemii_metal::Options::new(size[0].max(1), size[1].max(1));
+    let device = rewiind_metal::Device::new().ok_or_else(|| back_end_error("no Metal device"))?;
+    let mut options = rewiind_metal::Options::new(size[0].max(1), size[1].max(1));
     options.export = Some(Arc::new(LinkSink(link.clone())));
-    let gfx = alchemii_metal::Metal::new(device, options).map_err(back_end_error)?;
-    let capture = std::env::var("ALCHEMII_METAL_CAPTURE")
+    let gfx = rewiind_metal::Metal::new(device, options).map_err(back_end_error)?;
+    let capture = std::env::var("REWIIND_METAL_CAPTURE")
         .ok()
         .and_then(|value| {
             let (path, at) = value.rsplit_once('@')?;
@@ -1681,7 +1681,7 @@ pub(super) fn metal_for_host(
 
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
 impl WindowSurface for ExportSurface {
-    type Gfx = alchemii_metal::Metal;
+    type Gfx = rewiind_metal::Metal;
 
     fn shown(&self, picture: [usize; 2], bounds: [f32; 4]) {
         self.link.set_shown(picture, bounds);
@@ -1689,12 +1689,12 @@ impl WindowSurface for ExportSurface {
 
     fn show(
         &mut self,
-        gfx: &alchemii_metal::Metal,
+        gfx: &rewiind_metal::Metal,
         blit: impl FnOnce(
-            alchemii_gfx::Texture,
-            alchemii_gfx::Format,
+            rewiind_gfx::Texture,
+            rewiind_gfx::Format,
             [u32; 2],
-            Option<alchemii_gfx::Texture>,
+            Option<rewiind_gfx::Texture>,
         ),
     ) -> Result<bool, String> {
         let [width, height] = self.size;
@@ -1702,7 +1702,7 @@ impl WindowSurface for ExportSurface {
             return Ok(false);
         }
         gfx.set_canvas(width, height);
-        let target = alchemii_gfx::Backend::acquire_surface(gfx);
+        let target = rewiind_gfx::Backend::acquire_surface(gfx);
         self.shown += 1;
         let capture = self
             .capture
@@ -1712,19 +1712,19 @@ impl WindowSurface for ExportSurface {
         if capture.is_some() {
             gfx.capture_next_present();
         }
-        blit(target, alchemii_gfx::Format::Bgra8, self.size, None);
+        blit(target, rewiind_gfx::Format::Bgra8, self.size, None);
         if let Some(path) = capture {
             capture_drawable(gfx, target, self.size, &path)?;
         }
-        alchemii_gfx::Backend::release_surface(gfx, target);
+        rewiind_gfx::Backend::release_surface(gfx, target);
         Ok(true)
     }
 
-    fn resize(&mut self, _: &alchemii_metal::Metal, size: [u32; 2]) {
+    fn resize(&mut self, _: &rewiind_metal::Metal, size: [u32; 2]) {
         self.size = size;
     }
 
-    fn policy(&mut self, _: &alchemii_metal::Metal, _: super::presentation::Options) {}
+    fn policy(&mut self, _: &rewiind_metal::Metal, _: super::presentation::Options) {}
 }
 
 /// The Rune shell's target on Vulkan (docs/rune-gui-rust.md, "Frames", byte path): the
@@ -1736,7 +1736,7 @@ pub(super) struct ByteSurface {
     link: Arc<super::host::HostLink>,
     size: [u32; 2],
     /// The read slots, all made for `slot_size`.
-    slots: Vec<alchemii_gfx::ReadSlot>,
+    slots: Vec<rewiind_gfx::ReadSlot>,
     slot_size: [u32; 2],
     /// Copies in flight, oldest first: slot index, size and pitch.
     pending: std::collections::VecDeque<(usize, [u32; 2], u32)>,
@@ -1818,8 +1818,8 @@ impl ByteSurface {
     }
 
     /// Hands the newest finished copy to the shell and frees older finished ones.
-    fn deliver(&mut self, gfx: &alchemii_vulkan::Vulkan) {
-        use alchemii_gfx::{Backend, ReadState};
+    fn deliver(&mut self, gfx: &rewiind_vulkan::Vulkan) {
+        use rewiind_gfx::{Backend, ReadState};
         gfx.poll(false);
         let mut newest = None;
         while let Some(&(index, size, pitch)) = self.pending.front() {
@@ -1845,7 +1845,7 @@ impl ByteSurface {
 
 #[cfg(feature = "window-shell")]
 impl WindowSurface for ByteSurface {
-    type Gfx = alchemii_vulkan::Vulkan;
+    type Gfx = rewiind_vulkan::Vulkan;
 
     fn shown(&self, picture: [usize; 2], bounds: [f32; 4]) {
         self.link.set_shown(picture, bounds);
@@ -1861,15 +1861,15 @@ impl WindowSurface for ByteSurface {
 
     fn show(
         &mut self,
-        gfx: &alchemii_vulkan::Vulkan,
+        gfx: &rewiind_vulkan::Vulkan,
         blit: impl FnOnce(
-            alchemii_gfx::Texture,
-            alchemii_gfx::Format,
+            rewiind_gfx::Texture,
+            rewiind_gfx::Format,
             [u32; 2],
-            Option<alchemii_gfx::Texture>,
+            Option<rewiind_gfx::Texture>,
         ),
     ) -> Result<bool, String> {
-        use alchemii_gfx::Backend;
+        use rewiind_gfx::Backend;
         let size = self.drawn_size();
         let [width, height] = size;
         if width == 0 || height == 0 {
@@ -1899,13 +1899,13 @@ impl WindowSurface for ByteSurface {
         };
         gfx.configure_surface(width, height);
         let target = gfx.acquire_surface();
-        blit(target, alchemii_gfx::Format::Bgra8, size, None);
-        let mut list = alchemii_gfx::List::new();
-        list.read(alchemii_gfx::Read {
+        blit(target, rewiind_gfx::Format::Bgra8, size, None);
+        let mut list = rewiind_gfx::List::new();
+        list.read(rewiind_gfx::Read {
             texture: target,
             mip: 0,
-            aspect: alchemii_gfx::Aspect::All,
-            rect: alchemii_gfx::Rect::sized(width, height),
+            aspect: rewiind_gfx::Aspect::All,
+            rect: rewiind_gfx::Rect::sized(width, height),
             slot: self.slots[index],
             offset: 0,
             bytes_per_row: pitch,
@@ -1916,16 +1916,16 @@ impl WindowSurface for ByteSurface {
         Ok(true)
     }
 
-    fn resize(&mut self, _: &alchemii_vulkan::Vulkan, size: [u32; 2]) {
+    fn resize(&mut self, _: &rewiind_vulkan::Vulkan, size: [u32; 2]) {
         self.size = size;
     }
 
-    fn flush_preview(&mut self, gfx: &alchemii_vulkan::Vulkan) {
-        alchemii_gfx::Backend::poll(gfx, true);
+    fn flush_preview(&mut self, gfx: &rewiind_vulkan::Vulkan) {
+        rewiind_gfx::Backend::poll(gfx, true);
         self.deliver(gfx);
     }
 
-    fn policy(&mut self, _: &alchemii_vulkan::Vulkan, _: super::presentation::Options) {}
+    fn policy(&mut self, _: &rewiind_vulkan::Vulkan, _: super::presentation::Options) {}
 }
 
 /// Hands the executor's exported frames to the shell's sink.
@@ -1933,8 +1933,8 @@ impl WindowSurface for ByteSurface {
 struct LinkSink(Arc<super::host::HostLink>);
 
 #[cfg(all(feature = "window-shell", target_os = "macos"))]
-impl alchemii_metal::export::Sink for LinkSink {
-    fn frame(&self, frame: alchemii_metal::export::ExportedFrame) {
+impl rewiind_metal::export::Sink for LinkSink {
+    fn frame(&self, frame: rewiind_metal::export::ExportedFrame) {
         if self.0.pictures.wanted() {
             self.0.keep_picture([frame.width, frame.height], || {
                 frame.wait();
@@ -1956,18 +1956,18 @@ struct Display<S: WindowSurface> {
 }
 
 #[cfg(feature = "window-shell")]
-struct WindowPicture<B: alchemii_gfx::Backend> {
-    image: alchemii_gpu::DisplayPicture<B>,
+struct WindowPicture<B: rewiind_gfx::Backend> {
+    image: rewiind_gpu::DisplayPicture<B>,
     wide: bool,
-    reference: Option<alchemii_gpu::DisplayPicture<B>>,
+    reference: Option<rewiind_gpu::DisplayPicture<B>>,
     anamorphic: bool,
 }
 
 #[cfg(feature = "window-shell")]
-impl<B: alchemii_gfx::Backend> WindowPicture<B> {
+impl<B: rewiind_gfx::Backend> WindowPicture<B> {
     /// The picture the pointer calibration sees: at guest size, since an enhanced one can be
     /// too large for it, unless the shown picture covers more than the guest's.
-    fn observed(&self) -> &alchemii_gpu::DisplayPicture<B> {
+    fn observed(&self) -> &rewiind_gpu::DisplayPicture<B> {
         let widened = self.wide && !self.anamorphic;
         self.reference
             .as_ref()
@@ -1977,7 +1977,7 @@ impl<B: alchemii_gfx::Backend> WindowPicture<B> {
 }
 
 #[cfg(feature = "window-shell")]
-impl<B: alchemii_gfx::Backend> Clone for WindowPicture<B> {
+impl<B: rewiind_gfx::Backend> Clone for WindowPicture<B> {
     fn clone(&self) -> Self {
         Self {
             image: self.image.clone(),
@@ -1989,7 +1989,7 @@ impl<B: alchemii_gfx::Backend> Clone for WindowPicture<B> {
 }
 
 #[cfg(feature = "window-shell")]
-enum WindowWork<B: alchemii_gfx::Backend> {
+enum WindowWork<B: rewiind_gfx::Backend> {
     Field(FieldTime, WindowPicture<B>),
     Resize([u32; 2]),
     Reanchor,
@@ -2004,29 +2004,29 @@ type StartPresenter<B> = Box<dyn FnOnce(B) -> Result<PresenterThread<B>, String>
 
 /// Surface acquisition can block independently of guest rendering and readbacks.
 #[cfg(feature = "window-shell")]
-struct PresenterThread<B: alchemii_gfx::Backend> {
+struct PresenterThread<B: rewiind_gfx::Backend> {
     input: mpsc::Sender<WindowWork<B>>,
     thread: JoinHandle<Result<(), String>>,
 }
 
 #[cfg(feature = "window-shell")]
-impl<B: alchemii_gfx::Backend + Send> PresenterThread<B>
+impl<B: rewiind_gfx::Backend + Send> PresenterThread<B>
 where
-    alchemii_gpu::DisplayPicture<B>: Send,
-    alchemii_gpu::DisplayRead<B>: Send,
+    rewiind_gpu::DisplayPicture<B>: Send,
+    rewiind_gpu::DisplayRead<B>: Send,
 {
     fn start<S: WindowSurface<Gfx = B>>(
         mut display: Display<S>,
         mut pacing: Pacer<(WindowPicture<B>, u64)>,
         gfx: B,
-        mut filter: alchemii_render::display::Options,
+        mut filter: rewiind_render::display::Options,
     ) -> Result<Self, String> {
         let core_hz = display.core_hz;
         let (input, work) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("alchemii presentation".into())
+            .name("rewiind presentation".into())
             .spawn(move || {
-                let mut presenter = alchemii_gpu::Presenter::new(&gfx);
+                let mut presenter = rewiind_gpu::Presenter::new(&gfx);
                 presenter.set_filter(filter);
                 let mut picture_size = PictureSize::requested();
                 let mut last: Option<WindowPicture<B>> = None;
@@ -2089,7 +2089,7 @@ where
                         // window-size blit, readback and upload to Rune.
                         pacing.reset();
                         deadline = None;
-                        alchemii_gpu::retire_dropped_textures();
+                        rewiind_gpu::retire_dropped_textures();
                         continue;
                     }
                     let mut show = |shown: &WindowPicture<B>, cycle: Option<u64>| {
@@ -2129,7 +2129,7 @@ where
                             observer.presented(cycle, shown.observed());
                         }
                         // Pictures last held here retire on this thread.
-                        alchemii_gpu::retire_dropped_textures();
+                        rewiind_gpu::retire_dropped_textures();
                         Ok::<_, String>(presented)
                     };
                     let mut submitted = false;
@@ -2156,7 +2156,7 @@ where
 }
 
 #[cfg(feature = "window-shell")]
-impl<B: alchemii_gfx::Backend> PresenterThread<B> {
+impl<B: rewiind_gfx::Backend> PresenterThread<B> {
     fn send(&self, work: WindowWork<B>) -> Result<(), String> {
         self.input
             .send(work)
@@ -2190,7 +2190,7 @@ pub struct Worker {
     pub statistics: Arc<ReadStatistics>,
 }
 
-fn texture_paths(args: &Arguments) -> Result<Option<alchemii_gpu::texture_packs::Paths>, String> {
+fn texture_paths(args: &Arguments) -> Result<Option<rewiind_gpu::texture_packs::Paths>, String> {
     let pack = args.settings.texture_pack.as_deref();
     if pack.is_none() && !args.settings.texture_dump {
         return Ok(None);
@@ -2228,7 +2228,7 @@ fn texture_paths(args: &Arguments) -> Result<Option<alchemii_gpu::texture_packs:
     if pack.is_none() && !args.settings.texture_dump {
         return Ok(None);
     }
-    Ok(Some(alchemii_gpu::texture_packs::Paths {
+    Ok(Some(rewiind_gpu::texture_packs::Paths {
         pack,
         dumps: args
             .settings
@@ -2244,7 +2244,7 @@ impl Worker {
         match native_gfx()? {
             #[cfg(target_os = "macos")]
             NativeGfx::Metal(gfx) => {
-                let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+                let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
                 Self::start(
                     gfx,
                     max_texture_size,
@@ -2256,7 +2256,7 @@ impl Worker {
                 )
             }
             NativeGfx::Vulkan(gfx) => {
-                let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+                let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
                 Self::start(
                     gfx,
                     max_texture_size,
@@ -2271,7 +2271,7 @@ impl Worker {
     }
 
     /// The window's renderer: the project's Metal executor on macOS (Vulkan through MoltenVK
-    /// with `ALCHEMII_DESKTOP_GFX=vulkan`), the Vulkan executor elsewhere. An error means the
+    /// with `REWIIND_DESKTOP_GFX=vulkan`), the Vulkan executor elsewhere. An error means the
     /// back end could not start; the window then shows the software renderer.
     #[cfg(feature = "window-shell")]
     pub(super) fn window(
@@ -2293,7 +2293,7 @@ impl Worker {
     }
 
     /// The renderer for a shell that owns the window (docs/rune-gui-rust.md): Metal drawing
-    /// into exported IOSurfaces on macOS; Vulkan elsewhere (or with `ALCHEMII_DESKTOP_GFX=vulkan`),
+    /// into exported IOSurfaces on macOS; Vulkan elsewhere (or with `REWIIND_DESKTOP_GFX=vulkan`),
     /// its pictures read back and handed to the shell as bytes.
     #[cfg(feature = "window-shell")]
     pub(super) fn hosted(
@@ -2308,7 +2308,7 @@ impl Worker {
         #[cfg(target_os = "macos")]
         if !vulkan_desktop() {
             let (gfx, surface) = metal_for_host(link, size)?;
-            let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+            let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
             let display = Display {
                 surface,
                 core_hz,
@@ -2331,7 +2331,7 @@ impl Worker {
         }
         back_end_refused()?;
         let gfx = super::vulkan::open(None)?;
-        let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+        let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
         let display = Display {
             surface: ByteSurface::new(link, size),
             core_hz,
@@ -2365,7 +2365,7 @@ impl Worker {
     ) -> Result<Self, String> {
         let mut surface = super::vulkan::vulkan_for_window(&window, size)?;
         let gfx = surface.vulkan().clone();
-        let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+        let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
         surface.policy(&gfx, args.presentation);
         let display = Display {
             surface,
@@ -2399,7 +2399,7 @@ impl Worker {
         observer: Option<Observer>,
     ) -> Result<Self, String> {
         let (gfx, layer) = metal_for_window(&window, size)?;
-        let max_texture_size = alchemii_gfx::Backend::caps(&gfx).max_texture_size;
+        let max_texture_size = rewiind_gfx::Backend::caps(&gfx).max_texture_size;
         let mut surface = MetalSurface::new(&gfx, layer, size);
         surface.policy(&gfx, args.presentation);
         let display = Display {
@@ -2425,7 +2425,7 @@ impl Worker {
     }
 
     /// `metal` keeps the field policies measured on Metal.
-    fn start<B: alchemii_gfx::Backend + Send>(
+    fn start<B: rewiind_gfx::Backend + Send>(
         gfx: B,
         max_texture_size: u32,
         metal: bool,
@@ -2434,8 +2434,8 @@ impl Worker {
         #[cfg(feature = "window-shell")] presenter: Option<StartPresenter<B>>,
     ) -> Result<Self, String>
     where
-        alchemii_gpu::DisplayPicture<B>: Send,
-        alchemii_gpu::DisplayRead<B>: Send,
+        rewiind_gpu::DisplayPicture<B>: Send,
+        rewiind_gpu::DisplayRead<B>: Send,
     {
         let mut writer = args.record.as_deref().map(recording::open).transpose()?;
         let (input, work) = mpsc::sync_channel(128);
@@ -2478,10 +2478,10 @@ impl Worker {
             .settings
             .widescreen_hud
         {
-            super::WidescreenHud::Center => alchemii_gpu::WidescreenHud::Center,
-            super::WidescreenHud::Stretch => alchemii_gpu::WidescreenHud::Stretch,
+            super::WidescreenHud::Center => rewiind_gpu::WidescreenHud::Center,
+            super::WidescreenHud::Stretch => rewiind_gpu::WidescreenHud::Stretch,
         });
-        let presentation = alchemii_gpu::PresentationOptions {
+        let presentation = rewiind_gpu::PresentationOptions {
             anisotropy: args.anisotropy.unwrap_or(1),
             msaa: args.msaa.unwrap_or(1),
             ..Default::default()
@@ -2495,7 +2495,7 @@ impl Worker {
         let texture_keys = texture_paths.is_some();
         let (initialize, initialized) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
-            .name("alchemii graphics".into())
+            .name("rewiind graphics".into())
             .spawn(move || {
                 worker_statistics
                     .worker_thread
@@ -2550,13 +2550,13 @@ impl Worker {
                 }
                 let _ = initialize.send(Ok(()));
                 #[cfg(feature = "window-shell")]
-                let mut previous: Option<(alchemii_gpu::Picture<B>, bool, bool)> = None;
+                let mut previous: Option<(rewiind_gpu::Picture<B>, bool, bool)> = None;
                 #[cfg(feature = "window-shell")]
-                let mut prepared: Option<(WindowOptions, Option<alchemii_gpu::PreparedImage<B>>)> = None;
+                let mut prepared: Option<(WindowOptions, Option<rewiind_gpu::PreparedImage<B>>)> = None;
                 #[cfg(feature = "window-shell")]
                 let mut commit_display = false;
                 let mut dirty = DirtyField::default();
-                let mut layout_cache = alchemii_gx::DirectLayoutCache::default();
+                let mut layout_cache = rewiind_gx::DirectLayoutCache::default();
                 let mut fields = 0;
                 let mut scratch = DirectScratch::default();
                 let mut field_trace = field_timing::FieldTrace::from_environment();
@@ -2616,7 +2616,7 @@ impl Worker {
                                                 }
                                             }
                                             for (count, bytes) in
-                                                alchemii_gx::split_run(counts, bytes)
+                                                rewiind_gx::split_run(counts, bytes)
                                             {
                                                 decode(draw, count, bytes);
                                                 // A recording keeps the draw, so it gets its own.
@@ -3074,7 +3074,7 @@ pub fn replay_with_presentation(
     }
 }
 
-fn replay_on<B: alchemii_gfx::Backend>(
+fn replay_on<B: rewiind_gfx::Backend>(
     gfx: B,
     api: &str,
     mut stream: Reader<BufReader<File>>,
@@ -3096,7 +3096,7 @@ fn replay_on<B: alchemii_gfx::Backend>(
     if api != "Metal" {
         gpu.share_gradient_vertices();
     }
-    let presentation = alchemii_gpu::PresentationOptions {
+    let presentation = rewiind_gpu::PresentationOptions {
         anisotropy,
         msaa,
         ..Default::default()
@@ -3106,14 +3106,14 @@ fn replay_on<B: alchemii_gfx::Backend>(
     }
     let mut frame_start = Instant::now();
     let mut times = Vec::new();
-    let mut warmup = alchemii_gpu::Statistics::default();
+    let mut warmup = rewiind_gpu::Statistics::default();
     let mut warmup_window = 0;
     let mut image_bytes = 0;
     let mut enhanced_fields = 0;
     while let Some(command) = stream.read().map_err(|e| e.to_string())? {
         if let Some(picture) = gpu.push(command) {
             let backend = gpu.backend();
-            backend.wait(backend.submit(&alchemii_gfx::List::new()));
+            backend.wait(backend.submit(&rewiind_gfx::List::new()));
             if picture.frame.time >= from_cycle {
                 times.push(frame_start.elapsed());
                 image_bytes = image_bytes.max(gpu.presentation_statistics().image_bytes);
@@ -3127,7 +3127,7 @@ fn replay_on<B: alchemii_gfx::Backend>(
     }
     gpu.flush();
     let backend = gpu.backend();
-    backend.wait(backend.submit(&alchemii_gfx::List::new()));
+    backend.wait(backend.submit(&rewiind_gfx::List::new()));
     let mut stats = gpu.statistics();
     stats.draws -= warmup.draws;
     stats.shaders -= warmup.shaders;
@@ -3152,7 +3152,7 @@ fn replay_on<B: alchemii_gfx::Backend>(
     Ok(())
 }
 
-fn report(times: &[Duration], stats: alchemii_gpu::Statistics) {
+fn report(times: &[Duration], stats: rewiind_gpu::Statistics) {
     for (i, time) in times.iter().enumerate() {
         println!("frame {} {:.3} ms", i + 1, time.as_secs_f64() * 1e3);
     }
@@ -3178,8 +3178,8 @@ fn report(times: &[Duration], stats: alchemii_gpu::Statistics) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_gx::Decoder;
-    use alchemii_render::{Clear, Copy as EfbCopy, Present, Rect};
+    use rewiind_gx::Decoder;
+    use rewiind_render::{Clear, Copy as EfbCopy, Present, Rect};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const DEPTH_ADDRESS: u32 = 1 << 22;
@@ -3192,7 +3192,7 @@ mod tests {
     #[test]
     fn texture_storage_paths_use_run_game_code_and_exact_pack_name() {
         let root =
-            std::env::temp_dir().join(format!("alchemii-texture-paths-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-texture-paths-{}", std::process::id()));
         let pack = root.join("texture-packs/Fixture/v1");
         std::fs::create_dir_all(&pack).unwrap();
         let mut args = Arguments {
@@ -3256,16 +3256,16 @@ mod tests {
     }
 
     struct Quiet;
-    impl alchemii_gx::Memory for Quiet {
+    impl rewiind_gx::Memory for Quiet {
         fn read(&self, _: u32, _: &mut [u8]) -> bool {
             false
         }
     }
-    impl alchemii_gx::Sink for Quiet {
-        fn draw(&mut self, _: &State, _: Primitive, _: &[alchemii_gx::Vertex]) {}
+    impl rewiind_gx::Sink for Quiet {
+        fn draw(&mut self, _: &State, _: Primitive, _: &[rewiind_gx::Vertex]) {}
         fn bp_write(&mut self, _: &State, _: u8, _: u32) {}
         fn display_list(&mut self, _: u32, _: u32) {}
-        fn problem(&mut self, _: alchemii_gx::Problem) {}
+        fn problem(&mut self, _: rewiind_gx::Problem) {}
     }
 
     fn bp(out: &mut Vec<u8>, register: u8, value: u32) {
@@ -3558,7 +3558,7 @@ mod tests {
                     );
                     continue;
                 }
-                for (count, bytes) in alchemii_gx::split_run(&counts, &bytes) {
+                for (count, bytes) in rewiind_gx::split_run(&counts, &bytes) {
                     sink.submit_direct_draw(
                         state,
                         Primitive::TriangleStrip,
@@ -3586,7 +3586,7 @@ mod tests {
                     let bytes = &chunk.bytes[run.bytes.clone()];
                     let mut vertices = 0;
                     for (count, bytes) in
-                        alchemii_gx::split_run(&chunk.counts[run.counts.clone()], bytes)
+                        rewiind_gx::split_run(&chunk.counts[run.counts.clone()], bytes)
                     {
                         vertices += count;
                         entries.push(format!(
@@ -3739,7 +3739,7 @@ mod tests {
         let mut sink = worker.sink();
         let pe = [0; 5];
         // Presents a field and returns the renderer's counts as it delivered it.
-        fn field(sink: &mut Queued, worker: &Worker, present: Command) -> alchemii_gpu::Statistics {
+        fn field(sink: &mut Queued, worker: &Worker, present: Command) -> rewiind_gpu::Statistics {
             sink.submit(present);
             assert_eq!(worker.finished_frames(0).unwrap().len(), 1);
             worker.statistics.fields.lock().unwrap().renderer

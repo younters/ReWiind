@@ -5,13 +5,13 @@
 // only (Input.dispatch* and a scripted WebHID Remote, whose reports the pages read as a real
 // one's, and a scripted phone Remote whose pointer clicks the menu), never the OS.
 //
-//   node crates/cli/tests/web/rune-shell-check.mjs <alchemii> <site> <disc image>[|<disc image>] [screenshot dir]
+//   node crates/cli/tests/web/rune-shell-check.mjs <rewiind> <site> <disc image>[|<disc image>] [screenshot dir]
 //
-// With ALCHEMII_SHELL_ADD=1 the server serves no disc: the disc goes in through the home's Add
+// With REWIIND_SHELL_ADD=1 the server serves no disc: the disc goes in through the home's Add
 // a game tile (the page's file picker), is kept in OPFS, and the title starts from there.
 //
 // Run with Node 22+ and a local Chrome. The site must hold the disc's title and the shell
-// bundle (`alchemii build <disc> --target web --play --site <site>`).
+// bundle (`rewiind build <disc> --target web --play --site <site>`).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,11 +25,11 @@ import { POINTER, encodeState, neutralState, toBase64 } from "../../web/phone-li
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
 const [cli, site, disc, shots] = process.argv.slice(2);
-if (!cli || !site || !disc) throw new Error("usage: rune-shell-check.mjs <alchemii> <site> <disc> [screenshot dir]");
+if (!cli || !site || !disc) throw new Error("usage: rune-shell-check.mjs <rewiind> <site> <disc> [screenshot dir]");
 if (shots) mkdirSync(shots, { recursive: true });
-const chromium = process.env.ALCHEMII_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const chromium = process.env.REWIIND_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const width = 1280, height = 800;
-const adding = process.env.ALCHEMII_SHELL_ADD === "1";
+const adding = process.env.REWIIND_SHELL_ADD === "1";
 
 const port = await new Promise(resolve => {
     const probe = createServer().listen(0, "127.0.0.1", () => {
@@ -41,7 +41,7 @@ const discs = disc.split("|");
 const server = spawn(cli, ["serve", site, "--port", String(port), "--phone", "--phone-port", String(port + 1), ...(adding ? [] : discs.flatMap(disc => ["--disc", disc]))],
     { stdio: ["ignore", "ignore", "inherit"] });
 const { profile, close } = startChrome(chromium, [
-    ...(process.env.ALCHEMII_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
+    ...(process.env.REWIIND_CHROME_HEADED === "1" ? [] : ["--headless=new"]),
     "--enable-unsafe-webgpu", "--remote-debugging-port=0", `--window-size=${width},${height}`,
     "--no-first-run", "--disable-background-networking", "--no-proxy-server",
     "--autoplay-policy=no-user-gesture-required",
@@ -114,12 +114,12 @@ async function scriptedPhone(link) {
     const url = new URL(link);
     const [room, secret] = url.hash.slice(1).split(".");
     const joined = await fetch(`${url.origin}/__phone/join`, {
-        method: "POST", headers: { "Alchemii-Phone": "1", "Content-Type": "application/json" },
+        method: "POST", headers: { "ReWiind-Phone": "1", "Content-Type": "application/json" },
         body: JSON.stringify({ room, join: secret, name: "Scripted phone" }),
     });
     assert.ok(joined.ok, `the phone joins (${joined.status})`);
     const { peer, token } = await joined.json();
-    const headers = { "Alchemii-Phone": "1", "Content-Type": "application/json", "Alchemii-Room": room, "Alchemii-Peer": peer, "Alchemii-Token": token };
+    const headers = { "ReWiind-Phone": "1", "Content-Type": "application/json", "ReWiind-Room": room, "ReWiind-Peer": peer, "ReWiind-Token": token };
     const state = { ...neutralState(), flags: POINTER };
     let seq = 0;
     const sendState = () => fetch(`${url.origin}/__phone/send`, {
@@ -189,7 +189,7 @@ try {
     const home = `http://127.0.0.1:${port}/`;
     await send("Page.navigate", { url: home });
     await until(() => evaluate(`document.body?.dataset.shell === "rune" && !!document.querySelector("canvas[data-rune-canvas]")`), "the Rune home");
-    const tiles = await evaluate(`alchemiiShell.tiles()`);
+    const tiles = await evaluate(`rewiindShell.tiles()`);
     assert.ok(tiles.length >= 1, "the home menu lists the site's titles");
     // The page never loads again: this mark stays until the end.
     await evaluate(`window.__mark = "${Math.random()}"`);
@@ -208,9 +208,9 @@ try {
     if (adding) {
         // The page's picker gets the disc.
         await click(...tile(0));
-        await until(() => evaluate(`alchemiiShell.tiles().some(tile => tile.detail.includes("kept in this browser"))`),
+        await until(() => evaluate(`rewiindShell.tiles().some(tile => tile.detail.includes("kept in this browser"))`),
             "the added disc kept in OPFS", 180_000);
-        const where = await evaluate(`JSON.parse(localStorage.getItem("alchemii-added"))[0].where`);
+        const where = await evaluate(`JSON.parse(localStorage.getItem("rewiind-added"))[0].where`);
         assert.equal(where, "opfs");
         console.log("add: the disc went in through Add a game and is kept in OPFS");
     }
@@ -224,12 +224,12 @@ try {
     await shot("2a-ring");
     // A phone Remote points: Rune's hand cursor follows it, and A opens the tile under it,
     // then presses Start on the title's page.
-    const link = await until(() => evaluate("alchemiiShell.state().phone.url"), "the home's phone room", 20_000);
+    const link = await until(() => evaluate("rewiindShell.state().phone.url"), "the home's phone room", 20_000);
     const phone = await scriptedPhone(link);
     try {
         phone.point(...tile(1));
         await until(() => evaluate(`getComputedStyle(document.getElementById("remote-cursor")).display === "block"`), "the hand cursor on the pointer", 10_000)
-            .catch(async error => { throw new Error(`${error.message}\ninputs ${await evaluate("JSON.stringify([document.hasFocus(), alchemiiShell.inputs().remotes, alchemiiShell.state().phone.peers])")}`); });
+            .catch(async error => { throw new Error(`${error.message}\ninputs ${await evaluate("JSON.stringify([document.hasFocus(), rewiindShell.inputs().remotes, rewiindShell.state().phone.peers])")}`); });
         await until(() => evaluate(`document.getElementById("remote-cursor").style.backgroundImage.includes("blob:")`), "Rune's hand image on the cursor", 10_000);
         await shot("2b-pointer");
         await phone.press(A);

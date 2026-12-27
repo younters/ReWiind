@@ -4,8 +4,8 @@
 
 use super::{Config, Disc, FastMode, HardwareConfig, Host, MachineSettings, RuntimeTable, Stop};
 use crate::{Machine, ReadRequest};
-use alchemii_card::Slot;
-use alchemii_wii::{remote::ExtensionKind, storage::Change};
+use rewiind_card::Slot;
+use rewiind_wii::{remote::ExtensionKind, storage::Change};
 use std::collections::VecDeque;
 
 /// What booting a session's machine takes, besides the disc and the host.

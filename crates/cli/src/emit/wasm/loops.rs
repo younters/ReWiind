@@ -213,7 +213,7 @@ mod tests {
                 insns: words
                     .iter()
                     .map(|&word| Instruction {
-                        op: alchemii_ppc::lower(word),
+                        op: rewiind_ppc::lower(word),
                         word,
                     })
                     .collect(),

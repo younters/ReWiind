@@ -209,7 +209,7 @@ fn program(data: &mut [u8], native_play: bool) -> Vec<u32> {
         ..Default::default()
     };
     load_word(&mut asm.code, 4, DATA);
-    load_word(&mut asm.code, 5, alchemii_ppc::HID2_PSE);
+    load_word(&mut asm.code, 5, rewiind_ppc::HID2_PSE);
     asm.push([mtspr(5, 920), d(14, 5, 0, 0), mtspr(5, 912)]); // PSE on, GQR0 float
     load_word(&mut asm.code, 3, 0x8000_0900);
     for (index, word) in HANDLER.into_iter().enumerate() {
@@ -615,7 +615,7 @@ fn program(data: &mut [u8], native_play: bool) -> Vec<u32> {
 }
 
 fn build(root: &Path, disc: &Path, out: &Path, args: &[&str]) {
-    let built = common::alchemii()
+    let built = common::rewiind()
         .arg("build")
         .arg(disc)
         .arg("--out")
@@ -635,7 +635,7 @@ fn build(root: &Path, disc: &Path, out: &Path, args: &[&str]) {
 /// Run a native build until it parks and return its report.
 fn run_native(dir: &Path, disc: &Path) -> serde_json::Value {
     let report = dir.join("report.json");
-    let run = Command::new(dir.join("alchemii-game"))
+    let run = Command::new(dir.join("rewiind-game"))
         .current_dir(dir)
         .arg(disc)
         .args(["--headless", "--max-cycles", "400000", "--report"])

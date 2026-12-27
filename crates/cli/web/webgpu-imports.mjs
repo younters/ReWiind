@@ -485,7 +485,7 @@ export function webgpuImports(gpu, getMemory, getExports) {
     // A throw here is a Rust panic in a settle callback: it fails the run.
     function settle(token, status, value) {
         try {
-            getExports().alchemii_webgpu_settled(token, status, value);
+            getExports().rewiind_webgpu_settled(token, status, value);
         } catch (error) {
             console.error("webgpu settle:", error);
             if (typeof self.graphicsFailure === "function") {

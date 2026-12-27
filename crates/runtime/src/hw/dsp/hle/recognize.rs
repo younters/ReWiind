@@ -3,8 +3,8 @@
 
 use super::AudioProgram;
 mod wii;
-use alchemii_accelerator::{Accelerator, Memory};
-use alchemii_dsp::{Bus, Core, Event, RomRoutine};
+use rewiind_accelerator::{Accelerator, Memory};
+use rewiind_dsp::{Bus, Core, Event, RomRoutine};
 use std::collections::BTreeMap;
 pub(super) use wii::wii_ax;
 

@@ -9,7 +9,7 @@ use std::{
 };
 
 const LIBRARY: &str = "whole";
-pub(super) const LEGACY: &str = "before-restore.alchemii-backup";
+pub(super) const LEGACY: &str = "before-restore.rewiind-backup";
 
 pub struct RecoveryCopy {
     pub path: PathBuf,
@@ -34,9 +34,9 @@ fn copies(root: &Path, id: Option<Id>) -> io::Result<Vec<(u64, RecoveryCopy)>> {
             let item = item?;
             let path = item.path();
             let extension = if id.is_some() {
-                "alchemii-save"
+                "rewiind-save"
             } else {
-                "alchemii-backup"
+                "rewiind-backup"
             };
             if path.extension().is_none_or(|ext| ext != extension) {
                 continue;
@@ -85,9 +85,9 @@ pub(super) fn next(root: &Path, id: Option<Id>) -> io::Result<PathBuf> {
         .checked_add(1)
         .ok_or_else(|| io::Error::other("Backup history is full."))?;
     let suffix = if id.is_some() {
-        "alchemii-save"
+        "rewiind-save"
     } else {
-        "alchemii-backup"
+        "rewiind-backup"
     };
     Ok(dir.join(format!("{number:020}.{suffix}")))
 }

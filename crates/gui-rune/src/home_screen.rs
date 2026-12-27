@@ -10,7 +10,7 @@ use crate::glyph::Glyph;
 use crate::host::{HostCommand, Navigate, PointerAction};
 use crate::panels::{self, Content, Kind, Panel};
 use crate::settings::{self, Host, Settings, Store};
-use alchemii_gui::calibration::CalibrationAction;
+use rewiind_gui::calibration::CalibrationAction;
 use rune::{El, Pixels, Tx};
 
 mod view;
@@ -69,7 +69,7 @@ pub(crate) trait Shell: Host {
         self.command(HostCommand::Menu);
         self.toggle_home();
     }
-    /// This is the Wii Menu as the player's main screen: leaving it goes to Alchemii's own.
+    /// This is the Wii Menu as the player's main screen: leaving it goes to ReWiind's own.
     fn main_screen(&self) -> bool {
         false
     }

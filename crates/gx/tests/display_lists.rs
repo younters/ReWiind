@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Event, Log, Mem, bp};
-use alchemii_gx::{Decoder, Problem};
+use rewiind_gx::{Decoder, Problem};
 
 fn call(address: u32, length: u32) -> [u8; 9] {
     let mut command = [0x40, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -241,7 +241,7 @@ fn cached_list_observes_code_vertex_format_and_live_array_changes() {
 
 #[test]
 fn cached_list_rereads_chunks_after_earlier_commands_write_ram() {
-    use alchemii_gx::{Memory, Primitive, Sink, State, Vertex};
+    use rewiind_gx::{Memory, Primitive, Sink, State, Vertex};
     use std::cell::{Cell, RefCell};
 
     struct SharedMem {
@@ -415,7 +415,7 @@ fn modified_list_records_the_initial_vat_for_newly_used_formats() {
 #[test]
 fn unchanged_lists_draw_the_same_in_runs() {
     use common::cp;
-    use alchemii_gx::{
+    use rewiind_gx::{
         DirectVertices, Memory, Primitive, Sink, State, VertexArrays, VertexMemory, split_run,
     };
 
@@ -445,7 +445,7 @@ fn unchanged_lists_draw_the_same_in_runs() {
         fn borrows_direct_vertices(&self) -> bool {
             true
         }
-        fn draw(&mut self, _: &State, _: Primitive, _: &[alchemii_gx::Vertex]) {
+        fn draw(&mut self, _: &State, _: Primitive, _: &[rewiind_gx::Vertex]) {
             unreachable!("vertices are borrowed")
         }
         fn draw_direct(
@@ -565,7 +565,7 @@ fn unchanged_lists_draw_the_same_in_runs() {
 #[test]
 fn kept_runs_are_drawn_again_until_their_arrays_change() {
     use common::cp;
-    use alchemii_gx::{Memory, Primitive, Sink, State, VertexArrays, VertexMemory};
+    use rewiind_gx::{Memory, Primitive, Sink, State, VertexArrays, VertexMemory};
     use std::cell::RefCell;
 
     /// MEM1, with the address of each write in order.
@@ -615,7 +615,7 @@ fn kept_runs_are_drawn_again_until_their_arrays_change() {
         fn keeps_runs(&self) -> bool {
             true
         }
-        fn draw(&mut self, _: &State, _: Primitive, _: &[alchemii_gx::Vertex]) {
+        fn draw(&mut self, _: &State, _: Primitive, _: &[rewiind_gx::Vertex]) {
             unreachable!("vertices are borrowed")
         }
         fn draw_direct(&mut self, _: &State, _: Primitive, format: u8, count: usize, bytes: &[u8]) {

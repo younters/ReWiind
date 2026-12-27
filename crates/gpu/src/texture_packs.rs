@@ -8,10 +8,10 @@ use std::{
 };
 
 use png::{BitDepth, ColorType, Decoder, Encoder};
-use alchemii_gfx::{Backend, Roles};
-use alchemii_render::{Draw, Image, keyed_levels};
-use alchemii_shader::Key;
-use alchemii_texture::{
+use rewiind_gfx::{Backend, Roles};
+use rewiind_render::{Draw, Image, keyed_levels};
+use rewiind_shader::Key;
+use rewiind_texture::{
     Format, Palette, PaletteFormat, decode, indexed_texels, level_dimensions, level_size,
 };
 use sha2::{Digest, Sha256};
@@ -212,7 +212,7 @@ impl<'a> GuestImage<'a> {
 
     fn key(&self) -> TextureKey {
         let mut hash = Sha256::new();
-        hash.update(b"AlchemiiTexture\x01");
+        hash.update(b"ReWiindTexture\x01");
         hash.update([self.packet.format as u8]);
         for side in self.packet.size {
             hash.update((side as u16).to_be_bytes());
@@ -303,7 +303,7 @@ fn load_entry<B: Backend>(
             result?;
         }
     }
-    let limit = gfx.limit(alchemii_gfx::Limit::MaxTextureSize);
+    let limit = gfx.limit(rewiind_gfx::Limit::MaxTextureSize);
     let (base, rgba) = read_level(&root.join("0.png"), |size| {
         let scale = size[0] / guest_size[0];
         (1..=8).contains(&scale)
@@ -364,7 +364,7 @@ fn write_new(
     let root = destination.parent().expect("a dump has a key directory");
     let (temp, mut file) = (0..)
         .find_map(|index| {
-            let temp = root.join(format!(".alchemii-pending-{}-{index}", std::process::id()));
+            let temp = root.join(format!(".rewiind-pending-{}-{index}", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&temp) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
                 result => Some(result.map(|file| (temp, file))),
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn dump_publication_hides_incomplete_data_and_preserves_a_concurrent_file() {
         let root =
-            std::env::temp_dir().join(format!("alchemii-dump-atomic-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-dump-atomic-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let path = root.join("0.png");
         write_new(&path, |file| {

@@ -8,7 +8,7 @@ use crate::host::dsu::{
     SlotConnectionState, validate_for_apply,
 };
 use crate::settings::choice_row;
-use alchemii_gui::display::Row;
+use rewiind_gui::display::Row;
 use rune::Key;
 use serde_json::{Value, json};
 

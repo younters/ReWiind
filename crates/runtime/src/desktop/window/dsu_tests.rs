@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::desktop::{capture::parse_script, parse};
-use alchemii_dsu::{
+use rewiind_dsu::{
     DsuExtension, DsuPointerMode, DsuPose, DsuServerConfig, MSG_PAD_DATA, protocol,
 };
-use alchemii_real_remote::{output, parse_motion_plus};
+use rewiind_real_remote::{output, parse_motion_plus};
 use remote::ExtensionKind::{None as Bare, Nunchuk};
 use std::net::UdpSocket;
 
@@ -66,7 +66,7 @@ fn loopback_motion_plus_reaches_the_guest_and_replays_without_a_phone() {
     let (_, client) = socket.recv_from(&mut [0; 128]).unwrap();
     let mut counter = 0u32;
     let mut send = |gyro: Option<[f32; 3]>| {
-        let mut body = [0; alchemii_dsu::PAD_BODY_BYTES];
+        let mut body = [0; rewiind_dsu::PAD_BODY_BYTES];
         body[0] = 1;
         body[1] = if gyro.is_some() { 2 } else { 0 };
         body[2] = 2;

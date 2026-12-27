@@ -2,7 +2,7 @@
 //! EFB keeps bits, not channels: a logic operation of an RGB8 draw on RGBA6 pixels changes
 //! their channels' bits where the word holds them.
 
-use alchemii_render::{Draw, Rect};
+use rewiind_render::{Draw, Rect};
 
 use crate::geometry;
 
@@ -116,7 +116,7 @@ mod tests {
         let corners = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[right, low]| {
             let x = (area.x + right * area.width) as f32 / 320.0 - 1.0;
             let y = 1.0 - (area.y + low * area.height) as f32 / 264.0;
-            alchemii_gx::Vertex {
+            rewiind_gx::Vertex {
                 position: [x, y, -0.5],
                 ..Default::default()
             }
@@ -146,7 +146,7 @@ mod tests {
                     (0x59, 171 << 10 | 171),
                 ],
             ),
-            primitive: alchemii_gx::Primitive::Quads,
+            primitive: rewiind_gx::Primitive::Quads,
             vertices: corners.to_vec(),
             colours: [[0; 4]; 4],
             constants: [[0; 4]; 4],

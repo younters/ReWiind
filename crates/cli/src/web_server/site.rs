@@ -1,6 +1,6 @@
 use super::{Result, valid_key};
 use crate::web::{FILES, SITE_FILES, SiteTitle};
-use alchemii_disc::Console;
+use rewiind_disc::Console;
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -19,7 +19,7 @@ pub(super) struct BuildIdentity {
 }
 
 impl BuildIdentity {
-    pub fn new(identity: &alchemii_disc::Identity, hash: &[u8; 32]) -> Self {
+    pub fn new(identity: &rewiind_disc::Identity, hash: &[u8; 32]) -> Self {
         Self {
             id: identity.identifier.clone(),
             console: identity.console,

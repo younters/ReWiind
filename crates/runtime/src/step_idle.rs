@@ -1314,7 +1314,7 @@ impl Machine {
         let state = &mut self.step_idle;
         if *state
             .off
-            .get_or_insert_with(|| std::env::var_os("ALCHEMII_NO_STEP_IDLE").is_some())
+            .get_or_insert_with(|| std::env::var_os("REWIIND_NO_STEP_IDLE").is_some())
         {
             state.quiet = u64::MAX;
             return;
@@ -1328,7 +1328,7 @@ impl Machine {
         }
         let checking = *state
             .checking
-            .get_or_insert_with(|| std::env::var_os("ALCHEMII_CHECK_STEP_IDLE").is_some());
+            .get_or_insert_with(|| std::env::var_os("REWIIND_CHECK_STEP_IDLE").is_some());
         state.stats.arrivals += 1;
         if self.coverage.is_some()
             || self.stop_pc.is_some()

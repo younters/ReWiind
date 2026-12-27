@@ -10,9 +10,9 @@
 
 use std::time::{Duration, Instant};
 
-use alchemii_gfx::Backend;
-use alchemii_gpu::{Options, Renderer};
-use alchemii_render::stream::Reader;
+use rewiind_gfx::Backend;
+use rewiind_gpu::{Options, Renderer};
+use rewiind_render::stream::Reader;
 
 #[repr(C)]
 struct Timespec {
@@ -150,22 +150,22 @@ fn main() -> Result<(), String> {
     match backend.as_str() {
         #[cfg(target_os = "macos")]
         "metal" => {
-            let device = alchemii_metal::Device::new().ok_or("no Metal device")?;
-            let mut options = alchemii_metal::Options::new(640, 528);
-            if let Ok(frames) = std::env::var("ALCHEMII_METAL_FRAMES_IN_FLIGHT") {
+            let device = rewiind_metal::Device::new().ok_or("no Metal device")?;
+            let mut options = rewiind_metal::Options::new(640, 528);
+            if let Ok(frames) = std::env::var("REWIIND_METAL_FRAMES_IN_FLIGHT") {
                 options.frames_in_flight = frames.parse().map_err(|_| "bad frames in flight")?;
             }
-            let gfx = alchemii_metal::Metal::new(device, options).map_err(|e| e.to_string())?;
+            let gfx = rewiind_metal::Metal::new(device, options).map_err(|e| e.to_string())?;
             bench("metal", gfx, &stream, runs, repeat)
         }
         "vulkan" => {
-            let options = alchemii_vulkan::Options::for_build();
+            let options = rewiind_vulkan::Options::for_build();
             let device = std::sync::Arc::new(
-                alchemii_vulkan::Device::new(&options).map_err(|e| e.to_string())?,
+                rewiind_vulkan::Device::new(&options).map_err(|e| e.to_string())?,
             );
             bench(
                 "vulkan",
-                alchemii_vulkan::Vulkan::new(device),
+                rewiind_vulkan::Vulkan::new(device),
                 &stream,
                 runs,
                 repeat,

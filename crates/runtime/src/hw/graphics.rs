@@ -3,7 +3,7 @@ use super::gx_coverage::Coverage;
 use super::gx_coverage::CoverageReport;
 use super::{Context, ipc::Transport};
 use crate::{RenderMode, gfx::Renderer};
-use alchemii_render::Command;
+use rewiind_render::Command;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -16,7 +16,7 @@ pub const FIFO: u32 = 0x0c00_8000;
 
 struct Ram<'a, 'b, 'c>(&'a RefCell<&'b mut Context<'c>>);
 
-impl alchemii_gx::Memory for Ram<'_, '_, '_> {
+impl rewiind_gx::Memory for Ram<'_, '_, '_> {
     fn main_address_mask(&self) -> u32 {
         self.0.borrow().main_address_mask()
     }
@@ -33,8 +33,8 @@ impl alchemii_gx::Memory for Ram<'_, '_, '_> {
 
     fn with_vertex_memory(
         &self,
-        arrays: alchemii_gx::VertexArrays<'_>,
-        decode: &mut dyn FnMut(alchemii_gx::VertexMemory<'_>),
+        arrays: rewiind_gx::VertexArrays<'_>,
+        decode: &mut dyn FnMut(rewiind_gx::VertexMemory<'_>),
     ) {
         let context = self.0.borrow();
         if context.render_output.as_ref().is_some_and(|output| {
@@ -56,7 +56,7 @@ impl alchemii_gx::Memory for Ram<'_, '_, '_> {
         }) {
             return;
         }
-        decode(alchemii_gx::VertexMemory::new(context.ram, context.mem2));
+        decode(rewiind_gx::VertexMemory::new(context.ram, context.mem2));
     }
 
     fn watch(&self, ranges: &[(u32, u32)]) -> Option<u64> {
@@ -258,7 +258,7 @@ pub(super) struct Graphics {
     invalid_port: bool,
     invalid_read: bool,
     #[serde(default)]
-    decoder: alchemii_gx::Decoder,
+    decoder: rewiind_gx::Decoder,
     #[serde(default)]
     renderer: Renderer,
     pub counts: GraphicsCounts,
@@ -447,7 +447,7 @@ impl Graphics {
         self.written_blocks
     }
 
-    pub fn decoder_counts(&self) -> alchemii_gx::Counts {
+    pub fn decoder_counts(&self) -> rewiind_gx::Counts {
         self.decoder.counts()
     }
 
@@ -826,7 +826,7 @@ impl<'c> BlockSink<'_, '_, 'c> {
     /// Draw a run of `vertices` vertices with `draw`, and account for it if it gives a result.
     fn run_output<T>(
         &mut self,
-        state: &alchemii_gx::State,
+        state: &rewiind_gx::State,
         vertices: usize,
         draw: impl FnOnce(
             &mut crate::gfx::output::Output,
@@ -851,17 +851,17 @@ impl<'c> BlockSink<'_, '_, 'c> {
     }
 }
 
-impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
+impl rewiind_gx::Sink for BlockSink<'_, '_, '_> {
     fn draw(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
-        vertices: &[alchemii_gx::Vertex],
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
+        vertices: &[rewiind_gx::Vertex],
     ) {
         self.draw_batch(
             state,
             primitive,
-            alchemii_gx::VertexBatch::Decoded(vertices.to_vec()),
+            rewiind_gx::VertexBatch::Decoded(vertices.to_vec()),
         );
     }
 
@@ -883,8 +883,8 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
 
     fn draw_direct(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
         format: u8,
         count: usize,
         bytes: &[u8],
@@ -931,15 +931,15 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
 
     fn draw_direct_run(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
         format: u8,
         counts: &[u16],
         bytes: &[u8],
     ) {
         // A trace lists each draw.
         if self.trace.is_some() {
-            for (count, bytes) in alchemii_gx::split_run(counts, bytes) {
+            for (count, bytes) in rewiind_gx::split_run(counts, bytes) {
                 self.draw_direct(state, primitive, format, count, bytes);
             }
             return;
@@ -964,8 +964,8 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
 
     fn draw_new_run(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
         format: u8,
         counts: &[u16],
         bytes: &[u8],
@@ -979,8 +979,8 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
 
     fn draw_kept_run(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
         format: u8,
         vertices: usize,
         id: u64,
@@ -995,14 +995,14 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
 
     fn draw_batch(
         &mut self,
-        state: &alchemii_gx::State,
-        primitive: alchemii_gx::Primitive,
-        vertices: alchemii_gx::VertexBatch,
+        state: &rewiind_gx::State,
+        primitive: rewiind_gx::Primitive,
+        vertices: rewiind_gx::VertexBatch,
     ) {
         if let Some(trace) = &mut self.trace {
             let hash = match &vertices {
-                alchemii_gx::VertexBatch::Decoded(v) => trace::draw_hash(primitive, v),
-                alchemii_gx::VertexBatch::Direct(v) => {
+                rewiind_gx::VertexBatch::Decoded(v) => trace::draw_hash(primitive, v),
+                rewiind_gx::VertexBatch::Direct(v) => {
                     let (format, _, bytes) = v.fifo();
                     trace::direct_hash(primitive, format, bytes)
                 }
@@ -1053,7 +1053,7 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
                 self.renderer,
                 state,
                 primitive,
-                alchemii_gx::VertexBatch::Decoded(vertices.clone()),
+                rewiind_gx::VertexBatch::Decoded(vertices.clone()),
                 &mut context,
             );
             *context.render_output = Some(output);
@@ -1066,7 +1066,7 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
         }
     }
 
-    fn bp_write(&mut self, state: &alchemii_gx::State, register: u8, value: u32) {
+    fn bp_write(&mut self, state: &rewiind_gx::State, register: u8, value: u32) {
         let mut context = self.context.borrow_mut();
         let external = context
             .render_output
@@ -1240,8 +1240,8 @@ impl alchemii_gx::Sink for BlockSink<'_, '_, '_> {
         }
     }
 
-    fn problem(&mut self, problem: alchemii_gx::Problem) {
-        use alchemii_gx::Problem;
+    fn problem(&mut self, problem: rewiind_gx::Problem) {
+        use rewiind_gx::Problem;
         self.counts.count_problem(match problem {
             Problem::UnknownCommand { .. } => "unknown_command",
             Problem::NestedDisplayList { .. } => "nested_display_list",

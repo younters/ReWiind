@@ -3,11 +3,11 @@
 //! with [`Hidapi`] framing.
 
 use hidapi::{HidApi, HidDevice};
-use alchemii_real_remote::{
+use rewiind_real_remote::{
     Framed, Link, LinkEvent, RealRemoteManager,
     framing::{Framing, Hidapi},
 };
-use alchemii_wii::remote;
+use rewiind_wii::remote;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -209,7 +209,7 @@ impl HidRemotes {
                             "real remote {}: could not open: {error}{}",
                             path.to_string_lossy(),
                             if cfg!(target_os = "linux") {
-                                " (if access is denied, install scripts/linux/70-alchemii-wii-remote.rules)"
+                                " (if access is denied, install scripts/linux/70-rewiind-wii-remote.rules)"
                             } else {
                                 ""
                             }
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn the_kernel_device_type_is_found_by_the_node_name() {
-        let class = std::env::temp_dir().join(format!("alchemii-hidraw-{}", std::process::id()));
+        let class = std::env::temp_dir().join(format!("rewiind-hidraw-{}", std::process::id()));
         std::fs::create_dir_all(class.join("hidraw7/device")).unwrap();
         std::fs::write(class.join("hidraw7/device/devtype"), "gen10\n").unwrap();
         assert_eq!(

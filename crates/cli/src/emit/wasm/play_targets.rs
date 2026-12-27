@@ -7,8 +7,8 @@ use super::{
     SymIdx, ValType, lower, object::BlockType,
 };
 use crate::{emit::summary::enters_blocks, lift::PLAY_REGION_BLOCK_BITS as BITS};
-use alchemii_ppc::TransferKind;
-use alchemii_runtime::region_abi::{PlayLayout, PlayUnwind};
+use rewiind_ppc::TransferKind;
+use rewiind_runtime::region_abi::{PlayLayout, PlayUnwind};
 
 pub(super) const MASK: u32 = (1 << BITS) - 1;
 pub(super) const DIRECT: &[ValType] = &[I32; 6];
@@ -64,11 +64,11 @@ fn define(
 
 pub(super) fn import_helpers(obj: &mut ObjectBuilder) -> Helpers {
     Helpers {
-        widen_single: obj.import_func("alchemii_play_widen_single", &[I32], &[I64]),
-        narrow_single: obj.import_func("alchemii_play_narrow_single", &[I64], &[I32]),
-        bswap16: obj.import_func("alchemii_play_bswap16", &[I32], &[I32]),
-        bswap32: obj.import_func("alchemii_play_bswap32", &[I32], &[I32]),
-        bswap64: obj.import_func("alchemii_play_bswap64", &[I64], &[I64]),
+        widen_single: obj.import_func("rewiind_play_widen_single", &[I32], &[I64]),
+        narrow_single: obj.import_func("rewiind_play_narrow_single", &[I64], &[I32]),
+        bswap16: obj.import_func("rewiind_play_bswap16", &[I32], &[I32]),
+        bswap32: obj.import_func("rewiind_play_bswap32", &[I32], &[I32]),
+        bswap64: obj.import_func("rewiind_play_bswap64", &[I64], &[I64]),
     }
 }
 
@@ -184,7 +184,7 @@ fn fma_fixup() -> FuncBody {
 
 /// Whether `1 / root` is the `frsqrte` estimate of a positive normal double (param 0, its
 /// bits) whose binary64 square root `root` (param 1, its bits) is odd. The same operations
-/// in the same order as `odd_root_decides` with `split_root_excess` in `alchemii-ppc`, whose
+/// in the same order as `odd_root_decides` with `split_root_excess` in `rewiind-ppc`, whose
 /// tests cover the argument: Dekker's exact square, then the excess of the square over the
 /// input against 0.999 times `root * ulp`.
 fn rsqrte_odd() -> FuncBody {
@@ -628,7 +628,7 @@ fn exits(
     f.args(&[0, 2]);
     f.i32_store(2, lay.pc);
     f.i32_const(i32::MIN);
-    let unwind = define(obj, "alchemii_play_unwind", &[I32; 5], &[I32], f);
+    let unwind = define(obj, "rewiind_play_unwind", &[I32; 5], &[I32], f);
     let mut f = FuncBody::new(6); // m, cd, pc, info, kind, depth
     let cause = f.alloc_local(I32);
     f.i32_const(PlayUnwind::SlowInstruction as i32);
@@ -647,7 +647,7 @@ fn exits(
     f.args(&[2, 3, 4]);
     f.invoke(abort);
     f.i32_const(i32::MIN);
-    let abort = define(obj, "alchemii_play_abort", &[I32; 6], &[I32], f);
+    let abort = define(obj, "rewiind_play_abort", &[I32; 6], &[I32], f);
     (unwind, abort)
 }
 
@@ -705,7 +705,7 @@ fn store_cold(p: PlayLayout, store_slow: Function) -> FuncBody {
 }
 
 /// Call the direct function that has `target` as an entry at any of its blocks, where
-/// `alchemii_play_indirect` finds none that starts there. Without one, unwind to dispatch.
+/// `rewiind_play_indirect` finds none that starts there. Without one, unwind to dispatch.
 fn call_lookup(
     dispatch: Function,
     resume: Function,
@@ -821,7 +821,7 @@ pub(in crate::emit) fn play_targets(
         let start = offsets.len() as u32;
         if s.direct_callable {
             let sym = obj
-                .import_func(&format!("alchemii_play_f{}", i + 1), DIRECT, &[I32])
+                .import_func(&format!("rewiind_play_f{}", i + 1), DIRECT, &[I32])
                 .0;
             let slot = ((i + 1) as u32 * 4, sym);
             // Also a library entry: a linked call enters its direct function too. Only dispatch
@@ -890,21 +890,21 @@ pub(in crate::emit) fn play_targets(
     }
     define(
         &mut obj,
-        "alchemii_play_indirect",
+        "rewiind_play_indirect",
         &[I32, I32],
         &[I32],
         indirect(dispatch, count as i32, targets),
     );
     let resume = define(
         &mut obj,
-        "alchemii_play_resume",
+        "rewiind_play_resume",
         &[I32, I32],
         &[I32, I32],
         resume(count as i32, meta, functions, offsets),
     );
     define(
         &mut obj,
-        "alchemii_play_drive",
+        "rewiind_play_drive",
         DRIVE,
         &[I32],
         driver.body(lay, p, count as i32, meta, functions, offsets),
@@ -912,7 +912,7 @@ pub(in crate::emit) fn play_targets(
     let (unwind, abort) = exits(&mut obj, lay, p, sync, abort);
     define(
         &mut obj,
-        "alchemii_play_tail_lookup",
+        "rewiind_play_tail_lookup",
         &[I32; 5],
         &[I32],
         tail_lookup(lay, &driver, dispatch, resume, unwind),
@@ -920,46 +920,46 @@ pub(in crate::emit) fn play_targets(
     let helpers = Helpers {
         widen_single: define(
             &mut obj,
-            "alchemii_play_widen_single",
+            "rewiind_play_widen_single",
             &[I32],
             &[I64],
             lower::build_widen_single(),
         ),
         narrow_single: define(
             &mut obj,
-            "alchemii_play_narrow_single",
+            "rewiind_play_narrow_single",
             &[I64],
             &[I32],
             lower::build_narrow_single(),
         ),
-        bswap16: define(&mut obj, "alchemii_play_bswap16", &[I32], &[I32], swap(2)),
-        bswap32: define(&mut obj, "alchemii_play_bswap32", &[I32], &[I32], swap(4)),
-        bswap64: define(&mut obj, "alchemii_play_bswap64", &[I64], &[I64], swap(8)),
+        bswap16: define(&mut obj, "rewiind_play_bswap16", &[I32], &[I32], swap(2)),
+        bswap32: define(&mut obj, "rewiind_play_bswap32", &[I32], &[I32], swap(4)),
+        bswap64: define(&mut obj, "rewiind_play_bswap64", &[I64], &[I64], swap(8)),
     };
     define(
         &mut obj,
-        "alchemii_play_quantized_single",
+        "rewiind_play_quantized_single",
         &[I64],
         &[I32],
         quantized_single(),
     );
     define(
         &mut obj,
-        "alchemii_play_fma_fixup",
+        "rewiind_play_fma_fixup",
         &[ValType::V128; 3],
         &[ValType::V128],
         fma_fixup(),
     );
     define(
         &mut obj,
-        "alchemii_play_rsqrte_odd",
+        "rewiind_play_rsqrte_odd",
         &[I64, I64],
         &[I32],
         rsqrte_odd(),
     );
     define(
         &mut obj,
-        "alchemii_play_check_singles",
+        "rewiind_play_check_singles",
         &[I32, I32],
         &[I32],
         check_singles(),
@@ -967,14 +967,14 @@ pub(in crate::emit) fn play_targets(
     let sp_global = obj.stack_pointer();
     let load = define(
         &mut obj,
-        "alchemii_play_load_cold",
+        "rewiind_play_load_cold",
         &[I32, I32, I32, I32, I32],
         &[I32, I64],
         load_cold(sp_global, p, imports.load_slow),
     );
     let store = define(
         &mut obj,
-        "alchemii_play_store_cold",
+        "rewiind_play_store_cold",
         &[I32, I32, I64, I32, I32, I32, I32],
         &[I32],
         store_cold(p, imports.store_slow),
@@ -995,7 +995,7 @@ pub(in crate::emit) fn play_targets(
     );
     define(
         &mut obj,
-        "alchemii_play_call_lookup",
+        "rewiind_play_call_lookup",
         &[I32; 5],
         &[I32],
         call_lookup(dispatch, resume, call_at, unwind),

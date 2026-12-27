@@ -41,10 +41,11 @@ pub fn flash_identifier(slot: Slot, megabits: u32) -> [u8; 12] {
         Slot::A => b'A',
         Slot::B => b'B',
     };
+    let hundreds = b'0' + ((megabits / 100) % 10) as u8;
     let tens = b'0' + ((megabits / 10) % 10) as u8;
     let ones = b'0' + (megabits % 10) as u8;
     [
-        b'P', b'O', b'R', b'P', b'O', b'I', b'S', b'E', b'-', slot_byte, tens, ones,
+        b'R', b'E', b'W', b'I', b'I', b'N', b'D', b'-', slot_byte, hundreds, tens, ones,
     ]
 }
 

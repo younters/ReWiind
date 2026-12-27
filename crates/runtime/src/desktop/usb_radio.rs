@@ -23,7 +23,7 @@ fn select(root: &Path, id: &str) -> Result<PathBuf, String> {
                 .iter()
                 .all(|s| s.len() == 4 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         })
-        .ok_or("ALCHEMII_WII_USB requires hexadecimal VID:PID, e.g. 0a12:0001")?;
+        .ok_or("REWIIND_WII_USB requires hexadecimal VID:PID, e.g. 0a12:0001")?;
     let mut found = None;
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -259,7 +259,7 @@ impl Button {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let dir = root.join(format!("alchemii-{}-{stamp}", std::process::id()));
+        let dir = root.join(format!("rewiind-{}-{stamp}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let path = dir.join("sync");
         let open = || -> io::Result<File> {
@@ -540,7 +540,7 @@ pub(super) fn open(id: &str) -> Result<Arc<dyn Radio>, String> {
         stop: Default::default(),
         readers: vec![],
         device,
-        trace: std::env::var_os("ALCHEMII_WII_USB_TRACE").map(|_| Mutex::default()),
+        trace: std::env::var_os("REWIIND_WII_USB_TRACE").map(|_| Mutex::default()),
     };
     for event in [true, false] {
         session.start(event).map_err(|e| e.to_string())?;

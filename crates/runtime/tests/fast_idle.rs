@@ -5,7 +5,7 @@
 #[path = "fast_idle/polls.rs"]
 mod polls;
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Config, Event, FastIdleStats, HardwareConfig, Host, Machine, NullBus, Profile, Stop,
     hw::{CP, DSP, FIFO, PE, PI, VI},
     ppc::{Access, MSR_DR, State, Store},
@@ -256,7 +256,7 @@ fn generated_overwriting_poll_skips_before_event_on_boundary_path() {
 #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
 #[test]
 fn generated_overwriting_poll_skips_before_quantum_on_inline_path() {
-    use alchemii_runtime::desktop::attach_fast_dsp;
+    use rewiind_runtime::desktop::attach_fast_dsp;
 
     let mut m = Machine::new(
         Config {
@@ -343,7 +343,7 @@ fn generated_overwriting_poll_never_skips_a_destructive_mailbox_read() {
     #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
     {
         let mut m = machine(true);
-        alchemii_runtime::desktop::attach_fast_dsp(&mut m, 0.001).unwrap();
+        rewiind_runtime::desktop::attach_fast_dsp(&mut m, 0.001).unwrap();
         check_destructive_mailbox_read(m, true);
     }
 }

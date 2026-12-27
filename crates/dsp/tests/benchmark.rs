@@ -1,4 +1,4 @@
-use alchemii_dsp::{Bus, Core, Event};
+use rewiind_dsp::{Bus, Core, Event};
 use std::hint::black_box;
 use std::time::Instant;
 

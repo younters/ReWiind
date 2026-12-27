@@ -4,8 +4,8 @@ use super::{
     Context, Dsp, Program,
     hle::{JAudioAction, PlayProgram},
 };
-use alchemii_accelerator::Memory;
-use alchemii_dsp::{Core, ProgramSwitch};
+use rewiind_accelerator::Memory;
+use rewiind_dsp::{Core, ProgramSwitch};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -439,8 +439,8 @@ mod tests {
                 for destination in [0x1000, 0x2000] {
                     let copy = Copy {
                         pending_ram: true,
-                        state: alchemii_gx::State::from_register_words(
-                            &[0; alchemii_gx::State::REGISTER_SNAPSHOT_WORDS],
+                        state: rewiind_gx::State::from_register_words(
+                            &[0; rewiind_gx::State::REGISTER_SNAPSHOT_WORDS],
                         )
                         .unwrap(),
                         control: 1 << 4,

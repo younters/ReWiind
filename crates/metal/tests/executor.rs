@@ -1,4 +1,4 @@
-//! The executor through `alchemii_gfx::Backend`: one list with an upload, a pass that starts
+//! The executor through `rewiind_gfx::Backend`: one list with an upload, a pass that starts
 //! cleared, a fill, a GX-convention draw (uniform at 0, texture 1, sampler 9, indexed
 //! geometry from the rings) under a scissor, an EFB copy, a texture copy and reads; then a
 //! list that presents to the offscreen surface. Every expected byte is exact.
@@ -7,13 +7,13 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Aspect, Backend, Binding, CompareFunction, Copy, DepthState, Entry, ErrorFilter, Fill, Format,
     List, PassDesc, Pipeline, PipelineDesc, PipelineKind, Present, Read, ReadState, Rect, Ring,
     Roles, SamplerDesc, ShaderCode, Start, Status, Texture, TextureDesc, VertexAttribute,
     VertexFormat, VertexLayout,
 };
-use alchemii_metal::{Device, Metal, Options};
+use rewiind_metal::{Device, Metal, Options};
 
 const SHADERS: &str = r#"
 #include <metal_stdlib>
@@ -248,7 +248,7 @@ fn executes_lists_and_presents() {
         sampler,
         viewport: [0.0, 0.0, 8.0, 8.0],
         top: moved,
-        bottom: alchemii_gfx::Texture::NONE,
+        bottom: rewiind_gfx::Texture::NONE,
         params: None,
     });
     let serial = gpu.submit(&list);

@@ -70,7 +70,7 @@ impl GuestRam {
                     return (bank(mem1, MEM1_LEN), bank(mem2, MEM2_LEN));
                 }
                 // Play code cannot run without it: `Machine::install` says so.
-                Err(error) => eprintln!("alchemii: {error}"),
+                Err(error) => eprintln!("rewiind: {error}"),
             }
         }
         (

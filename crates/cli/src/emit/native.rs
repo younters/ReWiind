@@ -1,15 +1,15 @@
 //! Which compiler writes a game's machine code, and the threads that run our own
-//! (`alchemii-codegen`). Game libraries for ARM Macs and ARM Linux use ours, every other native
-//! build LLVM's (clang). `alchemii build --compiler <name>` or `ALCHEMII_COMPILER=<name>`
+//! (`rewiind-codegen`). Game libraries for ARM Macs and ARM Linux use ours, every other native
+//! build LLVM's (clang). `rewiind build --compiler <name>` or `REWIIND_COMPILER=<name>`
 //! chooses:
 //!
-//! - `alchemii`: our own. Clang compiles the functions it refuses.
-//! - `alchemii-strict`: our own. A refused function stops the build; for tests and benches. Leaves
+//! - `rewiind`: our own. Clang compiles the functions it refuses.
+//! - `rewiind-strict`: our own. A refused function stops the build; for tests and benches. Leaves
 //!   the text of a program's modules in its build folder.
-//! - `alchemii:100-200`: our own for the functions with these indices only, to find a bad one.
+//! - `rewiind:100-200`: our own for the functions with these indices only, to find a bad one.
 //! - `llvm`: clang.
 
-use alchemii_codegen::{Options, Target};
+use rewiind_codegen::{Options, Target};
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use std::{fs, io, thread};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compiler {
     Llvm,
-    Alchemii {
+    ReWiind {
         strict: bool,
         range: Option<(u32, u32)>,
     },
@@ -29,14 +29,14 @@ pub enum Compiler {
 
 impl Compiler {
     pub fn parse(text: &str) -> io::Result<Self> {
-        let own = |strict, range| Ok(Self::Alchemii { strict, range });
+        let own = |strict, range| Ok(Self::ReWiind { strict, range });
         match text {
             "llvm" => return Ok(Self::Llvm),
-            "alchemii" => return own(false, None),
-            "alchemii-strict" => return own(true, None),
+            "rewiind" => return own(false, None),
+            "rewiind-strict" => return own(true, None),
             _ => {}
         }
-        let range = text.strip_prefix("alchemii:").and_then(|range| {
+        let range = text.strip_prefix("rewiind:").and_then(|range| {
             let (low, high) = range.split_once('-')?;
             Some((low.parse().ok()?, high.parse().ok()?))
         });
@@ -44,19 +44,19 @@ impl Compiler {
             return own(false, range);
         }
         Err(io::Error::other(format!(
-            "unknown compiler {text:?}: use alchemii, alchemii-strict, alchemii:100-200 or llvm"
+            "unknown compiler {text:?}: use rewiind, rewiind-strict, rewiind:100-200 or llvm"
         )))
     }
 
     /// The compiler of a build that names none on its command line: the environment's, else
     /// ours for a game library where it is measured to be as good.
     pub fn default(target: &str, library: bool) -> io::Result<Self> {
-        match std::env::var("ALCHEMII_COMPILER") {
+        match std::env::var("REWIIND_COMPILER") {
             Ok(text) if !text.is_empty() => Self::parse(&text),
             _ if library
                 && matches!(target, "aarch64-apple-darwin" | "aarch64-unknown-linux-gnu") =>
             {
-                Ok(Self::Alchemii {
+                Ok(Self::ReWiind {
                     strict: false,
                     range: None,
                 })
@@ -99,19 +99,19 @@ pub fn configure(
     };
     Ok(setting.as_ref().map(|s| {
         format!(
-            "alchemii-code={VERSION}:strict={}:{:?}:{:?}",
+            "rewiind-code={VERSION}:strict={}:{:?}:{:?}",
             s.strict, s.range, s.target
         )
     }))
 }
 
 fn setting(triple: &str, library: bool, compiler: Compiler) -> io::Result<Option<Setting>> {
-    let Compiler::Alchemii { strict, range } = compiler else {
+    let Compiler::ReWiind { strict, range } = compiler else {
         return Ok(None);
     };
     let target = Target::from_triple(triple).ok_or_else(|| {
         io::Error::other(format!(
-            "Alchemii's own compiler does not write code for {triple}. Use --compiler llvm"
+            "ReWiind's own compiler does not write code for {triple}. Use --compiler llvm"
         ))
     })?;
     Ok(Some(Setting {
@@ -140,8 +140,8 @@ pub struct Summary {
 
 /// The function index in a name the emitter gives a region's code.
 fn index(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix("alchemii_play_f").or_else(|| {
-        let (shard, index) = name.strip_prefix("alchemii_shard")?.split_once("::f")?;
+    let digits = name.strip_prefix("rewiind_play_f").or_else(|| {
+        let (shard, index) = name.strip_prefix("rewiind_shard")?.split_once("::f")?;
         shard.parse::<u32>().ok()?;
         Some(index)
     })?;
@@ -201,7 +201,7 @@ pub struct Pool<'a> {
     failure: Mutex<Option<io::Error>>,
     progress: Progress,
     busy: AtomicU64,
-    counts: Mutex<alchemii_codegen::Counts>,
+    counts: Mutex<rewiind_codegen::Counts>,
 }
 
 impl Pool<'_> {
@@ -227,9 +227,9 @@ impl Pool<'_> {
         &self,
         text: &str,
         options: &Options<'_>,
-    ) -> Result<alchemii_codegen::Output, String> {
+    ) -> Result<rewiind_codegen::Output, String> {
         catch_unwind(AssertUnwindSafe(|| {
-            alchemii_codegen::compile(text, options)
+            rewiind_codegen::compile(text, options)
         }))
         .unwrap_or_else(|_| Err("the code generator crashed".into()))
         .map_err(|error| error.to_string())
@@ -256,7 +256,7 @@ impl Pool<'_> {
     fn compile_module(&self, path: &Path, text: &str) -> io::Result<Option<String>> {
         let wanted = |name: &str| {
             let index = name
-                .starts_with("alchemii_play_f")
+                .starts_with("rewiind_play_f")
                 .then(|| index(name))
                 .flatten();
             match (self.setting.range, index) {
@@ -270,7 +270,7 @@ impl Pool<'_> {
             want: if part { Some(&wanted) } else { None },
         };
         let limited = self.setting.range.is_some();
-        let left = |out: &alchemii_codegen::Output| {
+        let left = |out: &rewiind_codegen::Output| {
             if let Ok(mut left) = self.left.lock() {
                 left.extend_from_slice(&out.rejected);
             }
@@ -297,7 +297,7 @@ impl Pool<'_> {
         }
         if !whole {
             let gone: HashSet<&str> = out.compiled.iter().map(|c| c.0.as_str()).collect();
-            fs::write(path, alchemii_codegen::strip(text, &gone))?;
+            fs::write(path, rewiind_codegen::strip(text, &gone))?;
         }
         if !out.compiled.is_empty() {
             fs::write(path.with_extension("o"), &out.object)?;
@@ -325,7 +325,7 @@ impl Pool<'_> {
     }
 }
 
-/// "<done> <total>" modules in the file `ALCHEMII_PROGRESS` names, for the home menu.
+/// "<done> <total>" modules in the file `REWIIND_PROGRESS` names, for the home menu.
 struct Progress {
     file: Option<PathBuf>,
     done: Mutex<usize>,
@@ -335,7 +335,7 @@ struct Progress {
 impl Progress {
     fn new(total: usize) -> Self {
         let progress = Self {
-            file: std::env::var_os("ALCHEMII_PROGRESS").map(PathBuf::from),
+            file: std::env::var_os("REWIIND_PROGRESS").map(PathBuf::from),
             done: Mutex::new(0),
             total,
         };
@@ -439,13 +439,13 @@ fn run(
     };
     if setting.strict {
         return Err(io::Error::other(format!(
-            "Alchemii's own compiler refused {count} (--compiler alchemii gives them to clang):{}",
+            "ReWiind's own compiler refused {count} (--compiler rewiind gives them to clang):{}",
             list(&left, place)
         )));
     }
     if let Err(error) = clang() {
         return Err(io::Error::other(format!(
-            "Alchemii's own compiler could not compile {count} of this game, and clang, which \
+            "ReWiind's own compiler could not compile {count} of this game, and clang, which \
              compiles such functions, cannot run. {error}:{}",
             list(&left, place)
         )));
@@ -467,16 +467,16 @@ mod tests {
 
     #[test]
     fn compilers_have_names() {
-        let own = |strict, range| Compiler::Alchemii { strict, range };
+        let own = |strict, range| Compiler::ReWiind { strict, range };
         for (text, compiler) in [
             ("llvm", Compiler::Llvm),
-            ("alchemii", own(false, None)),
-            ("alchemii-strict", own(true, None)),
-            ("alchemii:100-200", own(false, Some((100, 200)))),
+            ("rewiind", own(false, None)),
+            ("rewiind-strict", own(true, None)),
+            ("rewiind:100-200", own(false, Some((100, 200)))),
         ] {
             assert_eq!(Compiler::parse(text).unwrap(), compiler);
         }
-        for text in ["", "1", "clang", "alchemii:", "alchemii:7"] {
+        for text in ["", "1", "clang", "rewiind:", "rewiind:7"] {
             assert!(Compiler::parse(text).is_err(), "{text}");
         }
         let odd = "riscv64gc-unknown-linux-gnu";
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn only_arm_libraries_default_to_ours() {
-        if std::env::var_os("ALCHEMII_COMPILER").is_some() {
+        if std::env::var_os("REWIIND_COMPILER").is_some() {
             return;
         }
         let ours = |target, library| Compiler::default(target, library).unwrap() != Compiler::Llvm;
@@ -502,13 +502,13 @@ mod tests {
     #[test]
     fn refusals_name_the_place() {
         let left = [
-            ("alchemii_play_f7".to_owned(), "too large".to_owned()),
-            ("alchemii_shard001::f8".to_owned(), "odd".to_owned()),
+            ("rewiind_play_f7".to_owned(), "too large".to_owned()),
+            ("rewiind_shard001::f8".to_owned(), "odd".to_owned()),
             ("play_flush_3".to_owned(), "other".to_owned()),
         ];
         let text = list(&left, &|index| Some(format!("0x8000{index:04x}")));
-        assert!(text.contains("\n  alchemii_play_f7 at 0x80000007: too large"));
-        assert!(text.contains("\n  alchemii_shard001::f8 at 0x80000008: odd"));
+        assert!(text.contains("\n  rewiind_play_f7 at 0x80000007: too large"));
+        assert!(text.contains("\n  rewiind_shard001::f8 at 0x80000008: odd"));
         assert!(text.contains("\n  play_flush_3: other"));
     }
 
@@ -522,12 +522,12 @@ mod tests {
 
     fn refused_functions_go_to_clang(target: &str, triple: &str) {
         const FUNCTIONS: &str = "\
-define i64 @alchemii_play_f1(i64 %a) {
+define i64 @rewiind_play_f1(i64 %a) {
   %b = add i64 %a, 1
   ret i64 %b
 }
 
-define i64 @alchemii_play_f2(i64 %a) {
+define i64 @rewiind_play_f2(i64 %a) {
   %b = call i64 asm \"nop\", \"=r,0\"(i64 %a)
   ret i64 %b
 }
@@ -538,7 +538,7 @@ define i64 @alchemii_play_f2(i64 %a) {
         let go = |text: &str, strict, clang: &dyn Fn() -> Result<(), String>| {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("o"));
-            let compiler = Compiler::Alchemii {
+            let compiler = Compiler::ReWiind {
                 strict,
                 range: None,
             };
@@ -555,12 +555,12 @@ define i64 @alchemii_play_f2(i64 %a) {
             Summary { own: 1, clang: 1 }
         );
         let rest = fs::read_to_string(&path).unwrap();
-        assert!(rest.contains("define i64 @alchemii_play_f2"), "{rest}");
-        assert!(!rest.contains("define i64 @alchemii_play_f1"), "{rest}");
+        assert!(rest.contains("define i64 @rewiind_play_f2"), "{rest}");
+        assert!(!rest.contains("define i64 @rewiind_play_f1"), "{rest}");
         assert!(path.with_extension("o").is_file());
 
         let error = go(&module, true, &there).unwrap_err().to_string();
-        assert!(error.contains("alchemii_play_f2 at 0x80000002"), "{error}");
+        assert!(error.contains("rewiind_play_f2 at 0x80000002"), "{error}");
         let error = go(&module, false, &|| Err("No clang".into()))
             .unwrap_err()
             .to_string();

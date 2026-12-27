@@ -9,14 +9,14 @@ use std::{
     sync::Arc,
 };
 
-use alchemii_gx::{DirectLayoutCache, DirectVertices, Primitive, State, Vertex, VertexBatch};
+use rewiind_gx::{DirectLayoutCache, DirectVertices, Primitive, State, Vertex, VertexBatch};
 use serde::{Deserialize, Serialize};
 
 use crate::{Command, Draw, Image, Palette, Present, Range, yuyv_len};
 
 mod packed;
 
-pub const HEADER: &[u8] = b"alchemii-render 1\n";
+pub const HEADER: &[u8] = b"rewiind-render 1\n";
 const MAX_RECORD: u64 = 32 * 1024 * 1024;
 const IMAGE_CONTENT_ENTRIES: usize = 2048;
 
@@ -1324,7 +1324,7 @@ impl<R: BufRead> Reader<R> {
                     return true;
                 }
             }
-            alchemii_gx::split_run(counts, bytes).all(|(count, bytes)| {
+            rewiind_gx::split_run(counts, bytes).all(|(count, bytes)| {
                 let valid =
                     self.layouts
                         .decode_fifo(&draw.state, format, count, bytes, &mut draw.vertices);
@@ -1678,7 +1678,7 @@ mod tests {
                         .unwrap();
                     continue;
                 }
-                for (count, bytes) in alchemii_gx::split_run(&counts, &bytes) {
+                for (count, bytes) in rewiind_gx::split_run(&counts, &bytes) {
                     writer
                         .push_worker_direct_draw(
                             &state,

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use alchemii_gx::State;
-use alchemii_render::{Clear, Copy, Range, Rect, WindowAspect, WindowField};
+use rewiind_gx::State;
+use rewiind_render::{Clear, Copy, Range, Rect, WindowAspect, WindowField};
 
 use super::{copy::CopyRows, output::Generations};
 
@@ -269,20 +269,20 @@ mod tests {
 
     fn projection(ratio: f32, width: f32, height: f32, off_axis: f32) -> State {
         struct Discard;
-        impl alchemii_gx::Sink for Discard {
-            fn draw(&mut self, _: &State, _: alchemii_gx::Primitive, _: &[alchemii_gx::Vertex]) {}
+        impl rewiind_gx::Sink for Discard {
+            fn draw(&mut self, _: &State, _: rewiind_gx::Primitive, _: &[rewiind_gx::Vertex]) {}
             fn bp_write(&mut self, _: &State, _: u8, _: u32) {}
             fn display_list(&mut self, _: u32, _: u32) {}
-            fn problem(&mut self, problem: alchemii_gx::Problem) {
+            fn problem(&mut self, problem: rewiind_gx::Problem) {
                 panic!("invalid projection fixture: {problem:?}");
             }
         }
-        impl alchemii_gx::Memory for Discard {
+        impl rewiind_gx::Memory for Discard {
             fn read(&self, _: u32, _: &mut [u8]) -> bool {
                 false
             }
         }
-        let mut decoder = alchemii_gx::Decoder::default();
+        let mut decoder = rewiind_gx::Decoder::default();
         let mut commands = vec![0x61, 0x59, 0, 0, 171];
         for (index, registers) in [
             (0x101a_u16, &[width / 2.0, -height / 2.0, 1.0, 662.0][..]),

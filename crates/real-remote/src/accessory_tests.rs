@@ -5,7 +5,7 @@
 use super::accessory::{ANSWER_MS, SILENT_MS};
 use super::test_reports::*;
 use super::*;
-use alchemii_wii::remote::{Remote, accessory_bytes};
+use rewiind_wii::remote::{Remote, accessory_bytes};
 
 /// A fixed sequence of random numbers (xorshift).
 struct Random(u64);
@@ -267,8 +267,8 @@ fn a_foreign_answer_is_not_handed_to_the_guest() {
     }
     assert!(rig.guest_got.is_empty());
     let noted = |what: &str| rig.logs.iter().any(|line| line.contains(what));
-    assert!(noted("a read Alchemii did not send"));
-    assert!(noted("a write Alchemii did not send"));
+    assert!(noted("a read ReWiind did not send"));
+    assert!(noted("a write ReWiind did not send"));
 }
 
 #[test]

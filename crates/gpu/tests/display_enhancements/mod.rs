@@ -1,7 +1,7 @@
 use super::*;
 use gpu_test::wait;
-use alchemii_gpu::PresentationOptions;
-use alchemii_render::{Draw, Image};
+use rewiind_gpu::PresentationOptions;
+use rewiind_render::{Draw, Image};
 use std::sync::{Arc, Mutex};
 
 fn adapter() -> Option<gpu_test::Gfx> {

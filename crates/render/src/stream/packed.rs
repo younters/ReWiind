@@ -1,6 +1,6 @@
 use super::{MAX_RECORD, invalid};
 use crate::{Copy, Image, Palette, Range, Rect};
-use alchemii_gx::{Primitive, State, Vertex};
+use rewiind_gx::{Primitive, State, Vertex};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
 

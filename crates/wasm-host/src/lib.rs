@@ -1,17 +1,17 @@
 //! The native host of a game module (docs/wasm-host-abi.md). The module a browser build
-//! makes, `alchemii-game.wasm`, runs here under Wasmtime as the machine of the ordinary desktop
+//! makes, `rewiind-game.wasm`, runs here under Wasmtime as the machine of the ordinary desktop
 //! session: the session calls the module's machine exports, and the module's machine calls
 //! the session's [`Host`] through the `host_*` imports. Its render stream goes to the desktop
 //! GPU worker, so the window, HOME screen, input, sound and saves are a native game's.
 
-use alchemii_disc::{Disc, SharedCache};
-use alchemii_runtime::desktop::machine_abi::{self as abi, Boot, Description, ReportRequest};
-use alchemii_runtime::desktop::session::{BootRequest, Guest, SessionMachine};
-use alchemii_runtime::desktop::stream_sink::PacketSink;
-use alchemii_runtime::desktop::worker_graphics::FIELD;
-use alchemii_runtime::desktop::{DiscIdentity, FastMode, GpuWorker};
-use alchemii_runtime::{AudioBlock, Config, Host, Profile, ReadRequest, Stop};
-use alchemii_wii::storage::Change;
+use rewiind_disc::{Disc, SharedCache};
+use rewiind_runtime::desktop::machine_abi::{self as abi, Boot, Description, ReportRequest};
+use rewiind_runtime::desktop::session::{BootRequest, Guest, SessionMachine};
+use rewiind_runtime::desktop::stream_sink::PacketSink;
+use rewiind_runtime::desktop::worker_graphics::FIELD;
+use rewiind_runtime::desktop::{DiscIdentity, FastMode, GpuWorker};
+use rewiind_runtime::{AudioBlock, Config, Host, Profile, ReadRequest, Stop};
+use rewiind_wii::storage::Change;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -57,7 +57,7 @@ impl WasmGuest {
     /// The disc identity and machine configuration the module was built for.
     pub fn describe(&self) -> Result<(DiscIdentity, Config, Description)> {
         let mut instance = self.instantiate(Box::new(NoHost))?;
-        let describe = instance.export::<(), i32>("alchemii_describe")?;
+        let describe = instance.export::<(), i32>("rewiind_describe")?;
         instance.call(&describe, ())?;
         let bytes = instance
             .take_message(abi::SEND_DESCRIPTION)
@@ -135,7 +135,7 @@ fn engine() -> Result<Engine> {
     Engine::new(&config).map_err(text)
 }
 
-/// Compiles `module` for this machine ahead of its first launch (`alchemii build --wasm`), so
+/// Compiles `module` for this machine ahead of its first launch (`rewiind build --wasm`), so
 /// the launch only loads the cached code. Returns the cached file.
 pub fn precompile(module: &Path) -> Result<PathBuf> {
     let (_, cached) = compile(&engine()?, module)?;
@@ -252,7 +252,7 @@ fn write_bytes(caller: &mut Caller<'_, State>, pointer: u32, bytes: &[u8]) -> wa
     Ok(())
 }
 
-/// A file the module opened. The disc image itself is decoded here, as `alchemii serve`
+/// A file the module opened. The disc image itself is decoded here, as `rewiind serve`
 /// does for browsers, so the module always reads a plain dump whatever the source format.
 enum Source {
     File(File),
@@ -327,7 +327,7 @@ fn read_at(file: &File, mut offset: u64, mut output: &mut [u8]) -> bool {
 }
 
 fn imports(linker: &mut Linker<State>) -> Result<()> {
-    let m = "alchemii";
+    let m = "rewiind";
     let wrap = |error: wasmtime::Error| error.to_string();
     // Files: the disc, its folder's files, and the boot ROM.
     linker
@@ -712,7 +712,7 @@ impl Instance_ {
 
     /// Writes `bytes` to the module's scratch buffer and returns their length.
     fn buffer(&mut self, bytes: &[u8]) -> Result<u32> {
-        let buffer = self.export::<u32, u32>("alchemii_buffer")?;
+        let buffer = self.export::<u32, u32>("rewiind_buffer")?;
         let pointer = self.call(&buffer, bytes.len() as u32)?;
         let data = self.memory.data_mut(&mut self.store);
         slice_mut(data, pointer, bytes.len() as u32)
@@ -728,7 +728,7 @@ struct Exports {
     metric: TypedFunc<u32, u64>,
     storage: TypedFunc<u32, i32>,
     card: TypedFunc<(u32, u32), i32>,
-    /// `alchemii_machine_state`; modules built before save states lack it.
+    /// `rewiind_machine_state`; modules built before save states lack it.
     state: Option<TypedFunc<(u32, u32), i32>>,
 }
 
@@ -783,16 +783,16 @@ impl Guest for WasmGuest {
             instance.store.data_mut().rom = Some(request.rom.to_vec());
         }
         let length = instance.buffer(&serde_json::to_vec(&boot).map_err(text)?)?;
-        let boot_export = instance.export::<u32, i32>("alchemii_machine_boot")?;
+        let boot_export = instance.export::<u32, i32>("rewiind_machine_boot")?;
         if instance.call(&boot_export, length)? < 0 {
             return Err(instance.error("the game module did not boot"));
         }
         let exports = Exports {
-            run: instance.export("alchemii_machine_run")?,
-            metric: instance.export("alchemii_machine_metric")?,
-            storage: instance.export("alchemii_machine_storage")?,
-            card: instance.export("alchemii_machine_card")?,
-            state: instance.export("alchemii_machine_state").ok(),
+            run: instance.export("rewiind_machine_run")?,
+            metric: instance.export("rewiind_machine_metric")?,
+            storage: instance.export("rewiind_machine_storage")?,
+            card: instance.export("rewiind_machine_card")?,
+            state: instance.export("rewiind_machine_state").ok(),
         };
         Ok(WasmMachine { instance, exports })
     }
@@ -882,21 +882,21 @@ impl SessionMachine for WasmMachine {
             .call(&self.exports.card, (slot as u32, abi::CARD_SAVED));
     }
 
-    fn insert_memory_card(&mut self, slot: alchemii_card::Slot, image: Vec<u8>) -> Result<()> {
+    fn insert_memory_card(&mut self, slot: rewiind_card::Slot, image: Vec<u8>) -> Result<()> {
         let length = self.instance.buffer(&image)?;
-        let index = u32::from(slot != alchemii_card::Slot::A);
-        self.status("alchemii_machine_insert_card", (index, length))
+        let index = u32::from(slot != rewiind_card::Slot::A);
+        self.status("rewiind_machine_insert_card", (index, length))
             .map(|_| ())
     }
 
     fn plug_remote_extension(
         &mut self,
         index: usize,
-        kind: alchemii_wii::remote::ExtensionKind,
+        kind: rewiind_wii::remote::ExtensionKind,
         motion_plus: bool,
     ) {
         let _ = self.call0(
-            "alchemii_machine_plug",
+            "rewiind_machine_plug",
             (
                 index as u32,
                 abi::extension_code(kind),
@@ -906,11 +906,11 @@ impl SessionMachine for WasmMachine {
     }
 
     fn set_display_aspect_detection(&mut self, enabled: bool) {
-        let _ = self.call0("alchemii_machine_aspect", u32::from(enabled));
+        let _ = self.call0("rewiind_machine_aspect", u32::from(enabled));
     }
 
     fn force_fallback(&mut self, force: bool) {
-        let _ = self.call0("alchemii_machine_fallback", u32::from(force));
+        let _ = self.call0("rewiind_machine_fallback", u32::from(force));
     }
 
     fn attach_fast_dsp(&mut self, _quantum_ms: f64) -> Result<()> {
@@ -919,17 +919,17 @@ impl SessionMachine for WasmMachine {
     }
 
     fn enable_report(&mut self, samples: bool) {
-        let _ = self.call0("alchemii_machine_enable_report", u32::from(samples));
+        let _ = self.call0("rewiind_machine_enable_report", u32::from(samples));
     }
 
     fn attach_gpu(&mut self, gpu: &GpuWorker) -> Result<()> {
         self.instance.store.data_mut().graphics = Some(gpu.stream_sink()?);
-        self.status("alchemii_machine_graphics", (1u32, 0u32))
+        self.status("rewiind_machine_graphics", (1u32, 0u32))
             .map(|_| ())
     }
 
     fn take_diagnostics(&mut self) -> Vec<String> {
-        if self.call0("alchemii_machine_diagnostics", ()).is_err() {
+        if self.call0("rewiind_machine_diagnostics", ()).is_err() {
             return Vec::new();
         }
         let mut lines = Vec::new();
@@ -959,7 +959,7 @@ impl SessionMachine for WasmMachine {
         let length = self
             .instance
             .buffer(&serde_json::to_vec(&request).map_err(text)?)?;
-        self.status("alchemii_machine_report", length)?;
+        self.status("rewiind_machine_report", length)?;
         let bytes = self
             .instance
             .take_message(abi::SEND_REPORT)
@@ -990,7 +990,7 @@ impl SessionMachine for WasmMachine {
     }
 
     fn restore_state(&mut self, bytes: &[u8], resume: bool) -> Result<()> {
-        const OLDER: &str = "the game was prepared by an older Alchemii";
+        const OLDER: &str = "the game was prepared by an older ReWiind";
         let state = self
             .exports
             .state

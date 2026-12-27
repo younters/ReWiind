@@ -265,8 +265,8 @@ mod tests {
         storage::{StorageArea, persist},
     };
     use crate::{Config, HardwareConfig, Machine, NullBus, Profile, hw, snapshot};
-    use alchemii_card::{Slot, directory, edit_save, flash_identifier, format};
-    use alchemii_wii::storage::{Attributes, Change};
+    use rewiind_card::{Slot, directory, edit_save, flash_identifier, format};
+    use rewiind_wii::storage::{Attributes, Change};
 
     const MIIS: &str = "/shared2/menu/FaceLib/RFL_DB.dat";
     const OWN: &str = "/title/00010000/00000000/data/save.bin";
@@ -280,7 +280,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("alchemii-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         root
     }
@@ -298,7 +298,7 @@ mod tests {
             machine.attach_gamecube(HardwareConfig::default(), vec![], None, Files(records));
             machine
                 .initialize_wii_services(
-                    alchemii_wii::services::DiscInfo::extracted([0; 32], 0, 58),
+                    rewiind_wii::services::DiscInfo::extracted([0; 32], 0, 58),
                     &Default::default(),
                     &Default::default(),
                 )
@@ -309,7 +309,7 @@ mod tests {
             }
         }
 
-        fn storage(&mut self) -> &mut alchemii_wii::storage::Storage {
+        fn storage(&mut self) -> &mut rewiind_wii::storage::Storage {
             self.machine.hardware.as_mut().unwrap().storage()
         }
 

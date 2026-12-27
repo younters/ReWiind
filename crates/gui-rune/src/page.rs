@@ -2,7 +2,7 @@
 //! home menu's [`Menu`] on the site's page, and [`WebGame`], the HOME screen and stats overlay
 //! on the canvas stacked over a title's game canvas. Both talk to the page only through a
 //! [`PageLink`]: JSON calls answered synchronously from the page's caches (`web.rs` binds it
-//! to `globalThis.alchemiiShell`; the tests bind it to a recorder).
+//! to `globalThis.rewiindShell`; the tests bind it to a recorder).
 
 mod state;
 
@@ -15,12 +15,12 @@ use crate::menu::{Menu, Poll, Tile};
 use crate::overlay::{self, Meter, Overlay};
 use crate::panels::{Action, Content, Kind};
 use crate::settings::{Data, Disc, Offered, Sound};
-use alchemii_gui::calibration::{CalibrationAction, CalibrationScreen};
-use alchemii_gui::controls::Controls;
-use alchemii_gui::display::{
+use rewiind_gui::calibration::{CalibrationAction, CalibrationScreen};
+use rewiind_gui::controls::Controls;
+use rewiind_gui::display::{
     Capabilities, Edits, Gpu, Preferences, Shown, Surface, Upscaler, Values,
 };
-use alchemii_gui::pads::{PadButton, PadNavigation};
+use rewiind_gui::pads::{PadButton, PadNavigation};
 use rune::{AppSpec, Cx, El, ImageCache, Key, KeyEvent, Pixels, Tx, Waker, el};
 use serde_json::{Value, json};
 use state::GameState;
@@ -33,7 +33,7 @@ pub trait PageLink: 'static {
 }
 
 /// The browser's pages: Display (with Performance pacing), Sound, Overlay, Controls (through
-/// `Menu::controls`) and one DSU server, which `alchemii serve`'s relay reaches; the browser
+/// `Menu::controls`) and one DSU server, which `rewiind serve`'s relay reaches; the browser
 /// has no disc cache.
 const OFFERED: Offered = Offered {
     display: true,
@@ -72,7 +72,7 @@ impl WebMenu {
     }
 }
 
-/// The page's controllers through the desktop's own menu mapping (`alchemii_gui::pads`): the
+/// The page's controllers through the desktop's own menu mapping (`rewiind_gui::pads`): the
 /// page reads the Gamepad API with its bindings and learned mappings and passes each pad's
 /// inputs in the bindings' order.
 #[derive(Default)]
@@ -100,7 +100,7 @@ impl Pads {
         let epoch = *self.epoch.get_or_insert_with(rune::time::Instant::now);
         let home = self
             .home
-            .pressed(samples.iter().map(Vec::as_slice), alchemii_gui::pads::HOME);
+            .pressed(samples.iter().map(Vec::as_slice), rewiind_gui::pads::HOME);
         let steps = self
             .navigation
             .step(samples.iter().map(Vec::as_slice), epoch.elapsed())
@@ -183,7 +183,7 @@ impl Menu for WebMenu {
     }
 
     fn empty_text(&self) -> &'static str {
-        "No games on this site yet. Build one with alchemii build --site, then add its disc here."
+        "No games on this site yet. Build one with rewiind build --site, then add its disc here."
     }
 
     fn poll(&mut self) -> Poll {
@@ -384,7 +384,7 @@ impl Menu for WebMenu {
                     .map(|pad| {
                         pad["name"]
                             .as_str()
-                            .map(|name| alchemii_gui::ports::Gamepad {
+                            .map(|name| rewiind_gui::ports::Gamepad {
                                 name: name.to_owned(),
                                 guid: String::new(),
                                 motion: false,
@@ -902,7 +902,7 @@ impl WebGame {
 /// The overlay canvas's app; the page's overlay preferences come from `page`.
 pub fn game_app(page: Rc<dyn PageLink>) -> rune::App<WebGame> {
     let overlay = Overlay::from_value(page.call("overlay", Value::Null).ok().as_ref());
-    let mut spec = AppSpec::without_init("Alchemii", (640.0, 480.0), game_view);
+    let mut spec = AppSpec::without_init("ReWiind", (640.0, 480.0), game_view);
     spec.setup = Some(game_setup);
     spec.poll = Some(|s: &mut WebGame, _, tx: &mut Tx| {
         if s.home.is_some() || s.calibration.is_some() {
@@ -1235,7 +1235,7 @@ pub(crate) mod tests {
         let mut state = json!({
             "console":"wii","pads":[{"slot":0,"id":"USB Gamepad","standard":false,"learned":true},{"slot":1,"id":"Arcade controller","standard":false,"learned":false}],
             "remotes":{"extensions":["nunchuk","none","none","none"],"swingStrength":1.2},
-            "phone":{"available":true,"url":"https://alchemii.example/phone#demo","peers":[{"slot":0,"name":"Phone","via":"direct"},{"slot":1,"name":"Tablet","via":"relay"}]},
+            "phone":{"available":true,"url":"https://rewiind.example/phone#demo","peers":[{"slot":0,"name":"Phone","via":"direct"},{"slot":1,"name":"Tablet","via":"relay"}]},
             "storage":{"enabled":true,"persistent":true},
             "downloads":{"report":true,"capture":true,"recording":true},
             "calibrationItems":[["Manual","calibrate-pointer"],["Automatic","auto-calibrate-pointer"],["Clear","clear-automatic-calibration"],["Reset","reset-pointer-calibration"]]

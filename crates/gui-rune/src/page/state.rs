@@ -2,7 +2,7 @@
 //! the sections they support. Only the adapter knows the page's hook names.
 use super::{PageLink, Value, json};
 use crate::panels::{Action, Content, Kind, Pad};
-use alchemii_gui::calibration::{CalibrationScreen, CalibrationStage};
+use rewiind_gui::calibration::{CalibrationScreen, CalibrationStage};
 use serde::Deserialize;
 
 #[derive(Default, Deserialize)]

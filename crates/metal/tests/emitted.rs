@@ -9,13 +9,13 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Backend, Binding, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
     CompareFunction, DepthState, ErrorFilter, Format, Id, PipelineDesc, PipelineKind, ShaderCode,
     Status, VertexAttribute, VertexFormat, VertexLayout,
 };
-use alchemii_metal::{Device, Metal, Options};
-use alchemii_shader::{
+use rewiind_metal::{Device, Metal, Options};
+use rewiind_shader::{
     EfbOutput, Key, Utility, VertexInputs, efb_msl, enhanced_efb_msl, general_msl, msl,
     trimmed_efb_msl, utility_msl, vertex_inputs,
 };

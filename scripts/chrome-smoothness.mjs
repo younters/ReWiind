@@ -12,19 +12,19 @@ export function observeFields(from, to) {
         const start = performance.now();
         const instance = await instantiate(...args);
         const e = instance.exports;
-        if (!e?.alchemii_step) return instance;
-        globalThis.alchemiiInstantiateMs = performance.now() - start;
+        if (!e?.rewiind_step) return instance;
+        globalThis.rewiindInstantiateMs = performance.now() - start;
         let previous;
         function step() {
-            const result = e.alchemii_step();
-            const field = Number(e.alchemii_metric(3));
+            const result = e.rewiind_step();
+            const field = Number(e.rewiind_metric(3));
             if (field !== previous && field >= from && field <= to) {
-                performance.mark("alchemii-field-" + field);
+                performance.mark("rewiind-field-" + field);
             }
             previous = field;
             return result;
         }
-        return { exports: { ...e, alchemii_step: step } };
+        return { exports: { ...e, rewiind_step: step } };
     };
 }
 
@@ -36,8 +36,8 @@ export function smoothness(events, from, to, paced) {
     const workerCpu = new Map();
     for (const { name, ts, tts } of events) {
         if (name === "Display::FrameDisplayed") displays.push(ts);
-        else if (name.startsWith("alchemii-field-")) {
-            const field = Number(name.slice("alchemii-field-".length));
+        else if (name.startsWith("rewiind-field-")) {
+            const field = Number(name.slice("rewiind-field-".length));
             if (fields.has(field)) throw new Error(`duplicate field ${field}`);
             fields.set(field, ts);
             if (Number.isFinite(tts)) workerCpu.set(field, tts);

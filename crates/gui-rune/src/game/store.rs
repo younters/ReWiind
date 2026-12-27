@@ -8,12 +8,12 @@ use crate::host::dsu::{self, DsuServerConfig, DsuServerStatus};
 use crate::overlay::{self, Overlay};
 use crate::ports::Sources;
 use crate::settings::{Data, Disc, Offered, RunningSettings, Sound, Store};
-use alchemii_gui::controls::Controls;
-use alchemii_gui::display::{Capabilities, Edits, Preferences, Values};
-use alchemii_runtime::desktop::host::{
+use rewiind_gui::controls::Controls;
+use rewiind_gui::display::{Capabilities, Edits, Preferences, Values};
+use rewiind_runtime::desktop::host::{
     ControllerStatus, DsuCalibration, HostCommand, HostLink, SettingsContext,
 };
-use alchemii_runtime::desktop::{edit_settings_file, read_settings_file};
+use rewiind_runtime::desktop::{edit_settings_file, read_settings_file};
 use std::sync::Arc;
 
 /// What HOME says until the session has published its controllers.
@@ -218,7 +218,7 @@ impl Store for GameStore {
             .config
             .ok_or("This game has no settings file for its controllers.")?;
         Ok(Controls::read(
-            &alchemii_runtime::desktop::read_settings_file(&path)?,
+            &rewiind_runtime::desktop::read_settings_file(&path)?,
         ))
     }
 
@@ -227,7 +227,7 @@ impl Store for GameStore {
             .status()?
             .config
             .ok_or("This game has no settings file for its controllers.")?;
-        alchemii_runtime::desktop::edit_settings_file(&path, |config| controls.write(config))?;
+        rewiind_runtime::desktop::edit_settings_file(&path, |config| controls.write(config))?;
         self.saved = true;
         Ok(())
     }

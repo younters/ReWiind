@@ -13,7 +13,7 @@ mod cpu_hot_path {
     include!("machine/cpu_hot_path.rs.txt");
 }
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Bus, BusRead, BusWrite, Config, Event, Machine, NullBus, Profile, ReadRequest, Region,
     Relocation, RuntimeTable, Stop,
     ppc::{self, Access, Fault, State, Store},
@@ -330,7 +330,7 @@ fn test_entry(m: &mut Machine, id: u32, deadline: u64) {
 }
 
 static CODE: RuntimeTable = RuntimeTable {
-    version: alchemii_runtime::INTERFACE_VERSION,
+    version: rewiind_runtime::INTERFACE_VERSION,
     regions: &[Region {
         module: 0,
         section: 0,
@@ -413,7 +413,7 @@ fn compiled_special_registers_match_fallback() {
     }
 
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 0,
             section: 0,
@@ -559,7 +559,7 @@ fn old_instructions_remain_visible_until_alias_invalidation() {
 
 const REL_BYTES: &[u8] = &[0x48, 0, 0, 0, 0x38, 0x60, 0, 17, 0x4e, 0x80, 0, 0x20];
 static MODULE: RuntimeTable = RuntimeTable {
-    version: alchemii_runtime::INTERFACE_VERSION,
+    version: rewiind_runtime::INTERFACE_VERSION,
     regions: &[
         Region {
             module: 7,
@@ -655,7 +655,7 @@ fn relocated_module_binds_two_instances_and_unresolved_handler() {
 
 #[test]
 fn multiple_relocated_instances_keep_entry_checks_across_restore() {
-    use alchemii_runtime::{HardwareConfig, Host};
+    use rewiind_runtime::{HardwareConfig, Host};
 
     struct Silent;
     impl Host for Silent {}
@@ -664,7 +664,7 @@ fn multiple_relocated_instances_keep_entry_checks_across_restore() {
     const ALIAS: u32 = 0x8000_0000;
     const PROGRAM: [[u8; 4]; 2] = [d(14, 7, 7, 1).to_be_bytes(), 0x4e80_0020u32.to_be_bytes()];
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 7,
             section: 1,
@@ -769,7 +769,7 @@ fn linked_call_returns_match_fallback_in_both_directions() {
         BLR.to_be_bytes(),
     ];
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 0,
             section: 0,
@@ -962,7 +962,7 @@ fn branch_into_a_translated_region_and_return_to_fallback() {
 
 #[test]
 fn cross_region_call_boundaries_match_fallback() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         HardwareConfig, Host,
         hw::{AI, PI},
     };
@@ -1026,7 +1026,7 @@ fn cross_region_call_boundaries_match_fallback() {
     }
 
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[
             Region {
                 module: 0,
@@ -1109,7 +1109,7 @@ fn cross_region_call_boundaries_match_fallback() {
             if !fallback {
                 assert!(!std::ptr::fn_addr_eq(
                     m.call_table[1],
-                    callee as alchemii_runtime::RegionFn
+                    callee as rewiind_runtime::RegionFn
                 ));
             }
         }
@@ -1155,7 +1155,7 @@ fn cross_region_call_boundaries_match_fallback() {
 fn relocated_entry_reports_the_original_faulting_instruction_fields() {
     // The loader patched the lower half of lfd r3,0(r4) to the offset 1.
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 2,
             section: 1,
@@ -1198,7 +1198,7 @@ fn relocated_entry_reports_the_original_faulting_instruction_fields() {
 fn a_section_with_a_branch_out_of_reach_does_not_bind() {
     for (addend, bound) in [(0x0200_0ffcu32, true), (0x0200_1000, false)] {
         let table: &'static RuntimeTable = Box::leak(Box::new(RuntimeTable {
-            version: alchemii_runtime::INTERFACE_VERSION,
+            version: rewiind_runtime::INTERFACE_VERSION,
             regions: Box::leak(Box::new([Region {
                 module: 2,
                 section: 1,
@@ -1448,7 +1448,7 @@ const FIFO_PROGRAM: [u32; 25] = {
 };
 
 fn run_fifo_stream(m: &mut Machine, _: u32, deadline: u64) {
-    use alchemii_runtime::RegionStore;
+    use rewiind_runtime::RegionStore;
 
     let pc = m.cpu.pc;
     let start = ((pc - 0x1000) / 4) as usize;
@@ -1501,7 +1501,7 @@ fn run_fifo_stream(m: &mut Machine, _: u32, deadline: u64) {
 
 #[test]
 fn compiled_fifo_stream_matches_fallback_across_bursts_and_interrupts() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         HardwareConfig, Host,
         hw::{CP, FIFO, PE, PI},
     };
@@ -1509,7 +1509,7 @@ fn compiled_fifo_stream_matches_fallback_across_bursts_and_interrupts() {
     impl Host for Silent {}
 
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 0,
             section: 0,
@@ -1635,7 +1635,7 @@ fn compiled_fifo_stream_matches_fallback_across_bursts_and_interrupts() {
 #[cfg(feature = "play-layout")]
 #[test]
 fn inline_gather_appends_match_the_runtime_port_path() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         HardwareConfig, Host, RegionStore,
         hw::{FIFO, PI},
         region_abi::play_inline_gather_store,
@@ -1809,7 +1809,7 @@ fn inline_gather_appends_match_the_runtime_port_path() {
 
 #[test]
 fn partial_fifo_burst_keeps_legacy_snapshot_bytes() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         HardwareConfig, Host,
         hw::{FIFO, PI},
     };
@@ -1910,7 +1910,7 @@ fn compiled_cache_probe_matches_reference_faults() {
 
 #[test]
 fn exact_mmio_polls_match_fallback_while_dsp_waits_and_replies() {
-    use alchemii_runtime::{
+    use rewiind_runtime::{
         HardwareConfig, Host,
         hw::{DSP, PI, VI},
     };
@@ -1995,7 +1995,7 @@ fn exact_mmio_polls_match_fallback_while_dsp_waits_and_replies() {
     }
 
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 0,
             section: 0,
@@ -2188,7 +2188,7 @@ fn indirect_branches_dispatch_in_the_primary_binding_until_invalidation() {
     }
 
     static TABLE: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION,
+        version: rewiind_runtime::INTERFACE_VERSION,
         regions: &[Region {
             module: 0,
             section: 0,
@@ -2254,7 +2254,7 @@ fn indirect_branches_dispatch_in_the_primary_binding_until_invalidation() {
 #[cfg(feature = "play-layout")]
 #[test]
 fn inline_mtmsr_applies_only_writes_the_helper_would_apply_unchanged() {
-    use alchemii_runtime::region_abi::{
+    use rewiind_runtime::region_abi::{
         play_inline_mtmsr, play_layout, pprt_play_enter_slice, pprt_play_mtmsr_ee,
         pprt_refresh_limits,
     };
@@ -2278,7 +2278,7 @@ fn inline_mtmsr_applies_only_writes_the_helper_would_apply_unchanged() {
     }
 
     struct Silent;
-    impl alchemii_runtime::Host for Silent {}
+    impl rewiind_runtime::Host for Silent {}
 
     /// A machine in a slice entered with `start` as the MSR and running with `old`, and the
     /// countdown after the `mtmsr`: `spent` cycles into the slice (more than the slice when
@@ -2286,7 +2286,7 @@ fn inline_mtmsr_applies_only_writes_the_helper_would_apply_unchanged() {
     fn started(start: u32, old: u32, setup: Setup, spent: i32) -> (Machine, i32) {
         let mut m = machine();
         m.attach_gamecube(
-            alchemii_runtime::HardwareConfig::default(),
+            rewiind_runtime::HardwareConfig::default(),
             Vec::new(),
             None,
             Silent,
@@ -2527,7 +2527,7 @@ fn inline_mtmsr_applies_only_writes_the_helper_would_apply_unchanged() {
 #[cfg(feature = "play-layout")]
 #[test]
 fn play_waits_for_the_loop_edge_to_deliver_an_external_interrupt() {
-    use alchemii_runtime::region_abi::{
+    use rewiind_runtime::region_abi::{
         pprt_boundary_step, pprt_play_after_unwind, pprt_play_enter_slice, pprt_play_rfi,
         pprt_refresh_limits,
     };
@@ -2577,8 +2577,8 @@ fn play_waits_for_the_loop_edge_to_deliver_an_external_interrupt() {
 #[cfg(feature = "play-layout")]
 #[test]
 fn play_rfi_matches_the_unwound_evaluator_path() {
-    use alchemii_runtime::RfiUnwind::{self, *};
-    use alchemii_runtime::region_abi::{
+    use rewiind_runtime::RfiUnwind::{self, *};
+    use rewiind_runtime::region_abi::{
         pprt_play_abort, pprt_play_after_unwind, pprt_play_enter_slice, pprt_play_rfi,
         pprt_refresh_limits,
     };
@@ -2603,12 +2603,12 @@ fn play_rfi_matches_the_unwound_evaluator_path() {
     }
 
     struct Silent;
-    impl alchemii_runtime::Host for Silent {}
+    impl rewiind_runtime::Host for Silent {}
 
     fn started(msr: u32, srr0: u32, srr1: u32, setup: Setup) -> (Machine, i32, u64) {
         let mut m = machine();
         m.attach_gamecube(
-            alchemii_runtime::HardwareConfig::default(),
+            rewiind_runtime::HardwareConfig::default(),
             Vec::new(),
             None,
             Silent,
@@ -2637,7 +2637,7 @@ fn play_rfi_matches_the_unwound_evaluator_path() {
         }
         if setup == Setup::Nested {
             // As the trampoline of a region called at dispatch depth one stores it.
-            let offset = alchemii_runtime::region_abi::play_layout().entry_depth as usize;
+            let offset = rewiind_runtime::region_abi::play_layout().entry_depth as usize;
             // SAFETY: The offset is that of the `u32` field `PlayState::entry_depth`.
             unsafe {
                 std::ptr::from_mut(&mut m)
@@ -2806,8 +2806,8 @@ fn play_rfi_matches_the_unwound_evaluator_path() {
 #[cfg(feature = "play-layout")]
 #[test]
 fn play_isync_matches_the_unwound_evaluator_path() {
-    use alchemii_runtime::RfiUnwind::{self, *};
-    use alchemii_runtime::region_abi::{
+    use rewiind_runtime::RfiUnwind::{self, *};
+    use rewiind_runtime::region_abi::{
         pprt_play_abort, pprt_play_after_unwind, pprt_play_enter_slice, pprt_play_rfi,
         pprt_play_rfi_enter, pprt_refresh_limits,
     };
@@ -2825,12 +2825,12 @@ fn play_isync_matches_the_unwound_evaluator_path() {
     }
 
     struct Silent;
-    impl alchemii_runtime::Host for Silent {}
+    impl rewiind_runtime::Host for Silent {}
 
     fn started(msr: u32, setup: Setup) -> (Machine, i32, u64) {
         let mut m = machine();
         m.attach_gamecube(
-            alchemii_runtime::HardwareConfig::default(),
+            rewiind_runtime::HardwareConfig::default(),
             Vec::new(),
             None,
             Silent,
@@ -2852,7 +2852,7 @@ fn play_isync_matches_the_unwound_evaluator_path() {
             deadline = m.time + 10;
         }
         if setup == Setup::Nested {
-            let offset = alchemii_runtime::region_abi::play_layout().entry_depth as usize;
+            let offset = rewiind_runtime::region_abi::play_layout().entry_depth as usize;
             // SAFETY: The offset is that of the `u32` field `PlayState::entry_depth`.
             unsafe {
                 std::ptr::from_mut(&mut m)

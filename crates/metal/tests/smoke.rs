@@ -6,15 +6,15 @@
 use objc2_metal::{
     MTLCompareFunction, MTLSamplerAddressMode, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
 };
-use alchemii_metal::device::{Device, Format, READ_ROW_ALIGNMENT};
-use alchemii_metal::encoder::{self, ColourAttachment, Encoder, Start};
-use alchemii_metal::pipeline::{self, Compilation, DepthStates, PipelineSpec};
-use alchemii_metal::presenter::{Presentation, Presenter};
-use alchemii_metal::queue::Queue;
-use alchemii_metal::read::{ReadSlot, ReadState};
-use alchemii_metal::rings::Rings;
-use alchemii_metal::texture::{self, Rect, SamplerSpec, Texture, TextureSpec};
-use alchemii_metal::{library, pipeline::DepthState};
+use rewiind_metal::device::{Device, Format, READ_ROW_ALIGNMENT};
+use rewiind_metal::encoder::{self, ColourAttachment, Encoder, Start};
+use rewiind_metal::pipeline::{self, Compilation, DepthStates, PipelineSpec};
+use rewiind_metal::presenter::{Presentation, Presenter};
+use rewiind_metal::queue::Queue;
+use rewiind_metal::read::{ReadSlot, ReadState};
+use rewiind_metal::rings::Rings;
+use rewiind_metal::texture::{self, Rect, SamplerSpec, Texture, TextureSpec};
+use rewiind_metal::{library, pipeline::DepthState};
 
 const SHADERS: &str = r#"
 #include <metal_stdlib>
@@ -50,7 +50,7 @@ fn draws_uploads_reads_and_presents() {
     eprintln!(
         "Metal device {}, validation requested: {}",
         device.name(),
-        alchemii_metal::device::validation_requested()
+        rewiind_metal::device::validation_requested()
     );
     let mut queue = Queue::new(&device).expect("queue");
     let mut rings = Rings::default();

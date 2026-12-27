@@ -6,28 +6,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The per-user Wii storage area, `Alchemii/Wii` in the platform's data directory. On macOS
+/// The per-user Wii storage area, `ReWiind/Wii` in the platform's data directory. On macOS
 /// that is `~/Library/Application Support`, where earlier builds kept it, so saves remain.
 pub(super) fn wii_storage() -> Result<PathBuf, String> {
-    Ok(alchemii_directory()?.join("Wii"))
+    Ok(rewiind_directory()?.join("Wii"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn settings() -> Result<PathBuf, String> {
-    Ok(alchemii_directory()?.join("settings.json"))
+    Ok(rewiind_directory()?.join("settings.json"))
 }
 
-fn alchemii_directory() -> Result<PathBuf, String> {
+fn rewiind_directory() -> Result<PathBuf, String> {
     match test_directory(std::env::current_exe().ok().as_deref(), std::env::vars_os()) {
         Some(scratch) => Ok(scratch),
         // This crate's own tests, wherever Cargo put them.
-        None if cfg!(test) => Ok(std::env::temp_dir().join("alchemii/test-storage")),
-        None => Ok(data_directory()?.join("Alchemii")),
+        None if cfg!(test) => Ok(std::env::temp_dir().join("rewiind/test-storage")),
+        None => Ok(data_directory()?.join("ReWiind")),
     }
 }
 
 /// Names the folder tests use instead of `test-storage` beside the build. Only tests heed it.
-const TEST_DIRECTORY: &str = "ALCHEMII_TEST_DIRECTORY";
+const TEST_DIRECTORY: &str = "REWIIND_TEST_DIRECTORY";
 
 /// Under `cargo test` the player's own library, saves and settings are out of reach, whatever a
 /// test forgets: a folder in the build directory stands in for them. A test program is one in
@@ -111,7 +111,7 @@ fn data_directory() -> Result<PathBuf, String> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn data_directory() -> Result<PathBuf, String> {
-    Ok(home()?.join(".alchemii"))
+    Ok(home()?.join(".rewiind"))
 }
 
 #[cfg(test)]
@@ -131,28 +131,28 @@ mod tests {
                     .map(|(name, value)| (name.into(), value.into())),
             )
         };
-        let cargo = ("CARGO_BIN_EXE_alchemii", "/t/debug/alchemii");
+        let cargo = ("CARGO_BIN_EXE_rewiind", "/t/debug/rewiind");
         let own = (TEST_DIRECTORY, "/own");
         assert_eq!(
             scratch("/t/debug/deps/disc-0123", &[]),
             Some("/t/debug/test-storage".into())
         );
         assert_eq!(
-            scratch("/t/debug/build/alchemii-runtime/0123/out/disc-0123", &[]),
+            scratch("/t/debug/build/rewiind-runtime/0123/out/disc-0123", &[]),
             Some("/t/debug/test-storage".into())
         );
-        assert_eq!(scratch("/games/out/alchemii-game", &[]), None);
+        assert_eq!(scratch("/games/out/rewiind-game", &[]), None);
         assert_eq!(
-            scratch("/game/alchemii-game", &[cargo]),
+            scratch("/game/rewiind-game", &[cargo]),
             Some("/t/debug/test-storage".into())
         );
         assert_eq!(
-            scratch("/game/alchemii-game", &[own, cargo]),
+            scratch("/game/rewiind-game", &[own, cargo]),
             Some("/own".into())
         );
         // The app itself, also from `cargo run`.
         assert_eq!(
-            scratch("/t/debug/alchemii", &[("CARGO_PKG_NAME", "alchemii"), own]),
+            scratch("/t/debug/rewiind", &[("CARGO_PKG_NAME", "rewiind"), own]),
             None
         );
     }

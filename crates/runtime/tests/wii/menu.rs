@@ -3,7 +3,7 @@
 
 use super::services::*;
 use super::*;
-use alchemii_wii::storage::{Attributes, Change};
+use rewiind_wii::storage::{Attributes, Change};
 use std::cell::Cell;
 
 const MENU: u64 = wii::WII_MENU_TITLE;

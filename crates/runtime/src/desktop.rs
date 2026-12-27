@@ -103,7 +103,7 @@ pub use preferences::{
 /// What the display back end offers here (GPU sample counts, anisotropy, texture size, vsync
 /// modes), for a settings menu outside a running game. It opens and drops a device.
 #[cfg(feature = "window-shell")]
-pub fn display_capabilities() -> Result<alchemii_gui::display::Capabilities, String> {
+pub fn display_capabilities() -> Result<rewiind_gui::display::Capabilities, String> {
     gpu::probe_display()
 }
 pub mod machine_abi;
@@ -139,7 +139,7 @@ pub use gpu::Worker as GpuWorker;
 use crate::{
     Config, HardwareConfig, Host, Machine, NullBus, Profile, RuntimeTable, Stop, ppc, wii,
 };
-use alchemii_disc::{Console, Disc, main_address};
+use rewiind_disc::{Console, Disc, main_address};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -181,7 +181,7 @@ pub fn write_host_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A short name for the window: the disc's game code.
 #[cfg(feature = "window-shell")]
 fn title_name(disc: &Disc) -> String {
-    format!("Alchemii · {}", disc.identity.identifier)
+    format!("ReWiind · {}", disc.identity.identifier)
 }
 
 pub fn disc_title(disc: &Disc) -> u64 {
@@ -273,7 +273,7 @@ pub struct MachineSettings {
     pub dsp_silent: bool,
     pub dsp_irom: Option<Vec<u16>>,
     pub dsp_coefficients: Option<Vec<u16>>,
-    pub region: Option<alchemii_wii::Region>,
+    pub region: Option<rewiind_wii::Region>,
     pub language: Option<u8>,
     pub widescreen: Option<bool>,
     pub progressive_explicit: bool,
@@ -315,8 +315,8 @@ fn boot_with_settings(
     machine.fast_options = settings.fast.any();
     machine.set_fast_idle(settings.fast.idle);
     machine.set_library_shortcuts(settings.fast.play_mem);
-    // `ALCHEMII_JIT=0` runs play without the template JIT, for before/after comparisons.
-    if settings.fast.jit && std::env::var_os("ALCHEMII_JIT").is_none_or(|value| value != "0") {
+    // `REWIIND_JIT=0` runs play without the template JIT, for before/after comparisons.
+    if settings.fast.jit && std::env::var_os("REWIIND_JIT").is_none_or(|value| value != "0") {
         machine.set_jit(true);
     }
     if settings.fast.play {
@@ -528,7 +528,7 @@ fn boot_with_settings(
         let menu_region = None;
         let region = menu_region
             .or(settings.region)
-            .unwrap_or_else(|| alchemii_wii::Region::from_game_code(&disc.boot[..4]));
+            .unwrap_or_else(|| rewiind_wii::Region::from_game_code(&disc.boot[..4]));
         let (console_info, mut console_settings) = region.settings(settings.language);
         console_settings.progressive = progressive;
         if let Some(widescreen) = settings.widescreen {
@@ -548,7 +548,7 @@ fn boot_with_settings(
         let executable = crate::hw::ExtensionExecutable {
             title: info.title(),
             sections: &sections,
-            hash: alchemii_wii::remote::KEY_BLOCK_SHA256,
+            hash: rewiind_wii::remote::KEY_BLOCK_SHA256,
         };
         machine.initialize_wii_services_with_executable(
             info,
@@ -607,8 +607,8 @@ fn menu_changes(disc: &mut Disc) -> Vec<(u64, Vec<u8>)> {
     wii::disc_for_menu(&raw, &code)
 }
 
-/// The path of the disc in the Wii Menu's drive, from Alchemii's own home screen.
-pub const DRIVE_ENV: &str = "ALCHEMII_DISC_IN_DRIVE";
+/// The path of the disc in the Wii Menu's drive, from ReWiind's own home screen.
+pub const DRIVE_ENV: &str = "REWIIND_DISC_IN_DRIVE";
 
 /// Puts the player's disc in the drive while the Wii Menu runs. One that cannot be read leaves
 /// it empty.
@@ -869,7 +869,7 @@ fn print_fast_idle_stats_with_jit_phase(
         eprintln!("{}", machine.dispatch_stats().summary());
         eprintln!(
             "float_reciprocal_sqrt_roots={}",
-            alchemii_ppc::float::reciprocal_sqrt_roots()
+            rewiind_ppc::float::reciprocal_sqrt_roots()
         );
     }
     if let Some(stats) = machine.gx_watch_statistics() {
@@ -997,13 +997,13 @@ pub struct Settings {
     disc_in_ram: bool,
     volume: Option<f32>,
     mute: bool,
-    region: Option<alchemii_wii::Region>,
+    region: Option<rewiind_wii::Region>,
     language: Option<u8>,
     widescreen: Option<bool>,
     display_widescreen: DisplayWidescreen,
     widescreen_hud: WidescreenHud,
-    display_fit: alchemii_render::display::Fit,
-    pub display_filter: alchemii_render::display::Filter,
+    display_fit: rewiind_render::display::Fit,
+    pub display_filter: rewiind_render::display::Filter,
     #[serde(deserialize_with = "deserialize_sharpness")]
     pub sharpness: Option<f64>,
     vsync: presentation::Vsync,
@@ -1031,7 +1031,7 @@ pub struct Settings {
     /// Controller names or SDL GUIDs for slots 1–4 (spec 09 section 3); replaced by
     /// `controller_ports`, which reads it when absent.
     controller_slots: Option<Vec<String>>,
-    /// Which source plays each Remote and GameCube port (spec 06d, `alchemii_gui::ports`).
+    /// Which source plays each Remote and GameCube port (spec 06d, `rewiind_gui::ports`).
     controller_ports: Option<serde_json::Value>,
     /// The DSU server older versions had: accepted without a word, and dropped from the file
     /// when the controller settings are next saved.
@@ -1043,7 +1043,7 @@ pub struct Settings {
     /// Hidden: the home menu builds games once as browser modules for the native wasm host
     /// (docs/wasm-host-abi.md).
     pub wasm_builds: bool,
-    /// Hidden: what compiles the home menu's builds, `alchemii` or `llvm` (spec 01b).
+    /// Hidden: what compiles the home menu's builds, `rewiind` or `llvm` (spec 01b).
     #[serde(rename = "compiler")]
     _compiler: Option<serde_json::Value>,
     // The home menu's own setting (spec 06e section 5).
@@ -1184,7 +1184,7 @@ impl Settings {
             return Self::load(path);
         }
         let mut settings = preferences::read(path)?;
-        alchemii_gui::display::remove_keys(&mut settings);
+        rewiind_gui::display::remove_keys(&mut settings);
         let bytes = serde_json::to_vec(&settings).map_err(|error| error.to_string())?;
         Self::decode(path, &bytes)
     }
@@ -1250,7 +1250,7 @@ impl Settings {
 
 #[derive(Clone, Copy)]
 struct RemoteExtension {
-    kind: alchemii_wii::remote::ExtensionKind,
+    kind: rewiind_wii::remote::ExtensionKind,
     motion_plus: bool,
     /// `--remote-N-extension` set it, so it isn't automatic (spec 06d §3).
     #[cfg(feature = "window-shell")]
@@ -1262,7 +1262,7 @@ struct RemoteExtension {
 impl Default for RemoteExtension {
     fn default() -> Self {
         Self {
-            kind: alchemii_wii::remote::ExtensionKind::Nunchuk,
+            kind: rewiind_wii::remote::ExtensionKind::Nunchuk,
             motion_plus: false,
             #[cfg(feature = "window-shell")]
             given: false,
@@ -1273,8 +1273,8 @@ impl Default for RemoteExtension {
 
 fn parse_extension(
     value: Option<&str>,
-) -> Result<alchemii_wii::remote::ExtensionKind, &'static str> {
-    use alchemii_wii::remote::ExtensionKind;
+) -> Result<rewiind_wii::remote::ExtensionKind, &'static str> {
+    use rewiind_wii::remote::ExtensionKind;
     match value {
         Some("none") => Ok(ExtensionKind::None),
         Some("nunchuk") => Ok(ExtensionKind::Nunchuk),
@@ -1298,7 +1298,7 @@ struct Arguments {
     #[cfg(feature = "window-shell")]
     default_config_path: Option<PathBuf>,
     #[cfg(feature = "window-shell")]
-    display_flags: alchemii_gui::display::Values,
+    display_flags: rewiind_gui::display::Values,
     #[cfg(feature = "window-shell")]
     volume_override: Option<f32>,
     #[cfg(feature = "window-shell")]
@@ -1355,7 +1355,7 @@ struct Arguments {
     scale: Option<u32>,
     exact_copies: bool,
     presentation: presentation::Options,
-    filter: alchemii_render::display::Options,
+    filter: rewiind_render::display::Options,
     explicit_filter: Option<&'static str>,
     display_widescreen: DisplayWidescreen,
     anisotropy: Option<u8>,
@@ -1403,11 +1403,11 @@ pub fn play_requested(options: impl IntoIterator<Item = OsString>) -> Result<boo
 /// How the menu asks a game to resume (spec 06e section 5): `on`, `kept` for the newest kept
 /// place, or `fresh` to start over but still save on quit. An environment variable, because a game built before the setting existed
 /// ignores it but refuses to start with an option it does not know.
-pub const RESUME_ENV: &str = "ALCHEMII_AUTO_RESUME";
+pub const RESUME_ENV: &str = "REWIIND_AUTO_RESUME";
 
 /// The name the menu shows for a game, for the game's own HOME. An environment variable for the
 /// same reason.
-pub const NAME_ENV: &str = "ALCHEMII_GAME_NAME";
+pub const NAME_ENV: &str = "REWIIND_GAME_NAME";
 
 /// Whether an earlier place in `game` is kept under the storage root (spec 06e section 5).
 #[cfg(not(target_arch = "wasm32"))]
@@ -1486,10 +1486,10 @@ fn parse(options: impl IntoIterator<Item = OsString>) -> Result<Arguments, Strin
             Some("--audio-wav") => parsed.audio_wav = Some(value()?.into()),
             Some("--audio-rate") => {
                 let rate = number(&value()?)?;
-                if !(1..=alchemii_audio::MAX_HOST_RATE).contains(&rate) {
+                if !(1..=rewiind_audio::MAX_HOST_RATE).contains(&rate) {
                     return Err(format!(
                         "--audio-rate expects 1–{} Hz",
-                        alchemii_audio::MAX_HOST_RATE
+                        rewiind_audio::MAX_HOST_RATE
                     ));
                 }
                 parsed.audio_output.rate = rate;
@@ -1596,7 +1596,7 @@ fn parse(options: impl IntoIterator<Item = OsString>) -> Result<Arguments, Strin
                 });
             }
             Some("--display-fit") => {
-                use alchemii_render::display::Fit;
+                use rewiind_render::display::Fit;
                 display_fit = Some(match value()?.to_str() {
                     Some("fill") => Fit::Fill,
                     Some("whole") => Fit::Whole,
@@ -1605,7 +1605,7 @@ fn parse(options: impl IntoIterator<Item = OsString>) -> Result<Arguments, Strin
                 parsed.explicit_filter = Some("--display-fit");
             }
             Some("--display-filter") => {
-                use alchemii_render::display::Filter;
+                use rewiind_render::display::Filter;
                 display_filter =
                     Some(match value()?.to_str() {
                         Some("nearest") => Filter::Nearest,
@@ -1773,11 +1773,11 @@ fn parse(options: impl IntoIterator<Item = OsString>) -> Result<Arguments, Strin
     }
     parsed.display_widescreen = display_widescreen.unwrap_or(parsed.settings.display_widescreen);
     parsed.settings.widescreen_hud = widescreen_hud.unwrap_or(parsed.settings.widescreen_hud);
-    parsed.filter = alchemii_render::display::Options {
+    parsed.filter = rewiind_render::display::Options {
         filter: display_filter.unwrap_or(parsed.settings.display_filter),
         sharpness: sharpness
             .or(parsed.settings.sharpness)
-            .map_or(alchemii_render::display::DEFAULT_SHARPNESS, |v| v as f32),
+            .map_or(rewiind_render::display::DEFAULT_SHARPNESS, |v| v as f32),
         fit: display_fit.unwrap_or(parsed.settings.display_fit),
     };
     parsed.presentation = presentation::Options {
@@ -2279,7 +2279,7 @@ mod tests {
     #[test]
     fn aspect_options_merge_from_settings_and_allow_cli_off() {
         let path = std::env::temp_dir().join(format!(
-            "alchemii-display-aspect-{}.json",
+            "rewiind-display-aspect-{}.json",
             std::process::id()
         ));
         std::fs::write(
@@ -2325,7 +2325,7 @@ mod tests {
 
     #[test]
     fn final_picture_flags_validate_and_require_a_window() {
-        use alchemii_render::display::{Filter, Fit, Options};
+        use rewiind_render::display::{Filter, Fit, Options};
         let args = |flags: &[&str]| parse(flags.iter().map(OsString::from));
         assert_eq!(args(&[]).unwrap().filter, Options::default());
         let selected = args(&["--display-filter", "spatial", "--sharpness", "0.25"]).unwrap();
@@ -2354,7 +2354,7 @@ mod tests {
     fn presentation_options_merge_and_validate() {
         let arguments = |flags: &[&str]| parse(flags.iter().map(OsString::from));
         let path =
-            std::env::temp_dir().join(format!("alchemii-presentation-{}.json", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-presentation-{}.json", std::process::id()));
         std::fs::write(&path, r#"{"vsync":"on","frame_pacing":"guest"}"#).unwrap();
         let path = path.to_str().unwrap();
         let args = arguments(&["--config", path]).unwrap();
@@ -2399,7 +2399,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("alchemii-display-{nonce}.json"));
+        let path = std::env::temp_dir().join(format!("rewiind-display-{nonce}.json"));
         std::fs::write(&path, r#"{"anisotropy":16,"msaa":4}"#).unwrap();
         let config = ["--config".into(), path.clone().into_os_string()];
         let enabled = parse(config.clone()).unwrap();
@@ -2424,7 +2424,7 @@ mod tests {
     #[test]
     fn texture_flags_override_settings_in_either_argument_order() {
         let config = std::env::temp_dir().join(format!(
-            "alchemii-texture-config-{}.json",
+            "rewiind-texture-config-{}.json",
             std::process::id()
         ));
         std::fs::write(
@@ -2593,8 +2593,8 @@ mod tests {
 
     #[test]
     fn channel_boot_sets_low_memory_and_installs_content() {
-        use alchemii_disc::{Wad, WadContent};
-        use alchemii_wii::storage::Change;
+        use rewiind_disc::{Wad, WadContent};
+        use rewiind_wii::storage::Change;
 
         const TITLE: u64 = 0x0001_0002_5445_5354;
         const ENTRY: u32 = 0x8000_4000;
@@ -2670,7 +2670,7 @@ mod tests {
     /// part over its own code (spec 03h section 3).
     #[test]
     fn the_wii_menu_starts_untranslated_from_its_boot_content() {
-        use alchemii_disc::{Wad, WadContent};
+        use rewiind_disc::{Wad, WadContent};
 
         const CODE: u32 = 0x8133_0000;
         let mut dol = vec![0; 0x120];
@@ -2755,7 +2755,7 @@ mod tests {
 
     #[test]
     fn wii_region_detection_and_run_overrides() {
-        use alchemii_wii::Region;
+        use rewiind_wii::Region;
         for (codes, area, code, video, game, language, country) in [
             ("J", "JPN", "LJF", "NTSC", "JP", 0, 1),
             ("E?", "USA", "LU", "NTSC", "US", 1, 49),

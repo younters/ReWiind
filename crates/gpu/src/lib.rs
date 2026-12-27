@@ -138,21 +138,21 @@ use images::{Contents, Sampling};
 use owned::ImageView;
 pub use owned::OwnedTexture;
 use pipeline::{DrawState, Plan};
-use alchemii_gfx::{
+use rewiind_gfx::{
     self as gfx, Backend, DepthState, Entry, List, PassDesc, Ring, Roles, TextureDesc,
 };
-use alchemii_render::{Command, Draw, Frame, HEIGHT, WIDTH, WindowField};
-use alchemii_shader::{
+use rewiind_render::{Command, Draw, Frame, HEIGHT, WIDTH, WindowField};
+use rewiind_shader::{
     EfbOutput, Key, UNIFORM_SIZE, destination_alpha, lod_biases, replacement_maps, uniforms,
 };
-use alchemii_transform::FastPass;
+use rewiind_transform::FastPass;
 
 pub use owned::retire_dropped_textures;
 pub use presentation::{
     PreparedImage, PresentationOptions, PresentationStatistics, WindowImage, sample_counts,
 };
 
-pub use alchemii_gfx;
+pub use rewiind_gfx;
 pub use readback::EfbSnapshot;
 
 pub use widescreen::{WidescreenHud, WidescreenStatistics};
@@ -243,7 +243,7 @@ pub struct Statistics {
     /// The render passes the batches became, and what they carried.
     pub flushes: Flushes,
     /// The CPU vertex transform's paths and setup.
-    pub transform: alchemii_transform::Statistics,
+    pub transform: rewiind_transform::Statistics,
     /// Draws that kept the clip rectangle of the draw before: their BP and XF registers were
     /// unchanged.
     pub draw_reuses: u64,
@@ -453,9 +453,9 @@ impl<B: Backend> DisplayPicture<B> {
         &self,
         output: [u32; 2],
         wide: bool,
-        fit: alchemii_render::display::Fit,
+        fit: rewiind_render::display::Fit,
     ) -> [f32; 4] {
-        alchemii_render::display::fit(
+        rewiind_render::display::fit(
             output,
             if wide { [16, 9] } else { [4, 3] },
             self.size()[1] as u32,
@@ -794,7 +794,7 @@ pub struct Renderer<B: Backend> {
     submission: Submission<B>,
     options: Options,
     presentation: Option<Box<Renderer<B>>>,
-    presentation_clears: Option<Vec<alchemii_render::Clear>>,
+    presentation_clears: Option<Vec<rewiind_render::Clear>>,
     widescreen: Option<Box<widescreen::Widescreen<B>>>,
     #[cfg(not(target_arch = "wasm32"))]
     texture_assets: Option<Box<texture_packs::Assets<B>>>,
@@ -850,7 +850,7 @@ pub struct Renderer<B: Backend> {
     batch_draw_count: usize,
     batch_states: Vec<BatchState>,
     last_state: Option<DrawState>,
-    transform: alchemii_transform::TransformCache,
+    transform: rewiind_transform::TransformCache,
     stats: Statistics,
     clock: Option<Box<dyn Fn() -> Duration>>,
     diagnostic: Option<Diagnostic>,
@@ -864,7 +864,7 @@ pub struct Renderer<B: Backend> {
     // The renderer owns fixed-size EFB textures. Completed transfers can serve both a guest
     // peek and a stale depth snapshot.
     efb_buffers: Option<readback::EfbRead<B>>,
-    copy_reads: HashMap<alchemii_render::Range, readback::CopyRead<B>>,
+    copy_reads: HashMap<rewiind_render::Range, readback::CopyRead<B>>,
     #[cfg(not(target_arch = "wasm32"))]
     early: early::Guess<readback::CopyRead<B>>,
     #[cfg(feature = "record-ops")]
@@ -1039,7 +1039,7 @@ impl<B: Backend> Renderer<B> {
             batch_draw_count: 0,
             batch_states: Vec::new(),
             last_state: None,
-            transform: alchemii_transform::TransformCache::default(),
+            transform: rewiind_transform::TransformCache::default(),
             stats: Statistics::default(),
             clock: None,
             diagnostic: None,
@@ -1137,7 +1137,7 @@ impl<B: Backend> Renderer<B> {
     /// outside a clip plane or culled dropped before anything else is worked out, the clipping
     /// of the rest left to the GPU, positions not snapped to sixteenths of a pixel, and only the
     /// colours and coordinates the draw's shaders read worked out
-    /// ([`alchemii_transform::TransformCache::emit_fast`]). Off, every draw keeps the exact
+    /// ([`rewiind_transform::TransformCache::emit_fast`]). Off, every draw keeps the exact
     /// transform. The window image and synthetic widescreen renderers, now and later, do the
     /// same; widescreen-mapped draws keep the exact transform.
     pub fn set_fast_transform(&mut self, enabled: bool) {
@@ -1302,7 +1302,7 @@ impl<B: Backend> Renderer<B> {
                 // them changes what the copy reads: the depth or the colour, within the copy's
                 // rectangle and its rows of filter taps above and below.
                 let reads_depth = copy.state.bp(0x43) & 7 == 3;
-                let alchemii_render::Rect {
+                let rewiind_render::Rect {
                     x,
                     y,
                     width,
@@ -1346,7 +1346,7 @@ impl<B: Backend> Renderer<B> {
                     && clear.alpha_mask
                     && clear.depth.is_some()
                 {
-                    let covers = |outer: alchemii_render::Rect, inner: alchemii_render::Rect| {
+                    let covers = |outer: rewiind_render::Rect, inner: rewiind_render::Rect| {
                         outer.x <= inner.x
                             && outer.y <= inner.y
                             && outer.x + outer.width >= inner.x + inner.width
@@ -1588,8 +1588,8 @@ impl<B: Backend> Renderer<B> {
     #[cfg(target_arch = "wasm32")]
     pub async fn read_copy_now(
         &mut self,
-        range: alchemii_render::Range,
-    ) -> Result<alchemii_render::CopyPixels, String> {
+        range: rewiind_render::Range,
+    ) -> Result<rewiind_render::CopyPixels, String> {
         self.submission.finish();
         if let Some(read) = self.copy_reads.remove(&range)
             && let Ok(pixels) = read.exact().await
@@ -1699,8 +1699,8 @@ impl<B: Backend> Renderer<B> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_copy_wait(
         &mut self,
-        range: alchemii_render::Range,
-    ) -> Option<alchemii_render::CopyPixels> {
+        range: rewiind_render::Range,
+    ) -> Option<rewiind_render::CopyPixels> {
         let pixels = self.read_copy_wait_unrecorded(range);
         #[cfg(feature = "record-ops")]
         if let Some(log) = self.record.lock().expect("op log").as_deref_mut() {
@@ -1712,8 +1712,8 @@ impl<B: Backend> Renderer<B> {
     #[cfg(not(target_arch = "wasm32"))]
     fn read_copy_wait_unrecorded(
         &mut self,
-        range: alchemii_render::Range,
-    ) -> Option<alchemii_render::CopyPixels> {
+        range: rewiind_render::Range,
+    ) -> Option<rewiind_render::CopyPixels> {
         self.submission.finish();
         let (texture, size) = self.blit.retained_copy(range, true)?;
         if [texture.width(), texture.height()] != size.map(|n| n * self.options.scale) {
@@ -1729,7 +1729,7 @@ impl<B: Backend> Renderer<B> {
     /// Submits the read of a new copy with it when the machine has been asking for the copies
     /// before it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_early(&mut self, copy: &alchemii_render::Copy) {
+    fn read_early(&mut self, copy: &rewiind_render::Copy) {
         let Some(range) = copy.range else { return };
         if !self.early.copied(range) {
             return;
@@ -1756,7 +1756,7 @@ impl<B: Backend> Renderer<B> {
         snapshot
     }
 
-    pub fn request_copy(&mut self, range: alchemii_render::Range) {
+    pub fn request_copy(&mut self, range: rewiind_render::Range) {
         #[cfg(feature = "record-ops")]
         if let Some(log) = self.record.lock().expect("op log").as_deref_mut() {
             log.range(record::REQUEST_COPY, range);
@@ -1774,7 +1774,7 @@ impl<B: Backend> Renderer<B> {
         }
     }
 
-    pub fn take_copies(&mut self) -> Vec<(alchemii_render::Range, alchemii_render::CopyPixels)> {
+    pub fn take_copies(&mut self) -> Vec<(rewiind_render::Range, rewiind_render::CopyPixels)> {
         let ready = self.take_copies_unrecorded();
         #[cfg(feature = "record-ops")]
         if let Some(log) = self.record.lock().expect("op log").as_deref_mut() {
@@ -1785,7 +1785,7 @@ impl<B: Backend> Renderer<B> {
 
     fn take_copies_unrecorded(
         &mut self,
-    ) -> Vec<(alchemii_render::Range, alchemii_render::CopyPixels)> {
+    ) -> Vec<(rewiind_render::Range, rewiind_render::CopyPixels)> {
         let mut ready = Vec::new();
         if !self.copy_reads.is_empty() {
             self.gfx.poll(false);
@@ -1804,7 +1804,7 @@ impl<B: Backend> Renderer<B> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn uses_retained_copy(&self, image: &alchemii_render::Image) -> bool {
+    fn uses_retained_copy(&self, image: &rewiind_render::Image) -> bool {
         self.images.get(&image.id).map_or_else(
             || self.blit.samples_copy(image, self.options.scale),
             |bound| bound.retained,
@@ -1861,7 +1861,7 @@ impl<B: Backend> Renderer<B> {
     }
 
     /// Whether [`Self::draw_run`] may draw runs of `primitive` with the settings as they are.
-    pub fn merges_runs(&self, primitive: alchemii_gx::Primitive) -> bool {
+    pub fn merges_runs(&self, primitive: rewiind_gx::Primitive) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.texture_assets.is_some() {
             return false;
@@ -2184,7 +2184,7 @@ impl<B: Backend> Renderer<B> {
             }
             binding
         });
-        let mut block = [0; alchemii_shader::GENERAL_SIZE];
+        let mut block = [0; rewiind_shader::GENERAL_SIZE];
         let bytes: &mut [u8; UNIFORM_SIZE] = (&mut block[..UNIFORM_SIZE])
             .try_into()
             .expect("uniform prefix");
@@ -2208,7 +2208,7 @@ impl<B: Backend> Renderer<B> {
             }),
         );
         let bytes = if plan.general {
-            alchemii_shader::general_program(
+            rewiind_shader::general_program(
                 plan.main.shader().0,
                 plan.main.shader().1,
                 &mut block,
@@ -2650,7 +2650,7 @@ impl<B: Backend> Renderer<B> {
         let uniforms = gfx.reserve(list, Ring::Uniform, uniform_bytes, alignment);
         gfx.span_mut(list, uniforms).copy_from_slice(&self.uniforms);
         let uniform_block = if self.general.is_some() {
-            alchemii_shader::GENERAL_SIZE
+            rewiind_shader::GENERAL_SIZE
         } else {
             UNIFORM_SIZE
         } as u32;
@@ -2868,7 +2868,7 @@ fn batch_bytes(bytes: usize) -> u32 {
 
 // Lets the shared test modules name this crate as their integration tests do.
 #[cfg(test)]
-extern crate self as alchemii_gpu;
+extern crate self as rewiind_gpu;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod gpu_test;

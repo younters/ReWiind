@@ -1,4 +1,4 @@
-use alchemii_real_remote::{
+use rewiind_real_remote::{
     Framed, Link, LinkEvent, RealRemoteManager,
     framing::{Bluetooth, Framing},
 };
@@ -17,10 +17,10 @@ const EVENT_DISCONNECTED: i32 = 3;
 const EVENT_LOG: i32 = 4;
 
 unsafe extern "C" {
-    fn alchemii_bt_start() -> *mut c_void;
-    fn alchemii_bt_stop(handle: *mut c_void);
-    fn alchemii_bt_send(handle: *mut c_void, conn_id: u32, data: *const u8, len: usize) -> bool;
-    fn alchemii_bt_poll(
+    fn rewiind_bt_start() -> *mut c_void;
+    fn rewiind_bt_stop(handle: *mut c_void);
+    fn rewiind_bt_send(handle: *mut c_void, conn_id: u32, data: *const u8, len: usize) -> bool;
+    fn rewiind_bt_poll(
         handle: *mut c_void,
         conn_id: *mut u32,
         buf: *mut u8,
@@ -38,7 +38,7 @@ impl Drop for SharedBridge {
     fn drop(&mut self) {
         // SAFETY: The last Rc drops the bridge once, transferring its retained handle
         // back to Objective-C only after every link has released it.
-        unsafe { alchemii_bt_stop(self.handle.as_ptr()) };
+        unsafe { rewiind_bt_stop(self.handle.as_ptr()) };
     }
 }
 
@@ -56,7 +56,7 @@ impl Link for MacBluetoothLink {
         // SAFETY: The Rc keeps the handle live. The bridge copies the report's
         // bytes before returning and uses that copy for the asynchronous write.
         let ok = unsafe {
-            alchemii_bt_send(
+            rewiind_bt_send(
                 self.bridge.handle.as_ptr(),
                 self.conn_id,
                 report.as_ptr(),
@@ -99,7 +99,7 @@ impl MacBluetoothHost {
     pub fn start() -> Result<Self, String> {
         // SAFETY: Start takes no pointers and returns a retained object or null.
         // SharedBridge takes sole ownership of a successful result.
-        let handle = NonNull::new(unsafe { alchemii_bt_start() })
+        let handle = NonNull::new(unsafe { rewiind_bt_start() })
             .ok_or_else(|| "could not start macOS Bluetooth scanner".to_string())?;
         Ok(Self {
             bridge: Rc::new(SharedBridge {
@@ -119,7 +119,7 @@ impl MacBluetoothHost {
             // SAFETY: The Rc keeps the handle live. The three outputs are disjoint
             // and writable for the call, and poll caps its copy at the buffer length.
             let kind = unsafe {
-                alchemii_bt_poll(
+                rewiind_bt_poll(
                     self.bridge.handle.as_ptr(),
                     &mut conn_id,
                     buf.as_mut_ptr(),
@@ -182,11 +182,11 @@ impl super::remotes::RealRemotes for MacBluetoothHost {
         std::mem::take(&mut self.logs)
     }
 
-    fn inputs(&self) -> [Option<alchemii_wii::remote::Input>; 4] {
+    fn inputs(&self) -> [Option<rewiind_wii::remote::Input>; 4] {
         super::remotes::inputs(&self.manager)
     }
 
-    fn topology(&self) -> [Option<(alchemii_wii::remote::ExtensionKind, bool)>; 4] {
+    fn topology(&self) -> [Option<(rewiind_wii::remote::ExtensionKind, bool)>; 4] {
         super::remotes::topology(&self.manager)
     }
 
@@ -206,14 +206,14 @@ impl super::remotes::RealRemotes for MacBluetoothHost {
         self.manager.set_own_accessories(own);
     }
 
-    fn accessories(&self) -> [Option<alchemii_wii::remote::Accessory>; 4] {
+    fn accessories(&self) -> [Option<rewiind_wii::remote::Accessory>; 4] {
         self.manager.accessories()
     }
 }
 
 unsafe extern "C" {
-    fn alchemii_begin_game_activity() -> *mut c_void;
-    fn alchemii_end_game_activity(token: *mut c_void);
+    fn rewiind_begin_game_activity() -> *mut c_void;
+    fn rewiind_end_game_activity(token: *mut c_void);
 }
 
 /// Keeps App Nap and timer throttling off while a game window runs (macos.m).
@@ -222,13 +222,13 @@ pub(super) struct GameActivity(*mut c_void);
 impl GameActivity {
     pub(super) fn begin() -> Self {
         // SAFETY: the bridge returns a retained activity token or null; it has no other inputs.
-        GameActivity(unsafe { alchemii_begin_game_activity() })
+        GameActivity(unsafe { rewiind_begin_game_activity() })
     }
 }
 
 impl Drop for GameActivity {
     fn drop(&mut self) {
-        // SAFETY: the token came from `alchemii_begin_game_activity` and is ended exactly once.
-        unsafe { alchemii_end_game_activity(self.0) };
+        // SAFETY: the token came from `rewiind_begin_game_activity` and is ended exactly once.
+        unsafe { rewiind_end_game_activity(self.0) };
     }
 }

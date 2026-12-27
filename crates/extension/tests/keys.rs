@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_extension::{KeyBlock, Tables};
+use rewiind_extension::{KeyBlock, Tables};
 use sha2::{Digest, Sha256};
 
 fn fixture() -> [u8; KeyBlock::SIZE] {

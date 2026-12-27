@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use alchemii_gx::{Primitive, State, Vertex};
+use rewiind_gx::{Primitive, State, Vertex};
 
 #[cfg(test)]
 mod fast_tests;

@@ -1,6 +1,6 @@
 use super::*;
-use alchemii_gpu::WidescreenHud;
-use alchemii_render::{WindowAspect, WindowField};
+use rewiind_gpu::WidescreenHud;
+use rewiind_render::{WindowAspect, WindowField};
 
 const WIDE_SOURCE: Rect = Rect {
     x: 12,
@@ -538,7 +538,7 @@ fn copy_tile(
     generation: u64,
     cleanup: Option<Clear>,
 ) -> Range {
-    let fmt = alchemii_texture::Format::from_code(format).unwrap();
+    let fmt = rewiind_texture::Format::from_code(format).unwrap();
     let (tw, th, tile_bytes) = fmt.tile();
     let stride = rect.width.div_ceil(tw) * tile_bytes;
     let range = Range {
@@ -1245,8 +1245,8 @@ fn batched_window_images_sample_guest_copies_in_recording_order() {
 
 #[test]
 fn final_picture_uses_the_resolved_anamorphic_or_widened_source_size() {
-    use alchemii_gpu::Presenter;
-    use alchemii_render::display::{Filter, Fit, Options as FilterOptions};
+    use rewiind_gpu::Presenter;
+    use rewiind_render::display::{Filter, Fit, Options as FilterOptions};
 
     let Some(gfx) = adapter() else {
         return;

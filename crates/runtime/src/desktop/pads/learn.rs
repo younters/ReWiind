@@ -145,7 +145,7 @@ impl Pads {
             if binding.is_empty() {
                 return Err("No inputs selected.".into());
             }
-            let mapping = format!("{guid},Alchemii controller,{binding}");
+            let mapping = format!("{guid},ReWiind controller,{binding}");
             self.subsystem
                 .add_mapping(&mapping)
                 .map_err(|e| e.to_string())?;

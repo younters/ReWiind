@@ -835,7 +835,7 @@ pub const fn supported() -> bool {
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 fn perf_map_path() -> Option<PathBuf> {
-    let enabled = std::env::var_os("ALCHEMII_JIT_PERF_MAP")
+    let enabled = std::env::var_os("REWIIND_JIT_PERF_MAP")
         .is_some_and(|value| value == "1" || value == "true");
     if !enabled {
         return None;

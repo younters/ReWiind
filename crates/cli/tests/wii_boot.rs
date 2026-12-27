@@ -62,8 +62,8 @@ fn make_wii(root: &Path, code: &[u32], handler: Option<(u32, &[u32])>) {
 
 #[test]
 fn mem2_arena_and_ipc_follow_the_boot_ios() {
-    use alchemii_disc::{Disc, Wad, WadContent};
-    use alchemii_runtime::{Config, HardwareConfig, Host, Profile, desktop::boot};
+    use rewiind_disc::{Disc, Wad, WadContent};
+    use rewiind_runtime::{Config, HardwareConfig, Host, Profile, desktop::boot};
 
     struct EmptyHost;
     impl Host for EmptyHost {}
@@ -307,7 +307,7 @@ fn extracted_wii_build_and_fresh_process_boot() {
     let translated_report = root.path().join("translated.json");
     let fallback_report = root.path().join("fallback.json");
     let run = |dir: &Path, report: Option<&Path>| {
-        let mut command = Command::new(dir.join("alchemii-game"));
+        let mut command = Command::new(dir.join("rewiind-game"));
         command
             .arg(&disc)
             .args(["--headless", "--guest-result", "--max-cycles", "400000"]);
@@ -382,7 +382,7 @@ fn extracted_wii_build_and_fresh_process_boot() {
 }
 
 fn build(disc: &Path, out: &Path, fallback: bool) {
-    let mut build = common::alchemii();
+    let mut build = common::rewiind();
     build
         .arg("build")
         .arg(disc)
@@ -462,7 +462,7 @@ fn headless_report_and_exception_storm() {
     build(&disc, &out, true);
     let report = root.path().join("report.json");
     let run = |cycles, report: Option<&Path>, label: &str, samples: bool| {
-        let mut command = Command::new(out.join("alchemii-game"));
+        let mut command = Command::new(out.join("rewiind-game"));
         command
             .arg(&disc)
             .arg("--max-cycles")
@@ -749,7 +749,7 @@ fn display_defaults_wii_guest() {
         .unwrap();
         let storage = root.path().join(storage);
         let stdout = checked(
-            Command::new(out.join("alchemii-game"))
+            Command::new(out.join("rewiind-game"))
                 .arg(&disc)
                 .args([
                     "--headless",
@@ -876,7 +876,7 @@ fn named_storage_survives_a_fresh_process_and_interrupted_write() {
     let storage = root.path().join("storage");
     build(&disc, &out, true);
     let command = || {
-        let mut command = Command::new(out.join("alchemii-game"));
+        let mut command = Command::new(out.join("rewiind-game"));
         command.arg(&disc).arg("--storage").arg(&storage).args([
             "--max-cycles",
             "300000000",
@@ -913,7 +913,7 @@ fn library_launches_a_second_wii_title_with_the_first_titles_open_save() {
     let root = Scratch::new();
     let storage = root.path().join("storage");
     let cli = || {
-        let mut command = common::alchemii();
+        let mut command = common::rewiind();
         command.current_dir(root.path());
         command
     };
@@ -1036,7 +1036,7 @@ fn library_launches_a_second_wii_title_with_the_first_titles_open_save() {
             cli()
                 .arg("play")
                 .arg(build.join(format!(
-                    "play-v2/alchemii-game{}",
+                    "play-v2/rewiind-game{}",
                     std::env::consts::DLL_SUFFIX
                 )))
                 .arg(disc)
@@ -1051,7 +1051,7 @@ fn library_launches_a_second_wii_title_with_the_first_titles_open_save() {
         let status = play(&first_build, &input).status.code();
         assert_eq!(
             status,
-            Some(alchemii_runtime::desktop::HANDOVER_STATUS.into())
+            Some(rewiind_runtime::desktop::HANDOVER_STATUS.into())
         );
         let record: Value = serde_json::from_slice(&fs::read(&handover).unwrap()).unwrap();
         assert_eq!(record["title"], 0x0001_0000_5050_5342_u64);
@@ -1077,7 +1077,7 @@ fn library_launches_a_second_wii_title_with_the_first_titles_open_save() {
         }
     }
 
-    fs::rename(first_build.join("alchemii-game"), first_build.join("moved")).unwrap();
+    fs::rename(first_build.join("rewiind-game"), first_build.join("moved")).unwrap();
     assert!(
         list()
             .lines()
@@ -1127,7 +1127,7 @@ fn browser_live_pointer_calibration_and_storage_transfer() {
     use std::io::{BufRead as _, BufReader};
     use std::process::Stdio;
 
-    let cli = || common::alchemii();
+    let cli = || common::rewiind();
     let scratch = Scratch::new();
     let root = scratch.path();
     make_wii_display(root);
@@ -1140,7 +1140,7 @@ fn browser_live_pointer_calibration_and_storage_transfer() {
             .arg(&disc)
             .args(["--target", "web", "--play", "--site"])
             .arg(&site)
-            .env("ALCHEMII_WEB_SHELL", "off")
+            .env("REWIIND_WEB_SHELL", "off")
             .arg("--storage")
             .arg(&library)
             .output()
@@ -1274,7 +1274,7 @@ fn build_both_banks(
     args: &[&str],
 ) -> (std::path::PathBuf, String) {
     let out = root.join(name);
-    let output = common::alchemii()
+    let output = common::rewiind()
         .arg("build")
         .arg(disc)
         .arg("--out")
@@ -1297,7 +1297,7 @@ fn build_both_banks(
 /// Run a game of `build_both_banks` until it parks and return its checksum.
 fn run_both_banks(dir: &Path, disc: &Path, play: bool, learn: bool) -> u64 {
     let report = dir.join("report.json");
-    let mut game = Command::new(dir.join("alchemii-game"));
+    let mut game = Command::new(dir.join("rewiind-game"));
     game.current_dir(dir)
         .arg(disc)
         .args(["--headless", "--max-cycles", "400000", "--report"])
@@ -1426,11 +1426,11 @@ fn play_v2_wii_loads_and_stores_match_exact_in_both_banks() {
 
 fn build_psq_site(root: &Path, mode: &str) -> std::path::PathBuf {
     let out = root.join(mode);
-    let target_dir = Path::new(env!("CARGO_BIN_EXE_alchemii"))
+    let target_dir = Path::new(env!("CARGO_BIN_EXE_rewiind"))
         .parent()
         .expect("binary directory")
         .join("direct-wasm-games");
-    let mut cmd = common::alchemii();
+    let mut cmd = common::rewiind();
     cmd.arg("build")
         .arg(root.join("extracted"))
         .args(["--target", "web", "--out"])
@@ -1454,7 +1454,7 @@ fn wasm_play_quantized_float_stores_reach_both_wii_banks() {
     let root = root.path();
     let disc = root.join("extracted");
     let mut code = Vec::new();
-    load_word(&mut code, 5, alchemii_ppc::HID2_PSE);
+    load_word(&mut code, 5, rewiind_ppc::HID2_PSE);
     code.extend([
         common::mtspr(5, 920),
         0x7c00_00a6,
@@ -1525,7 +1525,7 @@ mod guest;
 // completely. A sixteen-pixel XFB retains the other bytes until lwarx resolves
 // the tail. A missed hook both adds a readback and overwrites the stored lanes.
 fn watched_psq_program() -> (Vec<u32>, Vec<u32>) {
-    use alchemii_runtime::hw::{CP, FIFO, PE, PI};
+    use rewiind_runtime::hw::{CP, FIFO, PE, PI};
     let mut code = Vec::new();
     let mut reads = vec![];
     let mut store = |base, offset, word, half| {
@@ -1548,7 +1548,7 @@ fn watched_psq_program() -> (Vec<u32>, Vec<u32>) {
     store(PE, 8, 2, true);
     store(0x7000, 0, 0x3fa0_0000, false);
     store(0x7000, 4, 0xc060_0000, false);
-    load_word(&mut code, 5, alchemii_ppc::HID2_PSE);
+    load_word(&mut code, 5, rewiind_ppc::HID2_PSE);
     code.extend([
         common::mtspr(5, 920),
         0x7c00_00a6,
@@ -1684,7 +1684,7 @@ fn native_play_psq_stores_invalidate_watched_lines_in_both_banks() {
     make_wii(root, &code, None);
     let out = root.join("native");
     checked(
-        common::alchemii()
+        common::rewiind()
             .arg("build")
             .arg(&disc)
             .args(["--gpu", "--play", "--play-tiers", "full", "--out"])
@@ -1695,7 +1695,7 @@ fn native_play_psq_stores_invalidate_watched_lines_in_both_banks() {
             .unwrap(),
     );
     let dir = out.join("play-v2");
-    let output = Command::new(dir.join("alchemii-game"))
+    let output = Command::new(dir.join("rewiind-game"))
         .current_dir(&dir)
         .arg(&disc)
         .args([

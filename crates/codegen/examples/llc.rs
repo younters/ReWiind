@@ -6,11 +6,11 @@ fn main() {
     let text = std::fs::read_to_string(&args[1]).unwrap();
     let start = std::time::Instant::now();
     let want = |name: &str| args.get(3).is_none_or(|w| w == name);
-    let options = alchemii_codegen::Options {
-        target: alchemii_codegen::Target::MacosArm64,
+    let options = rewiind_codegen::Options {
+        target: rewiind_codegen::Target::MacosArm64,
         want: args.get(3).is_some().then_some(&want),
     };
-    let out = alchemii_codegen::compile(&text, &options).unwrap();
+    let out = rewiind_codegen::compile(&text, &options).unwrap();
     let total: u32 = out.compiled.iter().map(|c| c.1).sum();
     let skipped = out.rejected.iter().filter(|r| r.1 != "not asked for");
     println!(

@@ -1,7 +1,7 @@
-use alchemii_gx::{Primitive, State};
-use alchemii_render::{Draw, HEIGHT, Rect, WIDTH};
-use alchemii_shader::VertexInputs;
-use alchemii_transform::{
+use rewiind_gx::{Primitive, State};
+use rewiind_render::{Draw, HEIGHT, Rect, WIDTH};
+use rewiind_shader::VertexInputs;
+use rewiind_transform::{
     FastOutput, FastPass, HorizontalMapping, PointRef, ShapeRef, TransformCache, device_position,
     viewport_bounds,
 };
@@ -70,8 +70,8 @@ impl Layout {
     }
 
     /// The vertex attributes at the shader's locations: position 0, colours 1-2, coordinates 3-10.
-    pub fn attributes(self) -> Vec<alchemii_gfx::VertexAttribute> {
-        let attribute = |location, format, offset| alchemii_gfx::VertexAttribute {
+    pub fn attributes(self) -> Vec<rewiind_gfx::VertexAttribute> {
+        let attribute = |location, format, offset| rewiind_gfx::VertexAttribute {
             format,
             offset: u32::from(offset),
             location,
@@ -79,18 +79,18 @@ impl Layout {
         let colours = (0..2).filter(|&i| self.colours[i] != NO_OFFSET).map(|i| {
             attribute(
                 1 + i as u32,
-                alchemii_gfx::VertexFormat::Float32x4,
+                rewiind_gfx::VertexFormat::Float32x4,
                 self.colours[i],
             )
         });
         let coords = (0..8).filter(|&i| self.coords[i] != NO_OFFSET).map(|i| {
             attribute(
                 3 + i as u32,
-                alchemii_gfx::VertexFormat::Float32x3,
+                rewiind_gfx::VertexFormat::Float32x3,
                 self.coords[i],
             )
         });
-        std::iter::once(attribute(0, alchemii_gfx::VertexFormat::Float32x4, 0))
+        std::iter::once(attribute(0, rewiind_gfx::VertexFormat::Float32x4, 0))
             .chain(colours)
             .chain(coords)
             .collect()
@@ -100,10 +100,10 @@ impl Layout {
 /// The part of `scissor` that triangles with these clip positions (x, y and w) can touch on a
 /// target of `size` pixels.
 pub fn touched(
-    scissor: alchemii_gfx::Rect,
+    scissor: rewiind_gfx::Rect,
     size: [u32; 2],
     positions: impl Iterator<Item = [f32; 3]>,
-) -> alchemii_gfx::Rect {
+) -> rewiind_gfx::Rect {
     let size = size.map(|v| v as f32);
     let (mut low, mut high) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
     for [x, y, w] in positions {
@@ -120,7 +120,7 @@ pub fn touched(
     // A pixel more on each side covers rounding here and in the GPU.
     let start = low.map(|v| (v.floor() - 1.0).max(0.0) as u32);
     let end = high.map(|v| (v.ceil() + 1.0).max(0.0) as u32);
-    let area = scissor.intersection(alchemii_gfx::Rect {
+    let area = scissor.intersection(rewiind_gfx::Rect {
         x: start[0],
         y: start[1],
         width: end[0].saturating_sub(start[0]),
@@ -128,7 +128,7 @@ pub fn touched(
     });
     if area.is_empty() {
         // Nothing of it shows, but a pass area without pixels would mean the whole picture.
-        return alchemii_gfx::Rect {
+        return rewiind_gfx::Rect {
             width: scissor.width.min(1),
             height: scissor.height.min(1),
             ..scissor

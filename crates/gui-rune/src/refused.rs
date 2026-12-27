@@ -16,10 +16,10 @@ use std::{
 
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Notes from now on when memory is refused. With `ALCHEMII_RUNE_HANDOFF_TRACE` it also says who
+/// Notes from now on when memory is refused. With `REWIIND_RUNE_HANDOFF_TRACE` it also says who
 /// asked for it.
 pub(crate) fn watch() {
-    let trace = std::env::var_os("ALCHEMII_RUNE_HANDOFF_TRACE").is_some();
+    let trace = std::env::var_os("REWIIND_RUNE_HANDOFF_TRACE").is_some();
     rune::on_diagnostic(move |news: &Diagnostic| {
         if news.code() != DiagnosticCode::GpuUncapturedError {
             return;

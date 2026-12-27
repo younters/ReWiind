@@ -3,10 +3,10 @@ mod gpu_test;
 
 use super::*;
 use gpu_test::wait;
-use alchemii_gpu::Options;
+use rewiind_gpu::Options;
 
-type Renderer = alchemii_gpu::Renderer<gpu_test::Gfx>;
-use alchemii_runtime::{
+type Renderer = rewiind_gpu::Renderer<gpu_test::Gfx>;
+use rewiind_runtime::{
     Frame, RenderMode,
     rendering::{Command, Sink},
 };
@@ -32,7 +32,7 @@ pub(super) fn compare_pipelines(machine: &mut Machine) {
                     self.0.statistics().draws
                 );
             } else {
-                use alchemii_runtime::rendering::stream::{Reader, Writer};
+                use rewiind_runtime::rendering::stream::{Reader, Writer};
                 let mut bytes = Vec::new();
                 Writer::new(&mut bytes).unwrap().push(&mut command).unwrap();
                 for renderer in [&mut self.0, &mut self.1] {
@@ -81,7 +81,7 @@ fn guest() -> Machine {
     let program: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
     m.write_physical(0x3100, &program).unwrap();
     m.map_boot_memory();
-    m.cpu.msr = alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR;
+    m.cpu.msr = rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR;
     m.cpu.pc = 0x8000_3100;
     m.force_fallback(true);
     m
@@ -187,7 +187,7 @@ fn gpu_and_discard_preserve_guest_state_at_each_field() {
 
 #[test]
 fn gpu_clear_and_copy_matches_software_picture() {
-    use alchemii_runtime::hw::VI;
+    use rewiind_runtime::hw::VI;
 
     let Some(gpu) = renderer() else {
         println!("Clear and copy comparison skipped: no GPU back end");
@@ -238,7 +238,7 @@ fn gpu_clear_and_copy_matches_software_picture() {
 
 #[test]
 fn copied_texture_draws_and_ram_overwrites_in_both_copy_modes() {
-    use alchemii_runtime::hw::VI;
+    use rewiind_runtime::hw::VI;
     const XFB: u32 = 0xb000;
 
     let Some(gpu) = renderer() else {
@@ -321,8 +321,8 @@ fn copied_texture_draws_and_ram_overwrites_in_both_copy_modes() {
 
 #[test]
 fn widescreen_modes_keep_gpu_fields_at_both_scales_and_copy_policies() {
-    use alchemii_gpu::{PresentationOptions, WidescreenHud};
-    use alchemii_render::{WindowAspect, WindowField};
+    use rewiind_gpu::{PresentationOptions, WidescreenHud};
+    use rewiind_render::{WindowAspect, WindowField};
 
     let Some(gfx) = gpu_test::gfx() else {
         println!("Aspect comparison skipped: no GPU back end");
@@ -350,7 +350,7 @@ fn widescreen_modes_keep_gpu_fields_at_both_scales_and_copy_policies() {
             self.field = field;
         }
 
-        fn read_efb(&mut self, state: &alchemii_gx::State, pe: &[u16; 5], address: u32) -> u32 {
+        fn read_efb(&mut self, state: &rewiind_gx::State, pe: &[u16; 5], address: u32) -> u32 {
             self.gpu.read_efb_wait().unwrap().read(state, pe, address)
         }
 
@@ -458,9 +458,9 @@ fn widescreen_modes_keep_gpu_fields_at_both_scales_and_copy_policies() {
 
 #[test]
 fn display_options_preserve_guest_state_and_vi_fields_with_both_copy_policies() {
-    use alchemii_gpu::{PresentationOptions, WidescreenHud};
-    use alchemii_render::WindowField;
-    use alchemii_runtime::hw::VI;
+    use rewiind_gpu::{PresentationOptions, WidescreenHud};
+    use rewiind_render::WindowField;
+    use rewiind_runtime::hw::VI;
     use std::cell::Cell;
 
     struct Observe {
@@ -488,14 +488,14 @@ fn display_options_preserve_guest_state_and_vi_fields_with_both_copy_policies() 
             true
         }
 
-        fn read_efb(&mut self, state: &alchemii_gx::State, pe: &[u16; 5], address: u32) -> u32 {
+        fn read_efb(&mut self, state: &rewiind_gx::State, pe: &[u16; 5], address: u32) -> u32 {
             self.gpu.read_efb_wait().unwrap().read(state, pe, address)
         }
 
         fn read_copy(
             &mut self,
-            range: alchemii_render::Range,
-        ) -> Option<alchemii_render::CopyPixels> {
+            range: rewiind_render::Range,
+        ) -> Option<rewiind_render::CopyPixels> {
             self.gpu.read_copy_wait(range)
         }
     }
@@ -550,7 +550,7 @@ fn display_options_preserve_guest_state_and_vi_fields_with_both_copy_policies() 
             }
 
             // Issue the rest of the fixture directly at physical MMIO addresses.
-            m.cpu.msr &= !(alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR);
+            m.cpu.msr &= !(rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR);
             m.cpu.pc &= 0x1fff_ffff;
             let colour_efb = 0x0800_0000;
             let depth_efb = 0x0840_0000;
@@ -720,8 +720,8 @@ fn display_options_preserve_guest_state_and_vi_fields_with_both_copy_policies() 
 
 #[test]
 fn live_presentation_scale_preserves_guest_fields_until_a_defining_clear() {
-    use alchemii_gpu::{PreparedImage, WindowImage};
-    use alchemii_render::WindowField;
+    use rewiind_gpu::{PreparedImage, WindowImage};
+    use rewiind_render::WindowField;
 
     type Trace = Vec<(super::aspect::FieldDigest, bool, [u32; 2])>;
 
@@ -793,7 +793,7 @@ fn live_presentation_scale_preserves_guest_fields_until_a_defining_clear() {
         };
         step(&mut m, 2);
 
-        m.cpu.msr &= !(alchemii_runtime::ppc::MSR_IR | alchemii_runtime::ppc::MSR_DR);
+        m.cpu.msr &= !(rewiind_runtime::ppc::MSR_IR | rewiind_runtime::ppc::MSR_DR);
         m.cpu.pc &= 0x1fff_ffff;
         // A new copy of the retained EFB must still use the launch image.
         registers(&mut m, &[(0x52, 1 << 14)]);
@@ -836,8 +836,8 @@ fn live_presentation_scale_preserves_guest_fields_until_a_defining_clear() {
 
 #[test]
 fn v2_copy_boundaries_preserve_guest_results_and_follow_texture_bytes() {
-    use alchemii_gpu::{PresentationOptions, WidescreenHud};
-    use alchemii_render::WindowField;
+    use rewiind_gpu::{PresentationOptions, WidescreenHud};
+    use rewiind_render::WindowField;
 
     type Fields = Rc<RefCell<Vec<(Frame, bool)>>>;
     struct Observe {
@@ -868,14 +868,14 @@ fn v2_copy_boundaries_preserve_guest_results_and_follow_texture_bytes() {
             true
         }
 
-        fn read_efb(&mut self, state: &alchemii_gx::State, pe: &[u16; 5], address: u32) -> u32 {
+        fn read_efb(&mut self, state: &rewiind_gx::State, pe: &[u16; 5], address: u32) -> u32 {
             self.gpu.read_efb_wait().unwrap().read(state, pe, address)
         }
 
         fn read_copy(
             &mut self,
-            range: alchemii_render::Range,
-        ) -> Option<alchemii_render::CopyPixels> {
+            range: rewiind_render::Range,
+        ) -> Option<rewiind_render::CopyPixels> {
             self.gpu.read_copy_wait(range)
         }
     }
@@ -1029,7 +1029,7 @@ fn v2_copy_boundaries_preserve_guest_results_and_follow_texture_bytes() {
                         } else {
                             32
                         };
-                        m.cpu.msr = alchemii_runtime::ppc::MSR_DR;
+                        m.cpu.msr = rewiind_runtime::ppc::MSR_DR;
                         for (i, &byte) in copy_bytes[..count].iter().enumerate() {
                             let alias = if i % 2 == 0 { 0x8000_0000 } else { 0xc000_0000 };
                             put(&mut m, alias + TILE + i as u32, 1, byte.into());
@@ -1124,7 +1124,7 @@ fn logic_operations_change_the_bits_of_pixels_in_the_other_format() {
         println!("Logic operation comparison skipped: no GPU back end");
         return;
     };
-    if !alchemii_gfx::Backend::caps(gpu.backend()).logic_op {
+    if !rewiind_gfx::Backend::caps(gpu.backend()).logic_op {
         println!("Logic operation comparison skipped: they are approximated");
         return;
     }

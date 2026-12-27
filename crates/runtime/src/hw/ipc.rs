@@ -7,7 +7,7 @@ use crate::{
     report::{ServiceKind, TransportDetails, TransportRequest, stack_back_chain},
 };
 use bluetooth::{Bluetooth, PATH as BLUETOOTH_PATH, Transfer};
-use alchemii_wii::{
+use rewiind_wii::{
     bluetooth::Notice,
     remote::{KeyBlock, PictureSettings, PictureView},
 };
@@ -29,7 +29,7 @@ const IRQ: u32 = 1 << 30;
 const DRIVE_PATH: &str = "/dev/di";
 const KEY_OFFSET_PREFIX: &str = "extension-key-offset-";
 
-use alchemii_wii::{
+use rewiind_wii::{
     services::{self as wii, Effect},
     storage::{Change, Handle, Origin, Saved, StorageError},
 };
@@ -313,14 +313,14 @@ impl Transport {
     }
 
     #[cfg(feature = "desktop")]
-    pub fn bluetooth_traffic(&self) -> &alchemii_wii::bluetooth::Traffic {
+    pub fn bluetooth_traffic(&self) -> &rewiind_wii::bluetooth::Traffic {
         self.bluetooth.adapter.traffic()
     }
 
     pub fn plug_remote_extension(
         &mut self,
         index: usize,
-        kind: alchemii_wii::remote::ExtensionKind,
+        kind: rewiind_wii::remote::ExtensionKind,
         motion_plus: bool,
         now: u64,
         hz: u32,
@@ -486,12 +486,12 @@ impl Transport {
     }
 
     #[cfg(feature = "desktop")]
-    pub fn install_channel(&mut self, wad: &alchemii_disc::Wad) -> Result<(), String> {
+    pub fn install_channel(&mut self, wad: &rewiind_disc::Wad) -> Result<(), String> {
         let state = self.wii.as_mut().expect("Wii service is initialized");
         // What an installed title shares with others stays where they all find it.
         let map = state
             .storage
-            .file_contents(alchemii_disc::installed::SHARED_MAP)
+            .file_contents(rewiind_disc::installed::SHARED_MAP)
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_default();
         let shared: Vec<bool> = wad
@@ -499,7 +499,7 @@ impl Transport {
             .iter()
             .map(|content| {
                 content.shared
-                    && alchemii_disc::installed::shared_content(&map, &content.sha1)
+                    && rewiind_disc::installed::shared_content(&map, &content.sha1)
                         .is_some_and(|path| state.storage.file_size(&path).is_some())
             })
             .collect();
@@ -522,7 +522,7 @@ impl Transport {
     }
 
     #[cfg(test)]
-    pub fn storage(&mut self) -> &mut alchemii_wii::storage::Storage {
+    pub fn storage(&mut self) -> &mut rewiind_wii::storage::Storage {
         &mut self.wii.as_mut().expect("Wii services").storage
     }
 
@@ -1905,8 +1905,8 @@ mod tests {
         let rows = CopyRows { last: 0, bytes: 32 };
         let mut copy = Copy {
             pending_ram: true,
-            state: alchemii_gx::State::from_register_words(
-                &[0; alchemii_gx::State::REGISTER_SNAPSHOT_WORDS],
+            state: rewiind_gx::State::from_register_words(
+                &[0; rewiind_gx::State::REGISTER_SNAPSHOT_WORDS],
             )
             .unwrap(),
             control: 1 << 4,
@@ -2275,7 +2275,7 @@ mod tests {
     #[test]
     fn extension_requests_plug_at_the_field_once_per_change() {
         use crate::{Config, HardwareConfig, Machine, NullBus, Profile, hw::Host};
-        use alchemii_wii::remote::{ExtensionKind, Input};
+        use rewiind_wii::remote::{ExtensionKind, Input};
 
         struct Requests;
         impl Host for Requests {
@@ -2496,7 +2496,7 @@ mod tests {
 
     #[test]
     fn extension_boot_caches_only_a_validated_title_offset_and_reinstalls_the_source() {
-        use alchemii_wii::remote::{ExtensionKind, Remote};
+        use rewiind_wii::remote::{ExtensionKind, Remote};
         use sha2::{Digest, Sha256};
 
         let mut seed = 0x82c1_f61du32;

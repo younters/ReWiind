@@ -1,5 +1,5 @@
-use alchemii_disc::{Console, Disc, Metadata};
-use alchemii_runtime::Config;
+use rewiind_disc::{Console, Disc, Metadata};
+use rewiind_runtime::Config;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -67,12 +67,12 @@ const ASSETS: &[(&str, &str)] = &[
     ("node-check.mjs", include_str!("../web/node-check.mjs")),
 ];
 pub const FILES: &[&str] = &[
-    "alchemii-game.wasm",
-    "alchemii-game.wasm.br",
-    "alchemii-game.wasm.gz",
+    "rewiind-game.wasm",
+    "rewiind-game.wasm.br",
+    "rewiind-game.wasm.gz",
     PLAY_MODULE,
-    "alchemii-game-play.wasm.br",
-    "alchemii-game-play.wasm.gz",
+    "rewiind-game-play.wasm.br",
+    "rewiind-game-play.wasm.gz",
     "build.json",
     "page.mjs",
     "picture-filter.mjs",
@@ -234,7 +234,7 @@ pub fn output_directory(out: &Path, cache: Option<&Path>) -> Result<PathBuf> {
     Ok(out
         .parent()
         .ok_or("web output needs a parent directory")?
-        .join(".alchemii-web-cache"))
+        .join(".rewiind-web-cache"))
 }
 
 pub fn prepare(path: &Path, disc: &Metadata, hash: [u8; 32], config: Config) -> Result<()> {
@@ -249,14 +249,14 @@ pub fn prepare(path: &Path, disc: &Metadata, hash: [u8; 32], config: Config) -> 
     } = config;
     let mut source = format!(
         r#"
-use alchemii_runtime::{{Config, Profile, desktop::DiscIdentity}};
+use rewiind_runtime::{{Config, Profile, desktop::DiscIdentity}};
 const EXPECTED: DiscIdentity = DiscIdentity {{ identifier: {:?}, number: {}, revision: {}, dol_hash: {hash:?} }};
 const CONFIG: Config = Config {{ profile: Profile::{profile:?}, pvr: {pvr}, core_hz: {core_hz}, bus_hz: {bus_hz}, cycles_per_instruction: {cycles_per_instruction}, pal: {pal} }};
 "#,
         id.identifier, id.disc_number, id.revision,
     );
     source.push_str(include_str!("../web/entry.rs.txt"));
-    source.push_str("\n#[global_allocator]\nstatic HEAP: alchemii_runtime::BrowserAllocator = alchemii_runtime::BrowserAllocator;\n"
+    source.push_str("\n#[global_allocator]\nstatic HEAP: rewiind_runtime::BrowserAllocator = rewiind_runtime::BrowserAllocator;\n"
     );
     fs::write(path.join("src/main.rs"), source)?;
     fs::create_dir_all(path.join("src/bin"))?;
@@ -278,7 +278,7 @@ pub fn build_graphics(target: &Path, site: &Path) -> Result<()> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let target = target.join("alchemii-graphics").join(source);
+    let target = target.join("rewiind-graphics").join(source);
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--locked", "--release"]);
     if let Some(jobs) = crate::pipeline::cargo_jobs() {
@@ -286,7 +286,7 @@ pub fn build_graphics(target: &Path, site: &Path) -> Result<()> {
     }
     let status = cargo
         .args(["--target", "wasm32-unknown-unknown"])
-        .args(["-p", "alchemii-webgpu", "--bin", "alchemii-graphics-worker"])
+        .args(["-p", "rewiind-webgpu", "--bin", "rewiind-graphics-worker"])
         .arg("--manifest-path")
         .arg(&manifest)
         .arg("--target-dir")
@@ -308,13 +308,13 @@ pub fn build_graphics(target: &Path, site: &Path) -> Result<()> {
         include_str!("../web/webgpu-imports.mjs"),
     )?;
     fs::copy(
-        target.join("wasm32-unknown-unknown/release/alchemii-graphics-worker.wasm"),
+        target.join("wasm32-unknown-unknown/release/rewiind-graphics-worker.wasm"),
         site.join("graphics-bindings_bg.wasm"),
     )?;
     Ok(())
 }
 
-pub(crate) fn disc_scope(identity: &alchemii_disc::Identity, hash: &[u8; 32]) -> String {
+pub(crate) fn disc_scope(identity: &rewiind_disc::Identity, hash: &[u8; 32]) -> String {
     let executable_digest: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     format!(
         "{}-{}-{}-{executable_digest}",
@@ -343,7 +343,7 @@ pub fn package(
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         });
-    let bytes = fs::read(path.join("alchemii-game.wasm"))?;
+    let bytes = fs::read(path.join("rewiind-game.wasm"))?;
     let module: String = Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -366,7 +366,7 @@ pub fn package(
         }))?,
     )?;
 
-    for name in ["alchemii-game.wasm", "graphics-bindings_bg.wasm"] {
+    for name in ["rewiind-game.wasm", "graphics-bindings_bg.wasm"] {
         if path.join(name).is_file() {
             compress(path, name)?;
         }
@@ -430,7 +430,7 @@ pub(crate) const SITE_FILES: &[&str] = &[
 /// The site's Rune shell bundle (docs/rune-gui-rust.md, slice 6): `shell/` holds what Rune's
 /// `scripts/web-build.sh` writes (`app.js`, `app_bg.wasm`, `snippets/…`, fonts).
 pub(crate) const SHELL_DIRECTORY: &str = "shell";
-pub(crate) const PLAY_MODULE: &str = "alchemii-game-play.wasm";
+pub(crate) const PLAY_MODULE: &str = "rewiind-game-play.wasm";
 
 /// Appends one title to a static site (spec 07 section 4).
 pub(crate) fn build_site(
@@ -445,7 +445,7 @@ pub(crate) fn build_site(
     let cache = site
         .parent()
         .ok_or("the site needs a parent directory")?
-        .join(".alchemii-web-cache");
+        .join(".rewiind-web-cache");
     crate::pipeline::private_directory(&cache)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -480,7 +480,7 @@ pub(crate) fn build_site(
         (Some(wad.title), "Wii channel")
     } else if identity.console == Console::Wii {
         (
-            Some(alchemii_runtime::desktop::disc_title(&disc)),
+            Some(rewiind_runtime::desktop::disc_title(&disc)),
             "Wii disc",
         )
     } else {
@@ -547,7 +547,7 @@ pub(crate) fn build_site(
             serde_json::from_slice(&fs::read(play.0.join("build.json"))?)?;
         build["playModule"] = variant["module"].clone();
         for suffix in ["", ".br", ".gz"] {
-            let source = play.0.join(format!("alchemii-game.wasm{suffix}"));
+            let source = play.0.join(format!("rewiind-game.wasm{suffix}"));
             if source.is_file() {
                 fs::rename(source, title_root.join(format!("{PLAY_MODULE}{suffix}")))?;
             }
@@ -625,10 +625,10 @@ pub(crate) fn build_site(
 
 /// Builds the Rune shell's browser bundle with Rune's own `scripts/web-build.sh` (the pinned
 /// checkout's, found through `cargo metadata`) and publishes it as the site's `shell/`.
-/// `ALCHEMII_WEB_SHELL=off` skips it. The bundle needs this source tree and the
+/// `REWIIND_WEB_SHELL=off` skips it. The bundle needs this source tree and the
 /// `wasm-bindgen` CLI that matches the lockfile; without them the site works as before.
 fn build_shell(site: &Path, cache: &Path) -> Result<()> {
-    if std::env::var("ALCHEMII_WEB_SHELL").is_ok_and(|value| value == "off") {
+    if std::env::var("REWIIND_WEB_SHELL").is_ok_and(|value| value == "off") {
         return Ok(());
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -668,7 +668,7 @@ fn build_shell(site: &Path, cache: &Path) -> Result<()> {
     let mut build = Command::new("bash");
     build
         .arg(&script)
-        .args(["alchemii-gui-rune-web", "--no-html", "--out"])
+        .args(["rewiind-gui-rune-web", "--no-html", "--out"])
         .arg(&out)
         .current_dir(root)
         .stdout(Stdio::null())

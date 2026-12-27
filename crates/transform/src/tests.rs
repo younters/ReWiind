@@ -4,7 +4,7 @@
 //! source, dual transforms, constant and varying matrix indices, every primitive, blocks of
 //! every length and draws that change or keep the state of the draw before.
 
-use alchemii_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
+use rewiind_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
 
 use crate::{HorizontalMapping, ShapeRef, TransformCache, reference};
 

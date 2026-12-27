@@ -144,7 +144,7 @@ mod imp {
         WRITER
             .get_or_init(|| {
                 std::thread::Builder::new()
-                    .name("alchemii-save-writer".into())
+                    .name("rewiind-save-writer".into())
                     .spawn(|| {
                         // The thread waits until the static is set.
                         let writer = loop {
@@ -250,7 +250,7 @@ mod tests {
             || writer.flush(),
         );
         let root =
-            std::env::temp_dir().join(format!("alchemii-save-writer-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-save-writer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let file = root.join("a");

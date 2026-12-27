@@ -1,5 +1,5 @@
 use super::{Context, ExternalSignals, HardwareConfig, merge, read_word, write_word};
-use alchemii_card::{Card, Slot, identifier_checksum, identifier_of};
+use rewiind_card::{Card, Slot, identifier_checksum, identifier_of};
 use serde::{Deserialize, Serialize};
 
 mod ipl_font;

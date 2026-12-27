@@ -1,5 +1,5 @@
 use super::{Format, HEIGHT, Memory, Renderer, WIDTH};
-use alchemii_gx::State;
+use rewiind_gx::State;
 
 struct Rect {
     left: usize,
@@ -153,8 +153,8 @@ impl Renderer {
         control: u32,
         address_mask: u32,
     ) -> (
-        alchemii_render::Copy,
-        Option<alchemii_render::Clear>,
+        rewiind_render::Copy,
+        Option<rewiind_render::Clear>,
         Option<CopyRows>,
     ) {
         let Rect {
@@ -163,7 +163,7 @@ impl Renderer {
             width,
             height,
         } = Rect::from_bp(state);
-        let rect = alchemii_render::Rect {
+        let rect = rewiind_render::Rect {
             x: left as u32,
             y: top as u32,
             width: width as u32,
@@ -190,7 +190,7 @@ impl Renderer {
             let ar = state.bp(0x4f);
             let gb = state.bp(0x50);
             let mask = state.bp(0x41);
-            alchemii_render::Clear {
+            rewiind_render::Clear {
                 rect,
                 colour: format.colour([ar as u8, (gb >> 8) as u8, gb as u8, (ar >> 8) as u8]),
                 colour_mask: mask & super::COLOUR_MASK != 0,
@@ -200,7 +200,7 @@ impl Renderer {
             }
         });
         (
-            alchemii_render::Copy {
+            rewiind_render::Copy {
                 pending_ram: false,
                 state: state.clone(),
                 control,
@@ -418,8 +418,8 @@ impl TileFormat {
 }
 
 pub(crate) fn encode_retained(
-    copy: &alchemii_render::Copy,
-    pixels: &alchemii_render::CopyPixels,
+    copy: &rewiind_render::Copy,
+    pixels: &rewiind_render::CopyPixels,
     mut write: impl FnMut(u32, &[u8]),
 ) {
     let [width, height] = pixels.size;
@@ -548,15 +548,15 @@ fn copy_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_render::{Copy, CopyPixels};
+    use rewiind_render::{Copy, CopyPixels};
 
     #[test]
     fn gpu_frame_copy_preserves_stride_and_repeats_the_odd_pixel() {
         let mut copy = Copy {
             pending_ram: false,
-            state: alchemii_gx::Decoder::default().state().clone(),
+            state: rewiind_gx::Decoder::default().state().clone(),
             control: 1 << 14,
-            rect: alchemii_render::Rect {
+            rect: rewiind_render::Rect {
                 x: 0,
                 y: 0,
                 width: 3,

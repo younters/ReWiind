@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use objc2::rc::Retained;
 use objc2_metal::{MTLCommandBuffer as _, MTLCommandBufferStatus};
-use alchemii_gfx::{
+use rewiind_gfx::{
     self as gfx, Aspect, Backend, Caps, Entry, EntryKind, ErrorFilter, Id, Ids, Kind, Language,
     Limit, List, PassDesc, PipelineDesc, ReadState, Record, Ring, SamplerDesc, Serial, Settled,
     Settlement, ShaderCode, Status, TextureDesc, Waiter,

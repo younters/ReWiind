@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 mod accessory;
 
 pub use accessory::{Accessory, Request as AccessoryRequest, accessory_bytes};
-use alchemii_extension::{Block, Port, Tables};
-pub use alchemii_extension::{
+use rewiind_extension::{Block, Port, Tables};
+pub use rewiind_extension::{
     ClassicButtons, Input as ExtensionInput, KEY_BLOCK_SHA256, KeyBlock, Kind as ExtensionKind,
 };
 

@@ -13,7 +13,7 @@ use crate::host::dsu::{
     parse_host_port,
 };
 use crate::settings::{Page, Settings, Store};
-use alchemii_gui::ports::{Ports, Source};
+use rewiind_gui::ports::{Ports, Source};
 
 mod page;
 pub(crate) use page::page;
@@ -250,9 +250,9 @@ fn connect(
 
 /// Where the system lets a program onto the local network, for when every send fails.
 const BLOCKED: &str = if cfg!(target_os = "macos") {
-    "Allow Alchemii in System Settings, Privacy & Security, Local Network. Then scan again."
+    "Allow ReWiind in System Settings, Privacy & Security, Local Network. Then scan again."
 } else {
-    "This computer keeps Alchemii off the local network. Check its firewall, then scan again."
+    "This computer keeps ReWiind off the local network. Check its firewall, then scan again."
 };
 
 impl Settings {
@@ -401,7 +401,7 @@ pub(crate) mod tests {
     use crate::host::dsu::{Activity, SlotConnectionState, SlotStatus};
     use crate::menu::State;
     use crate::settings::tests::{Files, click, focused, metal_like, open, shown};
-    use alchemii_dsu::{Battery, ServerMessage, protocol as wire};
+    use rewiind_dsu::{Battery, ServerMessage, protocol as wire};
     use rune::Runtime;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};

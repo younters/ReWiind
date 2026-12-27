@@ -7,7 +7,7 @@ pub(super) mod registers;
 pub(super) mod singles;
 
 use crate::lift::{CompiledRegion, Instruction, RegionBlock};
-use alchemii_ppc::{Cache, FloatOp, Op, Special, Target, Transfer, TransferKind, Value};
+use rewiind_ppc::{Cache, FloatOp, Op, Special, Target, Transfer, TransferKind, Value};
 
 // Plain supervisor-only accesses on both runtime profiles (runtime/src/registers.rs).
 pub(super) fn plain_spr_read(spr: u16) -> bool {
@@ -60,7 +60,7 @@ pub(super) fn uses_block_body(block: &RegionBlock) -> bool {
 }
 
 /// These singleton blocks can run inline when their address and timing checks pass.
-pub(super) fn inline_cache(block: &RegionBlock) -> Option<(Cache, alchemii_ppc::Address)> {
+pub(super) fn inline_cache(block: &RegionBlock) -> Option<(Cache, rewiind_ppc::Address)> {
     match block.insns.as_slice() {
         [
             Instruction {
@@ -594,7 +594,7 @@ fn stable_poll_body<'a>(
                     && !assign.overflow
                     && !matches!(
                         assign.op,
-                        alchemii_ppc::Alu::Div | alchemii_ppc::Alu::DivUnsigned
+                        rewiind_ppc::Alu::Div | rewiind_ppc::Alu::DivUnsigned
                     ) =>
             {
                 if (assign.carry_in || assign.a == Value::Carry || assign.b == Value::Carry)
@@ -716,7 +716,7 @@ pub(super) fn fp_flag_kills(ops: &[Instruction]) -> Vec<Option<bool>> {
         match ins.op {
             Op::Float(op) if !op.record && overwrites_fp_flags(op.op) => {
                 *kill = next;
-                next = Some(op.precision == alchemii_ppc::Precision::Pair);
+                next = Some(op.precision == rewiind_ppc::Precision::Pair);
             }
             Op::Float(op)
                 if !op.record
@@ -730,7 +730,7 @@ pub(super) fn fp_flag_kills(ops: &[Instruction]) -> Vec<Option<bool>> {
                             | FloatOp::Merge(..)
                     ) =>
             {
-                next = next.map(|pair| pair || op.precision == alchemii_ppc::Precision::Pair);
+                next = next.map(|pair| pair || op.precision == rewiind_ppc::Precision::Pair);
             }
             Op::Noop { supervisor: false }
             | Op::Assign(_)
@@ -754,7 +754,7 @@ mod tests {
 
     #[test]
     fn defers_fp_flags_only_until_a_guaranteed_overwrite() {
-        use alchemii_ppc::{Float, Precision};
+        use rewiind_ppc::{Float, Precision};
 
         let fp = |op, precision, record| Instruction {
             word: 0,
@@ -772,7 +772,7 @@ mod tests {
         let pair = |op| fp(op, Precision::Pair, false);
         let lowered = |word| Instruction {
             word,
-            op: alchemii_ppc::lower(word),
+            op: rewiind_ppc::lower(word),
         };
 
         let arithmetic = [double(FloatOp::Mul), double(FloatOp::Add)];
@@ -838,7 +838,7 @@ mod tests {
             .chain([branch])
             .map(|word| Instruction {
                 word,
-                op: alchemii_ppc::lower(word),
+                op: rewiind_ppc::lower(word),
             })
             .collect()
     }

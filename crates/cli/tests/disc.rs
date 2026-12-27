@@ -4,7 +4,7 @@
 mod common;
 
 use common::{DOL_OFFSET, ENTRY, PAYLOAD, Scratch, fixture, put, rel};
-use alchemii_disc::{Console, Disc, Identity, Rel};
+use rewiind_disc::{Console, Disc, Identity, Rel};
 use std::{fs, process::Command, sync::Arc};
 
 #[test]
@@ -88,7 +88,7 @@ fn inspect_reports_metadata() {
     let root = Scratch::new();
     fixture(root.path(), &[0x4e80_0020], b"ABCD");
     let inspect = |json| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_alchemii"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rewiind"));
         cmd.arg("inspect").arg(root.path().join("disc.iso"));
         if json {
             cmd.arg("--json");
@@ -193,7 +193,7 @@ fn discovery_classifies_jump_table_targets_and_rejects_invalid_candidates() {
     .flat_map(u32::to_be_bytes)
     .collect();
     fixture(root.path(), &code, &data);
-    let output = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("inspect")
         .arg(root.path().join("disc.iso"))
         .arg("--json")
@@ -237,12 +237,12 @@ fn discovery_classifies_jump_table_targets_and_rejects_invalid_candidates() {
         serde_json::json!({"eciwx": 1})
     );
     let out = root.path().join("classification");
-    let result = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(root.path().join("disc.iso"))
         .arg("--out")
         .arg(&out)
-        .args(["--target", "alchemii-unknown-unknown"])
+        .args(["--target", "rewiind-unknown-unknown"])
         .arg("--storage")
         .arg(root.path().join("library"))
         .output()
@@ -297,7 +297,7 @@ fn discovery_skips_inline_data_after_a_call_and_sweeps_unreferenced_code() {
         0, // a candidate that runs into an invalid word
     ];
     fixture(root.path(), &code, &[0; 8]);
-    let output = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("inspect")
         .arg(root.path().join("disc.iso"))
         .arg("--json")
@@ -314,12 +314,12 @@ fn discovery_skips_inline_data_after_a_call_and_sweeps_unreferenced_code() {
     assert_eq!(report["swept_functions"], 1);
     assert_eq!(report["swept_instructions"], 2);
     let out = root.path().join("build");
-    let result = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(root.path().join("disc.iso"))
         .arg("--out")
         .arg(&out)
-        .args(["--target", "alchemii-unknown-unknown"])
+        .args(["--target", "rewiind-unknown-unknown"])
         .arg("--storage")
         .arg(root.path().join("library"))
         .output()
@@ -342,16 +342,16 @@ fn discovery_skips_inline_data_after_a_call_and_sweeps_unreferenced_code() {
 
 /// What a test starts without `--storage` gets the tests' folder, never the player's library.
 #[test]
-fn a_started_alchemii_never_opens_the_players_library() {
+fn a_started_rewiind_never_opens_the_players_library() {
     let root = Scratch::new();
     let folder = root.path().join("tests");
     fs::create_dir_all(folder.join("Wii")).unwrap();
     fs::write(folder.join("Wii/library.json"), "not a library").unwrap();
     // Only reads, and from an empty home folder should the guard ever fail.
     let library = |tests: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("library")
-            .env("ALCHEMII_TEST_DIRECTORY", tests)
+            .env("REWIIND_TEST_DIRECTORY", tests)
             .env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path())
             .env("APPDATA", root.path())

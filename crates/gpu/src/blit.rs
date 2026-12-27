@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     self as gfx, Backend, Binding, BindingType, CompareFunction, DepthState, Entry, FilterMode,
     Format, List, PassDesc, PipelineDesc, PipelineKind, Roles, SamplerDesc, Start, color_write,
 };
-use alchemii_render::{Clear, Copy, HEIGHT, Image, Present, Range, Rect, WIDTH};
+use rewiind_render::{Clear, Copy, HEIGHT, Image, Present, Range, Rect, WIDTH};
 
 use crate::{
     Picture, images,
@@ -304,7 +304,7 @@ fn binding_image_and_params() -> Vec<Binding> {
 
 impl<B: Backend> Blitter<B> {
     pub fn new(gfx: &B, samples: u32, wide: bool) -> Self {
-        use alchemii_shader::Utility;
+        use rewiind_shader::Utility;
         let shader = |kind, code: String| crate::source::utility(gfx, kind, || code);
         let colour = if samples > 1 {
             MULTISAMPLED_COLOUR
@@ -480,7 +480,7 @@ impl<B: Backend> Blitter<B> {
 
         let format = ((control >> 4) & 7) | (control & 8);
         let layout = if let Some((sampling, _)) = copy.texture_view() {
-            let Some(fmt) = alchemii_texture::Format::from_code(sampling) else {
+            let Some(fmt) = rewiind_texture::Format::from_code(sampling) else {
                 return;
             };
             let (tw, _, tile_bytes) = fmt.tile();
@@ -654,7 +654,7 @@ impl<B: Backend> Blitter<B> {
                 && (copy.game_size == image.size
                     || crop_scale.is_some_and(|scale| {
                         copy.pending_ram
-                            && alchemii_texture::Format::from_code(image.format).is_some_and(
+                            && rewiind_texture::Format::from_code(image.format).is_some_and(
                                 |format| format.can_crop_copy(copy.game_size, image.size),
                             )
                             && [copy.texture.width(), copy.texture.height()]
@@ -727,7 +727,7 @@ impl<B: Backend> Blitter<B> {
             // Reproduce the centre samples used by a guest-resolution readback.
             let gfx = &self.gfx;
             let (_, pipeline) = *self.crop_copy.get_or_insert_with(|| {
-                let shader = crate::source::utility(gfx, alchemii_shader::Utility::Crop, || {
+                let shader = crate::source::utility(gfx, rewiind_shader::Utility::Crop, || {
                     format!("{TRIANGLE}{CROP_COPY}")
                 });
                 let pipeline = make_pipeline(
@@ -882,7 +882,7 @@ impl<B: Backend> Blitter<B> {
     ) {
         let (_, pipeline) = *self.join.get_or_insert_with(|| {
             let gfx = &self.gfx;
-            let shader = crate::source::utility(gfx, alchemii_shader::Utility::Join, || {
+            let shader = crate::source::utility(gfx, rewiind_shader::Utility::Join, || {
                 format!("{TRIANGLE}{JOIN}")
             });
             let mut bindings = binding_image_and_params();
@@ -987,7 +987,7 @@ impl<B: Backend> Blitter<B> {
         let mut frame = present.frame;
         let texture = retained.unwrap_or_else(|| {
             if let Some(yuyv) = present.yuyv {
-                frame.rgb = alchemii_render::decode_yuyv(
+                frame.rgb = rewiind_render::decode_yuyv(
                     &yuyv,
                     frame.width,
                     frame.height,
@@ -1228,7 +1228,7 @@ pub fn quantize([r, g, b, a]: [u8; 4], format: u32) -> [u8; 4] {
 
 fn frame_texture<B: Backend>(
     gfx: &B,
-    frame: &alchemii_render::Frame,
+    frame: &rewiind_render::Frame,
     size: [u32; 2],
 ) -> OwnedTexture<B> {
     let texture = images::texture(
@@ -1264,8 +1264,8 @@ pub struct Presenter<B: Backend> {
     /// The desktop interface drawn over the picture, made on first use.
     overlay: Option<(gfx::Shader, HashMap<Format, gfx::Pipeline>)>,
     sampler: gfx::Sampler,
-    filter: Option<alchemii_render::display::Options>,
-    filtered: HashMap<alchemii_shader::Utility, (gfx::Shader, HashMap<Format, gfx::Pipeline>)>,
+    filter: Option<rewiind_render::display::Options>,
+    filtered: HashMap<rewiind_shader::Utility, (gfx::Shader, HashMap<Format, gfx::Pipeline>)>,
     assembled: Option<OwnedTexture<B>>,
     spatial_cells: Option<OwnedTexture<B>>,
     /// The enlarged picture FSR 1.0 sharpens, at the size of its place in the target.
@@ -1312,10 +1312,10 @@ impl<B: Backend> Presenter<B> {
     pub fn new(gfx: &B) -> Self {
         Self {
             gfx: gfx.clone(),
-            presentation: crate::source::utility(gfx, alchemii_shader::Utility::Present, || {
+            presentation: crate::source::utility(gfx, rewiind_shader::Utility::Present, || {
                 PRESENT.to_owned()
             }),
-            weave_shader: crate::source::utility(gfx, alchemii_shader::Utility::Weave, || {
+            weave_shader: crate::source::utility(gfx, rewiind_shader::Utility::Weave, || {
                 WEAVE.to_owned()
             }),
             present: HashMap::new(),
@@ -1338,9 +1338,9 @@ impl<B: Backend> Presenter<B> {
 
     /// Enables final-picture filtering for the host display. Recorded replay and
     /// picture reads keep using their original, upstream paths.
-    pub fn set_filter(&mut self, options: alchemii_render::display::Options) {
+    pub fn set_filter(&mut self, options: rewiind_render::display::Options) {
         self.filter = Some(options);
-        if options.filter != alchemii_render::display::Filter::Spatial || options.sharpness <= 0.0 {
+        if options.filter != rewiind_render::display::Filter::Spatial || options.sharpness <= 0.0 {
             self.enlarged = None;
         }
     }
@@ -1351,15 +1351,15 @@ impl<B: Backend> Presenter<B> {
         self.fsr1 = !on && B::KIND.language == gfx::Language::Spirv;
     }
 
-    fn filter_pipeline(&mut self, kind: alchemii_shader::Utility, format: Format) -> gfx::Pipeline {
+    fn filter_pipeline(&mut self, kind: rewiind_shader::Utility, format: Format) -> gfx::Pipeline {
         let gfx = &self.gfx;
         let (shader, pipelines) = self.filtered.entry(kind).or_insert_with(|| {
-            let shader = crate::source::utility(gfx, kind, || alchemii_shader::utility_wgsl(kind));
+            let shader = crate::source::utility(gfx, kind, || rewiind_shader::utility_wgsl(kind));
             (shader, HashMap::new())
         });
         *pipelines.entry(format).or_insert_with(|| {
             let mut bindings = vec![Binding::image(0)];
-            if kind != alchemii_shader::Utility::DisplayFlat {
+            if kind != rewiind_shader::Utility::DisplayFlat {
                 bindings.extend([
                     Binding::new(1, BindingType::Sampler),
                     Binding::new(2, BindingType::Uniform { dynamic: false }),
@@ -1418,8 +1418,8 @@ impl<B: Backend> Presenter<B> {
     fn overlay_pipeline(&mut self, format: Format) -> gfx::Pipeline {
         let gfx = &self.gfx;
         let (shader, pipelines) = self.overlay.get_or_insert_with(|| {
-            let shader = crate::source::utility(gfx, alchemii_shader::Utility::Overlay, || {
-                alchemii_shader::utility_wgsl(alchemii_shader::Utility::Overlay)
+            let shader = crate::source::utility(gfx, rewiind_shader::Utility::Overlay, || {
+                rewiind_shader::utility_wgsl(rewiind_shader::Utility::Overlay)
             });
             (shader, HashMap::new())
         });
@@ -1536,10 +1536,10 @@ impl<B: Backend> Presenter<B> {
         target: gfx::Texture,
         format: Format,
         viewport: [f32; 4],
-        options: alchemii_render::display::Options,
+        options: rewiind_render::display::Options,
     ) {
-        use alchemii_render::display::Filter;
-        use alchemii_shader::Utility;
+        use rewiind_render::display::Filter;
+        use rewiind_shader::Utility;
 
         let size = picture.size().map(|v| v as u32);
         let [_, _, w, h] = viewport;
@@ -1673,7 +1673,7 @@ impl<B: Backend> Presenter<B> {
         viewport: [f32; 4],
         sharpness: f32,
     ) {
-        use alchemii_shader::Utility;
+        use rewiind_shader::Utility;
 
         let [_, _, w, h] = viewport;
         let params = [w, h, sharpness, 0.0].map(f32::to_bits);
@@ -1794,7 +1794,7 @@ fn make_pipeline<B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use alchemii_render::{Clear, Command, Copy, Range, Rect};
+    use rewiind_render::{Clear, Command, Copy, Range, Rect};
 
     use super::one_to_one;
     use crate::{Options, fast_tests::state, gpu_test};

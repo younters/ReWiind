@@ -193,8 +193,8 @@ fn seeded_program() -> Vec<u32> {
     for word in [arithmetic_and_flags(), floating_forms(), memory_forms()].concat() {
         assert!(
             !matches!(
-                alchemii_ppc::lower(word),
-                alchemii_ppc::Op::Illegal | alchemii_ppc::Op::Unsupported(_)
+                rewiind_ppc::lower(word),
+                rewiind_ppc::Op::Illegal | rewiind_ppc::Op::Unsupported(_)
             ),
             "invalid directed fixture word {word:08x}"
         );
@@ -274,12 +274,12 @@ fn reference_fallback_and_generated_code_agree() {
     let disc = root.path().join("disc.iso");
     fs::write(&disc, iso).unwrap();
     // Stop after emission, then add a standalone verification shell to the test workspace.
-    let output = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let output = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
         .arg(root.path().join("out"))
-        .args(["--target", "alchemii-unknown-unknown"])
+        .args(["--target", "rewiind-unknown-unknown"])
         .arg("--storage")
         .arg(root.path().join("library"))
         .output()

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Setup, draw, vertex};
-use alchemii_gx::{Primitive, Vertex};
+use rewiind_gx::{Primitive, Vertex};
 
 struct Rng(u64);
 
@@ -113,7 +113,7 @@ fn many_large_and_nearly_degenerate_triangles_clip_without_panicking() {
         }
         let shapes = draw(&state, Primitive::Triangles, &vertices);
         for shape in shapes {
-            let alchemii_transform::Shape::Triangle(points) = shape else {
+            let rewiind_transform::Shape::Triangle(points) = shape else {
                 unreachable!()
             };
             for point in points {

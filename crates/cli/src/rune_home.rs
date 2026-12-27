@@ -1,4 +1,4 @@
-//! The Rune home menu (docs/rune-gui-rust.md, slice 3): `alchemii home` in GUI builds.
+//! The Rune home menu (docs/rune-gui-rust.md, slice 3): `rewiind home` in GUI builds.
 //!
 //! [`crate::home::Home`] keeps the builds, launches and handovers; this module feeds the
 //! menu its tiles: one per game with a working play build, plus a building tile for each disc
@@ -8,16 +8,16 @@
 use crate::covers::Covers;
 use crate::home::{Home, Result, View};
 use crate::library;
-use alchemii_disc::Disc;
-use alchemii_gui::Title;
-use alchemii_gui_rune::handoff::{DIRECTORY_ENV, FRAME_ENV, Handoff, WindowFrame};
-use alchemii_gui_rune::main_screen::{MainScreen, WiiMenu};
-use alchemii_gui_rune::menu::{
+use rewiind_disc::Disc;
+use rewiind_gui::Title;
+use rewiind_gui_rune::handoff::{DIRECTORY_ENV, FRAME_ENV, Handoff, WindowFrame};
+use rewiind_gui_rune::main_screen::{MainScreen, WiiMenu};
+use rewiind_gui_rune::menu::{
     self, GameWindow, Menu, Notice, Poll, Tile, save_data as save_page, title,
 };
-use alchemii_gui_rune::panels::{Action, Content, Kind, Pad};
-use alchemii_gui_rune::{controllers, overlay, settings};
-use alchemii_runtime::desktop::{HOME_TITLE, dsu, ending, save_data, wii_menu};
+use rewiind_gui_rune::panels::{Action, Content, Kind, Pad};
+use rewiind_gui_rune::{controllers, overlay, settings};
+use rewiind_runtime::desktop::{HOME_TITLE, dsu, ending, save_data, wii_menu};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -68,7 +68,7 @@ impl Prefs {
 
     fn write(&self, root: &Path) -> Result<()> {
         fs::create_dir_all(root)?;
-        alchemii_runtime::desktop::write_host_file(
+        rewiind_runtime::desktop::write_host_file(
             &root.join("menu.json"),
             &serde_json::to_vec_pretty(self)?,
         )?;
@@ -109,7 +109,7 @@ impl Prefs {
     }
 }
 
-/// Adds a games folder for the menu to scan (`alchemii home --folder <dir>`).
+/// Adds a games folder for the menu to scan (`rewiind home --folder <dir>`).
 pub(crate) fn add_folder(root: &Path, folder: &Path) -> Result<()> {
     let mut prefs = Prefs::read(root);
     prefs.add_folder(folder)?;
@@ -226,18 +226,18 @@ struct RuneMenu {
     scan: Option<mpsc::Receiver<(Vec<Scanned>, Vec<String>)>>,
     covers: Covers,
     /// The display back end's capabilities, probed when the settings first open.
-    capabilities: Option<alchemii_gui::display::Capabilities>,
+    capabilities: Option<rewiind_gui::display::Capabilities>,
     /// Listens to the saved DSU servers while the settings menu's DSU pages show.
     dsu: Option<dsu::DsuManager>,
     /// The phones as the menu's controllers, and where one pointed last.
-    phones: alchemii_runtime::desktop::host::MenuPhones,
+    phones: rewiind_runtime::desktop::host::MenuPhones,
     phone_point: Option<Option<[f32; 2]>>,
     /// When a phone last sent something here, or the menu began to wait for one.
     phone_seen: std::time::Instant,
     /// The saved phones could not be read; the reason was printed.
     dsu_failed: bool,
     /// Opened on the first poll; None inside once controllers turned out unavailable.
-    pads: Option<Option<alchemii_runtime::desktop::host::MenuPads>>,
+    pads: Option<Option<rewiind_runtime::desktop::host::MenuPads>>,
     /// The game has stopped, and its process may still be writing.
     over: bool,
     /// The app starts afresh once the menu has closed.
@@ -332,7 +332,7 @@ impl RuneMenu {
     }
 
     /// The saved phones move through the menu like any controller (spec 06c section 4).
-    fn phone_steps(&mut self) -> Vec<alchemii_runtime::desktop::host::Navigate> {
+    fn phone_steps(&mut self) -> Vec<rewiind_runtime::desktop::host::Navigate> {
         if !self.dsu_failed {
             self.load_dsu();
         }
@@ -485,7 +485,7 @@ impl RuneMenu {
 
     /// Takes what the search or the installation came to, and follows the build after it.
     fn follow_wii_menu(&mut self) {
-        let source = alchemii_disc::installed::title_record(&self.home.root, HOME_TITLE);
+        let source = rewiind_disc::installed::title_record(&self.home.root, HOME_TITLE);
         let failed = |reason| WiiMenu::Failed {
             reason,
             installed: false,
@@ -618,8 +618,8 @@ fn scan(folders: &[PathBuf], added: &[PathBuf], hidden: &[PathBuf]) -> (Vec<Scan
 }
 
 /// The game a state directory belongs to; the hash plays no part in its name.
-fn state_identity(identity: &alchemii_disc::Identity) -> alchemii_runtime::states::GameIdentity {
-    alchemii_runtime::states::GameIdentity {
+fn state_identity(identity: &rewiind_disc::Identity) -> rewiind_runtime::states::GameIdentity {
+    rewiind_runtime::states::GameIdentity {
         identifier: identity.identifier.clone(),
         number: identity.disc_number,
         revision: identity.revision,
@@ -870,8 +870,8 @@ impl Menu for RuneMenu {
                                 .or_else(|| {
                                     self.covers.get(&game.code).map(|picture| {
                                         save_page::Icon::new(
-                                            alchemii_gui_rune::cover::SIZE[0] as u32,
-                                            alchemii_gui_rune::cover::SIZE[1] as u32,
+                                            rewiind_gui_rune::cover::SIZE[0] as u32,
+                                            rewiind_gui_rune::cover::SIZE[1] as u32,
                                             picture.still.clone(),
                                         )
                                     })
@@ -958,7 +958,7 @@ impl Menu for RuneMenu {
             .map(|entry| format!("game:{}", library::group_key(&entry.identity)))
             .collect();
         self.wii_menu_key = self.wii_menu_key();
-        let menu_record = alchemii_disc::installed::title_record(&root, HOME_TITLE);
+        let menu_record = rewiind_disc::installed::title_record(&root, HOME_TITLE);
         let games = entries.iter().filter(|entry| entry.banner.rgba.is_none());
         let discs = self.scanned.iter().filter(|disc| disc.banner.is_none());
         self.covers.want(
@@ -1007,7 +1007,7 @@ impl Menu for RuneMenu {
                         .iter()
                         .find(|entry| library::group_key(&entry.identity) == group)
                         .is_some_and(|entry| {
-                            alchemii_runtime::desktop::has_kept_place(
+                            rewiind_runtime::desktop::has_kept_place(
                                 &self.home.root,
                                 &state_identity(&entry.identity),
                             )
@@ -1065,7 +1065,7 @@ impl Menu for RuneMenu {
             self.home.build_in_background(source, false);
             return Ok(());
         }
-        use alchemii_gui_rune::menu::{EARLIER, FRESH, RECORD};
+        use rewiind_gui_rune::menu::{EARLIER, FRESH, RECORD};
         let (from, key) = if let Some(key) = key.strip_prefix(FRESH) {
             (crate::home::From::PowerOn, key)
         } else if let Some(key) = key.strip_prefix(EARLIER) {
@@ -1258,7 +1258,7 @@ impl Menu for RuneMenu {
     }
 
     fn install_wii_menu(&mut self) -> std::result::Result<(), String> {
-        let source = alchemii_disc::installed::title_record(&self.home.root, HOME_TITLE);
+        let source = rewiind_disc::installed::title_record(&self.home.root, HOME_TITLE);
         if !matches!(self.adding, Adding::Found(_)) && source.is_file() {
             // It is installed and only needs its build.
             self.home.build_in_background(source, false);
@@ -1346,7 +1346,7 @@ impl Menu for RuneMenu {
         if let Err(error) = self.home.progress() {
             self.home.view.messages.push(error.to_string());
         }
-        // Leaving the Wii Menu for Alchemii's own is remembered as well, and so is its disc.
+        // Leaving the Wii Menu for ReWiind's own is remembered as well, and so is its disc.
         if self.prefs.main_screen != self.home.main || self.prefs.drive != self.home.drive {
             self.prefs.main_screen = self.home.main;
             self.prefs.drive = self.home.drive.clone();
@@ -1429,7 +1429,7 @@ impl Menu for RuneMenu {
         let capabilities = match &self.capabilities {
             Some(capabilities) => capabilities.clone(),
             None => {
-                let probed = alchemii_runtime::desktop::display_capabilities()?;
+                let probed = rewiind_runtime::desktop::display_capabilities()?;
                 self.capabilities = Some(probed.clone());
                 probed
             }
@@ -1445,7 +1445,7 @@ impl Menu for RuneMenu {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
         packs.sort();
-        let overlay = alchemii_runtime::desktop::user_setting(overlay::SETTING)?;
+        let overlay = rewiind_runtime::desktop::user_setting(overlay::SETTING)?;
         let dsu = dsu::load_preferences(self.home.explicit_config())?;
         let mut problems: Vec<String> = dsu
             .diagnostics
@@ -1487,9 +1487,9 @@ impl Menu for RuneMenu {
 
     fn save_display(
         &mut self,
-        edits: &alchemii_gui::display::Edits,
+        edits: &rewiind_gui::display::Edits,
     ) -> std::result::Result<(), String> {
-        alchemii_runtime::desktop::save_display_preferences(None, edits)
+        rewiind_runtime::desktop::save_display_preferences(None, edits)
     }
 
     fn save_sound(&mut self, sound: settings::Sound) -> std::result::Result<(), String> {
@@ -1524,7 +1524,7 @@ impl Menu for RuneMenu {
         let manager = self.dsu.as_mut().ok_or("The phone is not connected.")?;
         manager
             .calibrate_motion(server, slot)
-            .map(|_| alchemii_dsu::LEVEL_SAVED.to_owned())
+            .map(|_| rewiind_dsu::LEVEL_SAVED.to_owned())
     }
 
     fn save_disc(&mut self, disc: settings::Disc) -> std::result::Result<(), String> {
@@ -1537,9 +1537,9 @@ impl Menu for RuneMenu {
         self.phone_point.take()
     }
 
-    fn pads(&mut self) -> Option<Vec<alchemii_runtime::desktop::host::Navigate>> {
+    fn pads(&mut self) -> Option<Vec<rewiind_runtime::desktop::host::Navigate>> {
         let pads = self.pads.get_or_insert_with(|| {
-            alchemii_runtime::desktop::host::MenuPads::open()
+            rewiind_runtime::desktop::host::MenuPads::open()
                 .map_err(|error| eprintln!("game controllers unavailable: {error}"))
                 .ok()
         });
@@ -1558,31 +1558,31 @@ impl Menu for RuneMenu {
         Some(pads.devices().iter().flatten().count())
     }
 
-    fn controls(&mut self) -> std::result::Result<alchemii_gui::controls::Controls, String> {
+    fn controls(&mut self) -> std::result::Result<rewiind_gui::controls::Controls, String> {
         let config = self.home.settings().map_err(|error| error.to_string())?;
-        Ok(alchemii_gui::controls::Controls::read(&config))
+        Ok(rewiind_gui::controls::Controls::read(&config))
     }
 
     fn save_controls(
         &mut self,
-        controls: &alchemii_gui::controls::Controls,
+        controls: &rewiind_gui::controls::Controls,
     ) -> std::result::Result<(), String> {
         self.home
             .edit_settings(|config| controls.write(config))
             .map_err(|error| error.to_string())
     }
 
-    fn sources(&mut self) -> alchemii_gui_rune::ports::Sources {
+    fn sources(&mut self) -> rewiind_gui_rune::ports::Sources {
         let pads = self.pads.get_or_insert_with(|| {
-            alchemii_runtime::desktop::host::MenuPads::open()
+            rewiind_runtime::desktop::host::MenuPads::open()
                 .map_err(|error| eprintln!("game controllers unavailable: {error}"))
                 .ok()
         });
         let gamepads = pads
             .as_ref()
-            .map(alchemii_runtime::desktop::host::MenuPads::devices)
+            .map(rewiind_runtime::desktop::host::MenuPads::devices)
             .unwrap_or_default();
-        alchemii_gui_rune::ports::Sources {
+        rewiind_gui_rune::ports::Sources {
             gamepads,
             keyboard: true,
             real_remotes: [false; 4],
@@ -1594,7 +1594,7 @@ impl Menu for RuneMenu {
     }
 
     fn save_overlay(&mut self, overlay: &overlay::Overlay) -> std::result::Result<(), String> {
-        alchemii_runtime::desktop::save_user_setting(overlay::SETTING, overlay.to_value())
+        rewiind_runtime::desktop::save_user_setting(overlay::SETTING, overlay.to_value())
     }
 }
 
@@ -1637,10 +1637,10 @@ fn start_afresh() -> String {
             std::process::Command::new(app)
                 .args(std::env::args_os().skip(1))
                 // They start games by themselves, or fail this menu again.
-                .env_remove("ALCHEMII_HOME_START")
-                .env_remove("ALCHEMII_HOME_NEXT")
-                .env_remove("ALCHEMII_HOME_AGAIN")
-                .env_remove("ALCHEMII_RUNE_REFUSE_WINDOW")
+                .env_remove("REWIIND_HOME_START")
+                .env_remove("REWIIND_HOME_NEXT")
+                .env_remove("REWIIND_HOME_AGAIN")
+                .env_remove("REWIIND_RUNE_REFUSE_WINDOW")
                 .exec()
         },
     );
@@ -1654,7 +1654,7 @@ mod tests {
     /// A menu whose last game is over and still writes for `seconds`, and the file it writes.
     #[cfg(unix)]
     fn still_writing(name: &str, seconds: &str) -> (super::RuneMenu, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("alchemii-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut home = super::Home::new(&root, None, false, super::RuneView::default()).unwrap();
@@ -1675,8 +1675,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn saves_cannot_change_and_no_game_starts_while_the_last_one_writes() {
-        use alchemii_gui_rune::menu::{GameWindow, Menu as _};
-        use alchemii_runtime::desktop::save_data;
+        use rewiind_gui_rune::menu::{GameWindow, Menu as _};
+        use rewiind_runtime::desktop::save_data;
         let (mut menu, written) = still_writing("writing", "1");
         let root = menu.home.root.clone();
         assert!(matches!(menu.poll().game_window, GameWindow::Returning(_)));
@@ -1723,24 +1723,24 @@ mod tests {
     /// `game` say. The scripts note their starts in `<root>/runs`.
     #[cfg(unix)]
     fn made_up(name: &str, wii: &str, game: &str) -> (super::RuneMenu, std::path::PathBuf) {
-        use alchemii_gui_rune::{main_screen::MainScreen, menu::Menu as _};
-        use alchemii_runtime::desktop::HOME_TITLE;
+        use rewiind_gui_rune::{main_screen::MainScreen, menu::Menu as _};
+        use rewiind_runtime::desktop::HOME_TITLE;
         use std::os::unix::fs::PermissionsExt as _;
-        let root = std::env::temp_dir().join(format!("alchemii-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let entry = |title: u64, code: &str, does: &str| {
             let executable = root.join(code);
             let script = format!(
                 "#!/bin/sh\nroot='{}'\n\
-                 echo \"{code} ${{ALCHEMII_MAIN_SCREEN-none}}${{ALCHEMII_DISC_IN_DRIVE:+ disc}}${{ALCHEMII_NOTICE:+ told}}\" >> \"$root/runs\"\n\
+                 echo \"{code} ${{REWIIND_MAIN_SCREEN-none}}${{REWIIND_DISC_IN_DRIVE:+ disc}}${{REWIIND_NOTICE:+ told}}\" >> \"$root/runs\"\n\
                  echo \"$@\" > \"$root/options-{code}\"\n\
-                 echo \"$ALCHEMII_NOTICE\" > \"$root/notice\"\n\
+                 echo \"$REWIIND_NOTICE\" > \"$root/notice\"\n\
                  while [ \"$1\" != --handover ]; do shift; done\n\
                  start() {{ echo \"{{\\\"title\\\":$1,\\\"reason\\\":\\\"launch\\\"}}\" > \"$out\"; exit 42; }}\n\
                  out=\"$2\"\nshown() {{ : > \"${{out%/*}}/game-presented\"; }}\n\
                  insert() {{ echo $1 > \"${{out%/*}}/disc\"; }}\n\
-                 alchemii() {{ echo '\"alchemii\"' > \"${{out%/*}}/main-screen\"; }}\n\
+                 rewiind() {{ echo '\"rewiind\"' > \"${{out%/*}}/main-screen\"; }}\n\
                  runs=$(grep -c {code} \"$root/runs\")\n{does}\n",
                 root.display()
             );
@@ -1749,11 +1749,11 @@ mod tests {
             let meta = executable.metadata().unwrap();
             serde_json::json!({
                 "code": code,
-                "identity": alchemii_disc::Identity {
+                "identity": rewiind_disc::Identity {
                     identifier: code.into(),
                     disc_number: 0,
                     revision: 0,
-                    console: alchemii_disc::Console::Wii,
+                    console: rewiind_disc::Console::Wii,
                 },
                 "title": title,
                 "platform": "Channel",
@@ -1784,7 +1784,7 @@ mod tests {
     /// Starts the Wii Menu and polls until nothing runs any more. What was started, in order.
     #[cfg(unix)]
     fn follow(menu: &mut super::RuneMenu) -> Vec<String> {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let key = menu.start_first().unwrap();
         menu.play(&key).unwrap();
         let since = std::time::Instant::now();
@@ -1803,7 +1803,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_game_the_wii_menu_starts_goes_back_to_it_and_closing_it_ends_the_app() {
-        use alchemii_gui_rune::{main_screen::MainScreen, menu::Menu as _};
+        use rewiind_gui_rune::{main_screen::MainScreen, menu::Menu as _};
         let wii = format!("shown; [ $runs = 1 ] && start {GAME}");
         let (mut menu, root) = made_up("wii-loop", &format!("{wii}\nexit 0"), "shown; exit 0");
         // A main screen is not a game.
@@ -1828,8 +1828,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_wii_menu_starts_the_disc_in_its_drive_and_switches_off() {
-        use alchemii_gui_rune::{main_screen::MainScreen, menu::Menu as _};
-        let home = alchemii_runtime::desktop::HOME_TITLE;
+        use rewiind_gui_rune::{main_screen::MainScreen, menu::Menu as _};
+        let home = rewiind_runtime::desktop::HOME_TITLE;
         let wii = format!(
             "shown\ncase $runs in 1) start {GAME};; 2) start 0;; 3) insert 1; start {home};; esac"
         );
@@ -1844,7 +1844,7 @@ mod tests {
             follow(&mut menu),
             ["MENU here disc", "TEST title-home-wii", "MENU here disc"]
         );
-        // The console was switched off: Alchemii's own home menu, for this time.
+        // The console was switched off: ReWiind's own home menu, for this time.
         menu.poll();
         assert!(!menu.over());
         assert_eq!(Prefs::read(&root).main_screen, MainScreen::WiiMenu);
@@ -1858,14 +1858,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn choosing_alchemii_in_the_wii_menu_is_remembered() {
-        use alchemii_gui_rune::{main_screen::MainScreen, menu::Menu as _};
-        let home = alchemii_runtime::desktop::HOME_TITLE;
-        let (mut menu, root) = made_up("wii-left", &format!("shown; alchemii; start {home}"), "");
+    fn choosing_rewiind_in_the_wii_menu_is_remembered() {
+        use rewiind_gui_rune::{main_screen::MainScreen, menu::Menu as _};
+        let home = rewiind_runtime::desktop::HOME_TITLE;
+        let (mut menu, root) = made_up("wii-left", &format!("shown; rewiind; start {home}"), "");
         assert_eq!(follow(&mut menu), ["MENU here"]);
         menu.poll();
         assert!(!menu.over());
-        assert_eq!(Prefs::read(&root).main_screen, MainScreen::Alchemii);
+        assert_eq!(Prefs::read(&root).main_screen, MainScreen::ReWiind);
         assert_eq!(menu.start_first(), None);
         drop(menu);
         std::fs::remove_dir_all(&root).unwrap();
@@ -1874,8 +1874,8 @@ mod tests {
     /// It would keep the app from opening.
     #[cfg(unix)]
     #[test]
-    fn a_wii_menu_that_fails_gives_way_to_alchemiis_own_and_says_why() {
-        use alchemii_gui_rune::menu::Menu as _;
+    fn a_wii_menu_that_fails_gives_way_to_rewiinds_own_and_says_why() {
+        use rewiind_gui_rune::menu::Menu as _;
         let (mut menu, root) = made_up("wii-fails", "exit 1", "");
         // It gets one more try, without a word.
         assert_eq!(follow(&mut menu), ["MENU here", "MENU here"]);
@@ -1886,11 +1886,11 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Spec 03h section 5.6: the message is over the Wii Menu, not on Alchemii's home menu.
+    /// Spec 03h section 5.6: the message is over the Wii Menu, not on ReWiind's home menu.
     #[cfg(unix)]
     #[test]
     fn the_wii_menu_says_why_a_title_did_not_go_on() {
-        use alchemii_gui_rune::{main_screen::MainScreen, menu::Menu as _};
+        use rewiind_gui_rune::{main_screen::MainScreen, menu::Menu as _};
         let missing = GAME + 1;
         let wii =
             format!("shown; case $runs in 1) start {GAME};; 2) start {missing};; esac; exit 0");
@@ -1939,7 +1939,7 @@ mod tests {
     /// Polls until `done`.
     #[cfg(unix)]
     fn until(menu: &mut super::RuneMenu, done: impl Fn(&super::RuneMenu) -> bool) {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let since = std::time::Instant::now();
         while !done(menu) {
             assert!(since.elapsed().as_secs() < 30);
@@ -1958,7 +1958,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_channel_without_a_build_is_waited_for_and_then_starts() {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let wii = format!("shown; [ $runs = 1 ] && start {GAME}; exit 0");
         let hold = "while [ ! -e \"$root/go\" ]; do sleep 0.01; done";
         let (mut menu, root) = not_built("wii-builds", &wii, hold);
@@ -1981,7 +1981,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_build_that_cannot_start_ends_the_wait_and_says_why() {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let wii = format!("shown; [ $runs = 1 ] && start {GAME}; exit 0");
         let (mut menu, root) = not_built("wii-no-builder", &wii, "");
         std::fs::remove_file(&menu.home.builder).unwrap();
@@ -1996,7 +1996,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn who_goes_back_to_the_wii_menu_finds_the_build_done() {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let wii = format!(
             "shown; case $runs in 1) start {GAME};; \
              2) while [ ! -e \"$root/seen\" ]; do sleep 0.01; done; \
@@ -2010,7 +2010,7 @@ mod tests {
         assert!(menu.getting_ready().is_none() && menu.home.in_wii_menu());
         // Only now: the made-up build doesn't lock the library.
         std::fs::write(root.join("go"), "").unwrap();
-        let record = alchemii_disc::installed::title_record(&root, GAME);
+        let record = rewiind_disc::installed::title_record(&root, GAME);
         let record = record.canonicalize().unwrap();
         until(&mut menu, |menu| !menu.home.pending(&record));
         assert!(menu.home.in_wii_menu());
@@ -2030,7 +2030,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_channel_whose_build_fails_leads_back_to_the_wii_menu_which_says_so() {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let wii = format!("shown; [ $runs -lt 3 ] && start {GAME}; exit 0");
         let hold = "while [ ! -e \"$root/go\" ]; do sleep 0.01; done; exit 1";
         let (mut menu, root) = not_built("wii-build-fails", &wii, hold);
@@ -2053,7 +2053,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_disc_whose_file_is_missing_leads_back_to_the_wii_menu_which_says_so() {
-        use alchemii_gui_rune::menu::Menu as _;
+        use rewiind_gui_rune::menu::Menu as _;
         let wii = format!("shown; [ $runs = 1 ] && rm \"$root/game.iso\" && start {GAME}; exit 0");
         let (mut menu, root) = made_up("wii-no-disc", &wii, "shown; exit 0");
         let file = root.join("game.iso");
@@ -2074,8 +2074,8 @@ mod tests {
 
     #[test]
     fn the_wii_menu_is_looked_for_only_in_the_place_the_player_chose() {
-        use alchemii_gui_rune::{main_screen::WiiMenu, menu::Menu as _};
-        let root = std::env::temp_dir().join(format!("alchemii-where-{}", std::process::id()));
+        use rewiind_gui_rune::{main_screen::WiiMenu, menu::Menu as _};
+        let root = std::env::temp_dir().join(format!("rewiind-where-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (empty, discs) = (root.join("empty"), root.join("discs"));
         for folder in [&empty, &discs] {
@@ -2110,7 +2110,7 @@ mod tests {
 
     #[test]
     fn a_games_folder_is_kept_once_and_forgets_its_hidden_games_when_removed() {
-        let root = std::env::temp_dir().join(format!("alchemii-folders-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-folders-{}", std::process::id()));
         let (one, two) = (root.join("one"), root.join("two"));
         for folder in [&one, &two] {
             std::fs::create_dir_all(folder).unwrap();

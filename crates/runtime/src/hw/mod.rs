@@ -17,7 +17,7 @@ mod video;
 use crate::{BusRead, BusWrite, ReadRequest};
 pub(crate) use ipc::{ExtensionExecutable, Services};
 pub use ipc::{IPC, IPC_MIRROR, IpcBuffer, IpcCall, IpcResponse, IpcService, IpcVectors};
-pub(crate) use alchemii_wii::storage::Saved;
+pub(crate) use rewiind_wii::storage::Saved;
 
 pub(crate) const LEGACY_DEADLINES: usize = 14;
 pub(crate) const GRAPHICS_EVENT: usize = LEGACY_DEADLINES;
@@ -45,7 +45,7 @@ pub(crate) use gx_coverage::CoverageReport as GxCoverageReport;
 pub(crate) fn fifo_port(address: u32) -> bool {
     (FIFO..FIFO + 32).contains(&address)
 }
-use alchemii_wii::services as wii;
+use rewiind_wii::services as wii;
 use serde::{Deserialize, Serialize};
 
 pub const PI: u32 = 0x0c00_3000;
@@ -79,7 +79,7 @@ impl Default for Controller {
     }
 }
 
-pub use alchemii_render::Frame;
+pub use rewiind_render::Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switches {
@@ -137,7 +137,7 @@ pub trait Host {
         Ok(())
     }
 
-    fn wii_storage(&mut self) -> Vec<alchemii_wii::storage::Change> {
+    fn wii_storage(&mut self) -> Vec<rewiind_wii::storage::Change> {
         Vec::new()
     }
 
@@ -146,7 +146,7 @@ pub trait Host {
     fn keep_save(
         &mut self,
         _title: u64,
-        _save: Vec<alchemii_wii::storage::Change>,
+        _save: Vec<rewiind_wii::storage::Change>,
     ) -> Result<(), String> {
         Err("this host keeps no copies".into())
     }
@@ -164,7 +164,7 @@ pub trait Host {
         _index: usize,
         _field: u64,
         _time: u64,
-    ) -> Option<alchemii_wii::remote::Input> {
+    ) -> Option<rewiind_wii::remote::Input> {
         None
     }
     /// The extension the host wants on a Wii Remote at this field (spec 03d section 4). The
@@ -173,7 +173,7 @@ pub trait Host {
         &mut self,
         _index: usize,
         _field: u64,
-    ) -> Option<alchemii_wii::remote::ExtensionKind> {
+    ) -> Option<rewiind_wii::remote::ExtensionKind> {
         None
     }
     /// Whether the host wants a MotionPlus on a Wii Remote, plugged the same way.
@@ -182,14 +182,14 @@ pub trait Host {
     }
     /// The real Remote whose own accessory replaces the emulated extension port on a Wii Remote
     /// (spec 03f section 6). A change is a new connection for the guest.
-    fn remote_accessory(&mut self, _index: usize) -> Option<alchemii_wii::remote::Accessory> {
+    fn remote_accessory(&mut self, _index: usize) -> Option<rewiind_wii::remote::Accessory> {
         None
     }
     /// Supplies the effective guest settings to live mouse input before it is latched.
     fn sample_picture_settings(
         &mut self,
         _field: u64,
-        _view: &mut dyn FnMut() -> alchemii_wii::remote::PictureView,
+        _view: &mut dyn FnMut() -> rewiind_wii::remote::PictureView,
     ) {
     }
     fn mouse_remote_connection(&mut self, _connected: bool) {}
@@ -222,13 +222,13 @@ impl Host for Box<dyn Host> {
     fn initialize_wii_storage(&mut self, files: &wii::BootFiles) -> Result<(), String> {
         (**self).initialize_wii_storage(files)
     }
-    fn wii_storage(&mut self) -> Vec<alchemii_wii::storage::Change> {
+    fn wii_storage(&mut self) -> Vec<rewiind_wii::storage::Change> {
         (**self).wii_storage()
     }
     fn keep_save(
         &mut self,
         title: u64,
-        save: Vec<alchemii_wii::storage::Change>,
+        save: Vec<rewiind_wii::storage::Change>,
     ) -> Result<(), String> {
         (**self).keep_save(title, save)
     }
@@ -252,26 +252,26 @@ impl Host for Box<dyn Host> {
         index: usize,
         field: u64,
         time: u64,
-    ) -> Option<alchemii_wii::remote::Input> {
+    ) -> Option<rewiind_wii::remote::Input> {
         (**self).remote(index, field, time)
     }
     fn remote_extension(
         &mut self,
         index: usize,
         field: u64,
-    ) -> Option<alchemii_wii::remote::ExtensionKind> {
+    ) -> Option<rewiind_wii::remote::ExtensionKind> {
         (**self).remote_extension(index, field)
     }
     fn remote_motion_plus(&mut self, index: usize, field: u64) -> Option<bool> {
         (**self).remote_motion_plus(index, field)
     }
-    fn remote_accessory(&mut self, index: usize) -> Option<alchemii_wii::remote::Accessory> {
+    fn remote_accessory(&mut self, index: usize) -> Option<rewiind_wii::remote::Accessory> {
         (**self).remote_accessory(index)
     }
     fn sample_picture_settings(
         &mut self,
         field: u64,
-        view: &mut dyn FnMut() -> alchemii_wii::remote::PictureView,
+        view: &mut dyn FnMut() -> rewiind_wii::remote::PictureView,
     ) {
         (**self).sample_picture_settings(field, view);
     }
@@ -342,7 +342,7 @@ impl Default for HardwareConfig {
             ios_number: 58,
             ios_revision: 0x1920,
             wii_device_id: 0x0bad_cafe,
-            bluetooth_address: alchemii_wii::bluetooth::DEFAULT_ADDRESS,
+            bluetooth_address: rewiind_wii::bluetooth::DEFAULT_ADDRESS,
         }
     }
 }
@@ -640,19 +640,19 @@ impl Chipset {
 
     pub fn insert_card(
         &mut self,
-        slot: alchemii_card::Slot,
+        slot: rewiind_card::Slot,
         image: Vec<u8>,
         hz: u32,
     ) -> Result<(), String> {
         self.external.insert_card(slot, image, hz)
     }
 
-    pub fn cards(&self) -> &[Option<alchemii_card::Card>; 2] {
+    pub fn cards(&self) -> &[Option<rewiind_card::Card>; 2] {
         self.external.cards()
     }
 
     #[cfg(feature = "desktop")]
-    pub fn cards_mut(&mut self) -> &mut [Option<alchemii_card::Card>; 2] {
+    pub fn cards_mut(&mut self) -> &mut [Option<rewiind_card::Card>; 2] {
         self.external.cards_mut()
     }
 
@@ -775,10 +775,10 @@ impl Chipset {
 
     pub fn boot_storage(
         &mut self,
-        initial: Vec<alchemii_wii::storage::Change>,
+        initial: Vec<rewiind_wii::storage::Change>,
         files: &wii::BootFiles,
         executable: Option<ExtensionExecutable<'_>>,
-    ) -> Result<Option<std::sync::Arc<alchemii_wii::remote::KeyBlock>>, String> {
+    ) -> Result<Option<std::sync::Arc<rewiind_wii::remote::KeyBlock>>, String> {
         self.ipc
             .as_mut()
             .expect("Wii hardware has an IPC controller")
@@ -793,7 +793,7 @@ impl Chipset {
     }
 
     #[cfg(feature = "desktop")]
-    pub fn install_channel(&mut self, wad: &alchemii_disc::Wad) -> Result<(), String> {
+    pub fn install_channel(&mut self, wad: &rewiind_disc::Wad) -> Result<(), String> {
         self.ipc
             .as_mut()
             .expect("Wii hardware has an IPC controller")
@@ -811,11 +811,11 @@ impl Chipset {
     }
 
     #[cfg(test)]
-    pub fn storage(&mut self) -> &mut alchemii_wii::storage::Storage {
+    pub fn storage(&mut self) -> &mut rewiind_wii::storage::Storage {
         self.ipc.as_mut().expect("Wii hardware").storage()
     }
 
-    pub fn storage_changes(&mut self, flush: bool) -> Vec<alchemii_wii::storage::Change> {
+    pub fn storage_changes(&mut self, flush: bool) -> Vec<rewiind_wii::storage::Change> {
         self.ipc
             .as_mut()
             .map_or_else(Vec::new, |ipc| ipc.storage_changes(flush))
@@ -1076,7 +1076,7 @@ impl Chipset {
     pub fn plug_remote_extension(
         &mut self,
         index: usize,
-        kind: alchemii_wii::remote::ExtensionKind,
+        kind: rewiind_wii::remote::ExtensionKind,
         motion_plus: bool,
         now: u64,
         hz: u32,
@@ -1093,7 +1093,7 @@ impl Chipset {
     }
 
     #[cfg(feature = "desktop")]
-    pub fn bluetooth_traffic(&self) -> Option<&alchemii_wii::bluetooth::Traffic> {
+    pub fn bluetooth_traffic(&self) -> Option<&rewiind_wii::bluetooth::Traffic> {
         self.ipc.as_ref().map(ipc::Transport::bluetooth_traffic)
     }
 
@@ -1139,7 +1139,7 @@ impl Chipset {
 
     /// FIFO blocks the command processor read, and how many of those it decoded from the
     /// bytes a linked burst had just written.
-    pub fn gx_counts(&self) -> alchemii_gx::Counts {
+    pub fn gx_counts(&self) -> rewiind_gx::Counts {
         self.graphics.decoder_counts()
     }
 

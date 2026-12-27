@@ -183,7 +183,7 @@ fn main_page<S: Shell>(s: &S, home: &HomeScreen, f: Frame, mut root: El) -> El {
         "Leave the game"
     };
     let out = if s.main_screen() {
-        (Glyph::Fin, "Alchemii", "Back to your games", Action::Menu)
+        (Glyph::Twin, "ReWiind", "Back to your games", Action::Menu)
     } else {
         (Glyph::Channels, "Wii Menu", leaving, Action::Menu)
     };
@@ -378,7 +378,7 @@ fn quick_view<S: Shell>(
         size: ui::CAPTION + 2.,
         level,
         locked,
-        help: locked.then_some("Chosen when Alchemii was started."),
+        help: locked.then_some("Chosen when ReWiind was started."),
         ..Knob::default()
     };
     let act = Act::Step(Rc::new(move |s: &mut S, up| step(s, quick, up)));

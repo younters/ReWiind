@@ -13,7 +13,7 @@ fn ps(op: u32, d: u32, a: u32, b: u32, c: u32, xo: u32) -> u32 {
 // Stop-PC mode disables bulk execution. Let the guest park in a loop and inspect
 // the registers it published after running through normal compiled dispatch.
 fn normal_report(dir: &Path, disc: &Path) -> serde_json::Value {
-    report_of(Command::new(dir.join("alchemii-game")), dir, disc)
+    report_of(Command::new(dir.join("rewiind-game")), dir, disc)
 }
 
 fn report_of(mut game: Command, dir: &Path, disc: &Path) -> serde_json::Value {
@@ -58,7 +58,7 @@ fn play_codegen_matches_exact_across_float_ps_hoisted_memory_and_quantized_int()
     load_word(&mut code, 4, data_address);
     // Enable HID2[PSE] so paired-single and single-splat Play path is active.
     code.extend([
-        d(15, 0, 0, (alchemii_ppc::HID2_PSE >> 16) as i32), // lis r0, HID2[PSE]@h
+        d(15, 0, 0, (rewiind_ppc::HID2_PSE >> 16) as i32), // lis r0, HID2[PSE]@h
         mtspr(0, 920),                                      // mtspr HID2, r0
         // Set GQR0 = 0 (float32), GQR1 = u16 load/store with scale 2 ((2<<8|5)<<16 | (2<<8|5))
         d(14, 0, 0, 0),
@@ -167,7 +167,7 @@ fn play_codegen_matches_exact_across_float_ps_hoisted_memory_and_quantized_int()
     // Play code by clang as well, which other systems and `--compiler llvm` get.
     let ours = common::PLAY_BUILDS.map(|(play, tiers)| (play, tiers, false));
     for (play, tiers, clang) in ours.into_iter().chain([(true, None, true)]) {
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -213,9 +213,9 @@ fn play_codegen_matches_exact_across_float_ps_hoisted_memory_and_quantized_int()
                 String::from_utf8_lossy(&built.stderr)
             );
             let dir = split.join("play-v2");
-            let mut game = common::alchemii();
+            let mut game = common::rewiind();
             game.arg("play")
-                .arg(dir.join(format!("alchemii-game{}", std::env::consts::DLL_SUFFIX)));
+                .arg(dir.join(format!("rewiind-game{}", std::env::consts::DLL_SUFFIX)));
             assert_eq!(report_of(game, &dir, &disc), report, "split {tiers:?}");
         }
 
@@ -330,7 +330,7 @@ fn play_codegen_direct_calls_deep_recursion_and_loop_countdown_match_exact() {
         (Some("--fast-float"), "fast-float"),
         (Some("--play"), "play-v2"),
     ] {
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -357,7 +357,7 @@ fn play_codegen_direct_calls_deep_recursion_and_loop_countdown_match_exact() {
         let ir = common::module_text(&dir, "shard000");
         let v2 = flag == Some("--play");
         assert_eq!(
-            ir.contains("call i32 @alchemii_play_f"),
+            ir.contains("call i32 @rewiind_play_f"),
             v2,
             "flag={flag:?}"
         );
@@ -375,7 +375,7 @@ fn play_codegen_direct_calls_deep_recursion_and_loop_countdown_match_exact() {
     // Every region compact (spec 05c §8 item 1): the same calls, recursion past the depth
     // limit and loop countdown, through the shared call helper.
     let compact = root.join("compact");
-    let built = common::alchemii()
+    let built = common::rewiind()
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -399,7 +399,7 @@ fn play_codegen_direct_calls_deep_recursion_and_loop_countdown_match_exact() {
     let ir = common::module_text(&dir, "shard000");
     assert!(ir.contains("call i32 @play_compact_call("), "compact calls");
     assert!(ir.contains("depth_bail:"), "compact depth guard");
-    let list = common::alchemii()
+    let list = common::rewiind()
         .args(["library", "--storage"])
         .arg(root.join("library"))
         .output()
@@ -474,7 +474,7 @@ fn play_codegen_mtmsr_leaf_and_non_ee_abort_match_exact() {
     let mut results = Vec::new();
     for (name, play, tiers) in common::NAMED_PLAY_BUILDS {
         let out = root.path().join(name);
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -572,7 +572,7 @@ fn play_v2_rfi_continues_at_its_target_and_matches_exact() {
     let mut results = Vec::new();
     for (name, play, tiers) in common::NAMED_PLAY_BUILDS {
         let out = root.path().join(name);
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -601,7 +601,7 @@ fn play_v2_rfi_continues_at_its_target_and_matches_exact() {
                 .and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok())
                 .unwrap_or_else(|| panic!("no rfi report: {log}"));
             assert_eq!(sites, 3, "{log}");
-            let run = Command::new(dir.join("alchemii-game"))
+            let run = Command::new(dir.join("rewiind-game"))
                 .current_dir(&dir)
                 .arg(&disc)
                 .args(["--headless", "--max-cycles", "8192", "--stats"])
@@ -743,7 +743,7 @@ fn play_matches_exact_without_dispatch(code: &[u32]) {
     let mut results = Vec::new();
     for (name, play, tiers) in common::NAMED_PLAY_BUILDS {
         let out = root.path().join(name);
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -766,7 +766,7 @@ fn play_matches_exact_without_dispatch(code: &[u32]) {
             out.clone()
         };
         if play && tiers.is_none() {
-            let run = Command::new(dir.join("alchemii-game"))
+            let run = Command::new(dir.join("rewiind-game"))
                 .current_dir(&dir)
                 .arg(&disc)
                 .args(["--headless", "--max-cycles", "8192", "--stats"])
@@ -826,7 +826,7 @@ fn play_v2_isync_continues_at_the_next_instruction_and_matches_exact() {
     let mut results = Vec::new();
     for (name, play, tiers) in common::NAMED_PLAY_BUILDS {
         let out = root.path().join(name);
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -855,7 +855,7 @@ fn play_v2_isync_continues_at_the_next_instruction_and_matches_exact() {
                 .and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok())
                 .unwrap_or_else(|| panic!("no isync report: {log}"));
             assert_eq!(sites, 2, "{log}");
-            let run = Command::new(dir.join("alchemii-game"))
+            let run = Command::new(dir.join("rewiind-game"))
                 .current_dir(&dir)
                 .arg(&disc)
                 .args(["--headless", "--max-cycles", "8192", "--stats"])
@@ -1023,7 +1023,7 @@ fn play_v2_multiple_register_transfers_match_exact_at_memory_edges() {
 
     let mut results = Vec::new();
     for (play, tiers) in common::PLAY_BUILDS {
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -1080,7 +1080,7 @@ fn check_float_body(mut data: Vec<u8>, body: Vec<u32>) {
     let root = temp.path();
     let mut code = Vec::new();
     load_word(&mut code, 4, 0x8000_4000);
-    load_word(&mut code, 5, alchemii_ppc::HID2_PSE);
+    load_word(&mut code, 5, rewiind_ppc::HID2_PSE);
     code.extend([mtspr(5, 920), 0x7c00_00a6, d(24, 0, 0, 0x2000), 0x7c00_0124]);
     let call = code.len();
     code.extend([branch(call, call + 3, true), d(14, 1, 0, 42), 0x4800_0000]);
@@ -1095,7 +1095,7 @@ fn check_float_body(mut data: Vec<u8>, body: Vec<u32>) {
     .unwrap();
     let out = root.join("out");
     for (play, tiers) in common::PLAY_BUILDS {
-        let mut cmd = common::alchemii();
+        let mut cmd = common::rewiind();
         cmd.arg("build")
             .arg(&disc)
             .arg("--out")
@@ -1410,7 +1410,7 @@ fn wasm_fused_arithmetic_uses_single_rounding() {
     let root = temp.path();
     let mut code = Vec::new();
     load_word(&mut code, 4, 0x8000_4000);
-    load_word(&mut code, 5, alchemii_ppc::HID2_PSE);
+    load_word(&mut code, 5, rewiind_ppc::HID2_PSE);
     code.extend([mtspr(5, 920), 0x7c00_00a6, d(24, 0, 0, 0x2000), 0x7c00_0124]);
     let call = code.len();
     code.extend([branch(call, call + 3, true), d(14, 1, 0, 42), 0x4800_0000]);
@@ -1489,7 +1489,7 @@ fn wasm_fused_arithmetic_uses_single_rounding() {
     .unwrap();
     let out = root.join("web");
     let native = root.join("native");
-    let built = common::alchemii()
+    let built = common::rewiind()
         .arg("build")
         .arg(&disc)
         .args(["--play", "--out"])
@@ -1504,7 +1504,7 @@ fn wasm_fused_arithmetic_uses_single_rounding() {
         String::from_utf8_lossy(&built.stderr)
     );
     assert_eq!(normal_report(&native.join("play-v2"), &disc)["sp"], 42);
-    let built = common::alchemii()
+    let built = common::rewiind()
         .arg("build")
         .arg(&disc)
         .args(["--play", "--target", "web", "--out"])
@@ -1564,7 +1564,7 @@ fn deep_acyclic_calls_return_through_normal_native_and_wasm_dispatch() {
     let disc = dispatch_fixture(root, &code);
     for web in [false, true] {
         let out = root.join(if web { "web" } else { "native" });
-        let mut build = common::alchemii();
+        let mut build = common::rewiind();
         build
             .arg("build")
             .arg(&disc)
@@ -1592,7 +1592,7 @@ fn deep_acyclic_calls_return_through_normal_native_and_wasm_dispatch() {
                 .args(["--cycles", "50000"]);
             (node, root.join("node-report.json"))
         } else {
-            let mut game = Command::new(dir.join("alchemii-game"));
+            let mut game = Command::new(dir.join("rewiind-game"));
             let report = root.join("native.json");
             game.arg(&disc)
                 .args(["--headless", "--stats", "--max-cycles", "50000", "--report"])
@@ -1706,14 +1706,14 @@ fn service_return_event_and_abort_boundaries_in_normal_dispatch() {
     )
     .unwrap();
     let out = root.join("out");
-    let build = common::alchemii()
+    let build = common::rewiind()
         .arg("build")
         .arg(&disc)
         .arg("--out")
         .arg(&out)
         .arg("--storage")
         .arg(root.join("library"))
-        .args(["--play", "--target", "alchemii-unknown-unknown"])
+        .args(["--play", "--target", "rewiind-unknown-unknown"])
         .args(["--compiler", "llvm"])
         .output()
         .unwrap();
@@ -1735,7 +1735,7 @@ fn service_return_event_and_abort_boundaries_in_normal_dispatch() {
     let mut tail = false;
     for line in original.lines() {
         if line.starts_with("define ") {
-            direct = line.starts_with("define i32 @alchemii_play_f");
+            direct = line.starts_with("define i32 @rewiind_play_f");
         }
         if direct && !tail && line.trim_start().starts_with("ret i32 %") {
             ir.push_str("  call void @probe_return(ptr %m, i32 %base_pc)\n");
@@ -1817,7 +1817,7 @@ fn play_mem_loops(
     let disc = root.join(format!("{name}.iso"));
     fs::write(&disc, common::fixture(root, code, &[]).iso).unwrap();
     let out = root.join("out");
-    let built = common::alchemii()
+    let built = common::rewiind()
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -1848,7 +1848,7 @@ fn play_mem_loops(
     );
     let run = |fast: Option<&str>| -> serde_json::Value {
         let report = dir.join("report.json");
-        let mut command = Command::new(dir.join("alchemii-game"));
+        let mut command = Command::new(dir.join("rewiind-game"));
         command
             .current_dir(&dir)
             .arg(&disc)

@@ -1,6 +1,6 @@
 //! The settings menu (docs/rune-gui-rust.md, slice 5): Wii-style pages reached from the home
 //! menu's Options button. A page lists only what the platform and back end offer: the display
-//! rows come from `alchemii_gui::display::rows` over the capability query, so an option the
+//! rows come from `rewiind_gui::display::rows` over the capability query, so an option the
 //! GPU, the surface or the renderer can't honour is not shown. Edits are kept until Save, and
 //! go to the same settings files the CLI and the games read ([`Menu`]).
 
@@ -18,9 +18,9 @@ use crate::phone::{self, Phone};
 use crate::ports::{self as port_view, Sources};
 #[cfg(test)]
 use crate::theme;
-use alchemii_gui::controls::{self as binds, Controls};
-use alchemii_gui::display::{self, Capabilities, Edits, Preferences, Row};
-use alchemii_gui::ports::{Kind as PortKind, Port, Source};
+use rewiind_gui::controls::{self as binds, Controls};
+use rewiind_gui::display::{self, Capabilities, Edits, Preferences, Row};
+use rewiind_gui::ports::{Kind as PortKind, Port, Source};
 use rune::El;
 use serde_json::{Value, json};
 
@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::host::Navigate;
     use crate::menu::{Poll, State, Tile};
-    use alchemii_gui::display::{Gpu, Surface, Upscaler, Values};
+    use rewiind_gui::display::{Gpu, Surface, Upscaler, Values};
     use rune::{Env, Key, KeyEvent, Runtime};
     use std::sync::{Arc, Mutex};
 
@@ -1812,7 +1812,7 @@ pub(crate) mod tests {
         }
         fn sources(&mut self) -> Sources {
             Sources {
-                gamepads: vec![Some(alchemii_gui::ports::Gamepad {
+                gamepads: vec![Some(rewiind_gui::ports::Gamepad {
                     name: "DualSense Wireless Controller".into(),
                     guid: "050000004c050000e60c000000016800".into(),
                     motion: true,
@@ -2448,7 +2448,7 @@ pub(crate) mod tests {
         assert_eq!(files.lock().unwrap().played.len(), 2);
     }
 
-    /// With `ALCHEMII_DESIGN=<dir>` it also draws the pages.
+    /// With `REWIIND_DESIGN=<dir>` it also draws the pages.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_game_that_stopped_says_why_with_the_details_apart() {
@@ -3621,7 +3621,7 @@ pub(crate) mod tests {
         use crate::menu::GameWindow;
         let files = Arc::new(Mutex::new(Files {
             games: 16,
-            banners: std::env::var_os("ALCHEMII_BANNERS").map(Into::into),
+            banners: std::env::var_os("REWIIND_BANNERS").map(Into::into),
             settings: json!({}),
             ..Files::default()
         }));
@@ -3738,7 +3738,7 @@ pub(crate) mod tests {
         let Some(dir) = crate::design::dir() else {
             return;
         };
-        if std::env::var_os("ALCHEMII_MOTION").is_some() {
+        if std::env::var_os("REWIIND_MOTION").is_some() {
             capture_motion(&dir);
             return;
         }

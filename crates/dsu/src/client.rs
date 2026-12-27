@@ -36,7 +36,7 @@ const MAX_PACKETS_PER_TICK: usize = 64;
 pub enum AddressPolicy {
     /// Native desktop client: any resolvable host/IP.
     Any,
-    /// Browser relay (`alchemii serve`): loopback or local-network addresses only (spec 06c §3).
+    /// Browser relay (`rewiind serve`): loopback or local-network addresses only (spec 06c §3).
     LocalOnly,
 }
 
@@ -369,7 +369,7 @@ impl DsuClient {
         let shared = Arc::clone(&self.shared);
         let policy = self.policy;
         if let Ok(handle) = thread::Builder::new()
-            .name("alchemii-dsu".into())
+            .name("rewiind-dsu".into())
             .spawn(move || worker_loop(shared, policy))
         {
             *guard = Some(handle);

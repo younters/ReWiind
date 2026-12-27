@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use alchemii_dsp::Core;
+use rewiind_dsp::Core;
 
 fn parallel(extension: u16) -> Core {
     let mut core = program(&[0x8000 | extension]);

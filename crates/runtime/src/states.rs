@@ -118,13 +118,13 @@ fn take_len(bytes: &mut &[u8]) -> Result<usize, String> {
 fn split(bytes: &[u8]) -> Result<(Header, &[u8]), String> {
     let mut rest = bytes;
     if take(&mut rest, 8)? != MAGIC {
-        return Err("not a Alchemii state file".into());
+        return Err("not a ReWiind state file".into());
     }
     let len = take_len(&mut rest)?;
     let header: Header =
         serde_json::from_slice(take(&mut rest, len)?).map_err(|error| error.to_string())?;
     if header.format != FORMAT {
-        return Err("made by a newer Alchemii".into());
+        return Err("made by a newer ReWiind".into());
     }
     Ok((header, rest))
 }
@@ -170,7 +170,7 @@ pub fn decode<'a>(bytes: &'a [u8], game: &GameIdentity) -> Result<Slot<'a>, Stri
     match rest.get(..8) {
         Some(magic) if magic.starts_with(b"PPSTATE") && magic[7] <= MACHINE_VERSION => {}
         Some(magic) if magic.starts_with(b"PPSTATE") => {
-            return Err("made by a newer Alchemii".into());
+            return Err("made by a newer ReWiind".into());
         }
         _ => return Err("the state file is damaged".into()),
     }
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(slot.thumbnail, b"png");
         assert_eq!(slot.state, state());
         assert_eq!(slot.header.field, 600);
-        let path = std::env::temp_dir().join(format!("alchemii-peek-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rewiind-peek-{}", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let (peeked, version) = peek(&path).unwrap();
         assert_eq!((peeked.created, version), (5, state()[7]));

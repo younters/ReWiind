@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_card::{
+use rewiind_card::{
     Card, Slot, flash_identifier, format, identifier_checksum, identifier_of, megabits,
 };
 
@@ -69,19 +69,17 @@ fn sizes_identifiers_and_constructor() {
     assert!(Card::new(vec![0xFF; 4 * MBIT_BYTES + 1]).is_none());
     assert!(Card::new(vec![0xFF; 6 * MBIT_BYTES]).is_none());
 
-    assert_eq!(flash_identifier(Slot::A, 4), *b"ALCHEMII-A04");
-    assert_eq!(flash_identifier(Slot::A, 8), *b"ALCHEMII-A08");
-    assert_eq!(flash_identifier(Slot::A, 16), *b"ALCHEMII-A16");
-    assert_eq!(flash_identifier(Slot::A, 32), *b"ALCHEMII-A32");
-    assert_eq!(flash_identifier(Slot::A, 64), *b"ALCHEMII-A64");
-    assert_eq!(flash_identifier(Slot::A, 128), *b"ALCHEMII-A28");
-    assert_eq!(flash_identifier(Slot::B, 4), *b"ALCHEMII-B04");
-    assert_eq!(flash_identifier(Slot::B, 128), *b"ALCHEMII-B28");
+    assert_eq!(flash_identifier(Slot::A, 4), *b"REWIIND-A004");
+    assert_eq!(flash_identifier(Slot::A, 8), *b"REWIIND-A008");
+    assert_eq!(flash_identifier(Slot::A, 16), *b"REWIIND-A016");
+    assert_eq!(flash_identifier(Slot::A, 32), *b"REWIIND-A032");
+    assert_eq!(flash_identifier(Slot::A, 64), *b"REWIIND-A064");
+    assert_eq!(flash_identifier(Slot::A, 128), *b"REWIIND-A128");
+    assert_eq!(flash_identifier(Slot::B, 4), *b"REWIIND-B004");
+    assert_eq!(flash_identifier(Slot::B, 128), *b"REWIIND-B128");
 
-    // Hand sum of b"ALCHEMII-A04":
-    // 0x50+0x4F+0x52+0x50+0x4F+0x49+0x53+0x45+0x2D+0x41+0x30+0x34 = 835
-    // 835 mod 256 = 67 (0x43); bitwise complement !0x43 = 0xBC (188).
-    assert_eq!(identifier_checksum(b"ALCHEMII-A04"), 0xBC);
+    // The identifier sums to 788. Invert the low byte.
+    assert_eq!(identifier_checksum(b"REWIIND-A004"), 0xEB);
     // All zeros -> sum 0 -> !0 = 0xFF.
     assert_eq!(identifier_checksum(&[0; 12]), 0xFF);
     // Single 0xFF -> sum 0xFF -> !0xFF = 0x00.
@@ -101,7 +99,7 @@ fn fresh_image_smallest_and_largest_hand_checked() {
     // Header (block 0):
     // Serial with format_time = 0: r starts at 0; (0 * 1103515245 + 12345) >> 16 == 0
     // on every step, so serial == id4 verbatim.
-    assert_eq!(&img4[0x00..0x0C], b"ALCHEMII-A04");
+    assert_eq!(&img4[0x00..0x0C], b"REWIIND-A004");
     assert_eq!(&img4[0x0C..0x14], &[0; 8]); // format time 0
     assert_eq!(&img4[0x14..0x18], &[0; 4]); // clock bias 0
     assert_eq!(&img4[0x18..0x1C], &[0; 4]); // language 0
@@ -112,11 +110,10 @@ fn fresh_image_smallest_and_largest_hand_checked() {
     assert!(img4[0x26..0x1FA].iter().all(|&b| b == 0xFF));
     assert_eq!(&img4[0x1FA..0x1FC], &[0xFF, 0xFF]); // update counter 0xFFFF
     // Hand checksum of header words 0..254:
-    // 0x504F + 0x5250 + 0x4F49 + 0x5345 + 0x2D41 + 0x3034 + 0x0004 + 235*0xFFFF
-    // = 0xA2A6 - 0x00EB = 0xA1BB (mod 65536).
-    // inv = (-254 - 0xA1BB) mod 65536 = 0xFF02 - 0xA1BB = 0x5D47.
-    assert_eq!(&img4[0x1FC..0x200], &[0xA1, 0xBB, 0x5D, 0x47]);
-    assert_eq!(indep_checksum_pair(&img4[0x000..0x1FC]), (0xA1BB, 0x5D47));
+    // 0x5245 + 0x5749 + 0x494E + 0x442D + 0x4130 + 0x3034 + 0x0004 + 235*0xFFFF
+    // = 0xA786 (mod 65536). Inverted words sum to 0xFF02 - 0xA786 = 0x577C.
+    assert_eq!(&img4[0x1FC..0x200], &[0xA7, 0x86, 0x57, 0x7C]);
+    assert_eq!(indep_checksum_pair(&img4[0x000..0x1FC]), (0xA786, 0x577C));
     assert!(img4[0x200..BLOCK_BYTES].iter().all(|&b| b == 0xFF));
 
     // Directory block 1 (counter 0) and block 2 (counter 1):
@@ -169,7 +166,7 @@ fn fresh_image_smallest_and_largest_hand_checked() {
     let id128 = flash_identifier(Slot::B, 128);
     let img128 = format(&id128, 128).unwrap();
     assert_eq!(img128.len(), 16_777_216);
-    assert_eq!(&img128[0x00..0x0C], b"ALCHEMII-B28");
+    assert_eq!(&img128[0x00..0x0C], b"REWIIND-B128");
     assert_eq!(&img128[0x22..0x24], &[0x00, 0x80]);
     let (h128_sum, h128_inv) = indep_checksum_pair(&img128[0x000..0x1FC]);
     assert_eq!(

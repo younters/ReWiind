@@ -2,10 +2,10 @@
 //! module's side (`browser::session`) and the native wasm host.
 
 use crate::{Controller, Frame, Switches};
-use alchemii_wii::{remote, services::StmAction};
+use rewiind_wii::{remote, services::StmAction};
 use serde::{Deserialize, Serialize};
 
-/// The interface version `alchemii_abi` returns.
+/// The interface version `rewiind_abi` returns.
 pub const VERSION: u32 = 1;
 
 /// `send` kinds of the machine session.
@@ -22,14 +22,14 @@ pub const SEND_STATE: u32 = 15;
 /// The boot ROM, a side file of the machine session.
 pub const ROM_FILE: i32 = -4;
 
-/// `alchemii_machine_run` results.
+/// `rewiind_machine_run` results.
 pub const RUN_BUDGET: i32 = 0;
 pub const RUN_HALTED: i32 = 1;
 pub const RUN_STM: i32 = 2;
 pub const RUN_LAUNCH: i32 = 3;
 pub const RUN_FATAL: i32 = -1;
 
-/// `alchemii_machine_metric` values.
+/// `rewiind_machine_metric` values.
 pub const METRIC_TIME: u32 = 0;
 pub const METRIC_TRANSLATED: u32 = 1;
 pub const METRIC_FALLBACK: u32 = 2;
@@ -40,21 +40,21 @@ pub const METRIC_LAUNCH: u32 = 4;
 pub const METRIC_STOP_ACTION: u32 = 5;
 pub const METRIC_STOP_ARGUMENT: u32 = 6;
 
-/// `alchemii_machine_state` operations (spec 06e section 7).
+/// `rewiind_machine_state` operations (spec 06e section 7).
 pub const STATE_SAVE: u32 = 0;
 pub const STATE_LOAD: u32 = 1;
 pub const STATE_RESUME: u32 = 2;
 
-/// `alchemii_machine_card` operations.
+/// `rewiind_machine_card` operations.
 pub const CARD_CHANGED: u32 = 0;
 pub const CARD_SEND: u32 = 1;
 pub const CARD_SAVED: u32 = 2;
 
-/// `alchemii_machine_graphics` flags.
+/// `rewiind_machine_graphics` flags.
 pub const GRAPHICS_DEPTH: u32 = 1;
 pub const GRAPHICS_TRANSFORM: u32 = 2;
 
-/// `alchemii_describe`: what the native host needs before it opens the disc.
+/// `rewiind_describe`: what the native host needs before it opens the disc.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Description {
     pub abi: u32,
@@ -72,7 +72,7 @@ pub struct Description {
     pub fast_float: bool,
 }
 
-/// `alchemii_machine_boot`'s request.
+/// `rewiind_machine_boot`'s request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Boot {
@@ -87,7 +87,7 @@ pub struct Boot {
     pub rom: bool,
 }
 
-/// `alchemii_machine_report`'s request.
+/// `rewiind_machine_report`'s request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReportRequest {

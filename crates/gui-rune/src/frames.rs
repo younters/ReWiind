@@ -2,17 +2,17 @@
 //!
 //! On macOS the presenter hands over IOSurfaces it is still writing, with the shared event
 //! value that marks them written; Rune samples them in place behind that fence and the slot
-//! returns to the ring when Rune lets go. `ALCHEMII_RUNE_FRAMES=bytes` instead waits for each
+//! returns to the ring when Rune lets go. `REWIIND_RUNE_FRAMES=bytes` instead waits for each
 //! picture and copies it into a byte frame (the fallback, and the only path elsewhere).
 
-use alchemii_runtime::desktop::host::FrameSink;
+use rewiind_runtime::desktop::host::FrameSink;
 use rune::NativeSurface;
 use rune::native_surface::{ByteFrame, Format};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct Sink {
     surface: NativeSurface,
-    /// `ALCHEMII_RUNE_FRAMES=bytes`: copy Metal frames instead of sampling them in place.
+    /// `REWIIND_RUNE_FRAMES=bytes`: copy Metal frames instead of sampling them in place.
     #[cfg(target_os = "macos")]
     bytes: bool,
     next: AtomicU64,
@@ -26,7 +26,7 @@ impl Sink {
         Sink {
             surface,
             #[cfg(target_os = "macos")]
-            bytes: std::env::var("ALCHEMII_RUNE_FRAMES").is_ok_and(|mode| mode == "bytes"),
+            bytes: std::env::var("REWIIND_RUNE_FRAMES").is_ok_and(|mode| mode == "bytes"),
             next: AtomicU64::new(1),
             covered: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
@@ -94,7 +94,7 @@ impl FrameSink for Sink {
     }
 
     #[cfg(target_os = "macos")]
-    fn metal(&self, frame: alchemii_metal::export::ExportedFrame) {
+    fn metal(&self, frame: rewiind_metal::export::ExportedFrame) {
         use rune::native_surface::ProducerFence;
         use rune::native_surface::macos::PixelBuffer;
         if self.bytes {

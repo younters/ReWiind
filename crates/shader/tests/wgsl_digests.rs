@@ -1,12 +1,12 @@
 //! Pins the SHA-256 of every WGSL module the renderer can ask for, over a fixed set of random
 //! BP states, so a rewrite of the emitter (docs/rust-no-wgpu.md stage 1) shows exactly which
 //! modules changed. The list is `wgsl-v1.txt`; regenerate it only on purpose with
-//! `ALCHEMII_WRITE_WGSL_DIGESTS=1 cargo test -p alchemii-shader --test wgsl_digests`.
+//! `REWIIND_WRITE_WGSL_DIGESTS=1 cargo test -p rewiind-shader --test wgsl_digests`.
 
 mod common;
 
 use common::Random;
-use alchemii_shader::{
+use rewiind_shader::{
     EfbOutput, GENERAL_SIZE, Key, UNIFORM_SIZE, efb_wgsl, enhanced_efb_wgsl, general_program,
     general_wgsl, trimmed_efb_wgsl, uniforms, wgsl,
 };
@@ -118,7 +118,7 @@ fn digest_lines() -> Vec<String> {
 fn wgsl_matches_the_v1_digests() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wgsl-v1.txt");
     let lines = digest_lines();
-    if std::env::var_os("ALCHEMII_WRITE_WGSL_DIGESTS").is_some() {
+    if std::env::var_os("REWIIND_WRITE_WGSL_DIGESTS").is_some() {
         std::fs::write(path, lines.join("\n") + "\n").expect("write WGSL digests");
         return;
     }

@@ -89,7 +89,7 @@ fn build_and_run(root: &Scratch, image: Vec<u8>) -> String {
     let disc = root.path().join("disc.iso");
     fs::write(&disc, image).unwrap();
     let out = root.path().join("out");
-    let built = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let built = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -103,7 +103,7 @@ fn build_and_run(root: &Scratch, image: Vec<u8>) -> String {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let result = Command::new(out.join("alchemii-game"))
+    let result = Command::new(out.join("rewiind-game"))
         .arg(disc)
         .arg("--guest-result")
         .output()
@@ -226,7 +226,7 @@ fn module_file(id: u32, code: &[u32], addresses: [u32; 5]) -> Vec<u8> {
 fn linked(code: &[u32], addresses: [u32; 5], base: u32) -> Vec<u32> {
     let mut code = code.to_vec();
     for (offset, kind, to) in FIELDS {
-        let field = alchemii_runtime::Relocation {
+        let field = rewiind_runtime::Relocation {
             offset,
             kind,
             target_module: 0,
@@ -342,7 +342,7 @@ fn play_runs_references_of_modules_to_the_executable() {
         ("web", &["--play", "--target", "web"]),
     ] {
         let out = root.path().join(name);
-        let built = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        let built = Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(&disc)
             .args(options)
@@ -372,7 +372,7 @@ fn play_runs_references_of_modules_to_the_executable() {
             } else {
                 &out.join("play-v2")
             };
-            let mut game = Command::new(dir.join("alchemii-game"));
+            let mut game = Command::new(dir.join("rewiind-game"));
             game.arg(&disc)
                 .args(["--headless", "--max-cycles", "20000", "--report"])
                 .arg(&report);

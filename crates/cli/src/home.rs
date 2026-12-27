@@ -2,14 +2,14 @@
 //! handovers live here; a [`View`] draws them: the Rune menu (docs/rune-gui-rust.md).
 
 use crate::{drive, hand_over, launcher, library, trouble};
-use alchemii_gui::Title;
-use alchemii_gui_rune::main_screen::{DISCS_ENV, MainScreen, NOTICE_ENV, PLACE_ENV, Place};
-use alchemii_gui_rune::menu::{GettingReady, Notice};
-use alchemii_runtime::desktop::{
+use rewiind_gui::Title;
+use rewiind_gui_rune::main_screen::{DISCS_ENV, MainScreen, NOTICE_ENV, PLACE_ENV, Place};
+use rewiind_gui_rune::menu::{GettingReady, Notice};
+use rewiind_runtime::desktop::{
     HOME_TITLE, Settings, default_card_path, title_save_bytes, write_host_file,
 };
-use alchemii_runtime::desktop::{ending, wii_menu};
-use alchemii_runtime::game_library::Refused;
+use rewiind_runtime::desktop::{ending, wii_menu};
+use rewiind_runtime::game_library::Refused;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -80,7 +80,7 @@ pub(crate) fn recordable(entry: &library::Entry) -> std::result::Result<(), Stri
 /// Makes the folder of a new recording of `entry`.
 fn recording_folder(root: &Path, entry: &library::Entry) -> Result<PathBuf> {
     let identity = &entry.identity;
-    let game = alchemii_runtime::states::GameIdentity::new(
+    let game = rewiind_runtime::states::GameIdentity::new(
         &identity.identifier,
         identity.disc_number,
         identity.revision,
@@ -88,7 +88,7 @@ fn recording_folder(root: &Path, entry: &library::Entry) -> Result<PathBuf> {
     );
     let folder = root.join("recordings").join(game.directory());
     #[cfg(feature = "gui")]
-    let name = alchemii_gui_rune::file_stamp();
+    let name = rewiind_gui_rune::file_stamp();
     #[cfg(not(feature = "gui"))]
     let name = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -205,7 +205,7 @@ struct PidFile {
     source: PathBuf,
 }
 
-/// Whether `pid` is still a `alchemii build` of `source`.
+/// Whether `pid` is still a `rewiind build` of `source`.
 fn build_alive(pid: u32, source: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -372,7 +372,7 @@ impl<V: View> Home<V> {
         let bytes = serde_json::to_vec_pretty(current)?;
         let mut validated = Value::Object(current.clone());
         if !self.explicit_config {
-            alchemii_gui::display::remove_keys(&mut validated);
+            rewiind_gui::display::remove_keys(&mut validated);
         }
         serde_json::from_value::<Settings>(validated)?;
         write_host_file(&self.config, &bytes)?;
@@ -380,8 +380,8 @@ impl<V: View> Home<V> {
     }
 
     /// The global display preferences, as the settings menu reads them.
-    pub(crate) fn display_preferences(&self) -> Result<alchemii_gui::display::Preferences> {
-        Ok(alchemii_runtime::desktop::home_display_preferences(
+    pub(crate) fn display_preferences(&self) -> Result<rewiind_gui::display::Preferences> {
+        Ok(rewiind_runtime::desktop::home_display_preferences(
             &self.root.join("config.json"),
             self.config().filter(|_| self.explicit_config),
         )?)
@@ -481,17 +481,17 @@ impl<V: View> Home<V> {
         // Not options: a game built before auto-resume would refuse to start with them.
         let menu = entry.title == Some(HOME_TITLE);
         match (self.auto_resume() && !menu, from) {
-            (_, From::KeptPlace) => command.env(alchemii_runtime::desktop::RESUME_ENV, "kept"),
-            (true, From::LastPlace) => command.env(alchemii_runtime::desktop::RESUME_ENV, "on"),
-            (true, _) => command.env(alchemii_runtime::desktop::RESUME_ENV, "fresh"),
-            (false, _) => command.env_remove(alchemii_runtime::desktop::RESUME_ENV),
+            (_, From::KeptPlace) => command.env(rewiind_runtime::desktop::RESUME_ENV, "kept"),
+            (true, From::LastPlace) => command.env(rewiind_runtime::desktop::RESUME_ENV, "on"),
+            (true, _) => command.env(rewiind_runtime::desktop::RESUME_ENV, "fresh"),
+            (false, _) => command.env_remove(rewiind_runtime::desktop::RESUME_ENV),
         };
         if from == From::Record {
             recordable(entry)?;
             let folder = recording_folder(&self.root, entry)?;
-            command.env(alchemii_runtime::desktop::RECORD_ENV, folder);
+            command.env(rewiind_runtime::desktop::RECORD_ENV, folder);
         } else {
-            command.env_remove(alchemii_runtime::desktop::RECORD_ENV);
+            command.env_remove(rewiind_runtime::desktop::RECORD_ENV);
         }
         // Its title bar has the choice of the main screen, once there is one.
         if entry.title == Some(HOME_TITLE) {
@@ -501,7 +501,7 @@ impl<V: View> Home<V> {
         } else {
             command.env_remove(PLACE_ENV);
         }
-        command.env_remove(alchemii_runtime::desktop::DRIVE_ENV);
+        command.env_remove(rewiind_runtime::desktop::DRIVE_ENV);
         command.env_remove(NOTICE_ENV);
         if menu {
             if let Some(text) = &self.tell {
@@ -514,7 +514,7 @@ impl<V: View> Home<V> {
             let disc = drive::chosen(discs, &self.drive);
             self.inserted = disc.as_ref().map(drive::Inserted::new);
             if let Some(disc) = disc {
-                command.env(alchemii_runtime::desktop::DRIVE_ENV, disc.source);
+                command.env(rewiind_runtime::desktop::DRIVE_ENV, disc.source);
             }
         }
         self.strict = None;
@@ -585,7 +585,7 @@ impl<V: View> Home<V> {
     }
 
     fn finish_title(&mut self, status: std::process::ExitStatus) -> Result<()> {
-        alchemii_runtime::desktop::trace_handoff("game process ended");
+        rewiind_runtime::desktop::trace_handoff("game process ended");
         self.child = None;
         let trouble = ending::Trouble::take(self.session.directory());
         let explained = trouble
@@ -595,7 +595,7 @@ impl<V: View> Home<V> {
         let mut ended = hand_over::Ended {
             wii_menu: playing.as_ref().is_some_and(|playing| playing.wii_menu),
             shown: self.view.shown(),
-            alchemii: self.view.main_chosen() == Some(MainScreen::Alchemii),
+            rewiind: self.view.main_chosen() == Some(MainScreen::ReWiind),
             ..Default::default()
         };
         if !ended.wii_menu
@@ -667,7 +667,7 @@ impl<V: View> Home<V> {
             match self.way_to(title, ended.wii_menu)? {
                 Way::Plays(entry) => {
                     // The Wii Menu fails once without a word, for it is tried again at once,
-                    // unless Alchemii stopped it.
+                    // unless ReWiind stopped it.
                     let text = notice.as_ref().map(|notice| notice.text.clone());
                     let text = text
                         .or_else(|| error.clone())
@@ -732,7 +732,7 @@ impl<V: View> Home<V> {
                 None => entry.title == Some(title),
             })
             .max_by_key(|entry| (entry.source.exists(), entry.built));
-        let installed = alchemii_disc::installed::title_record(&self.root, title);
+        let installed = rewiind_disc::installed::title_record(&self.root, title);
         let source = match &known {
             Some(entry) if entry.source.exists() => entry.source.clone(),
             _ if installed.is_file() => installed,
@@ -820,7 +820,7 @@ impl<V: View> Home<V> {
 
     fn start_build(&mut self, mut job: Job) -> Result<()> {
         job.source = job.source.canonicalize()?;
-        let build = match alchemii_disc::Disc::open(&job.source) {
+        let build = match rewiind_disc::Disc::open(&job.source) {
             Ok(disc) => self
                 .root
                 .join("games")
@@ -845,7 +845,7 @@ impl<V: View> Home<V> {
         if std::env::var_os("CARGO_TARGET_DIR").is_none() {
             command.env("CARGO_TARGET_DIR", build_cache(&self.root));
         }
-        command.env("ALCHEMII_PROGRESS", &progress);
+        command.env("REWIIND_PROGRESS", &progress);
         command
             .arg("build")
             .arg(&job.source)
@@ -1231,7 +1231,7 @@ fn prune_build(out: &Path) {
         let mut freed = remove_tree(&variant.join("generated"));
         // The standalone executable that a game library built after it replaces (spec 01b).
         let time = |path: &Path| path.metadata().and_then(|meta| meta.modified()).ok();
-        let standalone = variant.join("alchemii-game");
+        let standalone = variant.join("rewiind-game");
         if ["dylib", "so"]
             .iter()
             .filter_map(|extension| time(&standalone.with_extension(extension)))
@@ -1296,7 +1296,7 @@ const BUILD_CACHE_LIMIT: u64 = 4 << 30;
 /// Keeps the home builds' shared Cargo target small, and only while no home build is running
 /// (another menu's build may be using it): each game's own crate artifacts are dropped (the
 /// executable is already copied out), and if the rest (the runtime from this and older
-/// alchemii versions) still passes 4 GB, the whole target goes; the next build compiles the
+/// rewiind versions) still passes 4 GB, the whole target goes; the next build compiles the
 /// runtime again.
 fn sweep_build_cache(root: &Path) {
     let busy = fs::read_dir(root.join("games")).is_ok_and(|games| {
@@ -1325,7 +1325,7 @@ fn sweep_build_cache(root: &Path) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("alchemii_game-") || name.starts_with("alchemii-game-") {
+                if name.starts_with("rewiind_game-") || name.starts_with("rewiind-game-") {
                     freed += remove_tree(&entry.path());
                 }
             }
@@ -1351,9 +1351,9 @@ fn build_cache(root: &Path) -> PathBuf {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home {
-        Some(home) if cfg!(target_os = "macos") => home.join("Library/Caches/Alchemii/build-cache"),
-        Some(home) => home.join(".cache/alchemii/build-cache"),
-        None => std::env::temp_dir().join("alchemii-build-cache"),
+        Some(home) if cfg!(target_os = "macos") => home.join("Library/Caches/ReWiind/build-cache"),
+        Some(home) => home.join(".cache/rewiind/build-cache"),
+        None => std::env::temp_dir().join("rewiind-build-cache"),
     }
 }
 
@@ -1372,7 +1372,7 @@ mod cleanup_tests {
 
     #[test]
     fn a_build_counts_its_shards_whichever_compiler_runs() {
-        let root = std::env::temp_dir().join(format!("alchemii-stage-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-stage-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let progress = root.join("build.progress");
         let stage = |done: u8, shards: Option<&str>| {
@@ -1409,20 +1409,20 @@ mod cleanup_tests {
 
     #[test]
     fn prune_and_sweep_keep_the_game_and_learned_lists() {
-        let root = std::env::temp_dir().join(format!("alchemii-prune-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let variant = root.join("games/TEST01/play-v2");
         let write = |path: PathBuf, bytes: usize| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, vec![0; bytes]).unwrap();
         };
-        write(variant.join("alchemii-game"), 10);
+        write(variant.join("rewiind-game"), 10);
         write(variant.join("generated/src/main.rs"), 100);
         write(variant.join(".cache/1-abc.json"), 100);
         write(variant.join(".cache/4-def/shard.ll"), 100);
         write(variant.join(".cache/not-discovered.json"), 10);
         prune_build(&root.join("games/TEST01"));
-        assert!(variant.join("alchemii-game").is_file());
+        assert!(variant.join("rewiind-game").is_file());
         assert!(variant.join(".cache/not-discovered.json").is_file());
         assert!(!variant.join("generated").exists());
         assert!(!variant.join(".cache/1-abc.json").exists());
@@ -1430,24 +1430,24 @@ mod cleanup_tests {
 
         let cache = build_cache(&root);
         write(
-            cache.join("aarch64-apple-darwin/release/deps/alchemii_game-1/a.o"),
+            cache.join("aarch64-apple-darwin/release/deps/rewiind_game-1/a.o"),
             100,
         );
         write(
-            cache.join("aarch64-apple-darwin/release/deps/libalchemii_runtime-1.rlib"),
+            cache.join("aarch64-apple-darwin/release/deps/librewiind_runtime-1.rlib"),
             100,
         );
-        write(cache.join("release/build/alchemii-game-2/out/shard.o"), 100);
+        write(cache.join("release/build/rewiind-game-2/out/shard.o"), 100);
         sweep_build_cache(&root);
         assert!(
             !cache
-                .join("aarch64-apple-darwin/release/deps/alchemii_game-1")
+                .join("aarch64-apple-darwin/release/deps/rewiind_game-1")
                 .exists()
         );
-        assert!(!cache.join("release/build/alchemii-game-2").exists());
+        assert!(!cache.join("release/build/rewiind-game-2").exists());
         assert!(
             cache
-                .join("aarch64-apple-darwin/release/deps/libalchemii_runtime-1.rlib")
+                .join("aarch64-apple-darwin/release/deps/librewiind_runtime-1.rlib")
                 .is_file()
         );
         fs::remove_dir_all(&root).unwrap();

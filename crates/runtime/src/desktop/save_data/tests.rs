@@ -1,6 +1,6 @@
 use super::*;
-use alchemii_card::{Slot, flash_identifier, format as format_card};
-use alchemii_wii::storage::Attributes;
+use rewiind_card::{Slot, flash_identifier, format as format_card};
+use rewiind_wii::storage::Attributes;
 use serde_json::json;
 
 const A: Id = Id::Wii(0x0001000041424344);
@@ -14,7 +14,7 @@ impl Scratch {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static INDEX: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "alchemii-save-data-{}-{}",
+            "rewiind-save-data-{}-{}",
             std::process::id(),
             INDEX.fetch_add(1, Ordering::Relaxed)
         ));
@@ -66,8 +66,8 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 fn save_data_listing_and_backup_leave_storage_byte_identical() {
     let temp = Scratch::new();
     let root = temp.root();
-    let single = temp.0.join("single.alchemii-save");
-    let whole = temp.0.join("whole.alchemii-backup");
+    let single = temp.0.join("single.rewiind-save");
+    let whole = temp.0.join("whole.rewiind-backup");
     let card = format_card(&flash_identifier(Slot::A, 4), 4).unwrap();
     fs::write(card_path(&root).unwrap(), &card).unwrap();
     put(&root, A_FILE, 1, 0);
@@ -106,7 +106,7 @@ fn save_data_whole_library_round_trip_to_empty_storage() {
     let temp = Scratch::new();
     let root = temp.root();
     let output = temp.0.join("empty");
-    let file = temp.0.join("whole.alchemii-backup");
+    let file = temp.0.join("whole.rewiind-backup");
     let card = format_card(&flash_identifier(Slot::A, 4), 4).unwrap();
     fs::write(card_path(&root).unwrap(), &card).unwrap();
     put(&root, A_FILE, 1, 0);
@@ -132,7 +132,7 @@ fn save_data_whole_library_round_trip_to_empty_storage() {
 fn save_data_legacy_merges_and_a_damaged_archive_does_not_write() {
     let temp = Scratch::new();
     let root = temp.root();
-    let legacy = temp.0.join("old.alchemii-backup");
+    let legacy = temp.0.join("old.rewiind-backup");
     let card = format_card(&flash_identifier(Slot::A, 4), 4).unwrap();
     let config = json!({"clock_24h": false, "settings": {}});
     let settings = json!({});
@@ -191,7 +191,7 @@ fn save_data_legacy_merges_and_a_damaged_archive_does_not_write() {
 fn save_data_restore_stops_when_the_recovery_copy_cannot_be_written() {
     let temp = Scratch::new();
     let root = temp.root();
-    let file = temp.0.join("whole.alchemii-backup");
+    let file = temp.0.join("whole.rewiind-backup");
     put(&root, A_FILE, 1, 0);
     export_all(&root, json!({}), json!({}), &file).unwrap();
     put(&root, A_FILE, 2, 0);
@@ -257,7 +257,7 @@ fn save_data_wii_banner_uses_guest_offsets_and_still_lists_a_short_banner() {
 fn save_data_individual_restore_delete_undo_and_identity() {
     let temp = Scratch::new();
     let root = temp.root();
-    let file = temp.0.join("single.alchemii-save");
+    let file = temp.0.join("single.rewiind-save");
     put(&root, A_FILE, 1, 0);
     put(&root, B_FILE, 9, 1);
     export_one(&root, A, &file).unwrap();
@@ -317,7 +317,7 @@ fn a_copy_made_for_the_wii_menu_restores_the_save() {
 fn save_data_whole_history_keeps_three_copies_and_undo_removes_added_saves() {
     let temp = Scratch::new();
     let root = temp.root();
-    let incoming = temp.0.join("library.alchemii-backup");
+    let incoming = temp.0.join("library.rewiind-backup");
     write_archive(
         &incoming,
         WHOLE,
@@ -354,7 +354,7 @@ fn save_data_whole_history_keeps_three_copies_and_undo_removes_added_saves() {
 fn save_data_failed_publication_rolls_settings_back() {
     let temp = Scratch::new();
     let root = temp.root();
-    let file = temp.0.join("whole.alchemii-backup");
+    let file = temp.0.join("whole.rewiind-backup");
     put(&root, A_FILE, 1, 0);
     export_all(&root, json!({"new": true}), json!({"new": true}), &file).unwrap();
     put(&root, A_FILE, 2, 0);
@@ -383,7 +383,7 @@ fn save_data_failed_publication_rolls_settings_back() {
 fn save_data_single_card_restore_and_undo_preserve_other_entries() {
     let scratch = Scratch::new();
     let root = scratch.root();
-    let file = scratch.0.join("card-save.alchemii-save");
+    let file = scratch.0.join("card-save.rewiind-save");
     let name = [0; 32];
     let id = Id::GameCube {
         code: *b"XYZ001",
@@ -394,24 +394,24 @@ fn save_data_single_card_restore_and_undo_preserve_other_entries() {
     header[..6].copy_from_slice(b"XYZ001");
     header[0x39] = 1;
     let card =
-        alchemii_card::edit_save(&card, *b"XYZ001", name, Some((&header, &[1; 8192]))).unwrap();
+        rewiind_card::edit_save(&card, *b"XYZ001", name, Some((&header, &[1; 8192]))).unwrap();
     fs::write(card_path(&root).unwrap(), &card).unwrap();
     export_one(&root, id, &file).unwrap();
     let card =
-        alchemii_card::edit_save(&card, *b"XYZ001", name, Some((&header, &[2; 8192]))).unwrap();
+        rewiind_card::edit_save(&card, *b"XYZ001", name, Some((&header, &[2; 8192]))).unwrap();
     header[..6].copy_from_slice(b"XYZ002");
     let card =
-        alchemii_card::edit_save(&card, *b"XYZ002", name, Some((&header, &[3; 8192]))).unwrap();
+        rewiind_card::edit_save(&card, *b"XYZ002", name, Some((&header, &[3; 8192]))).unwrap();
     fs::write(card_path(&root).unwrap(), &card).unwrap();
 
     let undo = restore_one(&root, id, &file).unwrap();
     let after = fs::read(card_path(&root).unwrap()).unwrap();
-    let entries = alchemii_card::directory(&after).unwrap();
+    let entries = rewiind_card::directory(&after).unwrap();
     assert_eq!(entries[0].read(0, 1).unwrap(), [1]);
     assert_eq!(entries[1].read(0, 1).unwrap(), [3]);
     undo_one(&root, &undo).unwrap();
     let after = fs::read(card_path(&root).unwrap()).unwrap();
-    let entries = alchemii_card::directory(&after).unwrap();
+    let entries = rewiind_card::directory(&after).unwrap();
     assert_eq!(entries[0].read(0, 1).unwrap(), [2]);
     assert_eq!(entries[1].read(0, 1).unwrap(), [3]);
 }
@@ -428,17 +428,17 @@ fn save_data_delete_requires_a_writable_history() {
 
 /// Every Wii game leaves a file in the storage area that is none of the console's.
 #[test]
-fn saves_are_restored_beside_what_alchemii_remembers() {
+fn saves_are_restored_beside_what_rewiind_remembers() {
     let temp = Scratch::new();
     let root = temp.root();
     put(&root, "extension-key-offset-0001000052414243", 1, 0);
     put(&root, A_FILE, 2, 1);
-    let single = temp.0.join("a.alchemii-save");
+    let single = temp.0.join("a.rewiind-save");
     export_one(&root, A, &single).unwrap();
     let undo = delete_one(&root, A).unwrap();
     undo_one(&root, &undo).unwrap();
     restore_one(&root, A, &single).unwrap();
-    let whole = temp.0.join("library.alchemii-backup");
+    let whole = temp.0.join("library.rewiind-backup");
     export_all(&root, json!({}), json!({}), &whole).unwrap();
     restore_all(&root, &whole, (json!({}), json!({})), |_, _| Ok(())).unwrap();
     assert_eq!(StorageArea::load(&root).unwrap().1.len(), 2);

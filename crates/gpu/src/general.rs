@@ -1,6 +1,6 @@
 //! Spec 04d. Pick the pipeline *before* packing vertices. A batch retains
 //! that choice even if a specialisation finishes during an allocation wait.
-use alchemii_gfx::Backend;
+use rewiind_gfx::Backend;
 
 use crate::{
     FastMap, Renderer, geometry,
@@ -9,8 +9,8 @@ use crate::{
 
 pub(super) struct General {
     /// The general shader, unless the background compiler makes and keeps it.
-    pub(super) module: Option<alchemii_gfx::Shader>,
-    pub(super) variants: FastMap<Fixed, alchemii_gfx::Pipeline>,
+    pub(super) module: Option<rewiind_gfx::Shader>,
+    pub(super) variants: FastMap<Fixed, rewiind_gfx::Pipeline>,
     #[cfg(target_arch = "wasm32")]
     jobs: Option<background::Jobs>,
 }
@@ -48,8 +48,8 @@ impl<B: Backend> Renderer<B> {
             #[cfg(target_arch = "wasm32")]
             jobs: background.then(background::Jobs::default),
         });
-        self.uniform_stride = alchemii_shader::GENERAL_SIZE
-            .next_multiple_of(self.gfx.limit(alchemii_gfx::Limit::UniformAlignment) as usize);
+        self.uniform_stride = rewiind_shader::GENERAL_SIZE
+            .next_multiple_of(self.gfx.limit(rewiind_gfx::Limit::UniformAlignment) as usize);
         self.stats.shaders += 1;
         if background {
             for variant in Fixed::startup() {
@@ -58,7 +58,7 @@ impl<B: Backend> Renderer<B> {
         }
     }
 
-    fn variant(&mut self, fixed: Fixed) -> alchemii_gfx::Pipeline {
+    fn variant(&mut self, fixed: Fixed) -> rewiind_gfx::Pipeline {
         let general = self.general.as_mut().expect("enabled general path");
         *general.variants.entry(fixed).or_insert_with(|| {
             self.stats.pipelines += 1;
@@ -75,7 +75,7 @@ impl<B: Backend> Renderer<B> {
         })
     }
 
-    pub(super) fn select_pipeline(&mut self, plan: &mut Plan, draw: &alchemii_render::Draw) {
+    pub(super) fn select_pipeline(&mut self, plan: &mut Plan, draw: &rewiind_render::Draw) {
         // The general shader neither repacks nor applies a logic operation.
         if self.general.is_none() || plan.bitwise_logic {
             return;
@@ -107,7 +107,7 @@ impl<B: Backend> Renderer<B> {
         depth: bool,
         general: bool,
         pass: Pass,
-    ) -> alchemii_gfx::Pipeline {
+    ) -> rewiind_gfx::Pipeline {
         if general {
             self.variant(pipeline.fixed(pass, depth))
         } else {
@@ -139,8 +139,8 @@ impl<B: Backend> Renderer<B> {
             module: None,
             variants: FastMap::default(),
         });
-        self.uniform_stride = alchemii_shader::GENERAL_SIZE
-            .next_multiple_of(self.gfx.limit(alchemii_gfx::Limit::UniformAlignment) as usize);
+        self.uniform_stride = rewiind_shader::GENERAL_SIZE
+            .next_multiple_of(self.gfx.limit(rewiind_gfx::Limit::UniformAlignment) as usize);
         let compiler = self.compiler();
         for variant in Fixed::startup() {
             compiler.want_general(variant);
@@ -151,7 +151,7 @@ impl<B: Backend> Renderer<B> {
     }
 
     /// The general pipeline for a fixed state, if it is there or quick to make.
-    fn ready_variant(&mut self, fixed: Fixed) -> Option<alchemii_gfx::Pipeline> {
+    fn ready_variant(&mut self, fixed: Fixed) -> Option<rewiind_gfx::Pipeline> {
         let general = self.general.as_mut()?;
         if let Some(&ready) = general.variants.get(&fixed) {
             return Some(ready);
@@ -174,7 +174,7 @@ impl<B: Backend> Renderer<B> {
 
     /// Whether to draw this state with the general pipeline. If not, `plan` has its own
     /// pipelines or waits for them.
-    fn select_in_background(&mut self, plan: &mut Plan, draw: &alchemii_render::Draw) -> bool {
+    fn select_in_background(&mut self, plan: &mut Plan, draw: &rewiind_render::Draw) -> bool {
         if self.look_up(plan) {
             return false;
         }
@@ -270,11 +270,11 @@ impl<B: Backend> Renderer<B> {
 #[cfg(target_arch = "wasm32")]
 mod background {
     use super::*;
-    use alchemii_gfx::Status;
+    use rewiind_gfx::Status;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-    type Cache = FastMap<Pipeline, alchemii_gfx::Pipeline>;
-    type ResultQueue = Rc<RefCell<Vec<(Pipeline, bool, Option<alchemii_gfx::Pipeline>)>>>;
+    type Cache = FastMap<Pipeline, rewiind_gfx::Pipeline>;
+    type ResultQueue = Rc<RefCell<Vec<(Pipeline, bool, Option<rewiind_gfx::Pipeline>)>>>;
 
     #[derive(Default)]
     pub(super) struct Jobs {
@@ -339,7 +339,7 @@ mod background {
         }
 
         /// Prepare only fixed-function variants, independently of the replay list.
-        pub fn prepare_pipelines(&mut self, format: alchemii_gfx::Format, mode: PipelineMode) {
+        pub fn prepare_pipelines(&mut self, format: rewiind_gfx::Format, mode: PipelineMode) {
             match mode {
                 PipelineMode::Background => self.enable_general(true),
                 PipelineMode::General => self.force_general_pipelines(),
@@ -403,7 +403,7 @@ mod background {
                     &desc,
                     Box::new(move |settled| {
                         let result = (settled.status == Status::Ok)
-                            .then_some(alchemii_gfx::Pipeline(settled.value));
+                            .then_some(rewiind_gfx::Pipeline(settled.value));
                         finished.borrow_mut().push((pipeline, depth, result));
                     }),
                 );

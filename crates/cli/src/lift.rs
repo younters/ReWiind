@@ -1,5 +1,5 @@
-use alchemii_disc::{Dol, Metadata, Rel, Section};
-use alchemii_ppc::{Alu, Op, Special, Target, TransferKind, Value, lower, never_valid};
+use rewiind_disc::{Dol, Metadata, Rel, Section};
+use rewiind_ppc::{Alu, Op, Special, Target, TransferKind, Value, lower, never_valid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -50,7 +50,7 @@ pub struct Region<'a> {
     pub module: u32,
     pub section: Section,
     pub bytes: &'a [u8],
-    pub relocs: Vec<&'a alchemii_disc::Relocation>,
+    pub relocs: Vec<&'a rewiind_disc::Relocation>,
     pub unresolved: Option<u32>,
     pub entry_points: Vec<u32>,
 }
@@ -388,7 +388,7 @@ impl<'a> Discovery<'a> {
         }
     }
 
-    fn relocation_target(&self, rel: &alchemii_disc::Relocation) -> Option<(usize, usize)> {
+    fn relocation_target(&self, rel: &rewiind_disc::Relocation) -> Option<(usize, usize)> {
         if rel.target_module == 0 {
             self.locate(rel.addend)
         } else {
@@ -564,11 +564,11 @@ impl<'a> Discovery<'a> {
     }
 
     // Entry points a run reached in the fallback: code, since it ran.
-    fn learn(&mut self, learned: &[alchemii_runtime::LearnedEntry]) {
+    fn learn(&mut self, learned: &[rewiind_runtime::LearnedEntry]) {
         let hashes: Vec<_> = self
             .regions
             .iter()
-            .map(|region| alchemii_runtime::section_sha256(region.bytes))
+            .map(|region| rewiind_runtime::section_sha256(region.bytes))
             .collect();
         for entry in learned {
             let found = self.regions.iter().enumerate().find(|(index, region)| {
@@ -806,7 +806,7 @@ impl<'a> Discovery<'a> {
 pub fn discover(
     disc: &Metadata,
     regions: &[Region<'_>],
-    learned: &[alchemii_runtime::LearnedEntry],
+    learned: &[rewiind_runtime::LearnedEntry],
 ) -> Discovered {
     let main = (&disc.dol, &disc.dol_bytes, &disc.modules[..]);
     let others = disc
@@ -834,7 +834,7 @@ fn discover_image<'a>(
     file: &'a [u8],
     modules: &[(String, Rel, Vec<u8>)],
     regions: &'a [Region<'a>],
-    learned: &[alchemii_runtime::LearnedEntry],
+    learned: &[rewiind_runtime::LearnedEntry],
 ) -> Discovered {
     let mut discovery = Discovery::new(dol, file, regions);
     discovery.seed(modules);
@@ -1008,7 +1008,7 @@ pub fn is_control_exit(op: &Op) -> bool {
             | Op::InstructionSync
             | Op::Trap { .. }
             | Op::Cache {
-                kind: alchemii_ppc::Cache::InvalidateInstruction,
+                kind: rewiind_ppc::Cache::InvalidateInstruction,
                 ..
             }
             | Op::Special {
@@ -1057,7 +1057,7 @@ fn relocated(region: &Region<'_>, word: u32, offset: u32) -> Option<Option<Instr
     let mut reaching = region.relocs[first..]
         .iter()
         .take_while(|rel| rel.offset < offset + 4)
-        .map(|rel| alchemii_runtime::Relocation {
+        .map(|rel| rewiind_runtime::Relocation {
             offset: rel.offset,
             kind: rel.kind,
             target_module: rel.target_module,
@@ -1409,7 +1409,7 @@ fn lower_regions_with_limit(
                 let switch_end = if bits == PLAY_REGION_BLOCK_BITS
                     && matches!(
                         b.insns.last().map(|i| &i.op),
-                        Some(Op::Branch(alchemii_ppc::Branch {
+                        Some(Op::Branch(rewiind_ppc::Branch {
                             target: Target::Count,
                             link: false,
                             ..
@@ -1551,7 +1551,7 @@ fn lower_regions_with_limit(
 pub fn names_section(
     region: &Region<'_>,
     sha256: &str,
-    entry: &alchemii_runtime::LearnedEntry,
+    entry: &rewiind_runtime::LearnedEntry,
 ) -> bool {
     region.module == entry.module
         && region.section.index == usize::from(entry.section)

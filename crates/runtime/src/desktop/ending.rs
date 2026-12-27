@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// The private directory a home screen and the game it started share, as an environment
 /// variable of the game.
-pub const DIRECTORY_ENV: &str = "ALCHEMII_RUNE_HANDOFF";
+pub const DIRECTORY_ENV: &str = "REWIIND_RUNE_HANDOFF";
 const TROUBLE: &str = "trouble";
 /// The game waits for memory; what the home screen holds for its window may be enough.
 pub const STARVED: &str = "starved";
@@ -27,7 +27,7 @@ pub enum Cause {
     Finished,
     /// The game's code did something it cannot go on after.
     Failed,
-    /// The Wii Menu was to format the console, which Alchemii does not do (spec 03h section 6.2).
+    /// The Wii Menu was to format the console, which ReWiind does not do (spec 03h section 6.2).
     FormatRefused,
     /// The app itself failed.
     Crashed,
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn the_first_trouble_stays_and_is_read_once() {
-        let root = std::env::temp_dir().join(format!("alchemii-trouble-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-trouble-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         assert_eq!(Trouble::take(&root), None);
         let first = Trouble {

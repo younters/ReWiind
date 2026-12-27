@@ -5,7 +5,7 @@ use super::FastMode;
 use crate::rendering::{
     Command, CopyPixels, Frame, HEIGHT, Image, Range, Sink, WIDTH, WindowField, stream::Writer,
 };
-use alchemii_gx::{Primitive, State, VertexBatch};
+use rewiind_gx::{Primitive, State, VertexBatch};
 use std::sync::Arc;
 
 pub const COMMANDS: u32 = 0;

@@ -10,7 +10,7 @@ use crate::menu::control;
 use crate::ports::Card;
 use crate::settings::{Host, Page};
 use crate::tokens::{self as ui, label, motion};
-use alchemii_gui::ports::{Kind as PortKind, Port};
+use rewiind_gui::ports::{Kind as PortKind, Port};
 use rune::{Color as C, El, Tx, col, el, row};
 
 /// A player's port, the card of what plays it, and what else the player has plugged in.

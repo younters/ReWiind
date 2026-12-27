@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Setup, close, point, rgba, vertex};
-use alchemii_gx::{State, Vertex};
+use rewiind_gx::{State, Vertex};
 
 #[allow(clippy::too_many_arguments)]
 fn light(

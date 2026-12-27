@@ -2,7 +2,7 @@
 //! Every backend's region planner uses these facts (spec 05 §10.3).
 use super::{DIRTY_CR, DIRTY_CTR, DIRTY_LR, DIRTY_XER, inline_cache, uses_block_body};
 use crate::lift::{Instruction, PLAY_SWITCH_WORDS, RegionBlock};
-use alchemii_ppc::{Float, FloatOp, Op, Special, Target, TransferKind, Value};
+use rewiind_ppc::{Float, FloatOp, Op, Special, Target, TransferKind, Value};
 
 pub(in crate::emit) fn float_writes_fpr(op: Float) -> bool {
     !matches!(

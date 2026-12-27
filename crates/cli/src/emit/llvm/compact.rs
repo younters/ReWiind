@@ -25,7 +25,7 @@
 //! Functions are marked `minsize` and `noinline`.
 
 use super::*;
-use alchemii_runtime::region_abi::PlayUnwind;
+use rewiind_runtime::region_abi::PlayUnwind;
 
 /// Bits of a packed abort code: instructions completed (0..=64), then the device exit
 /// (0, 1 or 3), then the block index (below 64).

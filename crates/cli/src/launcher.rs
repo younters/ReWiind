@@ -1,7 +1,7 @@
 //! Resolves native title switches after the child process flushes saves (spec 07 section 2).
 
 use crate::library;
-use alchemii_runtime::{
+use rewiind_runtime::{
     desktop::{HANDOVER_STATUS, HOME_TITLE, Handover, NAME_ENV, write_host_file},
     game_library::Refused,
 };
@@ -64,8 +64,8 @@ impl Session {
     }
 
     #[cfg(feature = "gui")]
-    pub fn window_handoff(&self) -> alchemii_gui_rune::handoff::Handoff {
-        alchemii_gui_rune::handoff::Handoff::new(self.0.clone())
+    pub fn window_handoff(&self) -> rewiind_gui_rune::handoff::Handoff {
+        rewiind_gui_rune::handoff::Handoff::new(self.0.clone())
     }
 
     pub fn next(&self, status: ExitStatus) -> Result<Option<u64>> {
@@ -170,7 +170,7 @@ pub(crate) fn command(
     let mut child = match &entry.host {
         // A game library plays in this app, whichever version built it (spec 01b).
         _ if entry.interface.is_some() => {
-            let app = std::env::current_exe().unwrap_or_else(|_| "alchemii".into());
+            let app = std::env::current_exe().unwrap_or_else(|_| "rewiind".into());
             let mut child = Command::new(app);
             child.arg("play").arg(&entry.executable);
             child
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_build_outside_the_library_leaves_the_working_app_recorded() {
-        let root = std::env::temp_dir().join(format!("alchemii-launcher-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-launcher-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let record = root.join("launcher.json");
         let recorded =

@@ -1,5 +1,5 @@
 //! A single-threaded executor for the worker's waits. A woken task is queued and polled
-//! after the settlement that woke it ([`alchemii_webgpu::set_after_settled`]), or at once
+//! after the settlement that woke it ([`rewiind_webgpu::set_after_settled`]), or at once
 //! when spawned.
 
 use std::{

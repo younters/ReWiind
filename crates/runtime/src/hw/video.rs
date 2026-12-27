@@ -1,5 +1,5 @@
 use super::{Context, Frame, ipc::Transport, merge, read_word, serial::Serial, write_word};
-use alchemii_render::{Command, Present, decode_yuyv};
+use rewiind_render::{Command, Present, decode_yuyv};
 use serde::{Deserialize, Serialize};
 
 const IRQ_STATUS: u32 = 1 << 31;
@@ -290,7 +290,7 @@ impl Video {
                 ipc.and_then(Transport::widescreen_preference)
             });
             cx.host
-                .window_aspect(evidence.aspect == alchemii_render::WindowAspect::Anamorphic);
+                .window_aspect(evidence.aspect == rewiind_render::WindowAspect::Anamorphic);
             output.sink.window_field(evidence);
         }
         Present {

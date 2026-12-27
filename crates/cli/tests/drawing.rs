@@ -20,7 +20,7 @@ fn drawing_fixture_matches_through_generated_executable_and_fallback() {
     )
     .unwrap();
     let out = path.join("out");
-    let build = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let build = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -43,7 +43,7 @@ fn drawing_fixture_matches_through_generated_executable_and_fallback() {
             (false, true) => "coverage.json",
         });
         let report = path.join("report.json");
-        let mut run = Command::new(out.join("alchemii-game"));
+        let mut run = Command::new(out.join("rewiind-game"));
         run.arg(&disc)
             .args(["--frames", "3", "--result"])
             .arg(&frames)
@@ -94,7 +94,7 @@ fn drawing_fixture_matches_through_generated_executable_and_fallback() {
     // The first field ran translated. The restore must honor this run's explicit --fallback.
     let report = path.join("restored.json");
     let result = path.join("resumed.json");
-    let restored = Command::new(out.join("alchemii-game"))
+    let restored = Command::new(out.join("rewiind-game"))
         .arg(&disc)
         .args(["--fallback", "--frames", "1", "--load-state"])
         .arg(&state)
@@ -127,7 +127,7 @@ fn gpu_headless_records_and_replays_a_generated_game() {
     fs::write(&disc, &fixture).unwrap();
     let out = path.join("out");
     let storage = path.join("storage");
-    let render = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let render = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .current_dir(path)
         .arg("run")
         .arg(&disc)
@@ -158,7 +158,7 @@ fn gpu_headless_records_and_replays_a_generated_game() {
     assert_eq!(frames.len(), 3);
     let expected = drawing_sha256();
     assert!(frames.iter().all(|frame| frame["sha256"] == expected));
-    let mut keyed = b"AlchemiiTexture\x01\x08\x00\x01\x00\x01\x01".to_vec();
+    let mut keyed = b"ReWiindTexture\x01\x08\x00\x01\x00\x01\x01".to_vec();
     keyed.extend([0x11; 32]);
     keyed.extend([0, 0, 1, 0, 1, 1, 0x80, 0x80]);
     let key: String = Sha256::digest(&keyed)
@@ -175,7 +175,7 @@ fn gpu_headless_records_and_replays_a_generated_game() {
 
     let control = path.join("gpu-off.json");
     let off_storage = path.join("off-storage");
-    let off = Command::new(out.join("alchemii-game"))
+    let off = Command::new(out.join("rewiind-game"))
         .arg(&disc)
         .args([
             "--renderer",
@@ -202,7 +202,7 @@ fn gpu_headless_records_and_replays_a_generated_game() {
     );
     assert!(!off_storage.join("texture-dumps").exists());
 
-    let replay = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let replay = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .current_dir(path)
         .args(["replay-render", "target/fixture.render", "--scale", "2"])
         .output()

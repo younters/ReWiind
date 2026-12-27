@@ -10,9 +10,9 @@ mod wasm;
 
 use crate::lift::{CompiledRegion, Program, Region};
 pub(crate) use llvm::Tier;
-use alchemii_disc::Identity;
-use alchemii_ppc::{Op, Target};
-use alchemii_runtime::{Config, INTERFACE_VERSION};
+use rewiind_disc::Identity;
+use rewiind_ppc::{Op, Target};
+use rewiind_runtime::{Config, INTERFACE_VERSION};
 use std::{collections::HashMap, fmt::Write as _, fs, io, path::Path};
 
 const TARGET_INSNS_PER_SHARD: usize = 25_000;
@@ -46,12 +46,12 @@ const MIN_COLD_INSNS: usize = 4_000;
 pub fn hot_regions(
     regions: &[Region<'_>],
     program: &Program,
-    entries: &[alchemii_runtime::LearnedEntry],
+    entries: &[rewiind_runtime::LearnedEntry],
 ) -> Vec<bool> {
     let mut hot = vec![false; program.compiled.len()];
     let hashes: Vec<_> = regions
         .iter()
-        .map(|region| alchemii_runtime::section_sha256(region.bytes))
+        .map(|region| rewiind_runtime::section_sha256(region.bytes))
         .collect();
     for entry in entries {
         let Some(index) = regions
@@ -180,7 +180,7 @@ pub fn write(
     target_wasm: bool,
 ) -> io::Result<()> {
     let version = if play_codegen {
-        alchemii_runtime::PLAY_INTERFACE_VERSION
+        rewiind_runtime::PLAY_INTERFACE_VERSION
     } else {
         INTERFACE_VERSION
     };
@@ -201,13 +201,13 @@ pub fn write(
     } else {
         ""
     };
-    let mut manifest = package("alchemii-game", source_key);
+    let mut manifest = package("rewiind-game", source_key);
     if emission.is_some() {
         manifest.push_str("build = \"build.rs\"\n");
     }
-    writeln!(manifest, "[workspace]\nresolver = \"3\"\n\n[profile.release]\ncodegen-units = 2\n\n[features]\ndefault = [{default_features}]\nnod-formats = [\"alchemii-runtime/nod-formats\"]\nwindow = [\"alchemii-runtime/window\"]\ngpu = [\"alchemii-runtime/gpu\"]\ngui = [\"window\", \"dep:alchemii-gui-rune\"]\n\n[dependencies]\nalchemii-runtime = {{ path = {runtime}, default-features = false{runtime_features} }}").expect("writing to a String cannot fail");
+    writeln!(manifest, "[workspace]\nresolver = \"3\"\n\n[profile.release]\ncodegen-units = 2\n\n[features]\ndefault = [{default_features}]\nnod-formats = [\"rewiind-runtime/nod-formats\"]\nwindow = [\"rewiind-runtime/window\"]\ngpu = [\"rewiind-runtime/gpu\"]\ngui = [\"window\", \"dep:rewiind-gui-rune\"]\n\n[dependencies]\nrewiind-runtime = {{ path = {runtime}, default-features = false{runtime_features} }}").expect("writing to a String cannot fail");
     let gui = crate_path("gui-rune");
-    writeln!(manifest, "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\nalchemii-runtime = {{ path = {runtime}, default-features = false, features = [\"desktop\"] }}\nalchemii-gui-rune = {{ path = {gui}, optional = true }}").expect("writing to a String cannot fail");
+    writeln!(manifest, "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\nrewiind-runtime = {{ path = {runtime}, default-features = false, features = [\"desktop\"] }}\nrewiind-gui-rune = {{ path = {gui}, optional = true }}").expect("writing to a String cannot fail");
     fs::create_dir_all(root.join("src"))?;
     fs::write(root.join("Cargo.toml"), manifest)?;
     fs::write(
@@ -247,7 +247,7 @@ pub fn write(
         fs::write(
             root.join("src/lib.rs"),
             format!(
-                "use alchemii_runtime::RuntimeTable;\npub static TRANSLATED: RuntimeTable = RuntimeTable {{ version: {version}, regions: &[] }};\n"
+                "use rewiind_runtime::RuntimeTable;\npub static TRANSLATED: RuntimeTable = RuntimeTable {{ version: {version}, regions: &[] }};\n"
             ),
         )?;
     }
@@ -256,19 +256,19 @@ pub fn write(
         format!(
             r#"#[cfg(not(target_arch = "wasm32"))]
 fn main() {{
-    use alchemii_runtime::{{Config, Profile, desktop}};
+    use rewiind_runtime::{{Config, Profile, desktop}};
     let mut args = std::env::args_os().skip(1);
     let disc = args.next().unwrap_or_default();
     let expected = desktop::DiscIdentity {{ identifier: {:?}, number: {}, revision: {}, dol_hash: {:?} }};
     let config = Config {{ profile: Profile::{profile}, pvr: {}, core_hz: {}, bus_hz: {}, cycles_per_instruction: {}, pal: {} }};
     // The GUI build draws the window with Rune (docs/rune-gui-rust.md).
     #[cfg(feature = "gui")]
-    alchemii_gui_rune::install();
-    match desktop::run(std::path::Path::new(&disc), &expected, &alchemii_game::TRANSLATED, config, args, cfg!(feature = "window")) {{
+    rewiind_gui_rune::install();
+    match desktop::run(std::path::Path::new(&disc), &expected, &rewiind_game::TRANSLATED, config, args, cfg!(feature = "window")) {{
         Ok(0) => {{}}
         Ok(status) => std::process::exit(i32::from(status)),
         Err(error) => {{
-            eprintln!("alchemii-game: {{error}}");
+            eprintln!("rewiind-game: {{error}}");
             std::process::exit(1);
         }}
     }}
@@ -276,11 +276,11 @@ fn main() {{
 
 #[cfg(target_arch = "wasm32")]
 fn main() {{
-    let mut machine = alchemii_runtime::Machine::new(
-        alchemii_runtime::Config::new(alchemii_runtime::Profile::{profile}),
-        alchemii_runtime::NullBus,
+    let mut machine = rewiind_runtime::Machine::new(
+        rewiind_runtime::Config::new(rewiind_runtime::Profile::{profile}),
+        rewiind_runtime::NullBus,
     );
-    machine.install(&alchemii_game::TRANSLATED).unwrap();
+    machine.install(&rewiind_game::TRANSLATED).unwrap();
     std::hint::black_box(machine);
 }}
 "#,
@@ -334,7 +334,7 @@ fn write_translation(
     target_wasm: bool,
 ) -> io::Result<Tables> {
     let version = if play_codegen {
-        alchemii_runtime::PLAY_INTERFACE_VERSION
+        rewiind_runtime::PLAY_INTERFACE_VERSION
     } else {
         INTERFACE_VERSION
     };
@@ -350,14 +350,14 @@ fn write_translation(
         play_codegen,
     );
     let cost = u64::from(config.cycles_per_instruction);
-    let wii = config.profile == alchemii_runtime::Profile::Wii;
-    let layout = alchemii_runtime::region_abi::layout();
+    let wii = config.profile == rewiind_runtime::Profile::Wii;
+    let layout = rewiind_runtime::region_abi::layout();
     let tiers = &emission.tiers;
     let warm_profile = target_wasm
         && play_codegen
         && tiers.contains(&Tier::Full)
         && tiers.contains(&Tier::Compact);
-    let play_layout = play_codegen.then(alchemii_runtime::region_abi::play_layout);
+    let play_layout = play_codegen.then(rewiind_runtime::region_abi::play_layout);
     let summaries = if play_codegen {
         summary::analyze(&emission.compiled, &links, target_wasm)
     } else {
@@ -539,36 +539,36 @@ fn write_translation(
     }
     let shards = ranges.len();
     let mut library = String::from(
-        "use alchemii_runtime::{Machine, Region, RegionFn, Relocation, RuntimeTable};\n\n",
+        "use rewiind_runtime::{Machine, Region, RegionFn, Relocation, RuntimeTable};\n\n",
     );
     // The shard objects define these tables; `build.rs` links them into the executable.
     library.push_str("unsafe extern \"C\" {\n");
     for (shard, range) in ranges.iter().enumerate() {
         writeln!(
             library,
-            "    static alchemii_shard{shard}_regions: [RegionFn; {}];",
+            "    static rewiind_shard{shard}_regions: [RegionFn; {}];",
             range.len()
         )
         .expect("writing to a String cannot fail");
     }
     writeln!(
         library,
-        "}}\nstatic LAYOUT: &[u32] = &{:?};\nfn shards() -> [&'static [RegionFn]; {shards}] {{\n    alchemii_runtime::region_abi::check(LAYOUT);",
+        "}}\nstatic LAYOUT: &[u32] = &{:?};\nfn shards() -> [&'static [RegionFn]; {shards}] {{\n    rewiind_runtime::region_abi::check(LAYOUT);",
         layout.values()
     )
     .expect("writing to a String cannot fail");
     if let Some(play_lay) = play_layout {
         writeln!(
             library,
-            "    alchemii_runtime::region_abi::check_play_layout({:?});",
+            "    rewiind_runtime::region_abi::check_play_layout({:?});",
             play_lay.values()
         )
         .expect("writing to a String cannot fail");
     } else if fast_float {
-        let offsets = [true, false].map(alchemii_runtime::region_abi::paired_batch_count_offset);
+        let offsets = [true, false].map(rewiind_runtime::region_abi::paired_batch_count_offset);
         writeln!(
             library,
-            "    alchemii_runtime::region_abi::check_paired_batch_counts({offsets:?});"
+            "    rewiind_runtime::region_abi::check_paired_batch_counts({offsets:?});"
         )
         .expect("writing to a String cannot fail");
     }
@@ -576,7 +576,7 @@ fn write_translation(
         "    // SAFETY: Each table is an immutable array of this length in a shard object.\n    unsafe { [\n",
     );
     for shard in 0..shards {
-        writeln!(library, "        &alchemii_shard{shard}_regions,")
+        writeln!(library, "        &rewiind_shard{shard}_regions,")
             .expect("writing to a String cannot fail");
     }
     library.push_str("    ] }\n}\n");
@@ -637,7 +637,7 @@ fn write_translation(
         library.push_str(
             r#"
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_warm_profile() {
+pub extern "C" fn rewiind_warm_profile() {
     unsafe extern "C" { fn warm_direct_regions(); }
     // SAFETY: each target returns on the reserved depth before using machine state.
     unsafe { warm_direct_regions() }
@@ -779,9 +779,9 @@ fn main() {
     let target = env::var("TARGET").unwrap();
     let modules = clang::files(&source, "ll").unwrap();
     // Cargo's job count, lowered to what fits in memory: clang takes more of it than rustc,
-    // for which `alchemii build` sizes Cargo's jobs. CARGO_BUILD_JOBS chooses both counts.
+    // for which `rewiind build` sizes Cargo's jobs. CARGO_BUILD_JOBS chooses both counts.
     let cargo_jobs: Option<usize> = env::var("NUM_JOBS").ok().and_then(|jobs| jobs.parse().ok());
-    let jobs = env::var("ALCHEMII_LLVM_JOBS")
+    let jobs = env::var("REWIIND_LLVM_JOBS")
         .ok()
         .and_then(|jobs| jobs.parse().ok())
         .unwrap_or_else(|| match cargo_jobs {
@@ -834,7 +834,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-fuse-ld=lld");
     }
     println!("cargo:rerun-if-changed=llvm");
-    for variable in ["ALCHEMII_CLANG", "ALCHEMII_LLVM_JOBS", "MACOSX_DEPLOYMENT_TARGET"] {
+    for variable in ["REWIIND_CLANG", "REWIIND_LLVM_JOBS", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
 }
@@ -879,7 +879,7 @@ fn mark_library_entries(
                 region.bytes.get(slot * 4..slot * 4 + 4)?.try_into().ok()?,
             ))
         };
-        for (slot, options) in alchemii_runtime::library_entry_candidates(
+        for (slot, options) in rewiind_runtime::library_entry_candidates(
             region.section.address.unwrap_or(0),
             entries.len(),
             word,
@@ -1018,7 +1018,7 @@ mod jobserver_tests;
 mod tests {
     use super::*;
     use crate::lift::{Instruction, RegionBlock};
-    use alchemii_ppc::Branch;
+    use rewiind_ppc::Branch;
 
     fn module(regions: &[CompiledRegion]) -> String {
         let compiled: Vec<_> = regions.iter().collect();
@@ -1026,7 +1026,7 @@ mod tests {
             .iter()
             .map(|region| vec![Links::default(); region.blocks.len()])
             .collect();
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         llvm::shard(
             0,
             0..regions.len(),
@@ -1044,7 +1044,7 @@ mod tests {
     fn lowered(word: u32) -> Instruction {
         Instruction {
             word,
-            op: alchemii_ppc::lower(word),
+            op: rewiind_ppc::lower(word),
         }
     }
 
@@ -1066,7 +1066,7 @@ mod tests {
             span_bytes: 256,
         };
         let mut links = vec![Links::default(); 64];
-        links[63].library_options = alchemii_runtime::LIBRARY_MEMORY;
+        links[63].library_options = rewiind_runtime::LIBRARY_MEMORY;
         let ir = llvm::shard(
             0,
             0..1,
@@ -1077,9 +1077,9 @@ mod tests {
             false,
             true,
             Some(llvm::PlayConfig {
-                play_lay: alchemii_runtime::region_abi::play_layout(),
+                play_lay: rewiind_runtime::region_abi::play_layout(),
             }),
-            &alchemii_runtime::region_abi::layout(),
+            &rewiind_runtime::region_abi::layout(),
         );
         assert!(ir.contains("shl i64 1,"));
         assert!(
@@ -1108,7 +1108,7 @@ mod tests {
         let table = |library: Option<usize>| {
             let mut links = vec![Links::default(); 3];
             if let Some(slot) = library {
-                links[slot].library_options = alchemii_runtime::LIBRARY_MEMORY;
+                links[slot].library_options = rewiind_runtime::LIBRARY_MEMORY;
             }
             let summary = summary::FuncSummary {
                 direct_callable: true,
@@ -1118,9 +1118,9 @@ mod tests {
                 &[&region],
                 &[summary],
                 &[links],
-                &alchemii_runtime::region_abi::layout(),
+                &rewiind_runtime::region_abi::layout(),
                 llvm::PlayConfig {
-                    play_lay: alchemii_runtime::region_abi::play_layout(),
+                    play_lay: rewiind_runtime::region_abi::play_layout(),
                 },
             )
         };
@@ -1176,7 +1176,7 @@ mod tests {
                 false,
                 false,
                 None,
-                &alchemii_runtime::region_abi::layout(),
+                &rewiind_runtime::region_abi::layout(),
             )
         };
         let ir = code(&callee);
@@ -1260,7 +1260,7 @@ mod tests {
         let spr = |number: u32| {
             format!(
                 "getelementptr inbounds i8, ptr %m, i64 {}",
-                alchemii_runtime::region_abi::layout().spr + 4 * number
+                rewiind_runtime::region_abi::layout().spr + 4 * number
             )
         };
         let ir = module(std::slice::from_ref(&region));
@@ -1382,8 +1382,8 @@ mod tests {
         };
         let compiled = [&region];
         let links = vec![vec![Links::default()]];
-        let layout = alchemii_runtime::region_abi::layout();
-        let play_lay = alchemii_runtime::region_abi::play_layout();
+        let layout = rewiind_runtime::region_abi::layout();
+        let play_lay = rewiind_runtime::region_abi::play_layout();
 
         let summaries = summary::analyze(&compiled, &links, false);
         let exact_ir = llvm::shard(
@@ -1446,9 +1446,9 @@ mod tests {
         };
         let compiled = [&region];
         let links = vec![vec![Links::default()]];
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         let play = Some(llvm::PlayConfig {
-            play_lay: alchemii_runtime::region_abi::play_layout(),
+            play_lay: rewiind_runtime::region_abi::play_layout(),
         });
         let summaries = summary::analyze(&compiled, &links, false);
         assert!(summaries[0].direct_callable);
@@ -1513,9 +1513,9 @@ mod tests {
     fn play_v2_region_ir(region: &CompiledRegion) -> String {
         let compiled = [region];
         let links = vec![vec![Links::default(); region.blocks.len()]];
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         let play = Some(llvm::PlayConfig {
-            play_lay: alchemii_runtime::region_abi::play_layout(),
+            play_lay: rewiind_runtime::region_abi::play_layout(),
         });
         let summaries = summary::analyze(&compiled, &links, false);
         assert!(summaries[0].direct_callable);
@@ -1581,7 +1581,7 @@ mod tests {
             0x3863_0001,
             0x4e80_0020,
         ]);
-        let function = &ir[ir.find("define i32 @alchemii_play_f1(").unwrap()..];
+        let function = &ir[ir.find("define i32 @rewiind_play_f1(").unwrap()..];
         let function = &function[..function.find("\n}\n").unwrap()];
         for clean in ["%r4", "%r5"] {
             assert!(
@@ -1659,9 +1659,9 @@ mod tests {
             ],
             vec![Links::default()],
         ];
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         let play = llvm::PlayConfig {
-            play_lay: alchemii_runtime::region_abi::play_layout(),
+            play_lay: rewiind_runtime::region_abi::play_layout(),
         };
         let summaries = summary::analyze(&compiled, &links, false);
         assert!(summaries[0].direct_callable && summaries[1].is_leaf);
@@ -1695,20 +1695,20 @@ mod tests {
             )
         };
         let calling = shard(0);
-        assert!(calling.contains("define available_externally i32 @alchemii_play_f2("));
-        assert!(!calling.contains("declare i32 @alchemii_play_f2("));
-        assert!(calling.contains("call i32 @alchemii_play_f2("));
+        assert!(calling.contains("define available_externally i32 @rewiind_play_f2("));
+        assert!(!calling.contains("declare i32 @rewiind_play_f2("));
+        assert!(calling.contains("call i32 @rewiind_play_f2("));
         let owning = shard(1);
         let definition = owning
             .lines()
-            .find(|line| line.starts_with("define i32 @alchemii_play_f2("))
+            .find(|line| line.starts_with("define i32 @rewiind_play_f2("))
             .expect("the leaf's shard defines it");
         assert!(definition.ends_with(" #2 {"), "{definition}");
         assert!(
-            owning.contains("alchemii_shard1::f2"),
+            owning.contains("rewiind_shard1::f2"),
             "the trampoline stays in its shard"
         );
-        assert!(!calling.contains("alchemii_shard0::f2"));
+        assert!(!calling.contains("rewiind_shard0::f2"));
     }
 
     /// A caller (`addi r3,r3,1; bl leaf` | `addi r3,r3,2; blr`) and its leaf
@@ -1747,9 +1747,9 @@ mod tests {
             ],
             vec![Links::default()],
         ];
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         let play = Some(llvm::PlayConfig {
-            play_lay: alchemii_runtime::region_abi::play_layout(),
+            play_lay: rewiind_runtime::region_abi::play_layout(),
         });
         let summaries = summary::analyze(&compiled, &links, false);
         assert!(summaries[0].direct_callable && summaries[1].is_leaf);
@@ -1835,7 +1835,7 @@ mod tests {
     fn play_v2_branches_out_store_the_interval_origin_only_backward() {
         const ADDI: u32 = 0x3863_0001; // addi r3, r3, 1
         let accesses = |ir: &str| {
-            let offset = alchemii_runtime::region_abi::play_layout().reset_cd;
+            let offset = rewiind_runtime::region_abi::play_layout().reset_cd;
             let slots: Vec<&str> = ir
                 .lines()
                 .filter(|line| line.ends_with(&format!(" ptr %m, i64 {offset}")))
@@ -1925,9 +1925,9 @@ mod tests {
         };
         let compiled = [&region];
         let links = vec![vec![Links::default()]];
-        let layout = alchemii_runtime::region_abi::layout();
+        let layout = rewiind_runtime::region_abi::layout();
         let play = Some(llvm::PlayConfig {
-            play_lay: alchemii_runtime::region_abi::play_layout(),
+            play_lay: rewiind_runtime::region_abi::play_layout(),
         });
         let summaries = summary::analyze(&compiled, &links, false);
         assert!(summaries[0].direct_callable);

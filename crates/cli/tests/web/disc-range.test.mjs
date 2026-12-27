@@ -60,7 +60,7 @@ test("a server that never answers ends the read with a clear message", async () 
     const { requests, error } = await read("silent");
     assert(performance.now() - began < 3 * patience.totalMs);
     assert(requests > 2, `${requests} requests`);
-    assert.match(error, new RegExp(`^The disc did not answer in ${requests} tries over \\d+ seconds .*alchemii serve is running\\.$`));
+    assert.match(error, new RegExp(`^The disc did not answer in ${requests} tries over \\d+ seconds .*rewiind serve is running\\.$`));
 });
 
 test("a refusal or a wrong answer ends the read at once", async () => {

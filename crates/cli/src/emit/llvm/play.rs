@@ -14,8 +14,8 @@
 //!   and block base-pointer range hoisting for scalar, float, and paired-single runs.
 
 use super::*;
-use alchemii_runtime::guest_ram::{PATTERN, VIEW_GAP};
-use alchemii_runtime::region_abi::{self, PlayLayout};
+use rewiind_runtime::guest_ram::{PATTERN, VIEW_GAP};
+use rewiind_runtime::region_abi::{self, PlayLayout};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3098,7 +3098,7 @@ mod tests {
     }
 
     fn float(word: u32) -> Float {
-        match alchemii_ppc::lower(word) {
+        match rewiind_ppc::lower(word) {
             Op::Float(op) => op,
             other => panic!("{word:#010x} lowers to {other:?}"),
         }
@@ -3113,7 +3113,7 @@ mod tests {
                 .iter()
                 .map(|&word| Instruction {
                     word,
-                    op: alchemii_ppc::lower(word),
+                    op: rewiind_ppc::lower(word),
                 })
                 .collect(),
             fast: true,

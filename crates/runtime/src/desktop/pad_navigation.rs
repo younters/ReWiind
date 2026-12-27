@@ -1,4 +1,4 @@
-//! Gamepad navigation for the shell's menus: the shared `alchemii_gui::pads` navigation, fed
+//! Gamepad navigation for the shell's menus: the shared `rewiind_gui::pads` navigation, fed
 //! this shell's controller samples.
 
 use super::host::Navigate as PadStep;
@@ -7,10 +7,10 @@ use super::pads::PadSample;
 use std::time::Duration;
 use std::time::Instant;
 
-/// The shared menu navigation (`alchemii_gui::pads`), fed this shell's controller samples.
+/// The shared menu navigation (`rewiind_gui::pads`), fed this shell's controller samples.
 #[derive(Default)]
 pub(super) struct PadNavigation {
-    shared: alchemii_gui::pads::PadNavigation,
+    shared: rewiind_gui::pads::PadNavigation,
     epoch: Option<Instant>,
 }
 
@@ -30,8 +30,8 @@ impl PadNavigation {
 }
 
 /// The shared step as the link's.
-pub(super) fn navigate(step: alchemii_gui::pads::Navigate) -> PadStep {
-    use alchemii_gui::pads::Navigate as Shared;
+pub(super) fn navigate(step: rewiind_gui::pads::Navigate) -> PadStep {
+    use rewiind_gui::pads::Navigate as Shared;
     match step {
         Shared::Left => PadStep::Left,
         Shared::Right => PadStep::Right,

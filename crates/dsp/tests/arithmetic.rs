@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use alchemii_dsp::{Core, Event};
+use rewiind_dsp::{Core, Event};
 
 fn arithmetic(word: u16) -> Core {
     let mut core = program(&[word]);

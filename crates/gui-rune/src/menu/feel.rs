@@ -10,7 +10,7 @@ use crate::settings::Offered;
 use crate::settings::tests::{Files, metal_like, open_with};
 use crate::theme::{self, Accent, Appearance};
 use crate::tokens::motion;
-use alchemii_gui::controls::Controls;
+use rewiind_gui::controls::Controls;
 use rune::{GesturePhase, Key, KeyEvent, Runtime, WheelEvent};
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +18,7 @@ fn menu(games: usize) -> (Arc<Mutex<Files>>, Runtime<State>) {
     let (files, mut rt) = open_with(metal_like(), Offered::DESKTOP, games);
     files.lock().unwrap().dsu = vec![DsuServerConfig::default()];
     files.lock().unwrap().controls = Some(Controls::default());
-    files.lock().unwrap().records = std::env::var_os("ALCHEMII_DESIGN_RECORD").map(|_| Ok(()));
+    files.lock().unwrap().records = std::env::var_os("REWIIND_DESIGN_RECORD").map(|_| Ok(()));
     press(&mut rt, Key::Escape);
     crate::design::settle(&mut rt);
     (files, rt)
@@ -32,14 +32,14 @@ fn press<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.frame(1. / 60.);
 }
 
-/// Every screen at every window shape: `ALCHEMII_DESIGN=<dir> ALCHEMII_SHAPE=<name>`.
+/// Every screen at every window shape: `REWIIND_DESIGN=<dir> REWIIND_SHAPE=<name>`.
 #[test]
 #[ignore]
 fn design_shapes() {
     let Some(dir) = crate::design::dir() else {
         return;
     };
-    let only = std::env::var("ALCHEMII_SHAPE").ok();
+    let only = std::env::var("REWIIND_SHAPE").ok();
     for (name, w, h) in SHAPES {
         if only.as_deref().is_some_and(|only| only != name) {
             continue;
@@ -78,7 +78,7 @@ fn design_shapes() {
     }
 }
 
-/// A film of the moving parts and the hand, for `ALCHEMII_DESIGN=<dir>`.
+/// A film of the moving parts and the hand, for `REWIIND_DESIGN=<dir>`.
 #[test]
 #[ignore]
 fn design_feel() {

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 const [site, directory, mode] = process.argv.slice(2);
 const { instantiate } = await import(pathToFileURL(resolve(site, "machine.mjs")));
-const module = await WebAssembly.compile(readFileSync(resolve(site, "alchemii-game.wasm")));
+const module = await WebAssembly.compile(readFileSync(resolve(site, "rewiind-game.wasm")));
 const files = [];
 const source = {
     open(name) {

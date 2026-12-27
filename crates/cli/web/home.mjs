@@ -23,14 +23,14 @@ function stored(key) {
     try { return localStorage.getItem(key); } catch { return null; }
 }
 function activity(title) {
-    const value = Number(stored("alchemii-played:" + title.key));
+    const value = Number(stored("rewiind-played:" + title.key));
     return Number.isFinite(value) ? value : 0;
 }
 function banner(title) {
-    try { return JSON.parse(stored("alchemii-banner:" + title.key)) ?? {}; } catch { return {}; }
+    try { return JSON.parse(stored("rewiind-banner:" + title.key)) ?? {}; } catch { return {}; }
 }
 function name(title) {
-    return title.banner.name || stored("alchemii-disc-name:" + title.key) || title.code;
+    return title.banner.name || stored("rewiind-disc-name:" + title.key) || title.code;
 }
 
 async function homeDisplayCapabilities(titles) {
@@ -53,8 +53,8 @@ async function homeDisplayCapabilities(titles) {
     }
 }
 
-const overlayKey = "alchemii-overlay";
-const soundKey = "alchemii-sound";
+const overlayKey = "rewiind-overlay";
+const soundKey = "rewiind-sound";
 function json(key) {
     try {
         const value = JSON.parse(stored(key) ?? "null");
@@ -68,9 +68,9 @@ function keep(key, value) {
 }
 
 // Site-wide storage for Options → Data management: every title's OPFS record (the machine
-// worker's two slots, copied as they are) and the site's `alchemii-*` preferences in one file.
+// worker's two slots, copied as they are) and the site's `rewiind-*` preferences in one file.
 // Added discs stay out (they are large and kept apart), and so does their list.
-const STORAGE_FORMAT = "alchemii-site-storage";
+const STORAGE_FORMAT = "rewiind-site-storage";
 const toBase64 = bytes => {
     let text = "";
     for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -81,7 +81,7 @@ async function exportSite() {
     const root = await navigator.storage.getDirectory();
     const scopes = {};
     for await (const [name, handle] of root.entries()) {
-        if (handle.kind !== "directory" || name === "alchemii-games") continue;
+        if (handle.kind !== "directory" || name === "rewiind-games") continue;
         const files = {};
         for (const slot of ["storage-a", "storage-b"]) {
             try {
@@ -94,12 +94,12 @@ async function exportSite() {
     const local = {};
     for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key?.startsWith("alchemii-") && key !== "alchemii-added") local[key] = localStorage.getItem(key);
+        if (key?.startsWith("rewiind-") && key !== "rewiind-added") local[key] = localStorage.getItem(key);
     }
     const url = URL.createObjectURL(new Blob([JSON.stringify({ format: STORAGE_FORMAT, version: 1, scopes, local })]));
     const link = document.createElement("a");
     link.href = url;
-    link.download = "alchemii-site.alchemii-storage.json";
+    link.download = "rewiind-site.rewiind-storage.json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
     return Object.keys(scopes).length;
@@ -107,11 +107,11 @@ async function exportSite() {
 async function importSite(file) {
     const archive = JSON.parse(await file.text());
     if (archive?.format !== STORAGE_FORMAT || archive.version !== 1 || typeof archive.scopes !== "object") {
-        throw new Error("This isn't a Alchemii site storage file.");
+        throw new Error("This isn't a ReWiind site storage file.");
     }
     const root = await navigator.storage.getDirectory();
     for (const [name, files] of Object.entries(archive.scopes)) {
-        if (!/^[\w.-]+$/.test(name) || name === "alchemii-games") continue;
+        if (!/^[\w.-]+$/.test(name) || name === "rewiind-games") continue;
         const dir = await root.getDirectoryHandle(name, { create: true });
         for (const slot of ["storage-a", "storage-b"]) {
             const handle = await dir.getFileHandle(slot, { create: true });
@@ -121,14 +121,14 @@ async function importSite(file) {
         }
     }
     for (const [key, value] of Object.entries(archive.local ?? {})) {
-        if (key.startsWith("alchemii-") && key !== "alchemii-added" && typeof value === "string") keep(key, value);
+        if (key.startsWith("rewiind-") && key !== "rewiind-added" && typeof value === "string") keep(key, value);
     }
     return Object.keys(archive.scopes).length;
 }
 
 /**
  * The Rune home (docs/rune-gui-rust.md, slice 6): the shell bundle draws the home menu full
- * window and calls `globalThis.alchemiiShell` for everything it shows or changes. Returns false
+ * window and calls `globalThis.rewiindShell` for everything it shows or changes. Returns false
  * when the site has no bundle or the browser no WebGPU; the page then shows its list.
  */
 async function startRune(titles, pending) {
@@ -189,14 +189,14 @@ async function startRune(titles, pending) {
                 key: title.key, name: name(title), banner,
                 detail: [title.platform, title.code, kept.has(title.key) ? "disc kept in this browser" : ""].filter(Boolean).join(" · "),
                 lastPlayed: played ? Math.floor(played / 1000) : undefined,
-                playSeconds: Number(stored("alchemii-play-seconds:" + title.key)) || 0,
+                playSeconds: Number(stored("rewiind-play-seconds:" + title.key)) || 0,
                 keptPlace: places.has(title.key),
             };
         });
         for (const entry of added.filter(entry => !entry.key)) {
             list.push({
                 key: "added:" + entry.id, name: entry.name, detail: [entry.code, entry.file].filter(Boolean).join(" · "),
-                unavailable: "Not built for this site. Build it with alchemii build <disc> --target web --site <dir>.",
+                unavailable: "Not built for this site. Build it with rewiind build <disc> --target web --site <dir>.",
             });
         }
         return list.sort((a, b) => (b.lastPlayed ?? 0) - (a.lastPlayed ?? 0) || a.name.localeCompare(b.name));
@@ -333,7 +333,7 @@ async function startRune(titles, pending) {
     };
     window.addEventListener("message", async event => {
         const data = event.data;
-        if (event.origin !== location.origin || !data?.alchemii || !game || event.source !== game.frame?.contentWindow) return;
+        if (event.origin !== location.origin || !data?.rewiind || !game || event.source !== game.frame?.contentWindow) return;
         if (data.type === "failed" || data.type === "needs-disc") console.warn(`Title page: ${data.type} ${data.message ?? ""}`);
         switch (data.type) {
             case "playing":
@@ -371,7 +371,7 @@ async function startRune(titles, pending) {
         }
     });
     let learned = {};
-    try { learned = JSON.parse(stored("alchemii-pad-mappings") ?? "{}") ?? {}; } catch { /* standard pads only */ }
+    try { learned = JSON.parse(stored("rewiind-pad-mappings") ?? "{}") ?? {}; } catch { /* standard pads only */ }
     // Gamepad mapping learning (Options → Controls), as on a title page; the menu ignores the
     // pads meanwhile.
     let learning, learnMessage = "";
@@ -387,7 +387,7 @@ async function startRune(titles, pending) {
         learning.learner.sample(pad);
         if (learning.learner.done) {
             learned[learning.id] = learning.learner.map;
-            keep("alchemii-pad-mappings", JSON.stringify(learned));
+            keep("rewiind-pad-mappings", JSON.stringify(learned));
             learnMessage = `Learned ${Object.keys(learning.learner.map).length} inputs for ${learning.id}.`;
             learning = undefined;
             return;
@@ -412,7 +412,7 @@ async function startRune(titles, pending) {
     };
     let persisted = false;
     navigator.storage?.persisted?.().then(value => { persisted = value; }).catch(() => {});
-    globalThis.alchemiiShell = {
+    globalThis.rewiindShell = {
         tiles,
         // The menu's controllers, mapped by the shell as on the desktop; none while a title
         // plays (it has them).
@@ -450,7 +450,7 @@ async function startRune(titles, pending) {
             } else if (action === "forget") {
                 if (!pad) throw new Error("No controller in that slot.");
                 delete learned[pad.id];
-                keep("alchemii-pad-mappings", JSON.stringify(learned));
+                keep("rewiind-pad-mappings", JSON.stringify(learned));
             } else {
                 throw new Error("Unknown learning action.");
             }
@@ -495,12 +495,12 @@ async function startRune(titles, pending) {
                 capabilities: capability ? { maxTextureSize: capability.maxTextureSize, samples: capability.samples } : null,
                 sound: json(soundKey) ?? { volume: 1, mute: false },
                 overlay: json(overlayKey) ?? {},
-                dsu: json("alchemii-dsu") ?? {},
+                dsu: json("rewiind-dsu") ?? {},
             };
         },
         // Controls (the configuration file's controller keys), read by every title page.
-        controls: () => json("alchemii-controls") ?? {},
-        saveControls(config) { keep("alchemii-controls", JSON.stringify(config)); },
+        controls: () => json("rewiind-controls") ?? {},
+        saveControls(config) { keep("rewiind-controls", JSON.stringify(config)); },
         // What the Controllers screen can pick for each port (spec 06d): gamepads by index,
         // the keyboard, phone remotes and WebHID Remotes; the browser serves no DSU itself.
         sources: () => ({
@@ -512,10 +512,10 @@ async function startRune(titles, pending) {
         // The DSU relay's server (dsu-host.mjs's preferences); the next title connects to it.
         saveDsu(server) {
             if (!server) {
-                localStorage.removeItem("alchemii-dsu");
+                localStorage.removeItem("rewiind-dsu");
                 return;
             }
-            keep("alchemii-dsu", JSON.stringify(server));
+            keep("rewiind-dsu", JSON.stringify(server));
         },
         saveDisplay(edits) {
             const changes = Object.fromEntries(Object.entries(edits).map(([key, value]) => [key, value ?? undefined]));
@@ -587,7 +587,7 @@ async function main() {
         }
         const title = titles.find(title => title.key === tile?.dataset.key);
         const played = title && activity(title);
-        const saves = title && stored("alchemii-save-size:" + title.key);
+        const saves = title && stored("rewiind-save-size:" + title.key);
         details.textContent = title ? [
             title.banner.full_name, title.banner.maker, title.banner.description,
             title.code, title.platform, played ? "Last played " + new Date(played).toLocaleString() : "Never played",

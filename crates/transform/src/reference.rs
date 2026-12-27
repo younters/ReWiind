@@ -3,7 +3,7 @@
 
 #![allow(dead_code, clippy::all)]
 
-use alchemii_gx::{Primitive, State, Vertex};
+use rewiind_gx::{Primitive, State, Vertex};
 
 /// A projected vertex and its interpolants.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

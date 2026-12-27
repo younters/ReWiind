@@ -6,7 +6,7 @@
 use crate::home_screen::Shell;
 use crate::menu::control;
 use crate::tokens::{self as ui, label};
-use alchemii_gui::calibration::{CalibrationAction, CalibrationScreen, CalibrationStage};
+use rewiind_gui::calibration::{CalibrationAction, CalibrationScreen, CalibrationStage};
 use rune::{Color as C, El, Pixels, el};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -16,7 +16,7 @@ const NUDGE: f64 = 0.02;
 
 /// The mark picture as Rune pixels, kept while the session shows the same picture.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type MarkPixels = Option<(Arc<alchemii_gui::calibration::MarkPicture>, Pixels)>;
+pub(crate) type MarkPixels = Option<(Arc<rewiind_gui::calibration::MarkPicture>, Pixels)>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn mark_pixels(current: &mut MarkPixels, screen: Option<&CalibrationScreen>) {

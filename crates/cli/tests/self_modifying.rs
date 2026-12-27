@@ -70,7 +70,7 @@ fn generated_block_exits_on_icbi_and_direct_call_rechecks_the_target() {
     let disc = root.path().join("disc.iso");
     fs::write(&disc, bytes).unwrap();
     let out = root.path().join("out");
-    let build = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let build = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
@@ -84,7 +84,7 @@ fn generated_block_exits_on_icbi_and_direct_call_rechecks_the_target() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let run = Command::new(out.join("alchemii-game"))
+    let run = Command::new(out.join("rewiind-game"))
         .arg(&disc)
         .arg("--guest-result")
         .output()

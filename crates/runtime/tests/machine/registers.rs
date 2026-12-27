@@ -321,7 +321,7 @@ fn cache_ordering_tlb_and_rfi_privilege_and_effects() {
 #[test]
 fn runtime_refuses_an_incompatible_generated_table() {
     static OLD: RuntimeTable = RuntimeTable {
-        version: alchemii_runtime::INTERFACE_VERSION - 1,
+        version: rewiind_runtime::INTERFACE_VERSION - 1,
         regions: &[],
     };
     let error = machine().install(&OLD).unwrap_err();

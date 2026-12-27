@@ -14,7 +14,7 @@ use crate::main_screen::{self, Choice, Choices, Home, MainScreen, Place, Titled}
 use crate::overlay::{self, Meter, Overlay};
 use crate::panels::{self, Action, Content, Kind, Panel};
 use crate::settings::{self, Host, Settings, Store as _};
-use alchemii_runtime::desktop::host::{
+use rewiind_runtime::desktop::host::{
     CalibrationAction, CalibrationState, DsuCalibration, HostCommand, HostEvent, HostLink,
     Navigate, WindowHost,
 };
@@ -29,16 +29,16 @@ pub struct GameHost;
 
 impl WindowHost for GameHost {
     fn run(&self, link: Arc<HostLink>) -> Result<(), String> {
-        let overlay = match alchemii_runtime::desktop::user_setting(overlay::SETTING) {
+        let overlay = match rewiind_runtime::desktop::user_setting(overlay::SETTING) {
             Ok(value) => Overlay::from_value(value.as_ref()),
             Err(error) => {
                 eprintln!("overlay preferences: {error}");
                 Overlay::default()
             }
         };
-        // `ALCHEMII_RUNE_OVERLAY=on|off` shows or hides the overlay for timing runs without
+        // `REWIIND_RUNE_OVERLAY=on|off` shows or hides the overlay for timing runs without
         // touching the settings file (nothing is saved then).
-        let forced = std::env::var("ALCHEMII_RUNE_OVERLAY").ok();
+        let forced = std::env::var("REWIIND_RUNE_OVERLAY").ok();
         let (overlay, save) = match forced.as_deref() {
             Some(on @ ("on" | "off")) => (
                 Overlay {
@@ -72,7 +72,7 @@ impl WindowHost for GameHost {
 
 fn save_overlay(overlay: &Overlay) {
     if let Err(error) =
-        alchemii_runtime::desktop::save_user_setting(overlay::SETTING, overlay.to_value())
+        rewiind_runtime::desktop::save_user_setting(overlay::SETTING, overlay.to_value())
     {
         eprintln!("overlay preferences: {error}");
     }
@@ -127,7 +127,7 @@ fn build_app(
         notice: crate::notice::Notice::from_env(),
         recording: None,
         art: None,
-        stats: std::env::var_os("ALCHEMII_RUNE_STATS").map(|_| std::time::Instant::now()),
+        stats: std::env::var_os("REWIIND_RUNE_STATS").map(|_| std::time::Instant::now()),
         handle: Arc::new(Mutex::new(None)),
         window: Arc::new(Mutex::new(None)),
         geometry: None,
@@ -148,19 +148,19 @@ fn build_app(
         returning: false,
         covered: None,
         published: None,
-        menu_after: std::env::var("ALCHEMII_RUNE_WII_MENU_AFTER")
+        menu_after: std::env::var("REWIIND_RUNE_WII_MENU_AFTER")
             .ok()
             .and_then(|seconds| seconds.parse::<f64>().ok())
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
             .and_then(|after| std::time::Instant::now().checked_add(after)),
-        home_after: std::env::var("ALCHEMII_RUNE_HOME_AFTER")
+        home_after: std::env::var("REWIIND_RUNE_HOME_AFTER")
             .unwrap_or_default()
             .split(',')
             .filter_map(|seconds| seconds.trim().parse().ok())
             .map(|seconds| std::time::Instant::now() + Duration::from_secs_f64(seconds))
             .rev()
             .collect(),
-        presses: main_screen::presses("ALCHEMII_RUNE_PRESS"),
+        presses: main_screen::presses("REWIIND_RUNE_PRESS"),
     };
     let handle = state.handle.clone();
     let window_slot = state.window.clone();
@@ -238,11 +238,11 @@ fn build_app(
 pub(crate) struct Game {
     #[cfg(target_os = "macos")]
     hand: crate::pointer::Hand,
-    /// `ALCHEMII_RUNE_HOME_AFTER=<seconds>[,<seconds>…]`: press HOME at those times (it opens,
+    /// `REWIIND_RUNE_HOME_AFTER=<seconds>[,<seconds>…]`: press HOME at those times (it opens,
     /// then closes the HOME screen) for unattended overlay checks; no input is synthesised.
     /// Latest first.
     home_after: Vec<std::time::Instant>,
-    /// `ALCHEMII_RUNE_PRESS=<seconds>=<key>[,…]`: press HOME's control with that key at those
+    /// `REWIIND_RUNE_PRESS=<seconds>=<key>[,…]`: press HOME's control with that key at those
     /// times, as a controller's A does. Latest first.
     presses: Vec<(std::time::Instant, String)>,
     pub link: Arc<HostLink>,
@@ -272,7 +272,7 @@ pub(crate) struct Game {
     /// Seconds of play recorded, as the session last published them.
     recording: Option<u64>,
     art: Option<(ImageCache, Art)>,
-    /// `ALCHEMII_RUNE_STATS`: when the surface's draw counts were last logged.
+    /// `REWIIND_RUNE_STATS`: when the surface's draw counts were last logged.
     stats: Option<std::time::Instant>,
     /// Taken once to bring the window to the front: a game started from a menu or a terminal
     /// is what the player looks at, and Rune doesn't draw a window hidden behind others.
@@ -362,7 +362,7 @@ impl Game {
     /// Tells the menu to come back, once. It need not wait for the game to be written away.
     fn publish_return(&mut self) {
         // The system ends this game, and nothing comes after it.
-        if self.published.is_some() || alchemii_runtime::desktop::ending::requested() {
+        if self.published.is_some() || rewiind_runtime::desktop::ending::requested() {
             return;
         }
         let Some(handoff) = &self.handoff else { return };
@@ -372,7 +372,7 @@ impl Game {
             || self
                 .link
                 .leaving()
-                .is_some_and(|title| title != alchemii_runtime::desktop::HOME_TITLE);
+                .is_some_and(|title| title != rewiind_runtime::desktop::HOME_TITLE);
         handoff::log("game returning", frame);
         if let Err(error) = handoff.return_to_menu(frame, switching) {
             eprintln!("return to Wii Menu: {error}");
@@ -468,7 +468,7 @@ impl Titled for Game {
                 main_screen::focus_on(self, false);
             }
             // Leaving the Wii Menu is the choice; a game goes on.
-            (Choice::Home(MainScreen::Alchemii), Some(Place::WiiMenu)) => {
+            (Choice::Home(MainScreen::ReWiind), Some(Place::WiiMenu)) => {
                 self.title_open = false;
                 self.return_to_menu();
             }
@@ -509,7 +509,7 @@ impl Shell for Game {
 
     fn return_to_menu(&mut self) {
         if self.main_screen() {
-            self.choose_main(MainScreen::Alchemii);
+            self.choose_main(MainScreen::ReWiind);
         }
         self.end();
     }
@@ -684,9 +684,9 @@ impl Shell for Game {
         // The name the menu knows, else the window's title without the app, which has the ID.
         static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let title = self.link.title();
-        NAME.get_or_init(|| std::env::var(alchemii_runtime::desktop::NAME_ENV).ok())
+        NAME.get_or_init(|| std::env::var(rewiind_runtime::desktop::NAME_ENV).ok())
             .as_deref()
-            .unwrap_or_else(|| title.strip_prefix("Alchemii · ").unwrap_or(title))
+            .unwrap_or_else(|| title.strip_prefix("ReWiind · ").unwrap_or(title))
     }
 
     fn store(&mut self) -> (Option<&mut HomeScreen>, &mut dyn settings::Store) {
@@ -802,7 +802,7 @@ impl Game {
     }
 
     /// Opens or closes the HOME screen and pauses or resumes the session. The only sender of
-    /// `Pause`; with `ALCHEMII_RUNE_STATS` each call logs its caller.
+    /// `Pause`; with `REWIIND_RUNE_STATS` each call logs its caller.
     #[track_caller]
     pub(crate) fn toggle_home(&mut self) {
         let open = self.home.is_none();
@@ -1477,7 +1477,7 @@ pub(crate) mod tests {
 
     /// The Wii Menu's window as the main screen, with a picture, and where it leaves its messages.
     fn main_window(name: &str) -> (Arc<HostLink>, Runtime<Game>, Handoff) {
-        let dir = std::env::temp_dir().join(format!("alchemii-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rewiind-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (link, mut rt) = window();
         rt.state.place = Some(Place::WiiMenu);
@@ -1488,16 +1488,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_wii_menus_title_bar_leads_back_to_alchemii() {
+    fn the_wii_menus_title_bar_leads_back_to_rewiind() {
         let (link, mut rt, handoff) = main_window("selector");
         // It is this one already.
         click(&mut rt, "title-menu");
         click(&mut rt, "title-home-wii");
         assert_eq!(link.take_commands(), []);
         click(&mut rt, "title-menu");
-        click(&mut rt, "title-home-alchemii");
+        click(&mut rt, "title-home-rewiind");
         assert_eq!(link.take_commands(), [HostCommand::Menu]);
-        assert_eq!(handoff.main_chosen(), Some(MainScreen::Alchemii));
+        assert_eq!(handoff.main_chosen(), Some(MainScreen::ReWiind));
         handoff.clear().unwrap();
         assert_eq!(handoff.main_chosen(), None);
         std::fs::remove_dir_all(handoff.directory()).unwrap();
@@ -1507,7 +1507,7 @@ pub(crate) mod tests {
     #[test]
     fn a_checks_presses_choose_in_the_title_bar_without_home() {
         let (link, mut rt, handoff) = main_window("selector-press");
-        let keys = ["title-home-alchemii", "title-menu", "title-home-alchemii"];
+        let keys = ["title-home-rewiind", "title-menu", "title-home-rewiind"];
         let now = std::time::Instant::now();
         rt.state.presses = keys.iter().rev().map(|key| (now, (*key).into())).collect();
         rt.frame(1. / 60.);
@@ -1517,7 +1517,7 @@ pub(crate) mod tests {
         assert_eq!(link.take_commands(), []);
         rt.frame(1. / 60.);
         assert_eq!(link.take_commands(), [HostCommand::Menu]);
-        assert_eq!(handoff.main_chosen(), Some(MainScreen::Alchemii));
+        assert_eq!(handoff.main_chosen(), Some(MainScreen::ReWiind));
         // The window is covered now, and still has one title bar.
         rt.frame(1. / 60.);
         assert_eq!(rt.duplicate_keys(), []);
@@ -1547,7 +1547,7 @@ pub(crate) mod tests {
         assert_eq!(handoff.disc_chosen(), Some(9));
         // The main screen stays the Wii Menu, and the window covered.
         assert_eq!(handoff.main_chosen(), None);
-        link.leave(alchemii_runtime::desktop::HOME_TITLE);
+        link.leave(rewiind_runtime::desktop::HOME_TITLE);
         rt.state.publish_return();
         assert!(handoff.switching());
         std::fs::remove_dir_all(handoff.directory()).unwrap();
@@ -1556,10 +1556,10 @@ pub(crate) mod tests {
     /// A controller, a Remote and the keyboard reach it through HOME, which never asks: the Wii
     /// Menu has no place to lose.
     #[test]
-    fn home_over_the_wii_menu_leads_back_to_alchemii() {
+    fn home_over_the_wii_menu_leads_back_to_rewiind() {
         let (link, mut rt, handoff) = main_window("selector-home");
         press(&mut rt, Key::Escape);
-        assert!(text_under(&rt, "home-menu").contains("Alchemii"));
+        assert!(text_under(&rt, "home-menu").contains("ReWiind"));
         rt.state.focus.show("home-menu");
         press(&mut rt, Key::Up);
         if rt.state.focus.focused().as_deref() == Some("home-close") {
@@ -1574,7 +1574,7 @@ pub(crate) mod tests {
         link.take_commands();
         click(&mut rt, "home-menu");
         assert_eq!(link.take_commands(), [HostCommand::Menu]);
-        assert_eq!(handoff.main_chosen(), Some(MainScreen::Alchemii));
+        assert_eq!(handoff.main_chosen(), Some(MainScreen::ReWiind));
         std::fs::remove_dir_all(handoff.directory()).unwrap();
     }
 
@@ -1585,8 +1585,8 @@ pub(crate) mod tests {
         rt.state.place = Some(Place::Game(MainScreen::WiiMenu));
         rt.invalidate();
         click(&mut rt, "title-menu");
-        click(&mut rt, "title-home-alchemii");
-        assert_eq!(handoff.main_chosen(), Some(MainScreen::Alchemii));
+        click(&mut rt, "title-home-rewiind");
+        assert_eq!(handoff.main_chosen(), Some(MainScreen::ReWiind));
         click(&mut rt, "title-home-wii");
         assert_eq!(handoff.main_chosen(), Some(MainScreen::WiiMenu));
         assert_eq!(link.take_commands(), []);
@@ -1665,7 +1665,7 @@ pub(crate) mod tests {
 
     #[test]
     fn usb_home_owns_each_frame_while_discovery_runs_and_after_it_pauses() {
-        use alchemii_runtime::desktop::host::{Abilities, FrameSink};
+        use rewiind_runtime::desktop::host::{Abilities, FrameSink};
 
         let (link, mut rt) = window();
         link.set_abilities(Abilities {
@@ -1754,7 +1754,7 @@ pub(crate) mod tests {
         assert!(home_open(&rt));
         press(&mut rt, Key::Escape);
         link.take_commands();
-        link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+        link.set_abilities(rewiind_runtime::desktop::host::Abilities {
             usb_sync: true,
             save_states: false,
         });
@@ -1899,7 +1899,7 @@ pub(crate) mod tests {
     #[test]
     fn saving_over_a_slot_asks_and_back_keeps_it() {
         let (link, mut rt) = window();
-        link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+        link.set_abilities(rewiind_runtime::desktop::host::Abilities {
             save_states: true,
             usb_sync: false,
         });
@@ -1948,7 +1948,7 @@ pub(crate) mod tests {
         press(&mut rt, Key::Escape);
         assert!(rt.find("home-fresh").is_none());
         press(&mut rt, Key::Escape);
-        link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+        link.set_abilities(rewiind_runtime::desktop::host::Abilities {
             save_states: true,
             usb_sync: false,
         });
@@ -2023,7 +2023,7 @@ pub(crate) mod tests {
         click(&mut rt, "setting-display_fit-next");
         click(&mut rt, "settings-save");
         let user =
-            || alchemii_runtime::desktop::read_settings_file(&dir.join("settings.json")).unwrap();
+            || rewiind_runtime::desktop::read_settings_file(&dir.join("settings.json")).unwrap();
         assert_eq!(
             user()["display_overrides"][0]["display"]["display_fit"],
             "whole"
@@ -2118,7 +2118,7 @@ pub(crate) mod tests {
         let (app, _) = app(link.clone(), overlay, None);
         let mut rt = app.headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
         rt.frame(0.0);
-        if std::env::var_os("ALCHEMII_MOTION").is_some() {
+        if std::env::var_os("REWIIND_MOTION").is_some() {
             crate::design::settle(&mut rt);
             press(&mut rt, Key::Escape);
             crate::design::sequence(&mut rt, &dir, "home-in");
@@ -2126,7 +2126,7 @@ pub(crate) mod tests {
             crate::design::sequence(&mut rt, &dir, "home-out");
             return;
         }
-        link.set_motion(alchemii_runtime::desktop::host::MotionSettings {
+        link.set_motion(rewiind_runtime::desktop::host::MotionSettings {
             extensions: [Some(false); 4],
             strength: 10,
         });
@@ -2219,7 +2219,7 @@ pub(crate) mod tests {
     #[test]
     fn save_slots_show_their_time_and_load_only_what_is_saved() {
         let (link, mut rt) = window();
-        link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+        link.set_abilities(rewiind_runtime::desktop::host::Abilities {
             save_states: true,
             usb_sync: false,
         });
@@ -2248,7 +2248,7 @@ pub(crate) mod tests {
         assert_eq!(saved(&dir)["volume"], json!(0.85));
         assert_ne!(saved(&dir)["mute"], true);
         click(&mut rt, "quick-size-next");
-        let user = alchemii_runtime::desktop::read_settings_file(&dir.join("settings.json"));
+        let user = rewiind_runtime::desktop::read_settings_file(&dir.join("settings.json"));
         assert_eq!(
             user.unwrap()["display_overrides"][0]["display"]["display_fit"],
             "whole"
@@ -2278,7 +2278,7 @@ pub(crate) mod tests {
     }
 
     /// Design captures of the HOME menu over a made-up game, in light and dark (see
-    /// `design.rs`); `ALCHEMII_SHAPE` picks one shape.
+    /// `design.rs`); `REWIIND_SHAPE` picks one shape.
     #[test]
     #[ignore]
     fn design_home_menu() {
@@ -2286,7 +2286,7 @@ pub(crate) mod tests {
         let Some(dir) = crate::design::dir() else {
             return;
         };
-        let only = std::env::var("ALCHEMII_SHAPE").ok();
+        let only = std::env::var("REWIIND_SHAPE").ok();
         for (shape, w, h) in crate::design::SHAPES {
             if only.as_deref().is_some_and(|only| only != shape) {
                 continue;
@@ -2294,7 +2294,7 @@ pub(crate) mod tests {
             let (link, mut rt, scratch) =
                 controllers_window(&format!("menu-{shape}"), serde_json::json!({}));
             link.set_picture_size([608, 456]);
-            link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+            link.set_abilities(rewiind_runtime::desktop::host::Abilities {
                 save_states: true,
                 usb_sync: false,
             });
@@ -2302,7 +2302,7 @@ pub(crate) mod tests {
             let mut status = link.controllers().unwrap();
             status.real_remotes[0] = true;
             for name in ["Xbox Wireless Controller", "Pro Controller"] {
-                status.gamepads.push(Some(alchemii_gui::ports::Gamepad {
+                status.gamepads.push(Some(rewiind_gui::ports::Gamepad {
                     name: name.into(),
                     guid: name.into(),
                     motion: false,
@@ -2351,7 +2351,7 @@ pub(crate) mod tests {
 
     /// Every screen over a game (see `screens.rs`).
     pub(crate) fn tour(visit: &mut impl crate::screens::Visit) {
-        use alchemii_gui::calibration::{CalibrationScreen, CalibrationStage, CalibrationState};
+        use rewiind_gui::calibration::{CalibrationScreen, CalibrationStage, CalibrationState};
         let (link, mut rt, scratch) = controllers_window("tour", serde_json::json!({}));
         PICTURE.set(Some(scene(960, 600, 0.1)));
         rt.state.overlay.shown = true;
@@ -2397,7 +2397,7 @@ pub(crate) mod tests {
         click(&mut rt, "home-page-save");
         visit.see(&mut rt, "home-save-plain");
         press(&mut rt, Key::Home);
-        link.set_abilities(alchemii_runtime::desktop::host::Abilities {
+        link.set_abilities(rewiind_runtime::desktop::host::Abilities {
             save_states: true,
             usb_sync: false,
         });
@@ -2405,7 +2405,7 @@ pub(crate) mod tests {
         let mut status = link.controllers().unwrap();
         status.real_remotes[0] = true;
         for name in ["Xbox Wireless Controller", "Pro Controller"] {
-            status.gamepads.push(Some(alchemii_gui::ports::Gamepad {
+            status.gamepads.push(Some(rewiind_gui::ports::Gamepad {
                 name: name.into(),
                 guid: name.into(),
                 motion: false,
@@ -2534,8 +2534,8 @@ pub(crate) mod tests {
         PICTURE.set(Some(scene(960, 720, 0.2)));
         let lines = [
             ("resumed", "Resumed where you left off."),
-            ("newer", alchemii_runtime::desktop::states::NEWER_KEPT),
-            ("fresh", alchemii_runtime::desktop::states::STARTED_FRESH),
+            ("newer", rewiind_runtime::desktop::states::NEWER_KEPT),
+            ("fresh", rewiind_runtime::desktop::states::STARTED_FRESH),
         ];
         for (shape, w, h) in crate::design::SHAPES
             .into_iter()
@@ -2575,7 +2575,7 @@ pub(crate) mod tests {
         assert!(text_under(&rt, "home-status").contains("started fresh"));
     }
 
-    /// The HOME screen's pages inside every window shape; with `ALCHEMII_DESIGN=<dir>` they are
+    /// The HOME screen's pages inside every window shape; with `REWIIND_DESIGN=<dir>` they are
     /// drawn there too.
     #[test]
     fn every_home_page_fits_every_window_shape() {
@@ -2629,11 +2629,11 @@ pub(crate) mod tests {
         let (link, mut rt, dir) = controllers_window("wii-home-button", serde_json::json!({}));
         crate::design::settle(&mut rt);
         click(&mut rt, "title-menu");
-        assert!(rt.find("title-home-alchemii").is_none());
+        assert!(rt.find("title-home-rewiind").is_none());
         click(&mut rt, "title-guest-wii");
         assert_eq!(saved(&dir)["home_button"], "game");
         assert_eq!(link.take_commands(), [HostCommand::ReloadControllers]);
-        click(&mut rt, "title-guest-alchemii");
+        click(&mut rt, "title-guest-rewiind");
         assert!(saved(&dir).get("home_button").is_none());
         let _ = std::fs::remove_dir_all(dir);
 
@@ -2663,39 +2663,39 @@ pub(crate) mod tests {
         is_wii: bool,
     ) -> (Arc<HostLink>, Runtime<Game>, std::path::PathBuf) {
         let dir =
-            std::env::temp_dir().join(format!("alchemii-ingame-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-ingame-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         let (link, rt) = window();
-        link.set_controllers(alchemii_runtime::desktop::host::ControllerStatus {
+        link.set_controllers(rewiind_runtime::desktop::host::ControllerStatus {
             config: Some(dir.join("config.json")),
             user_settings: Some(dir.join("settings.json")),
-            gamepads: vec![Some(alchemii_gui::ports::Gamepad {
+            gamepads: vec![Some(rewiind_gui::ports::Gamepad {
                 name: "DualSense Wireless Controller".into(),
                 guid: "g".into(),
                 motion: true,
             })],
             ..Default::default()
         });
-        let surface = alchemii_gui::display::Surface {
+        let surface = rewiind_gui::display::Surface {
             vsync_on: true,
             vsync_off: true,
         };
-        link.set_settings_context(alchemii_runtime::desktop::host::SettingsContext {
+        link.set_settings_context(rewiind_runtime::desktop::host::SettingsContext {
             user: dir.join("settings.json"),
             config: dir.join("config.json"),
             legacy: dir.join("config.json"),
             explicit_config: None,
-            identity: Some(alchemii_gui::display::Identity {
+            identity: Some(rewiind_gui::display::Identity {
                 disc_id: "TEST01".into(),
                 disc_number: 0,
                 revision: 0,
             }),
             flags: Default::default(),
-            capabilities: alchemii_gui::display::Capabilities {
-                upscaler: alchemii_gui::display::Upscaler::Fsr1,
-                gpu: Some(alchemii_gui::display::Gpu {
+            capabilities: rewiind_gui::display::Capabilities {
+                upscaler: rewiind_gui::display::Upscaler::Fsr1,
+                gpu: Some(rewiind_gui::display::Gpu {
                     max_texture_size: 8192,
                     samples: vec![1, 4],
                     anisotropy: true,
@@ -2789,9 +2789,9 @@ pub(crate) mod tests {
         click(&mut rt, "port-extension");
         click(&mut rt, "settings-save");
         let config = saved(&dir);
-        let ports = alchemii_gui::ports::Ports::read(&config);
+        let ports = rewiind_gui::ports::Ports::read(&config);
         assert_eq!(ports.motion_plus, [false; 4]);
-        assert_ne!(ports.extension[1], alchemii_gui::ports::Extension::Game);
+        assert_ne!(ports.extension[1], rewiind_gui::ports::Extension::Game);
         assert_eq!(
             link.take_commands(),
             [HostCommand::Pause(true), HostCommand::ReloadControllers]
@@ -2828,14 +2828,14 @@ pub(crate) mod tests {
         let keyboard = {
             let settings = rt.state.settings.as_ref().unwrap();
             crate::ports::choices(
-                alchemii_gui::ports::Port::all().nth(1).unwrap(),
+                rewiind_gui::ports::Port::all().nth(1).unwrap(),
                 &settings.controls,
                 &settings.sources,
                 &settings.dsu,
                 &settings.status,
             )
             .iter()
-            .position(|choice| choice.source == alchemii_gui::ports::Source::Keyboard)
+            .position(|choice| choice.source == rewiind_gui::ports::Source::Keyboard)
             .unwrap()
         };
         click(&mut rt, &format!("port-source-{keyboard}"));
@@ -2879,7 +2879,7 @@ pub(crate) mod tests {
     #[test]
     fn a_phone_connects_from_home_and_its_pose_and_level_reach_the_session() {
         use crate::host::dsu::{DsuPose, scan::Plan};
-        use alchemii_runtime::desktop::host::DsuCalibration;
+        use rewiind_runtime::desktop::host::DsuCalibration;
         let (link, mut rt, dir) = controllers_window("phone", serde_json::json!({}));
         let port = crate::phone::tests::phone(1);
         rt.state.store.plan = Plan {
@@ -3085,7 +3085,7 @@ pub(crate) mod tests {
         rt.frame(1.0 / 60.0);
         assert!(link.input().keys.is_empty());
         // The session's figures show once it has reported them.
-        link.set_stats(alchemii_runtime::desktop::host::SessionStats {
+        link.set_stats(rewiind_runtime::desktop::host::SessionStats {
             speed: 1.0,
             fields_per_second: 59.94,
             ..Default::default()

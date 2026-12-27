@@ -1,6 +1,6 @@
 //! Site-listener relay from the shared UDP client to the page (spec 06c §3).
 use super::RESPONSE_HEADERS;
-use alchemii_dsu::{
+use rewiind_dsu::{
     AddressPolicy, DsuClient, EndpointSpec, PAD_BODY_BYTES, SLOTS_PER_SERVER, SlotConnectionState,
     SlotSnapshot, client::SLOT_EXPIRY, is_local_or_loopback, parse_host_port,
 };
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const HOST_PREFIX: &str = "/__alchemii/dsu/";
+pub(super) const HOST_PREFIX: &str = "/__rewiind/dsu/";
 const FRAME_BYTES: usize = 1 + PAD_BODY_BYTES;
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -120,7 +120,7 @@ impl Relay {
         let id = self.selection.lock().expect("DSU selection lock").id;
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\n{RESPONSE_HEADERS}Cache-Control: no-store\r\nContent-Type: application/octet-stream\r\nAlchemii-DSU-Selection: {id}\r\n\r\n"
+            "HTTP/1.1 200 OK\r\n{RESPONSE_HEADERS}Cache-Control: no-store\r\nContent-Type: application/octet-stream\r\nReWiind-DSU-Selection: {id}\r\n\r\n"
         )?;
 
         let mut sent = [None; SLOTS_PER_SERVER];

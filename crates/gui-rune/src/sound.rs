@@ -1,5 +1,5 @@
 //! The shell's sounds (docs/rune-gui-rust.md, Sound): turns the views' cues and places into
-//! requests for `alchemii-ui-sound`, and keeps the player's volumes and choices. The views
+//! requests for `rewiind-ui-sound`, and keeps the player's volumes and choices. The views
 //! never wait for audio, and nothing here can fail them.
 //!
 //! [`start`] connects this UI thread to its output: on the desktop a worker thread
@@ -12,12 +12,12 @@ mod web;
 
 use crate::cue;
 use crate::theme::storage;
-use alchemii_ui_sound::{Choices, Cue, Levels, Limiter, Piece, Recording, Request, Slot, Style};
+use rewiind_ui_sound::{Choices, Cue, Levels, Limiter, Piece, Recording, Request, Slot, Style};
 use serde_json::{Value, json};
 use std::{cell::RefCell, sync::Arc};
 
 const KEY: &str = if cfg!(target_arch = "wasm32") {
-    "alchemii-rune-sound"
+    "rewiind-rune-sound"
 } else {
     "rune_sound"
 };

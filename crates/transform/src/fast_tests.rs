@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alchemii_gx::{Decoder, Primitive, Vertex};
+use rewiind_gx::{Decoder, Primitive, Vertex};
 
 use crate::tests::{Rng, Setup, randomise};
 use crate::{FastOutput, ShapeRef, TransformCache};
@@ -196,7 +196,7 @@ struct Exact {
     area: f32,
 }
 
-fn exact(state: &alchemii_gx::State, primitive: Primitive, vertices: &[Vertex]) -> Vec<Exact> {
+fn exact(state: &rewiind_gx::State, primitive: Primitive, vertices: &[Vertex]) -> Vec<Exact> {
     let mut cache = TransformCache::default();
     let mut triangles = Vec::new();
     cache.emit_shapes_device(state, primitive, vertices, None, DEVICE, |shape| {

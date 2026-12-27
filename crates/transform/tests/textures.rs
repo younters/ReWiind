@@ -1,8 +1,8 @@
 mod common;
 
 use common::{Setup, close, draw, point, rgba, vertex};
-use alchemii_gx::{Primitive, State, Vertex};
-use alchemii_transform::Shape;
+use rewiind_gx::{Primitive, State, Vertex};
+use rewiind_transform::Shape;
 
 fn coordinate0(state: &State, input: Vertex) -> [f32; 3] {
     point(state, input).textures[0]

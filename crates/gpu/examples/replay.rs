@@ -6,12 +6,12 @@
 //! Metal on macOS and Vulkan elsewhere. `--sync-validation` requires the Vulkan validation and
 //! synchronization-validation layers and reports their message count; `--dump-spirv` writes
 //! every Vulkan shader module. The packet handling follows the browser worker
-//! (`src/bin/alchemii-graphics-worker.rs`) on any `alchemii_gfx::Backend`; a back end adds an
+//! (`src/bin/rewiind-graphics-worker.rs`) on any `rewiind_gfx::Backend`; a back end adds an
 //! arm to `main` and, if its surfaces are not ordinary textures, a `Native::surface_pixels`.
 //!
-//! Environment: `ALCHEMII_GFX_PIPELINES=general|specialized`,
-//! `ALCHEMII_METAL_FRAMES_IN_FLIGHT`,
-//! `ALCHEMII_METAL_BINARY_ARCHIVE`.
+//! Environment: `REWIIND_GFX_PIPELINES=general|specialized`,
+//! `REWIIND_METAL_FRAMES_IN_FLIGHT`,
+//! `REWIIND_METAL_BINARY_ARCHIVE`.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,12 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use alchemii_gfx::{Aspect, Backend, ErrorFilter, Format, List, ReadState, Rect, Status};
-use alchemii_gpu::{
+use rewiind_gfx::{Aspect, Backend, ErrorFilter, Format, List, ReadState, Rect, Status};
+use rewiind_gpu::{
     DisplayPicture, EfbSnapshot, Options, Picture, PreparedImage, Renderer, WidescreenHud,
     WindowImage,
 };
-use alchemii_render::{Command, Range, WindowAspect, WindowField, stream};
+use rewiind_render::{Command, Range, WindowAspect, WindowField, stream};
 
 // The packet kinds of crates/cli/web/graphics-ring.mjs.
 const COMMANDS: u32 = 0;
@@ -50,12 +50,12 @@ type Failure = String;
 /// What a back end adds for replay: reading back a presented surface.
 trait Native: Backend {
     /// The presented surface's rows and their pitch. The default reads it as a texture.
-    fn surface_pixels(&self, surface: alchemii_gfx::Texture) -> Result<(Vec<u8>, u32), Failure> {
+    fn surface_pixels(&self, surface: rewiind_gfx::Texture) -> Result<(Vec<u8>, u32), Failure> {
         let [width, height] = CANVAS;
         let pitch = (width * 4).next_multiple_of(u32::from(self.caps().copy_row_alignment));
         let slot = self.create_read_slot(pitch * height);
         let mut list = List::new();
-        list.read(alchemii_gfx::Read {
+        list.read(rewiind_gfx::Read {
             texture: surface,
             mip: 0,
             aspect: Aspect::All,
@@ -74,12 +74,12 @@ trait Native: Backend {
     }
 }
 
-impl Native for alchemii_vulkan::Vulkan {}
+impl Native for rewiind_vulkan::Vulkan {}
 
 #[cfg(target_os = "macos")]
-impl Native for alchemii_metal::Metal {
-    fn surface_pixels(&self, surface: alchemii_gfx::Texture) -> Result<(Vec<u8>, u32), Failure> {
-        alchemii_metal::Metal::surface_pixels(self, surface).map_err(|e| e.to_string())
+impl Native for rewiind_metal::Metal {
+    fn surface_pixels(&self, surface: rewiind_gfx::Texture) -> Result<(Vec<u8>, u32), Failure> {
+        rewiind_metal::Metal::surface_pixels(self, surface).map_err(|e| e.to_string())
     }
 }
 
@@ -171,7 +171,7 @@ fn make_renderer<B: Native>(
     )?;
     let packet = Rc::clone(packet);
     renderer.set_diagnostic(move |line| eprintln!("packet {}: {line}", packet.get()));
-    if std::env::var("ALCHEMII_GFX_PIPELINES").as_deref() == Ok("general") {
+    if std::env::var("REWIIND_GFX_PIPELINES").as_deref() == Ok("general") {
         renderer.force_general_pipelines();
     }
     Ok(renderer)
@@ -463,17 +463,17 @@ fn run<B: Native>(gfx: B, stream: &[u8]) -> Result<(), Failure> {
 
 #[cfg(target_os = "macos")]
 fn metal(stream: &[u8]) -> Result<(), Failure> {
-    let device = alchemii_metal::Device::new().ok_or("no Metal device")?;
-    let mut options = alchemii_metal::Options::new(CANVAS[0], CANVAS[1]);
-    if let Ok(setting) = std::env::var("ALCHEMII_METAL_FRAMES_IN_FLIGHT") {
+    let device = rewiind_metal::Device::new().ok_or("no Metal device")?;
+    let mut options = rewiind_metal::Options::new(CANVAS[0], CANVAS[1]);
+    if let Ok(setting) = std::env::var("REWIIND_METAL_FRAMES_IN_FLIGHT") {
         options.frames_in_flight = setting
             .parse()
             .ok()
             .filter(|&n| n != 0)
-            .ok_or("invalid ALCHEMII_METAL_FRAMES_IN_FLIGHT")?;
+            .ok_or("invalid REWIIND_METAL_FRAMES_IN_FLIGHT")?;
     }
-    options.archive_path = std::env::var_os("ALCHEMII_METAL_BINARY_ARCHIVE").map(Into::into);
-    let gfx = alchemii_metal::Metal::new(device, options).map_err(|e| e.to_string())?;
+    options.archive_path = std::env::var_os("REWIIND_METAL_BINARY_ARCHIVE").map(Into::into);
+    let gfx = rewiind_metal::Metal::new(device, options).map_err(|e| e.to_string())?;
     run(gfx, stream)
 }
 
@@ -484,15 +484,15 @@ struct VulkanSettings {
 }
 
 fn vulkan(stream: &[u8], settings: VulkanSettings) -> Result<(), Failure> {
-    use alchemii_vulkan::device::Validation;
-    let mut options = alchemii_vulkan::Options::for_build();
+    use rewiind_vulkan::device::Validation;
+    let mut options = rewiind_vulkan::Options::for_build();
     if settings.sync_validation {
         options.validation = Validation::Required;
         options.synchronization_validation = true;
     }
     let device =
-        std::sync::Arc::new(alchemii_vulkan::Device::new(&options).map_err(|e| e.to_string())?);
-    let gfx = alchemii_vulkan::Vulkan::new(std::sync::Arc::clone(&device));
+        std::sync::Arc::new(rewiind_vulkan::Device::new(&options).map_err(|e| e.to_string())?);
+    let gfx = rewiind_vulkan::Vulkan::new(std::sync::Arc::clone(&device));
     gfx.configure_surface(CANVAS[0], CANVAS[1]);
     if let Some(directory) = settings.dump_spirv {
         gfx.dump_spirv(directory);

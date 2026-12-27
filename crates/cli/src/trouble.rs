@@ -1,8 +1,8 @@
 //! What the home screen says when a game could not start or go on: a plain sentence with what to
 //! do, and the technical detail apart from it (spec 07 section 3).
 
-use alchemii_gui_rune::menu::Notice;
-use alchemii_runtime::{
+use rewiind_gui_rune::menu::Notice;
+use rewiind_runtime::{
     desktop::{
         HANDOVER_STATUS,
         ending::{Cause, Trouble},
@@ -41,7 +41,7 @@ pub(crate) fn explain(
              it ends again, choose Rebuild there."
         ),
         (None, Some(Cause::FormatRefused)) => {
-            "Alchemii does not format the Wii’s storage. You can \
+            "ReWiind does not format the Wii’s storage. You can \
                                                 delete single saves under Save data."
                 .into()
         }
@@ -96,8 +96,8 @@ pub(crate) fn missing(name: &str) -> String {
 /// This app cannot play the build, and makes a new one.
 pub(crate) fn outdated(name: &str, refused: &Refused) -> String {
     let what = match refused {
-        Refused::Older => "was built for an older Alchemii",
-        Refused::Newer => "was built by a newer Alchemii",
+        Refused::Older => "was built for an older ReWiind",
+        Refused::Newer => "was built by a newer ReWiind",
         Refused::Broken(_) => "has damaged files",
         // Not the build's fault, so it stays.
         Refused::NoRoom => return format!("{name} could not start. {refused}"),
@@ -169,7 +169,7 @@ mod tests {
             (exit(1), Some(Cause::StorageInUse), "still saving"),
             (exit(0), Some(Cause::Finished), "ended by itself"),
             (exit(1), Some(Cause::OutOfMemory), "enough free memory"),
-            (exit(Refused::OLDER_STATUS), None, "older Alchemii"),
+            (exit(Refused::OLDER_STATUS), None, "older ReWiind"),
             (exit(Refused::BROKEN_STATUS), Some(Cause::Other), "damaged"),
             (exit(Refused::NO_ROOM_STATUS), None, "8 GB of addresses"),
             // A build from before causes were written down, and a crash.

@@ -23,7 +23,7 @@ use std::{
     thread,
 };
 
-use alchemii_gfx::{Backend, Shader};
+use rewiind_gfx::{Backend, Shader};
 
 use crate::{
     ShaderKey,
@@ -44,11 +44,11 @@ pub(crate) struct Exact {
     pub job: Job,
     pub key: ShaderKey,
     pub shader: Shader,
-    pub pipeline: alchemii_gfx::Pipeline,
+    pub pipeline: rewiind_gfx::Pipeline,
 }
 
 pub(crate) enum Made {
-    General(Fixed, alchemii_gfx::Pipeline),
+    General(Fixed, rewiind_gfx::Pipeline),
     Exact(Exact),
 }
 
@@ -112,7 +112,7 @@ impl Ahead {
             .filter_map(|_| {
                 let (gfx, shared, send) = (gfx.clone(), Arc::clone(&shared), send.clone());
                 thread::Builder::new()
-                    .name("alchemii shaders".into())
+                    .name("rewiind shaders".into())
                     .spawn(move || run(&gfx, &shared, &send))
                     .ok()
             })

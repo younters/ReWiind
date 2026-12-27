@@ -1,4 +1,4 @@
-use alchemii_gx::State;
+use rewiind_gx::State;
 
 pub(super) fn signed24(value: i32) -> i32 {
     (value << 8) >> 8

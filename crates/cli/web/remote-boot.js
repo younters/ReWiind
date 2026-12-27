@@ -6,7 +6,7 @@
         const line = document.getElementById("cover-text");
         if (line) line.textContent = "Problem: " + String(text).slice(0, 300);
     };
-    window.alchemiiReport = report;
+    window.rewiindReport = report;
     addEventListener("error", event => {
         if (event.message) {
             report(`${event.message} (${String(event.filename).split("/").pop()}:${event.lineno})`);
@@ -18,6 +18,6 @@
         report((event.reason && event.reason.message) || String(event.reason));
     });
     setTimeout(() => {
-        if (!window.alchemiiRemoteReady) report("the controller script did not start");
+        if (!window.rewiindRemoteReady) report("the controller script did not start");
     }, 5000);
 })();

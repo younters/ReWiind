@@ -1,7 +1,7 @@
 use super::hle::{Fallback, Selection};
 use super::{Context, DSP_IRQ, Dsp, DspUpload, HALT, PENDING, Program, SwitchUpload};
-use alchemii_accelerator::{Accelerator, Memory};
-use alchemii_dsp::{
+use rewiind_accelerator::{Accelerator, Memory};
+use rewiind_dsp::{
     Bus, CALL_STACK_DEPTH, Core, EdgeFilter, Event, Mark, PollInputs, RomRoutine, Trial,
 };
 use serde::{Deserialize, Serialize};
@@ -931,7 +931,7 @@ impl Dsp {
     pub(super) fn load_switched_program(
         &mut self,
         core: &mut Core,
-        request: alchemii_dsp::ProgramSwitch,
+        request: rewiind_dsp::ProgramSwitch,
         cx: &mut Context<'_>,
     ) {
         let instruction_bytes_copied = self.transfer_words(
@@ -2296,8 +2296,8 @@ mod tests {
             let mut output = cx.render_output.take().unwrap();
             let copy = Copy {
                 pending_ram: true,
-                state: alchemii_gx::State::from_register_words(
-                    &[0; alchemii_gx::State::REGISTER_SNAPSHOT_WORDS],
+                state: rewiind_gx::State::from_register_words(
+                    &[0; rewiind_gx::State::REGISTER_SNAPSHOT_WORDS],
                 )
                 .unwrap(),
                 control: 1 << 4,

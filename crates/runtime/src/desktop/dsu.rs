@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alchemii_dsu::scan::{Found, Interface, Plan, Scan, subnet_hosts};
-pub use alchemii_dsu::{
+use rewiind_dsu::scan::{Found, Interface, Plan, Scan, subnet_hosts};
+pub use rewiind_dsu::{
     Activity, AddressPolicy, ApplyError, Battery, Conflict, DEFAULT_PORT, DsuClient, DsuExtension,
     DsuMotionConfig, DsuPhone, DsuPointerConfig, DsuPointerMode, DsuPose, DsuServerConfig,
     DsuSlotConfig, DsuTarget, DsuTargetKind, EndpointSpec, EndpointStatus, MAX_SERVERS,
@@ -21,11 +21,11 @@ pub use alchemii_dsu::{
     ValidatedConfig, calibrate_motion_sign, map_acceleration, map_gamecube, map_remote,
     parse_host_port, recenter_held, scan, stick_axis, validate_for_apply, validate_saved,
 };
-use alchemii_wii::remote::ExtensionKind;
+use rewiind_wii::remote::ExtensionKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Converts a DSU extension preference into Alchemii's Wii Remote extension kind.
+/// Converts a DSU extension preference into ReWiind's Wii Remote extension kind.
 pub fn to_extension_kind(ext: DsuExtension) -> ExtensionKind {
     match ext {
         DsuExtension::None => ExtensionKind::None,
@@ -332,7 +332,7 @@ struct MenuSlot {
 #[cfg(feature = "window-shell")]
 #[derive(Default)]
 pub(super) struct MenuSample {
-    pub pads: Vec<[f32; alchemii_dsu::protocol::MENU_VALUES]>,
+    pub pads: Vec<[f32; rewiind_dsu::protocol::MENU_VALUES]>,
     /// Where the first one with a pointer points, in window fractions; the inner `None` is
     /// beside the window, the outer one no pointer at all.
     pub point: Option<Option<[f32; 2]>>,
@@ -973,7 +973,7 @@ pub(super) mod tests {
     impl Scratch {
         fn new(name: &str) -> Self {
             let root = std::env::temp_dir()
-                .join(format!("alchemii-dsu-prefs-{}-{name}", std::process::id()));
+                .join(format!("rewiind-dsu-prefs-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
@@ -995,7 +995,7 @@ pub(super) mod tests {
         out[12..16].copy_from_slice(&server_id.to_le_bytes());
         out[16..20].copy_from_slice(&msg_type.to_le_bytes());
         out[20..].copy_from_slice(body);
-        let crc = alchemii_dsu::crc32(&out);
+        let crc = rewiind_dsu::crc32(&out);
         out[8..12].copy_from_slice(&crc.to_le_bytes());
         out
     }
@@ -1134,12 +1134,12 @@ pub(super) mod tests {
                 body[12..16].copy_from_slice(&counter.to_le_bytes());
                 body[20..24].fill(128);
                 let reply = match kind {
-                    alchemii_dsu::MSG_PORT_INFO => {
+                    rewiind_dsu::MSG_PORT_INFO => {
                         body[11] = 0;
                         server_packet(7, kind, &body[..12])
                     }
                     // By slot, it only has slot 1.
-                    alchemii_dsu::MSG_PAD_DATA if request[20] == 0 || request[21] == 1 => {
+                    rewiind_dsu::MSG_PAD_DATA if request[20] == 0 || request[21] == 1 => {
                         server_packet(7, kind, &body)
                     }
                     _ => continue,
@@ -1205,9 +1205,9 @@ pub(super) mod tests {
         let sender = |mac: u8| {
             let mut body = [0u8; 80];
             body[..12].copy_from_slice(&[1, 2, 2, 0, mac, 0, 0, 0, 0, 0, 5, 1]);
-            let packet = server_packet(1, alchemii_dsu::MSG_PAD_DATA, &body);
-            let Some(alchemii_dsu::ServerMessage::PadData(report)) =
-                alchemii_dsu::parse_server_message(&packet).map(|packet| packet.message)
+            let packet = server_packet(1, rewiind_dsu::MSG_PAD_DATA, &body);
+            let Some(rewiind_dsu::ServerMessage::PadData(report)) =
+                rewiind_dsu::parse_server_message(&packet).map(|packet| packet.message)
             else {
                 panic!("a valid report")
             };
@@ -1427,7 +1427,7 @@ pub(super) mod tests {
         body[20..24].copy_from_slice(&[128, 128, 128, 128]);
         body[36..42].copy_from_slice(&[1, 8, 50, 0, 40, 0]); // touch [50, 40]
         body[60..64].copy_from_slice(&(-1.0f32).to_le_bytes()); // inverted flat Y
-        let pkt = server_packet(0x4444, alchemii_dsu::MSG_PAD_DATA, &body);
+        let pkt = server_packet(0x4444, rewiind_dsu::MSG_PAD_DATA, &body);
         server.send_to(&pkt, from).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1440,7 +1440,7 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let rem = sampled.remotes[0].expect("fresh DSU remote sample");
-        assert_eq!(rem.mapped.buttons, alchemii_dsu::mapping::REMOTE_A);
+        assert_eq!(rem.mapped.buttons, rewiind_dsu::mapping::REMOTE_A);
         assert!(rem.owns_pointer);
         assert_eq!(rem.pointer, Some([0.5, 0.5]));
         assert_eq!(manager.status()[0].slots[0].battery, Battery::High);
@@ -1483,7 +1483,7 @@ pub(super) mod tests {
         assert!(immediate.remotes[0].is_none());
         assert!(immediate.remotes[1].is_none());
         body[12..16].copy_from_slice(&2u32.to_le_bytes());
-        let connected = server_packet(0x4444, alchemii_dsu::MSG_PAD_DATA, &body);
+        let connected = server_packet(0x4444, rewiind_dsu::MSG_PAD_DATA, &body);
         server.send_to(&connected, from).unwrap();
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
@@ -1501,7 +1501,7 @@ pub(super) mod tests {
         body[1] = 0;
         body[11] = 0;
         body[12..16].copy_from_slice(&3u32.to_le_bytes());
-        let disconnected = server_packet(0x4444, alchemii_dsu::MSG_PAD_DATA, &body);
+        let disconnected = server_packet(0x4444, rewiind_dsu::MSG_PAD_DATA, &body);
         server.send_to(&disconnected, from).unwrap();
         let deadline = Instant::now() + Duration::from_millis(500);
         while manager.status()[0].slots[0].state != SlotConnectionState::Disconnected {
@@ -1572,7 +1572,7 @@ pub(super) mod tests {
         use std::{ffi::OsString, process::Command};
 
         // Run with isolated per-user settings and no process-wide environment mutation.
-        const TEST_ROOT: &str = "ALCHEMII_TEST_EXACT_DSU_ROOT";
+        const TEST_ROOT: &str = "REWIIND_TEST_EXACT_DSU_ROOT";
         let Some(root) = std::env::var_os(TEST_ROOT).map(PathBuf::from) else {
             let scratch = Scratch::new("exact");
             let name = concat!(
@@ -1582,7 +1582,7 @@ pub(super) mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env(TEST_ROOT, &scratch.0)
-                .env("ALCHEMII_TEST_DIRECTORY", &scratch.0)
+                .env("REWIIND_TEST_DIRECTORY", &scratch.0)
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);

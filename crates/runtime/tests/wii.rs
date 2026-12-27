@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Config, HardwareConfig, Host, INTERFACE_VERSION, Machine, NullBus, Profile, ReadRequest,
     Region, RuntimeTable, Stop,
     hw::{
@@ -22,15 +22,15 @@ const BLOCKS: [u32; 4] = [0x1000_1000, 0x1000_1040, 0x1000_1080, 0x1000_10c0];
 #[derive(Clone, Default)]
 struct Log(
     Rc<RefCell<Vec<String>>>,
-    Rc<RefCell<Option<alchemii_wii::remote::Input>>>,
-    Option<std::sync::Arc<dyn alchemii_runtime::hw::Radio>>,
+    Rc<RefCell<Option<rewiind_wii::remote::Input>>>,
+    Option<std::sync::Arc<dyn rewiind_runtime::hw::Radio>>,
 );
 
 impl Host for Log {
-    fn radio(&self) -> Option<std::sync::Arc<dyn alchemii_runtime::hw::Radio>> {
+    fn radio(&self) -> Option<std::sync::Arc<dyn rewiind_runtime::hw::Radio>> {
         self.2.clone()
     }
-    fn remote(&mut self, index: usize, _: u64, _: u64) -> Option<alchemii_wii::remote::Input> {
+    fn remote(&mut self, index: usize, _: u64, _: u64) -> Option<rewiind_wii::remote::Input> {
         if index == 0 { *self.1.borrow() } else { None }
     }
 
@@ -108,7 +108,7 @@ fn program(m: &mut Machine) {
 // Static translations for the two small guest code regions. The fallback path executes
 // the PowerPC encodings above.
 fn translated(m: &mut Machine, id: u32, deadline: u64) {
-    let (word, step): (u32, fn(&mut Machine) -> alchemii_runtime::ppc::Result<()>) = match id {
+    let (word, step): (u32, fn(&mut Machine) -> rewiind_runtime::ppc::Result<()>) = match id {
         2 => (MAIN_WORDS[0], |m| store(m, 5, 4, 0)),
         3 => (MAIN_WORDS[1], |m| store(m, 6, 4, 4)),
         4 => (MAIN_WORDS[2], |_| Ok(())),
@@ -133,7 +133,7 @@ fn store(
     source: usize,
     base: usize,
     offset: u32,
-) -> alchemii_runtime::ppc::Result<()> {
+) -> rewiind_runtime::ppc::Result<()> {
     m.store(Store {
         access: Access {
             address: m.cpu.gpr[base] + offset,

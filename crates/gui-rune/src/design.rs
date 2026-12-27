@@ -1,4 +1,4 @@
-//! Design captures: `ALCHEMII_DESIGN=<dir> cargo test -p alchemii-gui-rune -- --ignored design`
+//! Design captures: `REWIIND_DESIGN=<dir> cargo test -p rewiind-gui-rune -- --ignored design`
 //! renders each screen through Rune's CPU painter into `<dir>/<name>.png`, for looking at the
 //! views while styling them. Not a gate.
 
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 /// Where captures go, when asked for.
 pub(crate) fn dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("ALCHEMII_DESIGN")?);
+    let dir = PathBuf::from(std::env::var_os("REWIIND_DESIGN")?);
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }

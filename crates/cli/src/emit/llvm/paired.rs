@@ -432,7 +432,7 @@ impl Plan {
         }
         f.add_fast_float_count(&fpscr, self.arithmetic);
         if self.exact != 0 {
-            let at = alchemii_runtime::region_abi::exact_float_operation_count_offset();
+            let at = rewiind_runtime::region_abi::exact_float_operation_count_offset();
             f.add_float_stat(at, self.exact);
         }
     }

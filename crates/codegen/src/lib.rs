@@ -1,4 +1,4 @@
-//! Alchemii's own code generator (spec 05 §10.3): a small SSA form, passes over it that know
+//! ReWiind's own code generator (spec 05 §10.3): a small SSA form, passes over it that know
 //! no target, and machine back ends that write object files directly.
 //!
 //! `parse` reads the IR text the native emitter prints, `opt` and `place` improve it, and

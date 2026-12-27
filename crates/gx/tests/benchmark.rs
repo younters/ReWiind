@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Mem, cp, setup};
-use alchemii_gx::{Decoder, Primitive, Problem, Sink, State, Vertex};
+use rewiind_gx::{Decoder, Primitive, Problem, Sink, State, Vertex};
 use std::{hint::black_box, time::Instant};
 
 struct DrawSink;
@@ -94,7 +94,7 @@ fn cached_direct_decode_of_small_draws() {
         bytes.extend([0xCC, 0xAA, 0x77, 0x55]);
         bytes.extend([96_i16, 32 + i].map(i16::to_be_bytes).concat());
     }
-    let mut cache = alchemii_gx::DirectLayoutCache::default();
+    let mut cache = rewiind_gx::DirectLayoutCache::default();
     let mut vertices = Vec::with_capacity(count);
     let draws = 4_000_000;
     let mut run = |draws: usize| {

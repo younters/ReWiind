@@ -2,14 +2,14 @@
 //! their reports through a shared ring; here they reach the shared 03f driver with
 //! [`WebHid`] framing, and its output reports go back to the page for `sendReport`.
 
-use alchemii_real_remote::{
+use rewiind_real_remote::{
     Framed, Link, LinkEvent, RealRemoteManager,
     framing::{HidReport, WebHid},
 };
-use alchemii_wii::remote;
+use rewiind_wii::remote;
 use std::{cell::RefCell, collections::BTreeMap, collections::VecDeque, rc::Rc};
 
-#[link(wasm_import_module = "alchemii")]
+#[link(wasm_import_module = "rewiind")]
 unsafe extern "C" {
     /// Copies the next relayed packet into `output` and returns its length, or −1 if none.
     /// A packet is `kind, device (4 bytes, little-endian), payload`: kind 0 an input report

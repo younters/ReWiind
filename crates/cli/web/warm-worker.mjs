@@ -3,9 +3,9 @@
 self.onmessage = async ({ data: module }) => {
     const warm = async () => {
         const unavailable = () => { throw new Error("Unexpected host call during warm-up"); };
-        const alchemii = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) => [name, unavailable]));
-        const { exports } = await WebAssembly.instantiate(module, { alchemii });
-        exports.alchemii_warm_profile();
+        const rewiind = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) => [name, unavailable]));
+        const { exports } = await WebAssembly.instantiate(module, { rewiind });
+        exports.rewiind_warm_profile();
     };
     try {
         if (self.scheduler?.postTask) await scheduler.postTask(warm, { priority: "background" });

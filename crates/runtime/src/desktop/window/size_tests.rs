@@ -34,10 +34,10 @@ impl Guest for Growing {
 #[test]
 fn a_window_that_grows_while_the_game_starts_shows_the_first_field_at_its_new_size() {
     // Run with isolated per-user settings and no process-wide environment mutation.
-    const TEST_ROOT: &str = "ALCHEMII_TEST_WINDOW_SIZE_ROOT";
+    const TEST_ROOT: &str = "REWIIND_TEST_WINDOW_SIZE_ROOT";
     let Some(root) = std::env::var_os(TEST_ROOT).map(std::path::PathBuf::from) else {
         let root =
-            std::env::temp_dir().join(format!("alchemii-window-size-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rewiind-window-size-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let name = concat!(
@@ -47,7 +47,7 @@ fn a_window_that_grows_while_the_game_starts_shows_the_first_field_at_its_new_si
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(TEST_ROOT, &root)
-            .env("ALCHEMII_TEST_DIRECTORY", &root)
+            .env("REWIIND_TEST_DIRECTORY", &root)
             .output()
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);

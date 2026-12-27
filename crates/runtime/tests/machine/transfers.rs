@@ -424,13 +424,13 @@ fn emitted_quantized_faults_keep_precise_cpu_and_memory_state() {
 #[test]
 fn emitted_quantized_stores_defer_gathering_and_reservations_to_the_reference() {
     struct Silent;
-    impl alchemii_runtime::Host for Silent {}
+    impl rewiind_runtime::Host for Silent {}
 
     let mut emitted = machine();
     let mut reference = machine();
     for m in [&mut emitted, &mut reference] {
         m.attach_gamecube(
-            alchemii_runtime::HardwareConfig::default(),
+            rewiind_runtime::HardwareConfig::default(),
             Vec::new(),
             None,
             Silent,

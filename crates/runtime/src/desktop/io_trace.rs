@@ -1,4 +1,4 @@
-//! Host I/O timing on the machine thread. When `ALCHEMII_IO_TIMING` names a file, every disc
+//! Host I/O timing on the machine thread. When `REWIIND_IO_TIMING` names a file, every disc
 //! read request and every save (`persist`) call that takes longer than 1 ms writes one line:
 //!
 //! `field  kind  start_ns  host_ns  offset  bytes`
@@ -11,7 +11,7 @@
 //! counts every call and its summed time per kind, including the short ones.
 //! The lines collect in a buffer that is written when the process ends, so tracing adds no
 //! I/O of its own to the machine thread. `scripts/io_timing.py` compares them with a
-//! `ALCHEMII_FIELD_TIMING` trace of the same run.
+//! `REWIIND_FIELD_TIMING` trace of the same run.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
@@ -40,7 +40,7 @@ mod imp {
     fn trace() -> Option<&'static Mutex<Trace>> {
         TRACE
             .get_or_init(|| {
-                let path = std::env::var_os("ALCHEMII_IO_TIMING")?;
+                let path = std::env::var_os("REWIIND_IO_TIMING")?;
                 Some(Mutex::new(Trace {
                     path,
                     start: Instant::now(),

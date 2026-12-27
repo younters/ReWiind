@@ -3,7 +3,7 @@
 //! would slow down. The window loop and the guest only exchange finished values with it.
 
 use super::remotes::RealRemotes;
-use alchemii_wii::remote::{Accessory, ExtensionKind, Input};
+use rewiind_wii::remote::{Accessory, ExtensionKind, Input};
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread::JoinHandle,

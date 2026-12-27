@@ -18,7 +18,7 @@ pub const REMOTE_DOWN: u16 = 0x0400;
 pub const REMOTE_UP: u16 = 0x0800;
 pub const REMOTE_PLUS: u16 = 0x1000;
 
-// Wii Classic Controller button bits (spec 03d / alchemii-extension).
+// Wii Classic Controller button bits (spec 03d / rewiind-extension).
 pub const CLASSIC_UP: u16 = 1 << 0;
 pub const CLASSIC_LEFT: u16 = 1 << 1;
 pub const CLASSIC_ZR: u16 = 1 << 2;
@@ -34,7 +34,7 @@ pub const CLASSIC_LEFT_CLICK: u16 = 1 << 13;
 pub const CLASSIC_DOWN: u16 = 1 << 14;
 pub const CLASSIC_RIGHT: u16 = 1 << 15;
 
-// Nunchuk button bits (alchemii-extension).
+// Nunchuk button bits (rewiind-extension).
 pub const NUNCHUK_Z: u8 = 1 << 0;
 pub const NUNCHUK_C: u8 = 1 << 1;
 

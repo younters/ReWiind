@@ -1,7 +1,7 @@
 //! Local title catalog (spec 07 section 1).
 
-use alchemii_disc::{Console, Disc, Identity};
-use alchemii_runtime::game_library::{Refused, check_version};
+use rewiind_disc::{Console, Disc, Identity};
+use rewiind_runtime::game_library::{Refused, check_version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -49,14 +49,14 @@ pub(crate) struct Entry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub play_v2: bool,
     #[serde(default)]
-    pub banner: alchemii_disc::banner::Banner,
+    pub banner: rewiind_disc::banner::Banner,
     artifact_modified: Option<SystemTime>,
     artifact_size: u64,
     #[serde(default)]
     superseded: bool,
-    /// The alchemii version that built it; empty for builds from before it was recorded.
+    /// The rewiind version that built it; empty for builds from before it was recorded.
     #[serde(default)]
-    pub alchemii: String,
+    pub rewiind: String,
     /// The native host that runs `executable`, a game module (docs/wasm-host-abi.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<PathBuf>,
@@ -193,7 +193,7 @@ impl Entry {
     /// it was built from is gone. Only when that copy is the same in every byte; a build from
     /// before `contents` was recorded can't tell. None in any other case.
     pub fn installed_copy(self, root: &Path) -> Option<Self> {
-        let source = alchemii_disc::installed::title_record(root, self.title?);
+        let source = rewiind_disc::installed::title_record(root, self.title?);
         if self.contents.is_none() || self.source.exists() || !source.is_file() {
             return None;
         }
@@ -214,7 +214,7 @@ impl Entry {
     pub fn ready(&self, host: &str) -> bool {
         let current = match self.interface {
             Some(_) => self.refused().is_none(),
-            None => self.alchemii.is_empty() || self.alchemii == VERSION,
+            None => self.rewiind.is_empty() || self.rewiind == VERSION,
         };
         self.target == host
             && self.window
@@ -253,7 +253,7 @@ fn contents(disc: &Disc) -> Option<String> {
 pub(crate) fn describe(
     disc: &mut Disc,
     language: Option<u8>,
-) -> (String, Platform, alchemii_disc::banner::Banner) {
+) -> (String, Platform, rewiind_disc::banner::Banner) {
     let platform = if disc.channel.is_some() {
         Platform::Channel
     } else if disc.identity.console == Console::Wii {
@@ -261,7 +261,7 @@ pub(crate) fn describe(
     } else {
         Platform::GameCube
     };
-    let banner = alchemii_disc::banner::read(disc, language).unwrap_or_default();
+    let banner = rewiind_disc::banner::read(disc, language).unwrap_or_default();
     (code(disc), platform, banner)
 }
 
@@ -289,7 +289,7 @@ pub(crate) fn register(
     } else if disc.identity.console == Console::Wii {
         (
             Platform::Wii,
-            Some(alchemii_runtime::desktop::disc_title(&disc)),
+            Some(rewiind_runtime::desktop::disc_title(&disc)),
         )
     } else {
         (Platform::GameCube, None)
@@ -308,11 +308,11 @@ pub(crate) fn register(
         window: options.window,
         fast_float: options.fast_float,
         play_v2: options.play_codegen,
-        banner: alchemii_disc::banner::read(&mut disc, options.language()).unwrap_or_default(),
+        banner: rewiind_disc::banner::read(&mut disc, options.language()).unwrap_or_default(),
         artifact_modified: artifact.modified().ok(),
         artifact_size: artifact.len(),
         superseded: false,
-        alchemii: VERSION.to_owned(),
+        rewiind: VERSION.to_owned(),
         host: host.map(Path::canonicalize).transpose()?,
         interface,
         compiled: interface.and_then(|_| crate::pipeline::Compiled::beside(executable)),
@@ -352,7 +352,7 @@ pub(crate) fn prune(root: &Path) -> Result<()> {
         entries.retain(|entry| entry.executable.exists());
         for entry in entries.iter_mut().filter(|entry| stale(entry)) {
             if let Ok(mut disc) = Disc::open(&entry.source)
-                && let Some(banner) = alchemii_disc::banner::read(&mut disc, None)
+                && let Some(banner) = rewiind_disc::banner::read(&mut disc, None)
             {
                 entry.banner = banner;
             }
@@ -388,7 +388,7 @@ fn edit(root: &Path, update: impl FnOnce(&mut Vec<Entry>) -> Result<()>) -> Resu
     lock.lock()?;
     let mut entries = read(root)?;
     update(&mut entries)?;
-    alchemii_runtime::desktop::write_host_file(
+    rewiind_runtime::desktop::write_host_file(
         &root.join("library.json"),
         &serde_json::to_vec_pretty(&entries)?,
     )?;
@@ -513,7 +513,7 @@ pub(crate) fn add_play_time(root: &Path, identity: &str, seconds: u64) -> Result
     lock.lock()?;
     let mut times = play_times(root)?;
     *times.entry(identity.to_owned()).or_default() += seconds;
-    alchemii_runtime::desktop::write_host_file(
+    rewiind_runtime::desktop::write_host_file(
         &root.join("play-time.json"),
         &serde_json::to_vec_pretty(&times)?,
     )?;
@@ -524,12 +524,12 @@ pub(crate) fn add_play_time(root: &Path, identity: &str, seconds: u64) -> Result
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use super::*;
-    use alchemii_runtime::PLAY_INTERFACE_VERSION;
+    use rewiind_runtime::PLAY_INTERFACE_VERSION;
 
     /// Installs a made-up channel in the storage area at `root`: one program that does nothing,
     /// and `data`. Returns its record.
     pub(crate) fn install(root: &Path, title: u64, version: u16, data: &[u8]) -> PathBuf {
-        use alchemii_disc::installed::{record_name, title_record};
+        use rewiind_disc::installed::{record_name, title_record};
         use sha1::Sha1;
         let mut program = vec![0; 0x120];
         for (at, word) in [
@@ -570,7 +570,7 @@ pub(crate) mod tests {
     #[test]
     fn a_channel_whose_file_is_gone_plays_its_installed_copy_only_if_it_is_the_same() {
         const TITLE: u64 = 0x0001_0001_5445_5354;
-        let root = std::env::temp_dir().join(format!("alchemii-copy-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-copy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         // It was built from a file that is the same as what is installed.
@@ -598,7 +598,7 @@ pub(crate) mod tests {
             artifact_modified: meta.modified().ok(),
             artifact_size: meta.len(),
             superseded: false,
-            alchemii: VERSION.into(),
+            rewiind: VERSION.into(),
             host: None,
             interface: Some(PLAY_INTERFACE_VERSION),
             compiled: None,
@@ -629,7 +629,7 @@ pub(crate) mod tests {
         install(&root, TITLE, 2, b"data");
         assert_eq!(plays(same.clone()), Some(record.clone()));
         let content = "/title/00010001/54455354/content/00000000.app";
-        let content = root.join(alchemii_disc::installed::record_name(content));
+        let content = root.join(rewiind_disc::installed::record_name(content));
         let mut bytes = fs::read(&content).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&content, bytes).unwrap();
@@ -644,15 +644,15 @@ pub(crate) mod tests {
         // Any file will do for the source and the build.
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let meta = file.metadata().unwrap();
-        let entry = |alchemii: &str, interface: Option<u32>| -> Entry {
+        let entry = |rewiind: &str, interface: Option<u32>| -> Entry {
             let mut entry = serde_json::json!({
                 "code": "PPSP",
                 "identity": {"identifier": "PPSP00", "disc_number": 0, "revision": 0, "console": "GameCube"},
                 "title": null, "platform": "GameCube", "source": file, "executable": file,
                 "target": "here", "built": meta.modified().unwrap(), "last_played": null,
-                "window": true, "fast_float": true, "play_v2": true, "banner": alchemii_disc::banner::Banner::default(),
+                "window": true, "fast_float": true, "play_v2": true, "banner": rewiind_disc::banner::Banner::default(),
                 "artifact_modified": meta.modified().unwrap(), "artifact_size": meta.len(),
-                "superseded": false, "alchemii": alchemii,
+                "superseded": false, "rewiind": rewiind,
             });
             if let Some(interface) = interface {
                 entry["interface"] = interface.into();
@@ -664,7 +664,7 @@ pub(crate) mod tests {
         assert!(entry("0.0.1", Some(PLAY_INTERFACE_VERSION)).ready("here"));
 
         // What compiled it, or no record of that, never makes a library outdated.
-        for compiler in ["llvm", "alchemii", "from the future"] {
+        for compiler in ["llvm", "rewiind", "from the future"] {
             let mut entry = entry("0.0.1", Some(PLAY_INTERFACE_VERSION));
             assert!(entry.compiled.is_none());
             entry.compiled = Some(crate::pipeline::Compiled {

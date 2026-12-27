@@ -9,8 +9,8 @@
 //! sixteenths of a pixel), never in a solid region, as a triangle culled the wrong way,
 //! missing, clipped wrongly or wrongly coloured would.
 
-use alchemii_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
-use alchemii_render::{Command, Copy, Draw, Frame, Present, Range, Rect};
+use rewiind_gx::{Decoder, Memory, Primitive, Problem, Sink, State, Vertex};
+use rewiind_render::{Command, Copy, Draw, Frame, Present, Range, Rect};
 
 use crate::{Options, gpu_test};
 
@@ -690,7 +690,7 @@ fn runs_drawn_as_one_leave_the_batches_of_their_draws() {
 /// A release-build measurement of the renderer's per-draw CPU time with draw reuse and deferred
 /// plans on and off, on runs of small fast-transform draws sharing their states, a fifth of
 /// them wholly culled after a state change. Run with
-/// `cargo test --release -p alchemii-gpu draw_reuse_speed -- --ignored --nocapture`.
+/// `cargo test --release -p rewiind-gpu draw_reuse_speed -- --ignored --nocapture`.
 #[test]
 #[ignore = "release measurement on a real GPU"]
 fn draw_reuse_speed() {

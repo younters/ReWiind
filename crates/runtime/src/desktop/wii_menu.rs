@@ -7,13 +7,13 @@ use super::{
     save_data::install_system,
     storage::{StorageArea, record_parts},
 };
-use alchemii_disc::{
+use rewiind_disc::{
     Wad,
     installed::{SHARED_MAP, SHARED_RECORD, shared_content},
     update::{Package, Update},
 };
-pub use alchemii_wii::Region;
-use alchemii_wii::storage::{Attributes, Change};
+pub use rewiind_wii::Region;
+use rewiind_wii::storage::{Attributes, Change};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -85,7 +85,7 @@ pub fn best(found: Vec<Found>, set: Option<Region>) -> Option<Found> {
 pub fn region_set(root: &Path) -> Option<Region> {
     let record = root.join(super::storage::encode(SETTINGS));
     let bytes = std::fs::read(record).ok()?;
-    alchemii_wii::region_of_setting_txt(bytes.get(19..)?.try_into().ok()?)
+    rewiind_wii::region_of_setting_txt(bytes.get(19..)?.try_into().ok()?)
 }
 
 /// Where the menu and the titles leave each other word (spec 03h section 5.1).
@@ -386,10 +386,10 @@ impl Plan {
         let old: &[u8; 256] = old
             .try_into()
             .map_err(|_| "The console's settings are damaged.")?;
-        if alchemii_wii::region_of_setting_txt(old) == Some(region) {
+        if rewiind_wii::region_of_setting_txt(old) == Some(region) {
             return Ok(());
         }
-        let new = alchemii_wii::set_region(old, region).map_err(|error| error.to_string())?;
+        let new = rewiind_wii::set_region(old, region).map_err(|error| error.to_string())?;
         self.put(SETTINGS.into(), new.to_vec(), true);
         Ok(())
     }
@@ -398,7 +398,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_disc::{
+    use rewiind_disc::{
         WadContent,
         fake::{self, FakeContent},
     };
@@ -543,7 +543,7 @@ mod tests {
             ("menu.wad", package(HOME_TITLE, b"menu")),
             ("photo.wad.out.wad", package(second, b"photo")),
         ];
-        let folder = std::env::temp_dir().join(format!("alchemii-wii-menu-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rewiind-wii-menu-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let disc = folder.join("disc.iso");
         let root = |name: &str| {
@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(owners.len(), 3 * 12);
         assert_eq!(owners[..12], [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0x10, 0]);
         // What was stored can be opened again as a title to build.
-        let record = alchemii_disc::installed::title_record(&good, CHANNEL);
+        let record = rewiind_disc::installed::title_record(&good, CHANNEL);
         assert_eq!(Wad::open(&record).unwrap().contents[1].bytes, b"font");
 
         install(&good, &disc, |_| {}).unwrap();
@@ -617,17 +617,17 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// Installs from the disc `ALCHEMII_WII_DISC` names into the new folder `ALCHEMII_WII_ROOT`.
+    /// Installs from the disc `REWIIND_WII_DISC` names into the new folder `REWIIND_WII_ROOT`.
     #[test]
     #[ignore = "needs a player's own disc"]
     fn a_players_disc_installs() {
         let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
-        let root = path("ALCHEMII_WII_ROOT");
+        let root = path("REWIIND_WII_ROOT");
         // Never into a storage area in use.
         std::fs::create_dir(&root).unwrap();
-        let notes = install(&root, &path("ALCHEMII_WII_DISC"), |_| {}).unwrap();
+        let notes = install(&root, &path("REWIIND_WII_DISC"), |_| {}).unwrap();
         println!("{} records; {notes:#?}", stored(&root).len());
-        let menu = alchemii_disc::installed::title_record(&root, HOME_TITLE);
+        let menu = rewiind_disc::installed::title_record(&root, HOME_TITLE);
         println!("Wii Menu {}", Wad::open(&menu).unwrap().version());
     }
 
@@ -666,7 +666,7 @@ mod tests {
         let settings = |region: Region| {
             let (mut info, _) = region.settings(None);
             info.serial = "123456789".into();
-            alchemii_wii::setting_txt(&info).unwrap()
+            rewiind_wii::setting_txt(&info).unwrap()
         };
         let set = |region| plan(vec![file(SETTINGS, &settings(region))], Vec::new());
         assert!(set(Region::Usa).write.is_empty());
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn a_title_ended_from_outside_leaves_word_as_one_that_goes_back() {
-        let root = std::env::temp_dir().join(format!("alchemii-state-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rewiind-state-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         came_back(&root).unwrap();
         let record = root.join(super::super::storage::encode(STATE));

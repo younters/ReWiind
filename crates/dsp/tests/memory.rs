@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use alchemii_dsp::{Core, Event};
+use rewiind_dsp::{Core, Event};
 
 #[test]
 fn reset_register_memory_and_coefficient_state() {

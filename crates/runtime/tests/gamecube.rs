@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use alchemii_runtime::{
+use rewiind_runtime::{
     Config, Controller, ExternalSignals, Frame, HardwareConfig, Host, Machine, NullBus, Profile,
     ReadRequest, Stop, Switches,
     hw::{AI, DI, DSP, EXI, MI, PI, SI, VI},
@@ -980,7 +980,7 @@ fn gamecube_counts_partial_fifo_port_writes() {
 
 #[test]
 fn cards_use_both_exi_slots_and_restore_a_timed_erase() {
-    use alchemii_card::{Slot, flash_identifier, format, identifier_checksum};
+    use rewiind_card::{Slot, flash_identifier, format, identifier_checksum};
 
     const A: u32 = EXI;
     const B: u32 = EXI + 0x14;

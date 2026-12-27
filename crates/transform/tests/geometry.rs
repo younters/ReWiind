@@ -1,8 +1,8 @@
 mod common;
 
 use common::{Setup, close, draw, line, point, rgba, textured_vertex, triangle, vertex};
-use alchemii_gx::{Primitive, State, Vertex};
-use alchemii_transform::Shape;
+use rewiind_gx::{Primitive, State, Vertex};
+use rewiind_transform::Shape;
 
 fn attribute_state() -> State {
     let mut setup = Setup::new();

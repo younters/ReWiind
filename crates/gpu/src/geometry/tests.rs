@@ -1,6 +1,6 @@
 use super::*;
-use alchemii_gx::{Decoder, Memory, Problem, Sink, Vertex};
-use alchemii_transform::transform;
+use rewiind_gx::{Decoder, Memory, Problem, Sink, Vertex};
+use rewiind_transform::transform;
 use std::{hint::black_box, time::Instant};
 
 struct Null;
@@ -337,7 +337,7 @@ fn packed_vertices_are_the_points_with_omitted_values_zero() {
                 None,
                 [WIDTH as f32, HEIGHT as f32],
                 |shape| {
-                    let alchemii_transform::ShapeRef::Triangle(points) = shape else {
+                    let rewiind_transform::ShapeRef::Triangle(points) = shape else {
                         panic!("{primitive:?} emits triangles");
                     };
                     for p in points {
@@ -466,7 +466,7 @@ fn compact_layouts_keep_the_bytes_of_the_values_they_keep() {
 
 #[test]
 fn touched_area_holds_every_visible_triangle() {
-    let rect = |x, y, width, height| alchemii_gfx::Rect {
+    let rect = |x, y, width, height| rewiind_gfx::Rect {
         x,
         y,
         width,

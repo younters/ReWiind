@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use alchemii_texture::{Format, indexed_texels};
+use rewiind_texture::{Format, indexed_texels};
 
 use super::Image;
 

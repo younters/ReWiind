@@ -32,7 +32,7 @@ use crate::tokens::{self as ui, label, motion};
 use crate::wheel::{self, Scroll};
 use grid::Grid;
 pub use moving::TilePicture;
-use alchemii_ui_sound::Piece;
+use rewiind_ui_sound::Piece;
 use rune::{
     AppSpec, Color as C, Cx, Drag, El, Image, ImageCache, Key, KeyEvent, Live, Phase, Tx, Waker, el,
 };
@@ -298,11 +298,11 @@ pub trait Menu: 'static {
     /// What the settings menu shows: preferences, the capability query, sound.
     fn settings(&mut self) -> Result<crate::settings::Data, String>;
     /// Saves display edits to the settings file (an absent key stays, a `None` removes it).
-    fn save_display(&mut self, edits: &alchemii_gui::display::Edits) -> Result<(), String>;
+    fn save_display(&mut self, edits: &rewiind_gui::display::Edits) -> Result<(), String>;
     #[doc(hidden)]
     fn save_display_for(
         &mut self,
-        edits: &alchemii_gui::display::Edits,
+        edits: &rewiind_gui::display::Edits,
         _all_games: bool,
     ) -> Result<(), String> {
         self.save_display(edits)
@@ -340,10 +340,10 @@ pub trait Menu: 'static {
     /// then polls less often).
     /// The controller settings (the configuration file's bindings, slots and Remote keys);
     /// Err where the platform has none, which hides their pages.
-    fn controls(&mut self) -> Result<alchemii_gui::controls::Controls, String> {
+    fn controls(&mut self) -> Result<rewiind_gui::controls::Controls, String> {
         Err("Controller settings are not available here.".into())
     }
-    fn save_controls(&mut self, _: &alchemii_gui::controls::Controls) -> Result<(), String> {
+    fn save_controls(&mut self, _: &rewiind_gui::controls::Controls) -> Result<(), String> {
         Err("Controller settings can't be saved here.".into())
     }
     /// The input sources connected now, for the Controllers screen's cards and pickers
@@ -431,10 +431,10 @@ pub(crate) struct State {
     autostart: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     autonext: Option<String>,
-    /// `ALCHEMII_HOME_PRESS=<seconds>=<key>[,…]`: presses in the title bar's menu.
+    /// `REWIIND_HOME_PRESS=<seconds>=<key>[,…]`: presses in the title bar's menu.
     #[cfg(not(target_arch = "wasm32"))]
     presses: Vec<(std::time::Instant, String)>,
-    /// `ALCHEMII_HOME_AGAIN=<n>`: how often to choose Try again by itself.
+    /// `REWIIND_HOME_AGAIN=<n>`: how often to choose Try again by itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) autoagain: u32,
     pub(crate) focus: crate::focus::Focus<State>,
@@ -488,7 +488,7 @@ pub(crate) struct NativeWindow {
     /// What was started last, to try it again.
     last: Option<String>,
     reopen: crate::reopen::Reopen,
-    /// `ALCHEMII_RUNE_REFUSE_WINDOW=<n>`: the next tries to bring the window back that fail.
+    /// `REWIIND_RUNE_REFUSE_WINDOW=<n>`: the next tries to bring the window back that fail.
     refusals: Cell<u32>,
     /// The last try was one of them, or the window went because pictures were refused.
     refused: Cell<bool>,
@@ -1039,7 +1039,7 @@ impl State {
     /// A game could not start or go on: says so in the middle of the screen.
     #[cfg(not(target_arch = "wasm32"))]
     fn tell(&mut self, notice: Notice) {
-        alchemii_runtime::desktop::trace_handoff(format_args!("{notice:?}"));
+        rewiind_runtime::desktop::trace_handoff(format_args!("{notice:?}"));
         cue::play(Cue::Error);
         let again = notice.again && self.handoff.last.is_some();
         let mut panel = Panel::new(
@@ -1177,7 +1177,7 @@ pub(crate) fn app(menu: Box<dyn Menu>) -> (rune::App<State>, HandleSlot) {
                 key,
                 since: None,
             }),
-            refusals: Cell::new(count("ALCHEMII_RUNE_REFUSE_WINDOW")),
+            refusals: Cell::new(count("REWIIND_RUNE_REFUSE_WINDOW")),
             ..Default::default()
         },
         #[cfg(not(target_arch = "wasm32"))]
@@ -1203,17 +1203,17 @@ pub(crate) fn app(menu: Box<dyn Menu>) -> (rune::App<State>, HandleSlot) {
         saving: false,
         minute: 60,
         colon: true,
-        autostart: std::env::var("ALCHEMII_HOME_START")
+        autostart: std::env::var("REWIIND_HOME_START")
             .ok()
             .filter(|name| !name.is_empty()),
         #[cfg(not(target_arch = "wasm32"))]
-        autonext: std::env::var("ALCHEMII_HOME_NEXT")
+        autonext: std::env::var("REWIIND_HOME_NEXT")
             .ok()
             .filter(|name| !name.is_empty()),
         #[cfg(not(target_arch = "wasm32"))]
-        presses: main_screen::presses("ALCHEMII_HOME_PRESS"),
+        presses: main_screen::presses("REWIIND_HOME_PRESS"),
         #[cfg(not(target_arch = "wasm32"))]
-        autoagain: count("ALCHEMII_HOME_AGAIN"),
+        autoagain: count("REWIIND_HOME_AGAIN"),
         focus: crate::focus::Focus::default(),
         window_focused: Arc::new(AtomicBool::new(true)),
         unfocused: None,
@@ -1230,7 +1230,7 @@ pub(crate) fn app(menu: Box<dyn Menu>) -> (rune::App<State>, HandleSlot) {
     let hidden = state.hidden.clone();
     #[cfg(not(target_arch = "wasm32"))]
     let native_window = state.handoff.window.clone();
-    let mut spec = AppSpec::without_init("Alchemii", (1280.0, 800.0), view);
+    let mut spec = AppSpec::without_init("ReWiind", (1280.0, 800.0), view);
     spec.min_size = Some((640.0, 400.0));
     spec.setup = Some(setup);
     spec.poll = Some(poll);
@@ -1247,7 +1247,7 @@ pub(crate) fn app(menu: Box<dyn Menu>) -> (rune::App<State>, HandleSlot) {
         .on_window_focus(move |event| {
             window_focused.store(event.focused(), Ordering::Relaxed);
             #[cfg(not(target_arch = "wasm32"))]
-            if std::env::var_os("ALCHEMII_RUNE_HANDOFF_TRACE").is_some() {
+            if std::env::var_os("REWIIND_RUNE_HANDOFF_TRACE").is_some() {
                 eprintln!("rune menu focus: {}", event.focused());
             }
         });
@@ -1590,7 +1590,7 @@ fn poll(s: &mut State, dt: f64, tx: &mut Tx) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     s.pulse.polled(dt);
     #[cfg(not(target_arch = "wasm32"))]
-    if alchemii_runtime::desktop::ending::requested() && s.menu.close() || s.menu.over() {
+    if rewiind_runtime::desktop::ending::requested() && s.menu.close() || s.menu.over() {
         tx.close_window();
     }
     let mut changed = news.busy != s.busy || !news.messages.is_empty();
@@ -2322,7 +2322,7 @@ fn screen(s: &State, w: f32, h: f32, band: Option<El>) -> El {
                     (
                         Glyph::Drawer,
                         &format!("Remove {name}?"),
-                        "Alchemii stops looking in this folder. Games that are ready to play \
+                        "ReWiind stops looking in this folder. Games that are ready to play \
                          stay in the Wii Menu, and no files are deleted.",
                     ),
                     [

@@ -3,7 +3,7 @@
 use super::capture::{observed_picture, observed_size};
 use super::pointer_calibration::{AUTO_USE, CANCEL, Calibration, Identity, Stage};
 use crate::Frame;
-use alchemii_wii::remote::{Input, PictureView, Pointer};
+use rewiind_wii::remote::{Input, PictureView, Pointer};
 
 pub(super) struct ScriptMouse {
     calibration: Calibration,

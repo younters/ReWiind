@@ -1,6 +1,6 @@
 //! Test-authored GX command streams and the drawing acceptance program.
 
-use alchemii_runtime::hw::{CP, FIFO, PE, PI, VI};
+use rewiind_runtime::hw::{CP, FIFO, PE, PI, VI};
 
 pub const COPY_OUT: u32 = 0xa000;
 pub const FILTER_CENTER: u32 = (32 << 12) | (32 << 18);

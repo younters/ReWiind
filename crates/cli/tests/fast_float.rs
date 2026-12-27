@@ -49,12 +49,12 @@ fn fast_float_register_values_and_controls() {
     let disc = root.join("float.iso");
     fs::write(&disc, fixture(root, &code, &[]).iso).unwrap();
     let out = root.join("out");
-    let built = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+    let built = Command::new(env!("CARGO_BIN_EXE_rewiind"))
         .arg("build")
         .arg(&disc)
         .arg("--out")
         .arg(&out)
-        .args(["--fast-float", "--target", "alchemii-unknown-unknown"])
+        .args(["--fast-float", "--target", "rewiind-unknown-unknown"])
         .arg("--storage")
         .arg(root.join("library"))
         .output()
@@ -146,7 +146,7 @@ fn fast_float_ni_matches_default_for_denormals_and_signed_zeros() {
     load_word(&mut code, 4, data_address);
     code.extend([
         d(14, 3, 0, 0),                                     // li r3, 0
-        d(15, 0, 0, (alchemii_ppc::HID2_PSE >> 16) as i32), // lis r0, HID2[PSE]@h
+        d(15, 0, 0, (rewiind_ppc::HID2_PSE >> 16) as i32), // lis r0, HID2[PSE]@h
         mtspr(0, 920),                                      // mtspr HID2, r0
         (63 << 26) | (29 << 21) | (38 << 1),                // mtfsb1 NI
     ]);
@@ -226,7 +226,7 @@ fn fast_float_ni_matches_default_for_denormals_and_signed_zeros() {
     .unwrap();
     let out = root.join("out");
     for fast in [false, true] {
-        let mut build = Command::new(env!("CARGO_BIN_EXE_alchemii"));
+        let mut build = Command::new(env!("CARGO_BIN_EXE_rewiind"));
         build
             .arg("build")
             .arg(&disc)
@@ -249,7 +249,7 @@ fn fast_float_ni_matches_default_for_denormals_and_signed_zeros() {
             out.clone()
         };
         let report = dir.join("report.json");
-        let run = Command::new(dir.join("alchemii-game"))
+        let run = Command::new(dir.join("rewiind-game"))
             .arg(&disc)
             .args(["--max-cycles", "2000", "--report"])
             .arg(&report)
@@ -288,7 +288,7 @@ fn fast_float_ni_matches_default_for_denormals_and_signed_zeros() {
             })
     {
         let web = root.join("web");
-        let built = Command::new(env!("CARGO_BIN_EXE_alchemii"))
+        let built = Command::new(env!("CARGO_BIN_EXE_rewiind"))
             .arg("build")
             .arg(&disc)
             .args(["--target", "web", "--fast-float", "--out"])

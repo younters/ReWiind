@@ -6,9 +6,9 @@ pub use gfx::output::RenderMode;
 pub use hw::{AudioBlock, Controller, ExternalSignals, Frame, HardwareConfig, Host, Switches};
 pub use jit::{EvalOpKind, JitStats};
 pub use memory::{Bus, BusRead, BusWrite, NullBus, RegionStore};
-pub use alchemii_ppc as ppc;
-pub use alchemii_render as rendering;
-pub use alchemii_wii::services as wii;
+pub use rewiind_ppc as ppc;
+pub use rewiind_render as rendering;
+pub use rewiind_wii::services as wii;
 
 /// A compiled region: `(machine, entry block, deadline, call depth) -> next dispatch id`.
 /// Stage 4 defines these in LLVM IR, so they use the C calling convention (spec 01 section 5).
@@ -852,7 +852,7 @@ impl Machine {
 
     pub fn insert_memory_card(
         &mut self,
-        slot: alchemii_card::Slot,
+        slot: rewiind_card::Slot,
         image: Vec<u8>,
     ) -> Result<(), String> {
         self.hardware
@@ -864,12 +864,12 @@ impl Machine {
         Ok(())
     }
 
-    pub fn memory_cards(&self) -> Option<&[Option<alchemii_card::Card>; 2]> {
+    pub fn memory_cards(&self) -> Option<&[Option<rewiind_card::Card>; 2]> {
         self.hardware.as_ref().map(|hardware| hardware.cards())
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn memory_cards_mut(&mut self) -> Option<&mut [Option<alchemii_card::Card>; 2]> {
+    pub(crate) fn memory_cards_mut(&mut self) -> Option<&mut [Option<rewiind_card::Card>; 2]> {
         self.hardware.as_mut().map(|hardware| hardware.cards_mut())
     }
 
@@ -1012,8 +1012,8 @@ impl Machine {
     pub fn initialize_wii_services(
         &mut self,
         disc: wii::DiscInfo,
-        info: &alchemii_wii::ConsoleInfo,
-        settings: &alchemii_wii::ConsoleSettings,
+        info: &rewiind_wii::ConsoleInfo,
+        settings: &rewiind_wii::ConsoleSettings,
     ) -> Result<(), String> {
         self.initialize_wii_services_with_executable(disc, info, settings, None)
     }
@@ -1021,8 +1021,8 @@ impl Machine {
     fn initialize_wii_services_with_executable(
         &mut self,
         disc: wii::DiscInfo,
-        info: &alchemii_wii::ConsoleInfo,
-        settings: &alchemii_wii::ConsoleSettings,
+        info: &rewiind_wii::ConsoleInfo,
+        settings: &rewiind_wii::ConsoleSettings,
         executable: Option<hw::ExtensionExecutable<'_>>,
     ) -> Result<(), String> {
         let files =
@@ -1040,7 +1040,7 @@ impl Machine {
         Ok(())
     }
 
-    pub fn wii_storage_changes(&mut self, flush: bool) -> Vec<alchemii_wii::storage::Change> {
+    pub fn wii_storage_changes(&mut self, flush: bool) -> Vec<rewiind_wii::storage::Change> {
         self.hardware
             .as_mut()
             .map_or_else(Vec::new, |hardware| hardware.storage_changes(flush))
@@ -1056,7 +1056,7 @@ impl Machine {
     pub fn plug_remote_extension(
         &mut self,
         index: usize,
-        kind: alchemii_wii::remote::ExtensionKind,
+        kind: rewiind_wii::remote::ExtensionKind,
         motion_plus: bool,
     ) {
         let (now, hz) = (self.time, self.config.core_hz);
@@ -1089,7 +1089,7 @@ impl Machine {
     }
 
     /// The GX decoder's command counts.
-    pub fn gx_counts(&self) -> alchemii_gx::Counts {
+    pub fn gx_counts(&self) -> rewiind_gx::Counts {
         self.hardware
             .as_ref()
             .map_or_else(Default::default, hw::Chipset::gx_counts)
@@ -2020,7 +2020,7 @@ impl Machine {
 
     /// `play_after_unwind`, and where `run_regions` would call the next region's trampoline
     /// with nothing in between, the slice that trampoline would start first. The driver of
-    /// direct Play functions (`alchemii_play_drive`) then calls the next direct function
+    /// direct Play functions (`rewiind_play_drive`) then calls the next direct function
     /// itself instead of returning to `run_regions`.
     ///
     /// The low half is the next dispatch id, as `play_after_unwind` returns it. The high half
@@ -4792,7 +4792,7 @@ mod call_tests {
     #[cfg(feature = "play-v2")]
     #[test]
     fn dispatch_memo_answers_as_a_fresh_lookup() {
-        use alchemii_ppc::State as _;
+        use rewiind_ppc::State as _;
         const PC: u32 = 0x8000_1000;
         const WORDS: [[u8; 4]; 4] = [
             0x6000_0000u32.to_be_bytes(), // nop

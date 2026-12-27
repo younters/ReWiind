@@ -7,7 +7,7 @@
 //! all the rules. The caller has written the register to the machine, and reads it back.
 
 use super::PlayConfig;
-use alchemii_runtime::region_abi::Layout;
+use rewiind_runtime::region_abi::Layout;
 
 /// The function for a load or store of one lane or both.
 pub(super) fn name(store: bool, single: bool) -> &'static str {
@@ -347,8 +347,8 @@ pub(super) fn functions(lay: &Layout, play: PlayConfig, wii: bool) -> String {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
-    use alchemii_ppc::{Access, HID2_LCE, HID2_PSE, MSR_DR, MSR_FP, State as _, Store};
-    use alchemii_runtime::{
+    use rewiind_ppc::{Access, HID2_LCE, HID2_PSE, MSR_DR, MSR_FP, State as _, Store};
+    use rewiind_runtime::{
         Config, HardwareConfig, Host, Machine, NullBus, Profile, Stop,
         region_abi::{self, pprt_psq_load, pprt_psq_store},
     };
@@ -407,7 +407,7 @@ define i32 @test_{store}(ptr %m, i32 %a, i32 %r, i32 %g, i64 %t, i32 %pc) {{
         text += super::super::EPILOGUE;
         static BUILDS: AtomicU32 = AtomicU32::new(0);
         let build = BUILDS.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("alchemii-psq-{}-{build}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rewiind-psq-{}-{build}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (source, library) = (dir.join("psq.ll"), dir.join("psq.so"));
         std::fs::write(&source, text).unwrap();

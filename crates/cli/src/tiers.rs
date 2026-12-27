@@ -6,7 +6,7 @@
 
 use crate::emit::Tier;
 use crate::lift::{CompiledRegion, Program, Region};
-use alchemii_runtime::LearnedEntry;
+use rewiind_runtime::LearnedEntry;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -207,7 +207,7 @@ pub fn select(
 ) -> Result<Selection> {
     let hashes: Vec<_> = regions
         .iter()
-        .map(|region| alchemii_runtime::section_sha256(region.bytes))
+        .map(|region| rewiind_runtime::section_sha256(region.bytes))
         .collect();
     let mut samples = vec![None::<u64>; program.compiled.len()];
     let (mut used, mut ignored) = (0, 0);
@@ -267,7 +267,7 @@ impl Selection {
         Err(format!(
             "--play-tiers {} needs a profile that names translated code, and this build has none \
              ({} profile entries used, {} ignored). Record one with a run of a Play v2 build of \
-             this disc: alchemii-game <disc> --play --headless --learn-entries --report <file> \
+             this disc: rewiind-game <disc> --play --headless --learn-entries --report <file> \
              adds its samples to the list in the cache beside the executable. Then build in the \
              same directory, or pass that list with --play-profile <file>",
             policy.name(),

@@ -601,7 +601,7 @@ fn jit_diagnostics_track_dispatch_admission_hot_table_memory_eval_and_perf_map()
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let map_path = map_dir.join(format!("alchemii-jit-test-perf-{}.map", std::process::id()));
+    let map_path = map_dir.join(format!("rewiind-jit-test-perf-{}.map", std::process::id()));
     let _ = std::fs::remove_file(&map_path);
     m.set_jit_perf_map_path(map_path.clone());
 

@@ -5,7 +5,7 @@
 //! the per-vertex arithmetic, and every lane does exactly the scalar operations the vertex
 //! would get on its own.
 
-use alchemii_gx::{State, Vertex};
+use rewiind_gx::{State, Vertex};
 
 use crate::lanes::{
     self, F, Mask, Matrix3, Matrix4, V3, and, dot_with, matrix3_with, matrix4_with, normalise,

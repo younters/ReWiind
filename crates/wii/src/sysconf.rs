@@ -74,10 +74,11 @@ fn default_items(settings: &ConsoleSettings) -> Vec<Item> {
     product_code[2] = 0x14;
 
     let mut nickname = vec![0; 0x16];
-    nickname[..16].copy_from_slice(&[
-        0, b'P', 0, b'o', 0, b'r', 0, b'p', 0, b'o', 0, b'i', 0, b's', 0, b'e',
-    ]);
-    nickname[0x14..].copy_from_slice(&8_u16.to_be_bytes());
+    let name = b"ReWiind";
+    for (i, &byte) in name.iter().enumerate() {
+        nickname[2 * i + 1] = byte;
+    }
+    nickname[0x14..].copy_from_slice(&(name.len() as u16).to_be_bytes());
 
     let mut remotes = vec![0; 1 + 16 * 70];
     remotes[0] = 4;

@@ -6,7 +6,7 @@ use super::{
     ramp_planes,
 };
 use crate::hw::Context;
-use alchemii_accelerator::Memory;
+use rewiind_accelerator::Memory;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeSet, sync::OnceLock};
 
@@ -250,7 +250,7 @@ fn decode_voice<const N: usize>(
     let mut memory = MainMemory(RefCell::new(cx));
     static COEFFICIENTS: OnceLock<Vec<u16>> = OnceLock::new();
     let coefficients =
-        COEFFICIENTS.get_or_init(|| alchemii_dsp::Core::new().coefficients().to_vec());
+        COEFFICIENTS.get_or_init(|| rewiind_dsp::Core::new().coefficients().to_vec());
     let mut samples = decode_samples::<N, true>(
         &mut source,
         &mut memory,

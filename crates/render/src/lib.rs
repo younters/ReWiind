@@ -5,7 +5,7 @@
 pub mod display;
 pub mod stream;
 
-use alchemii_gx::{DirectVertices, Primitive, State, Vertex, VertexBatch};
+use rewiind_gx::{DirectVertices, Primitive, State, Vertex, VertexBatch};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -499,7 +499,7 @@ pub trait Sink {
         images: &[Option<Arc<Image>>; 8],
         copy_dependencies: &[u64],
     ) {
-        for (count, bytes) in alchemii_gx::split_run(counts, bytes) {
+        for (count, bytes) in rewiind_gx::split_run(counts, bytes) {
             self.submit_direct_draw(
                 state,
                 primitive,

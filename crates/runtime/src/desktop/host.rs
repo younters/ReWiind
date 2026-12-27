@@ -1,5 +1,5 @@
 //! The session API between the desktop game loop and a shell that owns the window
-//! (docs/rune-gui-rust.md, "Crates"). The Rune shell (`alchemii-gui-rune`) implements
+//! (docs/rune-gui-rust.md, "Crates"). The Rune shell (`rewiind-gui-rune`) implements
 //! [`WindowHost`] and installs it before `desktop::run`; nothing here links Rune.
 //!
 //! With a host installed, `desktop::run` runs the guest session on its own thread and hands
@@ -103,9 +103,9 @@ pub struct SettingsContext {
     pub config: std::path::PathBuf,
     pub explicit_config: Option<std::path::PathBuf>,
     pub legacy: std::path::PathBuf,
-    pub identity: Option<alchemii_gui::display::Identity>,
-    pub flags: alchemii_gui::display::Values,
-    pub capabilities: alchemii_gui::display::Capabilities,
+    pub identity: Option<rewiind_gui::display::Identity>,
+    pub flags: rewiind_gui::display::Values,
+    pub capabilities: rewiind_gui::display::Capabilities,
     pub storage: std::path::PathBuf,
     pub volume_override: Option<f32>,
     pub mute_override: bool,
@@ -117,7 +117,7 @@ pub struct SettingsContext {
 
 #[cfg(feature = "window-shell")]
 impl SettingsContext {
-    pub fn display(&self) -> Result<alchemii_gui::display::Preferences, String> {
+    pub fn display(&self) -> Result<rewiind_gui::display::Preferences, String> {
         super::preferences::load_at(
             &self.user,
             &self.legacy,
@@ -129,12 +129,12 @@ impl SettingsContext {
 
     pub fn save_display(
         &self,
-        edits: &alchemii_gui::display::Edits,
+        edits: &rewiind_gui::display::Edits,
         all_games: bool,
     ) -> Result<(), String> {
         let identity = self.identity.as_ref().filter(|_| !all_games);
         super::preferences::edit(&self.user, |settings| {
-            alchemii_gui::display::update(settings, identity, edits);
+            rewiind_gui::display::update(settings, identity, edits);
         })
     }
 }
@@ -150,7 +150,7 @@ pub struct ControllerStatus {
     /// The per-user settings file, which holds the DSU servers.
     pub user_settings: Option<std::path::PathBuf>,
     /// Connected game controllers by position.
-    pub gamepads: Vec<Option<alchemii_gui::ports::Gamepad>>,
+    pub gamepads: Vec<Option<rewiind_gui::ports::Gamepad>>,
     /// Real Remotes connected, by driver slot.
     pub real_remotes: [bool; 4],
     /// The session drives real Remotes (the `real_remotes` setting was on at start).
@@ -169,7 +169,7 @@ pub struct ControllerStatus {
     pub motion_plus_override: [bool; 4],
 }
 
-pub use alchemii_gui::calibration::*;
+pub use rewiind_gui::calibration::*;
 
 /// The pointer actions HOME's controller page offers (the in-game menu's one-shot entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +246,7 @@ pub trait FrameSink: Send + Sync {
 
     /// An IOSurface the GPU writes; the frame says when.
     #[cfg(all(target_os = "macos", feature = "gpu"))]
-    fn metal(&self, frame: alchemii_metal::export::ExportedFrame);
+    fn metal(&self, frame: rewiind_metal::export::ExportedFrame);
 }
 
 /// The shell side of the window: it takes the main thread until the window closes.
@@ -291,7 +291,7 @@ pub struct HostLink {
     settings: std::sync::OnceLock<SettingsContext>,
     picture_size: Mutex<Option<[usize; 2]>>,
     #[cfg(feature = "window-shell")]
-    shown: Mutex<Option<alchemii_gui::display::Shown>>,
+    shown: Mutex<Option<rewiind_gui::display::Shown>>,
     recording: Mutex<Option<u64>>,
 }
 
@@ -365,13 +365,13 @@ impl HostLink {
 
     /// The last picture's size at the rendering scale, and its place in the window's pixels.
     #[cfg(feature = "window-shell")]
-    pub fn shown(&self) -> Option<alchemii_gui::display::Shown> {
+    pub fn shown(&self) -> Option<rewiind_gui::display::Shown> {
         *lock(&self.shown)
     }
 
     #[cfg(feature = "window-shell")]
     pub fn set_shown(&self, picture: [usize; 2], [_, _, width, height]: [f32; 4]) {
-        *lock(&self.shown) = Some(alchemii_gui::display::Shown {
+        *lock(&self.shown) = Some(rewiind_gui::display::Shown {
             picture: picture.map(|v| v as u32),
             output: [width, height].map(|v| v.round() as u32),
         });
@@ -616,10 +616,10 @@ impl HostLink {
     }
 }
 
-/// `ALCHEMII_RUNE_STATS`, read once: the link's diagnostics.
+/// `REWIIND_RUNE_STATS`, read once: the link's diagnostics.
 fn stats() -> bool {
     static STATS: OnceLock<bool> = OnceLock::new();
-    *STATS.get_or_init(|| std::env::var_os("ALCHEMII_RUNE_STATS").is_some())
+    *STATS.get_or_init(|| std::env::var_os("REWIIND_RUNE_STATS").is_some())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -629,7 +629,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Phones and DSU pads in a menu: the navigation of [`MenuPads`], and where they point.
 #[derive(Default)]
 pub struct MenuPhones {
-    navigation: alchemii_gui::pads::PadNavigation,
+    navigation: rewiind_gui::pads::PadNavigation,
     epoch: Option<std::time::Instant>,
     point: Option<Option<[f32; 2]>>,
 }
@@ -682,7 +682,7 @@ impl MenuPads {
     }
 
     /// The connected controllers by position, for the Controllers screen (spec 06d).
-    pub fn devices(&self) -> Vec<Option<alchemii_gui::ports::Gamepad>> {
+    pub fn devices(&self) -> Vec<Option<rewiind_gui::ports::Gamepad>> {
         self.pads.devices()
     }
 

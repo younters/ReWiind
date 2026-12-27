@@ -1,4 +1,4 @@
-use alchemii_pixel::Registers;
+use rewiind_pixel::Registers;
 
 mod common;
 

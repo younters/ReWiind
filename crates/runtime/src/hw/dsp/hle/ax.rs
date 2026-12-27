@@ -138,7 +138,7 @@ fn packs_guest_stereo_right_first_with_saturation() {
 
 #[test]
 fn ax_adpcm_uses_the_shared_accelerator_and_signed_nibbles() {
-    use alchemii_accelerator::{Accelerator, Memory};
+    use rewiind_accelerator::{Accelerator, Memory};
 
     struct Packet([u8; 8]);
     impl Memory for Packet {
@@ -373,7 +373,7 @@ struct VoiceTiming {
 #[cfg(test)]
 fn early_voice_samples(
     voice: &mut [u16; 96],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
 ) -> Option<[i16; 32]> {
     decode_early_slice(voice, memory, coefficients, &mut SliceTiming::default())
@@ -381,7 +381,7 @@ fn early_voice_samples(
 
 fn decode_early_slice(
     voice: &mut [u16; 96],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
     timing: &mut SliceTiming,
 ) -> Option<[i16; 32]> {
@@ -390,7 +390,7 @@ fn decode_early_slice(
 
 fn decode_slice(
     voice: &mut [u16],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
     timing: &mut SliceTiming,
     play: Option<Revision>,
@@ -402,12 +402,12 @@ fn decode_slice(
 // envelope and fixed slice size, including the exact renderer.
 fn decode_samples<const N: usize, const UNSIGNED_ENVELOPE: bool>(
     voice: &mut [u16],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
     timing: &mut SliceTiming,
     play: Option<Revision>,
 ) -> Option<[i16; N]> {
-    use alchemii_accelerator::Accelerator;
+    use rewiind_accelerator::Accelerator;
     if voice[7] == 0 {
         return Some([0; N]);
     }
@@ -548,7 +548,7 @@ fn render_early_voice(
     planes: &mut Planes,
     voice: &mut [u16; 96],
     updates: &[u16; 64],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
 ) -> Option<bool> {
     render_timed_voice(planes, voice, updates, memory, coefficients, false).map(|v| v.delay_seen)
@@ -558,7 +558,7 @@ fn render_timed_voice(
     planes: &mut Planes,
     voice: &mut [u16; 96],
     updates: &[u16; 64],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coefficients: &[u16],
     first: bool,
 ) -> Option<VoiceTiming> {
@@ -636,7 +636,7 @@ fn render_timed_voice(
 #[test]
 fn slice_updates_are_ordered_and_an_uncovered_voice_publishes_nothing() {
     struct NoSource;
-    impl alchemii_accelerator::Memory for NoSource {
+    impl rewiind_accelerator::Memory for NoSource {
         fn read(&self, _: u32) -> u8 {
             unreachable!("zero ratio consumes no source samples");
         }
@@ -721,7 +721,7 @@ fn slice_updates_are_ordered_and_an_uncovered_voice_publishes_nothing() {
 #[test]
 fn early_linear_converter_rounds_the_saturated_increment_to_nearest_even() {
     struct NoSource;
-    impl alchemii_accelerator::Memory for NoSource {
+    impl rewiind_accelerator::Memory for NoSource {
         fn read(&self, _: u32) -> u8 {
             unreachable!()
         }
@@ -763,7 +763,7 @@ fn early_linear_converter_rounds_the_saturated_increment_to_nearest_even() {
 #[test]
 fn early_pcm_rate_converters_preserve_phase_and_decoder_state_across_lists() {
     struct Ramp;
-    impl alchemii_accelerator::Memory for Ramp {
+    impl rewiind_accelerator::Memory for Ramp {
         fn read(&self, addr: u32) -> u8 {
             let index = (addr / 2).wrapping_sub(0x1000);
             let sample = if index < 320 {
@@ -778,7 +778,7 @@ fn early_pcm_rate_converters_preserve_phase_and_decoder_state_across_lists() {
         }
     }
     // Exact fixture: PCM16 ramp, phase 0.25, unity envelope minus one.
-    let core = alchemii_dsp::Core::new();
+    let core = rewiind_dsp::Core::new();
     for (mode, ratio_high, first, next, cursor) in [
         (
             0,
@@ -990,7 +990,7 @@ fn measured_melee_voice(v: &[u16; 96]) -> bool {
 fn render_melee_voice(
     planes: &mut Planes,
     v: &mut [u16; 96],
-    memory: &mut dyn alchemii_accelerator::Memory,
+    memory: &mut dyn rewiind_accelerator::Memory,
     coef: &[u16],
     first: bool,
     history: [i16; 32],

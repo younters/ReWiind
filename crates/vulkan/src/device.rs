@@ -75,10 +75,10 @@ pub struct Options {
 
 impl Options {
     /// The default for this build: validation with synchronization checks in debug builds when
-    /// the layer is installed, nothing in release builds. `ALCHEMII_VULKAN_VALIDATION=1`
+    /// the layer is installed, nothing in release builds. `REWIIND_VULKAN_VALIDATION=1`
     /// requires both in any build, `=0` turns them off.
     pub fn for_build() -> Self {
-        match std::env::var("ALCHEMII_VULKAN_VALIDATION").as_deref() {
+        match std::env::var("REWIIND_VULKAN_VALIDATION").as_deref() {
             Ok("1") => {
                 return Self {
                     surface_extensions: Vec::new(),
@@ -299,7 +299,7 @@ impl Device {
         let mut validation_features =
             vk::ValidationFeaturesEXT::default().enabled_validation_features(&enables);
         let application = vk::ApplicationInfo::default()
-            .application_name(c"Alchemii")
+            .application_name(c"ReWiind")
             .api_version(vk::API_VERSION_1_3);
         let layers: Vec<*const std::ffi::c_char> = layer.iter().map(|name| name.as_ptr()).collect();
         let mut instance_info = vk::InstanceCreateInfo::default()

@@ -8,8 +8,8 @@ use std::{
     sync::Arc,
 };
 
-use alchemii_gx::{Primitive, State, VertexBatch};
-use alchemii_render::{Band, Command, Range, Sink};
+use rewiind_gx::{Primitive, State, VertexBatch};
+use rewiind_render::{Band, Command, Range, Sink};
 
 mod provenance;
 
@@ -102,7 +102,7 @@ pub(crate) struct Output {
     capture_texture_keys: bool,
     images: Images,
     next_image: u64,
-    copies: VecDeque<(alchemii_render::Copy, CopyRows)>,
+    copies: VecDeque<(rewiind_render::Copy, CopyRows)>,
     /// The latest display copies, newest last, whether or not RAM has their pixels.
     display_copies: VecDeque<DisplayCopy>,
     pending_copy_pixels: usize,
@@ -128,7 +128,7 @@ pub(crate) struct Output {
     last_draw_bp_version: u64,
     last_draw_ram_epoch: u64,
     last_draw_tmem_generation: u64,
-    pub(crate) last_draw_images: [Option<Arc<alchemii_render::Image>>; 8],
+    pub(crate) last_draw_images: [Option<Arc<rewiind_render::Image>>; 8],
     /// The RAM each of `last_draw_images` came from: its base, its bytes with every level, and
     /// their generation when it was captured or last confirmed. A rebuild of the watched blocks
     /// keeps these watched, and a draw whose texture registers did not change reuses the images
@@ -297,7 +297,7 @@ impl Images {
 }
 
 struct CapturedImage {
-    packet: Arc<alchemii_render::Image>,
+    packet: Arc<rewiind_render::Image>,
     copy_dependencies: Vec<u64>,
     /// The RAM address of an image captured from RAM, whose `total` bytes stay watched.
     base: Option<u32>,
@@ -395,7 +395,7 @@ impl Output {
     #[cold]
     pub fn prepare_copy(
         &mut self,
-        new: &alchemii_render::Copy,
+        new: &rewiind_render::Copy,
         rows: &CopyRows,
         memory: &mut Context<'_>,
     ) {
@@ -485,7 +485,7 @@ impl Output {
 
     pub fn track_copy(
         &mut self,
-        copy: &alchemii_render::Copy,
+        copy: &rewiind_render::Copy,
         rows: CopyRows,
         memory: &mut Context<'_>,
     ) {
@@ -516,12 +516,12 @@ impl Output {
         );
     }
 
-    fn copy_pixels(copy: &alchemii_render::Copy) -> usize {
+    fn copy_pixels(copy: &rewiind_render::Copy) -> usize {
         let [width, height] = copy.retained_size();
         width as usize * height as usize
     }
 
-    fn remove_copy(&mut self, index: usize) -> alchemii_render::Copy {
+    fn remove_copy(&mut self, index: usize) -> rewiind_render::Copy {
         let (copy, _) = self.copies.remove(index).expect("copy index is valid");
         self.pending_copy_pixels -= Self::copy_pixels(&copy);
         self.index_removed_copy(
@@ -746,7 +746,7 @@ impl Output {
         self.ram.watched_pages()
     }
 
-    fn touches(copy: &alchemii_render::Copy, rows: &CopyRows, address: u32, width: usize) -> bool {
+    fn touches(copy: &rewiind_render::Copy, rows: &CopyRows, address: u32, width: usize) -> bool {
         let base = copy.destination as usize;
         let start = address as usize;
         let end = start.saturating_add(width);
@@ -765,7 +765,7 @@ impl Output {
 
     fn pending_copy_touches(
         &self,
-        copy: &alchemii_render::Copy,
+        copy: &rewiind_render::Copy,
         rows: &CopyRows,
         address: u32,
         width: usize,
@@ -1025,7 +1025,7 @@ impl Output {
                 == self.ram.generation(address, bytes)
     }
 
-    pub fn note_display_copy(&mut self, copy: &alchemii_render::Copy) {
+    pub fn note_display_copy(&mut self, copy: &rewiind_render::Copy) {
         let Some(range) = copy.range.filter(|_| copy.control & (1 << 14) != 0) else {
             return;
         };
@@ -1112,7 +1112,7 @@ impl Output {
     fn read_copy_at(
         &mut self,
         index: usize,
-    ) -> Option<(alchemii_render::Copy, alchemii_render::CopyPixels)> {
+    ) -> Option<(rewiind_render::Copy, rewiind_render::CopyPixels)> {
         let range = self.copies[index]
             .0
             .range
@@ -1582,7 +1582,7 @@ impl Output {
         self.sink.keeps_runs()
     }
 
-    /// Draw a run and have the sink keep its vertices, as [`alchemii_gx::Sink`] describes.
+    /// Draw a run and have the sink keep its vertices, as [`rewiind_gx::Sink`] describes.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_new_run(
         &mut self,
@@ -1634,7 +1634,7 @@ impl Output {
         )
     }
 
-    /// Draws that share everything but their vertices, as [`alchemii_gx::Sink`] describes.
+    /// Draws that share everything but their vertices, as [`rewiind_gx::Sink`] describes.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_direct_run(
         &mut self,
@@ -1667,16 +1667,16 @@ impl Output {
         state: &State,
         epoch: u64,
         memory: &mut Context<'_>,
-        previous: &mut [Option<Arc<alchemii_render::Image>>; 8],
+        previous: &mut [Option<Arc<rewiind_render::Image>>; 8],
         ranges: &mut [Option<(u32, usize, u64)>; 8],
-    ) -> ([Option<Arc<alchemii_render::Image>>; 8], Vec<u64>, bool) {
+    ) -> ([Option<Arc<rewiind_render::Image>>; 8], Vec<u64>, bool) {
         // Capture only the images the TEV stages reference. The renderer prepares the
         // colour and alpha operations when it consumes the draw.
         let mask = texture_maps(state);
         let lookup_count = lookup_count(state);
         let keyed_levels = |map: usize, image: Image| {
             let unit = (map / 4 * 32 + map % 4) as u8;
-            alchemii_render::keyed_levels(state.bp(0x80 + unit), state.bp(0x84 + unit), image.size)
+            rewiind_render::keyed_levels(state.bp(0x80 + unit), state.bp(0x84 + unit), image.size)
         };
         let mut copy_dependencies = Vec::new();
         let mut cacheable = true;
@@ -1874,7 +1874,7 @@ impl Output {
                     9 => 256,
                     _ => 16384,
                 };
-                alchemii_render::Palette {
+                rewiind_render::Palette {
                     format: (image.tlut >> 10) & 3,
                     bytes: palette.bytes[..palette.bytes.len().min(count * 2)].to_vec(),
                 }
@@ -1894,7 +1894,7 @@ impl Output {
             };
             copy_dependencies.extend(&dependencies);
             self.next_image += 1;
-            let packet = Arc::new(alchemii_render::Image {
+            let packet = Arc::new(rewiind_render::Image {
                 key_mip,
                 key_unavailable,
                 retained_mips,
@@ -2790,11 +2790,11 @@ impl Output {
     /// Track a pending copy of `bytes` bytes to `destination`, with no pixels to read.
     pub(crate) fn add_pending_copy_for_test(&mut self, destination: u32, bytes: usize) {
         let generation = self.ram.generation(destination, bytes);
-        let copy = alchemii_render::Copy {
+        let copy = rewiind_render::Copy {
             pending_ram: true,
-            state: alchemii_gx::Decoder::new().state().clone(),
+            state: rewiind_gx::Decoder::new().state().clone(),
             control: 0,
-            rect: alchemii_render::Rect {
+            rect: rewiind_render::Rect {
                 x: 0,
                 y: 0,
                 width: 8,
@@ -2884,7 +2884,7 @@ mod tests {
         let capture = |id| CapturedImage {
             copy_dependencies: Vec::new(),
             base: None,
-            packet: Arc::new(alchemii_render::Image {
+            packet: Arc::new(rewiind_render::Image {
                 key_mip: None,
                 key_unavailable: false,
                 retained_mips: None,
@@ -2928,7 +2928,7 @@ mod tests {
         let capture = |id, total, ram| CapturedImage {
             copy_dependencies: Vec::new(),
             base: None,
-            packet: Arc::new(alchemii_render::Image {
+            packet: Arc::new(rewiind_render::Image {
                 key_mip: None,
                 key_unavailable: false,
                 retained_mips: None,
@@ -3153,9 +3153,9 @@ mod tests {
     }
 
     /// Cache an image captured from `bytes` at `base`, as `capture_draw_resources` does.
-    fn cache(output: &mut Output, base: u32, bytes: usize) -> (Arc<alchemii_render::Image>, u64) {
+    fn cache(output: &mut Output, base: u32, bytes: usize) -> (Arc<rewiind_render::Image>, u64) {
         let ram = output.ram.texture_range(base, bytes).generation;
-        let packet = Arc::new(alchemii_render::Image {
+        let packet = Arc::new(rewiind_render::Image {
             key_mip: None,
             key_unavailable: false,
             retained_mips: None,
@@ -3274,7 +3274,7 @@ mod tests {
         let capture = |base: Option<u32>, total| CapturedImage {
             copy_dependencies: Vec::new(),
             base,
-            packet: Arc::new(alchemii_render::Image {
+            packet: Arc::new(rewiind_render::Image {
                 key_mip: None,
                 key_unavailable: false,
                 retained_mips: None,
@@ -3335,7 +3335,7 @@ mod tests {
         let capture = |total| CapturedImage {
             copy_dependencies: Vec::new(),
             base: None,
-            packet: Arc::new(alchemii_render::Image {
+            packet: Arc::new(rewiind_render::Image {
                 key_mip: None,
                 key_unavailable: false,
                 retained_mips: None,
@@ -3423,11 +3423,11 @@ mod tests {
         // A pending copy, watched here only through the copy itself.
         let pending = output.ram.texture_range(0x1000_8000, 128);
         output.copies.push_back((
-            alchemii_render::Copy {
+            rewiind_render::Copy {
                 pending_ram: true,
-                state: alchemii_gx::Decoder::new().state().clone(),
+                state: rewiind_gx::Decoder::new().state().clone(),
                 control: 0,
-                rect: alchemii_render::Rect {
+                rect: rewiind_render::Rect {
                     x: 0,
                     y: 0,
                     width: 8,
@@ -3584,12 +3584,12 @@ mod tests {
         )
     }
 
-    fn pending_copy(destination: u32, bytes: usize, generation: u64) -> alchemii_render::Copy {
-        alchemii_render::Copy {
+    fn pending_copy(destination: u32, bytes: usize, generation: u64) -> rewiind_render::Copy {
+        rewiind_render::Copy {
             pending_ram: true,
-            state: alchemii_gx::Decoder::new().state().clone(),
+            state: rewiind_gx::Decoder::new().state().clone(),
             control: 0,
-            rect: alchemii_render::Rect {
+            rect: rewiind_render::Rect {
                 x: 0,
                 y: 0,
                 width: 8,
@@ -4204,7 +4204,7 @@ mod tests {
 
     /// The intro video's pattern: each frame, a guest loop rewrites a 330 KB texture with
     /// four-byte stores in order, then the texture is observed. Time per frame with and
-    /// without runs stamped ahead. Run with `cargo test --release -p alchemii-runtime
+    /// without runs stamped ahead. Run with `cargo test --release -p rewiind-runtime
     /// --features play-v2 --lib -- --ignored --nocapture video_fill`.
     #[test]
     #[ignore = "micro-benchmark"]
@@ -4343,11 +4343,11 @@ mod tests {
                 true,
                 span,
             );
-            let copy = alchemii_render::Copy {
+            let copy = rewiind_render::Copy {
                 pending_ram: true,
-                state: alchemii_gx::Decoder::new().state().clone(),
+                state: rewiind_gx::Decoder::new().state().clone(),
                 control: 1 << 14,
-                rect: alchemii_render::Rect {
+                rect: rewiind_render::Rect {
                     x: 0,
                     y: 0,
                     width: WIDTH as u32,

@@ -1,6 +1,6 @@
 //! The small menu in the window's title bar, with two choices that have nothing to do with each
-//! other: which home screen the app has, Alchemii's own or the player's own Wii Menu, and which
-//! HOME Menu a Wii game opens, Alchemii's or the one on its disc (specs 06d and 07). The home
+//! other: which home screen the app has, ReWiind's own or the player's own Wii Menu, and which
+//! HOME Menu a Wii game opens, ReWiind's or the one on its disc (specs 06d and 07). The home
 //! menu shows it over its tiles, and a title's window while it is a window, or in full screen
 //! with its HOME screen.
 
@@ -14,13 +14,13 @@ use rune::{Color as C, El, Tx, col, el, row};
 use serde::{Deserialize, Serialize};
 
 /// Tells a title's window about the main screen ([`Place`]). Without it that choice isn't offered.
-pub const PLACE_ENV: &str = "ALCHEMII_MAIN_SCREEN";
+pub const PLACE_ENV: &str = "REWIIND_MAIN_SCREEN";
 
 /// Tells the Wii Menu's window what can be in its drive ([`crate::panels::Discs`]).
-pub const DISCS_ENV: &str = "ALCHEMII_DISCS";
+pub const DISCS_ENV: &str = "REWIIND_DISCS";
 
 /// Tells the Wii Menu's window what went wrong before it came back, as its first line.
-pub const NOTICE_ENV: &str = "ALCHEMII_NOTICE";
+pub const NOTICE_ENV: &str = "REWIIND_NOTICE";
 
 /// What a title's window has to do with the main screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,16 +53,16 @@ impl Place {
 #[serde(rename_all = "snake_case")]
 pub enum MainScreen {
     #[default]
-    Alchemii,
+    ReWiind,
     WiiMenu,
 }
 
 impl MainScreen {
-    pub const ALL: [MainScreen; 2] = [MainScreen::Alchemii, MainScreen::WiiMenu];
+    pub const ALL: [MainScreen; 2] = [MainScreen::ReWiind, MainScreen::WiiMenu];
 
     pub fn name(self) -> &'static str {
         match self {
-            MainScreen::Alchemii => "Alchemii",
+            MainScreen::ReWiind => "ReWiind",
             MainScreen::WiiMenu => "Wii",
         }
     }
@@ -70,7 +70,7 @@ impl MainScreen {
     /// The element key of its line in the menu.
     pub(crate) fn key(self) -> &'static str {
         match self {
-            MainScreen::Alchemii => "title-home-alchemii",
+            MainScreen::ReWiind => "title-home-rewiind",
             MainScreen::WiiMenu => "title-home-wii",
         }
     }
@@ -137,7 +137,7 @@ impl Choices {
         match &self.home {
             Some(Home::Adding(far)) => far,
             Some(Home::At(main)) => main.name(),
-            Some(Home::Add) => MainScreen::Alchemii.name(),
+            Some(Home::Add) => MainScreen::ReWiind.name(),
             None => "HOME Menu",
         }
     }
@@ -154,9 +154,9 @@ impl Choices {
             lines.push(Line::Head("Home screen"));
             let at = |main| match home {
                 Home::At(at) => *at == main,
-                _ => main == MainScreen::Alchemii,
+                _ => main == MainScreen::ReWiind,
             };
-            let own = MainScreen::Alchemii;
+            let own = MainScreen::ReWiind;
             lines.push(pick(own.key(), own.name(), at(own), Choice::Home(own)));
             lines.push(match home {
                 Home::At(_) => {
@@ -173,12 +173,12 @@ impl Choices {
             }
             lines.push(Line::Head("HOME Menu in games"));
             for (key, name, own) in [
-                ("title-guest-alchemii", "Alchemii", false),
+                ("title-guest-rewiind", "ReWiind", false),
                 ("title-guest-wii", "Wii", true),
             ] {
                 lines.push(pick(key, name, guest == own, Choice::Guest(own)));
             }
-            lines.push(Line::Note("Hold HOME or press Escape for Alchemii’s."));
+            lines.push(Line::Note("Hold HOME or press Escape for ReWiind’s."));
         }
         lines
     }
@@ -344,7 +344,7 @@ fn button<S: Titled>(s: &S, choices: &Choices, rect: [f32; 4], open: bool) -> El
     let color = C::srgb(colors.text);
     let icon = match &choices.home {
         Some(Home::At(MainScreen::WiiMenu) | Home::Adding(_)) => Glyph::Channels,
-        Some(_) => Glyph::Fin,
+        Some(_) => Glyph::Twin,
         None => Glyph::Home,
     };
     let face = ui::raised(el().absolute(0., 0.).size(width, height), colors.face, 0.4)
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn the_button_keeps_clear_of_the_windows_buttons_and_edges() {
         for w in [320., 390., 640., 1280., 2560.] {
-            for text in ["Wii", "Alchemii", "Adding the Wii Menu, a long stage 100%"] {
+            for text in ["Wii", "ReWiind", "Adding the Wii Menu, a long stage 100%"] {
                 let [x, y, width, height] = place(w, text, None);
                 let left = if cfg!(target_os = "macos") {
                     BUTTONS
@@ -521,7 +521,7 @@ mod tests {
             home: Some(Home::Add),
             guest: None,
         };
-        assert_eq!(keys(add), ["title-home-alchemii", "title-home-add"]);
+        assert_eq!(keys(add), ["title-home-rewiind", "title-home-add"]);
         let all = Choices {
             home: Some(Home::At(MainScreen::WiiMenu)),
             guest: Some(false),
@@ -534,6 +534,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(chosen, ["title-home-wii", "title-guest-alchemii"]);
+        assert_eq!(chosen, ["title-home-wii", "title-guest-rewiind"]);
     }
 }

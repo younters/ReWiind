@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use alchemii_gfx::{
+use rewiind_gfx::{
     Aspect, Backend, Caps, Entry, EntryKind, ErrorFilter, Format, Id, Ids, Kind, Language, Limit,
     List, Pipeline, PipelineDesc, PipelineKind, ReadSlot, ReadState, Record, Ring, Roles, Sampler,
     SamplerDesc, Serial, Settled, Settlement, Shader, ShaderCode, Start, Status, Texture,
@@ -214,7 +214,7 @@ fn spare_kind(desc: &TextureDesc) -> bool {
 /// current group was made against, and whether a group is current.
 struct DrawState {
     pipeline: Pipeline,
-    entries: [Entry; alchemii_gfx::MAX_ENTRIES],
+    entries: [Entry; rewiind_gfx::MAX_ENTRIES],
     entry_count: u32,
     uniform_offset: u32,
     has_group: bool,
@@ -225,7 +225,7 @@ impl Default for DrawState {
     fn default() -> Self {
         Self {
             pipeline: Pipeline::NONE,
-            entries: [Entry::params(0); alchemii_gfx::MAX_ENTRIES],
+            entries: [Entry::params(0); rewiind_gfx::MAX_ENTRIES],
             entry_count: 0,
             uniform_offset: 0,
             has_group: false,
@@ -793,7 +793,7 @@ impl WebGpu {
             && desc.bindings.iter().any(|b| {
                 matches!(
                     b.ty,
-                    alchemii_gfx::BindingType::Texture {
+                    rewiind_gfx::BindingType::Texture {
                         multisampled: true,
                         ..
                     }
@@ -837,8 +837,8 @@ impl WebGpu {
         ]);
         for a in attributes {
             let format = match a.format {
-                alchemii_gfx::VertexFormat::Float32x4 => 0,
-                alchemii_gfx::VertexFormat::Float32x3 => 1,
+                rewiind_gfx::VertexFormat::Float32x4 => 0,
+                rewiind_gfx::VertexFormat::Float32x3 => 1,
                 other => panic!("gfx webgpu: vertex format {other:?} is not drawn in the browser"),
             };
             state.words(&[format, a.offset, a.location]);

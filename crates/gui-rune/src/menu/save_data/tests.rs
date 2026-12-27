@@ -36,7 +36,7 @@ impl Menu for Sample {
     }
 
     fn settings(&mut self) -> Result<crate::settings::Data, String> {
-        use alchemii_gui::display::{Preferences, Values};
+        use rewiind_gui::display::{Preferences, Values};
         Ok(crate::settings::Data {
             display: Preferences::read(
                 &serde_json::json!({}),
@@ -54,7 +54,7 @@ impl Menu for Sample {
             offered: Default::default(),
         })
     }
-    fn save_display(&mut self, _: &alchemii_gui::display::Edits) -> Result<(), String> {
+    fn save_display(&mut self, _: &rewiind_gui::display::Edits) -> Result<(), String> {
         Ok(())
     }
     fn save_sound(&mut self, _: crate::settings::Sound) -> Result<(), String> {
@@ -85,7 +85,7 @@ impl Menu for Sample {
             .into_iter()
             .enumerate()
             .map(|(i, changed)| EarlierCopy {
-                path: PathBuf::from(format!("/sample/recovery-{}.alchemii-backup", i + 1)),
+                path: PathBuf::from(format!("/sample/recovery-{}.rewiind-backup", i + 1)),
                 changed: Some(changed),
             })
             .collect())
@@ -203,7 +203,7 @@ fn choose_backup(rt: &mut Runtime<State>) {
     assert!(rt.find("save-all-restore").is_some());
     // Rune owns the platform picker's UI. Feed the picked file to the same handler.
     rt.update(|s, _| {
-        s.selected_restore_file(PathBuf::from("/sample/Family saves.alchemii-backup"))
+        s.selected_restore_file(PathBuf::from("/sample/Family saves.rewiind-backup"))
     });
     design::settle(rt);
 }
@@ -352,7 +352,7 @@ pub(crate) fn tour(visit: &mut impl crate::screens::Visit) {
     visit.see(&mut rt, "save");
     rt.update(|s, _| {
         let save = s.selected_target().unwrap();
-        let path = PathBuf::from("/sample/Orbit.alchemii-save");
+        let path = PathBuf::from("/sample/Orbit.rewiind-save");
         s.saves.restore = Some(Restore::Single(save, path));
     });
     visit.see(&mut rt, "save-restore-one");

@@ -1,8 +1,8 @@
-//! `alchemii remotes`: prints what connected real Wii Remotes report (spec 03f), to check a
+//! `rewiind remotes`: prints what connected real Wii Remotes report (spec 03f), to check a
 //! remote and its pairing without a game. Holding B turns the remote's motor on.
 
 use super::remotes::{self, RealRemotes};
-use alchemii_wii::remote::{Buttons, ExtensionKind, Input, Pointer};
+use rewiind_wii::remote::{Buttons, ExtensionKind, Input, Pointer};
 use std::{
     io::Write as _,
     time::{Duration, Instant},
@@ -175,7 +175,7 @@ pub fn watch_remotes(seconds: Option<u64>, trace: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alchemii_real_remote::{
+    use rewiind_real_remote::{
         Fake, FakeDevice, IrPoint, RealRemoteManager, framing::Hidapi, test_reports::*,
     };
 
@@ -206,7 +206,7 @@ mod tests {
         fn set_own_accessories(&mut self, own: [bool; 4]) {
             self.0.set_own_accessories(own);
         }
-        fn accessories(&self) -> [Option<alchemii_wii::remote::Accessory>; 4] {
+        fn accessories(&self) -> [Option<rewiind_wii::remote::Accessory>; 4] {
             self.0.accessories()
         }
     }

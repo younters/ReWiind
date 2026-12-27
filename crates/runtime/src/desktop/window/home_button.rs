@@ -23,7 +23,7 @@ pub(super) struct Press {
 }
 
 impl Press {
-    /// An absent sample cancels the gesture. While the Alchemii menu is open, its usual
+    /// An absent sample cancels the gesture. While the ReWiind menu is open, its usual
     /// press-to-close behavior takes priority. A press interrupted by that menu is consumed.
     pub(super) fn step(&mut self, buttons: Option<u8>, guest: bool, now: Instant) -> Action {
         let Some(buttons) = buttons else {
@@ -147,7 +147,7 @@ impl Router {
         for (position, press) in self.guides.iter_mut().enumerate() {
             let raw = sample.pads[position]
                 .filter(|_| sample.eligible)
-                .map(|pad| u8::from(pad.values[alchemii_gui::pads::HOME] > 0.5) * REMOTE);
+                .map(|pad| u8::from(pad.values[rewiind_gui::pads::HOME] > 0.5) * REMOTE);
             match press.step(raw, to_guest, sample.now) {
                 Action::Menu if guest_home => menu = true,
                 Action::Guest(_) => add_guide_pulse(state, &sample, position),
@@ -282,9 +282,9 @@ mod tests {
         assert_eq!(state.players[1].unwrap().extension.classic_buttons, 0);
         assert!(!step(&mut router, &mut state, &pads, now, true));
         assert_pulse(&mut state, 1, false, true);
-        pads[0].as_mut().unwrap().values[alchemii_gui::pads::HOME] = 1.;
+        pads[0].as_mut().unwrap().values[rewiind_gui::pads::HOME] = 1.;
         assert!(!step(&mut router, &mut state, &pads, now, true));
-        pads[0].as_mut().unwrap().values[alchemii_gui::pads::HOME] = 0.;
+        pads[0].as_mut().unwrap().values[rewiind_gui::pads::HOME] = 0.;
         assert!(!step(&mut router, &mut state, &pads, now, true));
         assert_pulse(&mut state, 1, false, true);
 

@@ -11,7 +11,7 @@ fn revision() {
         println!("cargo:rerun-if-changed={log}");
     }
     if let Some(revision) = git(&["rev-parse", "--short=12", "HEAD"]) {
-        println!("cargo:rustc-env=ALCHEMII_REVISION={revision}");
+        println!("cargo:rustc-env=REWIIND_REVISION={revision}");
     }
 }
 
@@ -29,7 +29,7 @@ fn main() {
     let target = env::var("TARGET").expect("Cargo sets TARGET");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let object = out.join("bluetooth.o");
-    let archive = out.join("libalchemii_bluetooth.a");
+    let archive = out.join("librewiind_bluetooth.a");
     let status = Command::new("xcrun")
         .args([
             "--sdk",
@@ -55,7 +55,7 @@ fn main() {
         .expect("run the installed macOS archiver");
     assert!(status.success(), "archive the macOS Bluetooth bridge");
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=alchemii_bluetooth");
+    println!("cargo:rustc-link-lib=static=rewiind_bluetooth");
     for framework in ["Foundation", "IOBluetooth"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

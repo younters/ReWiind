@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Event, Log, Mem, bp, cp, setup};
-use alchemii_gx::{Counts, Decoder, Primitive, Problem};
+use rewiind_gx::{Counts, Decoder, Primitive, Problem};
 
 #[test]
 fn basic_commands_cp_aliases_and_ignored_addresses() {

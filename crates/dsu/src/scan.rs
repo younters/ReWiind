@@ -117,7 +117,7 @@ impl Scan {
         let stop = Arc::new(AtomicBool::new(false));
         let worker = (Arc::clone(&shared), Arc::clone(&stop));
         let spawned = thread::Builder::new()
-            .name("alchemii-dsu-scan".into())
+            .name("rewiind-dsu-scan".into())
             .spawn(move || {
                 run(plan, &worker.0, &worker.1);
                 lock(&worker.0).finished = true;

@@ -1,5 +1,5 @@
 //! Rune keys under the binding names the desktop mapping uses (the names winit keys get in
-//! `alchemii_runtime::desktop::window::key_name`): the unmodified character lowercased, or a
+//! `rewiind_runtime::desktop::window::key_name`): the unmodified character lowercased, or a
 //! special key's name.
 
 use rune::{Key, Modifier};

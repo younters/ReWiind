@@ -1248,10 +1248,10 @@ fn read_vec(storage: &mut Storage, len: u64, offset: u64, size: u64) -> Result<V
 mod shared_cache_tests {
     use super::*;
 
-    /// Set ALCHEMII_WII_ISO to a Wii image of any format to check it.
+    /// Set REWIIND_WII_ISO to a Wii image of any format to check it.
     #[test]
     fn cached_image_reads_match_uncached_ones_on_a_real_wii_image() {
-        let Some(path) = std::env::var_os("ALCHEMII_WII_ISO") else {
+        let Some(path) = std::env::var_os("REWIIND_WII_ISO") else {
             return;
         };
         let open = move || Disc::from_dump_source(Box::new(File::open(&path)?));

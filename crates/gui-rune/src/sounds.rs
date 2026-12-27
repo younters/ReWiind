@@ -8,7 +8,7 @@ use crate::frame::{self, Act, Frame, Knob};
 use crate::settings::Host;
 use crate::sound;
 use crate::tokens::{self as ui, label};
-use alchemii_ui_sound::{Slot, Style};
+use rewiind_ui_sound::{Slot, Style};
 use rune::{Color as C, El, ScrollPos, ScrollSpec, Tx, el};
 use std::rc::Rc;
 

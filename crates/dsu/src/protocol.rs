@@ -174,7 +174,7 @@ impl PadReport {
     }
 
     /// The report as one controller of a menu (spec 06c §4): the bindings' order of
-    /// `alchemii_gui::pads`, buttons 0 or 1 and axes -1 to 1. The D-pad keeps the direction it
+    /// `rewiind_gui::pads`, buttons 0 or 1 and axes -1 to 1. The D-pad keeps the direction it
     /// is shown in, however the phone is held.
     ///
     /// `a_at_bottom` tells which button is A. A `phone` shows B on the right, or on the left

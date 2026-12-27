@@ -198,7 +198,7 @@ impl State {
             title: "Choose a save data backup".into(),
             ..Default::default()
         }
-        .filter("Alchemii backup", &["alchemii-backup"]);
+        .filter("ReWiind backup", &["rewiind-backup"]);
         tx.open_file(options, |s: &mut State, result, _| match result {
             Ok(Some(path)) => s.selected_restore_file(path),
             Ok(None) => {}
@@ -275,7 +275,7 @@ impl State {
             title: "Choose a backup for this save".into(),
             ..Default::default()
         }
-        .filter("Alchemii save", &["alchemii-save"]);
+        .filter("ReWiind save", &["rewiind-save"]);
         tx.open_file(options, move |s: &mut State, result, _| match result {
             Ok(Some(path)) => {
                 s.saves.restore = Some(Restore::Single(save, path));
@@ -339,16 +339,16 @@ impl State {
             self.saves.selected.clone()
         };
         let extension = if whole {
-            "alchemii-backup"
+            "rewiind-backup"
         } else {
-            "alchemii-save"
+            "rewiind-save"
         };
         let options = rune::FileDialogOptions {
-            file_name: Some(format!("Alchemii.{extension}")),
+            file_name: Some(format!("ReWiind.{extension}")),
             title: "Back up save data".into(),
             ..Default::default()
         }
-        .filter("Alchemii backup", &[extension]);
+        .filter("ReWiind backup", &[extension]);
         tx.save_file(options, move |s: &mut State, answer, _| {
             let result = match answer {
                 Ok(Some(path)) => match id.as_deref() {
@@ -562,7 +562,7 @@ fn ask(s: &State, restore: &Restore) -> (String, String, &'static str) {
         Restore::File(path) => (
             "Restore everything?".into(),
             format!(
-                "Your saves, Miis and settings are replaced with the ones in {}. Alchemii keeps \
+                "Your saves, Miis and settings are replaced with the ones in {}. ReWiind keeps \
                  a copy of what you have now.{}",
                 file(path),
                 resumed(s.saves.list.as_ref().is_some_and(|list| list.has_states))

@@ -1,7 +1,7 @@
 //! Compiler jobs sized to the machine (spec 05 section 8.4): at most one per core, and few
 //! enough that their peak memory fits in physical memory with a margin.
 //!
-//! Alchemii uses this for the Cargo builds and the clang processes it starts. Each generated
+//! ReWiind uses this for the Cargo builds and the clang processes it starts. Each generated
 //! native game crate gets a copy as its build script's `jobs` module and sizes its clang pool
 //! with it.
 
