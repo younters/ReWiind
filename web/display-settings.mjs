@@ -5,6 +5,8 @@ const controls = [
     ["renderer", "Renderer", [[null, "Automatic"], ["gpu", "GPU"], ["software", "Software"]], "The renderer is selected at boot."],
     ["scale", "Internal resolution", [1, 2, 3, 4].map(value => [value, `${value === 1 ? "Original" : value + "×"} (${640 * value}×${480 * value})`])],
     ["display_fit", "Picture size", [["fill", "Fill the window"], ["whole", "Nearest whole size"]]],
+    ["display_crt", "CRT filter", [["off", "Off"], ["tv", "Living room TV"], ["monitor", "Studio monitor"], ["arcade", "Arcade"], ["scanlines", "Scanlines"]]],
+    ["crt_strength", "Filter strength", [["standard", "Standard"], ["strong", "Strong"], ["light", "Light"]]],
     ["display_filter", "Picture smoothing", [["sharp-bilinear", "Sharp smooth"], ["nearest", "Sharp pixels"], ["bilinear", "Smooth"], ["spatial", "Spatial upscaling"]]],
     ["sharpness", "Sharpness", [[0.5, "0.5"]]],
     ["display_widescreen", "Widescreen", [["off", "Off"], ["aspect", "Aspect only"], ["auto", "Full"]]],
@@ -158,7 +160,13 @@ export function showDisplayForm(dialog, context, save) {
         const gpu = effective.renderer === "gpu";
         const restart = running && controls.some(([key, , , reason]) => reason && Object.hasOwn(edits, key));
         dialog.replaceChildren(node("h2", "Display"), node("p", identity ? "Preferences for this disc" : "Global display preferences"));
+        const filters = node("fieldset");
+        filters.append(node("legend", "Filters"));
+        const crt = effective.display_crt !== "off";
         for (const [key, name, choices, restartReason] of controls) {
+            if (key === "display_crt") dialog.append(filters);
+            if (key === "crt_strength" && !crt) continue;
+            if (crt && (key === "display_filter" || key === "sharpness")) continue;
             if (key === "widescreen_hud" && effective.display_widescreen !== "auto") continue;
             if (key === "sharpness" && effective.display_filter !== "spatial") continue;
             const row = node("div");
@@ -209,7 +217,18 @@ export function showDisplayForm(dialog, context, save) {
             if (Object.hasOwn(edits, key)) {
                 row.append(node("small", restart && restartReason ? ` Pending. Restart required. ${restartReason}` : " Pending"));
             }
-            dialog.append(row);
+            if (key === "display_crt") {
+                const note = {
+                    off: "Picture smoothing applies when the CRT filter is off.",
+                    tv: "Softer colour edges and a little glow around bright details.",
+                    monitor: "Fine vertical stripes and sharp text.",
+                    arcade: "A coarser dot pattern and richer colours.",
+                    scanlines: "Horizontal lines only. They fade in smaller windows.",
+                };
+                row.append(node("small", " " + note[effective.display_crt]));
+            }
+            const group = ["display_crt", "crt_strength", "display_filter", "sharpness"].includes(key) ? filters : dialog;
+            group.append(row);
         }
         const conflict = ["vsync", "frame_pacing"].some(key => Object.hasOwn(edits, key))
             && request.vsync === "on" && request.frame_pacing === "immediate";

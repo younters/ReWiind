@@ -4,10 +4,10 @@ ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` lin
 
 ## Use the prebuilt runtime
 
-On macOS or Linux, [install ReWiind](install.md) and download `ReWiind-0.1.0-web-host.zip` from the [same preview](https://github.com/younters/ReWiind/releases/tag/v0.1.0-preview.1). Extract it and set `REWIIND_WEB_HOST` to the directory containing `link.json`. Install LLD for `wasm-ld`. The game build uses the [direct WebAssembly backend](../blood/pkg/wasm_emit) and needs no Clang step.
+On macOS or Linux, [install ReWiind](install.md) and download `ReWiind-0.1.1-web-host.zip` from the [same preview](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2). Extract it and set `REWIIND_WEB_HOST` to the directory containing `link.json`. Install LLD for `wasm-ld`. The game build uses the [direct WebAssembly backend](../blood/pkg/wasm_emit) and needs no Clang step.
 
 ```sh
-export REWIIND_WEB_HOST="/path/to/ReWiind-0.1.0-web-host/web-host"
+export REWIIND_WEB_HOST="/path/to/ReWiind-0.1.1-web-host/web-host"
 ```
 
 In the commands below, replace `./target/rewiind` with `rewiind` on Linux or `/Applications/ReWiind.app/Contents/MacOS/rewiind` on macOS. The Windows preview can’t run the local server.
@@ -37,6 +37,8 @@ Use a disc image you dumped yourself. A plain ISO works with the browser’s fil
 ```
 
 Open the printed address in a browser with WebGPU. Under **Image**, choose the same ISO and click **Start**. Click inside the game to give it keyboard focus. The page checks the disc ID, revision and executable against the build.
+
+Open **Display → Filters** to choose a [CRT preset](filters.md). Save to apply it without restarting the game. WebGPU uses the same shader as the desktop app. The software renderer also supports the presets, but large browser windows can be slower.
 
 ReWiind also makes compressed copies of the module when `brotli` or `gzip` is available. You can serve the uncompressed module without either tool.
 

@@ -9,7 +9,7 @@ The [packager](../scripts/package.py) writes an archive and its SHA-256 checksum
 ```sh
 sdl="$(brew --prefix sdl3)"
 SDL3_LIB="$sdl/lib/libSDL3.dylib" ./scripts/build.sh
-python3 scripts/package.py macos 0.1.0 \
+python3 scripts/package.py macos 0.1.1 \
   --sdl "$sdl/lib/libSDL3.dylib" --sdl-license "$sdl/LICENSE.txt"
 ```
 
@@ -23,27 +23,27 @@ The [container recipe](../scripts/linux/Dockerfile) produces a tarball, an Arch 
 
 ```sh
 git archive HEAD | docker build -f scripts/linux/Dockerfile \
-  --build-arg VERSION=0.1.0 --output type=local,dest=target/packages -
+  --build-arg VERSION=0.1.1 --output type=local,dest=target/packages -
 ```
 
 For a [native build](build.md#linux) from the working tree, run these commands after `./scripts/build.sh`. The [installer script](../scripts/linux/installers.py) uses `makepkg`, `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format arch`, `--format deb` or `--format rpm` to build just one.
 
 ```sh
-python3 scripts/package.py linux 0.1.0
-python3 scripts/linux/installers.py target/packages/ReWiind-0.1.0-linux-arm64.tar.gz
+python3 scripts/package.py linux 0.1.1
+python3 scripts/linux/installers.py target/packages/ReWiind-0.1.1-linux-arm64.tar.gz
 ```
 
 Use `x86_64` in the filename on Intel and AMD machines. Install with your [package manager](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that Settings opens from the title bar and with F10 in full screen.
 
 ## Windows
 
-Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.0` the script downloads and checks the [pinned SDL3 and LLVM-MinGW archives](../scripts/windows/dependencies.py). It copies the compiler, linker, runtime libraries and license files needed for a game build into the ZIP.
+Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.1` the script downloads and checks the [pinned SDL3 and LLVM-MinGW archives](../scripts/windows/dependencies.py). It copies the compiler, linker, runtime libraries and license files needed for a game build into the ZIP.
 
 Extract the full archive to an empty folder on Windows. Open `ReWiind.exe` without arguments and drop a game onto the window. Test on a system without a developer toolchain on its PATH to confirm the bundled compiler works. The x64 executable also runs under emulation on Windows on ARM.
 
 ## Web
 
-After [building the browser runtime](web.md#build-the-runtime-from-source), run `python3 scripts/package.py web 0.1.0`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
+After [building the browser runtime](web.md#build-the-runtime-from-source), run `python3 scripts/package.py web 0.1.1`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
 
 ## Before publishing
 

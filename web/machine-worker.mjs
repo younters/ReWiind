@@ -860,7 +860,7 @@ async function handle(data) {
                 if (current && data.restart) {
                     await start(undefined, undefined, undefined, data);
                 } else {
-                    const filterOnly = Object.keys(data.edits).every(key => ["display_fit", "display_filter", "sharpness", "renderer"].includes(key));
+                    const filterOnly = Object.keys(data.edits).every(key => ["display_fit", "display_filter", "sharpness", "display_crt", "crt_strength", "renderer"].includes(key));
                     if (current?.options.gpu && !filterOnly) prepareGraphics(PREPARE_DISPLAY, data.effective);
                     await saveDisplay(identity, data.edits);
                     if (current) {

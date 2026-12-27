@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.0-preview.1). The desktop packages include the game library. The web host is a separate download for [building browser games](web.md).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2). The desktop packages include the game library. The web host is a separate download for [building browser games](web.md).
 
 This is a preview. Back up your saves before trying a new version.
 
@@ -15,17 +15,17 @@ Use the command for your distribution in the folder where you downloaded the pac
 On an ARM64 machine, install the `aarch64` package.
 
 ```sh
-sudo pacman -U ./rewiind-0.1.0-1-aarch64.pkg.tar.zst
+sudo pacman -U ./rewiind-0.1.1-1-aarch64.pkg.tar.zst
 ```
 
-For an Intel or AMD machine, use `rewiind-0.1.0-1-x86_64.pkg.tar.zst`.
+For an Intel or AMD machine, use `rewiind-0.1.1-1-x86_64.pkg.tar.zst`.
 
 ### Debian and Ubuntu
 
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.0-1_amd64.deb
+sudo apt install ./rewiind_0.1.1-1_amd64.deb
 ```
 
 ### Fedora
@@ -33,7 +33,7 @@ sudo apt install ./rewiind_0.1.0-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.0-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.1-1.x86_64.rpm
 ```
 
 ### Other distributions
@@ -60,7 +60,9 @@ This preview is unsigned. Windows on ARM runs the x64 build under emulation. The
 
 For **16:9**, select **Widescreen (16:9)** and choose **Aspect only** if the game supports widescreen. **Full** also widens supported 4:3 scenes with the GPU renderer. Select **Save**. Some games also have a widescreen option in their own settings. Enable it if available. A 4:3 picture that can’t be widened stays centered with bars at the sides. If objects pop in at the edges, try **Aspect only** or **Off**.
 
-The same menu lets you add your own Wii Menu, choose the home screen and choose how the HOME button behaves during a game. On Linux and Windows, press **F10** to open it in full screen.
+For a CRT look, open **Display Settings… → Filters**. Try **Living room TV** for softer colours or **Studio monitor** for sharper text. During desktop play, the paused picture shows your changes before you save. [Compare the presets](filters.md).
+
+The **File** or **Settings** menu also lets you add your own Wii Menu, choose the home screen and choose how the HOME button behaves during a game. On Linux and Windows, press **F10** to open it in full screen.
 
 ## Wii Remotes and motion
 

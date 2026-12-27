@@ -2,6 +2,7 @@
 // worker (crates/webgpu) as graphics-bindings_bg.wasm. graphics-worker.mjs drives it through
 // `init` and a `Graphics` class, the interface the wasm-bindgen worker had.
 import { openWebgpu, webgpuImports } from "./webgpu-imports.mjs";
+import { crtStrength } from "./picture-filter.mjs";
 
 const decoder = new TextDecoder();
 // Filled by Graphics.create; the WebGPU imports read it only when called.
@@ -141,9 +142,12 @@ export class Graphics {
         if (field) field.id = 0;
         // The frozen graphics replay requests the original full-canvas blit.
         if (!canvas) return exports.rewiind_gpu_show(id, 0, 0, 0, 0, 0) !== 0;
-        const filter = ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter);
+        // Keep the original show ABI. CRT kernels use the sharpness slot for beam and mask strength.
+        const crt = ["tv", "monitor", "arcade", "scanlines"].indexOf(settings.display_crt);
+        const filter = crt < 0 ? ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter) : 4 + crt;
+        const amount = crt < 0 ? settings.sharpness ?? 0.5 : crtStrength(settings.crt_strength);
         const whole = settings.display_fit === "whole" ? 1 : 0;
-        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, filter, settings.sharpness ?? 0.5, whole) !== 0;
+        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, filter, amount, whole) !== 0;
     }
 
     // The last picture's size and its place's on the canvas: [width, height, width, height].

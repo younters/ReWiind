@@ -9,6 +9,8 @@ Start in [the desktop entry point](../blood/pkg/rewiind/start.blood). For a firs
 3. The desktop app loads a compiled library. [program](../blood/pkg/program) runs it, [machine](../blood/pkg/machine) coordinates the CPU and devices, and [jit](../blood/pkg/jit) handles code discovered during play. The game still needs access to its original data.
 4. [gx](../blood/pkg/gx) and [gpu](../blood/pkg/gpu) process graphics commands. The renderer uses Metal on macOS, Vulkan on Linux and Windows, and WebGPU in the browser.
 
+The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields before it runs a [CRT filter](../blood/pkg/shader/crt.blood). The original image height determines the scanline spacing. The output pixels determine the phosphor pattern. ReWiind draws the interface last so the text stays clear. The browser has a [software implementation](../web/picture-filter.mjs) for canvases without WebGPU.
+
 ### Choosing a backend
 
 - On Apple Silicon and ARM64 Linux, [ReWiind’s code generator](../blood/pkg/codegen) handles native game libraries. Clang compiles functions it can’t handle. Other desktop architectures use the LLVM path. See [native.blood](../blood/pkg/recompiler/native.blood) for compiler selection.
@@ -34,6 +36,8 @@ After [building the desktop app](build.md), run these checks from the repository
 python3 scripts/blood-exports.py --check
 (cd blood && blood check && blood test)
 ```
+
+Run `node --test tests/display-filters.test.mjs` to check the browser's display preferences, colour balance and field handling. When testing a CRT change, try a small window, full screen and an increased internal resolution. Switch filters while paused, then switch them off and check the original picture.
 
 When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
 

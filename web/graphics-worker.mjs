@@ -104,10 +104,11 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
                     canvas.width = data.width;
                     canvas.height = data.height;
                 } else {
-                    const { display_fit, display_filter, sharpness } = data.display;
+                    const { display_fit, display_filter, sharpness, display_crt, crt_strength } = data.display;
                     if (pictureFilter.display_fit === display_fit && pictureFilter.display_filter === display_filter
-                        && pictureFilter.sharpness === sharpness) return;
-                    pictureFilter = { display_fit, display_filter, sharpness };
+                        && pictureFilter.sharpness === sharpness && pictureFilter.display_crt === display_crt
+                        && pictureFilter.crt_strength === crt_strength) return;
+                    pictureFilter = { display_fit, display_filter, sharpness, display_crt, crt_strength };
                 }
                 try {
                     if (renderer.show(undefined, canvas, pictureFilter)) tellShown();
