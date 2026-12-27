@@ -31,10 +31,16 @@ def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY):
         names, symbols, relas = b"\0", bytes(16), b""
         for index, (symbol, call) in enumerate(imports, start=1):
             provider = 0xC0000000 + index * 64
-            slot = add(0x80000002, 6, provider, (words(1, 0) + b"coreinit").ljust(64, b"\0"))
-            symbols += words(len(names), provider + 24, 0, 0x12000000 | slot)
+            data = symbol.startswith("MEM")
+            slot = add(0x80000002, 2 if data else 6, provider, (words(1, 0) + b"coreinit").ljust(64, b"\0"))
+            symbols += words(len(names), provider + 24, 0, (0x11000000 if data else 0x12000000) | slot)
             names += symbol.encode() + b"\0"
-            relas += words(ENTRY + call * 4, index << 8 | 10, 0)
+            if data:
+                # High-adjusted and low halfwords in a lis/lwz pair.
+                relas += words(ENTRY + call * 4 + 2, index << 8 | 6, 0)
+                relas += words(ENTRY + call * 4 + 6, index << 8 | 4, 0)
+            else:
+                relas += words(ENTRY + call * 4, index << 8 | 10, 0)
         strings = add(3, data=names)
         table = add(2, data=symbols, link=strings, info=1, stride=16)
         add(4, data=relas, link=table, info=1, stride=12)
@@ -133,6 +139,20 @@ def check(exe, compare):
         run([0x38600007, 0x48000001], "exited", 3, 7, imports=[("_Exit", 1)])
         run([0x7FE802A6, 0x48000001, 0x7FE803A6, BLR], "returned", 5, 1, imports=[("OSGetCoreId", 1)])
         run([0x60000000] * 20 + [0x48000000], "returned", 22, 1, imports=[("OSGetTick", 20)])
+        run([0x48000000], "returned", 2, 0x01400100, imports=[("OSGetCurrentThread", 0)])
+        run([0x38600010, 0x48000000], "fault", 3, fault="service_argument", imports=[("OSGetThreadSpecific", 1)])
+        run([0x38600003, 0x38800017, 0x7FE802A6, 0x48000001, 0x7FE803A6, 0x48000000],
+            "returned", 8, 23, imports=[("OSSetThreadSpecific", 3), ("OSGetThreadSpecific", 5)])
+        run([0x3C601000, 0x7FE802A6, 0x48000001, 0x7FE803A6, 0x48000000],
+            "returned", 7, 1, imports=[("OSInitMutex", 2), ("OSTryLockMutex", 4)])
+        run([0x3C601000, 0x38800000, 0x7FE802A6, 0x48000001, 0x7FE803A6, 0x48000000],
+            "fault", 8, fault="thread_wait", imports=[("OSInitSemaphore", 3), ("OSWaitSemaphore", 5)])
+        run([0x38600010, 0x3D800000, 0x818C0000, 0x7D8903A6, 0x4E800420],
+            "returned", 6, 0x40000000, imports=[("MEMAllocFromDefaultHeap", 1)])
+        run([0x3860000D, 0x3880FFE0, 0x3D800000, 0x818C0000, 0x7D8903A6, 0x4E800420],
+            "returned", 7, 0x4DFFFFE0, imports=[("MEMAllocFromDefaultHeapEx", 2)])
+        run([0x38600010, 0x3D800000, 0x818C0000, 0x7D8903A6, 0x4E800420],
+            "fault", 6, fault="service_argument", imports=[("MEMFreeToDefaultHeap", 1)])
         path.write_bytes(module([0x48000000], imports=[("UnknownService", 0)]))
         assert "unresolved import" in invoke("run", path, ok=False)
         path.write_bytes(module([0x48000000], imports=[("exit", 0), ("exit", 0)]))
