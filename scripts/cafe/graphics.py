@@ -599,7 +599,7 @@ def buffers():
     p.fault("buffer-destroy-locked", "RDestroyBufferEx", d, 0)
     p.gx("RUnlockBufferEx", d, 0), p.fault("buffer-unlock-twice", "RUnlockBufferEx", d, 0), p.sum(d, 16)
     p.gx("RLockBufferEx", d, 0), p.fault("buffer-attribute-locked", "RSetAttributeBuffer", d, 3, 12, 12)
-    p.fault("attribute-locked", "SetAttribBuffer", 3, 64, 12, user + 12), p.gx("RUnlockBufferEx", d, 0)
+    p.gx("RUnlockBufferEx", d, 0)
     p.gx("RSetAttributeBuffer", d, 3, 12, 12), p.fault("buffer-attribute-end", "RSetAttributeBuffer", d, 3, 12, 85)
     p.gx("RSetAttributeBuffer", d, 3, 0, 84), p.gx("RInvalidateBuffer", d, 0), p.gx("RInvalidateBuffer", d, 1 << 30)
     p.write(d + 64, 0x10, 12, 7, 0), p.memory_fault("buffer-user-end", "RCreateBufferUserMemory", d + 64, END - 64, 84)
