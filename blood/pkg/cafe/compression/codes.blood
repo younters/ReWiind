@@ -1,0 +1,216 @@
+/// Prefix decoding that takes only the bytes it needs for the next symbol, also when the
+/// guest's buffer changes inside one.
+namespace cafe.compression
+
+enum Stop { Input, Output, Boundary(u32), Complete, Invalid, Dictionary }
+
+struct Bits { value: u64 = 0, unused: u32 = 0 }
+
+@inline
+fn Bits.require(mut b: Bits, m: cafe.Memory, mut io: Buffers, width: u32) fails { Stop } {
+    while b.unused < width {
+        let byte = io.byte(m) ?? fail .Input
+        b.value |= byte.to_u64() << b.unused.to_u64()
+        b.unused += 8
+    }
+}
+
+@inline
+fn Bits.discard(mut b: Bits, count: u32) {
+    b.value >>= count.to_u64()
+    b.unused -= count
+}
+
+@inline
+fn Bits.get(mut b: Bits, m: cafe.Memory, mut io: Buffers, width: u32) -> u32 fails { Stop } {
+    b.require(m, mut io, width)?
+    let value = b.value & (1u64 << width.to_u64()) - 1
+    b.discard(width)
+    value.to_u32()
+}
+
+fn Bits.align(mut b: Bits) { b.discard(b.unused % 8) }
+
+@derive(Copy)
+struct Group { first: u32 = 0, count: u32 = 0, offset: u32 = 0 }
+
+@derive(Copy, Eq)
+enum Kind { Description, Literal, Distance }
+
+const QUICK: u32 = 9
+
+struct Alphabet {
+    groups: [Group; 16] = [Group {}; 16]
+    symbols: Vec<u16> = []
+    /// Symbol and width for the next bits of input, or zero for the search by width.
+    quick: Vec<u16> = []
+    min: u32 = 16
+    max: u32 = 0
+}
+
+fn alphabet(widths: [u8], kind: Kind) -> Alphabet fails { Stop } {
+    let t = Alphabet {}
+    for w in widths {
+        if w == 0 { continue }
+        t.groups[w.to_u64()].count += 1
+        t.min = std.num.min(t.min, w.to_u32())
+        t.max = std.num.max(t.max, w.to_u32())
+    }
+    if t.max == 0 && kind == .Distance { return t }
+    t.quick = Vec.filled(1u64 << QUICK.to_u64(), 0u16)
+    let next: u32 = 0
+    for width in 1..t.max + 1 {
+        let g = t.groups[width.to_u64()]
+        g.first = next * 2
+        next = g.first + g.count
+        if next > 1u32 << width { fail .Invalid }
+        g.offset = t.symbols.len().to_u32()
+        t.groups[width.to_u64()] = g
+        if g.count == 0 { continue }
+        let code = g.first
+        for i in 0..widths.len {
+            if widths[i].to_u32() != width { continue }
+            t.symbols.push(i.to_u16())
+            if width <= QUICK {
+                let at = code.reverse_bits() >> (32 - width)
+                while at < 1u32 << QUICK {
+                    t.quick[at.to_u64()] = (i.to_u32() << 4 | width).to_u16()
+                    at += 1u32 << width
+                }
+            }
+            code += 1
+        }
+    }
+    if next != 1u32 << t.max && !(t.max == 1 && kind != .Description) { fail .Invalid }
+    t
+}
+
+fn Alphabet.symbol(t: Alphabet, mut b: Bits, m: cafe.Memory, mut io: Buffers) -> u32 fails { Stop } {
+    if t.max != 0 {
+        // Look ahead in the loaded input without taking it.
+        let ahead = b.value
+        let known = b.unused
+        if io.index < io.input.len() && known < 16 { ahead |= io.input[io.index].to_u64() << known.to_u64(); known += 8 }
+        if io.index + 1 < io.input.len() && known < 16 { ahead |= io.input[io.index + 1].to_u64() << known.to_u64(); known += 8 }
+        let entry = t.quick[ahead & (1u64 << QUICK.to_u64()) - 1].to_u32()
+        let width = entry & 15
+        if width != 0 && width <= known {
+            b.require(m, mut io, width)?
+            b.discard(width)
+            return entry >> 4
+        }
+    }
+    for width in t.min..t.max + 1 {
+        let g = t.groups[width.to_u64()]
+        if g.count == 0 { continue }
+        b.require(m, mut io, width)?
+        let within = (b.value.to_u32().reverse_bits() >> (32 - width)).wrapping_sub(g.first)
+        if within < g.count {
+            b.discard(width)
+            return t.symbols[(g.offset + within).to_u64()].to_u32()
+        }
+    }
+    fail .Invalid
+}
+
+struct Codes { literals: Alphabet, distances: Alphabet }
+
+fn codes(literals: [u8], distances: [u8]) -> Codes fails { Stop } {
+    if literals[256] == 0 { fail .Invalid }
+    Codes { literals: alphabet(literals, .Literal)?, distances: alphabet(distances, .Distance)? }
+}
+
+fn fixed_codes() -> Codes fails { Stop } {
+    let widths: [u8; 288] = [8; 288]
+    for i in 144..256u64 { widths[i] = 9 }
+    for i in 256..280u64 { widths[i] = 7 }
+    let five: [u8; 32] = [5; 32]
+    codes(widths, five)?
+}
+
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The lengths of a dynamic block's codes. Reading can stop in any field.
+struct Description {
+    literals: u32 = 0
+    distances: u32 = 0
+    count: u32 = 0
+    widths: [u8; 19] = [0; 19]
+    index: u32 = 0
+    alphabet: Option<Alphabet> = .None
+    lengths: Vec<u8> = []
+    repeat: Option<u32> = .None
+}
+
+fn Description.parse(mut d: Description, mut b: Bits, m: cafe.Memory, mut io: Buffers) -> Codes fails { Stop } {
+    if d.literals == 0 {
+        d.literals = b.get(m, mut io, 5)? + 257
+        if d.literals > 286 { fail .Invalid }
+    }
+    if d.distances == 0 { d.distances = b.get(m, mut io, 5)? + 1 }
+    if d.count == 0 { d.count = b.get(m, mut io, 4)? + 4 }
+    while d.index < d.count {
+        d.widths[ORDER[d.index.to_u64()].to_u64()] = b.get(m, mut io, 3)?.to_u8()
+        d.index += 1
+    }
+    if d.alphabet.is_none() { d.alphabet = .Some(alphabet(d.widths, .Description)?) }
+    let size = (d.literals + d.distances).to_u64()
+    while d.lengths.len() < size {
+        let symbol = match d.repeat {
+            .Some(symbol) => symbol
+            .None => if d.alphabet is .Some(tree) { tree.symbol(mut b, m, mut io)? } else { fail .Invalid }
+        }
+        if symbol < 16 { d.lengths.push(symbol.to_u8()); continue }
+        let value: u8 = 0
+        if symbol == 16 {
+            if d.lengths.is_empty() { fail .Invalid }
+            value = d.lengths[d.lengths.len() - 1]
+        }
+        d.repeat = .Some(symbol)
+        let (base, extra) = if symbol == 16 { (3u32, 2u32) } else if symbol == 17 { (3u32, 3u32) } else { (11u32, 7u32) }
+        let end = d.lengths.len() + (base + b.get(m, mut io, extra)?).to_u64()
+        if end > size { fail .Invalid }
+        d.lengths.resize_u8(end, value)
+        d.repeat = .None
+    }
+    codes(d.lengths[..d.literals.to_u64()], d.lengths[d.literals.to_u64()..])?
+}
+
+/// Optional gzip fields are read one by one, and no text is kept.
+struct Gzip { fixed: u32 = 2, flags: u32 = 0, extra: Option<u32> = .None, crc: u32 = 0 }
+
+fn new_gzip() -> Gzip { Gzip { crc: std.hash.crc32([0x1f, 0x8b]) } }
+
+fn Gzip.byte(mut g: Gzip, m: cafe.Memory, mut io: Buffers) -> u32 fails { Stop } {
+    let byte = io.byte(m) ?? fail .Input
+    g.crc = std.hash.crc32_from(g.crc, [byte])
+    byte.to_u32()
+}
+
+fn Gzip.parse(mut g: Gzip, mut b: Bits, m: cafe.Memory, mut io: Buffers) fails { Stop } {
+    while g.fixed < 10 {
+        let byte = g.byte(m, mut io)?
+        if g.fixed == 2 && byte != 8 || g.fixed == 3 && byte & 0xe0 != 0 { fail .Invalid }
+        if g.fixed == 3 { g.flags = byte }
+        g.fixed += 1
+    }
+    if g.flags & 4 != 0 {
+        if g.extra.is_none() {
+            let length = b.get(m, mut io, 16)?
+            g.crc = std.hash.crc32_from(g.crc, [length.to_u8(), (length >> 8).to_u8()])
+            g.extra = .Some(length)
+        }
+        while g.extra is .Some(left) {
+            if left == 0 { break }
+            let _ = g.byte(m, mut io)?
+            g.extra = .Some(left - 1)
+        }
+        g.flags &= ~4
+    }
+    for flag in [8u32, 16u32] {
+        if g.flags & flag == 0 { continue }
+        while g.byte(m, mut io)? != 0 {}
+        g.flags &= ~flag
+    }
+    if g.flags & 2 != 0 { if b.get(m, mut io, 16)? != g.crc & 0xffff { fail .Invalid } }
+}

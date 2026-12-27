@@ -1,21 +1,205 @@
-/// AX voices, mixing and effects.
+/// AX voices, mixing and effects. One timeline serves both sound libraries. A frame can wait
+/// for guest code, but only a whole frame is published.
 namespace cafe.audio
 
-pub enum Resume { None }
+const PERIOD: u64 = 3_729_375
+const INPUT: u64 = 96
+const OUTPUT: u64 = 144
+const REMOTE_SAMPLES: u64 = 18
+const UNITY: u16 = 0x8000
+
+pub enum Resume {
+    /// A frame or missed-frame listener, or an effect on a mix.
+    Frame
+    Displaced { slot: u64, owner: Owner }
+    Allocated { object: u32, frame: Option<(u32, u32)> }
+    Released { object: u32, answer: bool }
+}
 pub enum Poll { None }
 pub enum Finish { None }
 
-pub struct State {}
+struct Counters {
+    frames: u64 = 0
+    missed: u64 = 0
+    first: Option<u64> = .None
+    last: Option<u64> = .None
+    voice_samples: u64 = 0
+    tv_nonzero: u64 = 0
+    drc_nonzero: u64 = 0
+    remote_overwrites: u64 = 0
+}
 
-pub fn implemented(module: str, symbol: str) -> bool { false }
+@derive(Copy)
+struct Bank { address: u32 = 0, capacity: u32 = 0, written: u32 = 0 }
+
+fn Bank.span(b: Bank) -> (u32, u32) { (b.address, b.capacity * 32) }
+
+struct Session {
+    open: bool = false
+    deadline: Option<u64> = .None
+    number: u64 = 0
+    misses: u64 = 0
+    primary: u32 = 0
+    applications: Vec<u32> = []
+    exceed: u32 = 0
+    owed: u32 = 0
+    last_miss: u32 = 0
+    defer_exceed: bool = false
+    profile: Bank = Bank {}
+    controls: Controls = Controls {}
+    protection: Protection = Protection {}
+    voices: Voices = Voices {}
+    frame: Option<Frame> = .None
+    reserved: Option<Reserved> = .None
+    /// An alarm or earlier media notification can hold a missed-frame notice before there is
+    /// an ordinary frame to reserve.
+    blocker: Option<(u32, u64)> = .None
+    output: Option<Output> = .None
+    remote: Ring = Ring {}
+    /// Bus storage kept between frames.
+    sums: Vec<i64> = []
+}
+
+/// The session can go. Counters, and any planes still visible to a guest callback, outlive
+/// `AXQuit` even if `AXInit` follows at once.
+pub struct State {
+    session: Session = Session {}
+    displaced: Vec<Displaced> = []
+    pending: Option<Pending> = .None
+    callback_thread: Option<u32> = .None
+    headphones: bool = false
+    counters: Counters = Counters {}
+    effects: Effects = Effects {}
+}
+
+fn status(value: i32) -> cafe.Return { .Word(value.to_u32()) }
+fn word_of(b: bool) -> cafe.Return { .Word(if b { 1 } else { 0 }) }
+
+fn callback(s: cafe.System, arg: u32, at: u32) fails { cafe.Failure } {
+    if at == 0 || !s.memory.executable(at) { fail cafe.unexecutable(arg, at) }
+}
+
+fn optional_callback(s: cafe.System, arg: u32, at: u32) fails { cafe.Failure } { if at != 0 { callback(s, arg, at)? } }
+
+/// A transfer of no bytes takes any pointer.
+fn span(s: cafe.System, arg: u32, at: u32, size: u32, align: u32, write: bool) fails { cafe.Failure } {
+    if size != 0 && (at == 0 || at % align != 0 || !s.memory.check(at, size, write)) { fail cafe.unreadable(arg, at, size, write) }
+}
+
+fn input(s: cafe.System, arg: u32, size: u32, align: u32) -> Vec<u8> fails { cafe.Failure } {
+    let at = s.arg(arg)?
+    span(s, arg, at, size, align, false)?
+    read(s, at, size)
+}
+
+fn read(s: cafe.System, at: u32, size: u32) -> Vec<u8> {
+    let bytes = Vec.zeroed_u8(size.to_u64())
+    let _ = s.memory.read(at, mut bytes)
+    bytes
+}
+
+fn half(b: [u8], at: u64) -> u16 { std.bytes.load_u16_be(b, at) }
+fn signed(b: [u8], at: u64) -> i16 { half(b, at).to_i16() }
+fn word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+
+fn words(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len * 4)
+    for v in values { out.push_u32_be(v) }
+    out
+}
+
+fn overlaps(a: (u32, u32), b: (u32, u32)) -> bool { a.1 != 0 && b.1 != 0 && cafe.overlaps(a.0, a.1, b.0, b.1) }
+fn covers(spans: [(u32, u32)], area: (u32, u32)) -> bool { spans.any({ s => overlaps(s, area) }) }
+
+fn disjoint(spans: [(u32, u32)]) fails { cafe.Failure } {
+    for i in 0..spans.len { if covers(spans[0..i], spans[i]) { fail cafe.argument() } }
+}
+
+enum Part { None, Effects, Mixer, Lpf, Voice, Dma, Adpcm, Engine, Device, Surround }
+
+fn part(module: str, symbol: str) -> Part {
+    if module == "snd_user" {
+        if effect(symbol) { return .Effects }
+        return match symbol {
+            "MIXInit" | "MIXQuit" | "MIXAssignChannel" | "MIXReleaseChannel" | "MIXInitInputControl" | "MIXInitDeviceControl" |
+                "MIXSetInput" | "MIXSetDeviceFader" | "MIXSetDeviceAux" | "MIXSetSoundMode" | "MIXUpdateSettings" |
+                "MIXInitChannel" | "MIXDRCInitChannel" => .Mixer
+            _ => .None
+        }
+    }
+    if module != "snd_core" { return .None }
+    match symbol {
+        "AXComputeLpfCoefs" => .Lpf
+        "AXAcquireVoice" | "AXAcquireVoiceEx" | "AXFreeVoice" | "AXSetVoicePriority" | "AXSetDefaultMixerSelect" |
+            "AXSetVoiceMixerSelect" | "AXSetVoiceType" | "AXSetVoiceState" | "AXIsVoiceRunning" | "AXUserBegin" | "AXUserEnd" |
+            "AXUserIsProtected" | "AXVoiceBegin" | "AXVoiceEnd" | "AXVoiceIsProtected" | "AXSetVoiceOffsets" |
+            "AXGetVoiceOffsets" | "AXSetVoiceSamplesAddr" | "AXSetVoiceCurrentOffset" | "AXGetVoiceCurrentOffsetEx" |
+            "AXSetVoiceEndOffsetEx" | "AXSetVoiceLoopOffsetEx" | "AXSetVoiceLoop" | "AXGetVoiceLoopCount" | "AXSetVoiceAdpcm" |
+            "AXSetVoiceAdpcmLoop" | "AXSetVoiceSrc" | "AXSetVoiceSrcRatio" | "AXSetVoiceSrcType" | "AXSetVoiceVe" |
+            "AXSetVoiceDeviceMix" | "AXSetVoiceRmtOn" | "AXSetVoiceLpf" | "AXSetVoiceLpfCoefs" | "AXSetVoiceBiquad" |
+            "AXSetVoiceBiquadCoefs" | "AXSetVoiceRmtIIR" | "AXSetVoiceRmtIIRCoefs" => .Voice
+        "AI2GetDMALength" | "AI2GetDMAStartAddr" | "AIGetDMALength" | "AIGetDMAStartAddr" | "AXPrepareEfxData" => .Dma
+        "AXGetAdpcmOutputSize" | "AXGetAdpcmWorkSize" | "AXGetAdpcmData" | "AXDecodeAdpcmData" => .Adpcm
+        "AXInit" | "AXIsInit" | "AXQuit" | "AXRegisterCallback" | "AXRegisterFrameCallback" | "AXRegisterAppFrameCallback" |
+            "AXDeregisterAppFrameCallback" | "AXRegisterExceedCallback" | "AXInitProfile" | "AXGetSwapProfile" => .Engine
+        "AXGetDeviceMode" | "AXGetDeviceUpsampleStage" | "AXSetDeviceUpsampleStage" | "AXSetDeviceLinearUpsampler" |
+            "AXSetDeviceCompressor" | "AXSetDeviceVolume" | "AXSetAuxReturnVolume" | "AXRegisterAuxCallback" |
+            "AXGetAuxCallback" | "AXRegisterDeviceFinalMixCallback" | "AXGetDeviceFinalMixCallback" |
+            "AXGetDeviceFinalOutput" | "AXRmtGetSamplesLeft" | "AXRmtGetSamples" | "AXRmtAdvancePtr" => .Device
+        "AXSetDRCVSMode" | "AXSetDRCVSDownmixBalance" | "AXSetDRCVSLC" | "AXSetDRCVSOutputGain" | "AXSetDRCVSSpeakerPosition" |
+            "AXSetDRCVSSurroundDepth" | "AXSetDRCVSSurroundLevelGain" | "DRCVS_SetOutputMode" | "DRCVS_Process" => .Surround
+        _ => .None
+    }
+}
+
+/// Calls that ignore another thread's hold on the session.
+fn independent(symbol: str) -> bool {
+    match symbol {
+        "AXInit" | "AXIsInit" | "AXUserBegin" | "AXUserEnd" | "AXUserIsProtected" | "AXVoiceBegin" | "AXVoiceEnd" |
+            "AXVoiceIsProtected" | "AXIsVoiceRunning" | "AXGetVoiceOffsets" | "AXGetVoiceCurrentOffsetEx" |
+            "AXGetVoiceLoopCount" | "AXGetAuxCallback" | "AXGetDeviceMode" | "AXGetDeviceUpsampleStage" |
+            "AXGetDeviceFinalMixCallback" | "AXGetDeviceFinalOutput" | "AXRmtGetSamplesLeft" | "AXRmtGetSamples" |
+            "AXComputeLpfCoefs" | "AXGetAdpcmData" | "AXDecodeAdpcmData" | "AXGetAdpcmWorkSize" | "AXGetAdpcmOutputSize" |
+            "DRCVS_Process" | "AXPrepareEfxData" | "AI2GetDMALength" | "AI2GetDMAStartAddr" | "AIGetDMALength" |
+            "AIGetDMAStartAddr" => true
+        _ => false
+    }
+}
+
+pub fn implemented(module: str, symbol: str) -> bool { !(part(module, symbol) is .None) }
 
 pub fn install(mut own: State, mut s: cafe.System) fails { cafe.Failure } {}
 
 pub fn call(mut own: State, mut s: cafe.System, module: str, symbol: str) -> cafe.Return fails { cafe.Failure } {
-    fail cafe.fault("unresolved_import")
+    let which = part(module, symbol)
+    let free = independent(symbol) || which is .Effects || symbol == "MIXInit" && own.session.voices.mode.is_some()
+    if !free { own.permit(s.thread)? }
+    match which {
+        .Effects => own.effect_call(mut s, symbol)?
+        .Mixer => own.mixer(mut s, symbol)?
+        .Lpf => own.lpf_coefs(mut s)?
+        .Voice => own.voice(mut s, symbol)?
+        .Dma => own.dma(s, symbol)?
+        .Adpcm => own.adpcm(mut s, symbol)?
+        .Engine => own.engine(mut s, symbol)?
+        .Device => own.device(mut s, symbol)?
+        .Surround => own.surround(mut s, symbol)?
+        .None => fail cafe.fault("unresolved_import")
+    }
 }
 
-pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } { .Void }
+pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } {
+    let cycle = sv.system.cycle
+    match move from {
+        .Frame => sv.audio.returned(mut sv.system, cycle)?
+        .Displaced { slot, owner } => sv.audio.displaced_returned(mut sv.system, slot, owner)?
+        .Allocated { object, frame } => sv.audio.hook_allocated(mut sv.system, object, r3, frame)?
+        .Released { object, answer } => {
+            sv.audio.effects.busy.retain({ b => b.object != object })
+            if answer { .Word(1) } else { .Void }
+        }
+    }
+}
 
 /// The call is still waiting while this answers nothing.
 pub fn poll(mut sv: cafe.Services, mut on: Poll, cycle: u64, timed_out: bool) -> Option<cafe.Return> fails { cafe.Failure } { .None }
@@ -23,19 +207,136 @@ pub fn poll(mut sv: cafe.Services, mut on: Poll, cycle: u64, timed_out: bool) ->
 pub fn finish(mut sv: cafe.Services, move from: Finish) -> cafe.Return fails { cafe.Failure } { .Void }
 
 /// Forget everything bound to a released range, even if it is allocated again.
-pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) {}
+pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) {
+    let area = (base, size)
+    for ended in own.effects.free(area) { own.cancel_effect(ended.0, ended.1) }
+    for old in mut own.displaced { if old.binding is .Some(b) { if overlaps(b, area) { old.binding = .None } } }
+    if !own.session.open { return }
+    if overlaps(own.session.profile.span(), area) { own.session.profile = Bank {} }
+    for slot in 0..COUNT {
+        if !own.session.voices.slots[slot].live { continue }
+        if own.session.voices.slots[slot].source.area() is .Some(held) { if overlaps(held, area) {
+            own.session.voices.slots[slot].playing = false
+            own.session.voices.slots[slot].source.data.base = 0
+            own.session.voices.slots[slot].refresh(mut s, slot, false)
+        } }
+    }
+}
 
-pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) {}
+pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) {
+    own.abandon_frame(mut s, thread)
+    for old in own.displaced { if old.thread == thread { let _ = s.memory.unmap(record_address(old.slot)) } }
+    own.displaced.retain({ old => old.thread != thread })
+    own.effects.busy.retain({ b => b.thread != thread })
+    if !own.session.open { return }
+    own.session.protection.exit(thread)
+    for slot in 0..COUNT { own.session.voices.slots[slot].protection.exit(thread) }
+}
 
-pub fn report(own: State, mut out: cafe.Fields) {}
+fn optional_number(n: Option<u64>) -> std.json.Value { if n is .Some(v) { cafe.number(v) } else { .Null } }
 
-pub fn State.advance(mut own: State, mut s: cafe.System, cycle: u64, deliver: bool) -> Option<cafe.Return> fails { cafe.Failure } { .None }
-pub fn State.notification_due(own: State, cycle: u64) -> bool { false }
-pub fn State.recipient(mut own: State, thread: u32) {}
-pub fn State.notice_returned(mut own: State, thread: u32, depth: u64) {}
-pub fn State.defer_for(mut own: State, cycle: u64, thread: u32, depth: u64) {}
-pub fn State.deadline(own: State) -> Option<u64> { .None }
-pub fn State.wake_deadline(own: State) -> Option<u64> { .None }
-pub fn State.set_headphones(mut own: State, plugged: bool) {}
-pub fn State.media_spans(own: State) -> Vec<(u32, u32)> { [] }
-pub fn State.source_spans(own: State) -> Vec<(u32, u32)> { [] }
+pub fn report(own: State, mut out: cafe.Fields) {
+    let c = own.counters
+    out.within("media", "audio", cafe.Fields { items: [
+        ("frames", cafe.number(c.frames)), ("missed", cafe.number(c.missed)), ("first_cycle", optional_number(c.first)),
+        ("last_cycle", optional_number(c.last)), ("voice_samples", cafe.number(c.voice_samples)),
+        ("tv_nonzero", cafe.number(c.tv_nonzero)), ("drc_nonzero", cafe.number(c.drc_nonzero)),
+        ("remote_overwrites", cafe.number(c.remote_overwrites))
+    ] }.build())
+}
+
+pub fn State.set_headphones(mut own: State, plugged: bool) { own.headphones = plugged }
+
+pub fn State.media_spans(own: State) -> Vec<(u32, u32)> {
+    let spans = own.source_spans()
+    if own.session.profile.capacity != 0 { spans.push(own.session.profile.span()) }
+    spans.append_move(own.scratch())
+    spans.append_move(own.effects.spans())
+    spans
+}
+
+/// Sample data the voices read.
+pub fn State.source_spans(own: State) -> Vec<(u32, u32)> {
+    let spans: Vec<(u32, u32)> = []
+    for v in own.session.voices.slots { if v.live { if v.source.area() is .Some(a) { spans.push(a) } } }
+    for old in own.displaced { if old.binding is .Some(b) { spans.push(b) } }
+    spans
+}
+
+fn State.scratch(own: State) -> Vec<(u32, u32)> { if own.pending is .Some(p) { p.scratch() } else { [] } }
+fn State.permit(own: State, thread: u32) fails { cafe.Failure } { own.session.protection.permit(thread)? }
+fn State.active(own: State) fails { cafe.Failure } { if !own.session.open { fail cafe.argument() } }
+
+/// Check a result span. A guest can edit the live planes, even through another service, so an
+/// output must never replace storage that is in use.
+fn State.output(own: State, s: cafe.System, arg: u32, at: u32, size: u32, align: u32) fails { cafe.Failure } {
+    span(s, arg, at, size, align, true)?
+    let area = (at, size)
+    if size != 0 && (s.media_used(at, size) || covers(own.effects.spans(), area) || covers(own.source_spans(), area) ||
+        overlaps(own.session.profile.span(), area)) { fail cafe.argument() }
+}
+
+fn State.bank(mut own: State, s: cafe.System, swap: bool) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let capacity = s.args[1]
+    own.active()?
+    let old = own.session.profile
+    if capacity > 4096 { fail cafe.argument() }
+    if capacity != 0 {
+        let area = (at, capacity * 32)
+        span(s, 1, at, area.1, 8, true)?
+        if s.media_used(at, area.1) || covers(own.effects.spans(), area) || covers(own.source_spans(), area) ||
+            at != old.address && overlaps(old.span(), area) || covers(own.scratch(), area) { fail cafe.argument() }
+    }
+    own.session.profile = Bank { address: at, capacity }
+    if swap { .Word(old.written) } else { .Void }
+}
+
+fn State.engine(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let target = s.args[0]
+    match symbol {
+        "AXIsInit" => return word_of(own.session.open)
+        "AXInit" => {
+            if !own.session.open {
+                own.session = Session { open: true, deadline: after(s.cycle, PERIOD), voices: Voices { slots: Vec.filled(COUNT, Voice {}) } }
+            }
+            return .Void
+        }
+        "AXQuit" => { own.end_session(mut s); return .Void }
+        "AXInitProfile" => return own.bank(s, false)?
+        "AXGetSwapProfile" => return own.bank(s, true)?
+        _ => {}
+    }
+    own.active()?
+    match symbol {
+        "AXRegisterCallback" | "AXRegisterFrameCallback" => {
+            optional_callback(s, 1, target)?
+            .Word(std.mem.replace(mut own.session.primary, target))
+        }
+        "AXRegisterExceedCallback" => {
+            optional_callback(s, 1, target)?
+            if target != own.session.exceed {
+                own.session.owed = 0
+                if own.session.reserved.is_none() { own.session.blocker = .None }
+            }
+            .Word(std.mem.replace(mut own.session.exceed, target))
+        }
+        "AXRegisterAppFrameCallback" => {
+            if target == 0 || own.session.applications.contains(target) { return status(-17) }
+            if own.session.applications.len() == 64 { return status(-15) }
+            callback(s, 1, target)?
+            own.session.applications.push(target)
+            status(0)
+        }
+        "AXDeregisterAppFrameCallback" => {
+            if target == 0 { return status(-17) }
+            let i = own.session.applications.find_index({ p => p == target }) ?? return status(-16)
+            let _ = own.session.applications.try_remove(i)
+            status(0)
+        }
+        _ => fail cafe.fault("unresolved_import")
+    }
+}
+
+/// The time after a delay, or nothing past the end of the clock.
+fn after(cycle: u64, delay: u64) -> Option<u64> { if cycle > 0xffff_ffff_ffff_ffff - delay { .None } else { .Some(cycle + delay) } }

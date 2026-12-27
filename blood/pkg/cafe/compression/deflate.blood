@@ -1,0 +1,299 @@
+/// The encoder uses the fixed codes, or a stored block when that is smaller. The choice also
+/// limits the growth of input that does not compress.
+namespace cafe.compression
+
+@derive(Copy)
+struct Options { window: Window = Window {}, level: u32 = 6, memory: u32 = 8, strategy: u32 = 0 }
+
+fn options(level: i32, method: u32, bits: i32, memory: u32, strategy: u32) -> Option<Options> {
+    if level < -1 || level > 9 || method != 8 || memory == 0 || memory > 9 || strategy > 4 { return .None }
+    let w = window(bits, true) ?? return .None
+    .Some(Options { window: w, level: if level == -1 { 6 } else { level.to_u32() }, memory, strategy })
+}
+
+/// The guest allocation a stream asks for.
+fn Options.allocation(o: Options) -> u32 { 4096 + (4u32 << o.window.exponent) + (1u32 << (o.memory + 9)) }
+
+/// The most a single finishing call can produce.
+fn Options.bound(o: Options, size: u32) -> u32 {
+    let n = size.to_u64()
+    let overhead: u64 = match o.window.format { .Zlib => 6, .Gzip => 18, _ => 0 }
+    let expansion = if o.window.exponent == 15 && o.memory == 8 { n / 4096 + n / 16384 + n / 33554432 + 7 }
+        else { (n + 7) / 8 + (n + 63) / 64 + 8 }
+    std.num.min(n + overhead + expansion, 0xffff_ffff).to_u32()
+}
+
+struct Writer { bytes: Vec<u8> = [], bits: u32 = 0, count: u32 = 0 }
+
+@inline
+fn Writer.put(mut w: Writer, value: u32, width: u32) {
+    w.bits |= value << w.count
+    w.count += width
+    while w.count >= 8 {
+        w.bytes.push(w.bits.to_u8())
+        w.bits >>= 8
+        w.count -= 8
+    }
+}
+
+fn Writer.align(mut w: Writer) {
+    if w.count != 0 {
+        w.bytes.push(w.bits.to_u8())
+        w.bits = 0
+        w.count = 0
+    }
+}
+
+@inline
+fn Writer.symbol(mut w: Writer, symbol: u32) {
+    let (code, width) = if symbol < 144 { (48 + symbol, 8u32) }
+        else if symbol < 256 { (256 + symbol, 9u32) }
+        else if symbol < 280 { (symbol - 256, 7u32) }
+        else { (symbol - 88, 8u32) }
+    w.put(code.reverse_bits() >> (32 - width), width)
+}
+
+fn Writer.reference(mut w: Writer, length: u32, distance: u32) {
+    let n = length - 3
+    let l = if length == 258 { 28 } else if n < 8 { n } else { let k = 31 - n.leading_zeros(); 4 * (k - 1) + (n >> (k - 2) & 3) }
+    w.symbol(257 + l)
+    w.put(length - LENGTH[l.to_u64()].to_u32(), length_bits(l.to_u64()))
+    let far = distance - 1
+    let d = if far < 2 { far } else { let k = 31 - far.leading_zeros(); 2 * k + (far >> (k - 1) & 1) }
+    w.put(d.reverse_bits() >> 27, 5)
+    w.put(distance - DISTANCE[d.to_u64()].to_u32(), distance_bits(d.to_u64()))
+}
+
+fn Writer.stored(mut w: Writer, bytes: [u8], last: bool) {
+    w.put(if last { 1 } else { 0 }, 3)
+    w.align()
+    let n = bytes.len.to_u16()
+    w.bytes.push_u16_le(n)
+    w.bytes.push_u16_le(~n)
+    w.bytes.push_bytes(bytes)
+}
+
+/// Chains of earlier positions with the same three-byte prefix. The dictionary and the block
+/// together have at most 65536 bytes, so even the last prefix fits as a position from one.
+struct Chains { heads: Vec<u16> = [], earlier: Vec<u16> = [] }
+
+fn Chains.index(mut c: Chains, o: Options, input: [u8], start: u64) {
+    if o.strategy == 2 || o.strategy == 3 || input.len - start < 3 { return }
+    let bits = o.memory + 6
+    if c.earlier.is_empty() {
+        c.heads = Vec.filled(1u64 << bits.to_u64(), 0u16)
+        c.earlier = Vec.filled(2 * BLOCK, 0u16)
+    } else { std.slice.fill(mut c.heads, 0u16) }
+    link(mut c.heads, mut c.earlier[..input.len - 2], input, 32 - bits)
+}
+
+fn link(mut heads: [u16], mut earlier: [u16], input: [u8], shift: u32) {
+    let key = input[0].to_u32() << 8 | input[1].to_u32()
+    for i in 0..earlier.len {
+        key = (key << 8 | input[i + 2].to_u32()) & 0xff_ffff
+        let slot = (key.wrapping_mul(0x9e37_79b1) >> shift).to_u64()
+        earlier[i] = heads[slot]
+        heads[slot] = (i + 1).to_u16()
+    }
+}
+
+/// How many bytes agree at two places, up to a limit inside the input.
+@inline
+fn same(input: [u8], a: u64, b: u64, limit: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= limit {
+        let diff = std.bytes.load_u64_le(input, a + n) ^ std.bytes.load_u64_le(input, b + n)
+        if diff != 0 { return n + diff.trailing_zeros() / 8 }
+        n += 8
+    }
+    while n < limit && input[a + n] == input[b + n] { n += 1 }
+    n
+}
+
+const EFFORT: [u32; 10] = [0, 1, 2, 4, 8, 12, 24, 48, 96, 192]
+
+/// The longest match as a length and a distance, or a distance of zero.
+fn Chains.longest(c: Chains, o: Options, input: [u8], position: u64) -> (u64, u64) {
+    let limit = std.num.min(258, input.len - position)
+    let minimum: u64 = if o.strategy == 1 { 6 } else { 3 }
+    if o.strategy == 2 || limit < minimum { return (0, 0) }
+    let run = o.strategy == 3
+    let link = if run { position } else { c.earlier[position].to_u64() }
+    let best = minimum - 1
+    let found: u64 = 0
+    let reach = 1u64 << o.window.exponent.to_u64()
+    let wanted = input[position + best]
+    for _ in 0..EFFORT[o.level.to_u64()] {
+        if link == 0 { break }
+        let previous = link - 1
+        let distance = position - previous
+        if distance > reach { break }
+        if input[previous + best] == wanted {
+            let length = same(input, previous, position, limit)
+            if length > best {
+                best = length
+                found = distance
+                if length == limit { break }
+                wanted = input[position + best]
+            }
+        }
+        if run { break }
+        link = c.earlier[previous].to_u64()
+    }
+    (best, found)
+}
+
+/// Compressor state between calls, including a partly delivered block.
+struct Encoder {
+    options: Options
+    checksum: u32
+    data_type: u32 = 2
+    started: bool = false
+    done: bool = false
+    total: u32 = 0
+    history: Vec<u8> = []
+    chains: Chains = Chains {}
+    output: Writer = Writer {}
+    sent: u64 = 0
+    /// A flush in progress, apart from its marker, which may be encoded already.
+    pending: Option<u32> = .None
+    boundary: bool = false
+    last_flush: Option<u32> = .None
+    confirm: bool = false
+    /// Where the unread input of a finishing flush must continue.
+    next: u32 = 0
+    left: u32 = 0
+}
+
+fn new_encoder(o: Options) -> Encoder { Encoder { options: o, checksum: o.window.format.initial() } }
+
+fn Encoder.block(mut e: Encoder, bytes: [u8], last: bool) {
+    if e.options.level == 0 { e.output.stored(bytes, last); return }
+    let start = e.history.len()
+    e.history.push_bytes(bytes)
+    let offset = e.output.bytes.len()
+    let bits = e.output.bits
+    let count = e.output.count
+    e.output.put(if last { 3 } else { 2 }, 3)
+    e.chains.index(e.options, e.history, start)
+    let position = start
+    while position < e.history.len() {
+        let (length, distance) = e.chains.longest(e.options, e.history, position)
+        if distance != 0 {
+            e.output.reference(length.to_u32(), distance.to_u32())
+            position += length
+        } else {
+            e.output.symbol(e.history[position].to_u32())
+            position += 1
+        }
+    }
+    e.output.symbol(256)
+    if e.output.bytes.len() - offset + (if e.output.count != 0 { 1 } else { 0 }) > bytes.len + 5 {
+        e.output.bytes.truncate(offset)
+        e.output.bits = bits
+        e.output.count = count
+        e.output.stored(bytes, last)
+    }
+    let keep = 1u64 << e.options.window.exponent.to_u64()
+    let size = e.history.len()
+    if size > keep {
+        e.history.copy_within(0, size - keep, keep)
+        e.history.truncate(keep)
+    }
+}
+
+/// Terminal and pending rules come before anything the cursors say.
+fn Encoder.preflight(e: Encoder, flush: u32, source: u32, length: u32) -> Option<i32> {
+    if flush > 5 { return .Some(STREAM_ERROR) }
+    if e.pending is .Some(mode) { if mode != flush { return .Some(STREAM_ERROR) } }
+    if e.done { return .Some(if flush == 4 && length == 0 { STREAM_END } else { STREAM_ERROR }) }
+    if e.pending == .Some(4) && (e.left != length || length != 0 && e.next != source) { return .Some(STREAM_ERROR) }
+    .None
+}
+
+fn Encoder.header(mut e: Encoder) {
+    let level = e.options.level
+    match e.options.window.format {
+        .Zlib => {
+            let method = (e.options.window.exponent - 8) << 4 | 8
+            let flags = if level < 2 { 0 } else if level < 6 { 64 } else if level == 6 { 128 } else { 192 }
+            e.output.bytes.push(method.to_u8())
+            e.output.bytes.push((flags + (31 - (method << 8 | flags) % 31) % 31).to_u8())
+        }
+        .Gzip => {
+            let extra = if level == 1 { 4 } else if level == 9 { 2 } else { 0 }
+            e.output.bytes.push_bytes([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, extra, 255])
+        }
+        _ => {}
+    }
+}
+
+fn plain(bytes: [u8]) -> bool {
+    for b in bytes { if !(b >= 0x20 && b <= 0x7e || b == 9 || b == 10 || b == 13) { return false } }
+    true
+}
+
+fn Encoder.encode(mut e: Encoder, bytes: [u8], flush: u32) {
+    let format = e.options.window.format
+    if bytes.len != 0 {
+        e.last_flush = .None
+        e.total = e.total.wrapping_add(bytes.len.to_u32())
+        e.checksum = format.update(e.checksum, bytes)
+        if e.data_type != 0 { e.data_type = if plain(bytes) { 1 } else { 0 } }
+    }
+    if bytes.len != 0 || flush == 4 || flush == 5 { e.block(bytes, flush == 4) }
+    e.boundary = flush != 0
+    if flush == 1 {
+        e.output.put(2, 3)
+        e.output.symbol(256)
+    } else if flush == 2 || flush == 3 {
+        e.output.stored([], false)
+        if flush == 3 { e.history.clear() }
+    } else if flush == 4 {
+        e.output.align()
+        if format == .Zlib { e.output.bytes.push_u32_be(e.checksum) }
+        if format == .Gzip {
+            e.output.bytes.push_u32_le(e.checksum)
+            e.output.bytes.push_u32_le(e.total)
+        }
+    }
+}
+
+/// Deliver finished bytes before taking more input. A boundary is complete only when its last
+/// byte reaches the caller, even on an exact fit.
+fn Encoder.transfer(mut e: Encoder, mut m: cafe.Memory, mut io: Buffers, source: u32, flush: u32) -> i32 {
+    let confirm = e.confirm
+    e.confirm = false
+    if e.last_flush == .Some(flush) && io.remaining() == 0 { return if confirm { OK } else { BUF_ERROR } }
+    if !e.started { e.header() }
+    if flush != 0 { e.pending = .Some(flush) }
+    loop {
+        e.sent += io.write(mut m, e.output.bytes[e.sent..])
+        if e.sent < e.output.bytes.len() { break }
+        e.output.bytes.clear()
+        e.sent = 0
+        if e.boundary {
+            e.boundary = false
+            e.pending = .None
+            e.last_flush = .Some(flush)
+            e.done = flush == 4
+            if e.done || io.remaining() == 0 {
+                e.started = true
+                e.confirm = io.space() == 0
+                return if e.done { STREAM_END } else { OK }
+            }
+            e.pending = .Some(flush)
+        }
+        if io.space() == 0 || io.remaining() == 0 && flush == 0 { break }
+        let mode = if io.remaining() <= BLOCK { flush } else { 0 }
+        io.block(m)
+        e.encode(io.input, mode)
+    }
+    if flush == 4 {
+        e.next = source.wrapping_add(io.consumed)
+        e.left = io.remaining().to_u32()
+    }
+    if io.consumed == 0 && io.produced == 0 { return BUF_ERROR }
+    e.started = true
+    OK
+}

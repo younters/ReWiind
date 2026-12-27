@@ -1,0 +1,263 @@
+/// The guest clock, and how a single frame in progress continues.
+namespace cafe.audio
+
+/// A deadline that ties with an earlier alarm or input callback has earned its frame, even if
+/// that callback goes on to wait or masks interrupts.
+@derive(Copy)
+struct Reserved { scheduled: u64, number: u32 }
+
+struct Frame {
+    scheduled: u64
+    number: u32
+    callbacks: u32 = 0
+    listeners: Vec<u32> = []
+    mix: Option<Mix> = .None
+}
+
+fn Session.exceed_due(n: Session) -> bool { n.owed != 0 && !n.defer_exceed }
+
+fn Session.reserve_due(mut n: Session, cycle: u64) {
+    let due = n.deadline ?? return
+    if due > cycle || n.reserved.is_some() { return }
+    n.deadline = after(due, PERIOD)
+    n.number += 1
+    n.reserved = .Some(Reserved { scheduled: due, number: n.number.to_u32() })
+}
+
+/// Masked and blocked stretches can cover any number of periods. Count them without a burst
+/// of frames afterwards.
+fn State.miss_through(mut own: State, cycle: u64) {
+    let due = own.session.deadline ?? return
+    if due > cycle { return }
+    let n = 1 + (cycle - due) / PERIOD
+    own.session.deadline = if n > (0xffff_ffff_ffff_ffff - due) / PERIOD { .None } else { .Some(due + n * PERIOD) }
+    own.session.number += n
+    own.session.misses = std.u64.saturating_add(own.session.misses, n)
+    own.counters.missed = std.u64.saturating_add(own.counters.missed, n)
+    if own.session.exceed != 0 {
+        own.session.owed = std.num.min(own.session.owed.to_u64() + std.num.min(n, 0xffff_ffff), 0xffff_ffff).to_u32()
+        own.session.last_miss = own.session.number.to_u32()
+    }
+}
+
+fn State.publish(mut own: State, mut s: cafe.System, move frame: Frame, cycle: u64) fails { cafe.Failure } {
+    let Frame { scheduled, number, callbacks, mix, .. } = move frame
+    let .Some(mix) = move mix else { return }
+    let remote = mix.buses.remote || mix.controls.routes[REMOTE].final_mix != 0
+    let bank = own.session.profile
+    if bank.written < bank.capacity {
+        let (base, length) = bank.span()
+        span(s, 1, base, length, 8, true)?
+        s.put(base + 32 * bank.written, words([
+            (scheduled / 20 >> 32).to_u32(), (scheduled / 20).to_u32(), (cycle / 20 >> 32).to_u32(), (cycle / 20).to_u32()
+            number, mix.buses.playing, callbacks, std.num.min(own.session.misses, 0xffff_ffff).to_u32()
+        ]))
+        own.session.profile.written += 1
+    }
+    let out = mix.output()
+    own.session.sums = std.mem.take(mut mix.buses.sums)
+    publish_dma(mut s, out, own.session.output.is_none())?
+    if remote {
+        for j in 0..REMOTE_SAMPLES {
+            let at = j * 4
+            let lost = own.session.remote.push([out.samples[REMOTE][at], out.samples[REMOTE][at + 1], out.samples[REMOTE][at + 2], out.samples[REMOTE][at + 3]])
+            if lost { own.counters.remote_overwrites += 1 }
+        }
+    }
+    own.counters.frames += 1
+    if own.counters.first.is_none() { own.counters.first = .Some(cycle) }
+    own.counters.last = .Some(cycle)
+    let tv: u64 = 0
+    for v in out.samples[TV] { if v != 0 { tv += 1 } }
+    // Only the first GamePad counts.
+    let drc: u64 = 0
+    for i in 0..out.samples[DRC].len() { if i % 4 < 2 && out.samples[DRC][i] != 0 { drc += 1 } }
+    own.counters.tv_nonzero += tv
+    own.counters.drc_nonzero += drc
+    own.session.output = .Some(out)
+    own.session.defer_exceed = false
+}
+
+pub fn State.deadline(own: State) -> Option<u64> { own.session.deadline }
+pub fn State.recipient(mut own: State, thread: u32) { own.callback_thread = .Some(thread) }
+
+/// The depth names the notification itself, not work nested in it. Only its own return can
+/// release the tie.
+pub fn State.defer_for(mut own: State, cycle: u64, thread: u32, depth: u64) {
+    if !own.session.open { return }
+    if own.pending.is_none() && !own.session.protection.held() {
+        own.session.reserve_due(cycle)
+        if (own.session.reserved.is_some() || own.session.exceed_due()) && own.session.blocker.is_none() { own.session.blocker = .Some((thread, depth)) }
+    }
+    own.miss_through(cycle)
+}
+
+pub fn State.notice_returned(mut own: State, thread: u32, depth: u64) {
+    if own.session.blocker is .Some(b) { if b.0 == thread && b.1 == depth { own.session.blocker = .None } }
+}
+
+fn State.abandon_frame(mut own: State, mut s: cafe.System, thread: u32) {
+    if own.callback_thread == .Some(thread) {
+        if own.pending is .Some(p) { p.hide(mut s) }
+        own.pending = .None
+        own.callback_thread = .None
+        own.session.frame = .None
+    }
+    if own.session.blocker is .Some(b) { if b.0 == thread { own.session.blocker = .None } }
+}
+
+/// Runs after more urgent device notifications. The first due frame stays due even if their
+/// callbacks took guest time, and later periods in that time are missed.
+pub fn State.advance(mut own: State, mut s: cafe.System, cycle: u64, deliver: bool) -> Option<cafe.Return> fails { cafe.Failure } {
+    if !own.session.open { return .None }
+    if !deliver || own.pending.is_some() || own.session.protection.held() {
+        own.miss_through(cycle)
+        return .None
+    }
+    own.session.reserve_due(cycle)
+    if own.session.blocker.is_some() {
+        own.miss_through(cycle)
+        return .None
+    }
+    if own.session.exceed_due() {
+        callback(s, 1, own.session.exceed)?
+        let args: Vec<u32> = [std.mem.replace(mut own.session.owed, 0), own.session.last_miss]
+        own.session.defer_exceed = true
+        own.pending = .Some(.Exceed)
+        return .Some(.Callback { target: own.session.exceed, args, resume: .Audio(.Frame) })
+    }
+    let due = own.session.reserved ?? return .None
+    own.session.reserved = .None
+    let listeners: Vec<u32> = []
+    if own.session.primary != 0 { listeners.push(own.session.primary) }
+    listeners.append_copy(own.session.applications)
+    own.session.frame = .Some(Frame { scheduled: due.scheduled, number: due.number, listeners })
+    own.miss_through(cycle)
+    own.drive(mut s, cycle)?
+}
+
+fn State.drc_snapshot(own: State, at: u32) -> Option<Surround> {
+    if at != DESC { return .None }
+    let .Some(.Final { d, .. }) = own.pending else { return .None }
+    if d != DRC { return .None }
+    if own.session.frame is .Some(f) { if f.mix is .Some(m) { return .Some(m.controls.surround) } }
+    .None
+}
+
+/// Run every free stage up to the next guest call. The controls are copied only once the last
+/// listener has returned.
+fn State.drive(mut own: State, mut s: cafe.System, cycle: u64) -> Option<cafe.Return> fails { cafe.Failure } {
+    let .Some(frame) = std.mem.replace(mut own.session.frame, .None) else { return .None }
+    let pending: Pending = .Frame
+    let target: u32 = 0
+    let args: Vec<u32> = []
+    if !frame.listeners.is_empty() {
+        target = frame.listeners[0]
+        let _ = frame.listeners.try_remove(0)
+        callback(s, 1, target)?
+    } else {
+        let mix = if move std.mem.replace(mut frame.mix, .None) is .Some(m) { m } else {
+            let controls = own.session.controls
+            controls.surround.headphones = own.headphones
+            let buses = own.session.voices.render(mut s, std.mem.take(mut own.session.sums))?
+            own.counters.voice_samples = std.u64.saturating_add(own.counters.voice_samples, buses.samples)
+            new_mix(controls, buses)
+        }
+        let next = mix.callbacks.try_remove(0)
+        if next is .Some(p) {
+            let (entry, words) = mix.enter(p, mut s)?
+            pending = p
+            target = entry
+            args = words
+        }
+        frame.mix = .Some(move mix)
+        if next.is_none() {
+            own.publish(mut s, move frame, cycle)?
+            return .None
+        }
+    }
+    frame.callbacks = std.num.min(frame.callbacks, 0xffff_fffe) + 1
+    own.session.frame = .Some(move frame)
+    own.pending = .Some(pending)
+    // The frame is still active at this boundary. A finished frame wins a tie instead.
+    own.miss_through(cycle)
+    .Some(.Callback { target, args, resume: .Audio(.Frame) })
+}
+
+fn State.returned(mut own: State, mut s: cafe.System, cycle: u64) -> cafe.Return fails { cafe.Failure } {
+    let pending = own.pending ?? fail cafe.argument()
+    own.pending = .None
+    let owner = own.callback_thread
+    own.callback_thread = .None
+    if own.session.open {
+        own.miss_through(if cycle == 0 { 0 } else { cycle - 1 })
+        if move std.mem.replace(mut own.session.frame, .None) is .Some(frame) {
+            let result: Result<(), cafe.Failure> = .Ok(())
+            if move std.mem.replace(mut frame.mix, .None) is .Some(mix) {
+                result = try mix.returned(pending, s)
+                frame.mix = .Some(move mix)
+            }
+            own.session.frame = .Some(move frame)
+            pending.hide(mut s)
+            result?
+            let next = own.drive(mut s, cycle)?
+            if next.is_some() { own.callback_thread = owner }
+            return next.unwrap_or(.Void)
+        }
+    }
+    // A missed-frame notice, or a session that ended inside the callback. The old planes lived
+    // until now, but nothing reads them.
+    pending.hide(mut s)
+    .Void
+}
+
+/// A tied alarm can install the first listener or start the first voice, so at a limit even a
+/// silent frame waits for that guest work.
+pub fn State.notification_due(own: State, cycle: u64) -> bool {
+    if !own.session.open || own.pending.is_some() || own.session.protection.held() || own.session.blocker.is_some() { return false }
+    own.session.reserved.is_some() || own.session.exceed_due() || (own.session.deadline ?? 0xffff_ffff_ffff_ffff) <= cycle
+}
+
+/// A clock that only produces output cannot wake a thread that waits forever.
+pub fn State.wake_deadline(own: State) -> Option<u64> {
+    if !own.session.open || own.pending.is_some() || own.session.protection.held() || own.session.reserved.is_some() ||
+        own.session.blocker.is_some() { return .None }
+    let work = own.session.primary != 0 || !own.session.applications.is_empty()
+    for d in 0..DEVICES {
+        let r = own.session.controls.routes[d]
+        work = work || r.final_mix != 0
+        for e in r.endpoints { for a in e.aux { work = work || a.target != 0 } }
+    }
+    if work { own.session.deadline } else { .None }
+}
+
+/// Whether an effect on this object is still on a mix, now or in the frame in progress.
+fn State.has_effect(own: State, target: u32, context: u32) -> bool {
+    if !own.session.open { return false }
+    for r in own.session.controls.routes { for e in r.endpoints { for a in e.aux { if a.target == target && a.context == context { return true } } } }
+    if own.session.frame is .Some(f) { if f.mix is .Some(m) { return m.callbacks.any({ p => m.calls(p, target, context) }) } }
+    false
+}
+
+fn Mix.calls(m: Mix, p: Pending, target: u32, context: u32) -> bool {
+    let .Aux { d, i, a } = p else { return false }
+    let aux = m.controls.routes[d].endpoints[i].aux[a]
+    aux.target == target && aux.context == context
+}
+
+fn State.cancel_effect(mut own: State, target: u32, context: u32) {
+    if !own.session.open { return }
+    for d in 0..DEVICES { for i in 0..4u64 { for a in 0..3u64 {
+        let aux = own.session.controls.routes[d].endpoints[i].aux[a]
+        if aux.target != target || aux.context != context { continue }
+        own.session.controls.routes[d].endpoints[i].aux[a].target = 0
+        own.session.controls.routes[d].endpoints[i].aux[a].context = 0
+    } } }
+    let .Some(frame) = std.mem.replace(mut own.session.frame, .None) else { return }
+    if move std.mem.replace(mut frame.mix, .None) is .Some(mix) {
+        let kept = [p for p in mix.callbacks if !mix.calls(p, target, context)]
+        mix.callbacks = move kept
+        frame.mix = .Some(move mix)
+    }
+    own.session.frame = .Some(move frame)
+}
