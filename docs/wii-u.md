@@ -86,7 +86,7 @@ Each title has a folder in the storage folder, named by its title ID, with `user
 - The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one `run`, and stay on the disk with `play`.
 - On ARM64, code that runs often is compiled into blocks while the program runs, and the interpreter does the rest. Other processors only have the interpreter. Both give the same report, except for how many instructions were `translated` into blocks.
 - Most titles are far below full speed, because their pictures come from the software renderer.
-- Some titles need Mii resources from the console's own system storage. They are not part of a title, and such a title stops itself without them. `--system` supplies them from your own console's files.
+- Titles that show Miis read shared face files from the console's own system storage. Without `--system`, ReWiind supplies plain faces of its own and an empty Mii collection. `--system` supplies the files of your own console instead.
 - Encrypted disc images and recompiling a title ahead of time are not supported yet.
 
 ## Checks
