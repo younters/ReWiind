@@ -1,0 +1,224 @@
+/// Decoding can stop inside any field. No guest pointer is kept, and a finished member never
+/// reads into the next one.
+namespace cafe.compression
+
+@derive(Copy)
+enum Step {
+    Header
+    Gzip
+    Dictionary
+    Block
+    StoredLength
+    Stored(u32)
+    Dynamic
+    Symbol
+    Literal(u8)
+    Length(u64)
+    Distance(u64)
+    Offset { length: u64, index: u64 }
+    Copy { left: u64, distance: u64 }
+    EndBlock
+    Trailer
+    Size
+}
+
+struct Decoder {
+    window: Window
+    data_type: u32 = 0
+    checksum: u32
+    short: bool = false
+    terminal: Option<i32> = .None
+    format: Format
+    gzip: Gzip = Gzip {}
+    bits: Bits = Bits {}
+    step: Step
+    last: bool = false
+    description: Description = Description {}
+    codes: Option<Codes> = .None
+    /// The unpublished part of this ring is also the output buffer. It is flushed at the
+    /// wrap, before a trailer check and on every return to the guest.
+    history: Vec<u8> = []
+    limit: u64
+    cursor: u64 = 0
+    published: u64 = 0
+    size: u32 = 0
+}
+
+fn new_decoder(w: Window) -> Decoder {
+    Decoder { window: w, checksum: w.format.initial(), format: w.format, step: if w.format == .Raw { .Block } else { .Header },
+        limit: 1u64 << w.exponent.to_u64() }
+}
+
+/// Check the flush mode before an earlier final result.
+fn Decoder.preflight(d: Decoder, flush: u32) -> Option<i32> {
+    if flush == 0 || flush == 2 || flush >= 4 && flush <= 6 { d.terminal } else { .Some(STREAM_ERROR) }
+}
+
+/// Deliver decoded bytes and progress even when the member fails part way.
+fn Decoder.transfer(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, flush: u32) -> i32 {
+    let stop = d.decode(mut m, mut io, flush)
+    d.publish(mut m, mut io)
+    d.short = stop is .Output
+    d.data_type = d.bits.unused + (if d.last { 64 } else { 0 })
+    let result = match stop {
+        .Input | .Output => return if (io.consumed != 0 || io.produced != 0) && flush != 4 { OK } else { BUF_ERROR }
+        .Boundary(flag) => { d.data_type += flag; return OK }
+        .Complete => { d.data_type = 64; STREAM_END }
+        .Invalid => DATA_ERROR
+        .Dictionary => NEED_DICT
+    }
+    d.terminal = .Some(result)
+    result
+}
+
+fn Decoder.publish(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers) {
+    if d.published == d.cursor { return }
+    let bytes = d.history[d.published..d.cursor]
+    d.checksum = d.format.update(d.checksum, bytes)
+    d.size = d.size.wrapping_add(bytes.len.to_u32())
+    let _ = io.write(mut m, bytes)
+    d.published = d.cursor
+}
+
+@inline
+fn Decoder.full(d: Decoder, io: Buffers) -> bool { io.space() == d.cursor - d.published }
+
+@inline
+fn Decoder.emit(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, byte: u8) {
+    if d.cursor == d.history.len() { d.history.push(byte) } else { d.history[d.cursor] = byte }
+    d.cursor += 1
+    if d.cursor == d.limit {
+        d.publish(mut m, mut io)
+        d.cursor = 0
+        d.published = 0
+    }
+}
+
+fn Decoder.header(mut d: Decoder, first: u32, second: u32) fails { Stop } {
+    if first == 0x1f && second == 0x8b && d.format != .Zlib {
+        d.format = .Gzip
+        d.checksum = 0
+        d.gzip = new_gzip()
+        d.step = .Gzip
+        return
+    }
+    let exponent = (first >> 4) + 8
+    if d.format == .Gzip || first & 15 != 8 || exponent > d.window.exponent || (first << 8 | second) % 31 != 0 { fail .Invalid }
+    d.format = .Zlib
+    d.limit = 1u64 << exponent.to_u64()
+    d.step = if second & 32 != 0 { .Dictionary } else { .Block }
+}
+
+fn Decoder.decode(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, flush: u32) -> Stop {
+    loop { if (try d.advance(mut m, mut io, flush)) is .Err(stop) { return stop } }
+}
+
+fn Decoder.advance(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, flush: u32) fails { Stop } {
+    let boundary: u32 = 0
+    match d.step {
+        .Header => {
+            // The first pair is checked as one.
+            let pair = d.bits.get(m, mut io, 16)?
+            d.header(pair & 255, pair >> 8)?
+            if d.step is .Block { boundary = 128 }
+        }
+        .Gzip => {
+            d.gzip.parse(mut d.bits, m, mut io)?
+            d.step = .Block
+            boundary = 128
+        }
+        .Dictionary => {
+            d.checksum = d.bits.get(m, mut io, 32)?.swap_bytes()
+            fail .Dictionary
+        }
+        .Block => {
+            let header = d.bits.get(m, mut io, 3)?
+            d.last = header & 1 != 0
+            match header >> 1 {
+                0 => { d.bits.align(); d.step = .StoredLength }
+                1 => { d.codes = .Some(fixed_codes()?); d.step = .Symbol; boundary = 256 }
+                2 => { d.description = Description {}; d.step = .Dynamic }
+                _ => fail .Invalid
+            }
+        }
+        .StoredLength => {
+            let pair = d.bits.get(m, mut io, 32)?
+            let length = pair & 0xffff
+            if length ^ pair >> 16 != 0xffff { fail .Invalid }
+            d.step = .Stored(length)
+            boundary = 256
+        }
+        .Stored(count) => {
+            let left = count
+            while left != 0 {
+                d.step = .Stored(left)
+                if d.full(io) { fail .Output }
+                let byte = io.byte(m) ?? fail .Input
+                d.emit(mut m, mut io, byte)
+                left -= 1
+            }
+            d.step = .EndBlock
+            boundary = 128
+        }
+        .Dynamic => {
+            d.codes = .Some(d.description.parse(mut d.bits, m, mut io)?)
+            d.step = .Symbol
+            boundary = 256
+        }
+        .Symbol => {
+            loop {
+                let symbol = if d.codes is .Some(c) { c.literals.symbol(mut d.bits, m, mut io)? } else { fail .Invalid }
+                if symbol < 256 {
+                    if d.full(io) { d.step = .Literal(symbol.to_u8()); fail .Output }
+                    d.emit(mut m, mut io, symbol.to_u8())
+                    continue
+                }
+                if symbol == 256 { d.step = .EndBlock; boundary = 128; break }
+                if symbol > 285 { fail .Invalid }
+                d.step = .Length((symbol - 257).to_u64())
+                break
+            }
+        }
+        .Literal(byte) => {
+            if d.full(io) { fail .Output }
+            d.emit(mut m, mut io, byte)
+            d.step = .Symbol
+        }
+        .Length(index) => {
+            d.step = .Distance((LENGTH[index].to_u32() + d.bits.get(m, mut io, length_bits(index))?).to_u64())
+        }
+        .Distance(length) => {
+            let index = if d.codes is .Some(c) { c.distances.symbol(mut d.bits, m, mut io)? } else { fail .Invalid }
+            if index > 29 { fail .Invalid }
+            d.step = .Offset { length, index: index.to_u64() }
+        }
+        .Offset { length, index } => {
+            let distance = (DISTANCE[index].to_u32() + d.bits.get(m, mut io, distance_bits(index))?).to_u64()
+            if distance > d.history.len() { fail .Invalid }
+            d.step = .Copy { left: length, distance }
+        }
+        .Copy { left, distance } => {
+            for done in 0..left {
+                if d.full(io) { d.step = .Copy { left: left - done, distance }; fail .Output }
+                let byte = d.history[(d.cursor + d.limit - distance) & (d.limit - 1)]
+                d.emit(mut m, mut io, byte)
+            }
+            d.step = .Symbol
+        }
+        .EndBlock => {
+            if !d.last { d.step = .Block; return }
+            d.bits.align()
+            d.publish(mut m, mut io)
+            if d.format == .Raw { fail .Complete }
+            d.step = .Trailer
+        }
+        .Trailer => {
+            let value = d.bits.get(m, mut io, 32)?
+            if d.format == .Zlib { if value.swap_bytes() == d.checksum { fail .Complete } else { fail .Invalid } }
+            if value != d.checksum { fail .Invalid }
+            d.step = .Size
+        }
+        .Size => if d.bits.get(m, mut io, 32)? == d.size { fail .Complete } else { fail .Invalid }
+    }
+    if boundary == 128 && (flush == 5 || flush == 6) || boundary == 256 && flush == 6 { fail .Boundary(boundary) }
+}

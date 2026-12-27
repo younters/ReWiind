@@ -1,0 +1,166 @@
+/// Guest allocation, publication and retirement of streams.
+namespace cafe.compression
+
+/// A record that waits for the guest's allocator. The serial tells it from a later record at
+/// the same address.
+struct Pending { address: u32, thread: u32, serial: u64, opening: bool, storage: Option<(u32, u32)> }
+
+fn callback(s: cafe.System, target: u32) fails { cafe.Failure } {
+    if !s.memory.executable(target) { fail cafe.unexecutable(1, target) }
+    let trap = target.wrapping_sub(cafe.TRAP_BASE).to_u64()
+    if target >= 0x0100_0000 && target <= 0x0100_0010 || trap < 4 * s.title.missing.len() { fail cafe.argument() }
+}
+
+fn close_record(mut s: cafe.System, at: u32, result: i32) -> cafe.Return {
+    s.put_word(at + 0x1c, 0)
+    if result == DATA_ERROR { s.put_word(at + 0x18, UNFINISHED) }
+    status(result)
+}
+
+/// Records as well as storage, for the checks of the other providers that allocate.
+pub fn State.allocations(own: State) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for v in own.streams {
+        out.push((v.address, RECORD))
+        out.push(v.storage())
+    }
+    for p in own.pending {
+        out.push((p.address, RECORD))
+        if p.storage is .Some(area) { out.push(area) }
+    }
+    out
+}
+
+/// Built again after guest code, since another thread may have opened a stream meanwhile.
+fn State.protected(own: State, s: cafe.System, arguments: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out = own.allocations()
+    for a in arguments { out.push(a) }
+    out.append_copy(s.frames)
+    out.append_copy(s.siblings)
+    out
+}
+
+/// Storage from the default heap. A conflict fails instead of trying another place.
+fn State.default_block(own: State, mut s: cafe.System, size: u32, arguments: [(u32, u32)]) -> u32 {
+    let avoid = own.protected(s, arguments)
+    cafe.runtime.allocate_avoiding(mut s, size, avoid)
+}
+
+fn State.frame(own: State, s: cafe.System, arguments: [(u32, u32)]) -> (u32, u32) fails { cafe.Failure } {
+    let base = std.num.max(s.stack & ~15, 64) - 64
+    if !s.memory.check(base, 64, true) { fail cafe.unallocated(base, 64) }
+    if covers(own.protected(s, arguments), (base, 64)) { fail cafe.argument() }
+    (base, 64)
+}
+
+/// Drop callbacks that will not return, without publishing or releasing anything twice.
+pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) { own.pending.retain({ p => p.thread != thread }) }
+
+/// Forget streams in a released range. Default storage is released with its lost record.
+pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) {
+    let lost = (base, size)
+    for p in mut own.pending {
+        // The guest's release callback may itself free the storage.
+        if p.storage is .Some(area) { if intersects(area, lost) { p.storage = .None } }
+    }
+    own.pending.retain({ p => !intersects((p.address, RECORD), lost) })
+    let orphans: Vec<u32> = []
+    for v in own.streams {
+        if !intersects(v.storage(), lost) && intersects((v.address, RECORD), lost) && v.record.release == 0 { orphans.push(v.record.state) }
+    }
+    own.streams.retain({ v => !intersects(v.storage(), lost) && !intersects((v.address, RECORD), lost) })
+    // The heap may be gone already. A live child heap leaves this storage to the guest.
+    for at in orphans { let _ = try cafe.runtime.release_original(mut s, at) }
+}
+
+fn State.begin(mut own: State, s: cafe.System, address: u32, storage: Option<(u32, u32)>) -> u64 {
+    own.serial += 1
+    own.pending.push(Pending { address, thread: s.thread, serial: own.serial, opening: storage.is_none(), storage })
+    own.serial
+}
+
+fn State.returned(mut own: State, s: cafe.System, address: u32, serial: u64, expected: Record) fails { cafe.Failure } {
+    let at = own.pending.find_index({ p => p.address == address && p.serial == serial }) ?? fail cafe.unreadable(1, address, RECORD, true)
+    let _ = own.pending.try_remove(at)
+    s.aligned(1, address, RECORD, true)?
+    if record(s, address) != expected { fail cafe.argument() }
+}
+
+fn State.open(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let address = s.args[0]
+    let at: u32 = match symbol { "deflateInit2_" => 7, "inflateInit_" => 2, _ => 3 }
+    let version = s.args[(at - 1).to_u64()]
+    if version == 0 || s.args[at.to_u64()] != RECORD { return status(VERSION_ERROR) }
+    if !s.memory.check(version, 1, false) { fail cafe.unreadable(at, version, 1, false) }
+    if s.byte(version) != 0x31 { return status(VERSION_ERROR) }
+    if covers(own.allocations(), (address, RECORD)) { return status(STREAM_ERROR) }
+    let a = s.args[1].to_i32()
+    let settings: Option<Settings> = match symbol {
+        "deflateInit2_" => if options(a, s.args[2], s.args[3].to_i32(), s.args[4], s.args[5]) is .Some(o) { .Some(.Deflate(o)) } else { .None }
+        "deflateInit_" => if options(a, 8, 15, 8, 0) is .Some(o) { .Some(.Deflate(o)) } else { .None }
+        "inflateInit2_" => if window(a, false) is .Some(w) { .Some(.Inflate(w)) } else { .None }
+        _ => .Some(.Inflate(Window {}))
+    }
+    let chosen = settings ?? return status(STREAM_ERROR)
+    let r = record(s, address)
+    if (r.allocate == 0) != (r.release == 0) { return status(STREAM_ERROR) }
+    if r.allocate != 0 {
+        callback(s, r.allocate)?
+        callback(s, r.release)?
+    }
+    let live = own.streams.len()
+    for p in own.pending { if p.opening { live += 1 } }
+    if live >= 256 { return status(MEM_ERROR) }
+    let size = chosen.allocation()
+    let arguments = [(address, RECORD), (version, 1u32)]
+    if r.allocate == 0 {
+        let base = own.default_block(mut s, size, arguments)
+        return if base == 0 { status(MEM_ERROR) } else { own.publish(mut s, address, r, chosen, base) }
+    }
+    let frame = own.frame(s, arguments)?
+    let serial = own.begin(s, address, .None)
+    .Callback { target: r.allocate, args: [r.opaque, 1, size],
+        resume: .Compression(.Opened { address, version, serial, record: r, settings: chosen, frame }) }
+}
+
+fn State.opened(mut own: State, mut s: cafe.System, address: u32, version: u32, serial: u64, r: Record, settings: Settings, frame: (u32, u32), base: u32) -> cafe.Return fails { cafe.Failure } {
+    own.returned(s, address, serial, r)?
+    if base == 0 { return status(MEM_ERROR) }
+    let size = settings.allocation()
+    if base & 3 != 0 || !s.memory.check(base, size, true) || !cafe.runtime.valid_extent(s, base, size) { fail cafe.unallocated(base, size) }
+    if intersects((base, size), frame) || covers(own.protected(s, [(address, RECORD), (version, 1u32)]), (base, size)) {
+        fail .Fault { detail: cafe.memory_fault("service_argument", base, size, "write") }
+    }
+    own.publish(mut s, address, r, settings, base)
+}
+
+fn State.publish(mut own: State, mut s: cafe.System, address: u32, r: Record, settings: Settings, base: u32) -> cafe.Return {
+    s.fill(base, settings.allocation(), 0)
+    let named = r
+    named.state = base
+    let v = new_stream(address, named, settings)
+    v.record.publish(mut s, address)
+    // Address order decides the order of releases when several records go at once.
+    let at = own.streams.find_index({ o => o.address > address }) ?? own.streams.len()
+    let _ = try own.streams.insert(at, v)
+    status(OK)
+}
+
+/// Close once, whatever the cursors say, and without a trailer.
+fn State.close(mut own: State, mut s: cafe.System, index: u64) -> cafe.Return fails { cafe.Failure } {
+    let address = own.streams[index].address
+    let r = own.streams[index].record
+    let result = if own.streams[index].encoder.started && !own.streams[index].encoder.done { DATA_ERROR } else { OK }
+    if r.release == 0 {
+        cafe.runtime.release_original(mut s, r.state)?
+        let _ = own.streams.try_remove(index)
+        return close_record(mut s, address, result)
+    }
+    callback(s, r.release)?
+    let _ = own.frame(s, [])?
+    let storage = own.streams[index].storage()
+    // The stream is gone before guest code runs. Its record and storage stay reserved.
+    let _ = own.streams.try_remove(index)
+    let serial = own.begin(s, address, .Some(storage))
+    .Callback { target: r.release, args: [r.opaque, r.state], resume: .Compression(.Closed { address, serial, record: r, result }) }
+}

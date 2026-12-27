@@ -1,32 +1,208 @@
-/// Compression libraries.
+/// The zlib125 library. The guest's storage names a live stream but holds none of its state.
 namespace cafe.compression
 
-pub enum Resume { None }
+const OK: i32 = 0
+const STREAM_END: i32 = 1
+const NEED_DICT: i32 = 2
+const STREAM_ERROR: i32 = -2
+const DATA_ERROR: i32 = -3
+const MEM_ERROR: i32 = -4
+const BUF_ERROR: i32 = -5
+const VERSION_ERROR: i32 = -6
+
+const RECORD: u32 = 0x38
+const BAD_DATA: u32 = 0x015b_0000
+const UNFINISHED: u32 = 0x015b_0020
+
+pub enum Resume {
+    Opened { address: u32, version: u32, serial: u64, record: Record, settings: Settings, frame: (u32, u32) }
+    Closed { address: u32, serial: u64, record: Record, result: i32 }
+}
 pub enum Poll { None }
 pub enum Finish { None }
 
-pub struct State {}
+pub struct State { streams: Vec<Stream> = [], pending: Vec<Pending> = [], serial: u64 = 0 }
 
-pub fn implemented(module: str, symbol: str) -> bool { false }
+fn status(code: i32) -> cafe.Return { .Word(code.to_u32()) }
+fn intersects(a: (u32, u32), b: (u32, u32)) -> bool { a.1 != 0 && b.1 != 0 && cafe.overlaps(a.0, a.1, b.0, b.1) }
+fn covers(spans: [(u32, u32)], area: (u32, u32)) -> bool { spans.any({ s => intersects(s, area) }) }
 
-pub fn install(mut own: State, mut s: cafe.System) fails { cafe.Failure } {}
+/// The controlled words of a guest record. Cursors and reserved words may change freely.
+@derive(Copy, Eq)
+struct Record { total_in: u32, total_out: u32, message: u32, state: u32, allocate: u32, release: u32, opaque: u32, data_type: u32, checksum: u32 }
 
-pub fn call(mut own: State, mut s: cafe.System, module: str, symbol: str) -> cafe.Return fails { cafe.Failure } {
-    fail cafe.fault("unresolved_import")
+fn record(s: cafe.System, at: u32) -> Record {
+    Record { total_in: s.word(at + 8), total_out: s.word(at + 0x14), message: s.word(at + 0x18), state: s.word(at + 0x1c),
+        allocate: s.word(at + 0x20), release: s.word(at + 0x24), opaque: s.word(at + 0x28), data_type: s.word(at + 0x2c), checksum: s.word(at + 0x30) }
 }
 
-pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } { .Void }
+fn Record.publish(r: Record, mut s: cafe.System, at: u32) {
+    s.put_word(at + 8, r.total_in)
+    s.put_word(at + 0x14, r.total_out)
+    s.put_word(at + 0x18, r.message)
+    s.put_word(at + 0x1c, r.state)
+    s.put_word(at + 0x2c, r.data_type)
+    s.put_word(at + 0x30, r.checksum)
+}
+
+@derive(Copy)
+enum Settings { Deflate(Options), Inflate(Window) }
+
+fn Settings.allocation(v: Settings) -> u32 { match v { .Deflate(o) => o.allocation(), .Inflate(_) => 36864 } }
+
+/// One direction is in use, as the settings say. The other stays empty.
+struct Stream { address: u32, record: Record, settings: Settings, encoder: Encoder, decoder: Decoder }
+
+fn new_stream(address: u32, r: Record, settings: Settings) -> Stream {
+    let e = new_encoder(if settings is .Deflate(o) { o } else { Options {} })
+    let d = new_decoder(if settings is .Inflate(w) { w } else { Window {} })
+    let own = r
+    own.total_in = 0
+    own.total_out = 0
+    own.message = 0
+    own.data_type = if settings is .Deflate(_) { e.data_type } else { d.data_type }
+    own.checksum = if settings is .Deflate(_) { e.checksum } else { d.checksum }
+    Stream { address, record: own, settings, encoder: move e, decoder: move d }
+}
+
+fn Stream.deflates(v: Stream) -> bool { v.settings is .Deflate(_) }
+fn Stream.storage(v: Stream) -> (u32, u32) { (v.record.state, v.settings.allocation()) }
+
+fn Stream.reset(mut v: Stream, mut s: cafe.System, change_window: bool) -> cafe.Return {
+    let settings = if change_window { Settings.Inflate(window(s.args[1].to_i32(), false) ?? return status(STREAM_ERROR)) } else { v.settings }
+    v = new_stream(v.address, v.record, settings)
+    v.record.publish(mut s, v.address)
+    status(OK)
+}
+
+fn check_cursor(s: cafe.System, area: (u32, u32), write: bool) fails { cafe.Failure } {
+    if area.0.to_u64() + area.1.to_u64() > 0xffff_ffff { fail cafe.unreadable(1, area.0, area.1, write) }
+    s.span(1, area.0, area.1, write)?
+}
+
+fn Stream.transfer(mut v: Stream, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let flush = s.args[1]
+    let input = (s.word(at), s.word(at + 4))
+    let early = if v.deflates() { v.encoder.preflight(flush, input.0, input.1) } else { v.decoder.preflight(flush) }
+    if early is .Some(code) { return status(code) }
+    let output = (s.word(at + 12), s.word(at + 16))
+    if output.0 == 0 || input.0 == 0 && input.1 != 0 { return status(STREAM_ERROR) }
+    if output.1 == 0 { return status(BUF_ERROR) }
+    check_cursor(s, input, false)?
+    check_cursor(s, output, true)?
+    let own = [(at, RECORD), v.storage()]
+    if intersects(input, output) || covers(own, input) || covers(own, output) { return status(STREAM_ERROR) }
+    let io = Buffers { source: input.0, length: input.1, destination: output.0, capacity: output.1 }
+    let code = if v.deflates() { v.encoder.transfer(mut s.memory, mut io, input.0, flush) } else { v.decoder.transfer(mut s.memory, mut io, flush) }
+    v.record.data_type = if v.deflates() { v.encoder.data_type } else { v.decoder.data_type }
+    v.record.checksum = if v.deflates() { v.encoder.checksum } else { v.decoder.checksum }
+    s.put_word(at, input.0 + io.consumed)
+    s.put_word(at + 4, input.1 - io.consumed)
+    s.put_word(at + 12, output.0 + io.produced)
+    s.put_word(at + 16, output.1 - io.produced)
+    v.record.total_in = v.record.total_in.wrapping_add(io.consumed)
+    v.record.total_out = v.record.total_out.wrapping_add(io.produced)
+    v.record.message = if code == DATA_ERROR { BAD_DATA } else { 0 }
+    v.record.publish(mut s, at)
+    status(code)
+}
+
+pub fn implemented(module: str, symbol: str) -> bool {
+    module == "zlib125" && match symbol {
+        "deflate" | "deflateBound" | "deflateEnd" | "deflateInit2_" | "deflateInit_" | "inflate" | "inflateEnd" | "inflateInit2_" |
+            "inflateInit_" | "adler32" | "compress" | "crc32" | "deflateReset" | "inflateReset" | "inflateReset2" | "uncompress" => true
+        _ => false
+    }
+}
+
+pub fn install(mut own: State, mut s: cafe.System) fails { cafe.Failure } {
+    try {
+        s.memory.map(BAD_DATA, std.bytes.of_str("invalid compressed data\0"), .Read)?
+        s.memory.map(UNFINISHED, std.bytes.of_str("unfinished stream\0"), .Read)?
+    } catch { cafe.Error { reason } => fail .Host { message: reason } }
+}
+
+pub fn call(mut own: State, mut s: cafe.System, module: str, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    if !implemented(module, symbol) { fail cafe.argument() }
+    match symbol {
+        "adler32" => return checksum(s, .Zlib)?
+        "crc32" => return checksum(s, .Gzip)?
+        "compress" | "uncompress" => return own.whole(mut s, symbol == "compress")?
+        _ => {}
+    }
+    let at = s.args[0]
+    let bound = symbol == "deflateBound"
+    let invalid = status(if bound { 0 } else { STREAM_ERROR })
+    if at == 0 { return invalid }
+    s.aligned(1, at, RECORD, !bound)?
+    if symbol.ends_with("Init_") || symbol.ends_with("Init2_") { return own.open(mut s, symbol)? }
+    let i = own.streams.find_index({ v => v.address == at }) ?? return invalid
+    let storage = own.streams[i].storage()
+    if own.streams[i].deflates() != symbol.starts_with("deflate") || own.streams[i].record != record(s, at) ||
+        !s.memory.check(storage.0, storage.1, true) { return invalid }
+    match symbol {
+        "deflateBound" => if own.streams[i].settings is .Deflate(o) { .Word(o.bound(s.args[1])) } else { invalid }
+        "deflateEnd" | "inflateEnd" => own.close(mut s, i)?
+        "deflate" | "inflate" => own.streams[i].transfer(mut s)?
+        _ => own.streams[i].reset(mut s, symbol == "inflateReset2")
+    }
+}
+
+fn checksum(s: cafe.System, format: Format) -> cafe.Return fails { cafe.Failure } {
+    let value = s.args[0]
+    if s.args[1] == 0 { return .Word(format.initial()) }
+    s.span(2, s.args[1], s.args[2], false)?
+    let io = Buffers { source: s.args[1], length: s.args[2], destination: 0, capacity: 0 }
+    while io.remaining() != 0 {
+        io.block(s.memory)
+        value = format.update(value, io.input)
+    }
+    .Word(value)
+}
+
+/// Compress or expand one whole buffer.
+fn State.whole(own: State, mut s: cafe.System, compress: bool) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[1]
+    // The capacity gives the extent of the first argument. If it can be read, a bad
+    // destination comes before a bad length output.
+    let capacity = s.memory.word(at) ?? fail cafe.unreadable(2, at, 4, true)
+    let output = (s.args[0], capacity)
+    let input = (s.args[2], s.args[3])
+    s.span(1, output.0, capacity, true)?
+    s.aligned(2, at, 4, true)?
+    s.span(3, input.0, input.1, false)?
+    if intersects(input, output) || intersects(input, (at, 4)) || intersects(output, (at, 4)) { return status(STREAM_ERROR) }
+    let settings: Settings = if compress { .Deflate(Options {}) } else { .Inflate(Window {}) }
+    let block = own.default_block(mut s, settings.allocation(), [input, output, (at, 4u32)])
+    if block == 0 { return status(MEM_ERROR) }
+    let io = Buffers { source: input.0, length: input.1, destination: output.0, capacity }
+    let code = match settings {
+        .Deflate(o) => { let e = new_encoder(o); if e.transfer(mut s.memory, mut io, input.0, 4) == STREAM_END { OK } else { BUF_ERROR } }
+        .Inflate(w) => {
+            let d = new_decoder(w)
+            if d.transfer(mut s.memory, mut io, 4) == STREAM_END { OK } else if d.short { BUF_ERROR } else { DATA_ERROR }
+        }
+    }
+    cafe.runtime.release_original(mut s, block)?
+    if code == OK { s.put_word(at, io.produced) }
+    status(code)
+}
+
+pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } {
+    match from {
+        .Opened { address, version, serial, record, settings, frame } =>
+            sv.compression.opened(mut sv.system, address, version, serial, record, settings, frame, r3)?
+        .Closed { address, serial, record, result } => {
+            sv.compression.returned(sv.system, address, serial, record)?
+            close_record(mut sv.system, address, result)
+        }
+    }
+}
 
 /// The call is still waiting while this answers nothing.
 pub fn poll(mut sv: cafe.Services, mut on: Poll, cycle: u64, timed_out: bool) -> Option<cafe.Return> fails { cafe.Failure } { .None }
 
 pub fn finish(mut sv: cafe.Services, move from: Finish) -> cafe.Return fails { cafe.Failure } { .Void }
 
-/// Forget everything bound to a released range, even if it is allocated again.
-pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) {}
-
-pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) {}
-
 pub fn report(own: State, mut out: cafe.Fields) {}
-
-pub fn State.allocations(own: State) -> Vec<(u32, u32)> { [] }

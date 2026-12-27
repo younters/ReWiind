@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from check import ENTRY, ROOT, differ, module, words
 
@@ -133,7 +134,7 @@ def owner(symbol):
     return "zlib125" if symbol in ZLIB else "coreinit"
 
 
-ZLIB = {"adler32", "crc32", "compress", "compressBound", "deflate", "deflateEnd", "deflateInit2_", "deflateInit_", "deflateReset",
+ZLIB = {"adler32", "crc32", "compress", "deflate", "deflateBound", "deflateEnd", "deflateInit2_", "deflateInit_", "deflateReset",
         "inflate", "inflateEnd", "inflateInit2_", "inflateInit_", "inflateReset", "inflateReset2", "uncompress"}
 
 
@@ -431,6 +432,181 @@ def heap_cases(seed):
         p.digest(BLOCK, size)
         p.digest(AREA, 0x480)
         yield f"heap {name}", p
+    p = Program(0x80000)
+    p.put(AREA, sample(random.Random(seed), 60000))
+    p.poke(BLOCK, 0x20000)
+    p.call("compress", PACKED, BLOCK, AREA, 60000)
+    p.digest(PACKED, 0x20000)
+    p.call("uncompress", DATA + 0x20000, BLOCK, PACKED, 0x20000)
+    p.digest(DATA + 0x20000, 0x20000)
+    yield "heap compress", p
+
+
+STREAM, STREAM2, VERSION, OPAQUE, PACKED, STORAGE = (DATA + 0x2000, DATA + 0x2100, DATA + 0x2200, DATA + 0x2300,
+                                                      DATA + 0x40000, DATA + 0x60000)
+
+
+def sample(rng, size):
+    """Text, runs, noise and repeated records, so every kind of match and block appears."""
+    out = bytearray()
+    words_ = [bytes(rng.choices(b"abcdefghijklmnop", k=rng.randrange(2, 9))) for _ in range(40)]
+    record = rng.randbytes(70)
+    while len(out) < size:
+        kind = rng.randrange(5)
+        if kind < 2:
+            out += b" ".join(rng.choices(words_, k=rng.randrange(5, 80)))
+        elif kind == 2:
+            out += bytes([rng.randrange(256)]) * rng.randrange(1, 700)
+        elif kind == 3:
+            out += rng.randbytes(rng.randrange(1, 300))
+        else:
+            out += record + bytes([rng.randrange(256)])
+    return bytes(out[:size])
+
+
+def streams(room=0xE0000):
+    """A program with a guest allocator that hands out storage in order."""
+    p = Program(room)
+    p.put(VERSION, b"1.2.5\0")
+    p.put(OPAQUE, words(STORAGE))
+    p.callback("zalloc", 0x80C30000, 0x7CE62A14, 0x90E30000, 0x7CC33378, DUMP)
+    p.callback("zfree", 0x90830004, DUMP)
+    for at in (STREAM, STREAM + 0x20, STREAM2):
+        p.poke(at + 0x20, "zalloc")
+        p.poke(at + 0x24, "zfree")
+        p.poke(at + 0x28, OPAQUE)
+    return p
+
+
+def cursors(p, at, *values):
+    for offset, value in zip((0, 4, 12, 16), values):
+        if value is not None:
+            p.poke(at + offset, value)
+
+
+def pack(rng, data, exact=False):
+    """Compress with the host's library, in any wrapper."""
+    bits = rng.choice((-15, 15, 31, -9, 12, 25))
+    c = zlib.compressobj(rng.randrange(1, 10), 8, bits, rng.randrange(1, 10), rng.randrange(5))
+    out = bytearray()
+    at = 0
+    while at < len(data):
+        step = rng.randrange(1, 9000)
+        out += c.compress(data[at:at + step])
+        at += step
+        if rng.random() < 0.3:
+            out += c.flush(rng.choice((zlib.Z_SYNC_FLUSH, zlib.Z_FULL_FLUSH, zlib.Z_BLOCK)))
+    out += c.flush()
+    if bits > 15 and rng.random() < 0.7:
+        # Give the gzip header every optional field.
+        flags = rng.randrange(1, 32)
+        head = bytearray([0x1F, 0x8B, 8, flags, 1, 2, 3, 4, 0, 3])
+        if flags & 4:
+            head += b"\x05\0extra"
+        for flag, name in ((8, b"name\0"), (16, b"comment\0")):
+            if flags & flag:
+                head += name
+        if flags & 2:
+            head += struct.pack("<H", (zlib.crc32(head) + (rng.random() < 0.2)) & 0xFFFF)
+        out[:10] = head
+    return bits, bytes(out)
+
+
+def compression_cases(seed):
+    rng = random.Random(seed)
+    for n in range(120):
+        # Compress in pieces, and expand the result with the other direction.
+        p = streams()
+        size = rng.choice((0, 1, 5, 300, 5000, 40000, 70000))
+        data = sample(rng, size)
+        p.put(AREA, data)
+        level, strategy = rng.randrange(-1, 10), rng.randrange(5)
+        bits, memory = rng.choice((8, 9, 12, 15, 15, -8, -15, 24, 31)), rng.choice((1, 5, 8, 8, 9))
+        p.call("deflateInit2_", STREAM, level, 8, bits, memory, strategy, VERSION, 0x38)
+        p.call("deflateBound", STREAM, size)
+        cursors(p, STREAM, AREA, 0, PACKED, 0)
+        whole = n % 3 == 0
+        for step in range(1 if whole else 30):
+            take = size if whole else rng.choice((0, 1, 700, 9000, 40000))
+            take = min(take, size)
+            size -= take
+            flush = 4 if whole or size == 0 else rng.choice((0, 0, 0, 1, 2, 3, 5))
+            room = 0x1F000 if whole or step > 20 else rng.choice((1, 6, 100, 5000, 20000))
+            cursors(p, STREAM, None, take, None, room)
+            for _ in range(1 if whole else 1 + (flush != 0)):
+                p.call("deflate", STREAM, flush)
+                p.digest(STREAM, 0x38)
+        p.digest(PACKED, 0x1F000)
+        p.call("inflateInit2_", STREAM2, 47 if bits > 0 else -15, VERSION, 0x38)
+        cursors(p, STREAM2, PACKED, 0x1F000, AREA, 0x20000)
+        p.call("inflate", STREAM2, 0)
+        p.digest(STREAM2, 0x38)
+        p.digest(AREA, 0x20000)
+        p.call("deflateReset", STREAM)
+        p.call("deflateEnd", STREAM)
+        p.call("inflateEnd", STREAM2)
+        p.digest(STREAM, 0x38)
+        p.digest(OPAQUE, 8)
+        yield f"deflate {n}", p
+    for n in range(120):
+        # Expand another encoder's data in pieces, sometimes damaged.
+        p = streams()
+        data = sample(rng, rng.choice((3, 200, 4000, 60000)))
+        bits, packed = pack(rng, data)
+        packed = bytearray(packed)
+        if n % 4 == 0:
+            for _ in range(rng.randrange(1, 3)):
+                packed[rng.randrange(min(len(packed), rng.choice((20, 100000))))] ^= 1 << rng.randrange(8)
+        p.put(PACKED, bytes(packed) + b"tail")
+        p.call("inflateInit2_", STREAM, bits + 16 * 2 if bits > 0 and n % 2 and bits < 16 else bits, VERSION, 0x38)
+        cursors(p, STREAM, PACKED, 0, AREA, 0)
+        left = len(packed) + 4
+        for step in range(40):
+            take = left if n % 3 == 0 or step > 30 else min(left, rng.choice((0, 1, 2, 30, 4000)))
+            room = 70000 if n % 3 == 0 or step > 30 else rng.choice((1, 2, 100, 3000, 33000))
+            p.poke(STREAM + 4, take)
+            p.poke(STREAM + 16, room)
+            p.call("inflate", STREAM, rng.choice((0, 0, 2, 4, 5, 6)))
+            p.digest(STREAM, 0x38)
+            # The cursor may stop early. Offer only what surely remains.
+            left = max(left - take, 0)
+            if n % 3 == 0 and step == 5:
+                break
+        p.digest(AREA, 0x20000)
+        p.call("inflateReset2" if n & 1 else "inflateReset", STREAM, 15)
+        p.digest(STREAM, 0x38)
+        p.call("inflateEnd", STREAM)
+        yield f"inflate {n}", p
+    names = [n for n in sorted(ZLIB) if "Init" in n] * 4 + sorted(ZLIB) * 2 + ["deflate", "inflate"]
+    for n in range(300):
+        p = streams(0x1A0000)
+        opened = 0
+        p.put(AREA, sample(rng, 4000))
+        p.put(PACKED, pack(rng, sample(rng, 3000))[1])
+        for _ in range(rng.randrange(3, 14)):
+            name, at = rng.choice(names), rng.choice((STREAM, STREAM, STREAM, STREAM2, STREAM + 2, STREAM + 0x20, 0, 0x7000))
+            opened += "Init" in name
+            if opened > 5:
+                continue
+            args = [at, *(rng.choice((0, 1, 4, 6, 8, 9, 15, 31, 47, 64, VERSION, AREA, 0xFFFFFFF0)) for _ in range(7))]
+            if "Init" in name and rng.random() < 0.9:
+                level = rng.choice((-15, 1, 6, 9, 15, 15, 31))
+                args[1:] = {"deflateInit_": (level, VERSION, 0x38), "inflateInit_": (VERSION, 0x38), "inflateInit2_": (level, VERSION, 0x38),
+                            "deflateInit2_": (level % 10, 8, level, 8, 0, VERSION, 0x38)}[name]
+            elif name in ("adler32", "crc32") and rng.random() < 0.8:
+                args = [rng.getrandbits(32), AREA, rng.choice((0, 1, 5000, 100000))]
+            elif name in ("deflate", "inflate"):
+                args[1] = rng.choice((0, 0, 2, 4, 4, 5, 9))
+            if rng.random() < 0.6:
+                spots = (AREA, AREA + 100, PACKED, PACKED, 0, STREAM, STORAGE + 8, 0xFFFFFFF0)
+                cursors(p, at if at & 3 == 0 and at >= DATA else STREAM, rng.choice(spots), rng.choice((0, 10, 3000, 0x7FFFFFFF)),
+                        rng.choice((AREA + 0x8000, AREA + 0x9000, *spots)), rng.choice((0, 7, 10000, 0x100000)))
+            if rng.random() < 0.05:
+                p.poke(STREAM + 4 * rng.randrange(14), rng.choice((1, "zfree", 0x01000004)))
+            p.call(name, *args)
+            p.digest(STREAM, 0x60)
+        p.digest(AREA, 0x10000)
+        yield f"misuse {n}", p
 
 
 def compare(cases, original, exe, keep):
@@ -475,11 +651,11 @@ def compare(cases, original, exe, keep):
     return len(results), stops, failures
 
 
-GROUPS = {"audio": audio_cases, "faults": audio_faults, "heap": heap_cases}
+GROUPS = {"audio": audio_cases, "faults": audio_faults, "compression": compression_cases, "heap": heap_cases}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("groups", nargs="*", default=["audio", "faults"])
+    parser.add_argument("groups", nargs="*", default=["audio", "faults", "compression"])
     parser.add_argument("--original", type=Path, default=ROOT / "target/cafe-reference/original")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
     parser.add_argument("--seed", type=int, default=1)
