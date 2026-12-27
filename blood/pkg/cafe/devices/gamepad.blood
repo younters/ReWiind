@@ -1,0 +1,274 @@
+/// The GamePad publishes a state 180 times a second, whether or not the guest reads. Reads get
+/// the last one and a count of up to 16 unread ones.
+namespace cafe.devices
+
+const VPAD: [str; 21] = ["VPADInit", "VPADRead", "VPADSetSamplingCallback", "VPADGetLcdMode", "VPADGetTVMenuStatus", "VPADGetTPCalibratedPoint",
+    "VPADControlMotor", "VPADStopMotor", "VPADSetBtnRepeat", "VPADSetStickOrigin", "VPADEnableStickCrossClamp", "VPADSetAccParam",
+    "VPADSetGyroZeroDriftMode", "VPADGetGyroZeroDriftMode", "VPADSetGyroDirection", "VPADSetGyroDirReviseBase", "VPADSetGyroDirReviseParam",
+    "VPADEnableGyroDirRevise", "VPADDisableGyroDirRevise", "VPADSetGyroAccReviseParam", "VPADEnableGyroAccRevise"]
+const STRIDE: u32 = 0xac
+const MOTOR_BIT: u64 = 10_359_375
+
+/// What the guest can observe of a channel's settings. The rest is only checked.
+struct Settings {
+    callback: u32 = 0
+    origin: [i16; 4] = [0; 4]
+    cross_clamp: bool = false
+    delay: u64 = 1
+    period: u64 = 0
+    drift: u32 = 1
+    direction: [f32; 9] = IDENTITY
+    reference: [f32; 9] = IDENTITY
+    revise: bool = false
+    weight: f32 = 0.0
+    gravity: bool = false
+    gravity_weight: f32 = 0.03
+}
+
+/// Bits for each stick axis beyond half its range, negative then positive.
+const AXES: [(u32, u32); 4] = [(0x4000_0000, 0x2000_0000), (0x0800_0000, 0x1000_0000), (0x0400_0000, 0x0200_0000), (0x0080_0000, 0x0100_0000)]
+
+fn Settings.axes(t: Settings, sticks: [i16; 4]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        // Subtract and clamp in full, then round once.
+        let delta = sticks[i].to_i32() - t.origin[i].to_i32()
+        let size = if delta < 0 { -delta } else { delta }
+        if !t.cross_clamp || size * 8 >= 32767 { out[i] = std.num.clamp(delta, -32767, 32767).to_f32() / 32767.0 }
+    }
+    out
+}
+
+fn toward(from: f32, to: f32, weight: f32) -> f32 {
+    if weight == 0.0 { return from }
+    if weight == 1.0 { return to }
+    let start = from.to_f64()
+    (start + (to.to_f64() - start) * weight.to_f64()).to_f32()
+}
+
+/// Gravity is exactly one g, so every valid range contains it.
+fn Settings.correct(mut t: Settings, samples: u64) {
+    if !t.revise && !t.gravity { return }
+    for _ in 0..samples {
+        let old = t.direction
+        if t.revise { for i in 0..9u64 { t.direction[i] = toward(t.direction[i], t.reference[i], t.weight) } }
+        if t.gravity { for i in 3..6u64 { t.direction[i] = toward(t.direction[i], IDENTITY[i], t.gravity_weight) } }
+        let changed = false
+        for i in 0..9u64 { if t.direction[i] != old[i] { changed = true } }
+        if !changed { return }
+    }
+}
+
+struct Motor { pattern: [u8; 15] = [0; 15], bits: u32 = 0, epoch: u64 = 0, elapsed: u64 = 0, driven: u64 = 0 }
+
+fn Motor.on(m: Motor) -> bool {
+    let bit = m.elapsed / MOTOR_BIT
+    bit < m.bits.to_u64() && m.pattern[bit / 8] & (0x80u8 >> (bit % 8).to_u8()) != 0
+}
+
+fn Motor.advance(mut m: Motor, cycle: u64) {
+    if m.bits == 0 || cycle <= m.epoch { return }
+    let through = std.num.min(cycle - m.epoch, m.bits.to_u64() * MOTOR_BIT)
+    while m.elapsed < through {
+        let end = std.num.min(through, (m.elapsed / MOTOR_BIT + 1) * MOTOR_BIT)
+        if m.on() { m.driven += end - m.elapsed }
+        m.elapsed = end
+    }
+}
+
+fn Motor.replace(mut m: Motor, s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let bits = s.args[2] & 0xff
+    if s.args[0] != 0 { return status(-2) }
+    if bits > 120 { return status(-1) }
+    if bits != 0 {
+        validate(s, 2, s.args[1], 15, 1, false)?
+        let _ = s.memory.read(s.args[1], mut m.pattern)
+    }
+    m.epoch = s.cycle
+    m.bits = bits
+    m.elapsed = 0
+    status(0)
+}
+
+struct GamePad {
+    settings: [Settings; 2] = [Settings {}, Settings {}]
+    input: Input = Input {}
+    physical: Physical = Physical {}
+    motor: Motor = Motor {}
+    published: u64 = 0
+    unread: u32 = 0
+    pressed_at: Option<u64> = .None
+    held: u32 = 0
+    last_read: u32 = 0
+    snapshot: [u8; 172] = [0; 172]
+    pending: Option<u64> = .None
+    samples_read: u64 = 0
+    notifications: u64 = 0
+}
+
+fn GamePad.next_notification(p: GamePad) -> Option<u64> {
+    if p.settings[0].callback == 0 { .None } else { .Some(p.pending ?? p.published + 1) }
+}
+
+/// A released heap can end a capture without a call here, so its flag is published first even
+/// if nothing listens.
+fn GamePad.deadline(p: GamePad, streaming: bool) -> Option<u64> {
+    if streaming || p.settings[0].callback != 0 { return cycle_of(p.published + 1) }
+    cycle_of(p.input.next_sample() ?? return .None)
+}
+
+fn GamePad.advance(mut p: GamePad, cycle: u64, streaming: bool) {
+    p.motor.advance(cycle)
+    let latest = cycle / SAMPLE_CYCLES
+    if latest > p.published { p.publish(p.published + 1, latest, streaming) }
+}
+
+fn GamePad.publish(mut p: GamePad, first: u64, last: u64, streaming: bool) {
+    let count = last - first + 1
+    p.published = last
+    p.unread = std.num.min(p.unread + std.num.min(count, 16).to_u32(), 16)
+    if p.settings[0].callback != 0 { p.pending = .Some(last) }
+    p.settings[0].correct(count)
+    // Only a change can restart the repeat clock, so any number of equal samples is one step.
+    let at = first
+    let axes: [f32; 4] = [0.0; 4]
+    while true {
+        if p.input.at(at) is .Some(next) { p.physical = next }
+        axes = p.settings[0].axes(p.physical.sticks)
+        let held = p.physical.buttons
+        for i in 0..4u64 { if axes[i] <= -0.5 { held |= AXES[i].0 } else if axes[i] >= 0.5 { held |= AXES[i].1 } }
+        if held == 0 { p.pressed_at = .None } else if held != p.held || p.pressed_at.is_none() { p.pressed_at = .Some(at) }
+        p.held = held
+        let next = p.input.next_sample() ?? break
+        if next > last { break }
+        at = next
+    }
+    let mask = p.held
+    let t = p.settings[0]
+    if p.pressed_at is .Some(start) {
+        let age = last - start
+        if t.period != 0 && age >= t.delay && (age - t.delay) % t.period == 0 { mask |= 0x8000_0000 }
+    }
+    let out: [u8; 172] = [0; 172]
+    std.bytes.store_u32_be_slice(mut out, 0, mask)
+    std.bytes.store_u32_be_slice(mut out, 4, p.held & ~p.last_read)
+    std.bytes.store_u32_be_slice(mut out, 8, p.last_read & ~p.held)
+    for i in 0..4u64 { std.bytes.store_u32_be_slice(mut out, 12 + 4 * i, axes[i].to_bits()) }
+    for at in [0x20u64, 0x28, 0x34] { std.bytes.store_u32_be_slice(mut out, at, ONE) }
+    if p.physical.touch is .Some(point) {
+        for at in [0x52u64, 0x5a, 0x62] {
+            std.bytes.store_u16_be_slice(mut out, at, point.0)
+            std.bytes.store_u16_be_slice(mut out, at + 2, point.1)
+            out[at + 5] = 1
+        }
+    }
+    for i in 0..9u64 { std.bytes.store_u32_be_slice(mut out, 0x6c + 4 * i, t.direction[i].to_bits()) }
+    out[0x93] = if p.physical.headphones { 1 } else { 0 }
+    out[0xa0] = 255
+    out[0xa1] = 6
+    out[0xa2] = if streaming { 1 } else { 0 }
+    out[0xa3] = 254
+    p.snapshot = out
+}
+
+fn GamePad.read(mut p: GamePad, mut s: cafe.System, areas: Areas) -> cafe.Return fails { cafe.Failure } {
+    let (channel, records, capacity, error) = (s.args[0], s.args[1], s.args[2], s.args[3])
+    let count = if channel == 0 { std.num.min(p.unread, capacity) } else { 0 }
+    let size = count * STRIDE
+    let _ = areas.output(s, 2, size, 4)?
+    if error != 0 {
+        let _ = areas.output(s, 4, 4, 4)?
+        if intersects((records, size), (error, 4)) { fail cafe.argument() }
+    }
+    if count != 0 {
+        for i in 0..count { s.put(records + i * STRIDE, p.snapshot) }
+        p.unread = 0
+        p.last_read = p.held
+        p.samples_read += count.to_u64()
+    }
+    if error != 0 { s.put_word(error, if channel != 0 { 0xffff_fffe } else if count == 0 { 0xffff_ffff } else { 0 }) }
+    .Word(count)
+}
+
+fn calibrate(mut s: cafe.System, areas: Areas) -> cafe.Return fails { cafe.Failure } {
+    let out = areas.output(s, 2, 8, 2)?
+    let from = s.args[2]
+    validate(s, 3, from, 8, 2, false)?
+    let x = std.num.min(s.half(from), 4095)
+    let y = 4095 - std.num.min(s.half(from + 2), 4095)
+    let (contact, rest) = (s.half(from + 4), s.half(from + 6))
+    let touched = contact != 0
+    let point = [if touched { (x * 1279 + 2047) / 4095 } else { 0 }, if touched { (y * 719 + 2047) / 4095 } else { 0 }, contact, rest]
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..4u64 { std.bytes.store_u16_be_slice(mut bytes, 2 * i, point[i].to_u16()) }
+    s.put(out, bytes)
+    .Void
+}
+
+/// Seconds to whole samples, rounded up.
+fn samples(seconds: f32) -> u64 {
+    let exact = seconds.to_f64() * 180.0
+    let whole = exact.to_u64()
+    if whole.to_f64() < exact { whole + 1 } else { whole }
+}
+
+fn GamePad.call(mut p: GamePad, mut s: cafe.System, symbol: str, areas: Areas) -> cafe.Return fails { cafe.Failure } {
+    let (channel, param) = (s.args[0], s.args[1])
+    match symbol {
+        "VPADInit" => return .Void
+        "VPADRead" => return p.read(mut s, areas)?
+        "VPADControlMotor" => return p.motor.replace(s)?
+        "VPADGetLcdMode" => {
+            if channel != 0 { return status(-2) }
+            let out = areas.output(s, 2, 4, 4)?
+            s.put_word(out, 0xff)
+            return status(0)
+        }
+        _ => {}
+    }
+    if channel > 1 { fail cafe.argument() }
+    let i = channel.to_u64()
+    match symbol {
+        "VPADGetTVMenuStatus" => return status(0)
+        "VPADBASEGetHeadphoneStatus" => return .Word(if channel == 0 && p.physical.headphones { 1 } else { 0 })
+        "VPADGetTPCalibratedPoint" => return calibrate(mut s, areas)?
+        "VPADStopMotor" => if channel == 0 { p.motor.bits = 0 }
+        "VPADSetSamplingCallback" => {
+            let changed = param != p.settings[i].callback
+            let old = exchange(s, mut p.settings[i].callback)?
+            if channel == 0 && changed { p.pending = .None }
+            return old
+        }
+        "VPADSetBtnRepeat" => {
+            let delay = real(s, 1, 3600.0)?
+            let period = real(s, 2, 3600.0)?
+            p.settings[i].delay = std.num.max(samples(delay), 1)
+            p.settings[i].period = samples(period)
+            if channel == 0 { p.pressed_at = .None }
+        }
+        "VPADSetStickOrigin" => p.settings[i].origin = p.physical.sticks
+        "VPADEnableStickCrossClamp" => p.settings[i].cross_clamp = true
+        "VPADSetAccParam" => { let _ = real(s, 1, std.f32.MAX)?; let _ = real(s, 2, 1.0)? }
+        "VPADSetGyroZeroDriftMode" => {
+            if param > 3 { fail cafe.argument() }
+            p.settings[i].drift = param
+        }
+        "VPADGetGyroZeroDriftMode" => {
+            let out = areas.output(s, 2, 4, 4)?
+            s.put_word(out, p.settings[i].drift)
+        }
+        "VPADSetGyroDirection" => p.settings[i].direction = direction(s)?
+        "VPADSetGyroDirReviseBase" => p.settings[i].reference = direction(s)?
+        "VPADSetGyroDirReviseParam" => p.settings[i].weight = real(s, 1, 1.0)?
+        "VPADEnableGyroDirRevise" => p.settings[i].revise = true
+        "VPADDisableGyroDirRevise" => p.settings[i].revise = false
+        "VPADSetGyroAccReviseParam" => {
+            let weight = real(s, 1, 1.0)?
+            let _ = real(s, 2, std.f32.MAX)?
+            p.settings[i].gravity_weight = weight
+        }
+        "VPADEnableGyroAccRevise" => p.settings[i].gravity = true
+        _ => fail cafe.argument()
+    }
+    .Void
+}

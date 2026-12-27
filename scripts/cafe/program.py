@@ -13,6 +13,7 @@ from check import ENTRY, ROOT, differ, missing, module
 DATA = 0x10000000
 LOG = DATA + 0x8000
 EVENTS = 0x7000
+POOL = 0x6800
 SLOTS = {}
 for _row in re.finditer(r'address: (0x\w+), module: "(\w+)", symbol: "(\w+)"', (ROOT / "blood/pkg/cafe/names.blood").read_text()):
     SLOTS[f"{_row[2]}:{_row[3]}"] = int(_row[1], 16)
@@ -36,6 +37,7 @@ class Program:
         self.data = bytearray(data.ljust(size, b"\0"))
         self.steps = 0
         self.events = False
+        self.pool = []
 
     def put(self, offset, *values):
         """Place words or bytes in the initial data."""
@@ -60,8 +62,13 @@ class Program:
         self.steps += 1
         return Result(self.steps - 1)
 
-    def call(self, target, *args):
+    def call(self, target, *args, floats=()):
         """Call a service by name or slot and log r3."""
+        for i, value in enumerate(floats):
+            if value not in self.pool:
+                self.put(POOL + 8 * len(self.pool), struct.pack(">d", value))
+                self.pool.append(value)
+            self.code += [*load(12, DATA + POOL + 8 * self.pool.index(value)), 0xC80C0000 | i + 1 << 21]
         for i, value in enumerate(args):
             self.value(3 + i, value)
         self.code.append(0x48000003 | (SLOTS[target] if isinstance(target, str) else target))
@@ -133,19 +140,23 @@ def execute(exe, path, limit, extra=()):
 
 
 def compare(exe, original, cases):
-    """Run (name, image, cycle limit, expected stop or None) cases in both runners. Every failure is listed."""
+    """Run (name, image, cycle limit, expected stop or None, options) cases in both runners. Every failure is listed."""
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
     failures = []
     with tempfile.TemporaryDirectory(dir=target) as folder:
         def one(case):
-            name, image, limit, stop = case
+            name, image, limit, stop, *extra = case
             # The reference refuses a folder that changes while it reads.
             path = Path(folder) / name / "Test.rpx"
             path.parent.mkdir()
             path.write_bytes(image)
             try:
-                actual, expected = execute(exe, path, limit), execute(original, path, limit)
+                actual, expected = execute(exe, path, limit, *extra), execute(original, path, limit, *extra)
+                shared = actual.get("media", {})
+                missing.update(f"media.{k}" for k in expected.get("media", {}) if k not in shared)
+                if "media" in expected:
+                    expected["media"] = {k: v for k, v in expected["media"].items() if k in shared}
                 differ(name, actual, expected)
                 kind = (expected.get("fault") or {}).get("kind", expected["stop"])
                 assert stop in (None, kind), (name, "stopped with", expected.get("fault") or expected["stop"])
