@@ -181,14 +181,122 @@ fn Lowering.flat_end_inside(mut c: Lowering, how: u32) {
 @inline
 fn Lowering.offset_register(c: Lowering) -> u32 { if c.is_flat() { T4 } else { T6 } }
 
+/// How an access finds out whether it may go in place.
+@derive(Copy)
+enum Finds {
+    Itself
+    /// For all of the bytes from so many before the access on, up to a page of them.
+    Ahead { before: u32, bytes: u32 }
+    /// An earlier one has looked.
+    Done
+}
+
+@derive(Copy)
+struct Place {
+    look: Finds
+    /// Whether the address is known to be a multiple of 4.
+    aligned: bool
+}
+
+/// An access whose address is a register plus a number: the bytes from there, and whether they are floats.
+@derive(Copy)
+struct Fixed { base: u8, at: i64, bytes: i64, float: bool, transfer: ppc.Transfer }
+
+fn Lowering.fixed(c: Lowering, op: ppc.Op) -> Option<Fixed> {
+    let .Memory(t) = op else { return .None }
+    let .Some(base) = t.address.base else { return .None }
+    let .Imm(number) = t.address.offset else { return .None }
+    let (bytes, float): (u32, bool) = (0, false)
+    if is_scalar(t.kind) { bytes = width_of(t.kind).bytes } else {
+        if t.kind == .Multiple { return .None }
+        let format = c.float_format(t) ?? return .None
+        bytes = format.bytes()
+        float = format.is_float()
+    }
+    .Some(Fixed { base, at: (number ^ 0x8000_0000).to_i64() - 0x8000_0000, bytes: bytes.to_i64(), float, transfer: t })
+}
+
+/// Lets one access look for all that follow it with the same base. The interpreter gets it if they reach too far.
+fn Lowering.plan_places(mut c: Lowering, insns: [Insn]) {
+    c.places = Vec.filled(insns.len(), Place { look: .Itself, aligned: false })
+    for i in 0..insns.len() {
+        let first = c.fixed(insns[i].op) ?? continue
+        // From here on the base is where an update puts it.
+        let at = if first.transfer.update { 0i64 } else { first.at }
+        let (low, high) = (at, at + first.bytes)
+        let leads = !(c.places[i].look is .Done)
+        let grows = false
+        if !first.transfer.update && Used.of([insns[i].clone()]).written & (1u32 << first.base.to_u32()) != 0 { continue }
+        for j in i + 1..insns.len() {
+            if c.fixed(insns[j].op) is .Some(next) && next.base == first.base {
+                if first.float && next.float && (next.at - at) & 3 == 0 { c.places[j].aligned = true }
+                let (from, to) = (std.num.min(low, next.at), std.num.max(high, next.at + next.bytes))
+                // What may be written may be read.
+                if leads && to - from <= 4096 && (first.transfer.store || !next.transfer.store) && !(c.places[j].look is .Done) {
+                    low = from
+                    high = to
+                    grows = true
+                    c.places[j].look = .Done
+                }
+            }
+            if Used.of([insns[j].clone()]).written & (1u32 << first.base.to_u32()) != 0 { break }
+        }
+        if grows { c.places[i].look = .Ahead { before: (at - low).to_u32(), bytes: (high - low).to_u32() } }
+    }
+}
+
+/// An access that looks ahead and does not have the usual answer.
+@derive(Copy)
+struct FarLook { label: Label, before: u32, bytes: u32, store: bool, direct: Label, abort: Label }
+
 /// Goes to `slow` unless the access at `T4` can surely go in place.
 fn Lowering.flat_place(mut c: Lowering, flat: Flat, bytes: u32, store: bool, slow: Label) {
-    if store { c.a.tbnz(R_MASK, 0, slow) }
+    c.flat_mask(store, slow)
     c.a.lsr32_imm(T7, T4, 12)
     c.a.ldrb_reg(T7, R_WATCHED, T7)
     // A byte cannot cross into the next page.
     let bit = if bytes == 1 { if store { flat.write } else { flat.read } } else if store { flat.write_on } else { flat.read_on }
     c.a.tbz(T7, bit, slow)
+}
+
+/// Goes to `slow` if no store may go in place. That stays as it is in a chain, so once is enough.
+fn Lowering.flat_mask(mut c: Lowering, store: bool, slow: Label) {
+    if store && !c.stores_checked {
+        c.a.tbnz(R_MASK, 0, slow)
+        c.stores_checked = true
+    }
+}
+
+/// `flat_place` for an access that `plan_places` knows, which goes on at `direct`.
+fn Lowering.flat_planned(mut c: Lowering, flat: Flat, bytes: u32, store: bool, ran: u32, slow: Label, direct: Label, abort: Label) {
+    match c.places[ran.to_u64()].look {
+        .Done => c.flat_mask(store, abort)
+        .Itself => c.flat_place(flat, bytes, store, slow)
+        .Ahead { before, bytes } => {
+            let label = c.a.label()
+            c.flat_mask(store, abort)
+            if before != 0 { c.a.sub32_imm(T7, T4, before) }
+            c.a.lsr32_imm(T7, if before != 0 { T7 } else { T4 }, 12)
+            c.a.ldrb_reg(T7, R_WATCHED, T7)
+            c.a.tbz(T7, if store { flat.write_on } else { flat.read_on }, label)
+            c.stubs.push(.FarLook(FarLook { label, before, bytes, store, direct, abort }))
+        }
+    }
+}
+
+fn Lowering.finish_far_look(mut c: Lowering, s: FarLook) {
+    c.a.bind(s.label)
+    let flat = c.setting.layout.flat ?? return
+    let bit = if s.store { flat.write } else { flat.read }
+    c.a.sub32_imm(T6, T4, s.before)
+    c.a.lsr32_imm(T7, T6, 12)
+    c.a.ldrb_reg(T7, R_WATCHED, T7)
+    c.a.tbz(T7, bit, s.abort)
+    c.a.add32_imm(T6, T6, s.bytes - 1)
+    c.a.lsr32_imm(T7, T6, 12)
+    c.a.ldrb_reg(T7, R_WATCHED, T7)
+    c.a.tbz(T7, bit, s.abort)
+    c.a.b(s.direct)
 }
 
 /// Looks at the pages of both ends of the access at `T4`. Goes to `direct`, or to `abort` if one does not allow it.
