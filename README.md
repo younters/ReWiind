@@ -29,6 +29,8 @@ You can also [run a game from the terminal](docs/build.md#running-a-game) or [bu
 
 ## Development
 
+This branch also includes an experimental [Wii U interpreter and loader](docs/wii-u.md) in Blood. It runs small headless programs from the command line.
+
 The current implementation uses [Blood](https://github.com/anomalyco/blood). The recompiler can emit native ARM64 code, use LLVM IR for desktop builds, or produce WebAssembly for the browser. Raspberry Pi is a performance target for the ARM64 backend.
 
 [Source guide](docs/source.md) · [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

@@ -1,0 +1,217 @@
+"""Generate small Café objects in memory. No game, SDK, firmware or keys."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+ENTRY = 0x02000000
+BLR = 0x4E800020
+
+
+def words(*values):
+    return struct.pack(f">{len(values)}I", *values)
+
+
+def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY):
+    sections = []
+
+    def add(kind, flags=0, base=0, data=b"", link=0, info=0, stride=0):
+        sections.append((kind, flags, base, data, link, info, stride))
+        return len(sections) - 1
+
+    add(0)
+    add(1, 6 | (0x08000000 if compressed else 0), ENTRY, words(*code))
+    add(8, 3, 0x10000000, bytes(256))
+    if imports:
+        names, symbols, relas = b"\0", bytes(16), b""
+        for index, (symbol, call) in enumerate(imports, start=1):
+            provider = 0xC0000000 + index * 64
+            slot = add(0x80000002, 6, provider, (words(1, 0) + b"coreinit").ljust(64, b"\0"))
+            symbols += words(len(names), provider + 24, 0, 0x12000000 | slot)
+            names += symbol.encode() + b"\0"
+            relas += words(ENTRY + call * 4, index << 8 | 10, 0)
+        strings = add(3, data=names)
+        table = add(2, data=symbols, link=strings, info=1, stride=16)
+        add(4, data=relas, link=table, info=1, stride=12)
+    crc = add(0x80000003)
+    info = bytearray(96)
+    struct.pack_into(">I", info, 0, 0xCAFE0402)
+    struct.pack_into(">I", info, 52, 0 if library else 2)
+    add(0x80000004, data=info)
+    image = bytearray(64 + len(sections) * 40)
+    image[:9] = b"\x7fELF\x01\x02\x01\xca\xfe"
+    image[16:52] = words(0xFE010014, 1, entry, 0, 64, 0, 52 << 16, 40, len(sections) << 16)
+    for i, (kind, flags, base, data, link, target, stride) in enumerate(sections):
+        if i == 0:
+            continue
+        if i == crc:
+            data = words(*(0 if s[0] == 8 else zlib.crc32(s[3]) for s in sections))
+        if flags & 0x08000000:
+            data = words(len(data)) + zlib.compress(data)
+        start = 64 + i * 40
+        image[start:start + 40] = words(0, kind, flags, base, 0 if kind == 8 else len(image),
+                                        len(data), link, target, 4, stride)
+        if kind != 8:
+            image.extend(data)
+    return image
+
+
+def archive(code):
+    # Split the module across a raw block and one Zstandard frame made
+    # of a raw literals block and a final RLE block of padding.
+    first = bytes(65520) + code[:16]
+    body = code[16:]
+    second = (bytes.fromhex("28 b5 2f fd 60 00 ff") +
+              (len(body) << 3).to_bytes(3, "little") + body +
+              ((65536 - len(body)) << 3 | 3).to_bytes(3, "little") + b"\0")
+    index = struct.pack(">QHH", 0, 65535, len(second) - 1).ljust(40, b"\0")
+    names = b"\x130005000012345600_v0\x04code\x08Test.rpx"
+    records = words(0x7FFFFFFF, 1, 1, 0, 0, 2, 1, 0, 20, 3, 1, 0,
+                    0x80000019, 65520, len(code), 0)
+    data, footer = bytearray(), bytearray()
+    for part in [first + second, index, names, records, b"", b""]:
+        footer.extend(struct.pack(">QQ", len(data), len(part)))
+        data.extend(part)
+    footer.extend(bytes(32) + struct.pack(">QII", len(data) + 144, 0x61BF3A01, 0x169F52D6))
+    data.extend(footer)
+    data[-48:-16] = hashlib.sha256(data).digest()
+    return data
+
+
+def check(exe, compare):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "Test.rpx"
+        report = Path(directory) / "report.json"
+
+        def invoke(*args, ok=True):
+            command = [exe, "wii-u"] if exe.name == "rewiind" else [exe]
+            result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=10)
+            assert result.returncode == (0 if ok else 1), (args, result)
+            return json.loads(result.stdout) if result.stdout else result.stderr
+
+        def run(code, stop, cycles, status=None, fault=None, limit=100, **options):
+            path.write_bytes(module(code, **options))
+            args = ["run", path, "--max-cycles", str(limit)]
+            actual = invoke(*args, ok=stop in ("returned", "exited"))
+            keys = ("stop", "cycles", "guest_status", "fault")
+            assert tuple(actual.get(k) for k in keys) == (stop, cycles, status, fault), actual
+            if compare:
+                for name in ("original", "hybrid"):
+                    report.unlink(missing_ok=True)
+                    result = subprocess.run([ROOT / "target/cafe-reference" / name, *args,
+                                             "--report", report], capture_output=True, text=True, timeout=10)
+                    assert report.exists(), result
+                    expected = json.loads(report.read_text())["wii_u"]["execution"]
+                    for key in (*keys, "pc"):
+                        value = expected.get(key)
+                        if key == "fault" and value:
+                            value = value["kind"]
+                        assert actual.get(key) == value, (name, key, actual, expected)
+            return actual
+
+        path.write_bytes(module([BLR]))
+        summary = invoke("inspect", path)
+        assert summary["entry"] == "0x02000000" and summary["role"] == "rpx", summary
+        run([0x3860002A, BLR], "returned", 2, 42, limit=2)
+        run([0x7C0004AC, 0x7C2004AC, 0x7C001BAC, BLR], "returned", 4, 1, compressed=True)
+        run([0x7C4004AC], "fault", 0, fault="invalid_instruction")
+        run([0x4C000064], "fault", 0, fault="privileged")
+        run([0x44000002], "fault", 0, fault="syscall")
+        run([0x7FE00008], "fault", 0, fault="trap")
+        run([0x48000000], "cycle_limit", 17, limit=17)
+        run([BLR], "cycle_limit", 0, limit=0)
+        run([0x80640000, 0x88630000, BLR], "returned", 3, ord("/"))
+        run([0x3C801000, 0x3860FFFF, 0x90640000, 0x80640000, BLR], "returned", 5, -1)
+        bad = run([0x3C800200, 0x90640000], "fault", 1, fault="memory")
+        assert bad["access"] == {"address": "0x02000000", "length": 4, "access": "write"}
+        run([0x48000000], "returned", 2, 3, imports=[("OSGetCoreCount", 0)])
+        run([0x38600007, 0x48000001], "exited", 3, 7, imports=[("_Exit", 1)])
+        run([0x7FE802A6, 0x48000001, 0x7FE803A6, BLR], "returned", 5, 1, imports=[("OSGetCoreId", 1)])
+        run([0x60000000] * 20 + [0x48000000], "returned", 22, 1, imports=[("OSGetTick", 20)])
+        path.write_bytes(module([0x48000000], imports=[("UnknownService", 0)]))
+        assert "unresolved import" in invoke("run", path, ok=False)
+        path.write_bytes(module([0x48000000], imports=[("exit", 0), ("exit", 0)]))
+        assert "overlapping" in invoke("run", path, ok=False)
+        data = module([BLR])
+        data[-1] ^= 1
+        path.write_bytes(data)
+        assert "CRC" in invoke("inspect", path, ok=False)
+        for length in [0, 9, 51, 52, 64, len(data) - 1]:
+            path.write_bytes(data[:length])
+            invoke("inspect", path, ok=False)
+        path = path.with_suffix(".rpl")
+        path.write_bytes(module([BLR], library=True))
+        assert invoke("inspect", path)["role"] == "rpl"
+        assert "importing RPX" in invoke("run", path, ok=False)
+        path = path.with_suffix(".wua")
+        data = archive(module([0x3860002A, BLR]))
+        path.write_bytes(data)
+        assert invoke("inspect", path, "--verify-archive")["program"] == "Test.rpx"
+        assert invoke("run", path)["guest_status"] == 42
+        if compare:
+            for name in ("original", "hybrid"):
+                subprocess.run([ROOT / "target/cafe-reference" / name, "run", path,
+                                "--report", report], check=True, timeout=10)
+                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 42
+        data[0] ^= 1
+        path.write_bytes(data)
+        assert "SHA-256" in invoke("inspect", path, "--verify-archive", ok=False)
+        assert invoke("run", path)["guest_status"] == 42
+        data[-1] ^= 1
+        path.write_bytes(data)
+        assert "footer" in invoke("run", path, ok=False)
+        collection = Path(directory) / "collection"
+        for title, number in (("0005000012345600_v0", 1), ("0005000e12345600_v9", 2),
+                              ("0005000E12345600_v16", 3), ("0005000e12345700_v80", 4)):
+            folder = collection / title / "code"
+            folder.mkdir(parents=True)
+            (folder / "Test.rpx").write_bytes(module([0x38600000 | number, BLR]))
+        assert invoke("run", collection)["guest_status"] == 3
+        assert invoke("run", collection, "--update-version", "none")["guest_status"] == 1
+        assert invoke("run", collection, "--update-version", "9", "--rpx", "test.RPX")["guest_status"] == 2
+        assert "missing" in invoke("run", collection, "--update-version", "1", ok=False)
+        folder = collection / "0005000012345700_v0" / "code"
+        folder.mkdir(parents=True)
+        assert "multiple" in invoke("run", collection, ok=False)
+        assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 3
+        direct = Path(directory) / "extracted"
+        folder = direct / "code"
+        folder.mkdir(parents=True)
+        (folder / "Another.rpx").write_bytes(module([0x3860002A, BLR]))
+        (folder / "Test.rpx").write_bytes(module([BLR]))
+        app = folder / "app.xml"
+        app.write_text("<app><title_id>0005000012345600</title_id><title_version>0010</title_version></app>")
+        cos = folder / "cos.xml"
+        cos.write_text('<app><argstr>/vol/code/Test.rpx "two words" "" final</argstr></app>')
+        assert invoke("inspect", direct)["title_id"] == "0005000012345600"
+        assert invoke("run", direct)["guest_status"] == 4
+        if compare:
+            for name in ("original", "hybrid"):
+                subprocess.run([ROOT / "target/cafe-reference" / name, "run", direct,
+                                "--report", report], check=True, timeout=10)
+                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 4
+        cos.write_text("<app><argstr>../Test.rpx</argstr></app>")
+        assert "no matching" in invoke("run", direct, ok=False)
+        cos.write_text("<app><argstr/><argstr/></app>")
+        assert "duplicate" in invoke("run", direct, ok=False)
+        assert invoke("run", direct, "--rpx", "Another.rpx")["guest_status"] == 42
+        patch = collection / "0005000E12345600_v16" / "code"
+        (patch / "app.xml").write_text(app.read_text())
+        assert "disagrees" in invoke("inspect", collection, "--title-id", "0005000012345600", ok=False)
+        (patch / "app.xml").write_text(app.read_text().replace("00050000", "0005000e"))
+        (patch / "cos.xml").write_text("<app><argstr>Test.rpx</argstr></app>")
+        assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 3
+    print("Café module and execution checks passed" + (" against both reference builds" if compare else ""))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compare", action="store_true")
+    parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
+    args = parser.parse_args()
+    check(args.exe.resolve(), args.compare)

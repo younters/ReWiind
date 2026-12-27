@@ -1,0 +1,149 @@
+/// ZArchive v1. Keep offsets in 64 bits even when only the RPX is requested.
+/// The open descriptor is shared by the footer, directory and payload reads.
+namespace cafe
+
+const BLOCK: u64 = 65536
+const FOOTER: u64 = 144
+const MAGIC: u32 = 0x169f52d6
+
+fn read_at(file: std.os.Fd, start: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    if size > 0 && std.sys.Fs.read_at(file, start, size, mut bytes)? != size {
+        fail Error { reason: "short read at $start" }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+struct Archive {
+    payload: u64
+    index: Vec<u8>
+    blocks: u64
+    names: Vec<u8>
+    records: Vec<u8>
+}
+
+fn count_blocks(index: [u8], payload: u64) -> u64 fails { Error } {
+    if index.len % 40 != 0 { fail Error { reason: "invalid WUA index length" } }
+    let cursor: u64 = 0
+    let count: u64 = 0
+    for i in 0..index.len / 40 {
+        let at = i * 40
+        if load_be(index, at, 8) != cursor || cursor >= payload { fail Error { reason: "noncontiguous WUA index" } }
+        for slot in 0..16u64 {
+            if cursor == payload && at + 40 == index.len { break }
+            let size = 1 + half(index, at + 8 + 2 * slot)
+            if size < 10 || size > payload - cursor { fail Error { reason: "invalid WUA block size" } }
+            cursor += size
+            count += 1
+        }
+    }
+    if cursor != payload { fail Error { reason: "incomplete WUA index" } }
+    count
+}
+
+fn Archive.open(file: std.os.Fd, length: u64) -> Archive needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if length < FOOTER { fail Error { reason: "missing WUA footer" } }
+    let end = length - FOOTER
+    let footer = read_at(file, end, FOOTER)?
+    if word(footer, 140) != MAGIC || word(footer, 136) != 0x61bf3a01 || load_be(footer, 128, 8) != length {
+        fail Error { reason: "invalid WUA footer or version" }
+    }
+    let start = [0u64; 6]
+    let size = [0u64; 6]
+    for i in 0..6u64 {
+        start[i] = load_be(footer, i * 16, 8)
+        size[i] = load_be(footer, i * 16 + 8, 8)
+        if start[i] > end || size[i] > end - start[i] { fail Error { reason: "WUA span outside file" } }
+        for j in 0..i {
+            if overlap(start[i], size[i], start[j], size[j]) { fail Error { reason: "overlapping WUA spans" } }
+        }
+    }
+    if size[1] > 64 << 20 || size[2] > 128 << 20 || size[3] > 64 << 20 || size[3] == 0 || size[3] % 16 != 0 {
+        fail Error { reason: "invalid WUA directory size" }
+    }
+    let index = read_at(file, start[1], size[1])?
+    let blocks = count_blocks(index, size[0])?
+    let archive = Archive {
+        payload: start[0], index: move index, blocks
+        names: read_at(file, start[2], size[2])?
+        records: read_at(file, start[3], size[3])?
+    }
+    archive.validate_tree()?
+    archive
+}
+
+/// Check frame boundaries explicitly. The general stream decoder also accepts
+/// concatenated and skippable frames, which cannot represent a WUA block.
+fn frame(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len < 10 || word(data, 0) != 0x28b52ffd { fail Error { reason: "invalid Zstandard frame" } }
+    let flags = data[4]
+    let single = flags & 32 != 0
+    let cursor: u64 = 5
+    if !single {
+        if data[5] > 104 { fail Error { reason: "Zstandard window exceeds 8 MiB" } }
+        cursor += 1
+    }
+    let dict: u64 = match flags & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+    if nonzero(data[cursor..cursor + dict]) { fail Error { reason: "unsupported Zstandard dictionary" } }
+    cursor += dict
+    cursor += match flags >> 6 { 0 => if single { 1u64 } else { 0u64 }, 1 => 2, 2 => 4, _ => 8 }
+    while true {
+        if cursor + 3 > data.len { fail Error { reason: "short Zstandard block header" } }
+        let h = data[cursor].to_u64() | data[cursor + 1].to_u64() << 8 | data[cursor + 2].to_u64() << 16
+        cursor += 3 + (if h & 6 == 2 { 1u64 } else { h >> 3 })
+        if h & 1 != 0 { break }
+    }
+    if flags & 4 != 0 { cursor += 4 }
+    if cursor != data.len { fail Error { reason: "invalid Zstandard frame extent" } }
+    let decoded = try { std.compress.zstd.decompress(data, BLOCK)? } catch { _ => fail Error { reason: "corrupt WUA block" } }
+    if decoded.len() != BLOCK { fail Error { reason: "incorrect WUA decoded block size" } }
+    decoded
+}
+
+fn Archive.block(a: Archive, file: std.os.Fd, id: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if id >= a.blocks { fail Error { reason: "WUA block outside index" } }
+    let at = id / 16 * 40
+    let offset = a.payload + load_be(a.index, at, 8)
+    for i in 0..id % 16 { offset += 1 + half(a.index, at + 8 + i * 2) }
+    let size = 1 + half(a.index, at + 8 + id % 16 * 2)
+    let data = read_at(file, offset, size)?
+    if size == BLOCK { return data }
+    frame(data)?
+}
+
+fn Archive.verify(a: Archive, file: std.os.Fd, length: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    let field = length - 48
+    let expected = read_at(file, field, 32)?
+    let at: u64 = 0
+    while at < length {
+        let size = std.num.min(length - at, 1 << 20)
+        let bytes = read_at(file, at, size)?
+        for i in std.num.max(field, at)..std.num.min(field + 32, at + size) { bytes[i - at] = 0 }
+        hash.update(bytes)
+        at += size
+    }
+    if hash.finish()[..] != expected[..] { fail Error { reason: "WUA SHA-256 mismatch" } }
+    for id in 0..a.blocks { let _ = a.block(file, id)? }
+}
+
+fn Archive.extent(a: Archive, id: u64) -> (u64, u64) {
+    let pos = id * 16
+    let start = word(a.records, pos + 4).to_u64() | half(a.records, pos + 14) << 32
+    let size = word(a.records, pos + 8).to_u64() | half(a.records, pos + 12) << 32
+    (start, size)
+}
+
+fn Archive.read(a: Archive, file: std.os.Fd, id: u64, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (start, size) = a.extent(id)
+    if size > limit { fail Error { reason: "WUA file exceeds $limit bytes" } }
+    let out = Vec.with_capacity<u8>(size)
+    while out.len() < size {
+        let at = start + out.len()
+        let block = a.block(file, at / BLOCK)?
+        let from = at % BLOCK
+        let count = std.num.min(BLOCK - from, size - out.len())
+        out.push_bytes(block[from..from + count])
+    }
+    out
+}

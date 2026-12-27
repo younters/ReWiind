@@ -1,0 +1,157 @@
+/// Link a single executable in its original address space. Unknown bindings
+/// block execution. This keeps missing libraries from becoming calls to zero.
+namespace cafe
+
+fn Object.has(obj: Object, i: u64, kind: u32) -> bool {
+    i < obj.count() && obj.sections[i].kind == kind
+}
+
+fn Object.executable(obj: Object, pc: u32) -> bool {
+    if pc % 4 != 0 { return false }
+    for s in obj.sections {
+        if s.allocated() && s.code() && s.kind == PROGBITS && pc >= s.base && (pc - s.base).to_u64() + 4 <= s.size {
+            return true
+        }
+    }
+    false
+}
+
+fn Object.validate(obj: Object) fails { Error } {
+    if obj.library { fail Error { reason: "an RPL requires an importing RPX" } }
+    if obj.version != 0xcafe0402 { fail Error { reason: "unsupported file information version" } }
+    for s in obj.sections {
+        if s.kind == 9 || s.flags & 0x0400_0400 != 0 { fail Error { reason: "REL or TLS requires the full linker" } }
+        if s.kind == SYMTAB {
+            if !obj.has(s.link, STRTAB) || nonzero(s.bytes[..16]) { fail Error { reason: "invalid symbol table" } }
+            for i in 1..s.size / 16 {
+                let name = word(s.bytes, i * 16).to_u64()
+                let section = half(s.bytes, i * 16 + 14)
+                if section >= obj.count() && section < 0xff00 || name != 0 && name >= obj.sections[s.link].size {
+                    fail Error { reason: "invalid symbol name or section" }
+                }
+            }
+        }
+        if !s.allocated() || s.size == 0 || s.kind == IMPORTS { continue }
+        if s.kind == EXPORTS { fail Error { reason: "RPX exports require the full linker" } }
+        let data = s.base >= 0x1000_0000
+        let limit: u64 = if data { 0x4000_0000 } else { 0x1000_0000 }
+        if !s.payload() || s.base < 0x0200_0000 || s.base.to_u64() + s.size > limit ||
+            !data && s.flags & 1 != 0 || s.code() && (data || s.kind != PROGBITS || s.base % 4 != 0 || s.size % 4 != 0) {
+            fail Error { reason: "invalid allocated section" }
+        }
+    }
+    if !obj.executable(obj.entry) { fail Error { reason: "entry is outside executable code" } }
+}
+
+fn Object.resolve(obj: Object, table: u64, index: u64) -> (u32, bool) fails { Error } {
+    let symbols = obj.sections[table]
+    if index == 0 { return (0, false) }
+    let pos = index * 16
+    let section = half(symbols.bytes, pos + 14)
+    let value = word(symbols.bytes, pos + 4)
+    let size = word(symbols.bytes, pos + 8)
+    let info = symbols.bytes[pos + 12]
+    if info >> 4 > 2 || info & 15 > 3 { fail Error { reason: "unsupported symbol type" } }
+    if section == 0xfff1 { return (value, false) }
+    if section == 0 || section >= obj.count() { fail Error { reason: "undefined symbol" } }
+    let s = obj.sections[section]
+    if s.kind == IMPORTS {
+        let provider = std.text.lower(string_at(s.bytes, 8)?)
+        let name = string_at(obj.sections[symbols.link].bytes, word(symbols.bytes, pos).to_u64())?
+        if s.code() && (provider == "coreinit" || provider == "coreinit.rpl") {
+            if service_address(name) is .Some(address) { return (address, true) }
+        }
+        fail Error { reason: "unresolved import $provider.$name" }
+    }
+    if !s.allocated() || !s.payload() || value < s.base || (value - s.base).to_u64() + size.to_u64() > s.size {
+        fail Error { reason: "symbol is outside its mapped section" }
+    }
+    (value, false)
+}
+
+fn field(kind: u8, v: u32, site: u32) -> (u32, u8) fails { Error } {
+    let delta = v.wrapping_sub(site)
+    match kind {
+        1 => (v, 4)
+        26 => (delta, 4)
+        4 => (v, 2)
+        5 => (v >> 16, 2)
+        6 => (v.wrapping_add(0x8000) >> 16, 2)
+        251 => (delta.wrapping_add(0x8000) >> 16, 2)
+        252 => (delta >> 16, 2)
+        253 => (delta, 2)
+        _ => fail Error { reason: "unsupported relocation $kind" }
+    }
+}
+
+fn Object.patch(obj: Object, table: u64, offset: u64) -> (u64, u32, u8) fails { Error } {
+    let rel = obj.sections[table]
+    let target = obj.sections[rel.info]
+    let site = word(rel.bytes, offset)
+    let info = word(rel.bytes, offset + 4)
+    let addend = word(rel.bytes, offset + 8)
+    let index = (info >> 8).to_u64()
+    let kind = info.to_u8()
+    if index >= obj.sections[rel.link].size / 16 { fail Error { reason: "invalid relocation symbol" } }
+    if kind == 0 { return (0, 0, 0) }
+    let (symbol, external) = obj.resolve(rel.link, index)?
+    let v = symbol.wrapping_add(addend)
+    if site < target.base { fail Error { reason: "relocation before section" } }
+    let at = (site - target.base).to_u64()
+    if kind != 10 && kind != 11 {
+        let (bits, width) = field(kind, v, site)?
+        return (at, bits, width)
+    }
+    if !target.code() || site & 3 != 0 || at + 4 > target.size ||
+        external && addend != 0 || !external && !obj.executable(v) {
+        fail Error { reason: "invalid branch site or destination" }
+    }
+    let ins = word(target.bytes, at)
+    let mask: u32 = if kind == 10 { 0x03ff_fffc } else { 0xfffc }
+    let reach = (mask.to_i64() + 4) / 2
+    let delta = v.to_i64() - site.to_i64()
+    if ins & 2 != 0 || ins >> 26 != (if kind == 10 { 18u32 } else { 16u32 }) {
+        fail Error { reason: "invalid branch instruction" }
+    }
+    if delta >= -reach && delta < reach { return (at, (ins & ~mask) | (delta.to_u32() & mask), 4) }
+    if kind == 10 && external && v <= 0x01ff_fffc { return (at, (ins & ~mask) | v | 2, 4) }
+    fail Error { reason: "branch out of range" }
+}
+
+fn Section.patch(mut s: Section, at: u64, bits: u32, width: u8) fails { Error } {
+    if width == 0 { return }
+    if at + width.to_u64() > s.size { fail Error { reason: "relocation beyond section" } }
+    if s.touched.is_empty() { s.touched = Vec.zeroed_u8((s.size + 7) / 8) }
+    for i in at..at + width.to_u64() {
+        let mask = 1u8 << (i & 7).to_u8()
+        if s.touched[i / 8] & mask != 0 { fail Error { reason: "overlapping relocations" } }
+        s.touched[i / 8] |= mask
+    }
+    store_be(mut s.bytes, at, width, bits.to_u64())
+}
+
+fn Object.link(mut obj: Object) -> Memory fails { Error } {
+    obj.validate()?
+    for s in mut obj.sections {
+        if s.kind == NOBITS && s.allocated() { s.bytes = Vec.zeroed_u8(s.size) }
+    }
+    for table in 0..obj.count() {
+        if obj.sections[table].kind != RELA { continue }
+        let target = obj.sections[table].info
+        if target >= obj.count() || !obj.sections[target].payload() || !obj.sections[target].allocated() ||
+            !obj.has(obj.sections[table].link, SYMTAB) { fail Error { reason: "invalid relocation table" } }
+        let count = obj.sections[table].size / 12
+        for i in 0..count {
+            let (at, bits, width) = obj.patch(table, i * 12)?
+            obj.sections[target].patch(at, bits, width)?
+        }
+    }
+    let memory = Memory.new()
+    for s in mut obj.sections {
+        if s.allocated() && s.payload() {
+            let code = s.code()
+            memory.map(s.base, std.mem.take(mut s.bytes), s.flags & 1 != 0, code)?
+        }
+    }
+    memory
+}
