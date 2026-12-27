@@ -1,5 +1,7 @@
-"""Compare accounts, the error dialog, the keyboard and the shop with a reference runner."""
+"""Compare accounts, the error dialog and the keyboard with a reference runner."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+import functools
 from pathlib import Path
 import random
 import re
@@ -9,7 +11,7 @@ import tempfile
 import zlib
 
 from check import ROOT
-from program import DATA, SLOTS, Program, compare, execute
+from program import DATA, LOG, SLOTS, Program, compare, execute
 
 SIZE = 0x50000
 FREE = DATA + 0x10000
@@ -23,11 +25,12 @@ def symbols(*modules):
     return [k for k in SLOTS if k.partition(":")[0] in modules and ":" in k]
 
 
+@functools.cache
 def named(module, start):
     """The full name of the export that is, or alone begins with, `start`."""
     if f"{module}:{start}" in SLOTS:
         return f"{module}:{start}"
-    found = [k for k in symbols(module) if k.startswith(f"{module}:{start}")]
+    found = [k for k in symbols(module) if k.startswith(f"{module}:{start}__")] or [k for k in symbols(module) if k.startswith(f"{module}:{start}")]
     assert len(found) == 1, (module, start, found)
     return found[0]
 
@@ -529,26 +532,23 @@ def dialog_pictures():
 pictures = []
 
 
-def compare_pictures(exe, original):
+def compare_picture(exe, original, name, image, limit):
     """The saved frames of both runners hold the same pixels."""
-    good = True
-    for name, image, limit in pictures:
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
-            path = Path(folder) / name / "Test.rpx"
-            path.parent.mkdir()
-            path.write_bytes(image)
-            frames = {}
-            for runner in (exe, original):
-                out = Path(folder) / runner.name
-                out.mkdir()
-                report = execute(runner, path, limit, ["--png", out, ",".join(map(str, range(12)))])
-                assert report["stop"] == "returned", (name, report.get("fault") or report["stop"])
-                frames[runner] = {f.name: pixels(f.read_bytes()) for f in out.iterdir()}
-            shown = frames[original]
-            same = shown == frames[exe] and len(set(shown.values())) > 3
-            good &= same
-            print(name, len(shown), "frames,", len(set(shown.values())), "different,", "match" if same else "DIFFER")
-    return good
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
+        path = Path(folder) / name / "Test.rpx"
+        path.parent.mkdir()
+        path.write_bytes(image)
+        frames = []
+        for runner in (exe, original):
+            out = Path(folder) / runner.name
+            out.mkdir()
+            report = execute(runner, path, limit, ["--png", out, ",".join(map(str, range(12)))])
+            assert report["stop"] == "returned", (name, report.get("fault") or report["stop"])
+            frames.append({f.name: pixels(f.read_bytes()) for f in out.iterdir()})
+    different = len(set(frames[1].values()))
+    same = frames[0] == frames[1] and different > 3
+    print(name, len(frames[1]), "frames,", different, "different,", "match" if same else "DIFFER")
+    return same
 
 
 def pixels(png):
@@ -577,6 +577,226 @@ def pixels(png):
     return size[:8] + b"".join(out)
 
 
+KEYS = DATA + 0x10000
+PAGE = 0x01700000
+KEY_INFO = VIEW + 0x40
+KEY_QUERIES = [k for k in symbols("swkbd") if re.search(":Swkbd(Is|GetState|GetInput)", k)]
+PAD_KEYS = [0x800, 0x400, 0x200, 0x100, *[0x8000] * 14, 0x4000, 8, 4, 4, 0x2000, 0x1000, 0x20, 0x10, 0x80, 0x40, 0]
+REMOTE_KEYS = [1, 2, 4, 8, *[0x800] * 10, 0x400, 0x10, 0x1000, 0x200, 0x100, 0]
+CLASSIC_KEYS = [1, 2, 4, 8, 0x10, 0x10, 0x20, 0x40, 0x80, 0x200, 0x400, 0x1000, 0x2000, 0x4000, 0x8000]
+keyboard = service("swkbd")
+
+
+def float_word(value):
+    return struct.pack(">f", value)
+
+
+def record(r, texts, receivers):
+    """The words of one appearance. The first part also opens a keyboard without its own form."""
+    words = [0] * 0x38
+    words[0:6] = r.choice([0, 1, 2, 3, 4, 7, 9, 11, 20]), r.choice([4, 4, 4, 4, 0, 1, 3]), r.choice([0, 0, 0, 0, 1, 2, 2, 3]), 0x7FFFF, r.randrange(20), r.choice([0, 1, 2, 3, 9])
+    words[7], words[8] = r.choice(texts[:6]), r.choice([0, 0x00210040, 0x263AD800, 0x002D0061])
+    words[9], words[10], words[0x28] = r.choice([0, 0x01000000, 0xFF000000, 0xFF000000]), r.choice([0, 0, 1]), r.choice([0, 0x01000000])
+    words[0x2A:0x30] = r.choice(receivers)
+    words[0x30:0x38] = r.randrange(2), r.choice([-1, 0, 2, 40, 3000]), r.choice(texts), r.choice(texts[:6]), r.choice([-1, -1, 0, 1, 7, 20, 3000]), r.choice([0, 0, 0, 1, 2]), 0, r.choice([0, 0x01000100, 0x01010100, 0x00000100])
+    return words
+
+
+def prepare_keys(p, r, routines):
+    """Texts, receivers, samples and 24 appearances. Returns the texts, the receivers and the appearances."""
+    samples(p)
+    texts = [0]
+    for i, text in enumerate(["", "Go", "abcdefghijklmno\U0001F42Cmore", "pearl", "pe", "one pearl", "a\U0001F42Cb\U0001F42C", "\ud800A\udc01\ud803", "x" * 37 + "\U0001F42Cend", "12-3", "line\nnext", "z" * 1000]):
+        at = 0x11000 + 0x100 * i
+        p.put(at, utf16(text))
+        texts.append(DATA + at)
+    receivers = [(0, 0, 0, 7, 7, 7)]
+    for i in range(8):
+        thing, table, buffer = KEYS + 0x3800 + 0x40 * i, KEYS + 0x3C00 + 0x40 * i, KEYS + 0x4000 + 0x100 * i
+        p.put(thing - DATA, table).put(table - DATA, 1, 2, 3, r.choice(routines)).put(buffer - DATA, utf16(r.choice(["", "xy", "word", "\U0001F42Cq", "pe"])))
+        receivers.append((thing if i % 4 != 1 else 0, buffer if i % 4 != 2 else 0, r.choice([5, 9, 40, 128]) if i % 4 != 2 else 0, r.choice([-1, -1, 3, 20]), r.choice([-1, 0, 2]), r.choice([-1, -1, 0, 1])))
+    for i, words in enumerate(receivers):
+        p.put(0x13400 + 0x20 * i, *words)
+    records = [record(r, texts, receivers) for _ in range(24)]
+    for i, words in enumerate(records):
+        p.put(0x15000 + 0x100 * i, *words)
+    return texts, [KEYS + 0x3400 + 0x20 * i for i in range(len(receivers))], records
+
+
+def key_status(p, short=False):
+    for name in KEY_QUERIES if not short else KEY_QUERIES[:1]:
+        p.call(name, KEYS + 0x3800 if "Target" in name else 0)
+    keyboard(p, "SwkbdGetDrawStringInfo", KEY_INFO), keyboard(p, "SwkbdGetKeyboardCondition", KEY_INFO + 0x20)
+    for at in (*range(KEY_INFO, KEY_INFO + 0x28, 4), PAGE, PAGE + 4, PAGE + 16):
+        p.peek(at)
+
+
+def key_sample(p, r, source):
+    """One random sample for this controller, and a step."""
+    at = SAMPLES + (0 if source == 4 else 0x100 * (source + 1))
+    p.poke(at + 4, 0 if r.random() < .1 else r.choice(PAD_KEYS if source == 4 else REMOTE_KEYS) | (r.choice(PAD_KEYS) if source == 4 and r.random() < .1 else 0))
+    if source == 4:
+        touching = r.random() < .3
+        x, y = r.choice([(r.randrange(290, 1000), r.randrange(300, 460)), (r.randrange(1400), r.randrange(800))])
+        p.poke(at + 0x50, x | (0x01000000 if r.random() < .02 else 0)).poke(at + 0x54, y << 16 | (r.choice([1, 1, 1, 2]) if touching else 0)).poke(at + 0x58, 0x10000 if r.random() < .05 else 0)
+    else:
+        kind = r.choice([0, 0, 1, 2, 7, 0x1F, 5])
+        p.poke(at + 0x5C, kind << 24 | (0x10000 if r.random() < .02 else 0) | r.choice([0, 0x100, 0x200, 0xFF00]))
+        p.poke(at + 0x64, r.choice(CLASSIC_KEYS)) if kind in (2, 7, 0x1F) else None
+        for offset, reach in (0x20, .4), (0x24, .2):
+            p.value(11, at + offset), p.value(12, int.from_bytes(float_word(r.choice([r.uniform(-reach, reach)] * 6 + [0, 1e-30, -1e-30, 1, -1, 1.01, float("nan")])), "big"))
+            p.code.append(0x918B0000)
+    keyboard(p, "SwkbdCalc", INFO)
+
+
+def key_routines(p):
+    """Edit callbacks that only look, that write a new text, that reopen the keyboard, and one ordinary service."""
+    def look(p):
+        p.peek(0x0170FF00), p.peek(0x0170FF04), key_status(p, True), keyboard(p, "SwkbdCalc", 1)
+
+    def rewrite(p):
+        look(p), keyboard(p, "SwkbdSetInputFormString", KEYS + 0x1100), p.poke(KEYS + 0x4000, 0x00700071)
+
+    def reopen(p):
+        look(p), keyboard(p, "SwkbdDestroy"), keyboard(p, "SwkbdCreate", VIEW, 2, 0, 0), keyboard(p, "SwkbdAppearInputForm", KEYS + 0x5000), keyboard(p, "SwkbdCalc", 1)
+    return [p.routine(build, tag=i) for i, build in enumerate((look, rewrite, reopen))] + [0, SLOTS[named("swkbd", "SwkbdIsSelectCursorActive")]]
+
+
+def key_step(p, r, state, texts, receivers, records):
+    """One random action. `state` is the controller of the last appearance."""
+    def appear():
+        index = r.randrange(len(records))
+        state[0] = records[index][1]
+        keyboard(p, r.choice(["SwkbdAppearInputForm"] * 2 + ["SwkbdAppearKeyboard"]), KEYS + 0x5000 + 0x100 * index), keyboard(p, "SwkbdCalc", 1)
+
+    k = r.random()
+    if k < .04:
+        keyboard(p, r.choice(["SwkbdDisappearInputForm", "SwkbdDisappearKeyboard"]))
+    elif k < .06:
+        keyboard(p, "SwkbdDestroy"), keyboard(p, "SwkbdCreate", VIEW, r.randrange(6), 0, 0), appear()
+    elif k < .2:
+        # A decision ends here: close either kind, then open again.
+        keyboard(p, "SwkbdDisappearInputForm"), keyboard(p, "SwkbdDisappearKeyboard"), keyboard(p, "SwkbdCalc", INFO), appear()
+    elif k < .72:
+        key_sample(p, r, state[0])
+    elif k < .74:
+        state[0] = r.randrange(5)
+        keyboard(p, "SwkbdSetControllerRemo", state[0])
+    elif k < .8:
+        keyboard(p, r.choice(["SwkbdSetCursorPos", "SwkbdSetSelectFrom"]), r.choice([-5, -1, 0, 1, 2, 3, 16, 5000]))
+    elif k < .84:
+        keyboard(p, "SwkbdSetInputFormString", r.choice(texts[1:]))
+    elif k < .87:
+        keyboard(p, "SwkbdSetReceiver", r.choice(receivers))
+    elif k < .95:
+        keyboard(p, r.choice(["SwkbdCalcSubThreadFont", "SwkbdCalcSubThreadPredict", "SwkbdCalcSubThreadPredict"]))
+    else:
+        name = r.choice(["SwkbdConfirmUnfixAll", "SwkbdInactivateSelectCursor", "SwkbdInitLearnDic", "SwkbdMuteAllSound", "SwkbdSetEnableOkButton", "SwkbdSetEnableOkButton", "SwkbdSetUserControllerEventObj", "SwkbdSetUserSoundObj", "SwkbdSetVersion", "SwkbdDrawTV"])
+        keyboard(p, name, r.choice([0, KEYS + 0x10000]) if "Dic" in name else r.choice([0, KEYS + 0x3800]) if "User" in name else r.choice([0, 1, 1, 0x80, 0x100]))
+
+
+def keyboards(seed):
+    r = random.Random(seed)
+    p = Program(size=SIZE)
+    routines = key_routines(p)
+    parts = prepare_keys(p, r, routines)
+    keyboard(p, "SwkbdCreate", VIEW, r.choice([1, 2, 2, r.randrange(6)]), 0, 0)
+    state = [4]
+    for _ in range(140):
+        key_step(p, r, state, *parts)
+        key_status(p)
+    done(f"keyboard-{seed}", p, (PAGE, 0x1000), (KEYS + 0x3400, 0x1C00), limit=30_000_000)
+
+
+def keyboard_pictures(seed):
+    r = random.Random(f"pictures-{seed}")
+    p = Program(size=SIZE)
+    parts = prepare_keys(p, r, [0])
+    p.put(0x15000, 1, 4, 0, 0, 0, 0)
+    keyboard(p, "SwkbdCreate", VIEW, 2, 0, 0), screens(p), show(p)
+    keyboard(p, "SwkbdAppearInputForm", KEYS + 0x5000), keyboard(p, "SwkbdCalc", 1)
+    state = [4]
+    for _ in range(11):
+        for _ in range(8):
+            key_step(p, r, state, *parts)
+        show(p, *(named("swkbd", name) for name in ("SwkbdDrawTV", "SwkbdDrawDRC")))
+    pictures.append((f"keyboard-pictures-{seed}", p.image((PAGE, 0x1000)), 10**10))
+
+
+def keyboard_words():
+    """A learned word is offered and taken, and a password character stays readable for two seconds."""
+    p = Program(size=SIZE)
+    samples(p)
+    p.put(0x11000, utf16("one pearl")).put(0x11100, utf16("pe")).put(0x11200, utf16("Hint text")).put(0x11300, utf16("Send it"))
+    for i, (text, kind, password) in enumerate(((0x1000, 1, 0), (0x1100, 1, 0), (0, 1, 2), (0, 0, 1))):
+        p.put(0x15000 + 0x100 * i, 1, 4, 0, 0, 0, 0, 0, KEYS + 0x1300, 0, 0x01000000).put(0x150C0 + 0x100 * i, kind, -1, KEYS + text if text else 0, KEYS + 0x1200, -1, password)
+    draws = [named("swkbd", name) for name in ("SwkbdDrawTV", "SwkbdDrawDRC")]
+
+    def opened(i):
+        keyboard(p, "SwkbdDisappearInputForm"), keyboard(p, "SwkbdCalc", 0), keyboard(p, "SwkbdAppearInputForm", KEYS + 0x5000 + 0x100 * i), keyboard(p, "SwkbdCalc", 0)
+
+    def push(*keys):
+        for key in keys:
+            p.poke(SAMPLES + 4, key), keyboard(p, "SwkbdCalc", INFO)
+    keyboard(p, "SwkbdCreate", VIEW, 1, 0, 0), screens(p), show(p)
+    opened(0), push(8), opened(1), key_status(p), keyboard(p, "SwkbdCalcSubThreadPredict"), key_status(p), push(4), show(p, *draws), push(0x100, 0x800, 0x8000), show(p, *draws), key_status(p)
+    opened(2), show(p, *draws), keyboard(p, "SwkbdCalcSubThreadFont"), show(p, *draws), push(0x8000, 0x400, 0x8000), show(p, *draws), sleep(p, 3 * SECOND), show(p, *draws), key_status(p)
+    opened(3), show(p, *draws), push(0x8000, 0x80), show(p, *draws), key_status(p)
+    pictures.append(("keyboard-words", p.image((PAGE, 0x1000), (LOG, 0x4000)), 10**10))
+
+
+def keyboard_faults():
+    def make(p, area=1):
+        r = random.Random(1)
+        prepare_keys(p, r, [0])
+        p.put(0x15000, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, *[0] * 45).put(0x150C0, 1, -1, 0, 0, -1, 0, 0, 0)
+        p.put(0x13800, KEYS + 0x3C00).put(0x13C00, 0, 0, 0, SLOTS[named("swkbd", "SwkbdIsSelectCursorActive")])
+        keyboard(p, "SwkbdCreate", VIEW, area, 0, 0)
+
+    memory, argument = "service_memory", "service_argument"
+    for i, (offset, value, stop) in enumerate(((0x1C, HOLE, memory), (0x1C, KEYS + 1, memory), (0x1C, KEYS + 0x1D00, argument), (0xC8, HOLE, memory), (0xC8, 0xFFFFFFFE, memory), (0xCC, KEYS + 0x1D00, argument),
+                                               (0xA8, HOLE, memory), (0xA8, KEYS + 2, memory), (0xA8, KEYS + 0x3C04, memory))):
+        fault(f"keyboard-record-{i}", lambda p: (make(p), p.put(0x11D00, b"ab" * 200), p.poke(KEYS + 0x5000 + offset, value)), "swkbd", "SwkbdAppearInputForm", KEYS + 0x5000, stop=stop)
+    # Records that are refused without a fault.
+    for i, (offset, value) in enumerate(((4, 5), (8, 4), (0x10, 20), (0xC0, 2), (0xD0, -2), (0xD4, 3), (0xAC, 8), (0xB0, 9))):
+        p = Program(size=SIZE)
+        make(p), p.poke(KEYS + 0x5000 + offset, value), keyboard(p, "SwkbdAppearInputForm", KEYS + 0x5000), keyboard(p, "SwkbdAppearKeyboard", KEYS + 0x5000), key_status(p)
+        done(f"keyboard-refused-{i}", p)
+
+    def opened(p, *receiver):
+        make(p)
+        p.put(0x150A8, *(receiver or (KEYS + 0x3800, KEYS + 0x4000, 5, -1, -1, -1)))
+        keyboard(p, "SwkbdAppearKeyboard", KEYS + 0x5000), keyboard(p, "SwkbdCalc", 1), p.poke(SAMPLES + 4, 0x8000)
+    # The object, the table, the method and the buffer change behind an open keyboard.
+    for i, (at, value, stop) in enumerate(((KEYS + 0x3800, KEYS + 0x3C10, argument), (KEYS + 0x3C0C, KEYS, memory), (KEYS + 0x3C0C, 0x01000010, memory), (KEYS + 0x3C0C, 0x02000002, memory))):
+        fault(f"keyboard-event-{i}", lambda p: (opened(p), p.poke(at, value)), "swkbd", "SwkbdCalc", INFO, stop=stop)
+    for i, (word, stop) in enumerate(((SAMPLES + 2, memory), (HOLE, memory))):
+        fault(f"keyboard-sample-{i}", lambda p: (opened(p), p.poke(INFO, word)), "swkbd", "SwkbdCalc", INFO, stop=stop)
+    for i, top in enumerate((KEYS + 0x3840, KEYS + 0x3C40, KEYS + 0x4040, 32, HOLE)):
+        fault(f"keyboard-frame-{i}", lambda p: (opened(p), p.value(1, top)), "swkbd", "SwkbdCalc", INFO, stop=argument if i < 3 else memory)
+    for i, (words, stop) in enumerate((((KEYS + 0x3800, 1, 0, -1, 0, 0), argument), ((HOLE, 0, 0, -1, 0, 0), memory), ((0, KEYS + 1, 4, -1, 0, 0), memory), ((0, PAGE, 4, -1, 0, 0), memory), ((0, HOLE, 4, -1, 0, 0), memory),
+                                       ((KEYS + 0x3800, KEYS + 0x3802, 2, -1, 0, 0), argument), ((KEYS + 0x3800, KEYS + 0x3C0E, 2, -1, 0, 0), argument), ((0, KEYS + 0x1D00, 5, -1, 0, 0), argument), ((0, KEYS, 65537, -1, 0, 0), argument))):
+        fault(f"keyboard-receiver-{i}", lambda p: (opened(p), p.put(0x11D00, b"ab" * 200), p.put(0x13700, *words)), "swkbd", "SwkbdSetReceiver", KEYS + 0x3700, stop=stop)
+    for i, (name, *args) in enumerate((("SwkbdCreate", VIEW, 6, 0, 0), ("SwkbdCreate", HOLE, 1, 0, 0), ("SwkbdCreate", VIEW, 1, 0, HOLE), ("SwkbdCreate", PAGE, 1, 0, 0), ("SwkbdSetControllerRemo", 5), ("SwkbdInitLearnDic", HOLE),
+                                       ("SwkbdInitLearnDic", KEYS + 2), ("SwkbdGetDrawStringInfo", PAGE), ("SwkbdGetKeyboardCondition", VIEW + 2), ("SwkbdIsDecideOkButton", PAGE), ("SwkbdIsDecideCancelButton", HOLE),
+                                       ("SwkbdSetUserSoundObj", VIEW + 1), ("SwkbdSetInputFormString", 0), ("SwkbdSetInputFormString", KEYS + 0x1001), ("SwkbdSetReceiver", VIEW + 2), ("SwkbdAppearInputForm", HOLE))):
+        fault(f"keyboard-call-{i}", make if name in ("SwkbdAppearInputForm", "SwkbdCreate") else opened, "swkbd", name, *args, stop=argument if args in ([VIEW, 6, 0, 0], [5]) else memory)
+    # A released block takes the receiver and the other objects with it.
+    for part in range(4):
+        p = Program(size=SIZE)
+        make(p)
+        block = p.call("MEMAllocFromDefaultHeap", 0x40)
+        places = [KEYS + 0x3800, KEYS + 0x3C00, KEYS + 0x4000]
+        if part < 3:
+            places[part] = block
+        p.poke(places[0], places[1]).poke(places[1] + 12 if part != 1 else block + 12, 0)
+        p.poke(KEYS + 0x50A8, places[0]).poke(KEYS + 0x50AC, places[2]).poke(KEYS + 0x50B0, 5).poke(KEYS + 0x50B4, -1).poke(places[2], 0)
+        keyboard(p, "SwkbdSetUserSoundObj", block), keyboard(p, "SwkbdSetUserControllerEventObj", KEYS)
+        keyboard(p, "SwkbdAppearKeyboard", KEYS + 0x5000), keyboard(p, "SwkbdCalc", 1), key_status(p), p.call("MEMFreeToDefaultHeap", block), key_status(p)
+        p.poke(SAMPLES + 4, 0x8000), keyboard(p, "SwkbdCalc", INFO), key_status(p)
+        done(f"keyboard-released-{part}", p)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
@@ -589,7 +809,16 @@ if __name__ == "__main__":
     dialog_faults(), dialog_pictures()
     for seed in range(80):
         dialogs(seed)
+    keyboard_faults(), keyboard_words()
+    for seed in range(4):
+        keyboard_pictures(seed)
+    for seed in range(150):
+        keyboards(seed)
+    # The programs that draw have reports to compare too.
+    cases += [(*c, "returned") for c in pictures]
     cases = [c for c in cases if args.only in c[0]]
     pictures = [c for c in pictures if args.only in c[0]]
-    same = compare_pictures(args.exe.resolve(), args.original.resolve())
+    with ProcessPoolExecutor(4) as pool:
+        waiting = [pool.submit(compare_picture, args.exe.resolve(), args.original.resolve(), *c) for c in pictures]
+        same = all([w.result() for w in waiting])
     sys.exit(0 if compare(args.exe.resolve(), args.original.resolve(), cases) and same else 1)
