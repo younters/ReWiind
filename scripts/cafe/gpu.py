@@ -73,8 +73,9 @@ def tame():
             if name == "SetPolygonOffset": named["f"] = [*named["f"][:2], *named["f"][:2], named["f"][4]]
             if name == "SetColorControl": args[0] = 0xCC
             if name == "DrawEx":
-                # Each picks its own pixels for a thin line, and a crossed quad has one face in software.
-                args[0] = {2: 4, 3: 5, 18: 6, 19: 4, 20: 6}.get(args[0], args[0])
+                # Each picks its own pixels for a thin line, a crossed quad has one face in software, and
+                # the fourth corner of a rectangle in perspective is a guess.
+                args[0] = {2: 4, 3: 5, 17: 4, 18: 6, 19: 4, 20: 6}.get(args[0], args[0])
         return call(self, name, *args, **named)
 
     def shader(self, *code, inputs=(), **named):
