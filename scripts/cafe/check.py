@@ -17,7 +17,7 @@ def words(*values):
     return struct.pack(f">{len(values)}I", *values)
 
 
-def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY):
+def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, preinit=None, tls=False, payload=b""):
     sections = []
 
     def add(kind, flags=0, base=0, data=b"", link=0, info=0, stride=0):
@@ -26,7 +26,16 @@ def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY):
 
     add(0)
     add(1, 6 | (0x08000000 if compressed else 0), ENTRY, words(*code))
-    add(8, 3, 0x10000000, bytes(256))
+    add(1 if payload else 8, 3, 0x10000000, payload.ljust(256, b"\0"))
+    if preinit is not None:
+        add(0x80000001, 6, 0xC0001000, words(1, 0, preinit, 16) + b"__preinit_user\0")
+    if tls:
+        data_slot = add(1, 0x04000003, 0x10000200, words(0, 57))
+        strings = add(3, data=b"\0key\0")
+        symbols = bytes(16) + words(1, 4, 4, 0x16000000 | data_slot)
+        table = add(2, data=symbols, link=strings, info=1, stride=16)
+        add(4, data=words(0x10000000, 256 | 68, 0, 0x10000004, 256 | 78, 0),
+            link=table, info=2, stride=12)
     if imports:
         names, symbols, relas = b"\0", bytes(16), b""
         for index, (symbol, call) in enumerate(imports, start=1):
@@ -153,6 +162,15 @@ def check(exe, compare):
             "returned", 7, 0x4DFFFFE0, imports=[("MEMAllocFromDefaultHeapEx", 2)])
         run([0x38600010, 0x3D800000, 0x818C0000, 0x7D8903A6, 0x4E800420],
             "fault", 6, fault="service_argument", imports=[("MEMFreeToDefaultHeap", 1)])
+        run([0x3860002A, BLR, 0x48000000], "returned", 4, 42,
+            imports=[("CoreInitDefaultHeap", 2)], preinit=ENTRY + 8)
+        run([0x3860002A, BLR, BLR], "fault", 1, fault="custom_heap", preinit=ENTRY + 8)
+        run([0x3C601000, 0x7FE802A6, 0x48000001, 0x7FE803A6, 0x80630000, BLR],
+            "returned", 7, 57, imports=[("__tls_get_addr", 2)], tls=True)
+        run([0x3C601000, 0x38830020, 0x7FE802A6, 0x48000001, 0x7FE803A6, 0x80640000, BLR],
+            "returned", 8, -2147483647, imports=[("OSDynLoad_Acquire", 3)], payload=b"coreinit.rpl\0")
+        run([0x3C601000, 0x38830020, 0x48000000],
+            "returned", 4, -6, imports=[("OSDynLoad_IsModuleLoaded", 2)], payload=b"absent.rpl\0")
         path.write_bytes(module([0x48000000], imports=[("UnknownService", 0)]))
         assert "unresolved import" in invoke("run", path, ok=False)
         path.write_bytes(module([0x48000000], imports=[("exit", 0), ("exit", 0)]))
