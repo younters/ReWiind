@@ -1,0 +1,268 @@
+/// Registrations are independent of the guest's task and setting views. All deadlines are guest
+/// ticks, never host time.
+namespace cafe.accounts.boss
+
+const TICKS: u64 = 62_156_250
+const CAPACITY: u32 = 128
+
+@derive(Copy, Eq)
+struct Key { account: u32, id: u64 }
+
+fn Key.before(a: Key, b: Key) -> bool { a.account < b.account || a.account == b.account && a.id < b.id }
+
+/// Threads waiting for the next change of one registration. They see it even if the name or the
+/// task's address is reused at once.
+struct Signal { done: Option<bool> = .None, threads: Vec<u32> = [] }
+
+@derive(Copy)
+struct Job {
+    key: Key
+    report: bool
+    interval: u64
+    expires: u64
+    next: Option<u64> = .None
+    count: u32 = 0
+    state: u32 = 1
+    result: u32 = PENDING
+    signal: u64 = 0
+}
+
+/// Times past the end of the clock never come.
+fn after(now: u64, seconds: u64) -> u64 { std.u64.saturating_add(now, std.u64.checked_mul(seconds, TICKS) ?? 0xffff_ffff_ffff_ffff) }
+
+/// The registration a task view names, or a result code.
+fn read_key(s: cafe.System) -> Result<Key, u32> {
+    let at = s.args[0]
+    let id = s.double(at + 8)
+    let length: u32 = 0
+    while length < 8 && s.byte(at + 8 + length) != 0 { length += 1 }
+    if length == 8 { return .Err(PARAMETER) }
+    if length == 0 { return .Err(UNBOUND) }
+    let code = selection(s, at, 0x10)
+    if code != 0 { return .Err(code) }
+    let unused = (64 - 8 * length).to_u64()
+    .Ok(Key { account: s.word(at), id: id >> unused << unused })
+}
+
+fn Registry.find(r: Registry, key: Key) -> Option<u64> {
+    for i in 0..r.jobs.len() { if r.jobs[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn Registry.notify(mut r: Registry, i: u64, completed: bool) {
+    let id = r.jobs[i].signal
+    r.jobs[i].signal = 0
+    r.announce(id, completed)
+}
+
+fn Registry.announce(mut r: Registry, id: u64, completed: bool) {
+    if r.signals.remove(id) is .Some(signal) {
+        if signal.threads.is_empty() { return }
+        r.signals.insert(id, Signal { done: .Some(completed), threads: signal.threads.clone() })
+    }
+}
+
+fn Registry.end(mut r: Registry, i: u64) {
+    r.notify(i, false)
+    let _ = try r.jobs.remove(i)
+}
+
+fn Registry.end_all(mut r: Registry) { while !r.jobs.is_empty() { r.end(r.jobs.len() - 1) } }
+
+fn Registry.turn(mut r: Registry, i: u64, times: u64) {
+    let job = r.jobs[i]
+    let count = std.u64.saturating_add(job.count.to_u64(), times)
+    r.jobs[i].count = std.num.min(count, 0xffff_ffff).to_u32()
+    r.jobs[i].state = 17
+    r.jobs[i].result = if !job.report { OFFLINE } else if r.opt_in[slot(job.key.account)] { LOCAL } else { OPTED_OUT }
+    r.notify(i, true)
+}
+
+fn Registry.wait(mut r: Registry, i: u64, now: u64, thread: u32, timeout: Option<u32>) -> cafe.Return {
+    let job = r.jobs[i]
+    if job.state == 17 { return .Word(1) }
+    if job.next.is_none() || timeout == .Some(0) { return .Word(0) }
+    let deadline: Option<u64> = .None
+    if timeout is .Some(ms) { deadline = (try std.u64.checked_mul(now + (ms.to_u64() * TICKS + 999) / 1000, 20)).ok() }
+    let id = job.signal
+    let signal = r.signals.remove(id) ?? Signal {}
+    if signal.threads.is_empty() {
+        r.last_signal += 1
+        id = r.last_signal
+        r.jobs[i].signal = id
+    }
+    signal.threads.push(thread)
+    r.signals.insert(id, move signal)
+    .Deferred { deadline, poll: .Accounts(.Turn { signal: id, thread }) }
+}
+
+/// Every registration has advanced before the first waiter asks. A change wins over a timeout
+/// of the same cycle.
+fn Registry.answer(mut r: Registry, id: u64, thread: u32, timed_out: bool) -> Option<cafe.Return> {
+    let done = (r.signals.get_view(id) ?? return .Some(.Word(0))).done
+    if done.is_none() && !timed_out { return .None }
+    r.leave(id, thread)
+    .Some(.Word(if done == .Some(true) { 1 } else { 0 }))
+}
+
+fn Registry.leave(mut r: Registry, id: u64, thread: u32) {
+    let signal = r.signals.remove(id) ?? return
+    if signal.threads.find_index({ t => t == thread }) is .Some(i) { let _ = try signal.threads.remove(i) }
+    if !signal.threads.is_empty() { r.signals.insert(id, move signal) }
+}
+
+fn Registry.thread_exit(mut r: Registry, thread: u32) {
+    for id in r.signals.keys_view().to_vec() {
+        while (if r.signals.get_view(id) is .Some(signal) { signal.threads.contains(thread) } else { false }) { r.leave(id, thread) }
+    }
+}
+
+/// Only a turn that can wake a thread matters to the scheduler. Others are counted at the next
+/// observation. One too late to represent is still pending, so the process idles on.
+fn Registry.deadline(r: Registry) -> Option<u64> {
+    let best: Option<u64> = .None
+    if r.signals.is_empty() { return best }
+    for job in r.jobs {
+        if job.signal == 0 || !r.signals.contains(job.signal) { continue }
+        let next = job.next ?? continue
+        let due = std.u64.checked_mul(std.num.min(job.expires, next), 20) ?? 0xffff_ffff_ffff_ffff
+        best = .Some(std.num.min(best ?? due, due))
+    }
+    best
+}
+
+/// A preference never changes unseen between turns, because every call advances first.
+fn Registry.advance(mut r: Registry, cycle: u64) {
+    let now = cycle / 20
+    let i: u64 = 0
+    while i < r.jobs.len() {
+        let job = r.jobs[i]
+        let through = std.num.min(now, job.expires - 1)
+        if job.next is .Some(next) {
+            if next <= through {
+                let turns = (through - next) / job.interval + 1
+                r.jobs[i].next = .Some(next + turns * job.interval)
+                r.turn(i, turns)
+            }
+        }
+        if now < job.expires { i += 1 } else { r.end(i) }
+    }
+}
+
+fn Registry.list(r: Registry, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let (output, n, count, first, account) = (s.args[0], s.args[1], s.args[2], s.args[3], s.args[4])
+    if n <= CAPACITY { s.span(1, output, n * 8, true)? }
+    let _ = s.output(3)?
+    if n >= 1 && n <= CAPACITY && cafe.overlaps(output, n * 8, count, 4) { fail cafe.argument() }
+    if r.clients == 0 { return .Word(INACTIVE) }
+    if n > CAPACITY { return .Word(PARAMETER) }
+    if account != 0 && account != USER { return .Word(ACCOUNT) }
+    let skip = first
+    let written: u32 = 0
+    for job in r.jobs {
+        if job.key.account != account || written == n { continue }
+        if skip != 0 { skip -= 1; continue }
+        s.put_double(output + written * 8, job.key.id)
+        written += 1
+    }
+    s.put_word(count, written)
+    .Word(OK)
+}
+
+fn Registry.query(r: Registry, mut s: cafe.System, op: Op) -> cafe.Return fails { cafe.Failure } {
+    let (at, count) = (s.args[0], s.args[1])
+    TASK.check(s, 1, at, false)?
+    let output = op != .Registered && count != 0
+    if output {
+        let _ = s.output(2)?
+        if cafe.overlaps(at, TASK.size, count, 4) { fail cafe.argument() }
+    }
+    TASK.identity(s, at, [])?
+    let code = INACTIVE
+    let found: Option<Job> = .None
+    if r.clients != 0 {
+        match read_key(s) {
+            .Err(e) => code = e
+            .Ok(key) => {
+                code = MISSING
+                if r.find(key) is .Some(i) { found = .Some(r.jobs[i]) }
+            }
+        }
+    }
+    if found is .Some(job) { if output { s.put_word(count, job.count) } }
+    match op {
+        .Registered => .Word(if found.is_some() { 1 } else { 0 })
+        .Length => .Pair(0)
+        .HttpStatus => .Word(0)
+        .Turn => .Word(if found is .Some(job) { job.state } else { 0 })
+        _ => .Word(if found is .Some(job) { job.result } else { code })
+    }
+}
+
+fn Registry.register(mut r: Registry, mut s: cafe.System, key: Key, setting: Setting, now: u64, immediate: bool) -> u32 {
+    let plan = setting.plan(s)
+    if plan.code != 0 { return plan.code }
+    if r.find(key).is_some() { return DUPLICATE }
+    if r.jobs.len() >= CAPACITY.to_u64() { return FULL }
+    let i: u64 = 0
+    while i < r.jobs.len() && r.jobs[i].key.before(key) { i += 1 }
+    let _ = try r.jobs.insert(i, Job { key, report: setting.report, interval: plan.interval.to_u64() * TICKS, expires: after(now, plan.lifetime) })
+    if immediate { r.turn(i, 1) } else {
+        s.put_word(setting.at, key.account)
+        s.put_double(setting.at + 0x20, key.id)
+    }
+    OK
+}
+
+fn Registry.task(mut r: Registry, mut s: cafe.System, op: Op) -> cafe.Return fails { cafe.Failure } {
+    let (task, b, c, d) = (s.args[0], s.args[1], s.args[2], s.args[3])
+    let now = s.cycle / 20
+    TASK.check(s, 1, task, true)?
+    let setting: Option<Setting> = if op == .Register || op == .Immediate { .Some(r.setting(s, op == .Immediate)?) } else { .None }
+    TASK.identity(s, task, [])?
+    let waiting = op == .Wait || op == .TimedWait
+    let named: Result<Key, u32> = if r.clients == 0 { .Err(INACTIVE) } else { read_key(s) }
+    let key = match named { .Ok(k) => k, .Err(code) => return .Word(if waiting { 0 } else { code }) }
+    if setting is .Some(chosen) { return .Word(r.register(mut s, key, chosen, now, op == .Immediate)) }
+    let lifetime = cafe.pair(c, d)
+    if op == .Interval && b == 0 || op == .Lifetime && lifetime.to_i64() <= 0 { return .Word(PARAMETER) }
+    let i = r.find(key) ?? return .Word(if waiting { 0 } else { MISSING })
+    .Word(match op {
+        .Wait if b == 1 => return r.wait(i, now, s.thread, .None)
+        .TimedWait if c == 1 => return r.wait(i, now, s.thread, .Some(b))
+        .Wait | .TimedWait => 0
+        .Run => {
+            r.turn(i, 1)
+            r.jobs[i].result
+        }
+        .Start => {
+            if r.jobs[i].next.is_some() { return .Word(DUPLICATE) }
+            r.jobs[i].next = .Some(now + r.jobs[i].interval)
+            if b & 0xff != 0 { r.turn(i, 1) } else {
+                r.jobs[i].state = 4
+                r.jobs[i].result = PENDING
+            }
+            OK
+        }
+        .Stop => {
+            if r.jobs[i].next.is_none() { return .Word(DENIED) }
+            r.jobs[i].next = .None
+            r.jobs[i].state = 1
+            r.notify(i, false)
+            OK
+        }
+        .Unregister => {
+            r.end(i)
+            OK
+        }
+        .Interval => {
+            r.jobs[i].interval = b.to_u64() * TICKS
+            if r.jobs[i].next.is_some() { r.jobs[i].next = .Some(now + r.jobs[i].interval) }
+            OK
+        }
+        _ => {
+            r.jobs[i].expires = after(now, lifetime)
+            OK
+        }
+    })
+}
