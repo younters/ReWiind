@@ -32,6 +32,9 @@ def target(self, slot, form, mode=4, aa=0):
         self.formats, self.frames = [], []
         self.gx("CalcTVSize", 1, 0x1A, 2, OUT, OUT + 4), self.gx("SetTVBuffer", SCREEN, self.peek(OUT), 1, 0x1A, 2), self.gx("SetTVEnable", 1)
     original(self, slot, form, mode, aa)
+    # The renderer looks at invalidated memory again, but a hash cannot show the same bytes twice.
+    image = graphics.COLOUR + 0x20000 * slot
+    self.fill(image, 0x33 * slot + 0x11 * len(self.formats), 0x10000), self.gx("Invalidate", 0x40, image, 0x10000)
     at = SHOWN + 0x100 * slot
     self.surface(at, self.width, self.height, form, mode, graphics.COLOUR + 0x20000 * slot, aa=aa, usage=2)
     if aa:
