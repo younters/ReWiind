@@ -4,25 +4,9 @@ namespace cafe
 
 struct Library {
     name: str
+    basename: str
     object: Object
     dependencies: Vec<str>
-}
-
-struct Export { name: str, code: bool, address: u32 }
-struct Provider { name: str, exports: Vec<Export> = [], refs: u32 = 0 }
-
-fn Modules.find(modules: Modules, provider: str) -> Option<u64> {
-    for i in 0..modules.providers.len() {
-        if modules.providers[i].name == provider { return .Some(i) }
-    }
-    .None
-}
-
-fn Provider.symbol(provider: Provider, name: str, code: bool) -> Option<u32> {
-    for e in provider.exports {
-        if e.code == code && e.name == name { return .Some(e.address) }
-    }
-    .None
 }
 
 fn Object.dependencies(obj: Object) -> Vec<str> fails { Error } {
@@ -44,8 +28,28 @@ fn Object.dependencies(obj: Object) -> Vec<str> fails { Error } {
     deps
 }
 
+/// Whether the module calls anything outside the bare profile.
+fn Object.extended(obj: Object, slots: Catalogue) -> bool fails { Error } {
+    for rel in obj.sections {
+        if rel.kind != RELA || !obj.has(rel.link, SYMTAB) { continue }
+        let table = obj.sections[rel.link]
+        for i in 0..rel.size / 12 {
+            let info = word(rel.bytes, 12*i+4)
+            let index = (info >> 8).to_u64()
+            if info.to_u8() == 0 || index >= table.size / 16 { continue }
+            let section = half(table.bytes, index*16+14)
+            if !obj.has(section, IMPORTS) || !obj.sections[section].code() { continue }
+            let module = canonical(string_at(obj.sections[section].bytes, 8)?) ?? continue
+            if reserved(module) && slots.extended(module, string_at(obj.sections[table.link].bytes, word(table.bytes, index*16).to_u64())?) { return true }
+        }
+    }
+    false
+}
+
+/// Libraries that shadow a provider are read only if nothing selects the application profile.
 struct Requests {
     queue: Vec<str> = []
+    shadows: Vec<str> = []
     seen: Set<str>
     size: u64 = 0
 }
@@ -55,13 +59,15 @@ fn Requests.add(mut r: Requests, obj: Object) -> Vec<str> fails { Error } {
     if r.size > 1 << 30 { fail Error { reason: "title section limit" } }
     let deps = obj.dependencies()?
     for key in deps {
-        if r.seen.insert(key.clone()) { r.queue.push(key.clone()) }
+        if r.seen.insert(key.clone()) { if reserved(key) { r.shadows.push(key.clone()) } else { r.queue.push(key.clone()) } }
     }
     deps
 }
 
-fn Requests.next(mut r: Requests, files: [Item]) -> Option<Item> {
-    while (try r.queue.pop()).ok() is .Some(name) {
+fn Requests.next(mut r: Requests, files: [Item], application: bool) -> Option<Item> {
+    while true {
+        if r.queue.is_empty() && !application { r.queue = std.mem.take(mut r.shadows) }
+        let name = (try r.queue.pop()).ok() ?? return .None
         let wanted = "$name.rpl"
         for item in files {
             if !item.directory && std.text.eq_ignore_ascii_case(item.name, wanted) { return .Some(item.clone()) }
@@ -76,17 +82,26 @@ fn Program.add(mut p: Program, mut requests: Requests, item: Item, bytes: [u8]) 
     let object = Object.parse(bytes)?
     if !object.library { fail Error { reason: "expected an RPL library" } }
     let dependencies = requests.add(object)?
+    if object.extended(p.slots)? {
+        if !p.application && reserved(name) { fail Error { reason: "an extended reference requires a profile excluding $name" } }
+        p.application = true
+    }
     let i: u64 = 0
     while i < p.libraries.len() && p.libraries[i].name < name { i += 1 }
-    let lib = Library { name, object: move object, dependencies: move dependencies }
+    let lib = Library { name, basename: item.name.clone(), object: move object, dependencies: move dependencies }
     try { p.libraries.insert(i, move lib)? } catch { _ => fail Error { reason: "invalid library index" } }
+}
+
+fn Program.start(mut p: Program, mut requests: Requests) fails { Error } {
+    let _ = requests.add(p.object)?
+    if p.object.extended(p.slots)? { p.application = true }
 }
 
 fn Program.siblings(mut p: Program, files: [Item]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if p.object.library { return }
     let requests = Requests { seen: Set.new() }
-    let _ = requests.add(p.object)?
-    while requests.next(files) is .Some(item) {
+    p.start(mut requests)?
+    while requests.next(files, p.application) is .Some(item) {
         p.add(mut requests, item, loose(item.path, 512 << 20)?)?
     }
 }
@@ -164,42 +179,98 @@ fn Object.place(mut obj: Object, mut layout: Placement, handle: u32) fails { Err
     }
 }
 
-fn Program.link(mut p: Program, mut modules: Modules) -> Memory fails { Error } {
+/// Place, bind and relocate every module, then map the result.
+fn Program.link(mut p: Program, mut title: Title) -> Memory fails { Error } {
     if p.object.library { fail Error { reason: "an RPL requires an importing RPX" } }
     let layout = Placement {}
     p.object.place(mut layout, 1)?
-    for i in 0..p.libraries.len() {
-        let lib = p.libraries[i]
-        let name = lib.name.clone()
-        p.libraries[i].object.place(mut layout, i.to_u32()+2)?
-        modules.providers.push(Provider { name })
-    }
-    let empty = Modules {}
-    p.object.relocate(empty, true)?
-    let main = Provider { name: "" }
+    let main = Module { handle: 1, name: "", basename: p.name.clone(), entry: p.object.entry }
+    let empty = Title { slots: Catalogue {} }
+    p.object.relocate(mut empty, true)?
     p.object.preinit = p.object.exports(mut main)?
+    title.modules.push(move main)
     for i in 0..p.libraries.len() {
-        p.libraries[i].object.relocate(empty, true)?
-        let _ = p.libraries[i].object.exports(mut modules.providers[i])?
+        p.libraries[i].object.place(mut layout, i.to_u32()+2)?
+        p.libraries[i].object.relocate(mut empty, true)?
+        let entry = p.libraries[i].object.entry
+        let module = Module {
+            handle: i.to_u32()+2, name: p.libraries[i].name.clone(), basename: p.libraries[i].basename.clone()
+            entry: if entry == 0 { 0 } else { p.libraries[i].object.address(entry) }
+        }
+        let _ = p.libraries[i].object.exports(mut module)?
+        title.modules.push(move module)
     }
-    p.traps(mut modules)?
+    p.traps(mut title)?
+    p.object.relocate(mut title, false)?
+    for lib in mut p.libraries { lib.object.relocate(mut title, false)? }
+    p.route(mut title)?
     let memory = Memory.new()
-    p.object.install(mut memory, mut modules)?
-    for lib in mut p.libraries { lib.object.install(mut memory, mut modules)? }
+    p.object.install(mut memory, mut title)?
+    for lib in mut p.libraries { lib.object.install(mut memory, mut title)? }
+    for slot in title.relays.keys_view() { memory.map(slot, [0, 0, 0, 0], .Execute)? }
+    memory.finish_link(p.application)?
     memory
+}
+
+/// Send branches that cannot reach their target through four-byte slots in the gaps between
+/// code sections. A slot is shared by every branch that reaches it.
+fn Program.route(mut p: Program, mut title: Title) fails { Error } {
+    let far: Vec<(u32, u32, u64)> = []
+    let spans: Vec<(u32, u32)> = []
+    for i in 0..p.libraries.len() + 1 {
+        let obj = if i == 0 { p.object } else { p.libraries[i-1].object }
+        for f in obj.far { far.push((f.0, f.1, i)) }
+        for s in obj.sections { if s.allocated() && s.payload() && s.size != 0 && s.base < 0x10000000 { spans.push((obj.address(s.base), obj.address(s.base) + s.size.to_u32())) } }
+    }
+    if far.is_empty() { return }
+    spans.sort()
+    far.sort()
+    let holes: Vec<(u32, u32)> = []
+    let next: u32 = 0x02000000
+    for (start, end) in spans {
+        if next < start & ~3 { holes.push((next, start & ~3)) }
+        next = std.num.max(next, (end + 3) & ~3)
+    }
+    if next < 0x10000000 { holes.push((next, 0x10000000)) }
+    let slots: Vec<(u32, u32)> = []
+    for (from, target, owner) in far {
+        let min = std.num.max(std.u32.saturating_sub(from, 0x02000000), 0x02000000)
+        let max = std.num.min(from + 0x01fffffc, 0x0ffffffc)
+        let slot: Option<u32> = .None
+        for (known, at) in slots { if known == target && at >= min && at <= max && at <= (slot ?? at) { slot = .Some(at) } }
+        if slot.is_none() {
+            let i = holes.find_index({ h => h.1 > min }) ?? fail Error { reason: "no reachable branch relay" }
+            let (start, end) = holes[i]
+            let at = std.num.max(start, min)
+            if at > max { fail Error { reason: "no reachable branch relay" } }
+            let _ = try holes.remove(i)
+            if at + 4 < end { let _ = try holes.insert(i, (at + 4, end)) }
+            if start < at { let _ = try holes.insert(i, (start, at)) }
+            slots.push((target, at))
+            title.relays.insert(at, target)
+            slot = .Some(at)
+        }
+        let delta = (slot ?? 0).wrapping_sub(from) & 0x03ff_fffc
+        if owner == 0 { p.object.redirect(from, delta) } else { p.libraries[owner-1].object.redirect(from, delta) }
+    }
+}
+
+fn Object.redirect(mut obj: Object, from: u32, delta: u32) {
+    let shift = obj.shift[0]
+    for s in mut obj.sections {
+        if s.allocated() && s.code() && s.kind == PROGBITS && s.holds(from.wrapping_sub(shift)) {
+            let at = (from.wrapping_sub(shift) - s.base).to_u64()
+            let branch = word(s.bytes, at) | delta
+            store_be(mut s.bytes, at, 4, branch.to_u64())
+        }
+    }
 }
 
 /// Missing functions have stable, readable trap slots. They fault only when
 /// called. Missing data cannot be represented by a callable slot.
 const TRAP_BASE: u32 = 0x01200000
 
-fn Modules.binding(modules: Modules, provider: str, name: str, code: bool) -> Option<u32> {
-    if provider == "coreinit" { return if code { service_address(name) } else { data_address(name) } }
-    if modules.find(provider) is .Some(i) { return modules.providers[i].symbol(name, code) }
-    .None
-}
-
-fn Object.traps(obj: Object, modules: Modules, mut missing: Set<str>, mut keys: Vec<str>) fails { Error } {
+fn Object.traps(obj: Object, title: Title, mut missing: Set<str>, mut keys: Vec<str>) fails { Error } {
     let visited: Set<u64> = Set.new()
     for rel in obj.sections {
         if rel.kind != RELA || !obj.has(rel.link, SYMTAB) { continue }
@@ -214,7 +285,7 @@ fn Object.traps(obj: Object, modules: Modules, mut missing: Set<str>, mut keys: 
             let provider = canonical(string_at(obj.sections[section].bytes, 8)?) ?? fail Error { reason: "invalid provider" }
             let name = string_at(obj.sections[table.link].bytes, word(table.bytes, pos).to_u64())?
             if name.is_empty() || name.len() > 4095 { fail Error { reason: "invalid import name" } }
-            if modules.binding(provider, name, true).is_some() { continue }
+            if title.binding(provider, name, true).is_some() { continue }
             let key = "$provider\0$name"
             if missing.insert(key.clone()) { keys.push(key) }
             if keys.len() > 262144 { fail Error { reason: "import limit" } }
@@ -222,11 +293,15 @@ fn Object.traps(obj: Object, modules: Modules, mut missing: Set<str>, mut keys: 
     }
 }
 
-fn Program.traps(p: Program, mut modules: Modules) fails { Error } {
+fn Program.traps(p: Program, mut title: Title) fails { Error } {
     let missing: Set<str> = Set.new()
     let keys: Vec<str> = []
-    p.object.traps(modules, mut missing, mut keys)?
-    for lib in p.libraries { lib.object.traps(modules, mut missing, mut keys)? }
+    p.object.traps(title, mut missing, mut keys)?
+    for lib in p.libraries { lib.object.traps(title, mut missing, mut keys)? }
     keys.sort()
-    for i in 0..keys.len() { let _ = modules.traps.insert(keys[i].clone(), TRAP_BASE + i.to_u32()*4) }
+    for i in 0..keys.len() { 
+        title.traps.insert(keys[i].clone(), TRAP_BASE + i.to_u32()*4)
+        let split = try { keys[i].find("\0")? } catch { _ => 0 }
+        title.missing.push((keys[i][..split].clone(), keys[i][split+1..].clone()))
+    }
 }

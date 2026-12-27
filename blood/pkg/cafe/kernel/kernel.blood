@@ -1,0 +1,467 @@
+/// Ordered guest threads, service waits and event dispatch.
+/// Only the process loop advances cycles or exchanges saved registers.
+namespace cafe.kernel
+
+const INACTIVE: u8 = 0
+const READY: u8 = 1
+const RUNNING: u8 = 2
+const WAITING: u8 = 4
+const FINISHED: u8 = 8
+const DEFAULTS: [u32; 3] = [0x0141_1000, cafe.THREAD, 0x0141_1800]
+const RECORD: u32 = 0x6a0
+const QUANTUM: u32 = 1024
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+/// Registers for a worker's first dispatch.
+@derive(Copy)
+pub struct Start { pub pc: u32, pub sp: u32, pub r2: u32, pub r3: u32, pub r4: u32, pub r13: u32 }
+
+/// A zero-cost decision for the process loop.
+pub enum Schedule {
+    Run { thread: u32, core: u32, until: u64, start: Option<Start>, resume: bool, result: Option<u32> }
+    Idle { until: u64 }
+    Fault { thread: u32, detail: cafe.Fields }
+    Host(str)
+    Exit(i32)
+}
+
+enum Completion { Ready(Option<u32>), Callback(cafe.Callback) }
+
+/// Where a notification interrupted its thread. Independent notifications of a later
+/// boundary can still run above it.
+@derive(Copy)
+struct Boundary { entered: u64, order: u64 }
+
+struct Task {
+    at: u32
+    id: u32
+    state: u8
+    suspension: u32
+    attributes: u8
+    core: u32
+    priority: u32
+    top: u32
+    bottom: u32
+    record_live: bool = true
+    stack_live: bool = true
+    /// Default stacks predate every application allocation.
+    created: Option<u64> = .None
+    entry: u32
+    start: Option<Start> = .None
+    quantum: u32 = QUANTUM
+    tls: u32 = 0
+    exit: u32 = 0
+    interrupts: bool = true
+    unmasked: u64 = 0
+    notifications: Vec<Boundary> = []
+    in_exception: bool = false
+    context_depth: u64 = 0
+    snapshots: Vec<Vec<u8>> = []
+    order: u64 = 0
+    completion: Vec<(u64, Completion)> = []
+}
+
+fn Task.registered(t: Task) -> bool { t.record_live && (t.state != INACTIVE || t.stack_live) }
+fn Task.detached(t: Task) -> bool { t.attributes & 8 != 0 }
+fn Task.active(t: Task) -> bool { t.entry != 0 && (t.state == READY || t.state == RUNNING || t.state == WAITING) }
+fn Task.ready(t: Task) -> bool { t.active() && t.suspension == 0 && t.state != WAITING }
+fn Task.depth(t: Task) -> u64 { t.notifications.len() }
+
+fn Task.eligible_core(t: Task) -> u32 {
+    if t.attributes >> t.core.to_u8() & 1 != 0 { return t.core }
+    if t.attributes & 1 != 0 { 0 } else if t.attributes & 2 != 0 { 1 } else if t.attributes & 4 != 0 { 2 } else { 8 }
+}
+
+/// The completion recorded for the current notification depth.
+fn Task.completed(t: Task) -> Option<u64> {
+    let depth = t.depth()
+    for i in 0..t.completion.len() { if t.completion[i].0 == depth { return .Some(i) } }
+    .None
+}
+
+fn Task.publish(t: Task, mut m: cafe.Memory) {
+    if !t.record_live { return }
+    let at = t.at
+    let _ = m.set_word(at + 0x320, 0x7448_7244)
+    let _ = m.set_word(at + 0x324, t.state.to_u32() << 24 | t.attributes.to_u32() << 16 | t.id)
+    let _ = m.set_word(at + 0x328, t.suspension)
+    let _ = m.set_word(at + 0x32c, t.priority)
+    let _ = m.set_word(at + 0x330, t.priority)
+    let _ = m.set_word(at + 0x334, t.exit)
+    let _ = m.set_word(at + 0x394, t.top)
+    let _ = m.set_word(at + 0x398, t.bottom)
+    let _ = m.set_word(at + 0x39c, t.entry)
+    let _ = m.set_word(at + 0x370, at)
+    let _ = m.set_word(at + 0x5ec, at)
+    let _ = m.set_word(at + 0x5bc, 2)
+    let _ = m.set_word(at + 0x5f8, 0)
+    let _ = m.set_word(at + 0x5fc, t.quantum)
+}
+
+enum Kind {
+    Sleep
+    Event { timed: bool }
+    Rendezvous { at: u32, mask: u32 }
+    RuntimeLock(u32)
+    Mutex { at: u32, fast: bool, depth: u32 }
+    Condition { lock: u32, depth: u32 }
+    Semaphore
+    Spin(u32)
+    Send { data: [u32; 4], front: bool }
+    Receive(u32)
+    Device(cafe.Poll)
+    AfterWait(cafe.Finish)
+    Join { target: u32, output: u32 }
+}
+
+struct Wait {
+    thread: u32
+    /// The notification depth that waits.
+    depth: u64
+    pc: u32
+    cycle: u64
+    caller: Option<u32>
+    module: str
+    symbol: str
+    kind: Kind
+    deadline: Option<u64>
+    queue: Option<u32>
+}
+
+fn Wait.fault(w: Wait, move detail: cafe.Fields) -> Schedule {
+    detail.put("pc", cafe.address(w.pc))
+    detail.put("cycle", cafe.number(w.cycle))
+    detail.put("module", cafe.text(w.module))
+    detail.put("symbol", cafe.text(w.symbol))
+    detail.put("service_address", cafe.address(w.pc))
+    detail.put("caller_pc", cafe.optional(w.caller))
+    .Fault { thread: w.thread, detail }
+}
+
+enum Notice { Timer(u32), Service(cafe.Return) }
+
+@derive(Copy)
+struct Alarm { at: u32, next: i64, period: i64, owner: u32, order: u64, callback: u32 }
+
+@derive(Copy)
+struct Held { at: u32, owner: u32, fast: bool }
+
+@derive(Copy)
+struct Handler { owner: u32, core: u32, kind: u32, target: u32 }
+
+/// Ready peers at the time a thread offered its turn. Other cores can change priorities or
+/// affinity before this core next dispatches.
+struct Offer { caller: u32, core: u32, peers: Vec<u32> }
+
+pub struct State {
+    /// In address order.
+    tasks: Vec<Task> = []
+    /// First thread created on each live allocation.
+    backing: Map<u64, u64> = Map.new()
+    current: u32 = cafe.THREAD
+    /// Arrival order at the current queue.
+    waits: Vec<Wait> = []
+    order: u64 = 0
+    turn: u64 = 0
+    rotate: bool = false
+    offers: Vec<Offer> = []
+    exit: Option<i32> = .None
+    failure: Option<Schedule> = .None
+    handlers: Vec<Handler> = []
+    notice: Option<(u32, Notice)> = .None
+    /// In address order.
+    alarms: Vec<Alarm> = []
+    /// Alarms whose callback is running, and its thread.
+    active_alarms: Vec<(u32, u32)> = []
+    mutexes: Vec<Held> = []
+    spins: Vec<Held> = []
+    block_on_exit: bool = false
+    worker_returns: u64 = 0
+    stop_cycle: u64 = 0
+}
+
+pub fn State.new(mut m: cafe.Memory, entry: u32) -> State fails { cafe.Error } {
+    let k = State {}
+    for core in 0..3u32 {
+        let at = DEFAULTS[core.to_u64()]
+        let main = core == 1
+        let bottom: u32 = match core { 0 => 0x0160_0000, 1 => 0x4f00_0000, _ => 0x0164_0000 }
+        if !main {
+            m.map_zero(bottom, 0x40000)?
+            m.map_zero(at, RECORD.to_u64())?
+        }
+        let task = Task {
+            at, id: match core { 0 => 2, 1 => 1, _ => 3 }, state: if main { RUNNING } else { READY }
+            suspension: if main { 0 } else { 1 }, attributes: 1u8 << core.to_u8(), core, priority: 16
+            top: bottom + (if main { 0x0100_0000 } else { 0x40000 }), bottom, entry: if main { entry } else { 0 }
+        }
+        task.publish(mut m)
+        k.add(move task)
+    }
+    k
+}
+
+fn State.add(mut k: State, move task: Task) {
+    let i: u64 = 0
+    while i < k.tasks.len() && k.tasks[i].at < task.at { i += 1 }
+    let _ = try k.tasks.insert(i, move task)
+}
+
+fn State.find(k: State, at: u32) -> Option<u64> {
+    for i in 0..k.tasks.len() { if k.tasks[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// The index of a thread known to exist.
+fn State.slot(k: State, at: u32) -> u64 { k.find(at) ?? k.tasks.len() }
+fn State.active_slot(k: State) -> u64 { k.slot(k.current) }
+
+/// Take a wait out of the queue. An index past the end gives an empty sleep.
+fn State.take(mut k: State, i: u64) -> Wait {
+    match move (try k.waits.remove(i)) {
+        .Ok(wait) => wait
+        .Err(_) => Wait { thread: 0, depth: 0, pc: 0, cycle: 0, caller: .None, module: "", symbol: "", kind: .Sleep, deadline: .None, queue: .None }
+    }
+}
+
+pub fn State.report(k: State) -> std.json.Value {
+    let runnable: u64 = 0
+    let suspended: u64 = 0
+    let waiting: u64 = 0
+    for t in k.tasks {
+        if t.state == INACTIVE || t.state == FINISHED || t.id < 4 && t.entry == 0 { continue }
+        if t.ready() { runnable += 1 } else if t.entry == 0 || t.suspension != 0 { suspended += 1 } else { waiting += 1 }
+    }
+    // A thread can have several waits at different callback depths. No device clock is a thread timeout.
+    let timed: u64 = 0
+    for w in k.waits {
+        if w.kind is .Device(_) { continue }
+        if (w.deadline ?? 0) > k.stop_cycle { timed += 1 }
+    }
+    cafe.Fields { items: [
+        ("block_on_exit", cafe.flag(k.block_on_exit)), ("runnable", cafe.number(runnable)), ("suspended", cafe.number(suspended)),
+        ("waiting", cafe.number(waiting)), ("timed_waits", cafe.number(timed)), ("worker_returns", cafe.number(k.worker_returns))
+    ] }.build()
+}
+
+fn State.runnable(k: State, core: u32) -> Option<u32> {
+    let best: Option<u64> = .None
+    for i in 0..k.tasks.len() {
+        let t = k.tasks[i]
+        if !t.ready() || t.eligible_core() != core || k.deferred(t.at, core) { continue }
+        if best is .Some(j) {
+            let b = k.tasks[j]
+            if (t.priority, t.order, t.id) >= (b.priority, b.order, b.id) { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(i) { .Some(k.tasks[i].at) } else { .None }
+}
+
+/// The best priority among eligible waits, first come first served.
+fn State.first_waiter(k: State, eligible: (Wait) -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let priority: u32 = 0
+    for i in 0..k.waits.len() {
+        if !eligible(k.waits[i]) { continue }
+        let p = k.tasks[k.slot(k.waits[i].thread)].priority
+        if best.is_none() || p < priority { best = .Some(i); priority = p }
+    }
+    best
+}
+
+/// Publish a queue's links. Only a thread's topmost context owns them; an interrupted wait
+/// keeps its place in `waits`.
+fn State.queue(k: State, mut m: cafe.Memory, queue: u32) {
+    let visible: Vec<(u32, u32)> = []
+    for w in k.waits {
+        if w.queue != .Some(queue) { continue }
+        let t = k.tasks[k.slot(w.thread)]
+        if t.depth() != w.depth { continue }
+        let at = visible.len()
+        while at > 0 && visible[at - 1].0 > t.priority { at -= 1 }
+        let _ = try visible.insert(at, (t.priority, w.thread))
+    }
+    let last: u32 = 0
+    let first: u32 = 0
+    for (_, thread) in visible {
+        if first == 0 { first = thread }
+        if last != 0 { let _ = m.set_word(last + 0x360, thread) }
+        let _ = m.set_word(thread + 0x35c, queue)
+        let _ = m.set_word(thread + 0x360, 0)
+        let _ = m.set_word(thread + 0x364, last)
+        last = thread
+    }
+    let _ = m.set_word(queue, first)
+    let _ = m.set_word(queue + 4, last)
+}
+
+fn State.wake(mut k: State, mut m: cafe.Memory, move wait: Wait, result: Option<u32>) { k.complete_wait(mut m, move wait, .Ready(result)) }
+
+fn State.complete_wait(mut k: State, mut m: cafe.Memory, move wait: Wait, move completion: Completion) {
+    let i = k.slot(wait.thread)
+    let visible = k.tasks[i].depth() == wait.depth
+    if visible { if wait.queue is .Some(queue) {
+        let _ = m.fill(wait.thread + 0x35c, 12, 0)
+        k.queue(mut m, queue)
+    } }
+    k.tasks[i].completion.push((wait.depth, move completion))
+    if !visible { return }
+    k.order += 1
+    k.tasks[i].state = READY
+    k.tasks[i].order = k.order
+    k.tasks[i].publish(mut m)
+}
+
+fn State.deadlines(mut k: State, mut m: cafe.Memory, cycle: u64) -> u64 {
+    let next = NEVER
+    let i: u64 = 0
+    while i < k.waits.len() {
+        if k.waits[i].deadline is .Some(deadline) {
+            if deadline <= cycle {
+                let wait = k.take(i)
+                let result: Option<u32> = if wait.kind is .Event { timed: true } { .Some(0) } else { .None }
+                k.wake(mut m, move wait, result)
+                continue
+            }
+            next = std.num.min(next, deadline)
+        }
+        i += 1
+    }
+    next
+}
+
+fn State.select(mut k: State, mut m: cafe.Memory, cycle: u64, clock: Option<u64>, waking: Option<u64>) -> Schedule {
+    if std.mem.replace(mut k.failure, .None) is .Some(stop) { return stop }
+    if k.exit is .Some(status) { return .Exit(status) }
+    let deadline = std.num.min(k.deadlines(mut m, cycle), clock ?? NEVER)
+    k.update_offers(cycle)
+    let forced: Option<u32> = if k.notice is .Some(n) { .Some(n.0) } else { .None }
+    let at = k.active_slot()
+    let core = k.tasks[at].core
+    let turn_end = std.u64.saturating_add(k.turn, k.tasks[at].quantum.to_u64() * 20)
+    let preempt = if k.runnable(core) is .Some(other) { k.tasks[k.slot(other)].priority < k.tasks[at].priority } else { false }
+    if (forced ?? k.current) != k.current || k.rotate || !k.tasks[at].ready() || k.tasks[at].eligible_core() != core || cycle >= turn_end || preempt {
+        k.rotate = false
+        if k.tasks[at].state == RUNNING {
+            k.order += 1
+            k.tasks[at].order = k.order
+            k.tasks[at].state = READY
+            k.tasks[at].publish(mut m)
+        }
+        let selected = forced
+        let first: u32 = if preempt { 0 } else { 1 }
+        for i in first..first + 3 { if selected.is_none() { selected = k.runnable((core + i) % 3) } }
+        let .Some(thread) = selected else {
+            if waking.is_some() || k.waits.any({ w => w.deadline.is_some() }) { return .Idle { until: deadline } }
+            // Reacquiring a condition's mutex moves a waiter to a new queue without changing
+            // the cycle of its original call.
+            let oldest: Option<u64> = .None
+            for i in 0..k.waits.len() {
+                if k.waits[i].kind is .AfterWait(_) { continue }
+                if oldest is .Some(j) { if k.waits[j].cycle <= k.waits[i].cycle { continue } }
+                oldest = .Some(i)
+            }
+            if oldest is .Some(i) { return k.waits[i].fault(cafe.detail("thread_wait")) }
+            return .Fault { thread: k.current, detail: cafe.detail("thread_wait") }
+        }
+        k.turn = cycle
+        k.current = thread
+        at = k.slot(thread)
+    }
+    // An offered thread gets a step, not a priority boost for its entire quantum.
+    if !k.offers.is_empty() && k.offered(k.current, k.tasks[at].eligible_core()) {
+        deadline = std.num.min(deadline, std.u64.saturating_add(cycle, 1))
+    }
+    k.tasks[at].core = k.tasks[at].eligible_core()
+    if k.tasks[at].state != RUNNING {
+        k.tasks[at].state = RUNNING
+        k.tasks[at].publish(mut m)
+    }
+    let start = k.tasks[at].start
+    k.tasks[at].start = .None
+    if start is .Some(s) {
+        if !m.fill(s.sp, 64, 0) { return .Fault { thread: k.current, detail: cafe.memory_fault("service_memory", s.sp, 64, "write") } }
+    }
+    // A matured service may still have to call the guest. Its registers stay until `interrupt`,
+    // even if a budget stops exactly at the wake boundary.
+    let resume = false
+    let result: Option<u32> = .None
+    if k.tasks[at].completed() is .Some(i) {
+        if k.tasks[at].completion[i].1 is .Ready(value) { resume = true; result = value }
+        if resume { let _ = try k.tasks[at].completion.remove(i) }
+    }
+    let end = std.u64.saturating_add(k.turn, k.tasks[at].quantum.to_u64() * 20)
+    .Run { thread: k.current, core: k.tasks[at].core, until: std.num.min(deadline, end), start, resume, result }
+}
+
+/// Queue the calling thread.
+fn State.block(mut k: State, mut s: cafe.System, symbol: str, move kind: Kind, deadline: Option<u64>, queue: Option<u32>) -> cafe.Return {
+    let i = k.active_slot()
+    k.rotate = true
+    k.tasks[i].state = WAITING
+    k.tasks[i].publish(mut s.memory)
+    k.waits.push(Wait {
+        thread: k.current, depth: k.tasks[i].depth(), pc: s.pc, cycle: s.cycle, caller: s.caller, module: s.module.clone()
+        symbol: symbol.clone(), kind, deadline, queue
+    })
+    if queue is .Some(at) { k.queue(mut s.memory, at) }
+    .Wait
+}
+
+pub fn State.affinity(k: State) -> u8 { k.tasks[k.active_slot()].attributes & 7 }
+pub fn State.known(k: State, thread: u32) -> bool { if k.find(thread) is .Some(i) { k.tasks[i].registered() } else { false } }
+pub fn State.identity(k: State) -> (u32, u32) { (k.current, k.tasks[k.active_slot()].core) }
+pub fn State.tls(k: State) -> u32 { k.tasks[k.active_slot()].tls }
+/// An exited worker's saved registers can be dropped.
+pub fn State.terminated(k: State, thread: u32) -> bool {
+    if k.find(thread) is .Some(i) { k.tasks[i].state == INACTIVE || k.tasks[i].state == FINISHED } else { false }
+}
+
+// Offers
+
+fn State.offer_turn(mut k: State) {
+    let core = k.tasks[k.active_slot()].core
+    if k.deferred(k.current, core) { return }
+    let peers = [t.at for t in k.tasks if t.at != k.current && t.ready() && t.eligible_core() == core]
+    if !peers.is_empty() { k.offers.push(Offer { caller: k.current, core, peers }) }
+}
+
+fn State.deferred(k: State, thread: u32, core: u32) -> bool {
+    for o in k.offers { if o.caller == thread && o.core == core { return true } }
+    false
+}
+
+fn State.offered(k: State, thread: u32, core: u32) -> bool {
+    for o in k.offers { if o.core == core && o.peers.contains(thread) { return true } }
+    false
+}
+
+/// A new execution can reuse both the address and the number of an old one.
+fn State.forget_offers(mut k: State, thread: u32) {
+    let kept: Vec<Offer> = []
+    for o in k.offers {
+        let peers = [p for p in o.peers if p != thread]
+        if o.caller != thread && !peers.is_empty() { kept.push(Offer { caller: o.caller, core: o.core, peers }) }
+    }
+    k.offers = move kept
+}
+
+/// A zero-cost switch or a budget stop does not use up an offer. A charged service that
+/// blocks or exits does.
+fn State.update_offers(mut k: State, cycle: u64) {
+    if k.offers.is_empty() { return }
+    let core = k.tasks[k.active_slot()].core
+    let used = cycle > k.turn
+    let kept: Vec<Offer> = []
+    for o in k.offers {
+        if used && o.core == core && o.peers.contains(k.current) { continue }
+        let peers: Vec<u32> = []
+        for p in o.peers {
+            if k.find(p) is .Some(i) { if k.tasks[i].ready() && k.tasks[i].eligible_core() == o.core { peers.push(p) } }
+        }
+        let live = if k.find(o.caller) is .Some(i) { k.tasks[i].active() } else { false }
+        if live && !peers.is_empty() { kept.push(Offer { caller: o.caller, core: o.core, peers }) }
+    }
+    k.offers = move kept
+}

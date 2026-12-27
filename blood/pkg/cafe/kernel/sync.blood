@@ -1,0 +1,275 @@
+/// Mutexes, conditions, semaphores and spin locks. State stays in guest words, serialized at
+/// charged calls. Live acquisitions are also remembered for thread exit and to tell static
+/// locks from erased, owned records.
+namespace cafe.kernel
+
+const MUTEX: u32 = 0x6d55_7458
+const FAST: u32 = 0x664d_7458
+const COND: u32 = 0x634e_6456
+const SEMAPHORE: u32 = 0x7350_6852
+
+fn atomic(mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let target = s.args[0]
+    let write = symbol != "OSGetAtomic64"
+    if target & 7 != 0 { fail cafe.unreadable(1, target, 8, write) }
+    s.span(1, target, 8, write)?
+    let previous = s.double(target)
+    let value = cafe.pair(s.args[2], s.args[3])
+    match symbol {
+        "OSCompareAndSwapAtomicEx64" => {
+            let output = s.args[6]
+            if output & 7 != 0 { fail cafe.unreadable(7, output, 8, true) }
+            s.span(7, output, 8, true)?
+            if output == target { fail cafe.argument() }
+            if previous == value { s.put_double(target, cafe.pair(s.args[4], s.args[5])) }
+            s.put_double(output, previous)
+            .Word(if previous == value { 1 } else { 0 })
+        }
+        "OSAddAtomic64" => {
+            let sum = previous.wrapping_add(value)
+            s.put_double(target, sum)
+            .Pair(sum)
+        }
+        "OSSetAtomic64" => { s.put_double(target, value); .Pair(previous) }
+        _ => .Pair(previous)
+    }
+}
+
+fn State.retire_locks(mut k: State, base: u32, size: u32) {
+    k.mutexes.retain({ h => !cafe.overlaps(h.at, 0x2c, base, size) })
+    k.spins.retain({ h => !cafe.overlaps(h.at, 16, base, size) })
+}
+
+fn State.held(k: State, at: u32) -> bool { k.mutexes.any({ h => h.at == at }) }
+
+pub fn State.acquired_mutex(mut k: State, at: u32, owner: u32, fast: bool) { hold(mut k.mutexes, Held { at, owner, fast }) }
+
+fn hold(mut held: Vec<Held>, lock: Held) {
+    held.retain({ h => h.at != lock.at })
+    held.push(lock)
+}
+
+/// An exiting thread gives up everything it holds, in address order.
+pub fn State.release_owned(mut k: State, mut s: cafe.System, owner: u32) {
+    let spins = [h.at for h in k.spins if h.owner == owner]
+    spins.sort()
+    for at in spins {
+        k.spins.retain({ h => h.at != at })
+        if s.memory.check(at, 16, true) && s.word(at) == owner {
+            s.put_word(at + 8, 0)
+            k.release_spin(mut s.memory, at)
+        }
+    }
+    let released = cafe.runtime.release_private_locks(mut s, owner)
+    let locks = [h for h in k.mutexes if h.owner == owner]
+    locks.sort_by_key({ h => h.at })
+    for h in locks {
+        let at = h.at
+        k.mutexes.retain({ other => other.at != at })
+        if !s.memory.check(at, 0x2c, true) || s.word(at) != (if h.fast { FAST } else { MUTEX }) { continue }
+        if (s.word(at + 0x1c) & (if h.fast { 0xffff_fffeu32 } else { 0xffff_ffffu32 })) != owner { continue }
+        s.put_word(at + 0x1c, 0)
+        s.put_word(at + 0x20, 0)
+        released.push(at)
+    }
+    for at in released {
+        if (try k.release_lock(mut s, at)) is .Err(.Fault { detail }) {
+            k.failure = .Some(.Fault { thread: owner, detail: detail.clone() })
+            return
+        }
+    }
+}
+
+/// Owner and depth of a valid mutex record.
+fn State.ownership(k: State, s: cafe.System, index: u32, at: u32, fast: bool) -> (u32, u32) fails { cafe.Failure } {
+    s.aligned(index, at, 0x2c, true)?
+    let owner = s.word(at + 0x1c)
+    if fast { owner = owner & ~1 }
+    let depth = s.word(at + 0x20)
+    if s.word(at) != (if fast { FAST } else { MUTEX }) { fail cafe.violated("tag", []) }
+    if owner != 0 && k.find(owner).is_none() { fail cafe.violated("owner", []) }
+    if (owner == 0) != (depth == 0) || depth > 0x7fff_ffff { fail cafe.violated("recursion", []) }
+    (owner, depth)
+}
+
+fn Wait.wants(w: Wait, lock: u32) -> bool {
+    match w.kind { .RuntimeLock(at) => at == lock, .Mutex { at, .. } => at == lock, _ => false }
+}
+
+/// Library locks share ownership and arrival order with the ordinary mutex interface.
+pub fn State.release_lock(mut k: State, mut s: cafe.System, lock: u32) fails { cafe.Failure } {
+    k.mutexes.retain({ h => h.at != lock })
+    let i = k.first_waiter({ w => w.wants(lock) }) ?? return
+    let wait = k.take(i)
+    if wait.kind is .Mutex { fast, depth, .. } {
+        let queued = fast && k.waits.any({ w => w.wants(lock) })
+        k.acquired_mutex(lock, wait.thread, fast)
+        s.put_word(lock + 0x1c, wait.thread | (if queued { 1 } else { 0 }))
+        s.put_word(lock + 0x20, depth)
+    } else {
+        cafe.runtime.grant_lock(mut s, lock, wait.thread)?
+        if lock > 101 { k.acquired_mutex(lock, wait.thread, false) }
+    }
+    k.wake(mut s.memory, move wait, .None)
+}
+
+fn State.queued(k: State, queue: u32) -> bool { k.waits.any({ w => w.queue == .Some(queue) }) }
+
+fn State.mutex(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let fast = symbol.starts_with("OSFastMutex_")
+    if symbol == "OSInitMutex" || symbol == "OSFastMutex_Init" {
+        s.aligned(1, at, 0x2c, true)?
+        if fast && s.args[1] != 0 { let _ = s.string(2, 256)? }
+        // Initialization may replace a stale owner word, but not a live lock or a guest count.
+        let tagged = s.word(at) == MUTEX || s.word(at) == FAST
+        if k.held(at) || tagged && s.word(at + 0x20) != 0 || k.queued(at + 12) ||
+            k.waits.any({ w => w.kind is .Condition { lock, .. } && lock == at }) { fail cafe.violated("busy", []) }
+        s.fill(at, 0x2c, 0)
+        s.put_word(at, if fast { FAST } else { MUTEX })
+        if fast { s.put_word(at + 4, s.args[1]) } else { s.put_word(at + 0x14, at) }
+        return .Void
+    }
+    if symbol == "OSFastMutex_Lock" || symbol == "OSFastMutex_TryLock" {
+        // An all-zero record is an unowned static lock.
+        s.aligned(1, at, 0x2c, true)?
+        if s.word(at) == 0 {
+            if k.held(at) || k.queued(at + 12) { fail cafe.violated("busy", []) }
+            for i in 1..11u32 { if s.word(at + i * 4) != 0 { fail cafe.violated("tag", []) } }
+            s.put_word(at, FAST)
+        }
+    }
+    let (owner, depth) = k.ownership(s, 1, at, fast)?
+    if symbol == "OSUnlockMutex" || symbol == "OSFastMutex_Unlock" {
+        if owner != k.current { fail cafe.violated("owner", []) }
+        s.put_word(at + 0x20, depth - 1)
+        if depth == 1 {
+            s.put_word(at + 0x1c, 0)
+            s.effects.push(.WakeLock(at))
+        }
+        return .Void
+    }
+    let attempt = symbol == "OSTryLockMutex" || symbol == "OSFastMutex_TryLock"
+    if owner != 0 && owner != k.current {
+        if attempt { return .Word(0) }
+        if fast { s.put_word(at + 0x1c, owner | 1) }
+        return k.block(mut s, symbol, .Mutex { at, fast, depth: 1 }, .None, .Some(at + 12))
+    }
+    if depth == 0x7fff_ffff { fail cafe.violated("recursion", []) }
+    let contended = fast && k.queued(at + 12)
+    s.put_word(at + 0x1c, k.current | (if contended { 1 } else { 0 }))
+    s.put_word(at + 0x20, depth + 1)
+    k.acquired_mutex(at, k.current, fast)
+    if attempt { .Word(1) } else { .Void }
+}
+
+fn State.condition(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let lock = s.args[1]
+    s.aligned(1, at, 0x1c, true)?
+    let queue = at + 12
+    if symbol == "OSInitCond" {
+        if k.queued(queue) { fail cafe.argument() }
+        s.fill(at, 0x1c, 0)
+        s.put_word(at, COND)
+        s.put_word(at + 0x14, at)
+        return .Void
+    }
+    if s.word(at) != COND { fail cafe.argument() }
+    if symbol == "OSWaitCond" {
+        let (owner, depth) = k.ownership(s, 2, lock, false)?
+        if owner != k.current || cafe.overlaps(lock, 0x2c, at, 0x1c) { fail cafe.argument() }
+        s.fill(lock + 0x1c, 8, 0)
+        s.effects.push(.WakeLock(lock))
+        return k.block(mut s, symbol, .Condition { lock, depth }, .None, .Some(queue))
+    }
+    for w in k.waits { if w.queue == .Some(queue) { if w.kind is .Condition { lock, .. } { let _ = k.ownership(s, 2, lock, false)? } } }
+    while k.first_waiter({ w => w.queue == .Some(queue) && w.kind is .Condition { .. } }) is .Some(i) {
+        let wait = k.take(i)
+        let .Condition { lock, depth } = wait.kind else { break }
+        if s.word(lock + 0x1c) == 0 {
+            k.acquired_mutex(lock, wait.thread, false)
+            s.put_word(lock + 0x1c, wait.thread)
+            s.put_word(lock + 0x20, depth)
+            k.wake(mut s.memory, move wait, .None)
+        } else {
+            wait.kind = .Mutex { at: lock, fast: false, depth }
+            wait.queue = .Some(lock + 12)
+            k.waits.push(move wait)
+            k.queue(mut s.memory, queue)
+            k.queue(mut s.memory, lock + 12)
+        }
+    }
+    .Void
+}
+
+fn State.semaphore(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    s.aligned(1, at, 0x20, true)?
+    let queue = at + 0x10
+    if symbol == "OSInitSemaphore" {
+        if k.queued(queue) { fail cafe.argument() }
+        s.fill(at, 0x20, 0)
+        s.put_word(at, SEMAPHORE)
+        s.put_word(at + 12, s.args[1])
+        s.put_word(at + 0x18, at)
+        return .Void
+    }
+    if s.word(at) != SEMAPHORE { fail cafe.argument() }
+    let old = s.word(at + 12).to_i32()
+    match symbol {
+        "OSSignalSemaphore" => {
+            if old == 0x7fff_ffff { fail cafe.argument() }
+            let next = old + 1
+            let waiter: Option<u64> = if next > 0 { k.first_waiter({ w => w.queue == .Some(queue) && w.kind is .Semaphore }) } else { .None }
+            if waiter is .Some(i) {
+                let wait = k.take(i)
+                k.wake(mut s.memory, move wait, .Some(next.to_u32()))
+            } else { s.put_word(at + 12, next.to_u32()) }
+        }
+        "OSWaitSemaphore" | "OSTryWaitSemaphore" if old > 0 => s.put_word(at + 12, (old - 1).to_u32())
+        "OSWaitSemaphore" => return k.block(mut s, symbol, .Semaphore, .None, .Some(queue))
+        _ => {}
+    }
+    .Word(old.to_u32())
+}
+
+fn State.release_spin(mut k: State, mut m: cafe.Memory, at: u32) {
+    if k.first_waiter({ w => w.kind is .Spin(lock) && lock == at }) is .Some(i) {
+        let wait = k.take(i)
+        hold(mut k.spins, Held { at, owner: wait.thread, fast: false })
+        let _ = m.set_word(at, wait.thread)
+        k.wake(mut m, move wait, .Some(1))
+    } else {
+        k.spins.retain({ h => h.at != at })
+        let _ = m.set_word(at, 0)
+    }
+}
+
+fn State.spin(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    if at & 15 != 0 { fail cafe.unreadable(1, at, 16, true) }
+    s.span(1, at, 16, true)?
+    let owner = s.word(at)
+    let count = s.word(at + 8)
+    if symbol == "OSInitSpinLock" {
+        if k.spins.any({ h => h.at == at }) || k.find(owner).is_some() || k.waits.any({ w => w.kind is .Spin(lock) && lock == at }) { fail cafe.argument() }
+        s.fill(at, 16, 0)
+        return .Void
+    }
+    if owner == 0 && count != 0 || owner != 0 && k.find(owner).is_none() { fail cafe.argument() }
+    if symbol == "OSReleaseSpinLock" {
+        if owner != k.current { fail cafe.argument() }
+        if count != 0 { s.put_word(at + 8, count - 1) } else { k.release_spin(mut s.memory, at) }
+    } else if owner == k.current {
+        if count == 0xffff_ffff { fail cafe.argument() }
+        s.put_word(at + 8, count + 1)
+        hold(mut k.spins, Held { at, owner, fast: false })
+    } else if owner == 0 {
+        s.put_word(at, k.current)
+        hold(mut k.spins, Held { at, owner: k.current, fast: false })
+    } else {
+        return k.block(mut s, symbol, .Spin(at), .None, .None)
+    }
+    .Word(1)
+}

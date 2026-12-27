@@ -1,0 +1,284 @@
+/// Thread creation, settings and exit.
+namespace cafe.kernel
+
+/// Drop records and stacks that a released range backed.
+pub fn State.retire_storage(mut k: State, base: u32, size: u32, unmapped: bool) {
+    k.retire_locks(base, size)
+    let first: Option<u64> = if unmapped { .None } else { k.backing.remove(cafe.pair(base, size)) }
+    let current = k.current
+    for t in mut k.tasks {
+        if cafe.overlaps(t.at, RECORD, base, size) { t.record_live = false }
+        // Losing a mapping is unconditional. Losing a heap block matters only for stacks made
+        // while that block lived.
+        let lost = unmapped
+        if first is .Some(used) { if t.created is .Some(created) { lost = lost || used <= created } }
+        if lost && cafe.overlaps(t.bottom, t.top - t.bottom, base, size) { t.stack_live = false }
+    }
+    // Keep an exiting thread until the process has switched away.
+    k.tasks.retain({ t => t.registered() || t.state != INACTIVE || t.at == current })
+}
+
+fn State.reap(mut k: State, mut m: cafe.Memory, at: u32) {
+    let i = k.slot(at)
+    if k.tasks[i].tls != 0 {
+        m.release_thread_tls(k.tasks[i].tls)
+        k.tasks[i].tls = 0
+    }
+    k.tasks[i].state = INACTIVE
+    k.tasks[i].entry = 0
+    k.tasks[i].publish(mut m)
+}
+
+fn State.join_index(k: State, at: u32) -> Option<u64> {
+    for i in 0..k.waits.len() { if k.waits[i].kind is .Join { target, .. } && target == at { return .Some(i) } }
+    .None
+}
+
+pub fn State.terminate(mut k: State, mut m: cafe.Memory, value: u32) {
+    let id = k.current
+    k.handlers.retain({ h => h.owner != id })
+    k.active_alarms.retain({ a => a.1 != id })
+    let departed: Vec<u32> = []
+    for w in k.waits { if w.thread == id { if w.queue is .Some(queue) { departed.push(queue) } } }
+    k.waits.retain({ w => w.thread != id })
+    for queue in departed { k.queue(mut m, queue) }
+    let _ = m.fill(id + 0x35c, 12, 0)
+    let i = k.slot(id)
+    k.tasks[i].notifications.clear()
+    k.tasks[i].completion.clear()
+    k.tasks[i].in_exception = false
+    k.tasks[i].context_depth = 0
+    k.tasks[i].snapshots.clear()
+    k.tasks[i].exit = value
+    k.tasks[i].state = FINISHED
+    k.tasks[i].publish(mut m)
+    if k.tasks[i].detached() { k.reap(mut m, id) } else if k.join_index(id) is .Some(j) {
+        let wait = k.take(j)
+        if wait.kind is .Join { output, .. } && output != 0 && !m.set_word(output, value) {
+            let detail = cafe.memory_fault("service_memory", output, 4, "write")
+            detail.put("argument", cafe.number(2))
+            k.failure = .Some(wait.fault(move detail))
+            return
+        }
+        k.reap(mut m, id)
+        k.wake(mut m, move wait, .Some(1))
+    }
+    if !k.tasks.any({ t => t.active() }) { k.exit = .Some(value.to_i32()) }
+}
+
+fn State.free_id(k: State) -> Option<u32> {
+    for id in 4..257u32 { if !k.tasks.any({ t => t.state != INACTIVE && t.id == id }) { return .Some(id) } }
+    .None
+}
+
+fn State.create(mut k: State, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let entry = s.args[1]
+    let top = s.args[4]
+    let size = s.args[5]
+    let priority = s.args[6]
+    s.aligned(1, at, RECORD, true)?
+    if entry != 0 && !s.memory.executable(entry) { fail cafe.unexecutable(2, entry) }
+    if top < size || top & ~15 < 64 { return .Word(0) }
+    let bottom = top - size
+    let sp = (top & ~15) - 64
+    if sp < bottom || cafe.overlaps(at, RECORD, bottom, size) { return .Word(0) }
+    s.span(5, bottom, size, true)?
+    if priority > 31 || k.tasks.any({ t => t.state != INACTIVE && cafe.overlaps(t.at, RECORD, at, RECORD) }) { return .Word(0) }
+    let id = k.free_id() ?? return .Word(0)
+    let tls = s.memory.create_thread_tls() ?? return .Word(0)
+    let core = k.tasks[k.active_slot()].core
+    let attributes = s.args[7].to_u8()
+    if attributes & 7 == 0 { attributes |= 1u8 << core.to_u8() }
+    for (base, length) in cafe.runtime.backing(s, bottom, top) {
+        let key = cafe.pair(base, length)
+        if !k.backing.contains(key) { k.backing.insert(key, s.cycle) }
+    }
+    let task = Task {
+        at, id, state: READY, suspension: 1, attributes, core, priority, top, bottom, created: .Some(s.cycle), entry, tls
+        start: if entry == 0 { .None } else { .Some(Start { pc: entry, sp, r2: s.r2, r3: s.args[2], r4: s.args[3], r13: s.r13 }) }
+    }
+    s.fill(at, RECORD, 0)
+    task.publish(mut s.memory)
+    // Everything that could fail has succeeded, so an overlapping old record can go.
+    k.tasks.retain({ t => t.state != INACTIVE || t.registered() && !cafe.overlaps(t.at, RECORD, at, RECORD) })
+    k.forget_offers(at)
+    k.add(move task)
+    .Word(1)
+}
+
+fn State.run(mut k: State, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let entry = s.args[1]
+    if entry == 0 { return .Word(0) }
+    if !s.memory.executable(entry) { fail cafe.unexecutable(2, entry) }
+    let i = k.find(at) ?? return .Word(0)
+    let bottom = k.tasks[i].bottom
+    let top = k.tasks[i].top
+    if !k.tasks[i].registered() || !k.tasks[i].stack_live || k.tasks[i].active() || k.tasks[i].state == FINISHED ||
+        !s.memory.check(bottom, top - bottom, true) { return .Word(0) }
+    let id = k.tasks[i].id
+    if k.tasks.any({ t => t.id == id && t.state != INACTIVE && t.at != at }) { id = k.free_id() ?? return .Word(0) }
+    let tls = k.tasks[i].tls
+    if tls == 0 { tls = s.memory.create_thread_tls() ?? return .Word(0) }
+    k.forget_offers(at)
+    k.order += 1
+    k.tasks[i].id = id
+    k.tasks[i].entry = entry
+    k.tasks[i].start = .Some(Start { pc: entry, sp: (top & ~15) - 64, r2: s.r2, r3: s.args[2], r4: s.args[3], r13: s.r13 })
+    k.tasks[i].suspension = 0
+    k.tasks[i].exit = 0
+    k.tasks[i].state = READY
+    k.tasks[i].interrupts = true
+    k.tasks[i].tls = tls
+    k.tasks[i].order = k.order
+    k.tasks[i].publish(mut s.memory)
+    .Word(1)
+}
+
+fn State.thread_operation(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let value = s.args[1]
+    s.aligned(1, at, RECORD, true)?
+    if symbol == "OSRunThread" { return k.run(mut s)? }
+    if symbol == "OSJoinThread" && value != 0 { let _ = s.output(2)? }
+    if symbol == "OSSetThreadName" && value != 0 { let _ = s.string(2, 256)? }
+    let found = k.find(at)
+    let i = found ?? 0
+    // Writable storage need not be a thread yet. Only the boolean setters report that as a miss.
+    if found.is_none() || !k.tasks[i].registered() {
+        if symbol == "OSSetThreadAffinity" || symbol == "OSSetThreadPriority" || symbol == "OSSetThreadRunQuantum" { return .Word(0) }
+        fail cafe.argument()
+    }
+    let result: u32 = 1
+    match symbol {
+        "OSGetThreadAffinity" => return .Word((k.tasks[i].attributes & 7).to_u32())
+        "OSGetThreadPriority" => return .Word(k.tasks[i].priority)
+        "OSIsThreadTerminated" => return .Word(if k.terminated(at) { 1 } else { 0 })
+        "OSSetThreadAffinity" => {
+            if value == 0 || value > 7 { return .Word(0) }
+            k.tasks[i].attributes = k.tasks[i].attributes & ~7 | value.to_u8()
+        }
+        "OSSetThreadPriority" => {
+            if value > 31 { return .Word(0) }
+            k.tasks[i].priority = value
+        }
+        "OSSetThreadRunQuantum" => k.tasks[i].quantum = if value == 0 { QUANTUM } else { value }
+        "OSSetThreadName" => { s.put_word(at + 0x5c0, value); return .Void }
+        "OSResumeThread" => {
+            result = k.tasks[i].suspension
+            if result != 0 {
+                k.tasks[i].suspension -= 1
+                if result == 1 { k.order += 1; k.tasks[i].order = k.order }
+            }
+        }
+        "OSDetachThread" => {
+            k.tasks[i].attributes |= 8
+            k.tasks[i].publish(mut s.memory)
+            if k.tasks[i].state == FINISHED { k.reap(mut s.memory, at) }
+            if k.join_index(at) is .Some(j) { let wait = k.take(j); k.wake(mut s.memory, move wait, .Some(0)) }
+            return .Void
+        }
+        "OSJoinThread" => {
+            let t = k.tasks[i]
+            if at == k.current || t.detached() || t.state == INACTIVE || k.join_index(at).is_some() { return .Word(0) }
+            if t.state != FINISHED { return k.block(mut s, symbol, .Join { target: at, output: value }, .None, .Some(at + 0x368)) }
+            if value != 0 { s.put_word(value, t.exit) }
+            k.reap(mut s.memory, at)
+            return .Word(1)
+        }
+        _ => fail cafe.fault("unresolved_import")
+    }
+    k.tasks[i].publish(mut s.memory)
+    if symbol == "OSSetThreadPriority" {
+        let queues: Vec<u32> = []
+        for w in k.waits { if w.thread == at { if w.queue is .Some(queue) { queues.push(queue) } } }
+        for queue in queues { k.queue(mut s.memory, queue) }
+    }
+    .Word(result)
+}
+
+pub fn implemented(symbol: str) -> bool {
+    match symbol {
+        "OSGetAtomic64" | "OSSetAtomic64" | "OSAddAtomic64" | "OSCompareAndSwapAtomicEx64" | "OSInitMutex" | "OSLockMutex" |
+        "OSTryLockMutex" | "OSUnlockMutex" | "OSFastMutex_Init" | "OSFastMutex_Lock" | "OSFastMutex_TryLock" |
+        "OSFastMutex_Unlock" | "OSInitCond" | "OSWaitCond" | "OSSignalCond" | "OSInitSemaphore" | "OSWaitSemaphore" |
+        "OSSignalSemaphore" | "OSGetSemaphoreCount" | "OSTryWaitSemaphore" | "OSAcquireSpinLock" | "OSInitSpinLock" |
+        "OSReleaseSpinLock" | "OSCancelAlarm" | "OSCancelAlarms" | "OSCreateAlarm" | "OSCreateAlarmEx" | "OSGetAlarmUserData" |
+        "OSSetAlarm" | "OSSetAlarmUserData" | "OSSetPeriodicAlarm" | "OSInitEvent" | "OSInitEventEx" | "OSWaitEvent" |
+        "OSWaitEventWithTimeout" | "OSSignalEvent" | "OSSignalEventAll" | "OSResetEvent" | "OSInitThreadQueue" |
+        "OSInitRendezvous" | "OSWaitRendezvous" | "OSTicksToCalendarTime" | "OSCalendarTimeToTicks" | "OSInitMessageQueue" |
+        "OSSendMessage" | "OSReceiveMessage" | "OSPeekMessage" | "OSSetExceptionCallbackEx" | "OSCreateThread" | "OSRunThread" |
+        "OSGetDefaultThread" | "OSResumeThread" | "OSSetThreadAffinity" | "OSSetThreadPriority" | "OSSetThreadRunQuantum" |
+        "OSSetThreadName" | "OSExitThread" | "OSIsThreadTerminated" | "OSDetachThread" | "OSJoinThread" | "OSBlockThreadsOnExit" |
+        "__PPCExit" | "OSSleepTicks" | "OSWaitMicroseconds" | "OSDisableInterrupts" | "OSRestoreInterrupts" |
+        "OSGetCurrentThread" | "OSGetThreadPriority" | "OSGetThreadAffinity" | "OSGetCoreId" | "OSIsMainCore" |
+        "OSGetThreadSpecific" | "OSSetThreadSpecific" | "OSYieldThread" => true
+        _ => false
+    }
+}
+
+pub fn State.call(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let b = s.args[1]
+    match symbol {
+        "OSGetCurrentThread" => .Word(k.current)
+        "OSGetCoreId" => .Word(s.core)
+        "OSIsMainCore" => .Word(if s.core == 1 { 1 } else { 0 })
+        "OSLockMutex" | "OSUnlockMutex" | "OSTryLockMutex" | "OSInitMutex" | "OSFastMutex_Init" | "OSFastMutex_Lock" |
+            "OSFastMutex_TryLock" | "OSFastMutex_Unlock" => k.mutex(mut s, symbol)?
+        "OSGetAtomic64" | "OSSetAtomic64" | "OSAddAtomic64" | "OSCompareAndSwapAtomicEx64" => atomic(mut s, symbol)?
+        "OSInitCond" | "OSWaitCond" | "OSSignalCond" => k.condition(mut s, symbol)?
+        "OSInitSemaphore" | "OSWaitSemaphore" | "OSSignalSemaphore" | "OSGetSemaphoreCount" | "OSTryWaitSemaphore" => k.semaphore(mut s, symbol)?
+        "OSAcquireSpinLock" | "OSInitSpinLock" | "OSReleaseSpinLock" => k.spin(mut s, symbol)?
+        "OSCancelAlarm" | "OSCancelAlarms" | "OSCreateAlarm" | "OSCreateAlarmEx" | "OSGetAlarmUserData" | "OSSetAlarm" |
+            "OSSetAlarmUserData" | "OSSetPeriodicAlarm" => k.timer(mut s, symbol)?
+        "OSInitEvent" | "OSInitEventEx" | "OSWaitEvent" | "OSWaitEventWithTimeout" | "OSSignalEvent" | "OSSignalEventAll" |
+            "OSResetEvent" => k.event(mut s, symbol)?
+        "OSInitThreadQueue" | "OSInitRendezvous" | "OSWaitRendezvous" => k.rendezvous(mut s, symbol)?
+        "OSInitMessageQueue" | "OSSendMessage" | "OSReceiveMessage" | "OSPeekMessage" => k.message(mut s, symbol)?
+        "OSTicksToCalendarTime" | "OSCalendarTimeToTicks" => convert(mut s, symbol)?
+        "OSGetDefaultThread" => .Word(if a < 3 { DEFAULTS[a.to_u64()] } else { 0 })
+        "OSGetThreadSpecific" | "OSSetThreadSpecific" => {
+            if a >= 16 { fail cafe.argument() }
+            let at = k.current + 0x57c + a * 4
+            s.aligned(1, at, 4, symbol == "OSSetThreadSpecific")?
+            if symbol == "OSGetThreadSpecific" { return .Word(s.word(at)) }
+            s.put_word(at, b)
+            .Void
+        }
+        "OSCreateThread" => k.create(mut s)?
+        "OSSetExceptionCallbackEx" => k.register_exception(mut s)?
+        "OSExitThread" => { k.terminate(mut s.memory, a); .Wait }
+        // A process policy, not an exit request.
+        "OSBlockThreadsOnExit" => { k.block_on_exit = true; .Void }
+        "__PPCExit" => .Exit(a.to_i32())
+        "OSYieldThread" | "OSSleepTicks" | "OSWaitMicroseconds" => {
+            let delay: i64 = match symbol {
+                "OSSleepTicks" => cafe.pair(a, b).to_i64()
+                "OSWaitMicroseconds" => ((a.to_u64() * 62_156_250 + 999_999) / 1_000_000).to_i64()
+                _ => 0
+            }
+            if delay <= 0 {
+                if symbol == "OSYieldThread" { k.offer_turn() }
+                k.rotate = true
+                return .Void
+            }
+            k.block(mut s, symbol, .Sleep, .Some(after(s.cycle, delay)), .None)
+        }
+        "OSDisableInterrupts" | "OSRestoreInterrupts" => {
+            let i = k.active_slot()
+            let previous = k.tasks[i].interrupts
+            k.tasks[i].interrupts = symbol == "OSRestoreInterrupts" && a != 0
+            if !previous && k.tasks[i].interrupts { k.tasks[i].unmasked = std.u64.saturating_add(s.cycle, 1) }
+            .Word(if previous { 1 } else { 0 })
+        }
+        _ => k.thread_operation(mut s, symbol)?
+    }
+}
+
+/// The cycle a positive number of ticks from now.
+fn after(cycle: u64, ticks: i64) -> u64 {
+    let tick = std.u64.saturating_add(cycle / 20, ticks.to_u64())
+    if tick > NEVER / 20 { NEVER } else { tick * 20 }
+}

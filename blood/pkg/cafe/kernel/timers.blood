@@ -1,0 +1,120 @@
+/// Guest timer registrations and coalesced delivery.
+namespace cafe.kernel
+
+const ALARM: u32 = 0x614c_724d
+const ALARM_SIZE: u32 = 0x58
+
+fn valid_alarm(s: cafe.System, at: u32) fails { cafe.Failure } {
+    s.aligned(1, at, ALARM_SIZE, true)?
+    if s.word(at) != ALARM { fail cafe.argument() }
+}
+
+fn State.alarm(k: State, at: u32) -> Option<u64> { k.alarms.find_index({ a => a.at == at }) }
+
+fn State.cancel(mut k: State, mut s: cafe.System, at: u32) -> bool {
+    let known = k.alarm(at)
+    if known is .Some(i) { let _ = try k.alarms.remove(i) }
+    s.put_double(at + 0x18, 0)
+    s.put_word(at + 0x3c, 0)
+    known.is_some()
+}
+
+fn State.arm(mut k: State, alarm: Alarm) {
+    if k.alarm(alarm.at) is .Some(i) { k.alarms[i] = alarm; return }
+    let i: u64 = 0
+    while i < k.alarms.len() && k.alarms[i].at < alarm.at { i += 1 }
+    let _ = try k.alarms.insert(i, alarm)
+}
+
+fn State.timer(mut k: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    if symbol == "OSCancelAlarms" {
+        let matches: Vec<u32> = []
+        for a in k.alarms {
+            valid_alarm(s, a.at)?
+            if s.word(a.at + 0x10) == at { matches.push(a.at) }
+        }
+        for a in matches { let _ = k.cancel(mut s, a) }
+        return .Void
+    }
+    if symbol == "OSCreateAlarm" || symbol == "OSCreateAlarmEx" {
+        s.aligned(1, at, ALARM_SIZE, true)?
+        let name = if symbol == "OSCreateAlarmEx" { s.args[1] } else { 0 }
+        if name != 0 { let _ = s.string(2, 256)? }
+        if k.alarm(at) is .Some(i) { let _ = try k.alarms.remove(i) }
+        s.fill(at, ALARM_SIZE, 0)
+        s.put_word(at, ALARM)
+        s.put_word(at + 4, name)
+        s.put_word(at + 0x48, at)
+        return .Void
+    }
+    valid_alarm(s, at)?
+    match symbol {
+        "OSCancelAlarm" => return .Word(if k.cancel(mut s, at) { 1 } else { 0 })
+        "OSSetAlarmUserData" => { s.put_word(at + 0x38, s.args[1]); return .Void }
+        "OSGetAlarmUserData" => return .Word(s.word(at + 0x38))
+        _ => {}
+    }
+    let periodic = symbol == "OSSetPeriodicAlarm"
+    let now = (s.cycle / 20).to_i64()
+    let start = cafe.pair(s.args[2], s.args[3]).to_i64()
+    let period: i64 = if periodic { cafe.pair(s.args[4], s.args[5]).to_i64() } else { 0 }
+    let callback = if periodic { s.args[6] } else { s.args[4] }
+    if callback == 0 || periodic && period <= 0 { return .Word(0) }
+    let next = start
+    if !periodic || start == 0 {
+        next = (try std.i64.checked_add(now, if periodic { period } else { start })).ok() ?? return .Word(0)
+    }
+    if !s.memory.executable(callback) { fail cafe.unexecutable(if periodic { 7 } else { 5 }, callback) }
+    k.order += 1
+    k.arm(Alarm { at, next, period, owner: s.thread, order: k.order, callback })
+    s.put_word(at + 12, callback)
+    s.put_double(at + 0x18, next.to_u64())
+    s.put_double(at + 0x28, period.to_u64())
+    s.put_double(at + 0x30, next.to_u64())
+    s.put_word(at + 0x3c, 1)
+    .Word(1)
+}
+
+/// Cycle, thread and record of the next alarm. The arming thread is preferred only after the
+/// current one.
+fn State.next_timer(k: State) -> Option<(u64, u32, u32)> {
+    if k.alarms.is_empty() { return .None }
+    let boundary = k.active_boundary()
+    let best: Option<u64> = .None
+    for i in 0..k.alarms.len() {
+        let a = k.alarms[i]
+        if k.active_alarms.any({ active => active.0 == a.at }) { continue }
+        if boundary is .Some(b) { if a.order <= b.order && a.next <= (b.entered / 20).to_i64() { continue } }
+        if best is .Some(j) { if (k.alarms[j].next, k.alarms[j].order) <= (a.next, a.order) { continue } }
+        best = .Some(i)
+    }
+    let i = best ?? return .None
+    let a = k.alarms[i]
+    let thread = k.recipient(a.owner) ?? return .None
+    .Some((std.u64.saturating_mul(std.num.max(a.next, 0i64).to_u64(), 20), thread, a.at))
+}
+
+fn State.fire(mut k: State, mut s: cafe.System, cpu: ppc.Cpu, cycle: u64, at: u32) -> cafe.Return fails { cafe.Failure } {
+    valid_alarm(s, at)?
+    let i = k.alarm(at) ?? fail cafe.argument()
+    let alarm = k.alarms[i]
+    if !s.memory.executable(alarm.callback) { fail cafe.unexecutable(if alarm.period == 0 { 5 } else { 7 }, alarm.callback) }
+    k.snapshot(mut s.memory, cpu, 0, 0)?
+    k.active_alarms.push((at, k.current))
+    let next: Option<i64> = .None
+    if alarm.period > 0 {
+        // The first multiple of the period after now. Missed ones are skipped.
+        let now = cycle / 20
+        let passed = now.wrapping_sub(alarm.next.to_u64()) % alarm.period.to_u64()
+        next = (try std.i64.checked_add(now.to_i64() - passed.to_i64(), alarm.period)).ok()
+    }
+    if next is .Some(tick) {
+        k.alarms[i].next = tick
+        s.put_double(at + 0x18, tick.to_u64())
+    } else {
+        let _ = try k.alarms.remove(i)
+        s.put_word(at + 0x3c, 2)
+    }
+    .Callback { target: alarm.callback, args: [at, k.current], resume: .Alarm(at) }
+}

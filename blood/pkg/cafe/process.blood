@@ -1,7 +1,13 @@
+/// Entry sequencing, charged steps and thread switches.
 namespace cafe
 
 const ARGV: u32 = 0x4e00_0000
 const RETURN: u32 = 0x0100_0000
+const RPL_RETURN: u32 = RETURN + 4
+const PREINIT_RETURN: u32 = RETURN + 8
+const CALLBACK_RETURN: u32 = RETURN + 12
+const WORKER_RETURN: u32 = RETURN + 16
+const FOREVER: u64 = 0xffff_ffff_ffff_ffff
 
 fn arguments(args: [str]) -> Vec<u8> fails { Error } {
     if args.len == 0 || args.len > 64 { fail Error { reason: "expected 1 through 64 guest arguments" } }
@@ -17,111 +23,421 @@ fn arguments(args: [str]) -> Vec<u8> fails { Error } {
     data
 }
 
-@derive(std.Json)
-pub struct Report {
-    pub stop: str
-    pub pc: str
-    pub cycles: u64
-    pub guest_status: Option<i32> = .None
-    pub fault: Option<str> = .None
-    pub access: Option<Access> = .None
-}
-
-@derive(std.Json)
-pub struct Access { pub address: str, pub length: u32, pub access: str }
-
 pub fn hex(value: u32) -> str { "0x${std.text.fmt_hex_u64(value.to_u64(), 8)}" }
 
-fn fault(cpu: ppc.Cpu, cycles: u64, reason: str, span: Span, fetch: bool) -> Report {
-    let report = Report { stop: "fault", pc: hex(cpu.pc), cycles, fault: .Some(reason.clone()) }
-    if reason == "memory" || reason == "alignment" {
-        report.access = .Some(Access {
-            address: hex(span.address), length: span.size
-            access: if fetch { "execute" } else if span.write != 0 { "write" } else { "read" }
-        })
-    }
-    report
+pub enum Stop { Returned(i32), Exited(i32), Fault(Fields), Cycles, Host }
+
+@derive(Copy)
+struct Entry { phase: Phase, handle: u32, pc: u32, lr: u32, args: [u32; 3] }
+
+/// Registers a guest callback replaced, and the work it interrupted.
+struct Frame { saved: ppc.Cpu, caller: u32, callback: Callback, cycle: u64 }
+
+struct Saved { thread: u32, cpu: ppc.Cpu, caller: u32, frames: Vec<Frame> }
+
+/// Executable bytes of one module.
+@derive(Copy)
+struct Code { start: u32, end: u32, module: u64 }
+
+const LINES: u64 = 65536
+
+pub struct Process {
+    cpu: ppc.Cpu
+    services: Services
+    entries: Vec<Entry>
+    current: u64 = 0
+    preinit: bool
+    /// The last instruction, which is a service's call site.
+    caller: u32 = 0
+    frames: Vec<Frame> = []
+    saved: Vec<Saved> = []
+    active: u32 = THREAD
+    until: u64
+    blocked: bool = false
+    idle: u64 = 0
+    code: Vec<Code>
+    counts: Vec<u64>
+    keys: Vec<u32>
+    ops: Vec<ppc.Op>
+    final: Option<Stop> = .None
 }
 
-fn run(move program: Program, application: bool, limit: u64) -> Report fails { Error } {
-    let cpu = ppc.Cpu.new()
-    let modules = Modules {}
-    let core = Core { bus: program.link(mut modules)? }
-    let obj = program.object
-    let args = program.args
-    let title_id = program.id
-    core.bus.map(ARGV, arguments(args)?, .Read)?
-    core.bus.map(0x4f00_0000, Vec.zeroed_u8(0x0100_0000), .Write)?
-    install_thread(mut core.bus, obj.entry, application)?
-    install_data(mut core.bus, application)?
-    let trap_bytes = modules.traps.len() * 4
-    core.bus.map(TRAP_BASE, Vec.zeroed_u8(trap_bytes), .Execute)?
-    core.bus.map(RETURN, Vec.zeroed_u8(if application { 20 } else { 16 }), .Execute)?
-    core.bus.map(HEAP_ALLOC, Vec.zeroed_u8(12), .Execute)?
-    core.bus.map(FIRST, Vec.zeroed_u8(SLOTS.len * 4), .Execute)?
-    let info: Vec<u8> = []
-    for value in [248625000u32, 1243125000, 0, 0, 524288, 2097152, 524288, 5] { info.push_u32_be(value) }
-    core.bus.map(0x0140_0020, info, .Read)?
+pub struct Launch { limit: u64 = 10_000_000, seconds: Option<u64> = .None, capture: Set<u64> = Set.new() }
+
+pub fn Process.new(move program: Program) -> Process fails { Error } {
+    let title = Title { id: program.id, version: program.version, args: program.args.clone(), slots: std.mem.replace(mut program.slots, Catalogue {}) }
+    let memory = program.link(mut title)?
+    memory.map(ARGV, arguments(title.args)?, .Read)?
+    memory.map_zero(0x4f00_0000, 0x0100_0000)?
     let entries: Vec<Entry> = []
     for (handle, pc) in program.initializers()? {
-        entries.push(Entry { pc, lr: RPL_RETURN, args: [handle, 1, 0] })
+        entries.push(Entry { phase: .Rpl, handle, pc, lr: RPL_RETURN, args: [handle, 1, 0] })
     }
-    if obj.preinit is .Some(pc) {
-        entries.push(Entry { pc, lr: PREINIT_RETURN, args: [0x01400040, 0x01400044, 0x01400048] })
+    let preinit = program.object.preinit
+    if preinit is .Some(pc) {
+        entries.push(Entry { phase: .Preinit, handle: 1, pc, lr: PREINIT_RETURN, args: [HEAP_OUTPUTS, HEAP_OUTPUTS + 4, HEAP_OUTPUTS + 8] })
     }
-    entries.push(Entry { pc: obj.entry, lr: RETURN, args: [args.len().to_u32(), ARGV, 0] })
-    let phase: u64 = 0
-    begin(mut cpu, mut core.bus, entries[phase], application, obj.preinit)
-    let keys = std.Vec.filled(8192, 0xffff_ffffu32)
-    let ops = std.Vec.filled(8192, ppc.lower(0))
+    entries.push(Entry { phase: .Rpx, handle: 1, pc: program.object.entry, lr: RETURN, args: [title.args.len().to_u32(), ARGV, 0] })
+    let code = program.code()
+    let count = title.modules.len()
+    let services = Services.new(move memory, move title, program.object.entry, program.application)?
+    let p = Process {
+        cpu: ppc.Cpu.new(), services, entries, preinit: preinit.is_some(), until: if program.application { 0 } else { FOREVER }, code
+        counts: Vec.filled(count, 0u64), keys: Vec.filled(LINES, 0xffff_ffffu32), ops: Vec.filled(LINES, ppc.lower(0))
+    }
+    p.start()?
+    p
+}
+
+fn Program.code(p: Program) -> Vec<Code> {
+    let code: Vec<Code> = []
+    for i in 0..p.libraries.len() + 1 {
+        let obj = if i == 0 { p.object } else { p.libraries[i-1].object }
+        for s in obj.sections {
+            if s.allocated() && s.payload() && s.code() && s.size != 0 { code.push(Code { start: obj.address(s.base), end: obj.address(s.base) + s.size.to_u32(), module: i }) }
+        }
+    }
+    code.sort_by_key({ c => c.start })
+    code
+}
+
+fn Process.start(mut p: Process) fails { Error } {
+    let entry = p.entries[p.current]
+    let application = p.services.system.application
+    if application { p.until = 0; p.blocked = false }
+    p.services.system.phase = entry.phase
+    if entry.phase == .Rpx && !p.preinit {
+        if (try p.services.preinit(false)).is_err() { fail Error { reason: "failed to install initial heap handles" } }
+    }
+    reset(mut p.cpu, entry.pc, entry.lr, application)
+    p.caller = 0
+    p.services.system.running = 1
+    p.services.system.memory.reservation = .None
+    for i in 0..3u64 { p.cpu.gpr[i + 3] = entry.args[i] }
+    if !p.services.system.memory.fill(p.cpu.gpr[1], 64, 0) { fail Error { reason: "initial stack is unmapped" } }
+}
+
+fn Process.fault(p: Process, move detail: Fields, cycle: u64) -> Stop {
+    if detail.get("pc").is_none() { detail.put("pc", address(p.cpu.pc)) }
+    if detail.get("cycle").is_none() { detail.put("cycle", number(cycle)) }
+    .Fault(detail)
+}
+
+/// A processor fault, which the application's own handlers may take.
+fn Process.trapped(mut p: Process, move detail: Fields) -> Option<Stop> fails { Error } {
+    let cycle = p.services.system.clock
+    if !p.services.system.application { return .Some(p.fault(move detail, cycle)) }
+    detail.put("pc", address(p.cpu.pc))
+    detail.put("cycle", number(cycle))
+    let outcome = cafe.kernel.exception(mut p.services, p.cpu, move detail)
+    p.settle(move outcome, cycle)
+}
+
+/// An entry returned to its sentinel. Answers nothing if another entry follows.
+fn Process.returned(mut p: Process) -> Option<Stop> fails { Error } {
+    let result = p.cpu.gpr[3]
+    let cycle = p.services.system.clock
+    if p.active != THREAD || !p.frames.is_empty() || p.cpu.pc != p.entries[p.current].lr { return .Some(p.fault(detail("bad_return"), cycle)) }
+    if p.cpu.pc == RETURN { return .Some(.Returned(result.to_i32())) }
+    if p.cpu.pc == RPL_RETURN && result != 0 { return .Some(p.fault(detail("rpl_init").with("r3", number(result.to_u64())), cycle)) }
+    if p.cpu.pc == PREINIT_RETURN {
+        match move (try p.services.preinit(true)) {
+            .Err(.Fault { detail }) => return .Some(p.fault(move detail, cycle))
+            .Err(_) => fail Error { reason: "heap handles" }
+            .Ok(_) => {}
+        }
+    }
+    p.current += 1
+    p.start()?
+    .None
+}
+
+/// Enter guest code on a fresh frame below the interrupted stack.
+fn Process.callback(mut p: Process, move callback: Callback, cycle: u64) -> Option<Stop> {
+    let old = p.cpu.gpr[1]
+    let extra = std.u64.saturating_sub(callback.args.len(), 8).to_u32()
+    let size = std.num.max(64u32, 8 + 4 * extra + 15 & ~15)
+    let sp = if old < size { 0 } else { old - size & ~15 }
+    if old < size || !p.services.system.memory.check(sp, size, true) {
+        let outcome = p.services.callback_fault(p.cpu.pc, callback, memory_fault("service_memory", sp, size, "write"))
+        if move outcome is .Fault(detail) { return .Some(p.fault(move detail, cycle)) }
+        return .None
+    }
+    let saved = p.cpu.clone()
+    p.services.system.fill(sp, size, 0)
+    p.services.system.put_word(sp, old)
+    for i in 0..callback.args.len() {
+        if i < 8 { p.cpu.gpr[3 + i] = callback.args[i] } else { p.services.system.put_word(sp + 8 + 4 * (i - 8).to_u32(), callback.args[i]) }
+    }
+    p.cpu.gpr[1] = sp
+    p.cpu.pc = callback.target
+    p.cpu.lr = CALLBACK_RETURN
+    p.services.system.memory.reservation = .None
+    p.services.system.memory.push_callback(p.active, sp, size)
+    p.services.callback_entered()
+    p.frames.push(Frame { saved, caller: p.caller, callback, cycle })
+    p.caller = 0
+    .None
+}
+
+fn Process.settle(mut p: Process, move outcome: Outcome, cycle: u64) -> Option<Stop> {
+    if p.services.system.application { p.until = 0 }
+    match move outcome {
+        .Continue => .None
+        .Exit(status) => .Some(.Exited(status))
+        .Fault(detail) => .Some(p.fault(move detail, cycle))
+        .Callback(callback) => p.callback(move callback, cycle)
+        .Wait => {
+            if p.active != 0 && p.services.kernel.terminated(p.active) { p.discard_thread() }
+            p.blocked = true
+            .None
+        }
+        .Pending(_) => .Some(p.fault(detail("pending_read"), cycle))
+    }
+}
+
+/// A finished thread never resumes its registers, even if a later one reuses its record.
+fn Process.discard_thread(mut p: Process) {
+    let gone = p.active
+    p.services.system.memory.discard_callbacks(gone)
+    p.frames.clear()
+    p.saved.retain({ s => s.thread != gone })
+    p.active = 0
+    p.services.system.memory.reservation = .None
+}
+
+fn Process.switch(mut p: Process, thread: u32, start: Option<cafe.kernel.Start>) fails { Error } {
+    if thread == p.active && start.is_none() { return }
+    if p.active != 0 {
+        p.saved.push(Saved { thread: p.active, cpu: p.cpu.clone(), caller: p.caller, frames: std.mem.take(mut p.frames) })
+    }
+    p.services.system.memory.reservation = .None
+    p.active = thread
+    let known = p.saved.find_index({ s => s.thread == thread })
+    if start is .Some(s) {
+        if known is .Some(i) { let _ = try p.saved.remove(i) }
+        reset(mut p.cpu, s.pc, WORKER_RETURN, p.services.system.application)
+        p.cpu.gpr[1] = s.sp
+        p.cpu.gpr[2] = s.r2
+        p.cpu.gpr[3] = s.r3
+        p.cpu.gpr[4] = s.r4
+        p.cpu.gpr[13] = s.r13
+        p.caller = 0
+        p.frames.clear()
+        return
+    }
+    let i = known ?? fail Error { reason: "missing saved thread" }
+    p.cpu = p.saved[i].cpu.clone()
+    p.caller = p.saved[i].caller
+    p.frames = std.mem.take(mut p.saved[i].frames)
+    let _ = try p.saved.remove(i)
+}
+
+fn sentinel(pc: u32) -> bool { pc >= RETURN && pc <= WORKER_RETURN && pc & 3 == 0 }
+
+fn Process.schedule(mut p: Process, budget: u64) -> Option<Stop> fails { Error } {
     while true {
-        let pc = cpu.pc
-        let cycles = core.cycles
-        if pc == RETURN || pc == PREINIT_RETURN || pc == RPL_RETURN || pc == RETURN + 12 {
-            if pc != entries[phase].lr {
-                return fault(cpu, cycles, "bad_return", Span {}, false)
-            }
-            if pc == RPL_RETURN && cpu.gpr[3] != 0 { return fault(cpu, cycles, "rpl_init", Span {}, false) }
-            if pc == PREINIT_RETURN {
-                for i in 0..3u32 {
-                    if Bus.read(core.bus, 0x01400040 + i * 4, 4) != 0x01400080 + i.to_u64() * 4 {
-                        return fault(cpu, cycles, "custom_heap", Span {}, false)
-                    }
+        let cycle = p.services.system.clock
+        // At the limit a due wait may finish, but callbacks stay queued.
+        let choice = if cycle >= budget {
+            cafe.kernel.schedule_limit(mut p.services, cycle) ?? return .Some(.Cycles)
+        } else { cafe.kernel.schedule(mut p.services, cycle) }
+        match move choice {
+            .Run { thread, core, until, start, resume, result } => {
+                p.switch(thread, start)?
+                p.services.system.running = core
+                p.until = until
+                p.blocked = false
+                if resume {
+                    p.cpu.pc = p.cpu.lr & ~3
+                    if result is .Some(word) { p.cpu.gpr[3] = word }
                 }
+                if cycle >= budget || sentinel(p.cpu.pc) || p.services.system.title.relays.contains(p.cpu.pc) { return .None }
+                if move cafe.kernel.interrupt(mut p.services, p.cpu, cycle) is .Some(outcome) {
+                    p.services.system.memory.reservation = .None
+                    return p.settle(move outcome, cycle)
+                }
+                return .None
             }
-            if pc != RETURN {
-                phase += 1
-                begin(mut cpu, mut core.bus, entries[phase], application, obj.preinit)
+            .Idle { until } => {
+                if cycle >= budget { return .Some(.Cycles) }
+                if until <= cycle { fail Error { reason: "sleep deadline does not advance" } }
+                let advance = std.num.min(until, budget) - cycle
+                p.services.system.clock += advance
+                p.idle += advance
+                p.blocked = true
+                p.services.system.memory.reservation = .None
+                if p.services.system.clock < until { return .Some(.Cycles) }
+            }
+            .Fault { thread, detail } => {
+                p.switch(thread, .None)?
+                return .Some(p.fault(move detail, cycle))
+            }
+            .Exit(status) => return .Some(.Exited(status))
+            .Host(message) => fail Error { reason: message }
+        }
+    }
+    .None
+}
+
+/// Run until the budget or a final stop.
+pub fn Process.run(mut p: Process, budget: u64) -> Stop fails { Error } {
+    // Code sections never change, so an operation stays decoded for the whole run.
+    let start: u32 = 1
+    let end: u32 = 0
+    let owner: u64 = 0
+    while true {
+        if p.blocked {
+            if move p.schedule(budget)? is .Some(stop) { return stop }
+            continue
+        }
+        let pc = p.cpu.pc
+        if pc < 0x0200_0000 && sentinel(pc) {
+            if pc == WORKER_RETURN && p.services.system.application {
+                let cycle = p.services.system.clock
+                if p.active == THREAD || !p.frames.is_empty() { return p.fault(detail("bad_return"), cycle) }
+                let outcome = p.services.worker_return(p.cpu.gpr[3])
+                p.discard_thread()
+                if move p.settle(move outcome, cycle) is .Some(stop) { return stop }
                 continue
             }
-            return Report { stop: "returned", pc: hex(pc), cycles, guest_status: .Some(cpu.gpr[3].to_i32()) }
-        }
-        if cycles == limit { return Report { stop: "cycle_limit", pc: hex(pc), cycles } }
-        if pc >= TRAP_BASE && pc % 4 == 0 && (pc - TRAP_BASE).to_u64() < trap_bytes {
-            return fault(cpu, cycles + 1, "unresolved_import", Span {}, false)
-        }
-        if pc < 0x0200_0000 && service_name(pc) is .Some(name) {
-            let result = try service(mut core, mut cpu, name, title_id, mut modules)
-            core.bus.reservation = .None
-            core.cycles += 1
-            match result {
-                .Err(e) => return fault(cpu, core.cycles, e.reason, Span {}, false)
-                .Ok(true) => return Report { stop: "exited", pc: hex(pc), cycles: core.cycles, guest_status: .Some(cpu.gpr[3].to_i32()) }
-                .Ok(false) => continue
+            if pc == CALLBACK_RETURN && !p.frames.is_empty() {
+                let Frame { saved, caller, callback, cycle } = try { p.frames.pop()? } catch { _ => fail Error { reason: "callback frame" } }
+                let result = p.cpu.gpr[3]
+                p.cpu = move saved
+                p.caller = caller
+                p.services.system.memory.reservation = .None
+                let outcome = p.services.resume(mut p.cpu, move callback, p.services.system.clock, result)?
+                p.services.system.memory.pop_callback(p.active)
+                if move p.settle(move outcome, cycle) is .Some(stop) { return stop }
+                continue
+            }
+            if pc != WORKER_RETURN {
+                if move p.returned()? is .Some(stop) { return stop }
+                continue
             }
         }
-        let slot = ((pc >> 2) & 8191).to_u64()
-        if keys[slot] != pc || pc == 0xffff_ffff {
-            let .Some(word) = core.bus.fetch(pc) else {
-                return fault(cpu, cycles, if pc & 3 == 0 { "memory" } else { "alignment" }, Span { address: pc, size: 4 }, true)
-            }
-            keys[slot] = pc
-            ops[slot] = lower(word)
+        let inside = pc >= start && pc < end
+        if !inside && !p.services.system.title.relays.is_empty() {
+            if p.services.system.title.relays.lookup(pc) is .Some(target) { p.cpu.pc = target; continue }
         }
-        let op = ops[slot]
-        let access = span(cpu, op)
-        if (try execute(mut core, mut cpu, op)) is .Err(error) { return fault(cpu, cycles, fault_name(error), access, false) }
-        core.cycles += 1
+        let cycle = p.services.system.clock
+        if cycle >= budget { return .Cycles }
+        if cycle >= p.until {
+            if move p.schedule(budget)? is .Some(stop) { return stop }
+            continue
+        }
+        if pc < 0x0180_0000 && pc >= RETURN && p.services.system.callable(pc) {
+            let caller: Option<u32> = if p.caller == 0 { .None } else { .Some(p.caller) }
+            let outcome = p.services.call(mut p.cpu, cycle, caller)?
+            p.services.system.clock += 1
+            p.services.system.memory.reservation = .None
+            p.caller = 0
+            if move p.settle(move outcome, cycle) is .Some(stop) { return stop }
+            continue
+        }
+        if !inside {
+            let found = p.code.find_index({ c => pc >= c.start && pc < c.end })
+            if found is .Some(i) {
+                start = p.code[i].start
+                end = p.code[i].end
+                owner = p.code[i].module
+            } else {
+                let missing = memory_fault(if pc & 3 == 0 { "memory" } else { "alignment" }, pc, 4, "execute")
+                if pc == 0 { if p.services.system.title.zero_branches.lookup(p.caller) is .Some(symbol) {
+                    missing.put("caller_pc", address(p.caller))
+                    missing.put("symbol", text(symbol))
+                } }
+                if move p.trapped(move missing)? is .Some(stop) { return stop }
+                continue
+            }
+        }
+        // A write watch ends the step so a waiting call can look again.
+        let limit = std.num.min(budget, p.until)
+        if p.services.system.memory.watching {
+            p.services.system.memory.written = false
+            limit = cycle + 1
+        }
+        let failed = p.steps(start, end, limit)
+        p.counts[owner] += p.services.system.clock - cycle
+        if move failed is .Some(detail) { if move p.trapped(move detail)? is .Some(stop) { return stop } }
+        if p.services.system.memory.written { p.until = 0 }
     }
     fail Error { reason: "unexpected interpreter stop" }
+}
+
+/// Interpret one code section up to a cycle.
+fn Process.steps(mut p: Process, start: u32, end: u32, limit: u64) -> Option<Fields> {
+    while p.services.system.clock < limit {
+        let pc = p.cpu.pc
+        if pc < start || pc >= end { return .None }
+        let slot = (pc >> 2).to_u64() & (LINES - 1)
+        if p.keys[slot] != pc {
+            let word = p.services.system.memory.fetch(pc) ?? return .Some(memory_fault("alignment", pc, 4, "execute"))
+            p.keys[slot] = pc
+            p.ops[slot] = lower(word)
+        }
+        let op = p.ops[slot]
+        if (try execute(mut p.services.system, mut p.cpu, op)) is .Err(error) { return .Some(instruction_fault(p.cpu, op, error)) }
+        p.services.system.clock += 1
+        p.caller = pc
+    }
+    .None
+}
+
+/// A failed instruction leaves the registers that form its address unchanged.
+fn instruction_fault(cpu: ppc.Cpu, op: ppc.Op, error: ppc.Error) -> Fields {
+    let name = fault_name(error)
+    if name == "syscall" { return detail(name).with("r0", number(cpu.gpr[0].to_u64())) }
+    if name != "memory" && name != "alignment" { return detail(name) }
+    let at = span(cpu, op)
+    memory_fault(name, at.address, at.size, if at.write != 0 { "write" } else { "read" })
+}
+
+fn Process.finish(mut p: Process, move reason: Stop) -> Stop fails { Error } {
+    let cycle = p.services.system.clock
+    let limited = reason is .Cycles || reason is .Host
+    let done = if limited { try p.services.advance_stop(cycle) } else { try p.services.advance_terminal(cycle) }
+    match move done {
+        .Ok(_) => reason
+        .Err(.Fault { detail }) => if limited { p.fault(move detail, cycle) } else { fail Error { reason: "device clock" } }
+        .Err(.Host { message }) => fail Error { reason: message }
+        .Err(_) => fail Error { reason: "device clock" }
+    }
+}
+
+/// Everything the run did, in the reference's field names.
+pub fn Process.report(p: Process, reason: Stop) -> Fields {
+    let out = p.services.report()
+    let entry = p.entries[p.current]
+    if p.services.system.application { out.put("idle_cycles", number(p.idle)) }
+    let modules: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for i in 0..p.counts.len() {
+        total += p.counts[i]
+        modules.push(Fields { items: [("handle", number(i + 1)), ("translated", number(0)), ("fallback", number(p.counts[i]))] }.build())
+    }
+    out.put("stop", text(match reason { .Returned(_) => "returned", .Exited(_) => "exited", .Fault(_) => "fault", .Cycles => "cycle_limit", .Host => "host_limit" }))
+    out.put("guest_status", match reason { .Returned(n) | .Exited(n) => std.json.Value.from_i64(n.to_i64()), _ => .Null })
+    out.put("phase", text(entry.phase.name()))
+    out.put("module", text(p.services.system.title.modules[(entry.handle - 1).to_u64()].basename))
+    out.put("pc", address(p.cpu.pc))
+    out.put("lr", address(p.cpu.lr))
+    out.put("sp", address(p.cpu.gpr[1]))
+    out.put("cycles", number(p.services.system.clock))
+    out.put("ticks", number(p.services.system.clock / 20))
+    out.put("instructions", number(total))
+    out.put("translated", number(0))
+    out.put("fallback", number(total))
+    out.put("modules", list(move modules))
+    out.put("fault", match reason { .Fault(detail) => detail.clone().build(), _ => .Null })
+    out
+}
+
+pub fn run(move program: Program, launch: Launch) -> (Stop, Fields) fails { Error } {
+    let p = Process.new(move program)?
+    let reason = p.run(launch.limit)?
+    let stop = p.finish(move reason)?
+    let report = p.report(stop)
+    (stop, report)
 }
