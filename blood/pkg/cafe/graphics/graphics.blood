@@ -1,56 +1,541 @@
-/// GX2 drawing, surfaces and presentation.
+/// GX2 drawing, surfaces and presentation, and the DMA engine. The GPU and the CPU use the same
+/// guest memory. Only work that was explicitly submitted counts towards completion.
 namespace cafe.graphics
 
-pub enum Resume { None }
-pub enum Poll { None }
-pub enum Finish { None }
+const TIMEOUT_MS: u32 = 10_000
+const TIMEOUT_CYCLES: u64 = 10_000 * 1_243_125
+
+/// What to do when a guest callback returns.
+pub enum Resume {
+    Allocated { thread: u32, request: Request }
+    Released { thread: u32, buffer: Descriptor }
+    Event { generation: u64, source: u64 }
+    Extended(Extension)
+    /// `handoff` is the pending foreground answer, if one started the release.
+    Drained { object: Object, stack: u32, thread: u32, handoff: Option<bool> }
+}
+
+/// What a blocked call waits for.
+pub enum Poll {
+    Idle
+    Work { generation: u64, work: Work }
+    Vsync { at: u64, generation: u64 }
+    Stamp { stamp: u64, generation: u64 }
+    Shutdown { stack: u32, thread: u32, generation: u64 }
+}
+
+/// Work that is attempted at once, then again until it succeeds.
+pub enum Work {
+    Job(Job)
+    Draw(Submission)
+    Configure { device: u64, images: Option<Installed> }
+    Current { bit: u32, output: u32 }
+    Available
+    Swap
+}
+
+pub enum Finish { Shutdown { stack: u32, thread: u32, generation: u64 } }
+
+@derive(Copy)
+struct Verification { redundant_binds: u64 = 0, empty_draws: u64 = 0, tags: u64 = 0 }
+
+@derive(Copy)
+struct Presentations {
+    copies: u64 = 0
+    marks: u64 = 0
+    presentations: u64 = 0
+    visible: u64 = 0
+    first_cycle: Option<u64> = .None
+    last_cycle: Option<u64> = .None
+    width: Option<u32> = .None
+    height: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct Statistics {
+    submissions: u64 = 0
+    profiled_lists: u64 = 0
+    profiled_bytes: u64 = 0
+    swaps: u64 = 0
+    flips: u64 = 0
+    vsyncs: u64 = 0
+    pub draws: u64 = 0
+    pub passed_samples: u64 = 0
+    tags: u64 = 0
+    pub verification: Verification = Verification {}
+    /// The television, then the GamePad.
+    outputs: [Presentations; 2] = [Presentations {}; 2]
+}
 
 /// One use of the graphics library, from its initialization to its shutdown.
 pub struct Session {
     regs: Registers
     recordings: Map<u32, Recording> = Map.new()
+    queries: Queries = Queries {}
+    display: Display = Display {}
+    pool: Binding = Binding { base: 0, size: 0 }
+    owns_pool: bool = false
+    submitted: u64 = 0
+    retired: u64 = 0
 }
 
 pub struct State {
+    /// Whether the library is initialized. Only then is the session meaningful, apart from the
+    /// buffer identities among its registers.
     live: bool = false
     session: Session = Session { regs: Registers.new() }
+    /// Connection notices can come before the first session, and move into it.
+    events: Events = Events.new()
+    generation: u64 = 0
+    counters: Counters = Counters {}
+    verify: u32 = 0
+    pending_free: Vec<(Object, Binding)> = []
+    in_flight: Vec<(Object, u32)> = []
+    dma_stamp: u64 = 0
+    buffers: Buffers = Buffers {}
+    /// Completed command bytes belong to guest storage across sessions.
+    program_refs: ProgramRefs = ProgramRefs {}
+    owned: Map<u32, Binding> = Map.new()
+    apertures: Apertures = Apertures {}
+    pub stats: Statistics = Statistics {}
 }
 
 fn State.active(own: State) fails { cafe.Failure } { require(own.live)? }
 
-pub fn implemented(module: str, symbol: str) -> bool { false }
+pub fn implemented(module: str, symbol: str) -> bool {
+    if module == "dmae" { return symbol == "DMAECopyMem" || symbol == "DMAEWaitDone" }
+    if module != "gx2" { return false }
+    match symbol {
+        "GX2Init" | "GX2Shutdown" | "GX2AllocateTilingApertureEx" | "GX2FreeTilingAperture" | "GX2TempGetGPUVersion" |
+            "GX2GetGPUTimeout" | "GX2SetVerifyLevel" | "GX2Invalidate" | "GX2Flush" | "GX2DrawDone" |
+            "GX2GetLastSubmittedTimeStamp" | "GX2GetRetiredTimeStamp" | "GX2WaitTimeStamp" | "GX2DebugTagUserString" |
+            "GX2DebugTagUserStringVA" => return true
+        _ => {}
+    }
+    setter(symbol).is_some() || buffer_implemented(symbol) || control(symbol).is_some() || list_implemented(symbol) ||
+        draw_implemented(symbol) || query_implemented(symbol) || program_implemented(symbol) || context_implemented(symbol) ||
+        display_implemented(symbol) || event_implemented(symbol) || descriptor_implemented(symbol) || fetch_implemented(symbol) ||
+        view_implemented(symbol) || surface_implemented(symbol) || sampler_implemented(symbol) || layout_implemented(symbol)
+}
 
 pub fn install(mut own: State, mut s: cafe.System) fails { cafe.Failure } {}
 
+fn next_stamp(previous: u64, cycle: u64) -> u64 { std.num.max(previous + 1, cycle / 20) }
+
 pub fn call(mut own: State, mut s: cafe.System, module: str, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let b = s.args[1]
+    let c = s.args[2]
+    let cycle = s.cycle
+    let _ = own.advance(mut s, cycle, false)?
+    if setter(symbol) is .Some(which) { return own.set_binding(mut s, which)? }
+    match symbol {
+        "DMAECopyMem" => {
+            dma_copy(mut s)?
+            own.dma_stamp = next_stamp(own.dma_stamp, cycle)
+            return .Pair(own.dma_stamp)
+        }
+        "DMAEWaitDone" => return .Word(if cafe.pair(a, b) <= own.dma_stamp { 1 } else { 0 })
+        "GX2Init" => return own.init(mut s)?
+        "GX2AllocateTilingApertureEx" => return own.open_aperture(mut s)?
+        "GX2FreeTilingAperture" => return own.free_aperture(mut s.memory, a)?
+        "GX2Shutdown" => return own.shutdown(mut s)?
+        "GX2TempGetGPUVersion" => return .Word(2)
+        "GX2GetGPUTimeout" => return .Word(TIMEOUT_MS)
+        "GX2SetVerifyLevel" => {
+            require(a <= 3)?
+            own.verify = a
+            return .Void
+        }
+        "GX2Invalidate" => {
+            if !own.live {
+                invalidation(s.memory, a, b, c)?
+                return .Void
+            }
+            require(a <= 0x1ff || a == 0xffff_ffff)?
+            return own.operation(mut s, [0x12c, a, b, c])?
+        }
+        "GX2Flush" => {
+            own.submit(s.memory, cycle)?
+            return .Void
+        }
+        "GX2DrawDone" => {
+            own.submit(s.memory, cycle)?
+            return own.wait_stamp(own.session.submitted, cycle)?
+        }
+        "GX2GetRetiredTimeStamp" => {
+            own.active()?
+            return .Pair(own.session.retired)
+        }
+        "GX2WaitTimeStamp" => return own.wait_stamp(cafe.pair(a, b), cycle)?
+        "GX2GetLastSubmittedTimeStamp" => {
+            own.active()?
+            return .Pair(own.session.submitted)
+        }
+        "GX2DebugTagUserString" | "GX2DebugTagUserStringVA" => {
+            let va = symbol == "GX2DebugTagUserStringVA"
+            // A missing format still emits the ordinary ordered mark.
+            if !va || a != 0 {
+                let _ = s.string(1, 4096)?
+                if va { s.aligned(2, b, 12, false)? }
+            }
+            return own.operation(mut s, [if va { 0x4c } else { 0x48 }])?
+        }
+        _ => {}
+    }
+    if control(symbol) is .Some(which) { return own.control(mut s, which, symbol)? }
+    if list_implemented(symbol) { return own.list(mut s, symbol)? }
+    if draw_implemented(symbol) { return own.issue_draw(mut s, symbol)? }
+    if query_implemented(symbol) { return own.query(mut s, symbol)? }
+    if program_implemented(symbol) { return own.program(mut s, symbol)? }
+    if context_implemented(symbol) { return own.context(mut s, symbol)? }
+    if display_implemented(symbol) { return own.display_call(mut s, symbol)? }
+    if event_implemented(symbol) { return own.event(mut s, symbol)? }
+    if descriptor_implemented(symbol) { return descriptor_call(mut s, symbol)? }
+    if fetch_implemented(symbol) { return fetch_call(mut s, symbol)? }
+    if view_implemented(symbol) { return own.bind_view(mut s, symbol)? }
+    if surface_implemented(symbol) { return own.surface_op(mut s, symbol)? }
+    if sampler_implemented(symbol) { return sampler_call(mut s, symbol)? }
+    if layout_implemented(symbol) { return layout_call(mut s, symbol)? }
+    if buffer_implemented(symbol) { return own.buffer(mut s, symbol)? }
     fail cafe.fault("unresolved_import")
 }
 
-pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } { .Void }
+pub fn resume(mut sv: cafe.Services, move from: Resume, r3: u32) -> cafe.Return fails { cafe.Failure } {
+    match move from {
+        .Allocated { thread, request } => {
+            sv.graphics.landed(request.object, thread)?
+            sv.graphics.supplied(mut sv.system, request, r3)?
+        }
+        .Released { thread, buffer } => {
+            sv.graphics.landed(.Buffer(sv.system.args[0]), thread)?
+            sv.graphics.destroyed(mut sv.system, buffer)?
+        }
+        .Event { generation, source } => {
+            if sv.graphics.generation == generation { sv.graphics.events.running[source] = .None }
+            .Void
+        }
+        .Extended(more) => sv.graphics.extended(mut sv.system, more)?
+        .Drained { object, stack, thread, handoff } => {
+            sv.graphics.landed(object, thread)?
+            sv.graphics.release_pending(mut sv.system, stack, thread, handoff)?
+        }
+    }
+}
+
+/// Block the calling thread until the poll answers, for at most the GPU timeout.
+fn waiting(cycle: u64, move on: Poll) -> cafe.Return { .Deferred { deadline: .Some(cycle + TIMEOUT_CYCLES), poll: .Graphics(move on) } }
+
+/// Do the work now, or keep trying while the thread waits.
+fn State.until(mut own: State, mut s: cafe.System, move work: Work) -> cafe.Return fails { cafe.Failure } {
+    own.active()?
+    let trying = move work
+    let cycle = s.cycle
+    if own.attempt(mut s, cycle, mut trying)? is .Some(value) { return value }
+    waiting(cycle, .Work { generation: own.generation, work: move trying })
+}
+
+fn State.attempt(mut own: State, mut s: cafe.System, cycle: u64, mut work: Work) -> Option<cafe.Return> fails { cafe.Failure } {
+    match move std.mem.replace(mut work, .Available) {
+        .Job(started) => {
+            let job = started
+            let done = try { own.run(mut s.memory, cycle, mut job)? } catch { e => fail command_fault(e, job.list) }
+            work = .Job(move job)
+            if done { .Some(.Void) } else { .None }
+        }
+        .Draw(draw) => {
+            let done = try { own.submit_draw(mut s.memory, cycle, draw)? } catch { e => fail command_fault(e, false) }
+            work = .Draw(move draw)
+            if done { .Some(.Void) } else { .None }
+        }
+        .Configure { device, images } => {
+            work = .Configure { device, images }
+            own.configure(s.memory, device, images)?
+        }
+        .Current { bit, output } => {
+            work = .Current { bit, output }
+            own.current_buffer(mut s.memory, bit, output)?
+        }
+        .Available => own.available_buffers(s.memory)?
+        .Swap => {
+            work = .Swap
+            own.swap(mut s, cycle)?
+        }
+    }
+}
 
 /// The call is still waiting while this answers nothing.
-pub fn poll(mut sv: cafe.Services, mut on: Poll, cycle: u64, timed_out: bool) -> Option<cafe.Return> fails { cafe.Failure } { .None }
+pub fn poll(mut sv: cafe.Services, mut on: Poll, cycle: u64, timed_out: bool) -> Option<cafe.Return> fails { cafe.Failure } {
+    match move std.mem.replace(mut on, .Idle) {
+        .Idle => .Some(.Void)
+        .Work { generation, work } => {
+            require(sv.graphics.live && sv.graphics.generation == generation)?
+            let _ = sv.graphics.advance(mut sv.system, cycle, false)?
+            let trying = work
+            let result = sv.graphics.attempt(mut sv.system, cycle, mut trying)?
+            if result.is_none() {
+                if timed_out { fail cafe.fault("thread_wait") }
+                on = .Work { generation, work: move trying }
+            }
+            result
+        }
+        .Vsync { at, generation } => {
+            require(sv.graphics.live && sv.graphics.generation == generation)?
+            let _ = sv.graphics.advance(mut sv.system, cycle, false)?
+            if cycle / PERIOD >= at { return .Some(.Void) }
+            on = .Vsync { at, generation }
+            .None
+        }
+        .Stamp { stamp, generation } => {
+            if !sv.graphics.live || sv.graphics.generation != generation { return .Some(.Word(0)) }
+            sv.graphics.observe_fence(sv.system.memory)?
+            let complete = sv.graphics.session.retired >= stamp
+            if complete || timed_out { return .Some(.Word(if complete { 1 } else { 0 })) }
+            on = .Stamp { stamp, generation }
+            .None
+        }
+        .Shutdown { stack, thread, generation } => {
+            if !sv.graphics.live || sv.graphics.generation != generation { return .Some(.Void) }
+            sv.graphics.observe_fence(sv.system.memory)?
+            if sv.graphics.blocked() {
+                if timed_out { fail cafe.fault("thread_wait") }
+                on = .Shutdown { stack, thread, generation }
+                return .None
+            }
+            // An interrupt can have met the fence from a callback frame on this thread's stack.
+            // Release only when the waiting call has its own stack back.
+            .Some(.AfterWait(.Graphics(.Shutdown { stack, thread, generation })))
+        }
+    }
+}
 
-pub fn finish(mut sv: cafe.Services, move from: Finish) -> cafe.Return fails { cafe.Failure } { .Void }
+pub fn finish(mut sv: cafe.Services, move from: Finish) -> cafe.Return fails { cafe.Failure } {
+    match move from {
+        .Shutdown { stack, thread, generation } => {
+            if !sv.graphics.live || sv.graphics.generation != generation { return .Void }
+            sv.graphics.finish_shutdown(mut sv.system, stack, thread)?
+        }
+    }
+}
 
 /// Forget everything bound to a released range, even if it is allocated again.
-pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) {}
+pub fn free(mut own: State, mut s: cafe.System, base: u32, size: u32) { own.free_mapped(mut s.memory, base, size) }
 
-pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) {}
+fn State.invalidate(mut own: State, base: u32, size: u32) {
+    own.program_refs.clear(base, size)
+    if own.live {
+        own.session.pool.free(base, size)
+        own.session.regs.free(base, size)
+        for thread in own.session.recordings.keys() {
+            if own.session.recordings.lookup(thread) is .Some(found) {
+                let r = found
+                r.storage.free(base, size)
+                own.session.recordings.insert(thread, r)
+            }
+        }
+        own.events.free(base, size)
+        own.session.queries.free(base, size)
+        own.session.display.free(base, size)
+    }
+    for i in 0..own.pending_free.len() { own.pending_free[i].1.free(base, size) }
+    own.free_buffers(base, size)
+    if own.live && !(own.session.regs.locks.is_empty() && own.session.regs.read_locks.is_empty()) { own.sync_locks() }
+    own.owned.retain({ _, b => !cafe.overlaps(b.base, b.size, base, size) })
+}
 
-pub fn report(own: State, mut out: cafe.Fields) {}
+/// Attributes of the library's initialization, and the spans its allocation must not touch.
+priv fn init_attributes(s: cafe.System) -> ([u32; 12], Vec<(u32, u32)>) fails { cafe.Failure } {
+    let inputs: Vec<(u32, u32)> = []
+    let out: [u32; 12] = [0; 12]
+    out[2] = 0x40_0000
+    let first = s.args[0]
+    let at = first
+    if at != 0 {
+        for i in 0..65u32 {
+            s.aligned(1, at, 4, false)?
+            let tag = s.word(at)
+            if tag == 0 { inputs.push((first, at - first + 4)); break }
+            require(i < 64)?
+            s.span(1, at, 8, false)?
+            if tag < 12 { out[tag.to_u64()] = s.word(at + 4) }
+            if at > 0xffff_fff7 { fail cafe.unreadable(1, 0, 4, false) }
+            at += 8
+        }
+    }
+    if out[2] == 0 { out[2] = 0x40_0000 }
+    out[2] = round_up(std.num.max(out[2], 0x2000), 64)?
+    if out[1] != 0 { aligned(s.memory, 1, out[1], out[2], 64, true)? }
+    let argc = out[7]
+    let argv = out[8]
+    require(argc <= 64)?
+    if argc == 0 { return (out, inputs) }
+    s.aligned(1, argv, argc * 4, false)?
+    inputs.push((argv, argc * 4))
+    let remaining: u32 = 4096
+    for i in 0..argc {
+        let start = s.word(argv + i * 4)
+        let p = start
+        while true {
+            require(remaining != 0)?
+            if !s.memory.check(p, 1, false) { fail cafe.unreadable(1, p, 1, false) }
+            remaining -= 1
+            if s.byte(p) == 0 { inputs.push((start, p - start + 1)); break }
+            if p == 0xffff_ffff { fail cafe.unreadable(1, 0, 1, false) }
+            p += 1
+        }
+    }
+    (out, inputs)
+}
 
-/// Display work due by `cycle`. A callback is only handed out when `deliver` is set.
-pub fn State.advance(mut own: State, mut s: cafe.System, cycle: u64, deliver: bool) -> Option<cafe.Return> fails { cafe.Failure } { .None }
-/// Whether guest writes can still satisfy a wait.
-pub fn State.watching(own: State) -> bool { false }
-/// Hold callbacks due at or before `through` for an earlier one that is still running.
-pub fn State.defer_before(mut own: State, through: Option<u64>) {}
-pub fn State.recipient(mut own: State, thread: u32) {}
-pub fn State.deadline(own: State) -> Option<u64> { .None }
-pub fn State.wake_deadline(own: State) -> Option<u64> { .None }
-pub fn State.draw_applet(mut own: State, mut s: cafe.System, drc: bool, layer: cafe.Layer) {}
-pub fn State.clear_applet(mut own: State, which: cafe.Applet) {}
-pub fn State.tv_size(own: State) -> Option<(u32, u32)> { .None }
-/// Change drawing for a foreground transition, then answer `after`.
-pub fn State.foreground(mut own: State, mut s: cafe.System, snapshot: bool, move after: cafe.Return) -> cafe.Return fails { cafe.Failure } { after }
+fn State.init(mut own: State, mut s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let (values, inputs) = init_attributes(s)?
+    own.available(.Pool)?
+    if own.live { return .Void }
+    if values[1] != 0 { return own.start(s, values, values[1])? }
+    own.allocate(mut s, Request { object: .Pool, size: values[2], align: 256, inputs, supply: .Pool(values) })?
+}
+
+fn State.start(mut own: State, s: cafe.System, values: [u32; 12], base: u32) -> cafe.Return fails { cafe.Failure } {
+    require(base != 0 && !own.live)?
+    let regs = Registers.new()
+    regs.identities = std.mem.replace(mut own.session.regs.identities, Set.new())
+    let blank = s.cycle / PERIOD
+    own.session = Session {
+        regs
+        display: Display { blank, first: blank }
+        pool: Binding.new(base, values[2])
+        owns_pool: values[1] == 0
+    }
+    own.live = true
+    own.sync_locks()
+    .Void
+}
+
+/// Count everything issued so far as one submission.
+fn State.submit(mut own: State, m: cafe.Memory, cycle: u64) fails { cafe.Failure } {
+    own.active()?
+    own.session.pool.check(m, 1, true)?
+    own.session.submitted = next_stamp(own.session.submitted, cycle)
+    if !own.blocked() { own.session.retired = own.session.submitted }
+    own.stats.submissions += 1
+}
+
+/// Execute one inline operation. False means it has to run again later.
+fn State.execute(mut own: State, mut m: cafe.Memory, cycle: u64, p: [u32]) -> bool fails { cafe.Failure } {
+    let n = p.len
+    match p[0] {
+        0x2c | 0x30 | 0x34 | 0x38 | 0x44 | 0x68 | 0x6c | 0x174 => own.execute_surface(mut m, p)?
+        0x1b8 | 0x1e8 | 0x23c | 0x2c4 | 0x218 => own.execute_view(mut m, p)?
+        0x138 | 0x13c | 0x140 | 0x144 | 0x180 | 0x284 | 0x288 => own.execute_query(mut m, p)?
+        0x1e4 if n == 1 => {
+            own.active()?
+            own.session.regs.write(mut m, defaults())?
+        }
+        0x220 if n == 3 => {
+            own.active()?
+            own.session.regs.write(mut m, [(0x28d28, p[1]), (0x28d2c, p[2])])?
+        }
+        0x278 if n == 3 => {
+            require(p[1] <= 8)?
+            own.active()?
+            let current = own.session.regs.get(0x28d0c)
+            if p[2] != 0 || (current >> 16) & 15 == p[1] + 1 {
+                let field = if p[2] != 0 { p[1] + 1 } else { 0 }
+                own.session.regs.write(mut m, [(0x28d0c, current & ~(15 << 16) | field << 16)])?
+            }
+        }
+        0x48 | 0x4c if n == 1 => {
+            own.active()?
+            own.stats.tags += 1
+            if own.verify >= 3 { own.stats.verification.tags += 1 }
+        }
+        0x12c if n == 4 => invalidation(m, p[1], p[2], p[3])?
+        0x3c | 0x130 => return own.produce(mut m, p)?
+        _ => own.execute_event(mut m, cycle, p)?
+    }
+    true
+}
+
+fn invalidation(m: cafe.Memory, mask: u32, address: u32, size: u32) fails { cafe.Failure } {
+    require(mask <= 0x1ff || mask == 0xffff_ffff)?
+    if size != 0 && !(address == 0 && size == 0xffff_ffff) { Binding.new(address, size).check(m, 2, false)? }
+}
+
+fn State.redundancy(mut own: State, repeated: bool) {
+    if repeated && own.live && own.verify >= 1 { own.stats.verification.redundant_binds += 1 }
+}
+
+priv fn dma_copy(mut s: cafe.System) fails { cafe.Failure } {
+    let to = s.args[0]
+    let from = s.args[1]
+    let count = s.args[2]
+    let swap = s.args[3]
+    let size = times(count, 4)?
+    s.span(1, to, size, true)?
+    s.span(2, from, size, false)?
+    require(swap <= 3 && (swap != 3 || count & 1 == 0))?
+    if size == 0 { return }
+    // Disjoint ordinary pages can be streamed. Overlapping bytes and tiling views need a copy
+    // before the first write.
+    let snapshot = cafe.overlaps(to, size, from, size) || Binding.new(from, size).is_aperture() || Binding.new(to, size).is_aperture()
+    let chunk = if snapshot { size } else { std.num.min(size, 64 * 1024) }
+    let storage = Vec.zeroed_u8(chunk.to_u64())
+    let group = 1u64 << swap.to_u64()
+    let done: u32 = 0
+    while done < size {
+        let n = std.num.min(size - done, chunk)
+        let _ = s.memory.read(from + done, mut storage[0..n.to_u64()])
+        if swap != 0 {
+            let i: u64 = 0
+            while i < n.to_u64() {
+                for j in 0..group / 2 {
+                    let b = storage[i + j]
+                    storage[i + j] = storage[i + group - 1 - j]
+                    storage[i + group - 1 - j] = b
+                }
+                i += group
+            }
+        }
+        s.put(to + done, storage[0..n.to_u64()])
+        if size - done == n { break }
+        done += n
+    }
+}
+
+priv fn optional(n: Option<u64>) -> std.json.Value { if n is .Some(value) { cafe.number(value) } else { .Null } }
+priv fn optional_word(n: Option<u32>) -> std.json.Value { if n is .Some(value) { cafe.number(value.to_u64()) } else { .Null } }
+
+fn Presentations.report(p: Presentations) -> std.json.Value {
+    let out = cafe.Fields {}
+    out.put("copies", cafe.number(p.copies))
+    out.put("marks", cafe.number(p.marks))
+    out.put("presentations", cafe.number(p.presentations))
+    out.put("visible", cafe.number(p.visible))
+    out.put("first_cycle", optional(p.first_cycle))
+    out.put("last_cycle", optional(p.last_cycle))
+    out.put("width", optional_word(p.width))
+    out.put("height", optional_word(p.height))
+    out.build()
+}
+
+pub fn report(own: State, mut out: cafe.Fields) {
+    let stats = own.stats
+    let checks = cafe.Fields {}
+    checks.put("redundant_binds", cafe.number(stats.verification.redundant_binds))
+    checks.put("empty_draws", cafe.number(stats.verification.empty_draws))
+    checks.put("tags", cafe.number(stats.verification.tags))
+    let gx2 = cafe.Fields {}
+    gx2.put("submissions", cafe.number(stats.submissions))
+    gx2.put("profiled_lists", cafe.number(stats.profiled_lists))
+    gx2.put("profiled_bytes", cafe.number(stats.profiled_bytes))
+    gx2.put("swaps", cafe.number(stats.swaps))
+    gx2.put("flips", cafe.number(stats.flips))
+    gx2.put("vsyncs", cafe.number(stats.vsyncs))
+    gx2.put("draws", cafe.number(stats.draws))
+    gx2.put("passed_samples", cafe.number(stats.passed_samples))
+    gx2.put("tags", cafe.number(stats.tags))
+    gx2.put("verification", checks.build())
+    gx2.put("tv", stats.outputs[0].report())
+    gx2.put("gamepad", stats.outputs[1].report())
+    out.put("gx2", gx2.build())
+}

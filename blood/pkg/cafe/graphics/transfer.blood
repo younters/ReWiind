@@ -1,0 +1,197 @@
+/// Image transfers of a single slice. Every view taking part is validated before the first
+/// write. The source is copied only if it can alias a destination.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+pub enum Operation { Copy, Resolve, ConvertDepth, Scan([u32; 2]) }
+
+pub struct Source { image: Image, slice: u32, frozen: Option<cafe.Memory> = .None }
+
+@derive(Copy)
+pub struct Transfer {
+    to: Image
+    slice: u32
+    width: u32
+    height: u32
+    from_width: u32
+    from_height: u32
+    exact: bool
+    blocks: bool
+    depth: bool
+}
+
+/// Compressed blocks move as they are, also into an integer format of the same size.
+priv fn whole_blocks(a: Format, b: Format) -> bool { (a.bc() || b.bc()) && (a == b || a.bytes() == b.bytes() && (a.integer() || b.integer())) }
+
+pub fn Source.new(image: Image, slice: u32) -> Source fails { cafe.Failure } {
+    require(slice < image.level.main.slices)?
+    Source { image, slice }
+}
+
+pub fn Source.prepare(mut from: Source, m: cafe.Memory, to: Image, slice: u32, op: Operation) -> Transfer fails { cafe.Failure } {
+    let a = from.image.level.main
+    let b = to.level.main
+    require(slice < b.slices)?
+    require(a.samples == b.samples || a.samples == 1 || b.samples == 1)?
+    let blocks = whole_blocks(a.format, b.format)
+    require(!b.format.bc() || blocks)?
+    let exact = (a.format == b.format || blocks) && a.samples == b.samples
+    let width = if blocks { std.num.min(a.columns(), b.columns()) } else { std.num.min(a.width, b.width) }
+    let height = if blocks { std.num.min(a.lines(), b.lines()) } else { std.num.min(a.height, b.height) }
+    let from_width = width
+    let from_height = height
+    match op {
+        .Scan(scale) => {
+            require(b.samples == 1 && b.format.colour() && a.format.colour())?
+            width = b.width
+            height = b.height
+            from_width = if scale[0] == 0 { a.width } else { std.num.min(scale[0], a.width) }
+            from_height = if scale[1] == 0 { a.height } else { std.num.min(scale[1], a.height) }
+        }
+        .Resolve => require(b.samples == 1 && !b.depth && b.format.colour())?
+        .ConvertDepth => {
+            let _ = a.format.depth_class()?
+            let class = b.format.class()
+            require(b.samples == 1 && !b.format.bc() && b.format != NV12 && (b.format.code == 0x111 || class == 0 || class == 2 || class == 8))?
+            exact = false
+        }
+        .Copy => {}
+    }
+    if b.depth { let _ = b.format.depth_class()? }
+    if a.depth { let _ = a.format.depth_class()? }
+    if from.frozen.is_none() && from.image.aliases(to) {
+        let bytes = Vec.zeroed_u8(from.image.storage.size.to_u64())
+        let _ = m.read(from.image.storage.base, mut bytes)
+        // The copy keeps its tiling, and serves any number of aliasing destinations.
+        let frozen = cafe.Memory.new()
+        try { frozen.map(0, bytes, .Read)? } catch { e => fail cafe.host(e) }
+        from.image.storage.base = 0
+        from.frozen = .Some(move frozen)
+    }
+    Transfer { to, slice, width, height, from_width, from_height, exact, blocks, depth: op == .ConvertDepth }
+}
+
+/// The source texel at the centre of a destination texel.
+priv fn scaled(i: u32, from: u32, to: u32) -> u32 { (2 * i + 1) * from / (2 * to) }
+
+fn Transfer.convert(t: Transfer, from: Source, m: cafe.Memory, x: u32, y: u32, sample: u32) -> Bits {
+    if from.frozen is .Some(frozen) { return t.converted(from.image, from.slice, frozen, x, y, sample) }
+    t.converted(from.image, from.slice, m, x, y, sample)
+}
+
+fn Transfer.converted(t: Transfer, image: Image, z: u32, m: cafe.Memory, x: u32, y: u32, sample: u32) -> Bits {
+    let a = image.level.main
+    let b = t.to.level.main
+    let s = if a.samples == b.samples { sample } else { 0 }
+    if t.exact || t.blocks { return image.raw(m, x, y, z, s) }
+    if t.depth || a.depth {
+        let (depth, stencil) = a.format.depth(image.raw(m, x, y, z, s))
+        if b.depth || t.depth && (try b.format.depth_class()).is_ok() { return b.format.with_depth(Bits {}, depth, stencil, 3) }
+        if t.depth && b.format.code == 0x111 { return Bits.of(stencil.to_u32() << 24) }
+        return b.format.encode([depth, if t.depth { 0.0 } else { stencil.to_f64() / 255.0 }, 0.0, 1.0])
+    }
+    let colour = if a.samples > b.samples { image.resolve(m, x, y, z) } else { image.pixel(m, x, y, z, s) }
+    if b.depth { b.format.with_depth(Bits {}, colour[0], 0, 3) } else { b.format.encode(colour) }
+}
+
+pub fn Transfer.run(t: Transfer, from: Source, mut m: cafe.Memory) {
+    if t.to.level.chroma.is_some() { t.planar(from, mut m); return }
+    let (complete, rows) = t.rgba8_tiles(from, mut m)
+    for y in 0..t.height {
+        let sy = scaled(y, t.from_height, t.height)
+        for x in (if y < rows { complete } else { 0 })..t.width {
+            let sx = scaled(x, t.from_width, t.width)
+            for s in 0..t.to.level.main.samples {
+                let value = t.convert(from, m, sx, sy, s)
+                t.to.store(mut m, x, y, t.slice, s, value)
+            }
+        }
+    }
+}
+
+/// Write complete tiles of a common format in bands. The edges are left to single stores, so
+/// that padding keeps its bytes and any reservation on them. Answers the columns and rows done.
+fn Transfer.rgba8_tiles(t: Transfer, from: Source, mut m: cafe.Memory) -> (u32, u32) {
+    let p = t.to.level.main
+    let width = t.width & ~31
+    let height = t.height & ~15
+    if !t.exact || !(p.format.code == 0x1a || p.format.code == 0x41a) || p.mode != 4 || p.samples != 1 || p.layers != 1 ||
+        t.to.storage.is_aperture() || width == 0 || height == 0 { return (0, 0) }
+    let matched = from.image.level.main == p && t.width == t.from_width && t.height == t.from_height
+    let band = Vec.zeroed_u8(width.to_u64() * 64)
+    let row: Vec<u32> = Vec.filled(width.to_u64(), 0u32)
+    let cached: Option<u32> = .None
+    for part in 0..height / 16 {
+        let top = part * 16
+        let start = top * p.pitch * 4
+        if matched {
+            if from.frozen is .Some(frozen) { let _ = frozen.read(from.image.storage.base + start, mut band) }
+            else { let _ = m.read(from.image.storage.base + start, mut band) }
+        } else {
+            for y in top..top + 16 {
+                let sy = scaled(y, t.from_height, t.height)
+                if cached != .Some(sy) {
+                    // Point scaling often repeats a texel or a whole line.
+                    let last: u32 = 0xffff_ffff
+                    let texel: u32 = 0
+                    for x in 0..width {
+                        let sx = scaled(x, t.from_width, t.width)
+                        if sx != last { texel = t.convert(from, m, sx, sy, 0).lo.to_u32(); last = sx }
+                        row[x.to_u64()] = texel
+                    }
+                    cached = .Some(sy)
+                }
+                let offsets = p.rgba8_tile_row(y)
+                for x in 0..width.to_u64() { std.bytes.store_u32_le_slice(mut band, x / 32 * 2048 + 4 * offsets[x % 32].to_u64(), row[x]) }
+            }
+        }
+        let _ = m.write(t.to.storage.base + start, band)
+    }
+    (width, height)
+}
+
+fn Source.raw(from: Source, m: cafe.Memory, x: u32, y: u32) -> Bits {
+    if from.frozen is .Some(frozen) { return from.image.raw(frozen, x, y, 0, 0) }
+    from.image.raw(m, x, y, 0, 0)
+}
+
+fn Source.uv(from: Source, m: cafe.Memory, x: u32, y: u32) -> u16 {
+    if from.frozen is .Some(frozen) { return from.image.uv(frozen, x, y) }
+    from.image.uv(m, x, y)
+}
+
+fn Source.resolve(from: Source, m: cafe.Memory, x: u32, y: u32) -> [f64; 4] {
+    if from.frozen is .Some(frozen) { return from.image.resolve(frozen, x, y, from.slice) }
+    from.image.resolve(m, x, y, from.slice)
+}
+
+/// A destination with separate chroma, in blocks of four pixels.
+fn Transfer.planar(t: Transfer, from: Source, mut m: cafe.Memory) {
+    for row in 0..(t.height + 1) / 2 {
+        for column in 0..(t.width + 1) / 2 {
+            let by = 2 * row
+            let bx = 2 * column
+            let u: f64 = 0.0
+            let v: f64 = 0.0
+            let count: f64 = 0.0
+            for y in by..std.num.min(by + 2, t.height) {
+                for x in bx..std.num.min(bx + 2, t.width) {
+                    let value = Bits {}
+                    if t.exact { value = from.raw(m, x, y) } else {
+                        let yuv = rgb_to_yuv(from.resolve(m, x, y))
+                        u += yuv[1]
+                        v += yuv[2]
+                        count += 1.0
+                        value = Bits.of(yuv[0].round_ties_even().to_u32())
+                    }
+                    t.to.store(mut m, x, y, 0, 0, value)
+                }
+            }
+            let pair = if t.exact { from.uv(m, column, row) }
+                else { (byte_of(u / count).to_u32() | byte_of(v / count).to_u32() << 8).to_u16() }
+            t.to.store_uv(mut m, column, row, pair)
+        }
+    }
+}
+
+fn byte_of(value: f64) -> u8 { value.round_ties_even().clamp(0.0, 255.0).to_u8() }

@@ -1,0 +1,106 @@
+/// Storage comes from the title's current default heap cells. The built-in targets work on the
+/// runtime heap without another guest import. A replaced target runs as a guest callback, and
+/// the same operation continues with its result.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+pub enum Object { Pool, Transition(u32), Buffer(u32) }
+
+/// What to do with a new allocation.
+pub enum Supply {
+    Pool([u32; 12])
+    Buffer(Descriptor)
+    Transition { id: u64, generation: u64, frame: u64 }
+}
+
+/// `inputs` are spans the allocation must not touch.
+pub struct Request { object: Object, mem1: bool = false, size: u32, align: u32, inputs: Vec<(u32, u32)>, supply: Supply }
+
+fn State.available(own: State, object: Object) fails { cafe.Failure } { require(!own.in_flight.any({ f => f.0 == object }))? }
+
+/// The guest callback for one object has returned.
+fn State.landed(mut own: State, object: Object, thread: u32) fails { cafe.Failure } {
+    let i = own.in_flight.find_index({ f => f.0 == object }) ?? fail cafe.argument()
+    let owner = own.in_flight[i].1
+    let _ = try own.in_flight.remove(i)
+    require(owner == thread)?
+}
+
+/// Whether any live allocation touches a span.
+fn State.owns(own: State, base: u32, size: u32) -> bool {
+    for at in own.owned.keys_view() {
+        if own.owned.lookup(at) is .Some(b) { if cafe.overlaps(base, size, b.base, b.size) { return true } }
+    }
+    false
+}
+
+/// The callback's frame must not cover anything the call still needs.
+fn State.check_frame(own: State, m: cafe.Memory, stack: u32, inputs: [(u32, u32)]) fails { cafe.Failure } {
+    // The shared callback boundary reports a missing stack.
+    if stack & ~15 < 64 { return }
+    let frame = (stack & ~15) - 64
+    for (base, size) in inputs { require(!cafe.overlaps(frame, 64, base, size))? }
+    require(!own.owns(frame, 64))?
+    for (base, size) in m.callback_frames() { require(!cafe.overlaps(frame, 64, base, size))? }
+}
+
+fn State.valid_allocation(own: State, s: cafe.System, address: u32, r: Request) fails { cafe.Failure } {
+    if address == 0 { return }
+    let bad = address % r.align != 0 || !s.memory.check(address, r.size, true) || own.owns(address, r.size) ||
+        r.inputs.any({ i => cafe.overlaps(address, r.size, i.0, i.1) }) || s.frames.any({ i => cafe.overlaps(address, r.size, i.0, i.1) })
+    if bad { fail cafe.unallocated(address, r.size) }
+}
+
+fn State.allocate(mut own: State, mut s: cafe.System, move request: Request) -> cafe.Return fails { cafe.Failure } {
+    let r = move request
+    own.available(r.object)?
+    let target = s.word(cafe.HEAP_CELL + 4)
+    if !r.mem1 && target != cafe.HEAP_ALLOC + 4 {
+        require(s.memory.executable(target))?
+        own.check_frame(s.memory, s.stack, r.inputs)?
+        if s.stack & ~15 >= 64 { r.inputs.push(((s.stack & ~15) - 64, 64)) }
+        r.inputs.append_copy(s.frames)
+        own.in_flight.push((r.object, s.thread))
+        return .Callback { target, args: [r.size, r.align], resume: .Graphics(.Allocated { thread: s.thread, request: move r }) }
+    }
+    r.inputs.append_copy(s.frames)
+    for at in own.owned.keys_view() { if own.owned.lookup(at) is .Some(b) { r.inputs.push((b.base, b.size)) } }
+    let base = cafe.runtime.allocate_graphics(mut s, r.mem1, r.size, r.align.to_i32(), r.inputs)
+    own.supplied(mut s, move r, base)?
+}
+
+/// Check an allocation and hand it to its purpose. Zero means the heap had no space.
+fn State.supplied(mut own: State, mut s: cafe.System, move r: Request, base: u32) -> cafe.Return fails { cafe.Failure } {
+    own.valid_allocation(s, base, r)?
+    let size = r.size
+    let result = match r.supply {
+        .Pool(attributes) => own.start(s, attributes, base)?
+        .Buffer(buffer) => own.buffer_supplied(mut s, buffer, base, size)?
+        .Transition { id, generation, frame } => own.transition_supplied(mut s, id, generation, frame, base, size)?
+    }
+    if base != 0 { own.owned.insert(base, Binding.new(base, size)) }
+    result
+}
+
+/// Return a buffer's storage, then clear its descriptor.
+fn State.release(mut own: State, mut s: cafe.System, buffer: Descriptor) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let base = buffer.address
+    let mem1 = buffer.flags & MEM1 != 0
+    own.available(.Buffer(at))?
+    let b = own.owned.lookup(base) ?? fail cafe.argument()
+    b.check(s.memory, 1, true)?
+    let target = s.word(cafe.HEAP_CELL + 8)
+    if mem1 || target == cafe.HEAP_ALLOC + 8 {
+        cafe.runtime.release(mut s, mem1, base)?
+        own.free_mapped(mut s.memory, base, b.size)
+        return own.destroyed(mut s, buffer)?
+    }
+    require(s.memory.executable(target))?
+    own.check_frame(s.memory, s.stack, [(at, 16)])?
+    own.in_flight.push((.Buffer(at), s.thread))
+    // Ownership passes to the hook exactly once. The descriptor keeps its bytes until the hook
+    // returns, even if its thread exits.
+    own.free_mapped(mut s.memory, base, b.size)
+    .Callback { target, args: [base], resume: .Graphics(.Released { thread: s.thread, buffer }) }
+}
