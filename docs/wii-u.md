@@ -46,18 +46,18 @@ Outputs must lie outside the title's own folder.
 ./target/rewiind wii-u play "/path/to/title.wua"
 ```
 
-This opens a window with both screens, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
+This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
 `--title-id`, `--update-version`, `--rpx` and `--system` choose the title as above. The other options are:
 
 | Option | Behavior |
 | --- | --- |
-| `--layout NAME` | Begin with `inset` (the television with the GamePad in its corner, the default), `beside`, `tv` or `gamepad`. |
+| `--layout NAME` | Begin with `inset` (the television with the GamePad in its corner, the default), `beside`, `tv`, `gamepad` or `windows` (each screen in a window of its own). |
 | `--storage FOLDER` | Keep the saves here. The default is `Wii U` in the ReWiind folder. |
 | `--config FILE` | Take the key and controller bindings and the volume from this file instead of the Wii settings. |
 | `--volume N`, `--mute`, `--no-audio` | Loudness from 0 to 1, silence, or no sound output at all. |
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
-| `--window-png FILE` | Save the last picture of the window. |
+| `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
 | `--renderer NAME` | `software` (the default) draws exactly and slowly. `metal` draws on the GPU. |
 
@@ -74,6 +74,8 @@ A controller's buttons go by their place, and both stick presses count. The keyb
 | Touch screen | Click or drag on the GamePad's picture |
 
 F2 goes to the next layout.
+
+With the layout `windows`, the television stays in the main window and the GamePad gets a second one. It opens next to the main window or below it if the display has room for both, else on another display or over the corner of the main window. Each window can be moved, resized and made fullscreen on its own, on any display, and keeps the shape of its picture. The mouse touches the screen only in the GamePad window, while the keyboard and controllers work whichever of the two is in front. Closing the GamePad window goes back to the layout from before; closing the main window ends the play. A window that is covered, minimized or slow does not hold up the other one or the title. During one play the GamePad window opens again where it was. This layout needs Metal.
 
 Each title has a folder in the storage folder, named by its title ID, with `user.save` and `common.save`. They are written when the title flushes its save and when it ends. A new file replaces the old one only once it is complete. A save that cannot be read is left alone, and the title does not start until it is moved away. A program without a title ID keeps no saves.
 
@@ -98,7 +100,7 @@ python3 scripts/cafe/check.py --exe target/rewiind
 python3 scripts/cafe/blocks.py
 ```
 
-`play.py` plays a synthetic title in a real window for about 15 seconds. It checks the picture of each layout, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen.
+`play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen.
 
 ```sh
 python3 scripts/cafe/play.py
