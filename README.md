@@ -2,7 +2,7 @@
 
 Alchemii runs GameCube and Wii games on your computer. It translates PowerPC code from a disc image into native code for the desktop or WebAssembly for a browser. The original image stays on your drive and supplies the game data as you play.
 
-- Browse a folder of games and launch them from the library.
+- Use the native homescreen or upload your Wii dump
 - Use a gamepad, a keyboard and mouse, or a Wii Remote.
 - Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
 - Adjust the resolution, aspect ratio and filtering for each game.
