@@ -1,0 +1,207 @@
+/// Guest code compiled into blocks. They run until something is due, or up to an instruction that only the interpreter
+/// can do. They store in place unless a store must do more than change bytes.
+namespace cafe
+
+/// What blocks see besides the memory. It stays where it is while they run.
+@repr(C)
+pub struct Guest {
+    pub cpu: ppc.Cpu
+    /// Not 0 while stores must go through `Memory`.
+    armed: u32
+    core: u32
+    /// Where the memory and the bytes of its pages are.
+    flat: u64
+    pages: u64
+    /// The cycle at which the chain must end.
+    limit: u64
+}
+
+/// Offsets in `Guest`.
+const CPU_AT: u32 = 0
+const ARMED_AT: u32 = 4832
+
+fn Guest.new() -> Guest { Guest { cpu: ppc.Cpu.new(), armed: 0, core: 0, flat: 0, pages: 0, limit: 0 } }
+
+pub shareable extern service Chains {
+    /// Enters a chain. The blocks use what follows the first two arguments by the addresses in the chain.
+    @indirect fn enter(code: u64, mut chain: jit.Chain, block: u64, mut guest: Guest, mut flat: [u8], pages: [u8])
+}
+
+pub shareable extern service Places {
+    fn of_targets(targets: [jit.Target]) -> u64 = "rewiind_jit_address"
+    fn of_bytes(items: [u8]) -> u64 = "rewiind_jit_address"
+    fn of_guest(mut guest: Guest) -> u64 = "rewiind_jit_address"
+    @c_symbol("rewiind_cafe_float_transfer") fn float_transfer() -> std.ffi.CFn<u64>
+    @c_symbol("rewiind_cafe_paired_transfer") fn paired_transfer() -> std.ffi.CFn<u64>
+    @c_symbol("rewiind_cafe_float_op") fn float_op() -> std.ffi.CFn<u64>
+    @c_symbol("rewiind_cafe_time_base") fn time_base() -> std.ffi.CFn<u64>
+}
+
+/// What running blocks needs of the system.
+pub bundle Native = { Chains, Places, jit.CodePages }
+
+struct Blocks {
+    jit: jit.Jit
+    /// Instructions that ran in blocks, by module.
+    counts: Vec<u64>
+}
+
+const LAYOUT: jit.Layout = jit.Layout {
+    at: jit.Offsets {
+        gpr: CPU_AT, fpr: 128, pc: 640, cr: 644, lr: 648, ctr: 652, xer: 656, fpscr: 660, msr: 664, spr: 668, fast_mem_mask: ARMED_AT
+        checked_read1: 1, checked_read2: 1, mem2_bytes: 0, copy_line_shift: 0, mem1_copy_lines: 0, mem2: 0, watched2: 0, copy_lines: 0
+    }
+    // Only so that sums and products of doubles are done in place. User code cannot write MSR.
+    enable: .Some(jit.EnableOffsets { quiet: 0, until: 0, time: 0, back_limit: 0, cost: 0, writes: 0, float_ops: 0 })
+    target_bits: jit.TARGET_BITS, pages_first: .Never, play: .None, pages: jit.PageOffsets { pointer: 0, code_pages: 0, direct: 0 }
+    flat: .Some(jit.Flat { read: 0, write: 6, read_on: 4, write_on: 5 })
+}
+
+/// Compiles guest code from now on, if this computer's processor can run it.
+fn Process.start_blocks(mut p: Process) needs { Native } {
+    if !(std.os.host_arch_raw() is .Some(.Aarch64)) { return }
+    let helpers = jit.Helpers {
+        load: 0, store: 0, store_hook: 0, multiple: 0, cache_op: 0, write_msr: 0
+        float_transfer: Places.float_transfer().raw(), paired_transfer: Places.paired_transfer().raw()
+        float_op: Places.float_op().raw(), time_base: Places.time_base().raw()
+    }
+    p.guest.flat = Places.of_bytes(p.services.system.memory.flat)
+    p.guest.pages = Places.of_bytes(p.services.system.memory.pages)
+    p.blocks = .Some(Blocks { jit: jit.Jit.new_flat(LAYOUT, helpers), counts: Vec.filled(p.counts.len(), 0u64) })
+}
+
+fn Process.stop_blocks(mut p: Process) needs { Native } {
+    if std.mem.replace(mut p.blocks, .None) is .Some(b) {
+        let b = move b
+        b.jit.release()
+    }
+}
+
+/// Run one code section up to a cycle, or up to a store that someone waits for.
+fn Process.translated(mut p: Process, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { Native } {
+    let .Some(b) = std.mem.replace(mut p.blocks, .None) else { return .None }
+    let b = move b
+    let failed = p.run_blocks(mut b, start, end, owner, limit)
+    p.blocks = .Some(move b)
+    failed
+}
+
+fn Process.run_blocks(mut p: Process, mut b: Blocks, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { Native } {
+    let chain = jit.Run.new().chain
+    chain.record = Places.of_guest(mut p.guest)
+    chain.mem1 = p.guest.flat
+    chain.watched1 = p.guest.pages
+    p.guest.limit = limit
+    p.guest.core = p.services.system.running
+    let from = jit.NO_BLOCK
+    while p.services.system.clock < limit {
+        let pc = p.guest.cpu.pc
+        if pc < start || pc >= end { return .None }
+        let look = b.jit.look(mut p.services.system, mut p.guest.cpu, pc, from)
+        from = jit.NO_BLOCK
+        let .Block(block) = look else {
+            if move p.stretch(start, end, if look == .Never { p.services.system.clock + 1 } else { limit }) is .Some(detail) { return .Some(detail) }
+            if p.services.system.memory.written { return .None }
+            continue
+        }
+        let .Some(code) = b.jit.flat_entry(mut p.services.system, mut p.guest.cpu) else { return .None }
+        let left = limit - p.services.system.clock
+        chain.targets = Places.of_targets(b.jit.flat_targets(p.guest.cpu.msr))
+        chain.admitted = left
+        chain.last_pc = 0
+        p.guest.armed = if p.services.system.memory.diverts() { 1 } else { 0 }
+        chain.mask = p.guest.armed
+        Chains.enter(code, mut chain, block, mut p.guest, mut p.services.system.memory.flat, p.services.system.memory.pages)
+        p.services.system.clock = limit - chain.admitted
+        b.counts[owner] += left - chain.admitted
+        if chain.ended == jit.ABORTED {
+            if chain.completed != 0 { p.caller = p.guest.cpu.pc.wrapping_sub(4) }
+            if move p.stretch(start, end, p.services.system.clock + 1) is .Some(detail) { return .Some(detail) }
+            if p.services.system.memory.written { return .None }
+            continue
+        }
+        if chain.last_pc != 0 { p.caller = chain.last_pc }
+        from = chain.block
+        if from == jit.NO_BLOCK {
+            // The next block is longer than what is left.
+            while p.services.system.clock < limit {
+                if move p.stretch(start, end, limit) is .Some(detail) { return .Some(detail) }
+                if p.services.system.memory.written || p.guest.cpu.pc < start || p.guest.cpu.pc >= end { return .None }
+            }
+        }
+    }
+    .None
+}
+
+/// Interpret one code section up to a cycle, a branch, an instruction that no block takes, or a store that someone
+/// waits for.
+fn Process.stretch(mut p: Process, start: u32, end: u32, limit: u64) -> Option<Fields> {
+    while p.services.system.clock < limit {
+        let pc = p.guest.cpu.pc
+        if pc < start || pc >= end { return .None }
+        let slot = (pc >> 2).to_u64() & (LINES - 1)
+        if p.keys[slot] != pc {
+            let word = p.services.system.memory.fetch(pc) ?? return .Some(memory_fault("alignment", pc, 4, "execute"))
+            p.keys[slot] = pc
+            p.ops[slot] = lower(word)
+        }
+        let op = p.ops[slot]
+        if (try execute(mut p.services.system, mut p.guest.cpu, op)) is .Err(error) { return .Some(instruction_fault(p.guest.cpu, op, error)) }
+        p.services.system.clock += 1
+        p.caller = pc
+        if op is .Branch(_) || p.services.system.memory.written || jit.is_left_out(op) { return .None }
+    }
+    .None
+}
+
+/// The word that the shared decoder knows an instruction by. What user code cannot have becomes one that no block takes.
+fn code_word(word: u32) -> u32 {
+    match hint(word) {
+        .Some(true) => 0x6000_0000
+        .Some(false) => 0
+        .None => word
+    }
+}
+
+/// Code is never translated and never changes. Time is the driver's affair.
+impl jit.Console for System {
+    fn bats_are_current(s: System) -> bool { true }
+    fn code_keys(mut s: System, mut cpu: ppc.Cpu) -> jit.Keys { jit.Keys { msr: cpu.msr & (ppc.MSR_IR | ppc.MSR_PR), bats: 0, code: 0 } }
+    fn code_through_bat(s: System, cpu: ppc.Cpu, address: u32) -> Option<u32> { .Some(address) }
+    fn code_through_page(s: System, cpu: ppc.Cpu, address: u32) -> Option<u32> { .None }
+    fn touch_code_page(mut s: System, mut cpu: ppc.Cpu, address: u32) {}
+    fn code_word(mut s: System, cpu: ppc.Cpu, slot: u32) -> u32 { 0 }
+    fn set_code_word(mut s: System, slot: u32, value: u32) {}
+    fn has_page_table(s: System, cpu: ppc.Cpu) -> bool { false }
+    fn code_line(s: System, physical: u32) -> Option<[u32; 8]> {
+        let line: [u32; 8] = [0; 8]
+        for i in 0..8u32 { if s.memory.fetch(physical + i * 4) is .Some(word) { line[i.to_u64()] = code_word(word) } }
+        .Some(line)
+    }
+    fn is_bound_code(s: System, physical: u32) -> bool { false }
+    fn is_passed_over(s: System, physical: u32) -> bool { false }
+    fn built_code(s: System, physical: u32) -> Option<jit.Built> { .None }
+    fn own_word(s: System, physical: u32) -> Option<u32> { .None }
+    fn is_shortcut(s: System, address: u32, physical: u32, loops: [(u32, u32)]) -> bool { false }
+    fn probe_section(s: System, physical: u32, address: u32, word: u32, next: Option<u32>) -> jit.Probe { .Never }
+    fn probes_forgotten(s: System) -> u64 { 0 }
+
+    fn block_limits(s: System) -> jit.Limits { jit.Limits { time: s.clock, hardware_due: FOREVER, back_limit: FOREVER, cycles_per_instruction: 1, interval: 0 } }
+    fn renew_limits(mut s: System, mut cpu: ppc.Cpu, deadline: u64) {}
+    fn memory_mask(s: System, cpu: ppc.Cpu) -> u32 { if s.memory.diverts() { 1 } else { 0 } }
+    fn clears_interrupts_quietly(s: System) -> bool { false }
+    fn marks_pages(s: System) -> bool { false }
+    fn pass_block_time(mut s: System, instructions: u64, interval: u32) { s.clock += instructions }
+    fn drop_limits(mut s: System) {}
+    fn note_step_arrival(mut s: System, mut cpu: ppc.Cpu, deadline: u64) -> bool { false }
+    fn wants_stop(s: System) -> bool { false }
+    fn finish_block_run(mut s: System, mut cpu: ppc.Cpu) {}
+
+    fn load_for_block(mut s: System, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> Option<u64> { .None }
+    fn load_pair_for_block(mut s: System, mut cpu: ppc.Cpu, address: u32, register: u8, gqr: u8, single: bool) -> bool { false }
+    fn move_multiple_for_block(mut s: System, mut cpu: ppc.Cpu, address: u32, first: u8, write: bool) -> bool { false }
+    fn note_block_store(mut s: System, cpu: ppc.Cpu, offset: u32, bytes: u32) {}
+    fn arm_locked_cache(mut s: System, cpu: ppc.Cpu, address: u32) {}
+    fn time_base_after(s: System, instructions: u32) -> u64 { (s.clock + instructions.to_u64()) / 20 }
+    fn write_msr_for_block(mut s: System, mut cpu: ppc.Cpu, instructions: u32, value: u32) -> bool { false }
+}
