@@ -1,13 +1,30 @@
+/// One 4 GiB reservation backs the whole effective address space, so a guest address is also
+/// the host offset. The host commits a page when it is first written. Addresses never alias as
+/// they do on a Wii. The tiling aperture is the only second view of the same bytes.
 namespace cafe
 
 pub fn load_be(bytes: [u8], at: u64, width: u8) -> u64 {
-    let result: u64 = 0
-    for i in 0..width.to_u64() { result = (result << 8) | bytes[at + i].to_u64() }
-    result
+    match width {
+        1 => bytes[at].to_u64()
+        2 => std.bytes.load_u16_be(bytes, at).to_u64()
+        4 => std.bytes.load_u32_be(bytes, at).to_u64()
+        8 => std.bytes.load_u64_be(bytes, at)
+        _ => {
+            let result: u64 = 0
+            for i in 0..width.to_u64() { result = (result << 8) | bytes[at + i].to_u64() }
+            result
+        }
+    }
 }
 
 pub fn store_be(mut bytes: [u8], at: u64, width: u8, value: u64) {
-    for i in 0..width.to_u64() { bytes[at + i] = (value >> (8 * (width.to_u64() - 1 - i))).to_u8() }
+    match width {
+        1 => bytes[at] = value.to_u8()
+        2 => std.bytes.store_u16_be_slice(mut bytes, at, value.to_u16())
+        4 => std.bytes.store_u32_be_slice(mut bytes, at, value.to_u32())
+        8 => std.bytes.store_u64_be_slice(mut bytes, at, value)
+        _ => for i in 0..width.to_u64() { bytes[at + i] = (value >> (8 * (width.to_u64() - 1 - i))).to_u8() }
+    }
 }
 
 pub struct Error { pub reason: str }
@@ -15,35 +32,72 @@ pub struct Error { pub reason: str }
 @derive(Copy, Eq)
 pub enum Permission { Read, Write, Execute }
 
+const SPACE: u64 = 0x1_0000_0000
+const PAGE: u64 = 4096
+const APERTURE: u64 = 0xe800_0000
+const APERTURE_END: u64 = 0xec00_0000
+
+const READ: u8 = 1
+const WRITE: u8 = 2
+const EXECUTE: u8 = 4
+/// The page has more than one answer. Ask the ordered mappings.
+const MIXED: u8 = 0x80
+
+fn Permission.bits(p: Permission) -> u8 {
+    match p { .Read => READ, .Write => READ | WRITE, .Execute => READ | EXECUTE }
+}
+
 struct Region {
     base: u32
-    bytes: Vec<u8>
+    size: u64
     permission: Permission
+    /// Offsets of complete words a guest may store in an otherwise read-only service record.
+    words: Vec<u32> = []
+}
+
+fn Region.end(r: Region) -> u64 { r.base.to_u64() + r.size }
+
+fn Region.allows(r: Region, bit: u8, start: u32, size: u64) -> bool {
+    if r.permission.bits() & bit != 0 { return true }
+    bit == WRITE && size == 4 && start >= r.base && r.words.contains(start - r.base)
+}
+
+struct View { base: u32, size: u32, tiling: Tiling }
+
+/// Pages as they were when the draw began, for shader and texture inputs and for rollback.
+struct Draw {
+    pages: Map<u32, Vec<u8>> = Map.new()
+    recent: [u32; 2] = [0xffff_ffff; 2]
+    lowest: u32 = 0xffff_ffff
+    highest: u32 = 0
+    reservation: Option<u32> = .None
+    written: bool = false
 }
 
 pub struct Memory {
+    flat: Vec<u8>
+    pages: Vec<u8>
     regions: Vec<Region> = []
+    views: Vec<View> = []
     reservation: Option<u32> = .None
+    draw: Option<Draw> = .None
+    /// Set while any write has to do more than change bytes.
+    armed: bool = false
+    watching: bool = false
+    written: bool = false
+    callbacks: Map<u32, Vec<(u32, u32)>> = Map.new()
+    unmapped: Vec<(u32, u32)> = []
+    mem2: u32 = 0
+    stats: [u32; 6] = [0; 6]
+    templates: Vec<(u32, Vec<u8>)> = []
+    groups: Vec<u32> = []
 }
 
-pub fn Memory.new() -> Memory { Memory {} }
-
-/// Use the entire effective address, including its high bits. No Wii aliases.
-pub fn Memory.map(mut m: Memory, base: u32, move bytes: Vec<u8>, permission: Permission) fails { Error } {
-    if bytes.is_empty() { return }
-    let end = base.to_u64() + bytes.len()
-    if end > 0x1_0000_0000 || base < 0xec00_0000 && end > 0xe800_0000 {
-        fail Error { reason: "invalid Café mapping" }
-    }
-    let i = m.before(base)
-    if i > 0 && m.regions[i-1].end() > base.to_u64() || i < m.regions.len() && m.regions[i].base.to_u64() < end {
-        fail Error { reason: "overlapping Café mappings" }
-    }
-    let mapped = Region { base, bytes: move bytes, permission }
-    try { m.regions.insert(i, move mapped)? } catch { _ => fail Error { reason: "invalid mapping position" } }
+pub fn Memory.new() -> Memory {
+    Memory { flat: Vec.zeroed_u8(SPACE), pages: Vec.zeroed_u8(SPACE / PAGE) }
 }
 
-fn Region.end(r: Region) -> u64 { r.base.to_u64() + r.bytes.len() }
+fn in_aperture(address: u32) -> bool { address >= 0xe800_0000 && address < 0xec00_0000 }
 
 /// Index of the first mapping starting at or above the address.
 fn Memory.before(m: Memory, address: u32) -> u64 {
@@ -63,50 +117,433 @@ fn Memory.find(m: Memory, address: u32) -> Option<u64> {
     .None
 }
 
-fn Memory.contains(m: Memory, address: u32, size: u32, access: Permission) -> bool {
+/// Recompute the answer for every page that a changed mapping touches.
+fn Memory.publish(mut m: Memory, base: u32, size: u64) {
+    let first = base.to_u64() / PAGE
+    let last = (base.to_u64() + size - 1) / PAGE
+    for page in first..last + 1 {
+        let start = page * PAGE
+        let bits: u8 = 0
+        if m.find(start.to_u32()) is .Some(i) {
+            let r = m.regions[i]
+            bits = if r.end() >= start + PAGE && r.words.is_empty() { r.permission.bits() } else { MIXED }
+        } else {
+            let i = m.before(start.to_u32())
+            if i < m.regions.len() && m.regions[i].base.to_u64() < start + PAGE { bits = MIXED }
+        }
+        m.pages[page] = bits
+    }
+}
+
+fn Memory.insert(mut m: Memory, base: u32, size: u64, permission: Permission) fails { Error } {
+    let end = base.to_u64() + size
+    if end > SPACE { fail Error { reason: "wrapping mapping at ${hex(base)}" } }
+    if base.to_u64() < APERTURE_END && end > APERTURE { fail Error { reason: "the tiling aperture is reserved for aliases" } }
+    let i = m.before(base)
+    if i > 0 && m.regions[i-1].end() > base.to_u64() || i < m.regions.len() && m.regions[i].base.to_u64() < end {
+        fail Error { reason: "overlapping mapping at ${hex(base)}" }
+    }
+    try { m.regions.insert(i, Region { base, size, permission })? } catch { _ => fail Error { reason: "invalid mapping position" } }
+    m.publish(base, size)
+}
+
+/// Install one span. All mappings are readable. None is both writable and executable.
+pub fn Memory.map(mut m: Memory, base: u32, bytes: [u8], permission: Permission) fails { Error } {
+    if bytes.is_empty() { return }
+    m.insert(base, bytes.len(), permission)?
+    let at = base.to_u64()
+    let _ = std.slice.copy_bytes(mut m.flat[at..at + bytes.len()], bytes)
+}
+
+/// Unmapped bytes are always zero, so a zeroed arena needs no host writes.
+pub fn Memory.map_zero(mut m: Memory, base: u32, size: u64) fails { Error } {
+    if size != 0 { m.insert(base, size, .Write)? }
+}
+
+/// Add a live tiling view. Its bytes live in the original image.
+pub fn Memory.map_alias(mut m: Memory, base: u32, size: u32, move tiling: Tiling) fails { Error } {
+    if !in_aperture(base) || size == 0 || base.to_u64() + size.to_u64() > APERTURE_END {
+        fail Error { reason: "invalid tiling aperture extent" }
+    }
+    for v in m.views {
+        if overlap(v.base.to_u64(), v.size.to_u64(), base.to_u64(), size.to_u64()) { fail Error { reason: "overlapping tiling aperture views" } }
+    }
+    m.views.push(View { base, size, tiling: move tiling })
+}
+
+/// Remove exactly the mapping or view created at this address.
+pub fn Memory.unmap(mut m: Memory, base: u32) -> bool {
+    let size: u64 = 0
+    let i = m.before(base)
+    if i < m.regions.len() && m.regions[i].base == base {
+        size = m.regions[i].size
+        let _ = try m.regions.remove(i)
+        std.slice.fill(mut m.flat[base.to_u64()..base.to_u64() + size], 0u8)
+        m.publish(base, size)
+    } else {
+        for v in 0..m.views.len() {
+            if m.views[v].base == base { size = m.views[v].size.to_u64(); let _ = try m.views.remove(v); break }
+        }
+    }
+    if size == 0 { return false }
+    m.unmapped.push((base, size.to_u32()))
+    if m.reservation is .Some(block) && m.invalidates(block, base, size) { m.reservation = .None }
+    true
+}
+
+/// The exact ranges lost since the last service boundary. Bindings retire with their backing.
+fn Memory.take_unmapped(mut m: Memory) -> Vec<(u32, u32)> { std.mem.take(mut m.unmapped) }
+
+fn Memory.arm(mut m: Memory) { m.armed = m.watching || m.draw.is_some() || m.reservation.is_some() }
+
+/// While a device waits for a guest write, the CPU loop revisits pending events after it.
+pub fn Memory.watch_writes(mut m: Memory, enabled: bool) {
+    m.watching = enabled
+    m.written = false
+    m.arm()
+}
+
+fn Memory.backing(m: Memory, address: u32) -> Option<u32> {
+    if !in_aperture(address) { return .Some(address) }
+    for v in m.views {
+        if address >= v.base && address - v.base < v.size {
+            let target = v.tiling.address(address - v.base)
+            return if in_aperture(target) { .None } else { .Some(target) }
+        }
+    }
+    .None
+}
+
+fn Memory.slow(m: Memory, address: u32, size: u64, bit: u8) -> bool {
+    if in_aperture(address) {
+        if address.to_u64() + size > APERTURE_END || bit == EXECUTE { return false }
+        for i in 0..size.to_u32() {
+            let .Some(target) = m.backing(address + i) else { return false }
+            if !m.allowed(target, 1, bit) { return false }
+        }
+        return true
+    }
     let at = address.to_u64()
-    let end = at + size.to_u64()
-    if end > 0x1_0000_0000 { return false }
+    let end = at + size
     while at < end {
         let .Some(i) = m.find(at.to_u32()) else { return false }
         let r = m.regions[i]
-        if access != .Read && r.permission != access { return false }
+        if !r.allows(bit, address, size) { return false }
         at = r.end()
     }
     true
 }
 
+@inline
+fn Memory.allowed(m: Memory, address: u32, size: u64, bit: u8) -> bool {
+    if size == 0 { return true }
+    let end = address.to_u64() + size
+    if end > SPACE { return false }
+    let page = address.to_u64() >> 12
+    let last = (end - 1) >> 12
+    while page <= last {
+        if m.pages[page] & bit == 0 {
+            if m.pages[page] == 0 && !in_aperture(address) { return false }
+            return m.slow(address, size, bit)
+        }
+        page += 1
+    }
+    true
+}
+
+/// Whether the entire span is readable or writable. Zero length is legal anywhere.
+pub fn Memory.check(m: Memory, address: u32, size: u32, write: bool) -> bool {
+    m.allowed(address, size.to_u64(), if write { WRITE } else { READ })
+}
+
+fn Memory.contains(m: Memory, address: u32, size: u32, access: Permission) -> bool {
+    m.allowed(address, size.to_u64(), match access { .Read => READ, .Write => WRITE, .Execute => EXECUTE })
+}
+
+/// Whether the aligned instruction word is mapped and executable.
+pub fn Memory.executable(m: Memory, address: u32) -> bool { address & 3 == 0 && m.allowed(address, 4, EXECUTE) }
+
 fn Memory.fetch(m: Memory, address: u32) -> Option<u32> {
-    if address & 3 != 0 || !m.contains(address, 4, .Execute) { return .None }
+    if !m.executable(address) { return .None }
+    .Some(std.bytes.load_u32_be(m.flat, address.to_u64()))
+}
+
+/// Read all requested bytes, or leave the output untouched and return false.
+pub fn Memory.read(m: Memory, address: u32, mut out: [u8]) -> bool {
+    if !m.allowed(address, out.len, READ) { return false }
+    if in_aperture(address) {
+        for i in 0..out.len { out[i] = m.flat[(m.backing(address + i.to_u32()) ?? 0).to_u64()] }
+        return true
+    }
+    let at = address.to_u64()
+    let _ = std.slice.copy_bytes(mut out, m.flat[at..at + out.len])
+    true
+}
+
+/// A view of a checked span in ordinary memory. Not for aperture addresses.
+pub fn Memory.span(m: Memory, address: u32, size: u32) -> [u8] {
+    m.flat[address.to_u64()..address.to_u64() + size.to_u64()]
+}
+
+pub fn Memory.word(m: Memory, address: u32) -> Option<u32> {
+    if !m.allowed(address, 4, READ) { return .None }
     .Some(Bus.read(m, address, 4).to_u32())
+}
+
+/// A reservation covers an effective 32-byte block, reached through any view of its bytes.
+fn Memory.invalidates(m: Memory, block: u32, address: u32, size: u64) -> bool {
+    let end = (address.to_u64() + size - 1).to_u32()
+    if address <= block | 31 && end >= block { return true }
+    if !in_aperture(block) && !in_aperture(address) { return false }
+    for i in 0..32u32 {
+        let .Some(held) = m.backing(block + i) else { continue }
+        if !in_aperture(address) {
+            if held >= address && held <= end { return true }
+            continue
+        }
+        for a in address..end + 1 { if m.backing(a) == .Some(held) { return true } }
+    }
+    false
+}
+
+fn Memory.remember(mut m: Memory, address: u32, size: u64) {
+    let .Some(draw) = std.mem.replace(mut m.draw, .None) else { return }
+    for page in address.to_u64() / PAGE..(address.to_u64() + size - 1) / PAGE + 1 {
+        let start = (page * PAGE).to_u32()
+        if draw.recent[0] == start || draw.recent[1] == start { continue }
+        draw.recent = [start, draw.recent[0]]
+        draw.lowest = std.num.min(draw.lowest, start)
+        draw.highest = std.num.max(draw.highest, start + 4095)
+        if !draw.pages.contains(start) { draw.pages.insert(start, m.flat[page * PAGE..(page + 1) * PAGE].to_vec()) }
+    }
+    m.draw = .Some(move draw)
+}
+
+/// Bookkeeping due before bytes change. The span is already checked.
+fn Memory.touch(mut m: Memory, address: u32, size: u64) {
+    if m.watching { m.written = true }
+    if m.reservation is .Some(block) && m.invalidates(block, address, size) { m.reservation = .None }
+    if m.draw.is_some() {
+        if in_aperture(address) {
+            for i in 0..size.to_u32() { if m.backing(address + i) is .Some(target) { m.remember(target, 1) } }
+        } else { m.remember(address, size) }
+    }
+    m.arm()
+}
+
+/// Copy bytes only after validating every destination.
+pub fn Memory.write(mut m: Memory, address: u32, bytes: [u8]) -> bool {
+    if !m.allowed(address, bytes.len, WRITE) { return false }
+    m.put(address, bytes)
+    true
+}
+
+/// Store to a checked span.
+fn Memory.put(mut m: Memory, address: u32, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    if m.armed { m.touch(address, bytes.len) }
+    if in_aperture(address) {
+        for i in 0..bytes.len { if m.backing(address + i.to_u32()) is .Some(target) { m.flat[target.to_u64()] = bytes[i] } }
+        return
+    }
+    let at = address.to_u64()
+    let _ = std.slice.copy_bytes(mut m.flat[at..at + bytes.len], bytes)
+}
+
+pub fn Memory.fill(mut m: Memory, address: u32, size: u32, value: u8) -> bool {
+    if !m.allowed(address, size.to_u64(), WRITE) { return false }
+    if size == 0 { return true }
+    if m.armed { m.touch(address, size.to_u64()) }
+    if in_aperture(address) {
+        for i in 0..size { if m.backing(address + i) is .Some(target) { m.flat[target.to_u64()] = value } }
+        return true
+    }
+    std.slice.fill(mut m.flat[address.to_u64()..address.to_u64() + size.to_u64()], value)
+    true
+}
+
+pub fn Memory.set_word(mut m: Memory, address: u32, value: u32) -> bool {
+    if !m.allowed(address, 4, WRITE) { return false }
+    Bus.write(mut m, address, 4, value.to_u64())
+    true
+}
+
+/// Service records live between the entry sentinels and the first title section.
+fn Memory.record(m: Memory, address: u32) -> Option<u64> {
+    if address < 0x0100_0000 || address >= 0x0180_0000 { return .None }
+    let i = m.find(address)?
+    if m.regions[i].base == address && m.regions[i].permission == .Read { .Some(i) } else { .None }
+}
+
+/// Allow complete word stores to these fields of a read-only record. An empty list revokes them.
+fn Memory.set_record_words(mut m: Memory, address: u32, offsets: [u32]) -> bool {
+    let .Some(i) = m.record(address) else { return false }
+    let size = m.regions[i].size
+    if address & 3 != 0 || offsets.any({ o => o & 3 != 0 || o.to_u64() + 4 > size }) { return false }
+    m.regions[i].words = offsets.to_vec()
+    m.publish(address, size)
+    true
+}
+
+/// Refresh a complete record owned by a service. Never guest code or a part of a mapping.
+fn Memory.update_ro(mut m: Memory, address: u32, bytes: [u8]) -> bool {
+    let .Some(i) = m.record(address) else { return false }
+    if m.regions[i].size != bytes.len { return false }
+    m.put(address, bytes)
+    true
+}
+
+/// Begin one synchronous GPU draw. Mappings stay fixed until it ends.
+pub fn Memory.begin_draw(mut m: Memory) {
+    m.draw = .Some(Draw { reservation: m.reservation, written: m.written })
+    m.arm()
+}
+
+fn Memory.in_draw(m: Memory) -> bool { m.draw.is_some() }
+
+/// Keep the writes of a successful draw, or put every page back after a fault.
+pub fn Memory.end_draw(mut m: Memory, commit: bool) {
+    let .Some(draw) = std.mem.replace(mut m.draw, .None) else { return }
+    if !commit {
+        m.reservation = draw.reservation
+        m.written = draw.written
+        for start in draw.pages.keys_view() {
+            if draw.pages.get_view(start) is .Some(bytes) {
+                let _ = std.slice.copy_bytes(mut m.flat[start.to_u64()..start.to_u64() + PAGE], bytes.view_of())
+            }
+        }
+    }
+    m.arm()
+}
+
+/// Shader and image inputs see the bytes from the start of the draw.
+pub fn Memory.read_original(m: Memory, address: u32, mut out: [u8]) -> bool {
+    if !m.read(address, mut out) { return false }
+    let .Some(draw) = m.draw else { return true }
+    if out.is_empty() || draw.pages.is_empty() { return true }
+    if !in_aperture(address) && (address > draw.highest || address.to_u64() + out.len <= draw.lowest.to_u64()) { return true }
+    let i: u64 = 0
+    while i < out.len {
+        let target = m.backing(address + i.to_u32()) ?? 0
+        let offset = target.to_u64() % PAGE
+        let count = if in_aperture(address) { 1 } else { std.num.min(PAGE - offset, out.len - i) }
+        if draw.pages.get_view(target & ~4095) is .Some(before) {
+            let _ = std.slice.copy_bytes(mut out[i..i + count], before[offset..offset + count])
+        }
+        i += count
+    }
+    true
+}
+
+/// Live callback frames, including those of suspended threads.
+fn Memory.callback_frames(m: Memory) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for thread in m.callbacks.keys_view() {
+        if m.callbacks.get_view(thread) is .Some(frames) { for f in frames.view_of() { out.push(f) } }
+    }
+    out
+}
+
+fn Memory.push_callback(mut m: Memory, thread: u32, sp: u32, size: u32) {
+    let frames = m.callbacks.lookup(thread) ?? []
+    frames.push((sp, size))
+    m.callbacks.insert(thread, move frames)
+}
+
+fn Memory.pop_callback(mut m: Memory, thread: u32) {
+    let .Some(frames) = m.callbacks.remove(thread) else { return }
+    let _ = try frames.pop()
+    if !frames.is_empty() { m.callbacks.insert(thread, move frames) }
+}
+
+fn Memory.discard_callbacks(mut m: Memory, thread: u32) { let _ = m.callbacks.remove(thread) }
+
+/// Map the initial thread's copy and keep the relocated bytes for later threads.
+fn Memory.map_tls(mut m: Memory, base: u32, bytes: [u8]) fails { Error } {
+    m.map(base, bytes, .Write)?
+    m.templates.push((base, bytes.to_vec()))
+}
+
+/// Give a worker its own thread storage. Returns its distance from the first thread's copy.
+pub fn Memory.create_thread_tls(mut m: Memory) -> Option<u32> {
+    let end: u64 = 0
+    for (base, bytes) in m.templates { end = std.num.max(end, base.to_u64() + bytes.len()) }
+    if end == 0 { return .Some(0) }
+    let size = aligned(end - TLS_BASE.to_u64(), 0x10000)
+    let at: u64 = 0x5000_0000
+    let slot: u64 = 0
+    while slot < m.groups.len() && at + size > m.groups[slot].to_u64() { at = m.groups[slot].to_u64() + size; slot += 1 }
+    if at + size > 0x6000_0000 { return .None }
+    let bias = at.to_u32() - TLS_BASE
+    let copies = m.templates.clone()
+    for i in 0..copies.len() {
+        if (try m.map(copies[i].0 + bias, copies[i].1, .Write)).is_err() {
+            for j in 0..i { let _ = m.unmap(copies[j].0 + bias) }
+            return .None
+        }
+    }
+    let _ = try m.groups.insert(slot, at.to_u32())
+    .Some(bias)
+}
+
+pub fn Memory.release_thread_tls(mut m: Memory, bias: u32) {
+    let .Some(i) = m.groups.find_index({ g => g == TLS_BASE.wrapping_add(bias) }) else { return }
+    let _ = try m.groups.remove(i)
+    let bases: Vec<u32> = []
+    for (base, _) in m.templates { bases.push(base) }
+    for base in bases { let _ = m.unmap(base + bias) }
+}
+
+/// Record the loader's statistics, then add the application arenas.
+fn Memory.finish_link(mut m: Memory, application: bool) fails { Error } {
+    let end: u64 = 0x0200_0000
+    let largest: u64 = 0
+    let occupied: u64 = 0
+    let data: u64 = 0
+    let top: u64 = 0x1000_0000
+    for r in m.regions {
+        if r.base >= 0x0200_0000 && r.base < 0x1000_0000 {
+            largest = std.num.max(largest, r.base.to_u64() - end)
+            occupied += r.size
+            end = r.end()
+        } else if r.base >= 0x1000_0000 && r.base < 0x4000_0000 {
+            data += r.size
+            top = aligned(r.end(), 0x10000)
+        }
+    }
+    largest = std.num.max(largest, 0x1000_0000 - end)
+    m.mem2 = top.to_u32()
+    m.stats = [occupied.to_u32(), 0, (0x0e00_0000 - occupied).to_u32(), largest.to_u32(), data.to_u32(), 0]
+    if application {
+        m.map_zero(m.mem2, 0x4e00_0000 - top)?
+        m.map_zero(0xf400_0000, 0x0200_0000)?
+        m.map_zero(0xe000_0000, 0x0400_0000)?
+    }
 }
 
 impl Bus for Memory {
     fn permits(bus: Memory, address: u32, size: u32, write: bool) -> bool {
-        bus.contains(address, size, if write { .Write } else { .Read })
+        bus.allowed(address, size.to_u64(), if write { WRITE } else { READ })
     }
     fn read(bus: Memory, address: u32, width: u8) -> u64 {
-        let value: u64 = 0
-        for n in 0..width.to_u32() {
-            let at = address + n
-            let .Some(i) = bus.find(at) else { return 0 }
-            let r = bus.regions[i]
-            value = (value << 8) | r.bytes[(at - r.base).to_u64()].to_u64()
+        if in_aperture(address) {
+            let value: u64 = 0
+            for n in 0..width.to_u32() { value = (value << 8) | bus.flat[(bus.backing(address + n) ?? 0).to_u64()].to_u64() }
+            return value
         }
-        value
+        load_be(bus.flat, address.to_u64(), width)
     }
     fn write(mut bus: Memory, address: u32, width: u8, value: u64) {
-        if bus.reservation is .Some(line) && address.to_u64() < line.to_u64() + 32 && address.to_u64() + width.to_u64() > line.to_u64() {
-            bus.reservation = .None
+        if bus.armed { bus.touch(address, width.to_u64()) }
+        if in_aperture(address) {
+            for n in 0..width.to_u32() {
+                if bus.backing(address + n) is .Some(target) { bus.flat[target.to_u64()] = (value >> (8 * (width.to_u32() - 1 - n)).to_u64()).to_u8() }
+            }
+            return
         }
-        for n in 0..width.to_u32() {
-            let at = address + n
-            let .Some(i) = bus.find(at) else { return }
-            let offset = (at - bus.regions[i].base).to_u64()
-            bus.regions[i].bytes[offset] = (value >> (8 * (width.to_u64() - 1 - n.to_u64()))).to_u8()
-        }
+        store_be(mut bus.flat, address.to_u64(), width, value)
     }
-    fn reserve(mut bus: Memory, line: u32) { bus.reservation = .Some(line) }
+    fn reserve(mut bus: Memory, line: u32) { bus.reservation = .Some(line); bus.armed = true }
     fn consume(mut bus: Memory, line: u32) -> bool {
         let held = bus.reservation == .Some(line)
         bus.reservation = .None
