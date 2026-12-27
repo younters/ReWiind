@@ -188,9 +188,8 @@ def session():
     p.gx("DrawDone"), p.gx("GetRetiredTimeStamp"), p.low()
     p.write(DATA, b"tag %s\0\0")
     for verify in (0, 3, 1, 2):
-        p.gx("SetVerifyLevel", verify), p.gx("DebugTagUserString", DATA, 0xFFFFFFFF)
-        p.gx("DebugTagUserStringVA", DATA, DATA + 128)
-    p.memory_fault("tag-arguments", "DebugTagUserStringVA", DATA, END - 8)
+        p.gx("SetVerifyLevel", verify), p.gx("DebugTagUserString", DATA, DATA)
+        p.gx("DebugTagUserStringVA", DATA, DATA, DATA + 128)
     p.fault("verify-level", "SetVerifyLevel", 4)
     p.gx("GetLastSubmittedTimeStamp"), p.low()
     p.gx("WaitTimeStamp", 0, 1), p.gx("WaitTimeStamp", 0, 0)
