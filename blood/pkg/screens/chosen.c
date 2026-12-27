@@ -27,7 +27,7 @@ static void leave(char kind, const char *text) {
 }
 
 /// Takes all of it if there is room, and says how long it is. With no room it stays.
-int64_t alchemii_screens_take_chosen(uint8_t *to, int64_t room) {
+int64_t rewiind_screens_take_chosen(uint8_t *to, int64_t room) {
     pthread_mutex_lock(&lock);
     int64_t size = (int64_t)whole;
     if (size > 0 && size <= room) {
@@ -41,7 +41,7 @@ int64_t alchemii_screens_take_chosen(uint8_t *to, int64_t room) {
 }
 
 /// A file of a drop that SDL tells of by events, or the end of the drop.
-void alchemii_screens_leave_drop(uint64_t path) { if (path) leave('f', (const char *)(uintptr_t)path); else leave('z', ""); }
+void rewiind_screens_leave_drop(uint64_t path) { if (path) leave('f', (const char *)(uintptr_t)path); else leave('z', ""); }
 
 /// SDL's `SDL_DialogFileCallback`. `kind` is the letter: 'f' for files, 'd' for a folder, 'm' for the Wii Menu's place,
 /// 'b' and 'r' for a backup to write and to read.
@@ -51,10 +51,10 @@ static void dialog_done(void *kind, const char *const *paths, int filter) {
     for (; *paths; paths++) leave((char)(intptr_t)kind, *paths);
     leave('z', "");
 }
-uint64_t alchemii_screens_dialog_callback(void) { return (uint64_t)(uintptr_t)dialog_done; }
+uint64_t rewiind_screens_dialog_callback(void) { return (uint64_t)(uintptr_t)dialog_done; }
 
 /// An `SDL_DialogFileFilter`, which has to stay until the dialog is over.
-uint64_t alchemii_screens_dialog_filter(const char *name, const char *pattern) {
+uint64_t rewiind_screens_dialog_filter(const char *name, const char *pattern) {
     static struct { const char *name; const char *pattern; } only;
     free((void *)only.name);
     free((void *)only.pattern);
@@ -82,7 +82,7 @@ static void leave_urls(char kind, id urls) {
 
 /// Opens the panel without waiting for it. `endings`: those of the files, with a space between, or none for a folder.
 /// `letter`: as above.
-void alchemii_screens_open_panel(const char *title, const char *endings, int32_t letter) {
+void rewiind_screens_open_panel(const char *title, const char *endings, int32_t letter) {
     id panel = SEND(id)(class_of("NSOpenPanel"), named("openPanel"));
     char kind = (char)letter;
     BOOL files = *endings != 0;
@@ -102,7 +102,7 @@ void alchemii_screens_open_panel(const char *title, const char *endings, int32_t
 }
 
 /// Asks where a file is to go, called `name` at first.
-void alchemii_screens_save_panel(const char *title, const char *name, const char *ending) {
+void rewiind_screens_save_panel(const char *title, const char *name, const char *ending) {
     id panel = SEND(id)(class_of("NSSavePanel"), named("savePanel"));
     SEND(void, id)(panel, named("setMessage:"), text_of(title));
     SEND(void, id)(panel, named("setNameFieldStringValue:"), text_of(name));
@@ -128,10 +128,10 @@ static BOOL dropped(id self, SEL own, id drag) {
 }
 
 /// Lets files be dropped on a window: its delegate is asked about them.
-void alchemii_screens_take_drops(uint64_t window) {
+void rewiind_screens_take_drops(uint64_t window) {
     static id taker;
     if (!taker) {
-        Class made = objc_allocateClassPair(objc_getClass("NSObject"), "AlchemiiDrops", 0);
+        Class made = objc_allocateClassPair(objc_getClass("NSObject"), "ReWiindDrops", 0);
         if (!made) return;
         class_addMethod(made, named("draggingEntered:"), (IMP)dragged_in, "Q@:@");
         class_addMethod(made, named("performDragOperation:"), (IMP)dropped, "c@:@");
@@ -144,8 +144,8 @@ void alchemii_screens_take_drops(uint64_t window) {
 }
 #else
 // Never called: other systems have SDL's dialog and its events.
-void alchemii_screens_open_panel(const char *title, const char *endings, int32_t letter) { (void)title; (void)endings; (void)letter; }
-void alchemii_screens_save_panel(const char *title, const char *name, const char *ending) { (void)title; (void)name; (void)ending; }
-void alchemii_screens_take_drops(uint64_t window) { (void)window; }
+void rewiind_screens_open_panel(const char *title, const char *endings, int32_t letter) { (void)title; (void)endings; (void)letter; }
+void rewiind_screens_save_panel(const char *title, const char *name, const char *ending) { (void)title; (void)name; (void)ending; }
+void rewiind_screens_take_drops(uint64_t window) { (void)window; }
 #endif
 #endif

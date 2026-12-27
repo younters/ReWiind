@@ -6,7 +6,7 @@ The linker places them next to each other (scripts/blood-clang), so that the pro
 usage: scripts/link-order.py PROFILE... [--out FILE]
 
 Each profile is one game, and all count the same. Build the program with --symbols, and record a game with
-    perf record -F 2500 -e cycles:u -o GAME.data alchemii play LIBRARY DISC --headless --renderer gpu --frames 2400 ...
+    perf record -F 2500 -e cycles:u -o GAME.data rewiind play LIBRARY DISC --headless --renderer gpu --frames 2400 ...
 """
 
 import argparse

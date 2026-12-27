@@ -36,7 +36,7 @@ static BOOL perform_press(id self, SEL own) {
 static Class control_class(void) {
     static Class made;
     if (made) return made;
-    Class new = objc_allocateClassPair(objc_getClass("NSAccessibilityElement"), "AlchemiiControl", 0);
+    Class new = objc_allocateClassPair(objc_getClass("NSAccessibilityElement"), "ReWiindControl", 0);
     if (!new) return NULL;
     class_addIvar(new, "middle", sizeof pressed, 2, "[2f]");
     class_addMethod(new, named("accessibilityPerformPress"), (IMP)perform_press, "c@:");
@@ -83,7 +83,7 @@ static void show_names(void *what) {
 }
 
 /// Instead of all that were told before. From any thread.
-void alchemii_screens_tell_names(const uint8_t *names, uint64_t length, const float *places, uint64_t count, double height) {
+void rewiind_screens_tell_names(const uint8_t *names, uint64_t length, const float *places, uint64_t count, double height) {
     Told *told = malloc(sizeof *told);
     *told = (Told){ count, height, malloc(count * 16 + 1), malloc(length + 1) };
     memcpy(told->places, places, count * 16);
@@ -93,7 +93,7 @@ void alchemii_screens_tell_names(const uint8_t *names, uint64_t length, const fl
 }
 
 /// Where a screen reader pressed since the last call, if it did.
-int32_t alchemii_screens_take_press(float *to) {
+int32_t rewiind_screens_take_press(float *to) {
     pthread_mutex_lock(&lock);
     int32_t was = is_pressed;
     if (was) memcpy(to, pressed, sizeof pressed);
@@ -102,6 +102,6 @@ int32_t alchemii_screens_take_press(float *to) {
     return was;
 }
 #else
-void alchemii_screens_tell_names(const uint8_t *names, uint64_t length, const float *places, uint64_t count, double height) { (void)names; (void)length; (void)places; (void)count; (void)height; }
-int32_t alchemii_screens_take_press(float *to) { (void)to; return 0; }
+void rewiind_screens_tell_names(const uint8_t *names, uint64_t length, const float *places, uint64_t count, double height) { (void)names; (void)length; (void)places; (void)count; (void)height; }
+int32_t rewiind_screens_take_press(float *to) { (void)to; return 0; }
 #endif

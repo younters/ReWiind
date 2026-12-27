@@ -19,21 +19,21 @@
 #endif
 
 /* The most that receiving (`way` 0) or sending (`way` 1) may wait. */
-int alchemii_server_timeout(int socket, int way, unsigned milliseconds)
+int rewiind_server_timeout(int socket, int way, unsigned milliseconds)
 {
     struct timeval time = { milliseconds / 1000, (int) (milliseconds % 1000) * 1000 };
     return setsockopt(socket, SOL_SOCKET, way ? SO_SNDTIMEO : SO_RCVTIMEO, &time, sizeof(time));
 }
 
 /* Whether the connection failed. A peer that only ended its own side can still read the answer. */
-int alchemii_server_gone(int socket)
+int rewiind_server_gone(int socket)
 {
     char byte;
     return recv(socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EINTR;
 }
 
 /* The peer's address: 4 or 16 bytes. */
-int alchemii_server_peer(int socket, unsigned char *out, size_t length)
+int rewiind_server_peer(int socket, unsigned char *out, size_t length)
 {
     struct sockaddr_storage peer;
     socklen_t size = sizeof(peer);
@@ -50,7 +50,7 @@ int alchemii_server_peer(int socket, unsigned char *out, size_t length)
 
 /* The IPv4 addresses of this computer that are on a network with others, 5 bytes each: the address, then
  * 1 for Wi-Fi or Ethernet and 0 for others such as bridges. Returns how many. */
-int alchemii_server_addresses(unsigned char *out, size_t length)
+int rewiind_server_addresses(unsigned char *out, size_t length)
 {
     struct ifaddrs *list, *at;
     size_t count = 0;
@@ -73,7 +73,7 @@ int alchemii_server_addresses(unsigned char *out, size_t length)
 }
 
 /* The IPv4 address from which packets go to the world. Connecting such a socket sends nothing. */
-int alchemii_server_route(unsigned char *out, size_t length)
+int rewiind_server_route(unsigned char *out, size_t length)
 {
     struct sockaddr_in to = { 0 }, own;
     socklen_t size = sizeof(own);
@@ -104,7 +104,7 @@ static int copied(char *to, size_t capacity, const unsigned char *from, size_t l
 
 /* Opens for reading, never through a symbolic link. `parent` is an open folder, or -1 for a whole path.
  * Failures are the negative error number. */
-int alchemii_server_open(int parent, const unsigned char *name, size_t length, int is_folder)
+int rewiind_server_open(int parent, const unsigned char *name, size_t length, int is_folder)
 {
     char path[4096];
     int file;
@@ -122,7 +122,7 @@ static int unsafe_owner(const struct stat *about)
     return about->st_uid != geteuid() ? 1 : (about->st_mode & (S_IWGRP | S_IWOTH)) != 0 ? 2 : 0;
 }
 
-int alchemii_server_unsafe(int file)
+int rewiind_server_unsafe(int file)
 {
     struct stat about;
     int problem;
@@ -147,7 +147,7 @@ int alchemii_server_unsafe(int file)
 
 /* An entry of a folder: absent (-1), fine (0), 1 to 3 as above, a symbolic link (4), of another kind than
  * asked for (5), or an error number above 1000. */
-int alchemii_server_entry(int parent, const unsigned char *name, size_t length, int is_folder)
+int rewiind_server_entry(int parent, const unsigned char *name, size_t length, int is_folder)
 {
     char path[1024];
     struct stat about;
@@ -171,7 +171,7 @@ int alchemii_server_entry(int parent, const unsigned char *name, size_t length, 
         if (file < 0) {
             return 1000 + errno;
         }
-        problem = alchemii_server_unsafe(file);
+        problem = rewiind_server_unsafe(file);
         close(file);
         if (problem < 0) {
             return 1000 - problem;

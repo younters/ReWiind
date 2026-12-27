@@ -3,12 +3,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
-blood=${ALCHEMII_BLOOD:-blood}
+blood=${REWIIND_BLOOD:-blood}
 case "$blood" in
     /*) ;;
     */*) blood="$root/$blood" ;;
 esac
-command -v "$blood" >/dev/null || { echo 'Install Blood 0.0.20 or set ALCHEMII_BLOOD.' >&2; exit 1; }
+command -v "$blood" >/dev/null || { echo 'Install Blood 0.0.20 or set REWIIND_BLOOD.' >&2; exit 1; }
 case "$("$blood" --version)" in
     'blood 0.0.20 '*) ;;
     *) echo 'This workspace targets Blood 0.0.20.' >&2; exit 1 ;;
@@ -28,9 +28,9 @@ case "$(uname -s)" in
 esac
 
 (cd blood && "$blood" pkg fetch)
-cargo build --locked --release -p alchemii-nod-ffi --target-dir target
+python3 scripts/build_nod.py --target-dir target
 mkdir -p blood/pkg/program/lib
-cp target/release/libalchemii_nod_ffi.a blood/pkg/program/lib/
+cp target/release/librewiind_nod_ffi.a blood/pkg/program/lib/
 python3 scripts/build-tls.py
 cd blood
-"$blood" build alchemii.main.main --release --lto thin -o "$root/target/alchemii"
+"$blood" build rewiind.main.main --release --lto thin -o "$root/target/rewiind"

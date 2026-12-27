@@ -61,7 +61,7 @@ const source = {
 };
 
 const compileStart = performance.now();
-const module = await WebAssembly.compile(readFileSync(new URL("alchemii-game.wasm", import.meta.url)));
+const module = await WebAssembly.compile(readFileSync(new URL("rewiind-game.wasm", import.meta.url)));
 const compileMs = performance.now() - compileStart;
 const machine = await instantiate(module, source, options, {
     send(kind, bytes) {

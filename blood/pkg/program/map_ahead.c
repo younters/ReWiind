@@ -49,7 +49,7 @@ static void *map_parts(void *unused) {
 
 /// Starts it for the library that `inside` lies in, for `budget` bytes at most. A kernel that cannot ends it at once.
 /// Call it once. The thread ends by itself or with the process, as the library stays loaded.
-void alchemii_alchemii_map_ahead(uint64_t inside, uint64_t budget) {
+void rewiind_rewiind_map_ahead(uint64_t inside, uint64_t budget) {
     uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
     library.inside = inside;
     library.budget = budget;
@@ -63,5 +63,5 @@ void alchemii_alchemii_map_ahead(uint64_t inside, uint64_t budget) {
 }
 #else
 #include <stdint.h>
-void alchemii_alchemii_map_ahead(uint64_t inside, uint64_t budget) { (void)inside; (void)budget; }
+void rewiind_rewiind_map_ahead(uint64_t inside, uint64_t budget) { (void)inside; (void)budget; }
 #endif

@@ -3,14 +3,14 @@
 
     python3 scripts/build-web-host.py OUT
 
-`alchemii build --target web` links a game's objects to what is in OUT and copies the rest. OUT gets
+`rewiind build --target web` links a game's objects to what is in OUT and copies the rest. OUT gets
     link.json            the arguments for wasm-ld, with the objects of blood/pkg/web beside it
     audio-stream.wasm    blood/pkg/web_audio
     graphics-bindings_bg.wasm    blood/pkg/webgpu_worker
     files/               the page's own files, from web
     shell/               the screens of a site: blood/pkg/web_screens with its JavaScript, letters and pointers
 
-Needs the Blood toolchain (ALCHEMII_BLOOD), wasm-ld, a Clang for WebAssembly (BLOOD_CC; Homebrew's is found)
+Needs the Blood toolchain (REWIIND_BLOOD), wasm-ld, a Clang for WebAssembly (BLOOD_CC; Homebrew's is found)
 and Cargo for nod (crates/nod-ffi).
 """
 
@@ -23,10 +23,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from build_nod import build_nod
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 WASM = "wasm32-unknown-unknown"
-LIBRARY = "libalchemii_nod_ffi.a"
+LIBRARY = "librewiind_nod_ffi.a"
 # Stands for the folder of `link.json` in its arguments.
 HERE = "{host}"
 
@@ -44,7 +46,7 @@ for at, word in enumerate(words):
         skip = False
     elif word == "-o":
         skip = True
-    elif word.startswith("--export=pprt_") or word.startswith("--export=alchemii_web_"):
+    elif word.startswith("--export=pprt_") or word.startswith("--export=rewiind_web_"):
         pass
     elif word.startswith("--thinlto-cache-dir="):  # a folder of this build alone
         pass
@@ -64,7 +66,7 @@ def run(*command, **options):
 
 
 def blood(work, *arguments, **env):
-    compiler = os.environ.get("ALCHEMII_BLOOD", "blood")
+    compiler = os.environ.get("REWIIND_BLOOD", "blood")
     # Two builds that share a store cancel each other.
     run(compiler, "--db", work / "store", "build", *arguments, cwd=ROOT / "blood", env=os.environ | env)
 
@@ -74,7 +76,7 @@ def main():
         sys.exit(__doc__)
     out = Path(sys.argv[1]).absolute()
     linker = shutil.which("wasm-ld") or sys.exit("wasm-ld is missing")
-    run("cargo", "build", "-j", "4", "--release", "-p", "alchemii-nod-ffi", "--target", WASM, cwd=ROOT)
+    build_nod("-j", "4", "--target", WASM)
     TARGET.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=TARGET) as work:
         work = Path(work)

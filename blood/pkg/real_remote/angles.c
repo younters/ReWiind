@@ -6,15 +6,15 @@
 struct both { float sin, cos; };
 struct both __sincosf_stret(float);
 
-float alchemii_real_remote_sin(float angle) { return __sincosf_stret(angle).sin; }
-float alchemii_real_remote_cos(float angle) { return __sincosf_stret(angle).cos; }
+float rewiind_real_remote_sin(float angle) { return __sincosf_stret(angle).sin; }
+float rewiind_real_remote_cos(float angle) { return __sincosf_stret(angle).cos; }
 
 #elif !defined(__wasm__)
 
 float sinf(float);
 float cosf(float);
 
-float alchemii_real_remote_sin(float angle) { return sinf(angle); }
-float alchemii_real_remote_cos(float angle) { return cosf(angle); }
+float rewiind_real_remote_sin(float angle) { return sinf(angle); }
+float rewiind_real_remote_cos(float angle) { return cosf(angle); }
 
 #endif

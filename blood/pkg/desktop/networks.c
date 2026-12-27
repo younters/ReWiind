@@ -9,7 +9,7 @@
 #include <sys/socket.h>
 
 // Writes the address and the netmask of each into `out`, for `room` of them at most. Returns how many.
-int32_t alchemii_desktop_networks(uint32_t *out, int32_t room) {
+int32_t rewiind_desktop_networks(uint32_t *out, int32_t room) {
     struct ifaddrs *first = 0;
     int32_t count = 0;
     if (getifaddrs(&first) != 0) return 0;

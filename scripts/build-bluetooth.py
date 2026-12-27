@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Builds the bridge to IOBluetooth (spec 03f section 2) that the Blood program `alchemii` links on macOS.
+"""Builds the bridge to IOBluetooth (spec 03f section 2) that the Blood program `rewiind` links on macOS.
 
 usage: scripts/build-bluetooth.py
 
-blood/pkg/program/macos.m becomes blood/pkg/program/lib/libalchemii_bluetooth.a, which git
+blood/pkg/program/macos.m becomes blood/pkg/program/lib/librewiind_bluetooth.a, which git
 ignores like the other libraries.
 """
 
@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "blood/pkg/program/macos.m"
-LIBRARY = ROOT / "blood/pkg/program/lib/libalchemii_bluetooth.a"
+LIBRARY = ROOT / "blood/pkg/program/lib/librewiind_bluetooth.a"
 
 
 def main() -> None:

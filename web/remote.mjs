@@ -1,4 +1,4 @@
-// Phone controller page (spec 06b). Served by `alchemii serve --phone` to phones on the local
+// Phone controller page (spec 06b). Served by `rewiind serve --phone` to phones on the local
 // network; turns touches and the phone's motion sensors into Wii Remote, Nunchuk or GameCube
 // controller state and streams it to the game page over a direct WebRTC data channel.
 import {
@@ -8,7 +8,7 @@ import {
 
 const $ = id => document.getElementById(id);
 const [roomId, joinSecret] = location.hash.slice(1).split(".");
-const SAVED = "alchemii-phone-peer:" + roomId;
+const SAVED = "rewiind-phone-peer:" + roomId;
 const DEGREES = Math.PI / 180;
 // Degrees of turn across the whole picture, roughly a Wii Remote's view of its sensor bar.
 const WIDTH_DEGREES = 34, HEIGHT_DEGREES = 26;
@@ -382,14 +382,14 @@ async function join() {
     try { saved = JSON.parse(sessionStorage.getItem(SAVED) ?? "null"); } catch { /* new phone */ }
     const response = await fetch("/__phone/join", {
         method: "POST", cache: "no-store",
-        headers: { "Alchemii-Phone": "1", "Content-Type": "application/json" },
+        headers: { "ReWiind-Phone": "1", "Content-Type": "application/json" },
         body: JSON.stringify({ room: roomId, join: joinSecret, peer: saved?.peer, token: saved?.token, name: deviceName() }),
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || `Could not join (${response.status}).`);
     try { sessionStorage.setItem(SAVED, JSON.stringify(body)); } catch { /* optional */ }
     peer = body;
-    link = mailbox("/__phone/", { "Alchemii-Room": roomId, "Alchemii-Peer": body.peer, "Alchemii-Token": body.token });
+    link = mailbox("/__phone/", { "ReWiind-Room": roomId, "ReWiind-Peer": body.peer, "ReWiind-Token": body.token });
     if (via === "offline") via = "connecting";
     status();
 }
@@ -509,7 +509,7 @@ function control(event) {
     if (data.console !== consoleKind) {
         consoleKind = data.console;
         let saved;
-        try { saved = localStorage.getItem("alchemii-phone-layout:" + consoleKind); } catch { /* optional */ }
+        try { saved = localStorage.getItem("rewiind-phone-layout:" + consoleKind); } catch { /* optional */ }
         if (saved) setLayout(saved, false);
         else if (!chosen) setLayout(consoleKind === "gamecube" ? "gamecube" : "remote", false);
     }
@@ -549,7 +549,7 @@ function setLayout(name, remember = true) {
     document.body.dataset.layout = name;
     if (remember) {
         chosen = true;
-        try { localStorage.setItem("alchemii-phone-layout:" + (consoleKind ?? "any"), name); } catch { /* optional */ }
+        try { localStorage.setItem("rewiind-phone-layout:" + (consoleKind ?? "any"), name); } catch { /* optional */ }
     }
     for (const button of document.querySelectorAll("#menu [data-layout]")) {
         button.setAttribute("aria-pressed", String(button.dataset.layout === name));
@@ -642,7 +642,7 @@ $("go").onclick = async () => {
     } catch (error) {
         const message = error?.message || String(error);
         $("cover-text").textContent = `Could not connect: ${message}`;
-        globalThis.alchemiiReport?.(`join failed: ${message}`);
+        globalThis.rewiindReport?.(`join failed: ${message}`);
         $("go").disabled = false;
         return;
     }
@@ -660,4 +660,4 @@ if (!roomId || !joinSecret) {
     $("cover-text").textContent = "Scan the QR code on the game screen with this phone's camera.";
     $("go").hidden = true;
 }
-globalThis.alchemiiRemoteReady = true;
+globalThis.rewiindRemoteReady = true;

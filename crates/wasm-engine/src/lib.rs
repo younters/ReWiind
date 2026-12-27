@@ -1,4 +1,4 @@
-//! C ABI over Wasmtime for the Blood version, whose `alchemii` loads this library when it plays or
+//! C ABI over Wasmtime for the Blood version, whose `rewiind` loads this library when it plays or
 //! compiles a game's module. It knows nothing of games: each import of the module but the clocks goes to
 //! one function of the program, with its number in the program's list of names.
 //!
@@ -43,7 +43,7 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// Gives what `made` is, or keeps the error for `alchemii_wasm_error`.
+/// Gives what `made` is, or keeps the error for `rewiind_wasm_error`.
 fn keep<T>(made: Result<T>) -> Option<T> {
     made.map_err(|error| ERROR.set(error)).ok()
 }
@@ -212,11 +212,11 @@ fn start(compiled: &Compiled, names: &str, answer: Answer, word: u64) -> Result<
     }
     let started = std::time::Instant::now();
     linker
-        .func_wrap("alchemii", "wall_seconds", move || {
+        .func_wrap("rewiind", "wall_seconds", move || {
             started.elapsed().as_secs_f64()
         })
         .map_err(text)?
-        .func_wrap("alchemii", "clock_ms", move || {
+        .func_wrap("rewiind", "clock_ms", move || {
             started.elapsed().as_secs_f64() * 1000.0
         })
         .map_err(text)?;
@@ -278,7 +278,7 @@ unsafe fn slice<'a, T>(items: *const T, count: u64) -> &'a [T] {
 /// # Safety
 /// `out` has room for `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_error(out: *mut u8, length: u64) -> u64 {
+pub unsafe extern "C" fn rewiind_wasm_error(out: *mut u8, length: u64) -> u64 {
     ERROR.with_borrow(|error| {
         let count = error.len().min(length as usize);
         // SAFETY: By the contract of this function.
@@ -292,15 +292,15 @@ pub unsafe extern "C" fn alchemii_wasm_error(out: *mut u8, length: u64) -> u64 {
 /// # Safety
 /// `path` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_compile(path: *const c_char) -> *mut Compiled {
+pub unsafe extern "C" fn rewiind_wasm_compile(path: *const c_char) -> *mut Compiled {
     // SAFETY: By the contract of this function.
     boxed(compile(Path::new(&unsafe { string(path) })))
 }
 
 /// # Safety
-/// `compiled` is from `alchemii_wasm_compile`, and not used again. What was started from it may go on.
+/// `compiled` is from `rewiind_wasm_compile`, and not used again. What was started from it may go on.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_free(compiled: *mut Compiled) {
+pub unsafe extern "C" fn rewiind_wasm_free(compiled: *mut Compiled) {
     // SAFETY: By the contract of this function.
     drop(unsafe { Box::from_raw(compiled) });
 }
@@ -309,10 +309,10 @@ pub unsafe extern "C" fn alchemii_wasm_free(compiled: *mut Compiled) {
 /// `word`. Null after an error.
 ///
 /// # Safety
-/// `compiled` is from `alchemii_wasm_compile`, `names` a C string and `answer` a function of that type that
+/// `compiled` is from `rewiind_wasm_compile`, `names` a C string and `answer` a function of that type that
 /// lives as long as the program.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_start(
+pub unsafe extern "C" fn rewiind_wasm_start(
     compiled: *const Compiled,
     names: *const c_char,
     answer: *const c_void,
@@ -329,12 +329,12 @@ pub unsafe extern "C" fn alchemii_wasm_start(
     boxed(start(compiled, &names, answer, word))
 }
 
-/// Ends what `alchemii_wasm_start` gave.
+/// Ends what `rewiind_wasm_start` gave.
 ///
 /// # Safety
 /// `running` is from there, and not used again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_end(running: *mut Running) {
+pub unsafe extern "C" fn rewiind_wasm_end(running: *mut Running) {
     // SAFETY: By the contract of this function.
     drop(unsafe { Box::from_raw(running) });
 }
@@ -342,9 +342,9 @@ pub unsafe extern "C" fn alchemii_wasm_end(running: *mut Running) {
 /// Whether the module has the export: 1 or 0.
 ///
 /// # Safety
-/// `running` is from `alchemii_wasm_start`, and `name` a C string.
+/// `running` is from `rewiind_wasm_start`, and `name` a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_has(running: *mut Running, name: *const c_char) -> i32 {
+pub unsafe extern "C" fn rewiind_wasm_has(running: *mut Running, name: *const c_char) -> i32 {
     // SAFETY: By the contract of this function.
     let (running, name) = unsafe { (&mut *running, string(name)) };
     i32::from(
@@ -358,10 +358,10 @@ pub unsafe extern "C" fn alchemii_wasm_has(running: *mut Running, name: *const c
 /// Calls an export. 0, with its result in `result`, or 1 after an error.
 ///
 /// # Safety
-/// `running` is from `alchemii_wasm_start`, `name` a C string, `arguments` has `count` numbers and `result`
+/// `running` is from `rewiind_wasm_start`, `name` a C string, `arguments` has `count` numbers and `result`
 /// room for one.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_call(
+pub unsafe extern "C" fn rewiind_wasm_call(
     running: *mut Running,
     name: *const c_char,
     arguments: *const u64,
@@ -384,9 +384,9 @@ pub unsafe extern "C" fn alchemii_wasm_call(
 /// Copies bytes into the module's memory: 0, or 1 when they do not fit there.
 ///
 /// # Safety
-/// `running` is from `alchemii_wasm_start`, and `bytes` has `length` bytes.
+/// `running` is from `rewiind_wasm_start`, and `bytes` has `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn alchemii_wasm_write(
+pub unsafe extern "C" fn rewiind_wasm_write(
     running: *mut Running,
     at: u64,
     bytes: *const u8,

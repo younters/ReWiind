@@ -40,7 +40,7 @@ export function padMapping(pad, learned) {
 }
 
 // Each connected pad's inputs in the bindings' order (`padSources`), for the Rune shell's
-// menus, which map them as the desktop does (alchemii_gui::pads).
+// menus, which map them as the desktop does (rewiind_gui::pads).
 export function padSamples(pads, learned) {
     return [...pads].filter(Boolean).map(pad => {
         const map = padMapping(pad, learned);
@@ -180,7 +180,7 @@ export function driveRumble(pad, on, started, now) {
 }
 
 // Which source plays each Wii Remote and GameCube port (spec 06d): the browser's mirror of
-// `alchemii_gui::ports::resolve`, checked against the same vectors
+// `rewiind_gui::ports::resolve`, checked against the same vectors
 // (crates/gui/tests/ports-vectors.json). `saved` is the controls' `controller_ports`; `live`
 // lists gamepads by index ({name} or null), keyboard, real_remotes and phones (four flags
 // each) and DSU routes ({server, slot, target: "r1".."g4" or null, live}). Each port gets

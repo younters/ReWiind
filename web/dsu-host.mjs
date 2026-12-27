@@ -1,9 +1,9 @@
 // The loopback DSU relay and the title page's controller mapping (spec 06c §§1, 3–4).
 import { GAMECUBE_BUTTONS, REMOTE } from "./phone-link.mjs";
 
-const KEY = "alchemii-dsu";
-const BASE = "/__alchemii/dsu/";
-const ACCESS = { "Alchemii-Phone": "1" };
+const KEY = "rewiind-dsu";
+const BASE = "/__rewiind/dsu/";
+const ACCESS = { "ReWiind-Phone": "1" };
 const FRAME_BYTES = 81;
 export const STALE_MS = 500;
 const SLOTS = [0, 1, 2, 3];
@@ -397,7 +397,7 @@ export function dsuHost({ changed, mount }) {
                     const response = await fetch(BASE + "stream", { cache: "no-store", headers: ACCESS, signal });
                     if (!response.ok || !response.body) throw new Error("DSU stream unavailable.");
                     // The selection can change after the status check and before this stream opens.
-                    if (response.headers.get("Alchemii-DSU-Selection") !== String(expected)) {
+                    if (response.headers.get("ReWiind-DSU-Selection") !== String(expected)) {
                         await response.body.cancel();
                         if (!signal.aborted) lost();
                         break;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the functions that compiled code calls for `blood/pkg/player` and `blood/pkg/program` (the program `alchemii`),
+"""Write the functions that compiled code calls for `blood/pkg/player` and `blood/pkg/program` (the program `rewiind`),
 and for the browser's module `blood/pkg/web`.
 
 A program needs its own copy of `pkg/machine/abi.blood`, over its own host and renderer. This makes it,
@@ -15,10 +15,10 @@ PACKAGES = Path(__file__).resolve().parent.parent / "blood/pkg"
 NOTE = "/// Made by scripts/blood-exports.py from pkg/machine/abi.blood. Change that file, not this one.\n"
 BARE = ("// Not for signal handlers: `signal_safe` leaves out Blood's guard around the entry, which this needs not, as it\n"
         "// cannot trap. scripts/blood-check.sh checks that in the built program.\n")
-ADDRESSES = ["alchemii_machine_address", "alchemii_machine_record_address"]
+ADDRESSES = ["rewiind_machine_address", "rewiind_machine_record_address"]
 # Each program's package, its name in the symbols, its host and the key of its machine.
 PROGRAMS = [("player", "player", "Watching(record.own.host)", "KEY"),
-            ("program", "alchemii", "desktop.ConsoleOutlet(record.own.host)", "desktop.MACHINE")]
+            ("program", "rewiind", "desktop.ConsoleOutlet(record.own.host)", "desktop.MACHINE")]
 
 # How C declares the types of the exports.
 C_TYPES = {"u32": "uint32_t ", "i32": "int32_t ", "u64": "uint64_t ", "machine.Record": "void *", "std.ffi.MutPtr<u64>": "uint64_t *"}
@@ -90,7 +90,7 @@ def split(body, program):
         passed = ", ".join(item for item, _ in given)
         results.add(result)
         mark = hashlib.sha256(f"({params}) -> {result}, given: {result}, value: {result}".encode()).hexdigest()[:8]
-        ways = [f"alchemii_{program}_{way}_{name}_{mark}" for way in ("quick", "slow")]
+        ways = [f"rewiind_{program}_{way}_{name}_{mark}" for way in ("quick", "slow")]
         inner.extend(ways)
         is_dispatch = name == "dispatch_next_id"
         prototypes = f"struct answer_{result} {ways[0]}({declared});\n{C_TYPES[result]}{ways[1]}({declared});\n"
@@ -128,11 +128,11 @@ def write(package, program, host, key):
     body = source[start:source.index("// Running a machine.")]
     body = body.replace("hw.Outlet = hw.Nobody", f"hw.Outlet = {host}")
     body = re.sub(r"\bKEY\b", key, body)
-    body = re.sub(r'@export\("alchemii_machine_(\w+)"\)', rf'@c_fn("alchemii_{program}_\1")', body)
+    body = re.sub(r'@export\("rewiind_machine_(\w+)"\)', rf'@c_fn("rewiind_{program}_\1")', body)
     # A budget reads two thread variables a call. The machine's tests keep it; games call too often for that.
     body = re.sub(r"^@budget\(.*\)\n", "", body, flags=re.M)
-    names = re.findall(rf'@c_fn\("alchemii_{program}_pprt_(\w+)"\)', body)
-    helpers = re.findall(rf'@c_fn\("alchemii_{program}_jit_(\w+)"\)', body)
+    names = re.findall(rf'@c_fn\("rewiind_{program}_pprt_(\w+)"\)', body)
+    helpers = re.findall(rf'@c_fn\("rewiind_{program}_jit_(\w+)"\)', body)
     body, inner, calls = split(body, program)
     # An export that works from the record alone needs neither the arena nor a guard for traps: its entry can be a bare
     # call. No signal handler calls it. `blood-bare-exports.py` checks that it reaches no trap. The float operations have some.
@@ -145,9 +145,9 @@ def write(package, program, host, key):
              "shareable extern service Functions {\n"]
     for symbol in ADDRESSES:
         lines.append(f'    @c_symbol("{symbol}") fn {symbol}() -> std.ffi.CFn<u64>\n')
-    lines.append(f'    @c_symbol("alchemii_{program}_unbound") fn unbound_region() -> std.ffi.CFn<u64>\n')
-    lines += [f'    @c_symbol("alchemii_{program}_pprt_{name}") fn pprt_{name}() -> std.ffi.CFn<u64>\n' for name in names]
-    lines += [f'    @c_symbol("alchemii_{program}_jit_{name}") fn jit_{name}() -> std.ffi.CFn<u64>\n' for name in helpers]
+    lines.append(f'    @c_symbol("rewiind_{program}_unbound") fn unbound_region() -> std.ffi.CFn<u64>\n')
+    lines += [f'    @c_symbol("rewiind_{program}_pprt_{name}") fn pprt_{name}() -> std.ffi.CFn<u64>\n' for name in names]
+    lines += [f'    @c_symbol("rewiind_{program}_jit_{name}") fn jit_{name}() -> std.ffi.CFn<u64>\n' for name in helpers]
     lines += [f'    @c_symbol("{symbol}") fn {symbol}() -> std.ffi.CFn<u64>\n' for symbol in inner]
     lines.append("}\n\n")
     lines += ["/// The functions that blocks of the JIT call.\n", "fn helpers() -> jit.Helpers needs { Functions } {\n", "    jit.Helpers {\n"]
@@ -183,13 +183,13 @@ def write_web():
     body = source[source.index("// Compiled code's functions"):source.index("// Running a machine.")]
     # Nothing there compiles blocks at run time.
     parts = re.split(r"(?m)^(?=(?:@budget.*\n)?@export)", body)
-    body = "".join(part for part in parts if '@export("alchemii_machine_jit_' not in part)
+    body = "".join(part for part in parts if '@export("rewiind_machine_jit_' not in part)
     body = body.replace("hw.Outlet = hw.Nobody, gx.Answers = gx.AtOnce", "hw.Outlet = web.PageHost(record.own.host), gx.Answers = web.PageAnswers(record.own.host)")
     # The host calls the page, from a `provide` around its own.
     body = re.sub(r"(hw\.Outlet = web\.PageHost\(record\.own\.host\), [^{}]*?) \}", r"\1, web.Page }", body)
     body = re.sub(r"\bKEY\b", "web.KEY", body)
-    body = body.replace('@export("alchemii_machine_unbound")', '@export("alchemii_web_unbound")')
-    body = body.replace('@export("alchemii_machine_pprt_', '@export("pprt_')
+    body = body.replace('@export("rewiind_machine_unbound")', '@export("rewiind_web_unbound")')
+    body = body.replace('@export("rewiind_machine_pprt_', '@export("pprt_')
     # A function is a number of 32 bits there.
     body = re.sub(r"\bfunction: u64\b", "function: u32", body)
     body = re.sub(r"(?<=, )function(?=\s*[,)])", "function.to_u64()", body)

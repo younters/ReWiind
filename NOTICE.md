@@ -1,6 +1,6 @@
 # Credits and third-party notices
 
-Alchemii is distributed under the [MIT license](LICENSE). Some files carry their own notices.
+ReWiind is distributed under the [MIT license](LICENSE). Some files carry their own notices.
 
 | Component | Source and terms |
 | --- | --- |
@@ -13,7 +13,7 @@ The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) list t
 
 ## Project sources
 
-The Blood implementation grew out of the project's Rust implementation. Hardware references included Yet Another Gamecube Documentation, WiiBrew and the GameCube DSP User's Manual. The code generator also drew on ideas from [Rattle](https://github.com/anthropics/rattle), including a separate check of register allocation.
+The Blood implementation grew out of the project's Rust implementation. Hardware references included Yet Another Gamecube Documentation, WiiBrew and the GameCube DSP User's Manual.
 
 The README shows the [screen renderer](blood/pkg/screens_shots/main.blood) with fictional library entries. Game banners and sound from disc images are read at runtime. They are not part of the examples.
 

@@ -1,31 +1,36 @@
-# Alchemii
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/rewiind-dark.svg">
+  <img src="docs/brand/rewiind.svg" alt="ReWiind" width="360">
+</picture>
 
-Alchemii runs GameCube and Wii games on your computer. It translates PowerPC code from a disc image into native code for the desktop or WebAssembly for a browser. The original image stays on your drive and supplies the game data as you play.
+ReWiind runs GameCube and Wii games on your computer or in a browser. It recompiles the PowerPC code from your disc image and reads the game data from that image as you play.
 
-- Use the native homescreen or upload your Wii dump
-- Use a gamepad, a keyboard and mouse, DSU app, or a Wii Remote. MotionPlus supported. 
+- Browse your games in ReWiind’s library or add the Wii Menu from one of your own disc dumps.
+- Play with a gamepad, a keyboard and mouse, or a Wii Remote. MotionPlus and DSU motion input are supported.
 - Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
-- Adjust the resolution, aspect ratio and filtering for each game.
-- RPi used as a performance target for native arm code
-- First class support for both native and the web browser. Games compile to LLVM IR, native ARM assembly, or native WebASM. 
+- Set the resolution, aspect ratio and filtering for each game.
 
-[<img src="docs/images/library.png" alt="Alchemii library with fictional game titles" width="49%">](docs/images/library.png)
-[<img src="docs/images/display.png" alt="Display settings for a test game in dark mode" width="49%">](docs/images/display.png)
+[<img src="docs/images/library.png" alt="ReWiind library with sample games" width="49%">](docs/images/library.png)
+[<img src="docs/images/display.png" alt="Per-game display settings in dark mode" width="49%">](docs/images/display.png)
 
-Alchemii is still in development. Compatibility and speed vary by game. The screenshots show the app with sample data.
+The screenshots use fictional games. Compatibility and performance vary by title.
 
 ## Getting started
 
-Follow the [build guide](docs/build.md) for macOS or Linux. Once you have the desktop app, open the library and choose the folder with your disc images.
+ReWiind is available as source while we test the desktop builds. There are no prebuilt downloads yet. The [build guide](docs/build.md) covers Apple Silicon Macs and experimental Linux builds. The Windows port is incomplete.
+
+After building, open the library and choose the folder containing your disc images.
 
 ```sh
-./target/alchemii home
+./target/rewiind home
 ```
 
 You can also [run a game from the terminal](docs/build.md#running-a-game) or [build a local browser version](docs/web.md).
 
-The current implementation is written in [Blood](https://github.com/anomalyco/blood). See the [source guide](docs/source.md) for the layout and the [Rust archive](https://github.com/younters/Alchemii/tree/archive/rust) for the earlier implementation.
+## Development
 
-Alchemii is an independent project and has no affiliation with Nintendo. You supply your own games. This repository includes no games, firmware or console key files.
+The current implementation uses [Blood](https://github.com/anomalyco/blood). The recompiler can emit native ARM64 code, use LLVM IR for desktop builds, or produce WebAssembly for the browser. Raspberry Pi is a performance target for the ARM64 backend.
 
-[MIT license](LICENSE) · [Credits and third-party notices](NOTICE.md)
+[Source guide](docs/source.md) · [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
+
+ReWiind is independent of Nintendo. You supply your own games. This repository includes no games, firmware or console keys.

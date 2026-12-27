@@ -12,14 +12,14 @@
 // Embed an Info.plist section so standalone macOS desktop binaries declare
 // Bluetooth usage for macOS's TCC permission prompt.
 __attribute__((section("__TEXT,__info_plist"), used))
-static const char alchemii_info_plist[] =
+static const char rewiind_info_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\">\n"
     "<dict>\n"
     "  <key>NSBluetoothAlwaysUsageDescription</key>\n"
-    "  <string>Alchemii uses Bluetooth to connect to Wii Remotes.</string>\n"
+    "  <string>ReWiind uses Bluetooth to connect to Wii Remotes.</string>\n"
     "</dict>\n"
     "</plist>\n";
 
@@ -28,26 +28,26 @@ static const char alchemii_info_plist[] =
 // -----------------------------------------------------------------------------
 
 enum {
-    ALCHEMII_BT_EVENT_NONE = 0,
-    ALCHEMII_BT_EVENT_CONNECTED = 1,
-    ALCHEMII_BT_EVENT_REPORT = 2,
-    ALCHEMII_BT_EVENT_DISCONNECTED = 3,
-    ALCHEMII_BT_EVENT_LOG = 4,
+    REWIIND_BT_EVENT_NONE = 0,
+    REWIIND_BT_EVENT_CONNECTED = 1,
+    REWIIND_BT_EVENT_REPORT = 2,
+    REWIIND_BT_EVENT_DISCONNECTED = 3,
+    REWIIND_BT_EVENT_LOG = 4,
 };
 
-@interface AlchemiiBtEvent : NSObject
+@interface ReWiindBtEvent : NSObject
 @property (assign) int32_t kind;
 @property (assign) uint32_t connId;
 @property (strong) NSData *payload;
 @end
 
-@implementation AlchemiiBtEvent
+@implementation ReWiindBtEvent
 @end
 
-@class AlchemiiBluetooth;
+@class ReWiindBluetooth;
 
-@interface AlchemiiBtConnection : NSObject <IOBluetoothL2CAPChannelDelegate, IOBluetoothDevicePairDelegate>
-@property (weak) AlchemiiBluetooth *manager;
+@interface ReWiindBtConnection : NSObject <IOBluetoothL2CAPChannelDelegate, IOBluetoothDevicePairDelegate>
+@property (weak) ReWiindBluetooth *manager;
 @property (strong) IOBluetoothDevice *device;
 @property (copy) NSString *addressKey;
 @property (copy) NSString *deviceName;
@@ -60,18 +60,18 @@ enum {
 @property (assign) BOOL closed;
 @end
 
-@interface AlchemiiBluetooth : NSObject <IOBluetoothDeviceInquiryDelegate>
+@interface ReWiindBluetooth : NSObject <IOBluetoothDeviceInquiryDelegate>
 @property (strong) IOBluetoothDeviceInquiry *inquiry;
-@property (strong) NSMutableDictionary<NSString *, AlchemiiBtConnection *> *byAddress;
+@property (strong) NSMutableDictionary<NSString *, ReWiindBtConnection *> *byAddress;
 // Changed on the main thread and read by the thread that sends to Remotes: under its own lock.
-@property (strong) NSMutableDictionary<NSNumber *, AlchemiiBtConnection *> *byId;
-@property (strong) NSMutableArray<AlchemiiBtEvent *> *events;
+@property (strong) NSMutableDictionary<NSNumber *, ReWiindBtConnection *> *byId;
+@property (strong) NSMutableArray<ReWiindBtEvent *> *events;
 @property (assign) uint32_t nextConnId;
 @property (assign) BOOL stopped;
 - (void)enqueueEvent:(int32_t)kind connId:(uint32_t)connId data:(NSData *)data;
 - (void)enqueueLog:(NSString *)message;
-- (void)connectionReady:(AlchemiiBtConnection *)conn;
-- (void)connectionClosed:(AlchemiiBtConnection *)conn notifyRust:(BOOL)notify;
+- (void)connectionReady:(ReWiindBtConnection *)conn;
+- (void)connectionClosed:(ReWiindBtConnection *)conn notifyRust:(BOOL)notify;
 @end
 
 static BOOL isWiiRemoteName(NSString *name) {
@@ -101,7 +101,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     return YES;
 }
 
-@implementation AlchemiiBtConnection
+@implementation ReWiindBtConnection
 
 - (void)openControlChannel {
     if (self.closed) { return; }
@@ -252,7 +252,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
         return;
     }
     NSData *payload = [NSData dataWithBytes:dataPointer length:dataLength];
-    [self.manager enqueueEvent:ALCHEMII_BT_EVENT_REPORT connId:self.connId data:payload];
+    [self.manager enqueueEvent:REWIIND_BT_EVENT_REPORT connId:self.connId data:payload];
 }
 
 - (void)l2capChannelClosed:(IOBluetoothL2CAPChannel *)l2capChannel {
@@ -272,7 +272,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
 
 @end
 
-@implementation AlchemiiBluetooth
+@implementation ReWiindBluetooth
 
 - (instancetype)init {
     self = [super init];
@@ -286,7 +286,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
 }
 
 - (void)enqueueEvent:(int32_t)kind connId:(uint32_t)connId data:(NSData *)data {
-    AlchemiiBtEvent *ev = [AlchemiiBtEvent new];
+    ReWiindBtEvent *ev = [ReWiindBtEvent new];
     ev.kind = kind;
     ev.connId = connId;
     ev.payload = data;
@@ -297,7 +297,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
 
 - (void)enqueueLog:(NSString *)message {
     NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
-    [self enqueueEvent:ALCHEMII_BT_EVENT_LOG connId:0 data:data];
+    [self enqueueEvent:REWIIND_BT_EVENT_LOG connId:0 data:data];
 }
 
 - (void)considerDevice:(IOBluetoothDevice *)device {
@@ -308,7 +308,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     if (!addr || self.byAddress[addr]) { return; }
     if (self.byAddress.count >= 4) { return; }
 
-    AlchemiiBtConnection *conn = [AlchemiiBtConnection new];
+    ReWiindBtConnection *conn = [ReWiindBtConnection new];
     conn.manager = self;
     conn.device = device;
     conn.addressKey = addr;
@@ -321,7 +321,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     [conn start];
 }
 
-- (void)connectionReady:(AlchemiiBtConnection *)conn {
+- (void)connectionReady:(ReWiindBtConnection *)conn {
     NSMutableData *meta = [NSMutableData new];
     NSData *nameData = [conn.deviceName dataUsingEncoding:NSUTF8StringEncoding];
     NSData *addrData = [conn.addressKey dataUsingEncoding:NSUTF8StringEncoding];
@@ -329,10 +329,10 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     [meta appendData:nameData];
     [meta appendBytes:&nul length:1];
     [meta appendData:addrData];
-    [self enqueueEvent:ALCHEMII_BT_EVENT_CONNECTED connId:conn.connId data:meta];
+    [self enqueueEvent:REWIIND_BT_EVENT_CONNECTED connId:conn.connId data:meta];
 }
 
-- (void)connectionClosed:(AlchemiiBtConnection *)conn notifyRust:(BOOL)notify {
+- (void)connectionClosed:(ReWiindBtConnection *)conn notifyRust:(BOOL)notify {
     if (conn.addressKey) {
         [self.byAddress removeObjectForKey:conn.addressKey];
     }
@@ -340,7 +340,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
         [self.byId removeObjectForKey:@(conn.connId)];
     }
     if (notify) {
-        [self enqueueEvent:ALCHEMII_BT_EVENT_DISCONNECTED connId:conn.connId data:nil];
+        [self enqueueEvent:REWIIND_BT_EVENT_DISCONNECTED connId:conn.connId data:nil];
     }
 }
 
@@ -391,12 +391,12 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     (void)sender;
     (void)error;
     if (self.stopped || aborted) { return; }
-    __weak AlchemiiBluetooth *weakSelf = self;
+    __weak ReWiindBluetooth *weakSelf = self;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
         dispatch_get_main_queue(),
         ^{
-            AlchemiiBluetooth *strongSelf = weakSelf;
+            ReWiindBluetooth *strongSelf = weakSelf;
             if (strongSelf && !strongSelf.stopped) {
                 [strongSelf startInquiry];
             }
@@ -406,37 +406,37 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
 
 @end
 
-void *alchemii_bt_start(void) {
+void *rewiind_bt_start(void) {
     @autoreleasepool {
-        AlchemiiBluetooth *bt = [AlchemiiBluetooth new];
+        ReWiindBluetooth *bt = [ReWiindBluetooth new];
         [bt startInquiry];
         return (__bridge_retained void *)bt;
     }
 }
 
-void alchemii_bt_stop(void *handle) {
+void rewiind_bt_stop(void *handle) {
     if (!handle) { return; }
     @autoreleasepool {
-        AlchemiiBluetooth *bt = CFBridgingRelease(handle);
+        ReWiindBluetooth *bt = CFBridgingRelease(handle);
         bt.stopped = YES;
         [bt.inquiry stop];
         bt.inquiry.delegate = nil;
         bt.inquiry = nil;
-        NSArray<AlchemiiBtConnection *> *conns;
+        NSArray<ReWiindBtConnection *> *conns;
         @synchronized (bt.byId) {
             conns = bt.byId.allValues;
         }
-        for (AlchemiiBtConnection *conn in conns) {
+        for (ReWiindBtConnection *conn in conns) {
             [conn teardownAndNotify:NO];
         }
     }
 }
 
-bool alchemii_bt_send(void *handle, uint32_t conn_id, const uint8_t *data, size_t len) {
+bool rewiind_bt_send(void *handle, uint32_t conn_id, const uint8_t *data, size_t len) {
     if (!handle || !data || len == 0 || len > UINT16_MAX) { return false; }
     @autoreleasepool {
-        AlchemiiBluetooth *bt = (__bridge AlchemiiBluetooth *)handle;
-        AlchemiiBtConnection *conn;
+        ReWiindBluetooth *bt = (__bridge ReWiindBluetooth *)handle;
+        ReWiindBtConnection *conn;
         @synchronized (bt.byId) {
             conn = bt.byId[@(conn_id)];
         }
@@ -454,24 +454,24 @@ bool alchemii_bt_send(void *handle, uint32_t conn_id, const uint8_t *data, size_
     }
 }
 
-int32_t alchemii_bt_poll(
+int32_t rewiind_bt_poll(
     void *handle,
     uint32_t *conn_id,
     uint8_t *buf,
     size_t buf_len,
     size_t *out_len
 ) {
-    if (!handle) { return ALCHEMII_BT_EVENT_NONE; }
+    if (!handle) { return REWIIND_BT_EVENT_NONE; }
     @autoreleasepool {
-        AlchemiiBluetooth *bt = (__bridge AlchemiiBluetooth *)handle;
-        AlchemiiBtEvent *ev = nil;
+        ReWiindBluetooth *bt = (__bridge ReWiindBluetooth *)handle;
+        ReWiindBtEvent *ev = nil;
         @synchronized (bt.events) {
             if (bt.events.count > 0) {
                 ev = bt.events[0];
                 [bt.events removeObjectAtIndex:0];
             }
         }
-        if (!ev) { return ALCHEMII_BT_EVENT_NONE; }
+        if (!ev) { return REWIIND_BT_EVENT_NONE; }
         *conn_id = ev.connId;
         size_t len = ev.payload.length;
         if (len > buf_len) { len = buf_len; }
@@ -487,7 +487,7 @@ int32_t alchemii_bt_poll(
 // sound. Without this, App Nap throttles the process's timers once the window is covered and
 // the game is paused (silent under the HOME screen), and the session loop and the window both
 // stall. Idle system sleep stays allowed.
-void *alchemii_begin_game_activity(void) {
+void *rewiind_begin_game_activity(void) {
     id token = [[NSProcessInfo processInfo]
         beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
                                   NSActivityLatencyCritical)
@@ -495,7 +495,7 @@ void *alchemii_begin_game_activity(void) {
     return (__bridge_retained void *)token;
 }
 
-void alchemii_end_game_activity(void *token) {
+void rewiind_end_game_activity(void *token) {
     if (token == NULL) {
         return;
     }

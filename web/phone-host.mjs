@@ -6,8 +6,8 @@ import {
 } from "./phone-link.mjs";
 import { dsuHost } from "./dsu-host.mjs";
 
-const BASE = "/__alchemii/phone/";
-const KEY = "alchemii-phone-room";
+const BASE = "/__rewiind/phone/";
+const KEY = "rewiind-phone-room";
 // A phone that stops sending (locked screen, lost network) has its buttons released.
 const STALE_MS = 500;
 const ICE_SERVERS = [];
@@ -27,7 +27,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         try {
             const response = await fetch(BASE + "room", {
                 method: "POST", cache: "no-store",
-                headers: { "Alchemii-Phone": "1", "Content-Type": "application/json" },
+                headers: { "ReWiind-Phone": "1", "Content-Type": "application/json" },
                 body: JSON.stringify(saved ?? {}),
             });
             if (response.ok) opened = await response.json();
@@ -40,7 +40,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         }
         room = opened;
         try { sessionStorage.setItem(KEY, JSON.stringify({ room: room.room, host: room.host })); } catch { /* optional */ }
-        link = mailbox(BASE, { "Alchemii-Room": room.room, "Alchemii-Token": room.host });
+        link = mailbox(BASE, { "ReWiind-Room": room.room, "ReWiind-Token": room.host });
         panel.show(room);
         void dsu.probe();
         for (const id of room.peers) connect(id, "Phone");

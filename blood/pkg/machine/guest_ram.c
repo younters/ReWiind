@@ -11,10 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-uint64_t alchemii_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes);
-uint64_t alchemii_guest_view_page(void);
-uint64_t alchemii_guest_view_empty(void);
-void alchemii_guest_view_close(uint64_t view);
+uint64_t rewiind_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes);
+uint64_t rewiind_guest_view_page(void);
+uint64_t rewiind_guest_view_empty(void);
+void rewiind_guest_view_close(uint64_t view);
 
 #if defined(__APPLE__) || defined(__linux__)
 
@@ -109,15 +109,15 @@ static void make(void) {
 }
 
 // The size of the pages that `open` needs the RAM to start on.
-uint64_t alchemii_guest_view_page(void) { return (uint64_t)sysconf(_SC_PAGESIZE); }
+uint64_t rewiind_guest_view_page(void) { return (uint64_t)sysconf(_SC_PAGESIZE); }
 
 // The view without RAM. All machines share it, and it stays.
-uint64_t alchemii_guest_view_empty(void) {
+uint64_t rewiind_guest_view_empty(void) {
     pthread_once(&made, make);
     return empty_view;
 }
 
-uint64_t alchemii_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes) {
+uint64_t rewiind_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes) {
     const struct {
         uint64_t at;
         uint8_t *from;
@@ -126,38 +126,38 @@ uint64_t alchemii_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem
         {0x80000000, mem1, mem1_bytes}, {0x90000000, mem2, mem2_bytes},
         {0xc0000000, mem1, mem1_bytes}, {0xd0000000, mem2, mem2_bytes},
     };
-    uint64_t page = alchemii_guest_view_page() - 1;
+    uint64_t page = rewiind_guest_view_page() - 1;
     for (int i = 0; i < 4; i++) {
         // A page that a bank shares with something else would show that too.
         if (((uint64_t)(uintptr_t)banks[i].from | banks[i].bytes) & page) return 0;
     }
-    if (alchemii_guest_view_empty() == 0) return 0;
+    if (rewiind_guest_view_empty() == 0) return 0;
     if (!share(mem1, mem1_bytes) || !share(mem2, mem2_bytes)) return 0;
     uint64_t view = blank();
     if (view == 0) return 0;
     for (int i = 0; i < 4; i++) {
         uint64_t from = (uint64_t)(uintptr_t)banks[i].from;
         if (!show(view + banks[i].at, from, banks[i].bytes, PROT_READ | PROT_WRITE)) {
-            alchemii_guest_view_close(view);
+            rewiind_guest_view_close(view);
             return 0;
         }
     }
     return view;
 }
 
-void alchemii_guest_view_close(uint64_t view) { munmap((void *)(uintptr_t)view, SPACE + TILE); }
+void rewiind_guest_view_close(uint64_t view) { munmap((void *)(uintptr_t)view, SPACE + TILE); }
 
 #else
 
-uint64_t alchemii_guest_view_page(void) { return 1; }
-uint64_t alchemii_guest_view_empty(void) { return 0; }
-uint64_t alchemii_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes) {
+uint64_t rewiind_guest_view_page(void) { return 1; }
+uint64_t rewiind_guest_view_empty(void) { return 0; }
+uint64_t rewiind_guest_view_open(uint8_t *mem1, size_t mem1_bytes, uint8_t *mem2, size_t mem2_bytes) {
     (void)mem1;
     (void)mem1_bytes;
     (void)mem2;
     (void)mem2_bytes;
     return 0;
 }
-void alchemii_guest_view_close(uint64_t view) { (void)view; }
+void rewiind_guest_view_close(uint64_t view) { (void)view; }
 
 #endif

@@ -1,6 +1,6 @@
 #!/bin/sh
 # What to run after every change of blood/: the checker, the lints, the parts that also run in a browser, built for
-# WebAssembly, and alchemii with and without its screens, to look at the entries that compiled code calls. `blood check` alone does not see code
+# WebAssembly, and rewiind with and without its screens, to look at the entries that compiled code calls. `blood check` alone does not see code
 # that the browser's target refuses. WITHOUT_SCREENS=1 leaves out the program with the screens, where what they need is missing.
 # Arguments go to each command, as --db FOLDER. BLOOD_CC is a clang that knows WebAssembly, which Apple's does not.
 set -eu
@@ -23,23 +23,23 @@ while [ $# -gt 1 ]; do [ "$1" = -o ] && printf '\0asm\1\0\0\0' > "$2"; shift; do
 LINKER
 chmod +x "$out/no-linker"
 BLOOD_WASM_LD="$out/no-linker" blood "$@" build web.abi --target wasm32-unknown-unknown --emit cdylib -o "$out/web.wasm"
-# A computer without what the screens need has to be able to build alchemii_plain. One that has it all would not notice.
+# A computer without what the screens need has to be able to build rewiind_plain. One that has it all would not notice.
 python3 - <<'PLAIN'
 import pathlib, re, sys
-seen, left = set(), ["alchemii_plain"]
+seen, left = set(), ["rewiind_plain"]
 while left:
     name = left.pop()
     if name not in seen:
         seen.add(name)
         text = pathlib.Path("pkg", name, "package.blood")
         if text.exists(): left += re.findall(r'Dep \{ name: "([^"]+)"', text.read_text())
-if bad := seen & {"ui", "letters", "screens"}: sys.exit(f"alchemii_plain must not depend on {', '.join(sorted(bad))}")
+if bad := seen & {"ui", "letters", "screens"}: sys.exit(f"rewiind_plain must not depend on {', '.join(sorted(bad))}")
 PLAIN
 # The entries without Blood's guard must not reach a trap, which only the built program shows. The system's own clang compiles its C,
 # on Linux through blood-clang, without which Blood cannot compile the C of `ui` (README).
 if [ "$(uname)" = Linux ]; then BLOOD_CC=$PWD/../scripts/blood-clang; export BLOOD_CC; else unset BLOOD_CC; fi
-for name in alchemii_plain alchemii; do
-    if [ "$name" = alchemii ] && [ "${WITHOUT_SCREENS:-}" = 1 ]; then echo "blood-check: alchemii with its screens left out"; continue; fi
+for name in rewiind_plain rewiind; do
+    if [ "$name" = rewiind ] && [ "${WITHOUT_SCREENS:-}" = 1 ]; then echo "blood-check: rewiind with its screens left out"; continue; fi
     blood "$@" build "$name.main.main" --release --lto thin --symbols -o "$out/$name"
     python3 ../scripts/blood-bare-exports.py "$out/$name"
 done

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Builds the TLS library of `alchemii serve --phone` (spec 06b) for the Blood program.
+"""Builds the TLS library of `rewiind serve --phone` (spec 06b) for the Blood program.
 
 usage: scripts/build-tls.py [mbedtls-source-folder]
 
 mbedTLS 3.6 LTS and the small C interface in blood/pkg/server/tls.c become
-blood/pkg/server/lib/libalchemii_tls.a, which git ignores like the other libraries. Without a folder
+blood/pkg/server/lib/librewiind_tls.a, which git ignores like the other libraries. Without a folder
 the pinned release is fetched, checked and unpacked under CARGO_TARGET_DIR (or target).
 """
 
@@ -50,6 +50,7 @@ def main() -> None:
     objects.mkdir()
     compiler = os.environ.get("CC", "cc")
     flags = ["-O2", "-std=c99", "-fPIC", '-DMBEDTLS_USER_CONFIG_FILE="mbedtls_user_config.h"',
+             f"-ffile-prefix-map={source}=mbedtls", f"-ffile-prefix-map={PACKAGE}=server",
              f"-I{source / 'include'}", f"-I{PACKAGE / 'tls'}"]
     if sys.platform == "darwin":
         flags.append("-mmacosx-version-min=13.0")
@@ -62,7 +63,7 @@ def main() -> None:
     sources = [*sorted((source / "library").glob("*.c")), PACKAGE / "tls/tls.c"]
     with ThreadPoolExecutor(int(os.environ.get("CARGO_BUILD_JOBS", "4"))) as pool:
         made = list(pool.map(compile_one, sources))
-    library = PACKAGE / "lib/libalchemii_tls.a"
+    library = PACKAGE / "lib/librewiind_tls.a"
     library.parent.mkdir(exist_ok=True)
     library.unlink(missing_ok=True)
     subprocess.run([os.environ.get("AR", "ar"), "rcs", str(library), *made], check=True)

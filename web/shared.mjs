@@ -137,7 +137,7 @@ export function setProgressiveScan(build, settings, checked) {
 
 export function checkFeatures() {
     if (!crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
-        throw new Error("Cross-origin isolation is required. Use alchemii serve or send COOP same-origin and COEP require-corp.");
+        throw new Error("Cross-origin isolation is required. Use rewiind serve or send COOP same-origin and COEP require-corp.");
     }
     const prefix = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1];
     const validates = (body, extra = []) => {

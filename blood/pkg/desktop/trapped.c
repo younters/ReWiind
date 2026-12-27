@@ -13,13 +13,13 @@ static _Atomic int32_t handed_over, trapped;
 static _Thread_local int writes;
 
 /// Files handed over (positive) or done with (negative).
-void alchemii_desktop_count_files(int32_t change) { atomic_fetch_add(&handed_over, change); }
-int32_t alchemii_desktop_is_trapped(void) { return atomic_load(&trapped); }
+void rewiind_desktop_count_files(int32_t change) { atomic_fetch_add(&handed_over, change); }
+int32_t rewiind_desktop_is_trapped(void) { return atomic_load(&trapped); }
 /// Nobody could finish the files if the calling thread trapped.
-void alchemii_desktop_writes_files(void) { writes = 1; }
+void rewiind_desktop_writes_files(void) { writes = 1; }
 
 /// Before an end that unwinds nothing.
-void alchemii_desktop_finish_files(void) {
+void rewiind_desktop_finish_files(void) {
     atomic_store(&trapped, 1);
     // Ten seconds: a disk that hangs must not keep a dead program.
     // By the clock, as each sleep takes longer than asked for.
@@ -34,7 +34,7 @@ void alchemii_desktop_finish_files(void) {
 }
 
 _Noreturn void _exit(int status) {
-    if (status == 101) alchemii_desktop_finish_files();
+    if (status == 101) rewiind_desktop_finish_files();
     _Exit(status);
 }
 #endif

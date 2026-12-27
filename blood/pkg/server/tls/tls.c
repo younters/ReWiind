@@ -38,7 +38,7 @@ static int to_front(unsigned char *buffer, size_t capacity, int length)
 /* A certificate for `address` (4 or 16 bytes), its only subject alternative name, and its private key,
  * both DER. The times are YYYYMMDDHHMMSS in UTC. Returns the certificate's length in the low 16 bits and
  * the key's above. */
-int alchemii_server_tls_certificate(const unsigned char *address, size_t address_length, const unsigned char *not_before, size_t before_length,
+int rewiind_server_tls_certificate(const unsigned char *address, size_t address_length, const unsigned char *not_before, size_t before_length,
                                     const unsigned char *not_after, size_t after_length, unsigned char *certificate, size_t certificate_capacity,
                                     unsigned char *key_out, size_t key_capacity)
 {
@@ -67,8 +67,8 @@ int alchemii_server_tls_certificate(const unsigned char *address, size_t address
     mbedtls_x509write_crt_set_issuer_key(&writer, &key);
     if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) == 0
         && mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key), system_random, NULL) == 0
-        && mbedtls_x509write_crt_set_subject_name(&writer, "CN=Alchemii phone remote") == 0
-        && mbedtls_x509write_crt_set_issuer_name(&writer, "CN=Alchemii phone remote") == 0
+        && mbedtls_x509write_crt_set_subject_name(&writer, "CN=ReWiind phone remote") == 0
+        && mbedtls_x509write_crt_set_issuer_name(&writer, "CN=ReWiind phone remote") == 0
         && mbedtls_x509write_crt_set_serial_raw(&writer, serial, sizeof(serial)) == 0
         && mbedtls_x509write_crt_set_validity(&writer, from, until) == 0
         && mbedtls_x509write_crt_set_subject_alternative_name(&writer, &names) == 0) {
@@ -91,7 +91,7 @@ static const char *protocols[] = { "http/1.1", NULL };
 
 /* What connections share: TLS 1.2 and 1.3, and HTTP/1.1 as the only protocol. It lasts as long as the
  * program. */
-void *alchemii_server_tls_new(const unsigned char *certificate, size_t certificate_length, const unsigned char *key, size_t key_length)
+void *rewiind_server_tls_new(const unsigned char *certificate, size_t certificate_length, const unsigned char *key, size_t key_length)
 {
     struct server *server = calloc(1, sizeof(*server));
     if (server == NULL || psa_crypto_init() != PSA_SUCCESS) {
@@ -172,7 +172,7 @@ static int read_from_peer(void *io, unsigned char *data, size_t length)
     return count > 0 ? (int) count : MBEDTLS_ERR_SSL_WANT_READ;
 }
 
-void alchemii_server_tls_close(void *handle)
+void rewiind_server_tls_close(void *handle)
 {
     struct connection *own = handle;
     if (own != NULL) {
@@ -183,7 +183,7 @@ void alchemii_server_tls_close(void *handle)
     }
 }
 
-void *alchemii_server_tls_open(void *server)
+void *rewiind_server_tls_open(void *server)
 {
     struct connection *own = calloc(1, sizeof(*own));
     if (own == NULL) {
@@ -191,7 +191,7 @@ void *alchemii_server_tls_open(void *server)
     }
     mbedtls_ssl_init(&own->tls);
     if (mbedtls_ssl_setup(&own->tls, &((struct server *) server)->config) != 0) {
-        alchemii_server_tls_close(own);
+        rewiind_server_tls_close(own);
         return NULL;
     }
     mbedtls_ssl_set_bio(&own->tls, own, send_to_peer, read_from_peer, NULL);
@@ -199,20 +199,20 @@ void *alchemii_server_tls_open(void *server)
 }
 
 /* Takes bytes that came from the peer. */
-int alchemii_server_tls_feed(void *handle, const unsigned char *data, size_t length)
+int rewiind_server_tls_feed(void *handle, const unsigned char *data, size_t length)
 {
     return append(&((struct connection *) handle)->from_peer, data, length);
 }
 
 /* Bytes that are to go to the peer; 0 when there are none. */
-int alchemii_server_tls_drain(void *handle, unsigned char *out, size_t length)
+int rewiind_server_tls_drain(void *handle, unsigned char *out, size_t length)
 {
     return (int) take(&((struct connection *) handle)->to_peer, out, length);
 }
 
 /* The next data of the peer, after the handshake that comes first. -1: more bytes of the peer are
  * needed, -2: the peer ended the connection, -3: the connection failed. */
-int alchemii_server_tls_read(void *handle, unsigned char *out, size_t length)
+int rewiind_server_tls_read(void *handle, unsigned char *out, size_t length)
 {
     int result = mbedtls_ssl_read(&((struct connection *) handle)->tls, out, length);
     switch (result) {
@@ -228,7 +228,7 @@ int alchemii_server_tls_read(void *handle, unsigned char *out, size_t length)
 }
 
 /* Encrypts all of the data for the peer. */
-int alchemii_server_tls_write(void *handle, const unsigned char *data, size_t length)
+int rewiind_server_tls_write(void *handle, const unsigned char *data, size_t length)
 {
     while (length > 0) {
         int result = mbedtls_ssl_write(&((struct connection *) handle)->tls, data, length);
@@ -242,7 +242,7 @@ int alchemii_server_tls_write(void *handle, const unsigned char *data, size_t le
 }
 
 /* Tells the peer that nothing more comes. */
-void alchemii_server_tls_finish(void *handle)
+void rewiind_server_tls_finish(void *handle)
 {
     (void) mbedtls_ssl_close_notify(&((struct connection *) handle)->tls);
 }

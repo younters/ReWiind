@@ -15,7 +15,7 @@
 #include <pthread.h>
 #endif
 
-uint64_t alchemii_jit_address(const void *items, size_t count) {
+uint64_t rewiind_jit_address(const void *items, size_t count) {
     (void)count;
     return (uint64_t)(uintptr_t)items;
 }
@@ -23,24 +23,24 @@ uint64_t alchemii_jit_address(const void *items, size_t count) {
 #if defined(__wasm__)
 
 // A module cannot add code to itself, so there are no blocks: every request is refused.
-uint64_t alchemii_jit_page_bytes(void) { return 16384; }
-uint64_t alchemii_jit_map(uint64_t bytes, int32_t reserve) { (void)bytes; (void)reserve; return 0; }
-void alchemii_jit_unmap(uint64_t start, uint64_t bytes) { (void)start; (void)bytes; }
-int32_t alchemii_jit_close(uint64_t start, uint64_t bytes) { (void)start; (void)bytes; return 1; }
-int32_t alchemii_jit_write(uint64_t pages, uint64_t page_bytes, uint64_t at, const uint32_t *words, size_t count) {
+uint64_t rewiind_jit_page_bytes(void) { return 16384; }
+uint64_t rewiind_jit_map(uint64_t bytes, int32_t reserve) { (void)bytes; (void)reserve; return 0; }
+void rewiind_jit_unmap(uint64_t start, uint64_t bytes) { (void)start; (void)bytes; }
+int32_t rewiind_jit_close(uint64_t start, uint64_t bytes) { (void)start; (void)bytes; return 1; }
+int32_t rewiind_jit_write(uint64_t pages, uint64_t page_bytes, uint64_t at, const uint32_t *words, size_t count) {
     (void)pages; (void)page_bytes; (void)at; (void)words; (void)count;
     return 1;
 }
 
 #else
 
-uint64_t alchemii_jit_page_bytes(void) {
+uint64_t rewiind_jit_page_bytes(void) {
     long size = sysconf(_SC_PAGESIZE);
     return size > 0 && (size & (size - 1)) == 0 ? (uint64_t)size : 16384;
 }
 
 // 0 if the system refuses. A reservation takes no memory until it is written.
-uint64_t alchemii_jit_map(uint64_t bytes, int32_t reserve) {
+uint64_t rewiind_jit_map(uint64_t bytes, int32_t reserve) {
 #if defined(__APPLE__)
     (void)reserve;
     int protection = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -53,10 +53,10 @@ uint64_t alchemii_jit_map(uint64_t bytes, int32_t reserve) {
     return start == MAP_FAILED ? 0 : (uint64_t)(uintptr_t)start;
 }
 
-void alchemii_jit_unmap(uint64_t start, uint64_t bytes) { munmap((void *)(uintptr_t)start, bytes); }
+void rewiind_jit_unmap(uint64_t start, uint64_t bytes) { munmap((void *)(uintptr_t)start, bytes); }
 
-// Makes pages without code ready to run. No page stays writable outside `alchemii_jit_write`.
-int32_t alchemii_jit_close(uint64_t start, uint64_t bytes) {
+// Makes pages without code ready to run. No page stays writable outside `rewiind_jit_write`.
+int32_t rewiind_jit_close(uint64_t start, uint64_t bytes) {
 #if defined(__APPLE__)
     (void)start;
     (void)bytes;
@@ -68,7 +68,7 @@ int32_t alchemii_jit_close(uint64_t start, uint64_t bytes) {
 
 // Writes code inside the given pages: 0 if it can run, 1 if the pages could not be opened, 2 if they
 // could not be closed again.
-int32_t alchemii_jit_write(uint64_t pages, uint64_t page_bytes, uint64_t at, const uint32_t *words, size_t count) {
+int32_t rewiind_jit_write(uint64_t pages, uint64_t page_bytes, uint64_t at, const uint32_t *words, size_t count) {
     char *start = (char *)(uintptr_t)at;
     size_t bytes = count * sizeof *words;
 #if defined(__APPLE__)

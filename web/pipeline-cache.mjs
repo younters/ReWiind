@@ -11,7 +11,7 @@ export function pipelineCache(key) {
 
     function openCache() {
         try {
-            const open = indexedDB.open("alchemii-pipelines", 1);
+            const open = indexedDB.open("rewiind-pipelines", 1);
             opening = true;
             open.onupgradeneeded = () => open.result.createObjectStore("pipelines");
             open.onsuccess = () => {

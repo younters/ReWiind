@@ -1,7 +1,7 @@
-# The game ↔ host interface of `alchemii-game.wasm`
+# The game ↔ host interface of `rewiind-game.wasm`
 
-One build of a game, `alchemii build <disc> --target web`, produces `alchemii-game.wasm`
-(and `alchemii-game-play.wasm` with `--play`). The same file runs in two hosts:
+One build of a game, `rewiind build <disc> --target web`, produces `rewiind-game.wasm`
+(and `rewiind-game-play.wasm` with `--play`). The same file runs in two hosts:
 
 - **Browser host**: `web/*.mjs`. A dedicated machine worker instantiates the
   module (`machine.mjs`), a graphics worker draws through WebGPU, an audio worklet plays sound,
@@ -10,7 +10,7 @@ One build of a game, `alchemii build <disc> --target web`, produces `alchemii-ga
   `crates/wasm-engine`. The desktop session provides controllers, graphics and audio.
 
 The hosts share nothing but the module and this interface. Everything here is the module's
-`alchemii` import namespace and its exports. The browser's JavaScript protocols
+`rewiind` import namespace and its exports. The browser's JavaScript protocols
 (`postMessage` shapes, the `SharedArrayBuffer` rings, OPFS) stay inside the browser host and
 are not part of it.
 
@@ -21,7 +21,7 @@ are not part of it.
 | Target | `wasm32-unknown-unknown`, `+simd128,+bulk-memory`, no threads, no atomics |
 | Memory | One linear memory, **defined and exported** by the module as `memory`. Not shared. It only grows |
 | Threads | The module is single-threaded. All exports are called from one host thread, never reentrantly except as noted |
-| Imports | Only `alchemii.*` (below). No WASI, no `env`, no JavaScript glue |
+| Imports | Only `rewiind.*` (below). No WASI, no `env`, no JavaScript glue |
 | Panics | Abort with `unreachable`. The host treats a trap as a fatal stop |
 
 ### Memory ownership
@@ -30,7 +30,7 @@ Every pointer argument is an offset into the module's `memory`. A pointer the mo
 an import is **borrowed for the call only**: the host copies what it needs before returning and
 keeps no reference (memory can move when it grows). A pointer the module passes for output is an
 exclusive buffer of exactly the stated length. The host never writes module memory except
-through such output pointers, or through the scratch buffer from `alchemii_buffer`.
+through such output pointers, or through the scratch buffer from `rewiind_buffer`.
 
 ## Core imports (both hosts, both sessions)
 
@@ -52,7 +52,7 @@ Side files (`file_size`/`read_file` with a negative handle; never opened by name
 | −1 | Run options, JSON (browser session) |
 | −2 | Wii storage entries, JSON array of `wii storage changes` (browser session) |
 | −3 | Memory card A image, raw (browser session) |
-| −5 | A save-state slot file to load, during `alchemii_command(5)` (browser session) |
+| −5 | A save-state slot file to load, during `rewiind_command(5)` (browser session) |
 
 `send` kinds:
 
@@ -66,7 +66,7 @@ Side files (`file_size`/`read_file` with a negative handle; never opened by name
 | 7 | Launch target title (16 hex digits) or an input recording | Switches title | Title switch through the launcher |
 | 8 | Disc banner, JSON | Page title | Unused |
 | 9–11 | Pointer calibration view / saved entries / mark picture | Page menus | Unused (native calibration runs in the host) |
-| 12 | Game description, JSON (`alchemii_describe`) | Unused | Reads disc identity and config |
+| 12 | Game description, JSON (`rewiind_describe`) | Unused | Reads disc identity and config |
 | 13 | Memory card image: 1 byte slot (0 A, 1 B), then the image | Unused | Writes the card file |
 | 14 | One diagnostic line | Unused | stderr |
 | 15 | Save state: a slot file (browser session) or a machine state (machine session), spec 06e | Stores it in host storage | Wraps it in a slot file |
@@ -112,11 +112,11 @@ The page decides everything; the module samples input itself. Exports:
 
 | Export | Meaning |
 | --- | --- |
-| `alchemii_init() -> i32` | Read options (−1), open and verify the disc, boot. 0 ok, −2 disc mismatch, −1 error |
-| `alchemii_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, −1 error |
-| `alchemii_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 load it as a resume (spec 06e §7) |
-| `alchemii_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle skipped, 7 fast-idle signature |
-| `alchemii_real_remote`, `alchemii_real_poll`, `alchemii_calibrate`, `alchemii_observe`, `alchemii_display_aspect` | Page menus and calibration |
+| `rewiind_init() -> i32` | Read options (−1), open and verify the disc, boot. 0 ok, −2 disc mismatch, −1 error |
+| `rewiind_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, −1 error |
+| `rewiind_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 load it as a resume (spec 06e §7) |
+| `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle skipped, 7 fast-idle signature |
+| `rewiind_real_remote`, `rewiind_real_poll`, `rewiind_calibrate`, `rewiind_observe`, `rewiind_display_aspect` | Page menus and calibration |
 
 Browser-session imports: `input(index, out) -> i32` (53-byte input entries from the page's
 shared block, minus the presence byte; 0–3 GameCube ports, 4–7 Remotes), `frame(...)`
@@ -129,7 +129,7 @@ The desktop host owns pacing, input, calibration, saves and menus. It calls
 the machine through exports, and the machine calls the host through imports.
 See [the host implementation](../blood/pkg/module_host) and [the module](../blood/pkg/web).
 
-Host → module data goes through the scratch buffer: `alchemii_buffer(len) -> ptr` returns a
+Host → module data goes through the scratch buffer: `rewiind_buffer(len) -> ptr` returns a
 module buffer of at least `len` bytes, valid until the next export call; the host writes it and
 passes `len` to the export.
 
@@ -137,30 +137,30 @@ Exports:
 
 | Export | Meaning |
 | --- | --- |
-| `alchemii_abi() -> u32` | Interface version, 1 |
-| `alchemii_buffer(len) -> ptr` | Scratch buffer for host → module bytes |
-| `alchemii_describe() -> i32` | Sends kind 12: `{abi, identifier, number, revision, dol_hash, profile, pvr, core_hz, bus_hz, cycles_per_instruction, pal}` |
-| `alchemii_machine_boot(len) -> i32` | Boot request JSON in the buffer (below). Opens the disc through `open_file`, verifies it against the build, boots and installs code. 0 ok, −1 error (kind 1) |
-| `alchemii_machine_graphics(render_scale, flags) -> i32` | Send the machine's render stream through `render_submit`; flags bit 0 depth, bit 1 transform. Without this call the machine uses its software renderer |
-| `alchemii_machine_run(budget: u64) -> i32` | Run up to `budget` cycles, then complete pending disc and Wii reads. 0 budget used, 1 halted, 2 STM stop, 3 launch, −1 fatal (kind 1) |
-| `alchemii_machine_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fast-idle signature, 4 title of the last launch, 5 and 6 the last STM stop's action and argument (or a halt's value) |
-| `alchemii_machine_plug(index, kind, motion_plus)` | Plug a Remote extension (`ExtensionKind` as its index) |
-| `alchemii_machine_aspect(enabled)` | Display aspect detection on or off |
-| `alchemii_machine_fallback(force)` | Force the interpreter fallback (`--fallback`) |
-| `alchemii_machine_enable_report(samples)` | Collect report samples (`--report`) |
-| `alchemii_machine_storage(flush) -> i32` | Sends pending Wii storage changes (kind 5) if any |
-| `alchemii_machine_card(slot, op) -> i32` | op 0: −1 no card, 0 unchanged, 1 changed; op 1: send image (kind 13); op 2: mark saved |
-| `alchemii_machine_insert_card(slot, len) -> i32` | Insert the card image held in the buffer |
-| `alchemii_machine_state(op, len) -> i32` | op 0: send the machine state (kind 15); op 1: load the machine state held in the buffer; op 2: load it as a resume. 0 ok, −1 error (kind 1); a module without op 2 answers −1 and sends no error. Optional: older modules lack it (spec 06e §7) |
-| `alchemii_machine_diagnostics()` | Sends and clears diagnostic lines (kind 14) |
-| `alchemii_machine_report(len) -> i32` | Report JSON (kind 4); the buffer holds `{transport, fields, error, fast, audio_underruns}` |
+| `rewiind_abi() -> u32` | Interface version, 1 |
+| `rewiind_buffer(len) -> ptr` | Scratch buffer for host → module bytes |
+| `rewiind_describe() -> i32` | Sends kind 12: `{abi, identifier, number, revision, dol_hash, profile, pvr, core_hz, bus_hz, cycles_per_instruction, pal}` |
+| `rewiind_machine_boot(len) -> i32` | Boot request JSON in the buffer (below). Opens the disc through `open_file`, verifies it against the build, boots and installs code. 0 ok, −1 error (kind 1) |
+| `rewiind_machine_graphics(render_scale, flags) -> i32` | Send the machine's render stream through `render_submit`; flags bit 0 depth, bit 1 transform. Without this call the machine uses its software renderer |
+| `rewiind_machine_run(budget: u64) -> i32` | Run up to `budget` cycles, then complete pending disc and Wii reads. 0 budget used, 1 halted, 2 STM stop, 3 launch, −1 fatal (kind 1) |
+| `rewiind_machine_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fast-idle signature, 4 title of the last launch, 5 and 6 the last STM stop's action and argument (or a halt's value) |
+| `rewiind_machine_plug(index, kind, motion_plus)` | Plug a Remote extension (`ExtensionKind` as its index) |
+| `rewiind_machine_aspect(enabled)` | Display aspect detection on or off |
+| `rewiind_machine_fallback(force)` | Force the interpreter fallback (`--fallback`) |
+| `rewiind_machine_enable_report(samples)` | Collect report samples (`--report`) |
+| `rewiind_machine_storage(flush) -> i32` | Sends pending Wii storage changes (kind 5) if any |
+| `rewiind_machine_card(slot, op) -> i32` | op 0: −1 no card, 0 unchanged, 1 changed; op 1: send image (kind 13); op 2: mark saved |
+| `rewiind_machine_insert_card(slot, len) -> i32` | Insert the card image held in the buffer |
+| `rewiind_machine_state(op, len) -> i32` | op 0: send the machine state (kind 15); op 1: load the machine state held in the buffer; op 2: load it as a resume. 0 ok, −1 error (kind 1); a module without op 2 answers −1 and sends no error. Optional: older modules lack it (spec 06e §7) |
+| `rewiind_machine_diagnostics()` | Sends and clears diagnostic lines (kind 14) |
+| `rewiind_machine_report(len) -> i32` | Report JSON (kind 4); the buffer holds `{transport, fields, error, fast, audio_underruns}` |
 
 Boot request: `{settings, hardware, launched, directory, channel, rom}`.
 `settings` is a JSON object with the settings the machine reads (fast modes, DSP images, region, language, widescreen, progressive), resolved by the host.
 With `rom`, the boot ROM is side file −4.
 
 The native host serves `open_file("")` as a decoded plain dump, the same
-bytes `alchemii serve` gives a browser, so RVZ, WIA and other compressed sources work although
+bytes `rewiind serve` gives a browser, so RVZ, WIA and other compressed sources work although
 the module's own disc reader has no zstd. Directory discs are served file by file.
 Image reads go through the session's disc cache, so read-ahead, the
 memory setting and the game's read profile work as in a native game.

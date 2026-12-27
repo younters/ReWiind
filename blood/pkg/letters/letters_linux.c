@@ -39,7 +39,7 @@ static uint32_t add_face(Letters *l, FT_Face face, const char *path, int index) 
     return l->face_count++;
 }
 
-void *alchemii_letters_open(void) {
+void *rewiind_letters_open(void) {
     Letters *l = calloc(1, sizeof *l);
     FT_Face face;
     if (!l) return NULL;
@@ -52,7 +52,7 @@ void *alchemii_letters_open(void) {
     return l;
 }
 
-void alchemii_letters_close(void *letters) {
+void rewiind_letters_close(void *letters) {
     Letters *l = letters;
     if (!l) return;
     for (uint32_t i = 0; i < l->face_count; i++) {
@@ -120,7 +120,7 @@ static uint32_t face_for(Letters *l, uint32_t c) {
     return found;
 }
 
-uint64_t alchemii_letters_shape(void *letters, float px, const uint8_t *text, uint64_t len, uint32_t *ids, float *places, uint64_t room, float *line) {
+uint64_t rewiind_letters_shape(void *letters, float px, const uint8_t *text, uint64_t len, uint32_t *ids, float *places, uint64_t room, float *line) {
     Letters *l = letters;
     FT_Face inter = l->faces[0].face;
     const float em = px / inter->units_per_EM;
@@ -169,7 +169,7 @@ uint64_t alchemii_letters_shape(void *letters, float px, const uint8_t *text, ui
     return count;
 }
 
-uint64_t alchemii_letters_draw(void *letters, uint32_t font, uint32_t glyph, float phase, float shade, uint8_t *cover, uint64_t room, int32_t *box) {
+uint64_t rewiind_letters_draw(void *letters, uint32_t font, uint32_t glyph, float phase, float shade, uint8_t *cover, uint64_t room, int32_t *box) {
     (void)shade;
     Letters *l = letters;
     if (font >= l->font_count) return 0;

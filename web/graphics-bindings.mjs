@@ -57,26 +57,26 @@ function optionalJob(start) {
 }
 
 function input(bytes) {
-    const pointer = exports.alchemii_gpu_input(bytes.length);
+    const pointer = exports.rewiind_gpu_input(bytes.length);
     new Uint8Array(memory.buffer, pointer, bytes.length).set(bytes);
     return bytes.length;
 }
 
 function failed() {
-    return new Error(text(exports.alchemii_gpu_message(), exports.alchemii_gpu_message_length()));
+    return new Error(text(exports.rewiind_gpu_message(), exports.rewiind_gpu_message_length()));
 }
 
 class GraphicsField {
     constructor(id) {
         this.id = id;
-        this.cycle = exports.alchemii_gpu_field_cycle(id);
-        this.wide = exports.alchemii_gpu_field_wide(id) !== 0;
-        const native = exports.alchemii_gpu_field_native_size?.(id);
+        this.cycle = exports.rewiind_gpu_field_cycle(id);
+        this.wide = exports.rewiind_gpu_field_wide(id) !== 0;
+        const native = exports.rewiind_gpu_field_native_size?.(id);
         this.native = native ? [native >>> 16, native & 0xffff] : undefined;
     }
 
     free() {
-        if (this.id) exports.alchemii_gpu_free_field(this.id);
+        if (this.id) exports.rewiind_gpu_free_field(this.id);
         this.id = 0;
     }
 }
@@ -84,55 +84,55 @@ class GraphicsField {
 export class Graphics {
     static async create(canvas) {
         Object.assign(gpu, await openWebgpu(canvas));
-        await job(id => exports.alchemii_gpu_create(id, canvas.width, canvas.height));
+        await job(id => exports.rewiind_gpu_create(id, canvas.width, canvas.height));
         return new Graphics();
     }
 
-    max_texture_size() { return exports.alchemii_gpu_max_texture_size(); }
+    max_texture_size() { return exports.rewiind_gpu_max_texture_size(); }
     // What `sample_counts` gives on the WebGPU back end.
     samples() { return Uint32Array.of(1, 4); }
 
     async prepare_start(scale, anisotropy, msaa, hud, mode = 0) {
-        await job(id => exports.alchemii_gpu_prepare_start(id, scale, anisotropy, msaa, hud, mode));
+        await job(id => exports.rewiind_gpu_prepare_start(id, scale, anisotropy, msaa, hud, mode));
     }
 
     async prepare_display(scale, anisotropy, msaa, hud) {
-        await job(id => exports.alchemii_gpu_prepare_display(id, scale, anisotropy, msaa, hud));
+        await job(id => exports.rewiind_gpu_prepare_display(id, scale, anisotropy, msaa, hud));
     }
 
-    apply_display() { exports.alchemii_gpu_apply_display(); }
+    apply_display() { exports.rewiind_gpu_apply_display(); }
 
     window_field(bytes) {
-        if (exports.alchemii_gpu_window_field(input(bytes)) < 0) throw failed();
+        if (exports.rewiind_gpu_window_field(input(bytes)) < 0) throw failed();
     }
 
     commands(bytes) {
-        const result = exports.alchemii_gpu_commands(input(bytes));
+        const result = exports.rewiind_gpu_commands(input(bytes));
         if (result < 0) throw failed();
         return result === 1;
     }
 
-    configure(depth, transform) { exports.alchemii_gpu_configure(depth, transform); }
+    configure(depth, transform) { exports.rewiind_gpu_configure(depth, transform); }
 
     check_field(reply) {
-        return optionalJob(id => exports.alchemii_gpu_check_field(reply, id));
+        return optionalJob(id => exports.rewiind_gpu_check_field(reply, id));
     }
 
     take_pipeline_description() {
-        const pointer = exports.alchemii_gpu_take_pipeline_description();
+        const pointer = exports.rewiind_gpu_take_pipeline_description();
         if (!pointer) return undefined;
-        return new Uint32Array(memory.buffer, pointer, exports.alchemii_gpu_description_words()).slice();
+        return new Uint32Array(memory.buffer, pointer, exports.rewiind_gpu_description_words()).slice();
     }
 
-    service_pipelines() { exports.alchemii_gpu_service_pipelines(); }
-    general_draws() { return exports.alchemii_gpu_general_draws(); }
+    service_pipelines() { exports.rewiind_gpu_service_pipelines(); }
+    general_draws() { return exports.rewiind_gpu_general_draws(); }
 
     warm_pipeline(words) {
-        exports.alchemii_gpu_warm_pipeline(input(new Uint8Array(words.buffer, words.byteOffset, words.byteLength)) / 4);
+        exports.rewiind_gpu_warm_pipeline(input(new Uint8Array(words.buffer, words.byteOffset, words.byteLength)) / 4);
     }
 
     take_display() {
-        const id = exports.alchemii_gpu_take_display();
+        const id = exports.rewiind_gpu_take_display();
         return id ? new GraphicsField(id) : undefined;
     }
 
@@ -140,40 +140,40 @@ export class Graphics {
         const id = field?.id ?? 0;
         if (field) field.id = 0;
         // The frozen graphics replay requests the original full-canvas blit.
-        if (!canvas) return exports.alchemii_gpu_show(id, 0, 0, 0, 0, 0) !== 0;
+        if (!canvas) return exports.rewiind_gpu_show(id, 0, 0, 0, 0, 0) !== 0;
         const filter = ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter);
         const whole = settings.display_fit === "whole" ? 1 : 0;
-        return exports.alchemii_gpu_show(id, canvas.width, canvas.height, filter, settings.sharpness ?? 0.5, whole) !== 0;
+        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, filter, settings.sharpness ?? 0.5, whole) !== 0;
     }
 
     // The last picture's size and its place's on the canvas: [width, height, width, height].
     shown_size() {
-        return [0, 1].map(place => exports.alchemii_gpu_shown_size(place))
+        return [0, 1].map(place => exports.rewiind_gpu_shown_size(place))
             .flatMap(size => [size >>> 16, size & 0xffff]);
     }
 
     settled(inFlight) {
-        return optionalJob(id => exports.alchemii_gpu_settled(inFlight, id));
+        return optionalJob(id => exports.rewiind_gpu_settled(inFlight, id));
     }
 
-    set_observation(interval) { exports.alchemii_gpu_set_observation(interval); }
+    set_observation(interval) { exports.rewiind_gpu_set_observation(interval); }
 
     take_observation() {
-        const pointer = exports.alchemii_gpu_take_observation();
-        return pointer ? bytesAt(pointer, exports.alchemii_gpu_observation_length()) : undefined;
+        const pointer = exports.rewiind_gpu_take_observation();
+        return pointer ? bytesAt(pointer, exports.rewiind_gpu_observation_length()) : undefined;
     }
 
     capture() {
-        return job(id => exports.alchemii_gpu_capture(id));
+        return job(id => exports.rewiind_gpu_capture(id));
     }
 
     peek(bytes) {
         const length = input(bytes);
-        return job(id => exports.alchemii_gpu_peek(id, length));
+        return job(id => exports.rewiind_gpu_peek(id, length));
     }
 
     copy(bytes) {
         const length = input(bytes);
-        return job(id => exports.alchemii_gpu_copy(id, length));
+        return job(id => exports.rewiind_gpu_copy(id, length));
     }
 }

@@ -3,7 +3,7 @@ import {
     BLOCK_WORDS, wake,
 } from "./shared.mjs";
 
-class AlchemiiAudio extends AudioWorkletProcessor {
+class ReWiindAudio extends AudioWorkletProcessor {
     constructor({ processorOptions: { module, audio, control } }) {
         super();
         this.ring = new Int32Array(audio);
@@ -70,4 +70,4 @@ class AlchemiiAudio extends AudioWorkletProcessor {
     }
 }
 
-registerProcessor("alchemii-audio", AlchemiiAudio);
+registerProcessor("rewiind-audio", ReWiindAudio);

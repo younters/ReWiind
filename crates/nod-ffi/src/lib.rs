@@ -113,8 +113,8 @@ fn copy(bytes: &[u8], out: *mut u8, len: usize) -> usize {
 // The page's functions. They return 0, or 1 at the end of the file, or 2 for any other failure.
 #[cfg(target_arch = "wasm32")]
 unsafe extern "C" {
-    fn alchemii_page_read(file: u64, offset: u64, out: *mut u8, len: usize) -> i32;
-    fn alchemii_page_size(file: u64, size: *mut u64) -> i32;
+    fn rewiind_page_read(file: u64, offset: u64, out: *mut u8, len: usize) -> i32;
+    fn rewiind_page_size(file: u64, size: *mut u64) -> i32;
 }
 
 /// Where the bytes of an image are.
@@ -171,7 +171,7 @@ impl DiscStream for Source {
             #[cfg(target_arch = "wasm32")]
             // SAFETY: the page fills the `buf.len()` bytes at the pointer or fails.
             Self::Page(file) => page_status(unsafe {
-                alchemii_page_read(*file, offset, buf.as_mut_ptr(), buf.len())
+                rewiind_page_read(*file, offset, buf.as_mut_ptr(), buf.len())
             }),
         }
     }
@@ -188,7 +188,7 @@ impl DiscStream for Source {
             Self::Page(file) => {
                 let mut len = 0;
                 // SAFETY: the page writes one number at the pointer or fails.
-                page_status(unsafe { alchemii_page_size(*file, &mut len) })?;
+                page_status(unsafe { rewiind_page_size(*file, &mut len) })?;
                 Ok(len)
             }
         }
@@ -268,7 +268,7 @@ impl Image {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_error_kind() -> i32 {
+pub extern "C" fn rewiind_nodffi_error_kind() -> i32 {
     LAST_ERROR.with_borrow(|(kind, _)| match kind {
         ErrorKind::NotFound => 0,
         ErrorKind::PermissionDenied => 1,
@@ -281,13 +281,13 @@ pub extern "C" fn alchemii_nodffi_error_kind() -> i32 {
 
 /// Copies what fits of the error's text and returns its whole length.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_error_copy(out: *mut u8, len: usize) -> usize {
+pub extern "C" fn rewiind_nodffi_error_copy(out: *mut u8, len: usize) -> usize {
     LAST_ERROR.with_borrow(|(_, message)| copy(message.as_bytes(), out, len))
 }
 
 /// Whether the first bytes of a file are those of NFS, which must be opened by path.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_is_nfs(start: *const u8, len: usize) -> i32 {
+pub extern "C" fn rewiind_nodffi_is_nfs(start: *const u8, len: usize) -> i32 {
     let detect = || DiscReader::detect(&mut io::Cursor::new(input(start, len)));
     i32::from(guard(detect) == Ok(Some(Format::Nfs)))
 }
@@ -305,7 +305,7 @@ fn path(bytes: &[u8]) -> io::Result<&Path> {
 
 /// Opens an image that has several files.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_path(name: *const u8, len: usize) -> u64 {
+pub extern "C" fn rewiind_nodffi_open_path(name: *const u8, len: usize) -> u64 {
     guard(|| {
         let reader = DiscReader::new(path(input(name, len))?, &DiscOptions::default());
         Ok(Image::keep(reader.map_err(image_error)?, None))
@@ -315,7 +315,7 @@ pub extern "C" fn alchemii_nodffi_open_path(name: *const u8, len: usize) -> u64 
 
 /// Opens an image in one file. With `as_dump`, reads give Wii partitions in their encrypted form.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_file(name: *const u8, len: usize, as_dump: i32) -> u64 {
+pub extern "C" fn rewiind_nodffi_open_file(name: *const u8, len: usize, as_dump: i32) -> u64 {
     guard(|| {
         let file = File::open(path(input(name, len))?)?;
         Image::open(Source::File(Arc::new(Mutex::new(file))), as_dump != 0)
@@ -325,7 +325,7 @@ pub extern "C" fn alchemii_nodffi_open_file(name: *const u8, len: usize, as_dump
 
 /// Opens an image in memory, which must stay as it is until the image is closed.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_memory(data: *const u8, len: usize, as_dump: i32) -> u64 {
+pub extern "C" fn rewiind_nodffi_open_memory(data: *const u8, len: usize, as_dump: i32) -> u64 {
     let address = data.expose_provenance();
     guard(|| Image::open(Source::Memory { address, len }, as_dump != 0)).unwrap_or(0)
 }
@@ -333,26 +333,26 @@ pub extern "C" fn alchemii_nodffi_open_memory(data: *const u8, len: usize, as_du
 /// Opens an image in a file of the page.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_page(file: u64, as_dump: i32) -> u64 {
+pub extern "C" fn rewiind_nodffi_open_page(file: u64, as_dump: i32) -> u64 {
     guard(|| Image::open(Source::Page(file), as_dump != 0)).unwrap_or(0)
 }
 
 /// Makes an empty list of images that `close_group` closes together.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_group() -> u64 {
+pub extern "C" fn rewiind_nodffi_open_group() -> u64 {
     Box::into_raw(Box::new(Vec::<u64>::new())).expose_provenance() as u64
 }
 
 /// Gives an image to a group. The handle stays good until the group is closed.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_keep(group: u64, image: u64) {
+pub extern "C" fn rewiind_nodffi_keep(group: u64, image: u64) {
     // SAFETY: the caller passes a group that is not closed yet, on one thread at a time.
     let group = unsafe { &mut *std::ptr::with_exposed_provenance_mut::<Vec<u64>>(group as usize) };
     group.push(image);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_close_group(group: u64) {
+pub extern "C" fn rewiind_nodffi_close_group(group: u64) {
     let _ = guard(|| {
         // SAFETY: the group came from `open_group` and is closed once.
         let images = unsafe {
@@ -374,7 +374,7 @@ pub extern "C" fn alchemii_nodffi_close_group(group: u64) {
 
 /// Drops the reader of an image with one file, and the data it keeps. The next read opens it again.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_release(image: u64) {
+pub extern "C" fn rewiind_nodffi_release(image: u64) {
     let image = Image::of(image);
     if image.reopen.is_some() {
         image.reader = None;
@@ -382,19 +382,19 @@ pub extern "C" fn alchemii_nodffi_release(image: u64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_size(image: u64) -> u64 {
+pub extern "C" fn rewiind_nodffi_size(image: u64) -> u64 {
     Image::of(image).size
 }
 
 /// Whether the image is a plain dump, not a container.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_is_plain(image: u64) -> i32 {
+pub extern "C" fn rewiind_nodffi_is_plain(image: u64) -> i32 {
     i32::from(Image::of(image).format == Format::Iso)
 }
 
 /// 0 for a GameCube disc.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_partition_count(image: u64) -> u64 {
+pub extern "C" fn rewiind_nodffi_partition_count(image: u64) -> u64 {
     Image::of(image).partitions.len() as u64
 }
 
@@ -402,7 +402,7 @@ pub extern "C" fn alchemii_nodffi_partition_count(image: u64) -> u64 {
 /// sector of data, whether it is encrypted (1) and has hashes (2), and the place and size of its
 /// title metadata.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_partition_info(
+pub extern "C" fn rewiind_nodffi_partition_info(
     image: u64,
     index: u64,
     out: *mut u64,
@@ -436,7 +436,7 @@ pub extern "C" fn alchemii_nodffi_partition_info(
 
 /// Copies what fits of the disc header of a partition. Returns its whole length, or 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_partition_boot(
+pub extern "C" fn rewiind_nodffi_partition_boot(
     image: u64,
     index: u64,
     out: *mut u8,
@@ -454,7 +454,7 @@ pub extern "C" fn alchemii_nodffi_partition_boot(
 
 /// Opens the partition with the game, reads what describes it, and keeps it open.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_open_game(image: u64, index: u64) -> i32 {
+pub extern "C" fn rewiind_nodffi_open_game(image: u64, index: u64) -> i32 {
     status(|| {
         let image = Image::of(image);
         let mut reader = image
@@ -469,7 +469,7 @@ pub extern "C" fn alchemii_nodffi_open_game(image: u64, index: u64) -> i32 {
 
 /// Lets go of the partition with the game and what `open_game` read.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_close_game(image: u64) {
+pub extern "C" fn rewiind_nodffi_close_game(image: u64) {
     Image::of(image).game = None;
 }
 
@@ -486,19 +486,19 @@ fn copy_game(
 
 /// Copies what fits of the title metadata that `open_game` read, and returns its whole length.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_game_metadata(image: u64, out: *mut u8, len: usize) -> usize {
+pub extern "C" fn rewiind_nodffi_game_metadata(image: u64, out: *mut u8, len: usize) -> usize {
     copy_game(image, |meta| meta.raw_tmd.as_deref(), out, len)
 }
 
 /// Copies what fits of the ticket that `open_game` read, and returns its whole length.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_game_ticket(image: u64, out: *mut u8, len: usize) -> usize {
+pub extern "C" fn rewiind_nodffi_game_ticket(image: u64, out: *mut u8, len: usize) -> usize {
     copy_game(image, |meta| meta.raw_ticket.as_deref(), out, len)
 }
 
 /// Fills `out` from the image.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_read(image: u64, offset: u64, out: *mut u8, len: usize) -> i32 {
+pub extern "C" fn rewiind_nodffi_read(image: u64, offset: u64, out: *mut u8, len: usize) -> i32 {
     status(|| {
         let reader = Image::of(image).reader()?;
         reader.seek(SeekFrom::Start(offset))?;
@@ -508,7 +508,7 @@ pub extern "C" fn alchemii_nodffi_read(image: u64, offset: u64, out: *mut u8, le
 
 /// Reads up to the first part that the image cannot supply. The rest of `out` stays as it is.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_read_available(
+pub extern "C" fn rewiind_nodffi_read_available(
     image: u64,
     offset: u64,
     out: *mut u8,
@@ -531,7 +531,7 @@ pub extern "C" fn alchemii_nodffi_read_available(
 
 /// Fills `out` from the decrypted data of a partition.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_read_partition(
+pub extern "C" fn rewiind_nodffi_read_partition(
     image: u64,
     index: u64,
     offset: u64,
@@ -558,7 +558,7 @@ pub extern "C" fn alchemii_nodffi_read_partition(
 
 /// Decrypts whole sectors of a partition in place. Their hash blocks stay encrypted.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_decrypt_sectors(
+pub extern "C" fn rewiind_nodffi_decrypt_sectors(
     image: u64,
     index: u64,
     data: *mut u8,
@@ -585,7 +585,7 @@ pub extern "C" fn alchemii_nodffi_decrypt_sectors(
 /// Decrypts the padded content `index` of a WAD in place. Without content, only finds out whether the
 /// ticket names a known key.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_decrypt_content(
+pub extern "C" fn rewiind_nodffi_decrypt_content(
     ticket: *const u8,
     ticket_len: usize,
     index: u32,
@@ -608,7 +608,7 @@ pub extern "C" fn alchemii_nodffi_decrypt_content(
 
 /// Decrypts AES-128-CBC blocks in place, with zeros as the block before the first.
 #[unsafe(no_mangle)]
-pub extern "C" fn alchemii_nodffi_decrypt_blocks(
+pub extern "C" fn rewiind_nodffi_decrypt_blocks(
     key: *const u8,
     key_len: usize,
     data: *mut u8,

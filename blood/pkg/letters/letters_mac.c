@@ -12,7 +12,7 @@ typedef struct {
     uint32_t count, room;
 } Letters;
 
-void *alchemii_letters_open(void) {
+void *rewiind_letters_open(void) {
     CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, inter_medium, sizeof inter_medium, kCFAllocatorNull);
     CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : NULL;
     CGFontRef face = provider ? CGFontCreateWithDataProvider(provider) : NULL;
@@ -24,7 +24,7 @@ void *alchemii_letters_open(void) {
     return l;
 }
 
-void alchemii_letters_close(void *letters) {
+void rewiind_letters_close(void *letters) {
     Letters *l = letters;
     if (!l) return;
     for (uint32_t i = 0; i < l->count; i++) CFRelease(l->fonts[i]);
@@ -61,7 +61,7 @@ static CTFontRef sized(Letters *l, float px) {
     return font;
 }
 
-uint64_t alchemii_letters_shape(void *letters, float px, const uint8_t *text, uint64_t len, uint32_t *ids, float *places, uint64_t room, float *line) {
+uint64_t rewiind_letters_shape(void *letters, float px, const uint8_t *text, uint64_t len, uint32_t *ids, float *places, uint64_t room, float *line) {
     Letters *l = letters;
     CTFontRef font = sized(l, px);
     if (!font) return 0;
@@ -103,7 +103,7 @@ uint64_t alchemii_letters_shape(void *letters, float px, const uint8_t *text, ui
     return count;
 }
 
-uint64_t alchemii_letters_draw(void *letters, uint32_t font, uint32_t glyph, float phase, float shade, uint8_t *cover, uint64_t room, int32_t *box) {
+uint64_t rewiind_letters_draw(void *letters, uint32_t font, uint32_t glyph, float phase, float shade, uint8_t *cover, uint64_t room, int32_t *box) {
     Letters *l = letters;
     if (font >= l->count) return 0;
     CTFontRef f = l->fonts[font];

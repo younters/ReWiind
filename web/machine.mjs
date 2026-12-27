@@ -30,7 +30,7 @@ export async function instantiate(module, files, options, host = {}) {
         return 0;
     };
     const { exports } = await WebAssembly.instantiate(module, {
-        alchemii: {
+        rewiind: {
             open_file: (address, length) => files.open(decode.decode(bytes(address, length))),
             file_size: id => BigInt(id < 0 ? (sideFiles.get(id)?.length ?? -1) : files.size(id)),
             read_file: (id, offset, address, length) => read(id, offset, bytes(address, length)),
@@ -69,41 +69,41 @@ export async function instantiate(module, files, options, host = {}) {
         if (status < 0) throw new Error(error ?? "Machine stopped");
         return status;
     };
-    checked(exports.alchemii_init());
+    checked(exports.rewiind_init());
     return {
-        step: () => !!checked(exports.alchemii_step()),
-        finish: () => checked(exports.alchemii_command(0)),
-        save: () => checked(exports.alchemii_command(1)),
-        report: () => checked(exports.alchemii_command(2)),
-        record: () => checked(exports.alchemii_command(3)),
+        step: () => !!checked(exports.rewiind_step()),
+        finish: () => checked(exports.rewiind_command(0)),
+        save: () => checked(exports.rewiind_command(1)),
+        report: () => checked(exports.rewiind_command(2)),
+        record: () => checked(exports.rewiind_command(3)),
         // Save states (spec 06e section 7); kind 15 carries the slot file.
-        saveState: () => checked(exports.alchemii_command(4)),
-        saveStateNow: () => checked(exports.alchemii_command(6)),
+        saveState: () => checked(exports.rewiind_command(4)),
+        saveStateNow: () => checked(exports.rewiind_command(6)),
         // `resume` keeps the game's own saves as they are now.
         loadState: (bytes, resume = false) => {
             sideFiles.set(-5, bytes);
             try {
-                return checked(exports.alchemii_command(resume ? 7 : 5));
+                return checked(exports.rewiind_command(resume ? 7 : 5));
             } finally {
                 sideFiles.delete(-5);
             }
         },
-        displayAspect: enabled => checked(exports.alchemii_display_aspect(Number(enabled))),
-        calibrate: (action, x, y) => checked(exports.alchemii_calibrate(action, x, y)),
+        displayAspect: enabled => checked(exports.rewiind_display_aspect(Number(enabled))),
+        calibrate: (action, x, y) => checked(exports.rewiind_calibrate(action, x, y)),
         observe: data => {
             const header = new DataView(data.buffer, data.byteOffset, 16);
             observation = data;
             try {
-                checked(exports.alchemii_observe(
+                checked(exports.rewiind_observe(
                     header.getBigUint64(0, true), header.getUint32(8, true), header.getUint32(12, true)));
             } finally {
                 observation = undefined;
             }
         },
         memoryBytes: () => memory.buffer.byteLength,
-        metric: index => Number(exports.alchemii_metric(index)),
+        metric: index => Number(exports.rewiind_metric(index)),
         // Real Remotes by player slot for the page's menus (older builds lack the exports).
-        realRemote: (slot, which) => exports.alchemii_real_remote?.(slot, which) ?? 0,
-        realPoll: () => exports.alchemii_real_poll?.(),
+        realRemote: (slot, which) => exports.rewiind_real_remote?.(slot, which) ?? 0,
+        realPoll: () => exports.rewiind_real_poll?.(),
     };
 }

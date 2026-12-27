@@ -4,7 +4,7 @@ export const homeTitle = "0000000100000002";
 export async function siteScope(root) {
     const path = new TextEncoder().encode(root.pathname);
     const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", path));
-    return "alchemii-site-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    return "rewiind-site-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export async function writeHandover(scope, title) {

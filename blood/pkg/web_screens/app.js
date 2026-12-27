@@ -1,6 +1,6 @@
 // The screens of blood/pkg/web_screens on the page's canvas: the browser's half of what they need. shell.mjs loads
 // this file as it loads the Rust version's, and both have the same functions. The page is asked through
-// `globalThis.alchemiiShell`.
+// `globalThis.rewiindShell`.
 import { openWebgpu, webgpuImports } from "./webgpu-imports.mjs";
 
 // The places of `Call` in main.blood.
@@ -11,9 +11,9 @@ const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 // ---- The page around the screens -----------------------------------------------------------------------------------
 
-/** Calls `alchemiiShell[name]` with JSON. A thrown error comes back as `{ "error": message }`. */
+/** Calls `rewiindShell[name]` with JSON. A thrown error comes back as `{ "error": message }`. */
 function askPage(name, arg) {
-    const page = globalThis.alchemiiShell;
+    const page = globalThis.rewiindShell;
     if (typeof page?.[name] !== "function") return JSON.stringify({ error: `The page has no ${name}.` });
     try {
         const result = page[name](arg === "" ? undefined : JSON.parse(arg));
@@ -40,7 +40,7 @@ function place(map, list, key) {
 
 function useSize(px) {
     pen.context ??= new OffscreenCanvas(256, 256).getContext("2d", { willReadFrequently: true });
-    if (pen.px !== px) pen.context.font = `500 ${px}px "Alchemii Inter", system-ui, sans-serif`;
+    if (pen.px !== px) pen.context.font = `500 ${px}px "ReWiind Inter", system-ui, sans-serif`;
     pen.px = px;
     return pen.context;
 }
@@ -164,7 +164,7 @@ async function start(gpu) {
     const floats = (at, length) => new Float32Array(e.memory.buffer, at >>> 0, length >>> 0);
     const text = (at, length) => decoder.decode(bytes(at, length));
     const imports = {
-        ...webgpuImports(gpu, () => e.memory, () => ({ alchemii_webgpu_settled: (...with_) => own.gpu === gpu && run(() => own.call(SETTLED, ...with_)) })),
+        ...webgpuImports(gpu, () => e.memory, () => ({ rewiind_webgpu_settled: (...with_) => own.gpu === gpu && run(() => own.call(SETTLED, ...with_)) })),
         gpu: { warn: (at, length) => console.warn(text(at, length)), fail: (at, length) => { throw new Error(text(at, length)); }, complete() {} },
         letters: {
             shape(px, at, length, ids, places, room, line) {
@@ -418,7 +418,7 @@ async function lose() {
     } catch (error) {
         console.warn("The screens are the page's own from here:", error);
         own.waiting = [];
-        globalThis.alchemiiShell?.lost?.();
+        globalThis.rewiindShell?.lost?.();
     }
 }
 
@@ -426,7 +426,7 @@ async function lose() {
 
 /** Loads everything. Fails where the browser gives no device, and then the page keeps its own menu. */
 export default async function load({ module_or_path }) {
-    const font = new FontFace("Alchemii Inter", `url("${near("Inter-Medium.ttf")}")`, { weight: "500" });
+    const font = new FontFace("ReWiind Inter", `url("${near("Inter-Medium.ttf")}")`, { weight: "500" });
     const [gpu, module] = await Promise.all([openDevice(), WebAssembly.compileStreaming(fetch(module_or_path)), font.load().then(face => document.fonts.add(face))]);
     Object.assign(own, { gpu, module });
 }
@@ -460,7 +460,7 @@ async function begin() {
         listen();
     } catch (error) {
         console.warn("The screens are the page's own:", error);
-        globalThis.alchemiiShell?.lost?.();
+        globalThis.rewiindShell?.lost?.();
     }
 }
 

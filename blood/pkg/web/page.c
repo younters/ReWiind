@@ -8,7 +8,7 @@
 // Elsewhere only the package's tests run, which use none of this.
 #ifdef __wasm__
 
-#define IMPORT(name) __attribute__((import_module("alchemii"), import_name(#name)))
+#define IMPORT(name) __attribute__((import_module("rewiind"), import_name(#name)))
 #define EXPORT(name) __attribute__((export_name(#name))) name
 
 IMPORT(open_file) int32_t page_open_file(const uint8_t *name, uint32_t length);
@@ -41,58 +41,58 @@ IMPORT(host_log) void page_host_log(uint32_t kind, const uint8_t *text, uint32_t
 IMPORT(host_wii_storage) uint32_t page_host_wii_storage(void);
 IMPORT(host_reply) void page_host_reply(uint8_t *output, uint32_t length);
 
-int32_t alchemii_web_open(const uint8_t *name, size_t length) { return page_open_file(name, length); }
-int64_t alchemii_web_size(int32_t file) { return page_file_size(file); }
-int32_t alchemii_web_read(int32_t file, uint64_t offset, uint8_t *output, size_t length) {
+int32_t rewiind_web_open(const uint8_t *name, size_t length) { return page_open_file(name, length); }
+int64_t rewiind_web_size(int32_t file) { return page_file_size(file); }
+int32_t rewiind_web_read(int32_t file, uint64_t offset, uint8_t *output, size_t length) {
     return page_read_file(file, offset, output, length);
 }
-int32_t alchemii_web_send(uint32_t kind, const uint8_t *data, size_t length) { return page_send(kind, data, length); }
-int32_t alchemii_web_input(uint32_t index, uint8_t *output, size_t length) {
+int32_t rewiind_web_send(uint32_t kind, const uint8_t *data, size_t length) { return page_send(kind, data, length); }
+int32_t rewiind_web_input(uint32_t index, uint8_t *output, size_t length) {
     // The page writes one entry (web/shared.mjs).
     return length == 52 ? page_input(index, output) : 0;
 }
-void alchemii_web_frame(uint32_t width, uint32_t height, uint32_t flags, const uint8_t *rgb, size_t length, double cycle) {
+void rewiind_web_frame(uint32_t width, uint32_t height, uint32_t flags, const uint8_t *rgb, size_t length, double cycle) {
     page_frame(width, height, flags, rgb, length, cycle);
 }
-void alchemii_web_audio(uint32_t rate, const int16_t *samples, size_t count) { if (count == 16) page_audio(rate, samples); }
-void alchemii_web_rumble(uint32_t mask) { page_rumble(mask); }
-uint32_t alchemii_web_submit(uint32_t kind, const uint8_t *data, size_t length) { return page_render_submit(kind, data, length); }
-void alchemii_web_receive(uint8_t *output, size_t length) { page_render_receive(output, length); }
-int32_t alchemii_web_hid_read(uint8_t *output, size_t length) { return page_hid_read(output, length); }
-int32_t alchemii_web_hid_write(uint32_t device, uint32_t id, const uint8_t *data, size_t length) {
+void rewiind_web_audio(uint32_t rate, const int16_t *samples, size_t count) { if (count == 16) page_audio(rate, samples); }
+void rewiind_web_rumble(uint32_t mask) { page_rumble(mask); }
+uint32_t rewiind_web_submit(uint32_t kind, const uint8_t *data, size_t length) { return page_render_submit(kind, data, length); }
+void rewiind_web_receive(uint8_t *output, size_t length) { page_render_receive(output, length); }
+int32_t rewiind_web_hid_read(uint8_t *output, size_t length) { return page_hid_read(output, length); }
+int32_t rewiind_web_hid_write(uint32_t device, uint32_t id, const uint8_t *data, size_t length) {
     return page_hid_write(device, id, data, length);
 }
-double alchemii_web_clock(void) { return page_clock_ms(); }
-int32_t alchemii_web_observed(uint8_t *output, size_t length) { return page_observed_pixels(output, length); }
+double rewiind_web_clock(void) { return page_clock_ms(); }
+int32_t rewiind_web_observed(uint8_t *output, size_t length) { return page_observed_pixels(output, length); }
 
-int32_t alchemii_web_pad(uint32_t port, uint64_t field, uint64_t time, uint8_t *output, size_t length) {
+int32_t rewiind_web_pad(uint32_t port, uint64_t field, uint64_t time, uint8_t *output, size_t length) {
     return length == 10 ? page_host_controller(port, field, time, output) : 0;
 }
-uint32_t alchemii_web_remote(uint32_t index, uint64_t field, uint64_t time) { return page_host_remote(index, field, time); }
-int32_t alchemii_web_accessory(uint32_t index, uint64_t field) { return page_host_remote_extension(index, field); }
-void alchemii_web_view(uint64_t field, uint32_t bits) { page_host_picture_settings(field, bits); }
-void alchemii_web_mouse(uint32_t connected) { page_host_mouse_remote_connection(connected); }
-void alchemii_web_light(uint32_t index, uint32_t leds, uint32_t rumble) { page_host_remote_output(index, leds, rumble); }
-void alchemii_web_drive(uint32_t port, uint32_t mode) { page_host_rumble(port, mode); }
-uint32_t alchemii_web_switches(void) { return page_host_switches(); }
-void alchemii_web_sound(uint64_t time, uint32_t rate, const int16_t *samples, size_t count) { if (count == 16) page_host_audio(time, rate, samples); }
-void alchemii_web_present(const uint64_t *header, size_t words, const uint8_t *rgb, size_t length) {
+uint32_t rewiind_web_remote(uint32_t index, uint64_t field, uint64_t time) { return page_host_remote(index, field, time); }
+int32_t rewiind_web_accessory(uint32_t index, uint64_t field) { return page_host_remote_extension(index, field); }
+void rewiind_web_view(uint64_t field, uint32_t bits) { page_host_picture_settings(field, bits); }
+void rewiind_web_mouse(uint32_t connected) { page_host_mouse_remote_connection(connected); }
+void rewiind_web_light(uint32_t index, uint32_t leds, uint32_t rumble) { page_host_remote_output(index, leds, rumble); }
+void rewiind_web_drive(uint32_t port, uint32_t mode) { page_host_rumble(port, mode); }
+uint32_t rewiind_web_switches(void) { return page_host_switches(); }
+void rewiind_web_sound(uint64_t time, uint32_t rate, const int16_t *samples, size_t count) { if (count == 16) page_host_audio(time, rate, samples); }
+void rewiind_web_present(const uint64_t *header, size_t words, const uint8_t *rgb, size_t length) {
     if (words == 6) page_host_present(header, rgb, length);
 }
-void alchemii_web_shape(uint32_t wide) { page_host_window_aspect(wide); }
-int32_t alchemii_web_wants_control(void) { return page_host_yield_requested(); }
-void alchemii_web_log(uint32_t kind, const uint8_t *text, size_t length) { page_host_log(kind, text, length); }
-uint32_t alchemii_web_storage(void) { return page_host_wii_storage(); }
-void alchemii_web_take_reply(uint8_t *output, size_t length) { page_host_reply(output, length); }
+void rewiind_web_shape(uint32_t wide) { page_host_window_aspect(wide); }
+int32_t rewiind_web_wants_control(void) { return page_host_yield_requested(); }
+void rewiind_web_log(uint32_t kind, const uint8_t *text, size_t length) { page_host_log(kind, text, length); }
+uint32_t rewiind_web_storage(void) { return page_host_wii_storage(); }
+void rewiind_web_take_reply(uint8_t *output, size_t length) { page_host_reply(output, length); }
 
 // nod reads the disc through these two (crates/nod-ffi).
-int32_t alchemii_page_read(uint64_t file, uint64_t offset, uint8_t *output, size_t length) {
+int32_t rewiind_page_read(uint64_t file, uint64_t offset, uint8_t *output, size_t length) {
     int64_t size = page_file_size((int32_t)file);
     if (size < 0) return 2;
     if (offset > (uint64_t)size || length > (uint64_t)size - offset) return 1;
     return page_read_file((int32_t)file, offset, output, length) == 0 ? 0 : 2;
 }
-int32_t alchemii_page_size(uint64_t file, uint64_t *size) {
+int32_t rewiind_page_size(uint64_t file, uint64_t *size) {
     int64_t found = page_file_size((int32_t)file);
     if (found < 0) return 2;
     *size = (uint64_t)found;
@@ -100,39 +100,39 @@ int32_t alchemii_page_size(uint64_t file, uint64_t *size) {
 }
 
 // The game's descriptor (spec 01b), from the objects that are linked in.
-extern const uint8_t alchemii_game[];
-uint64_t alchemii_web_game(void) { return (uint64_t)(uintptr_t)alchemii_game; }
+extern const uint8_t rewiind_game[];
+uint64_t rewiind_web_game(void) { return (uint64_t)(uintptr_t)rewiind_game; }
 
 // Its list of sections whose addresses its code takes from the console (blood/pkg/recompiler/moving.blood), if it has
 // one, and the word that tells the code where a record has them.
-extern const uint8_t alchemii_module_places[] __attribute__((weak));
-uint64_t alchemii_web_places(void) { return (uint64_t)(uintptr_t)alchemii_module_places; }
-uint64_t alchemii_places_word;
+extern const uint8_t rewiind_module_places[] __attribute__((weak));
+uint64_t rewiind_web_places(void) { return (uint64_t)(uintptr_t)rewiind_module_places; }
+uint64_t rewiind_places_word;
 
 static uint64_t host;
-uint64_t alchemii_web_host(void) { return host; }
-void alchemii_web_keep_host(uint64_t handle) { host = handle; }
+uint64_t rewiind_web_host(void) { return host; }
+void rewiind_web_keep_host(uint64_t handle) { host = handle; }
 
 static uint64_t run;
-uint64_t alchemii_web_run(void) { return run; }
-void alchemii_web_keep_run(uint64_t handle) { run = handle; }
+uint64_t rewiind_web_run(void) { return run; }
+void rewiind_web_keep_run(uint64_t handle) { run = handle; }
 
 static uint64_t letter;
-uint64_t alchemii_web_letter(void) { return letter; }
-void alchemii_web_keep_letter(uint64_t handle) { letter = handle; }
+uint64_t rewiind_web_letter(void) { return letter; }
+void rewiind_web_keep_letter(uint64_t handle) { letter = handle; }
 
-uint64_t alchemii_machine_address(const void *items, size_t count) {
+uint64_t rewiind_machine_address(const void *items, size_t count) {
     (void)count;
     return (uint64_t)(uintptr_t)items;
 }
-uint64_t alchemii_machine_record_address(const void *record) { return (uint64_t)(uintptr_t)record; }
+uint64_t rewiind_machine_record_address(const void *record) { return (uint64_t)(uintptr_t)record; }
 
 // The function that stands in for a region without code, as the number that indirect calls take.
-extern uint32_t alchemii_web_unbound(void *record, uint32_t block, uint64_t deadline, uint32_t depth);
-uint64_t alchemii_web_unbound_address(void) { return (uint64_t)(uintptr_t)alchemii_web_unbound; }
+extern uint32_t rewiind_web_unbound(void *record, uint32_t block, uint64_t deadline, uint32_t depth);
+uint64_t rewiind_web_unbound_address(void) { return (uint64_t)(uintptr_t)rewiind_web_unbound; }
 
 // Builds with profiled tiers let the page compile the direct functions early.
 extern void warm_direct_regions(void) __attribute__((weak));
-void EXPORT(alchemii_warm_profile)(void) { if (warm_direct_regions) warm_direct_regions(); }
+void EXPORT(rewiind_warm_profile)(void) { if (warm_direct_regions) warm_direct_regions(); }
 
 #endif
