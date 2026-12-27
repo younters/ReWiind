@@ -1,6 +1,6 @@
 # Wii U in Blood
 
-This branch ports the Porpoise Café interpreter to ReWiind's PowerPC engine. It can inspect Wii U modules and run small, headless RPX programs. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
+This branch ports the Porpoise Café interpreter to ReWiind's PowerPC engine. It inspects Wii U titles and runs them without a window, one CPU instruction at a time. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
 
 ## Build and run
 
@@ -28,25 +28,36 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 | `--update-version N` | Select a matching decimal update version. Use `none` to disable updates. The default selects the newest matching version newer than the base. |
 | `--rpx NAME` | Select a basename in the effective code directory and override the launch arguments from cos.xml. |
 | `--verify-archive` | During inspection, verify the WUA SHA-256 and read every data block. Normal reads decompress only the blocks needed. |
-| `--application` | During execution, initialize the application quantization registers and use a writable thread record. Application scheduling remains incomplete. |
+| `--application` | Run a loose module or folder as an application, with threads, callbacks and every system library. Titles from an archive always run this way. |
 | `--max-cycles N` | Limit execution to N steps. The default is 10,000,000. |
+| `--max-host-seconds N` | Stop after N seconds of real time. |
+| `--report FILE` | Write the report to a file, and one line on standard error when the program did not end by itself. Folders are created. |
+| `--observe-cycles START:COUNT` | Record single steps in the report file. |
+| `--png FOLDER N,N` | Save the numbered frames of both screens. |
+| `--vpad-state RECORD` | Add one recorded GamePad state. |
+
+Outputs must lie outside the title's own folder.
 
 ## Scope
 
-- The loader reads loose RPX and RPL files, extracted code directories, title collections and ZArchive v1 WUA files. It handles raw and Zstandard blocks, zlib sections, base and update code overlays, and a bounded subset of UTF-8 app.xml and cos.xml. It rejects unsupported XML constructs including DTDs.
-- The linker loads the RPX and its referenced RPLs, places code and data, resolves exports and applies supported PowerPC RELA fields, REL24 and REL14 branches. It runs RPL initializers in dependency order and supports RPX preinitialization and main-thread TLS. A missing function faults when called. Missing required data and unsupported relocations stop linking.
-- The interpreter uses the Espresso user-mode profile, effective address permissions, reservation tracking, guest arguments, a stack and a subset of coreinit services. These include the default heap, memory operations, timers, dynamic lookup, atomics, and single-thread synchronization. A blocking wait stops with `thread_wait`. There is no graphics or audio output.
-- Full Porpoise parity is still open. Remaining work includes far-branch relays, additional import and relocation cases, application scheduling and callbacks, filesystem and save mounts, devices, networking, audio, GX2, and matching diagnostics and reports. Commercial game compatibility and the Wii U recompiler are outside the current implementation.
+- The loader reads loose RPX and RPL files, extracted titles, title collections and ZArchive v1 WUA files. It handles raw and Zstandard blocks, zlib sections, base, update and add-on titles, and a bounded subset of UTF-8 app.xml, cos.xml and meta.xml. It rejects unsupported XML constructs including DTDs.
+- The linker resolves imports to the system libraries or to the title's own, applies the PowerPC relocations, builds far-branch relays, and runs initializers in dependency order. A missing function stops the program only when it is called.
+- The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one run.
+- The program runs in an interpreter without a window or speakers. Frames can be saved as images.
+- Some titles need Mii resources from the console's own system storage. They are not part of a title, and such a title stops itself without them.
+- Encrypted disc images and the recompiler are not supported yet.
 
 ## Checks
 
 The default checks generate synthetic modules and archives in a temporary directory. They need no game, firmware or keys.
 
 ```sh
-(cd blood && blood test cafe)
+(cd blood && blood test --release cafe)
 python3 scripts/cafe/check.py
 python3 scripts/cafe/check.py --exe target/rewiind
 ```
+
+The other scripts in `scripts/cafe` build synthetic programs for one group of system libraries each and compare the complete reports with a reference build. Pass its path with `--original`.
 
 For differential testing, set `PORPOISE` to an existing local Git checkout containing revision `b4344458d91c836fde31f60924d27749e758623a`. The default is a sibling directory named `Porpoise`. The reference harness needs Cargo, Git and tar. It extracts a disposable tree under `target/cafe-reference` and leaves the source checkout alone.
 
