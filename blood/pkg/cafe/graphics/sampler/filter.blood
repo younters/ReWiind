@@ -1,0 +1,322 @@
+/// Scalar texture filtering in the guest's binary32 arithmetic. Every tap addresses its own
+/// neighbours, including border and comparison samples.
+namespace cafe.graphics
+
+@derive(Copy)
+struct TexelEntry { key: u64 = 0, coords: [u32; 3] = [0; 3], value: [f64; 4] = [0.0; 4] }
+
+/// Filter taps share the immutable texture views of one draw. A texel is decoded before
+/// comparison and weighting, which vary per tap.
+pub struct Texels { slots: [TexelEntry; 64] = [TexelEntry {}; 64] }
+
+pub fn Texels.clear(mut t: Texels) { for i in 0..64u64 { t.slots[i].key = 0 } }
+
+@derive(Copy)
+pub struct Sample {
+    pub coord: [f32; 4] = [0.0; 4]
+    pub unnormalized: [bool; 3] = [false; 3]
+    pub gradients: Option<[[f32; 3]; 2]> = .None
+    pub offset: [f32; 3] = [0.0; 3]
+    pub level: Option<f32> = .None
+    pub bias: f32 = 0.0
+    pub force_zero: bool = false
+    pub compare: Option<f32> = .None
+    pub cube_index: i32 = 0
+    pub projected: bool = false
+}
+
+@derive(Copy)
+struct Lod { value: f32 = 0.0, clamped: f32 = 0.0, base: u32 = 0, mix: f32 = 0.0, taps: u32 = 1, direction: [f32; 3] = [0.0; 3] }
+
+/// An index of `OUTSIDE` samples the border.
+const OUTSIDE: u32 = 0xffff_ffff
+
+@derive(Copy)
+struct Axis { index: [u32; 4], weight: [f32; 4] = [1.0, 0.0, 0.0, 0.0], count: u64 = 1, fraction: f32 = 0.0 }
+
+@inline
+fn wrapped(i: i64, n: i64) -> i64 {
+    let r = i % n
+    if r < 0 { r + n } else { r }
+}
+
+fn tap_index(i: i64, size: u32, mode: u32) -> u32 {
+    let n = size.to_i64()
+    // Every mode agrees inside the image.
+    if i >= 0 && i < n { return i.to_u32() }
+    if n == 0 { return OUTSIDE }
+    match mode {
+        0 => wrapped(i, n).to_u32()
+        1 => {
+            let j = wrapped(i, 2 * n)
+            std.num.min(j, 2 * n - 1 - j).to_u32()
+        }
+        2 | 3 => if i < 0 { 0 } else { size - 1 }
+        _ => OUTSIDE
+    }
+}
+
+@inline
+fn Axis.fixed(index: u32) -> Axis { Axis { index: [index, OUTSIDE, OUTSIDE, OUTSIDE] } }
+
+fn Axis.new(position: f32, n: u32, mode: u32, filter: u32) -> Axis {
+    let t = position
+    if !t.is_finite() || n == 0 { return Axis.fixed(OUTSIDE) }
+    if mode == 3 || mode == 5 || mode == 7 { t = t.abs() }
+    if mode == 4 || mode == 5 { t = t.clamp(0.0, n.to_f32()) }
+    if mode <= 1 && t.abs() >= 9223372036854775808.0 {
+        let period = (2 * n).to_f32()
+        t = t % period
+        if t < 0.0 { t += period }
+    }
+    if filter == 0 { return Axis.fixed(tap_index(t.floor().to_i64(), n, mode)) }
+    let center = t - 0.5
+    let low = center.floor()
+    let f = center - low
+    let first = low.to_i64()
+    if filter == 1 {
+        return Axis {
+            index: [tap_index(first, n, mode), tap_index(first.saturating_add(1), n, mode), OUTSIDE, OUTSIDE]
+            weight: [1.0 - f, f, 0.0, 0.0], count: 2, fraction: f
+        }
+    }
+    let f2 = f * f
+    let f3 = f2 * f
+    Axis {
+        index: [tap_index(first.saturating_add(-1), n, mode), tap_index(first, n, mode),
+            tap_index(first.saturating_add(1), n, mode), tap_index(first.saturating_add(2), n, mode)]
+        weight: [(-f + 2.0 * f2 - f3) * 0.5, (2.0 - 5.0 * f2 + 3.0 * f3) * 0.5, (f + 4.0 * f2 - 3.0 * f3) * 0.5, (-f2 + f3) * 0.5]
+        count: 4, fraction: f
+    }
+}
+
+@derive(Copy)
+struct Filter { slot: u32, flags: u32, border: [f64; 4], request: Sample, lod: Lod, xy: u32, z: u32, spatial: u64 }
+
+/// A signed 6-bit fraction in twelve bits.
+fn signed_lod(v: u32) -> f32 { ((v << 20).to_i32() >> 20).to_f32() / 64.0 }
+
+fn cube(v: [f32; 3]) -> Option<[f32; 3]> {
+    let (x, y, z) = (v[0], v[1], v[2])
+    let a = x.abs()
+    let b = y.abs()
+    let d = a.max(b).max(z.abs())
+    if d == 0.0 { return .None }
+    let (s, t, face): (f32, f32, f32) = if a == d {
+        if x >= 0.0 { (-z, -y, 0.0) } else { (z, -y, 1.0) }
+    } else if b == d {
+        if y >= 0.0 { (x, z, 2.0) } else { (x, -z, 3.0) }
+    } else if z >= 0.0 { (x, -y, 4.0) } else { (-x, -y, 5.0) }
+    .Some([0.5 * (s / d) + 0.5, 0.5 * (t / d) + 0.5, face])
+}
+
+fn footprint(image: Texture, r: Sample, gradient: [f32; 3], spatial: u64) -> f32 {
+    let g = gradient
+    if image.dimension == 3 && !r.projected {
+        let a = cube([r.coord[0], r.coord[1], r.coord[2]]) ?? [0.0; 3]
+        let b = cube([r.coord[0] + g[0], r.coord[1] + g[1], r.coord[2] + g[2]]) ?? a
+        g = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    }
+    let extents = image.dimensions(0)
+    let sum: f32 = 0.0
+    for i in 0..spatial {
+        let delta = if r.unnormalized[i] { g[i] } else { g[i] * extents[i].to_f32() }
+        sum += delta * delta
+    }
+    sum.sqrt()
+}
+
+fn Lod.new(image: Texture, r: Sample, flags: u32, limits: u32, extra: u32, spatial: u64) -> Lod {
+    let lod = Lod {}
+    if !r.force_zero {
+        let bias = r.bias + signed_lod(limits >> 20) + signed_lod(extra)
+        if r.level is .Some(explicit) { lod.value = explicit }
+        else if r.gradients is .Some(gradients) {
+            let x = footprint(image, r, gradients[0], spatial)
+            let y = footprint(image, r, gradients[1], spatial)
+            let a = x.max(y)
+            lod.value = if a > 0.0 { a.log2() } else { 0.0 }
+            let n = (flags >> 19) & 7
+            if lod.value + bias > 0.0 && n != 0 && a.is_finite() {
+                let bound = 1u32 << n
+                let minor = 1.0f32.max(x.min(y)).max(a / bound.to_f32())
+                lod.taps = std.num.clamp((a / minor).ceil().to_u32(), 1, bound)
+                lod.direction = if y > x { gradients[1] } else { gradients[0] }
+                lod.value = minor.log2()
+            }
+        }
+        lod.value += bias
+        lod.clamped = lod.value.clamp((limits & 1023).to_f32() / 64.0, ((limits >> 10) & 1023).to_f32() / 64.0).clamp(0.0, (image.levels() - 1).to_f32())
+    }
+    match (flags >> 17) & 3 {
+        1 => lod.base = (lod.clamped + 0.5).floor().to_u32()
+        2 => { lod.base = lod.clamped.floor().to_u32(); lod.mix = lod.clamped.fract() }
+        _ => {}
+    }
+    lod
+}
+
+/// A level query needs the computed level even where it cannot affect a sample.
+fn Filter.new(regs: Registers, image: Texture, stage: u32, unit: u32, sampler: u32, source: Sample, query: bool) -> Filter fails { cafe.Failure } {
+    require(sampler < 18 && image.samples() == 1)?
+    let words = regs.run(SAMPLERS + 12 * (stage * 18 + sampler), 3)
+    sampler_validate(words)?
+    let flags = words[0]
+    let border: [f64; 4] = match (flags >> 22) & 3 {
+        0 => [0.0; 4]
+        1 => [0.0, 0.0, 0.0, 1.0]
+        2 => [1.0; 4]
+        _ => {
+            let bits = regs.run(BORDER[stage.to_u64()] + 16 * sampler, 4)
+            [std.f32.from_bits(bits[0]).to_f64(), std.f32.from_bits(bits[1]).to_f64(),
+                std.f32.from_bits(bits[2]).to_f64(), std.f32.from_bits(bits[3]).to_f64()]
+        }
+    }
+    let spatial: u64 = match image.dimension { 0 | 4 => 1, 2 => 3, _ => 2 }
+    let mag = (flags >> 9) & 7
+    let min = (flags >> 12) & 7
+    let request = source
+    // No level selection or anisotropy, and equal spatial filters.
+    if !query && mag == min && (flags >> 17) & 0x1f == 0 { request.force_zero = true }
+    let lod = Lod.new(image, request, flags, words[1], words[2], spatial)
+    if request.compare is .Some(reference) {
+        if image.depth() {
+            let format = image.format()
+            request.compare = .Some(format.depth(format.with_depth(Bits {}, reference.to_f64(), 0, 1)).0.to_f32())
+        }
+    }
+    Filter {
+        slot: stage << 8 | unit, flags, border, request, lod, spatial
+        xy: if lod.value <= 0.0 { mag } else { min }
+        z: if (flags >> 15) & 3 == 2 && spatial == 3 { 1 } else { 0 }
+    }
+}
+
+fn Filter.axes(f: Filter, image: Texture, level: u32, tap: u32, bilinear: bool) -> [Axis; 3] {
+    let extents = image.dimensions(level)
+    let coord: [f32; 3] = [f.request.coord[0], f.request.coord[1], f.request.coord[2]]
+    if f.lod.taps > 1 {
+        let delta = (tap.to_f32() + 0.5) / f.lod.taps.to_f32() - 0.5
+        let axes = if image.dimension == 3 && !f.request.projected { 3 } else { f.spatial }
+        for i in 0..axes { coord[i] += delta * f.lod.direction[i] }
+    }
+    let last = extents[2].saturating_sub(1)
+    let layer: u32 = match image.dimension {
+        3 => {
+            if f.request.projected { coord = [coord[0] - 1.0, coord[1] - 1.0, coord[2].floor()] }
+            else if cube(coord) is .Some(face) { coord = face }
+            else { return [Axis.fixed(OUTSIDE); 3] }
+            std.num.clamp(f.request.cube_index, 0, last.to_i32() / 6).to_u32() * 6 + coord[2].clamp(0.0, 5.0).to_u32()
+        }
+        4 | 5 | 7 => (coord[f.spatial] + 0.5).floor().clamp(0.0, last.to_f32()).to_u32()
+        _ => 0
+    }
+    let out: [Axis; 3] = [Axis.fixed(OUTSIDE); 3]
+    for i in 0..3u64 {
+        if i >= f.spatial {
+            let index = if i == 2 { layer } else { 0 }
+            if index < extents[i] { out[i] = Axis.fixed(index) }
+        } else {
+            let t = if f.request.unnormalized[i] { coord[i] / (1u32 << level).to_f32() } else { coord[i] * extents[i].to_f32() }
+            let filter = if i == 2 { f.z } else if bilinear { 1 } else { f.xy }
+            out[i] = Axis.new(t + f.request.offset[i], extents[i], (f.flags >> (3 * i.to_u32())) & 7, filter)
+        }
+    }
+    out
+}
+
+@inline
+fn compared(function: u32, reference: f32, stored: f32) -> bool {
+    match function {
+        0 => false
+        1 => reference < stored
+        2 => reference == stored
+        3 => reference <= stored
+        4 => reference > stored
+        5 => reference != stored
+        6 => reference >= stored
+        _ => true
+    }
+}
+
+fn Filter.texel(f: Filter, image: Texture, memory: cafe.Memory, mut cache: Texels, level: u32, x: u32, y: u32, z: u32) -> [f64; 4] fails { cafe.Failure } {
+    let pixel = f.border
+    if x != OUTSIDE && y != OUTSIDE && z != OUTSIDE {
+        // Neighbouring rows and columns use different slots. The whole key has to match even
+        // when two views share their storage.
+        let key = 1u64 << 63 | f.slot.to_u64() << 32 | level.to_u64()
+        let slot = ((x ^ y << 3 ^ z << 4 ^ (f.slot & 255) << 2 ^ level) & 63).to_u64()
+        let hit = cache.slots[slot].key == key && cache.slots[slot].coords[0] == x && cache.slots[slot].coords[1] == y && cache.slots[slot].coords[2] == z
+        if hit { pixel = cache.slots[slot].value }
+        else {
+            pixel = image.texel(memory, level, [x, y, z], 0)?
+            cache.slots[slot] = TexelEntry { key, coords: [x, y, z], value: pixel }
+        }
+    }
+    if f.request.compare is .Some(reference) {
+        return if compared((f.flags >> 26) & 7, reference, pixel[0].to_f32()) { [1.0; 4] } else { [0.0; 4] }
+    }
+    pixel
+}
+
+fn Filter.sample(f: Filter, image: Texture, memory: cafe.Memory, mut cache: Texels) -> [f64; 4] fails { cafe.Failure } {
+    let lod = f.lod
+    if image.format().integer() {
+        require(f.xy == 0 && f.z == 0 && lod.mix == 0.0 && lod.taps == 1)?
+        let axes = f.axes(image, lod.base, 0, false)
+        let (u, v, w) = (axes[0], axes[1], axes[2])
+        return f.texel(image, memory, mut cache, lod.base, u.index[0], v.index[0], w.index[0])?
+    }
+    let sum: [f32; 4] = [0.0; 4]
+    for tap in 0..lod.taps {
+        for step in 0..2u32 {
+            let blend = if step == 0 { 1.0 - lod.mix } else { lod.mix }
+            if blend == 0.0 { continue }
+            let level = std.num.min(lod.base + step, image.levels() - 1)
+            let axes = f.axes(image, level, tap, false)
+            let (u, v, w) = (axes[0], axes[1], axes[2])
+            for z in 0..w.count {
+                for y in 0..v.count {
+                    for x in 0..u.count {
+                        let weight = u.weight[x] * v.weight[y] * w.weight[z] * blend / lod.taps.to_f32()
+                        if weight == 0.0 { continue }
+                        let value = f.texel(image, memory, mut cache, level, u.index[x], v.index[y], w.index[z])?
+                        for c in 0..4u64 { sum[c] += value[c].to_f32() * weight }
+                    }
+                }
+            }
+        }
+    }
+    [sum[0].to_f64(), sum[1].to_f64(), sum[2].to_f64(), sum[3].to_f64()]
+}
+
+pub fn Registers.sample(regs: Registers, image: Texture, memory: cafe.Memory, stage: u32, unit: u32, sampler: u32, request: Sample, mut cache: Texels) -> [f64; 4] fails { cafe.Failure } {
+    Filter.new(regs, image, stage, unit, sampler, request, false)?.sample(image, memory, mut cache)?
+}
+
+pub fn Registers.sample_lod(regs: Registers, image: Texture, stage: u32, unit: u32, sampler: u32, request: Sample) -> [f32; 4] fails { cafe.Failure } {
+    let lod = Filter.new(regs, image, stage, unit, sampler, request, true)?.lod
+    [lod.clamped, lod.value, 0.0, 0.0]
+}
+
+pub fn Registers.sample_fractions(regs: Registers, image: Texture, stage: u32, unit: u32, sampler: u32, request: Sample) -> [f32; 4] fails { cafe.Failure } {
+    let f = Filter.new(regs, image, stage, unit, sampler, request, true)?
+    let axes = f.axes(image, f.lod.base, 0, true)
+    let (x, y, z) = (axes[0], axes[1], axes[2])
+    [x.fraction, y.fraction, z.fraction, f.lod.mix]
+}
+
+pub fn Registers.gather(regs: Registers, image: Texture, memory: cafe.Memory, stage: u32, unit: u32, sampler: u32, request: Sample, mut cache: Texels) -> [f64; 4] fails { cafe.Failure } {
+    let f = Filter.new(regs, image, stage, unit, sampler, request, false)?
+    let level = f.lod.base
+    let axes = f.axes(image, level, 0, true)
+    let (u, v, w) = (axes[0], axes[1], axes[2])
+    let low = v.index[0]
+    let high = v.index[v.count - 1]
+    let out: [f64; 4] = [0.0; 4]
+    out[0] = f.texel(image, memory, mut cache, level, u.index[0], high, w.index[0])?[0]
+    out[1] = f.texel(image, memory, mut cache, level, u.index[1], high, w.index[0])?[0]
+    out[2] = f.texel(image, memory, mut cache, level, u.index[1], low, w.index[0])?[0]
+    out[3] = f.texel(image, memory, mut cache, level, u.index[0], low, w.index[0])?[0]
+    out
+}
