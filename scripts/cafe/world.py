@@ -3,10 +3,13 @@ import argparse
 from pathlib import Path
 import random
 import re
+import struct
 import sys
+import tempfile
+import zlib
 
 from check import ROOT
-from program import DATA, SLOTS, Program, compare
+from program import DATA, SLOTS, Program, compare, execute
 
 SIZE = 0x50000
 FREE = DATA + 0x10000
@@ -408,6 +411,172 @@ def random_accounts(seed):
     sweep("accounts", names, places, [0, 0, 1, 1, 2, 4, 5, 96, 100, 112, USER, 0xFFFFFFFF], seed, 60, prepare, routines=targets, ranges=((FREE, 0x100),))
 
 
+dialog = service("erreula")
+ARG, INFO, SAMPLES, VIEW = DATA + 0x100, DATA + 0x200, DATA + 0x800, DATA + 0x1000
+QUERIES = [k for k in symbols("erreula") if ":ErrEulaGet" in k or ":ErrEulaIs" in k]
+STICK = [0x800, 0x400, 0x8000, 0x4000, 0xC000, 0xC00, 0x8400, 0x8800, 0]
+
+
+def utf16(text):
+    return text.encode("utf-16-be", "surrogatepass") + b"\0\0"
+
+
+def samples(p):
+    """Records for the GamePad and four Remotes, and tables that select or leave them out."""
+    p.put(0x200, *(SAMPLES + 0x100 * i for i in range(5)))
+    p.put(0x220, 0, *(SAMPLES + 0x100 * i for i in range(1, 5))).put(0x240, SAMPLES, 0, 0, 0, 0)
+
+
+def press(p, source, keys, table=INFO):
+    p.poke(SAMPLES + (0 if source == 4 else 0x100 * (source + 1)) + 4, keys)
+    dialog(p, "ErrEulaCalc", table)
+
+
+def status(p):
+    for name in QUERIES:
+        p.call(name, 5)
+
+
+def dialogs(seed):
+    r = random.Random(seed)
+    p = Program(size=SIZE)
+    samples(p)
+    texts = ["", "Left", "abcdefghijklmno\U0001F42Cmore", "x" * 37 + "\U0001F42Cend", "\ud800A\udc01\ud803", "y" * 100]
+    places = [0]
+    for i, text in enumerate(texts):
+        places.append(DATA + 0x2000 + 0x100 * i)
+        p.put(0x2000 + 0x100 * i, utf16(text))
+    for i in range(12):
+        p.put(0x3000 + 0x40 * i, r.randrange(4), r.randrange(3), r.choice([4, 4, 4, 0, 1, 3]), 9, r.choice([0, 5, -17, -2**31]), 9, *(r.choice(places) for _ in range(4)), 9)
+    if seed % 7 == 0:
+        dialog(p, "ErrEulaAppearError", HOLE), dialog(p, "ErrEulaCalc", HOLE), status(p)
+    dialog(p, "ErrEulaCreate", VIEW, r.randrange(6), r.randrange(12), 0)
+    source = 4
+    for _ in range(60):
+        k = r.random()
+        if k < .15:
+            index = r.randrange(12)
+            source = int.from_bytes(p.data[0x3008 + 0x40 * index:0x300C + 0x40 * index], "big")
+            dialog(p, "ErrEulaAppearError", DATA + 0x3000 + 0x40 * index)
+        elif k < .75:
+            press(p, source, r.choice(STICK if source == 4 else [1, 2, 3, 0x800, 0x400, 0xC02, 0x801, 0]), r.choice([INFO] * 6 + [DATA + 0x220, DATA + 0x240]))
+        elif k < .8:
+            source = r.randrange(5)
+            dialog(p, "ErrEulaSetControllerRemo", source)
+        else:
+            name = r.choice(["ErrEulaDisappearError", "ErrEulaAppearHomeNixSign", "ErrEulaDisappearHomeNixSign", "ErrEulaDrawTV", "ErrEulaDrawDRC", "ErrEulaChangeLang", "ErrEulaDestroy", "ErrEulaCreate", "ErrEulaSetVersion", "ErrEulaPlayAppearSE"])
+            dialog(p, name, *((VIEW, 1, 1, 0) if name == "ErrEulaCreate" else (VIEW,) if "Sign" in name else (r.randrange(12),)))
+        if r.random() < .1:
+            p.poke(SAMPLES + 0x50, r.choice([0, 0x01000000])), p.poke(SAMPLES + 0x15C, r.choice([0, 0x00FF0000, 0xFF00FFFF]))
+        status(p)
+    dialog(p, "ErrEulaJump", DATA, 5)
+    done(f"dialog-{seed}", p)
+
+
+def dialog_faults():
+    make = lambda p: (samples(p), dialog(p, "ErrEulaCreate", VIEW, 1, 1, 0))
+    for i, (offset, value, stop) in enumerate(((0, 4, "service_argument"), (4, 3, "service_argument"), (8, 5, "service_argument"), (0x18, HOLE, "service_memory"), (0x24, DATA + 1, "service_memory"),
+                                               (0x1C, DATA + 0x10000, "service_argument"), (0x20, 0xFFFFFFFE, "service_memory"), (0x18, DATA + SIZE - 4, "service_memory"))):
+        def prepare(p):
+            make(p)
+            p.put(0x100, 3, 2, 4, 0, 5, 0, 0, 0, 0, 0).put(0x10000, b"ab" * 3000).put(SIZE - 4, b"abcd")
+            p.poke(ARG + offset, value)
+        fault(f"dialog-record-{i}", prepare, "erreula", "ErrEulaAppearError", ARG, stop=stop if offset != 0x18 or value == HOLE else None)
+
+    def visible(p):
+        make(p)
+        p.put(0x100, 3, 2, 4, 0, 5, 0, 0, 0, 0, 0)
+        dialog(p, "ErrEulaAppearError", ARG), dialog(p, "ErrEulaCalc", HOLE)
+    for i, (word, stop) in enumerate(((SAMPLES + 2, "service_memory"), (HOLE, "service_memory"), (DATA + SIZE - 0xA0, None))):
+        fault(f"dialog-sample-{i}", lambda p: (visible(p), p.poke(INFO, word)), "erreula", "ErrEulaCalc", INFO, stop=stop)
+    fault("dialog-table", visible, "erreula", "ErrEulaCalc", INFO + 1, stop="service_memory")
+    fault("dialog-language", make, "erreula", "ErrEulaChangeLang", 12), fault("dialog-region", lambda p: 0, "erreula", "ErrEulaCreate", VIEW, 6, 0, 0)
+    fault("dialog-client", lambda p: 0, "erreula", "ErrEulaCreate", VIEW, 1, 0, HOLE, stop="service_memory")
+    fault("dialog-jump", lambda p: 0, "erreula", "ErrEulaJump", HOLE, 4, stop="service_memory")
+
+
+TV_IMAGE, PAD_IMAGE = FREE + 0x100000, FREE + 0x300000
+
+
+def screens(p):
+    p.put(0x700, 1, DATA + 0x40000, 2, 0x2000, 0)
+    p.call("ProcUIInit", SLOTS["coreinit:OSSavesDone_ReadyToRelease"]), p.call("GX2Init", DATA + 0x700)
+    p.call("GX2SetTVBuffer", TV_IMAGE, 0x12C000, 1, 0x1A, 1), p.call("GX2SetDRCBuffer", PAD_IMAGE, 0x32A000, 2, 0x41A, 1)
+    p.call("GX2SetTVEnable", 1), p.call("GX2SetDRCEnable", 1)
+    p.poke(TV_IMAGE, 0x40109000).poke(PAD_IMAGE, 0x112F5D00)
+
+
+def show(p, *draws):
+    for name in draws:
+        p.call(name)
+    p.call("GX2MarkScanBufferCopied", 1), p.call("GX2MarkScanBufferCopied", 4), p.call("GX2SwapScanBuffers"), p.call("GX2Flush"), p.call("GX2WaitForVsync")
+
+
+def dialog_pictures():
+    p = Program(size=SIZE)
+    samples(p)
+    for i, text in enumerate(("Title \U0001F42C text", "A body of forty cells that must be clipped", "Yes", "Never")):
+        p.put(0x2000 + 0x100 * i, utf16(text))
+    p.put(0x100, 3, 2, 4, 0, -17, 0, DATA + 0x2100, DATA + 0x2200, DATA + 0x2300, DATA + 0x2000).put(0x140, 0, 0, 4, 0, 1234567, 0, 0, 0, 0, 0)
+    tv, drc = named("erreula", "ErrEulaDrawTV"), named("erreula", "ErrEulaDrawDRC")
+    dialog(p, "ErrEulaCreate", VIEW, 1, 1, 0), dialog(p, "ErrEulaAppearError", ARG), p.call(tv), screens(p), show(p), show(p, tv, drc)
+    dialog(p, "ErrEulaCalc", 0), press(p, 4, 0x400), dialog(p, "ErrEulaAppearHomeNixSign", VIEW), show(p, drc, tv)
+    p.call(tv), dialog(p, "ErrEulaDisappearHomeNixSign"), show(p)
+    dialog(p, "ErrEulaAppearError", DATA + 0x140), show(p, drc, tv), dialog(p, "ErrEulaDisappearError"), p.call(tv), dialog(p, "ErrEulaCalc", 0), show(p, tv)
+    pictures.append(("dialog-pictures", p.image((DATA, 0x7000)), 10**10))
+
+
+pictures = []
+
+
+def compare_pictures(exe, original):
+    """The saved frames of both runners hold the same pixels."""
+    good = True
+    for name, image, limit in pictures:
+        with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
+            path = Path(folder) / name / "Test.rpx"
+            path.parent.mkdir()
+            path.write_bytes(image)
+            frames = {}
+            for runner in (exe, original):
+                out = Path(folder) / runner.name
+                out.mkdir()
+                report = execute(runner, path, limit, ["--png", out, ",".join(map(str, range(12)))])
+                assert report["stop"] == "returned", (name, report.get("fault") or report["stop"])
+                frames[runner] = {f.name: pixels(f.read_bytes()) for f in out.iterdir()}
+            shown = frames[original]
+            same = shown == frames[exe] and len(set(shown.values())) > 3
+            good &= same
+            print(name, len(shown), "frames,", len(set(shown.values())), "different,", "match" if same else "DIFFER")
+    return good
+
+
+def pixels(png):
+    data, at, size = b"", 8, None
+    while at < len(png):
+        length, kind = struct.unpack_from(">I4s", png, at)
+        if kind == b"IHDR":
+            size = png[at + 8:at + 21]
+        if kind == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += length + 12
+    width, height, depth, colour = struct.unpack(">IIBB", size[:10])
+    step = {2: 3, 6: 4}[colour]
+    row = 1 + step * width
+    raw, last, out = zlib.decompress(data), bytes(row - 1), []
+    assert depth == 8 and len(raw) == row * height
+    for y in range(height):
+        line, how = bytearray(raw[y * row + 1:(y + 1) * row]), raw[y * row]
+        if how:
+            for i in range(len(line)):
+                left, up, corner = line[i - step] if i >= step else 0, last[i], last[i - step] if i >= step else 0
+                near = min((left, up, corner), key=lambda v: abs(left + up - corner - v))
+                line[i] = line[i] + (0, left, up, (left + up) // 2, near)[how] & 255
+        last = bytes(line)
+        out.append(last if step == 3 else bytes(v for i, v in enumerate(last) if i % 4 != 3))
+    return size[:8] + b"".join(out)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
@@ -417,5 +586,10 @@ if __name__ == "__main__":
     account(), tasks(), objects(), friends(), figures(), communities()
     for seed in range(500):
         random_accounts(seed)
+    dialog_faults(), dialog_pictures()
+    for seed in range(80):
+        dialogs(seed)
     cases = [c for c in cases if args.only in c[0]]
-    sys.exit(0 if compare(args.exe.resolve(), args.original.resolve(), cases) else 1)
+    pictures = [c for c in pictures if args.only in c[0]]
+    same = compare_pictures(args.exe.resolve(), args.original.resolve())
+    sys.exit(0 if compare(args.exe.resolve(), args.original.resolve(), cases) and same else 1)
