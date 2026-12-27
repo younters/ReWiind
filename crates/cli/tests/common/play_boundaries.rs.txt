@@ -1,0 +1,268 @@
+use alchemii_game::TRANSLATED;
+use alchemii_runtime::{
+    Config, Event, Machine, NullBus, Profile, Stop,
+    ppc::{self, State},
+    region_abi,
+};
+use std::cell::Cell;
+
+thread_local! {
+    static LEAF_DEPTH: Cell<Option<u32>> = const { Cell::new(None) };
+    static SHARED_DEPTH: Cell<Option<u32>> = const { Cell::new(None) };
+    static MSR_ABORT: Cell<bool> = const { Cell::new(false) };
+    static BUDGET_ABORT: Cell<u32> = const { Cell::new(0) };
+    static SERVICE: Cell<u32> = const { Cell::new(0) };
+    static LEAF: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+fn replace_instruction(m: &mut Machine, address: u32, word: u32) {
+    m.write_physical(address & 0x1fff_ffff, &word.to_be_bytes())
+        .unwrap();
+    m.invalidate(address).unwrap();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_service(
+    m: &mut Machine,
+    cd: i32,
+    deadline: u64,
+    branch: u32,
+    target: u32,
+) -> i32 {
+    let fresh = region_abi::pprt_play_service(m, cd, deadline, branch, target);
+    if fresh > 0 && SERVICE.get() == target {
+        SERVICE.set(0);
+        replace_instruction(m, target, 0x3929_000a); // addi r9,r9,10
+    }
+    fresh
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_return(m: &mut Machine, base: u32) {
+    let (leaf, continuation) = LEAF.get();
+    if base == leaf {
+        LEAF.set((0, 0));
+        replace_instruction(m, continuation, 0x3860_002a); // li r3,42
+    }
+}
+
+fn machine(pc: u32) -> Machine {
+    let mut m = Machine::new(Config::new(Profile::GameCube), NullBus);
+    m.map_boot_memory();
+    m.cpu.msr = ppc::MSR_IR | ppc::MSR_DR;
+    m.cpu.pc = pc;
+    m.cpu.spr[22] = 0x7fff_ffff;
+    let text = TRANSLATED
+        .regions
+        .iter()
+        .find(|r| r.module == 0 && r.section == 0)
+        .unwrap();
+    m.write_physical(0x3100, text.original).unwrap();
+    m.install(&TRANSLATED).unwrap();
+    m
+}
+
+#[test]
+fn callee_return_observes_rewritten_caller() {
+    let [caller, leaf, ..] = PCS;
+    let mut m = machine(caller);
+    LEAF.set((leaf, caller + 4));
+    assert_eq!(m.run(200), Stop::Budget);
+    assert_eq!(
+        LEAF.get(),
+        (0, 0),
+        "leaf failed to return through generated code"
+    );
+    assert_eq!(m.cpu.gpr[3], 42, "stale instruction after direct return");
+}
+
+#[test]
+fn run_to_pc_stops_before_a_direct_callee_and_inside_its_body() {
+    let [caller, leaf, ..] = PCS;
+    let mut m = machine(caller);
+    assert_eq!(m.run_to_pc(200, leaf), Stop::Budget);
+    assert_eq!((m.cpu.pc, m.cpu.gpr[8], m.cpu.lr), (leaf, 0, caller + 4));
+    assert_eq!(m.run_to_pc(200, leaf + 4), Stop::Budget);
+    assert_eq!((m.cpu.pc, m.cpu.gpr[8]), (leaf + 4, 1));
+    assert_eq!(m.run_to_pc(200, caller + 4), Stop::Budget);
+    assert_eq!(m.cpu.pc, caller + 4);
+}
+
+#[test]
+fn service_observes_rewritten_loop() {
+    let loop_pc = PCS[2];
+    let mut m = machine(loop_pc);
+    // Run beyond an entire v2 slice so service returns a positive countdown.
+    let iterations_at_service = (m.config().core_hz / 10_000) / 2;
+    let iterations_after_service = 700;
+    m.cpu.ctr = iterations_at_service + iterations_after_service;
+    SERVICE.set(loop_pc);
+    assert_eq!(m.run(52_000), Stop::Budget);
+    assert_eq!(SERVICE.get(), 0, "service did not resume the direct loop");
+    assert_eq!(
+        m.cpu.gpr[9],
+        iterations_at_service + iterations_after_service * 10,
+        "stale instruction after service"
+    );
+}
+
+#[test]
+fn fault_charges_the_completed_prefix_once() {
+    let trap = PCS[3];
+    let mut m = machine(trap);
+    m.write_physical(0x700, &0x4800_0000u32.to_be_bytes())
+        .unwrap();
+    assert_eq!(m.run(64), Stop::Budget);
+    let fault = m.last_exception.unwrap();
+    assert_eq!((fault.time, fault.srr0, m.cpu.gpr[6]), (12, trap + 44, 11));
+}
+
+#[test]
+fn loop_free_call_tree_observes_scheduled_interrupt() {
+    let tree = PCS[4];
+    let mut m = machine(tree);
+    m.cpu.msr |= ppc::MSR_EE;
+    m.write_physical(0x500, &0x4800_0000u32.to_be_bytes())
+        .unwrap();
+    m.schedule(25_001, Event::External(true));
+    assert_eq!(m.run(100_000), Stop::Budget);
+    let event = m.last_exception.unwrap();
+    assert_eq!(event.kind, ppc::Fault::External);
+    assert!((25_001..=25_001 + u64::from(m.config().core_hz) / 10_000).contains(&event.time));
+    assert!(m.cpu.gpr[3] > 0 && m.cpu.gpr[3] < 1 << 17);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_abort(m: &mut Machine, cd: i32, deadline: u64, pc: u32, info: u32, kind: u32) {
+    if kind == 0 && pc.wrapping_add((info & 0xffff) * 4) == PCS[9] + 12 {
+        MSR_ABORT.set(true);
+    }
+    if kind == 3 {
+        BUDGET_ABORT.set(pc);
+    }
+    region_abi::pprt_play_abort(m, cd, deadline, pc, info, kind);
+}
+
+/// A block that does not fit its slice is serviced in place; record the blocks the service
+/// leaves to the boundary path.
+#[unsafe(no_mangle)]
+extern "C" fn probe_block_service(
+    m: &mut Machine,
+    cd: i32,
+    deadline: u64,
+    pc: u32,
+    cycles: u32,
+    flags: u32,
+) -> i32 {
+    let fresh = region_abi::pprt_play_block_service(m, cd, deadline, pc, cycles, flags);
+    if fresh == i32::MIN && flags & region_abi::PLAY_SERVICE_EDGE == 0 {
+        BUDGET_ABORT.set(pc);
+    }
+    fresh
+}
+
+#[test]
+fn block_ending_at_deadline_runs_through_boundary_dispatch() {
+    let leaf = PCS[1];
+    let mut m = machine(leaf);
+    m.cpu.lr = PCS[3];
+    assert_eq!(m.run(2), Stop::Budget);
+    assert_eq!(BUDGET_ABORT.get(), leaf);
+    assert_eq!((m.cpu.gpr[8], m.cpu.pc), (1, PCS[3]));
+}
+
+#[test]
+fn resuming_mid_block_uses_current_fpr_lanes() {
+    let pc = PCS[11];
+    let mut m = machine(pc);
+    m.cpu.msr |= ppc::MSR_FP;
+    m.cpu.spr[920] = ppc::HID2_PSE;
+    m.cpu.gpr[4] = 0x8000_4000;
+    m.write_physical(0x4000, &1.0f32.to_be_bytes()).unwrap();
+    assert_eq!(m.run(2), Stop::Budget);
+    assert_eq!(BUDGET_ABORT.get(), pc);
+    assert_eq!(m.cpu.pc, pc + 8);
+    assert_eq!(m.cpu.fpr[1], [1.0f64.to_bits(); 2]);
+    let difference = 2.0f64.powi(-40);
+    m.cpu.fpr[1][1] = (1.0 + difference).to_bits();
+    assert_eq!(m.run(16), Stop::Budget);
+    assert_eq!(m.cpu.fpr[3], [0, difference.to_bits()]);
+}
+
+#[test]
+fn ctr_checks_the_target_loaded_from_writable_guest_ram() {
+    let switch = PCS[5];
+    let text = TRANSLATED
+        .regions
+        .iter()
+        .find(|r| r.module == 0 && r.section == 0)
+        .unwrap();
+    let slot = ((switch - text.address.unwrap()) / 4) as usize;
+    let id =
+        |slot: usize| u32::from_be_bytes(text.entries[4 * slot..4 * slot + 4].try_into().unwrap());
+    assert_eq!(
+        id(slot) >> 6,
+        id(slot + 5) >> 6,
+        "first table case must share the switch region"
+    );
+    let mut m = machine(switch);
+    // The immutable table seen at build time held the first case in slot zero.
+    // Retarget that slot to a different local case, then outside the region.
+    for (target, expected, visits) in [(switch + 7 * 4, 42, 0), (PCS[1], 0, 1)] {
+        m.write_physical(0x0010_0000, &target.to_be_bytes())
+            .unwrap();
+        m.cpu.pc = switch;
+        m.cpu.lr = PCS[0] + 8; // parking loop
+        m.cpu.gpr[4] = 0;
+        m.cpu.gpr[6] = 0;
+        assert_eq!(m.run(100), Stop::Budget);
+        assert_eq!((m.cpu.gpr[6], m.cpu.gpr[8]), (expected, visits));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_enter(base: u32, depth: u32) {
+    if base == PCS[1] {
+        LEAF_DEPTH.set(Some(depth));
+    } else if base == PCS[8] {
+        SHARED_DEPTH.set(Some(depth));
+    }
+}
+
+#[test]
+fn indirect_call_and_external_fallthrough_keep_their_caller() {
+    let mut m = machine(PCS[6]);
+    m.cpu.ctr = PCS[1];
+    assert_eq!(m.run(100), Stop::Budget);
+    assert_eq!(m.cpu.gpr[8], 4);
+    assert_eq!(m.cpu.pc, PCS[6] + 4);
+    assert_eq!(LEAF_DEPTH.get(), Some(2), "bctrl lost its caller");
+    assert_eq!(SHARED_DEPTH.get(), Some(1), "fallthrough lost its caller");
+}
+
+#[test]
+fn clear_ee_and_ri_without_replaying_mtmsr() {
+    let mut m = machine(PCS[9]);
+    m.cpu.msr |= ppc::MSR_RI | ppc::MSR_EE;
+    m.cpu.lr = PCS[0] + 8;
+    let expected = m.cpu.msr & !(ppc::MSR_EE | ppc::MSR_RI);
+    assert_eq!(m.run(100), Stop::Budget);
+    assert_eq!((m.cpu.gpr[5], m.cpu.msr), (expected, expected));
+    assert!(!MSR_ABORT.get(), "mtmsr fell back to boundary dispatch");
+}
+
+#[test]
+fn enabling_ee_reserves_the_decrementer_boundary() {
+    let pc = PCS[10];
+    let mut m = machine(pc);
+    m.cpu.spr[22] = 0; // one tick, at core cycle twelve
+    m.cpu.gpr[4] = m.cpu.msr | ppc::MSR_EE;
+    m.cpu.lr = PCS[0] + 8;
+    m.write_physical(0x900, &0x4800_0000u32.to_be_bytes())
+        .unwrap();
+    assert_eq!(m.run(40), Stop::Budget);
+    let event = m.last_exception.unwrap();
+        assert_eq!(BUDGET_ABORT.get(), pc + 4);
+        assert_eq!((event.kind, event.time), (ppc::Fault::Decrementer, 12));
+    assert_eq!(m.cpu.gpr[7], 10);
+}

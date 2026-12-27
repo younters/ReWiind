@@ -1,0 +1,1422 @@
+use alchemii_game::TRANSLATED;
+use alchemii_runtime::{
+    Bus, BusRead, BusWrite, Config, ExceptionRecord, Machine, Profile, Stop,
+    ppc::{self, State},
+};
+use std::{cell::RefCell, rc::Rc};
+
+const START: u32 = 0x3100;
+const SCRATCH: u32 = 0x100000;
+const BUS: u32 = 0x0c000000;
+const RFI: u32 = 0x4c000064;
+
+type Trace = Rc<RefCell<Vec<(bool, u32, u8, u32)>>>;
+struct TraceBus(Trace);
+impl Bus for TraceBus {
+    fn read(&mut self, address: u32, width: u8) -> BusRead {
+        self.0
+            .borrow_mut()
+            .push((false, address, width, 0xa1b2c3d4));
+        BusRead::Value(0xa1b2c3d4)
+    }
+    fn write(&mut self, address: u32, width: u8, value: u32) -> BusWrite {
+        self.0.borrow_mut().push((true, address, width, value));
+        if address == BUS + 0x20 {
+            BusWrite::Halt(value)
+        } else {
+            BusWrite::Handled
+        }
+    }
+}
+
+fn random(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    *seed
+}
+
+fn machine(seed: u32, code: &[u8]) -> (Machine, Trace) {
+    let mut seed = seed;
+    let trace = Trace::default();
+    let mut machine = Machine::new(Config::new(Profile::GameCube), TraceBus(trace.clone()));
+    machine.write_physical(START, code).unwrap();
+    machine.write_physical(0xc00, &RFI.to_be_bytes()).unwrap();
+    let scratch: Vec<u8> = (0..256).map(|_| (random(&mut seed) >> 24) as u8).collect();
+    machine.write_physical(SCRATCH, &scratch).unwrap();
+    machine.cpu.pc = START;
+    machine.cpu.msr = ppc::MSR_FP;
+    machine.cpu.spr[920] = ppc::HID2_PSE;
+    machine.cpu.spr[22] = 0x7fff_ffff;
+    machine.cpu.xer = random(&mut seed) & 0xe000_007f;
+    machine.cpu.cr = random(&mut seed);
+    machine.cpu.lr = random(&mut seed);
+    machine.cpu.ctr = random(&mut seed);
+    for i in 0..32 {
+        machine.cpu.gpr[i] = random(&mut seed);
+        for lane in &mut machine.cpu.fpr[i] {
+            *lane = ((random(&mut seed) as i32 % 100) as f64 / 4.).to_bits();
+        }
+    }
+    machine.cpu.fpr[0] = [0, 0];
+    machine.cpu.gpr[28] = SCRATCH;
+    machine.cpu.gpr[29] = BUS;
+    (machine, trace)
+}
+
+fn reference(machine: &mut Machine, trace: &Trace, code: &[u8]) -> (u32, ExceptionRecord) {
+    let mut exception = None;
+    for _ in 0..4_000 {
+        let pc = machine.cpu.pc;
+        let word = if pc == 0xc00 {
+            RFI
+        } else {
+            let offset = pc.checked_sub(START).unwrap() as usize;
+            u32::from_be_bytes(code[offset..offset + 4].try_into().unwrap())
+        };
+        let msr = machine.cpu.msr;
+        let result = ppc::evaluate(machine, &ppc::lower(word));
+        machine.time += 1;
+        if machine.time.is_multiple_of(12) {
+            machine.cpu.spr[22] -= 1; // Config default has twelve core cycles per TB tick.
+        }
+        if let Err(error) = result {
+            assert_eq!(error, ppc::Fault::SystemCall.into());
+            machine.cpu.spr[26] = pc + 4;
+            machine.cpu.spr[27] = msr;
+            machine.cpu.msr = 0;
+            machine.cpu.pc = 0xc00;
+            exception = Some(ExceptionRecord {
+                time: machine.time,
+                kind: ppc::Fault::SystemCall,
+                srr0: pc + 4,
+                srr1: msr,
+            });
+        }
+        if let Some((true, address, 4, value)) = trace.borrow().last().copied() {
+            if address == BUS + 0x20 {
+                machine.write_spr(284, (machine.time / 12) as u32).unwrap();
+                return (value, exception.unwrap());
+            }
+        }
+    }
+    panic!("reference reached instruction limit");
+}
+
+fn main() {
+    let code = TRANSLATED
+        .regions
+        .iter()
+        .find(|region| region.module == 0 && region.section == 0)
+        .unwrap()
+        .original;
+    exception_and_translation_cases(code);
+    compare_quantized_forms();
+    compare_after_each_instruction(code);
+    for seed in 1..=12 {
+        let (mut expected, expected_io) = machine(seed, code);
+        let (result, record) = reference(&mut expected, &expected_io, code);
+        for translated in [false, true] {
+            let (mut actual, actual_io) = machine(seed, code);
+            if translated {
+                actual.install(&TRANSLATED).unwrap();
+            }
+            assert_eq!(actual.run(4_000), Stop::Halted(result));
+            assert_eq!(
+                actual.cpu, expected.cpu,
+                "seed {seed}, translated {translated}"
+            );
+            assert_eq!(actual.ram(0, 0x01800000), expected.ram(0, 0x01800000));
+            assert_eq!(*actual_io.borrow(), *expected_io.borrow());
+            assert_eq!(actual.last_exception, Some(record));
+            assert_eq!(actual.time, expected.time);
+            assert_eq!(
+                actual.read_spr(268).unwrap(),
+                expected.read_spr(268).unwrap()
+            );
+            if translated {
+                assert_eq!(actual.fallback, 1); // RFI is only present in the runtime-installed vector.
+            } else {
+                assert_eq!(actual.translated, 0);
+            }
+        }
+    }
+}
+
+fn compare_quantized_forms() {
+    use ppc::{Op, TransferKind};
+
+    const INPUT: [u32; 12] = [
+        0,
+        0x8000_0000,
+        1,
+        0x807f_ffff,
+        0x0080_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7f80_0001,
+        0xffc1_2345,
+        0x7f7f_ffff,
+        0x1234_80ff,
+        0xffff_8000,
+    ];
+    const FLOAT_STORES: [u64; 12] = [
+        0,
+        0x8000_0000_0000_0000,
+        1,
+        0x36a0_0000_0000_0000,
+        0x380f_ffff_e000_0000,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0xfff8_abcd_1234_5678,
+        0x3ff0_0000_1fff_ffff,
+        0x3ff0_0000_1000_0000,
+        0x3ff0_0000_1000_0001,
+    ];
+
+    let memory_msr = ppc::MSR_IR | ppc::MSR_ME;
+    let fp_dr = ppc::MSR_FP | ppc::MSR_DR;
+    let entry = START | 0x8000_0000;
+    let [(mut fallback, fallback_io), (mut emitted, emitted_io)] = directed_pair(entry);
+    let mut helper = Machine::new(Config::new(Profile::GameCube), alchemii_runtime::NullBus);
+    for m in [&mut emitted, &mut fallback, &mut helper] {
+        m.cpu.msr = memory_msr | fp_dr;
+        m.cpu.spr[920] = ppc::HID2_PSE;
+        m.cpu.spr[22] = u32::MAX;
+        m.map_boot_memory();
+        assert_eq!(m.region_mem_mask() & 3, 3);
+        for vector in [0x200, 0x300, 0x600, 0x700, 0x800] {
+            m.write_physical(vector, &[0x60, 0, 0, 0, 0x60, 0, 0, 0])
+                .unwrap();
+        }
+    }
+
+    let mut slot = exception_programs::QUANTIZED_BASE / 4;
+    for program in exception_programs::quantized_programs() {
+        let word = program[0];
+        slot = exception_programs::align_case(slot);
+        let pc = entry + slot as u32 * 4;
+        slot += program.len();
+        let Op::Memory(op) = ppc::lower(word) else {
+            panic!("{word:08x}")
+        };
+        let TransferKind::Quantized { gqr, single } = op.kind else {
+            panic!("{word:08x}")
+        };
+        let reg = usize::from(op.register);
+        for kind in 0..8u32 {
+            for scale in 0..64u32 {
+                let signed_scale = ((scale << 26) as i32) >> 26;
+                let unit = 2f64.powi(-signed_scale);
+                let (min, max) = match kind {
+                    4 => (0., 255.),
+                    5 => (0., 65535.),
+                    6 => (-128., 127.),
+                    7 => (-32768., 32767.),
+                    _ => (0., 0.),
+                };
+                let edges = [
+                    min - 1.,
+                    min - 0.5,
+                    min,
+                    min + 0.5,
+                    min + 1.,
+                    max - 1.,
+                    max - 0.5,
+                    max,
+                    max + 0.5,
+                    max + 1.,
+                ];
+                for i in 0..=INPUT.len() {
+                    let index = i % INPUT.len();
+                    // Keep float pairs 4-byte aligned across the boundary. Include
+                    // unaligned integer pairs that cross both a 4 KiB and a BAT page.
+                    let physical = match i {
+                        0..=3 => SCRATCH,
+                        4..=7 => SCRATCH + if kind == 0 { 0xffc } else { 0xfff },
+                        8..=11 => SCRATCH + if kind == 0 { 0x1fffc } else { 0x1ffff },
+                        _ => SCRATCH + 1,
+                    };
+                    let address = physical | 0x8000_0000;
+                    let next = (i + 5) % INPUT.len();
+                    let integer_values = [
+                        f64::INFINITY.to_bits(),
+                        f64::NEG_INFINITY.to_bits(),
+                        0x7ff0_0000_0000_0001,
+                        0xfff8_0000_0000_0000,
+                        1,
+                        0x8000_0000_0000_0001,
+                    ];
+                    let store_value = |index: usize| {
+                        if kind == 0 {
+                            FLOAT_STORES[index % FLOAT_STORES.len()]
+                        } else if index < edges.len() {
+                            (edges[index] * unit).to_bits()
+                        } else {
+                            integer_values[index - edges.len()]
+                        }
+                    };
+                    let values = [store_value(index), store_value(index + (i % 4))];
+                    let mut data = [0x55; 16];
+                    data[1..5].copy_from_slice(&INPUT[index].to_be_bytes());
+                    data[5..9].copy_from_slice(&INPUT[next].to_be_bytes());
+                    for m in [&mut emitted, &mut fallback, &mut helper] {
+                        m.cpu.pc = pc;
+                        m.cpu.msr = memory_msr | fp_dr;
+                        m.cpu.gpr[4] = address - 4;
+                        m.cpu.gpr[5] = 4;
+                        m.cpu.fpr[reg] = values;
+                        m.cpu.fpscr = 0x8000_0201;
+                        let control = kind | scale << 8;
+                        // Set the unused half to a different type and scale.
+                        let unused = (kind ^ 7) | (scale ^ 63) << 8;
+                        m.cpu.spr[912 + usize::from(gqr)] = if op.store {
+                            control | unused << 16
+                        } else {
+                            unused | control << 16
+                        };
+                        m.last_exception = None;
+                        m.write_physical(physical - 1, &data).unwrap();
+                    }
+                    let helper_ok = if op.store {
+                        matches!(
+                            helper.region_psq_store(address, reg, gqr, single, 0),
+                            alchemii_runtime::RegionStore::Continue
+                        )
+                    } else {
+                        helper.compiled_psq_load_checked(address, reg, gqr, single)
+                    };
+                    let translated = emitted.translated;
+                    let context = || {
+                        format!(
+                            "{word:08x}, kind {kind}, scale {scale}, address {address:08x}, case {i}"
+                        )
+                    };
+                    // The two-instruction block must fit strictly before the budget
+                    // limit, or the emitter's entry would run the boundary evaluator.
+                    let stop = emitted.run(3);
+                    assert_eq!(stop, fallback.run(3), "{}", context());
+                    assert_eq!(stop, Stop::Budget, "{}", context());
+                    assert_eq!(emitted.cpu, fallback.cpu, "{}", context());
+                    assert_eq!(
+                        emitted.last_exception,
+                        fallback.last_exception,
+                        "{}",
+                        context()
+                    );
+                    assert_eq!(
+                        emitted.ram(physical - 1, 16),
+                        fallback.ram(physical - 1, 16),
+                        "{}",
+                        context()
+                    );
+                    if helper_ok {
+                        assert_eq!(emitted.cpu.pc, pc + 16, "{}", context());
+                        assert!(
+                            emitted.translated > translated,
+                            "{} at {pc:08x}, {:?}",
+                            context(),
+                            emitted.fallback_counts()
+                        );
+                        assert_eq!(emitted.cpu.fpr[reg], helper.cpu.fpr[reg], "{}", context());
+                        assert_eq!(
+                            emitted.ram(physical - 1, 16),
+                            helper.ram(physical - 1, 16),
+                            "{}",
+                            context()
+                        );
+                        assert_eq!(
+                            emitted.cpu.gpr[4],
+                            if op.update { address } else { address - 4 }
+                        );
+                    }
+                }
+            }
+        }
+
+        // Cover availability faults, MMIO, and the end of the RAM mapping.
+        for (msr, hid2, address) in [
+            (ppc::MSR_DR, ppc::HID2_PSE, 0x8010_0000),
+            (fp_dr, 0, 0x8010_0000),
+            (ppc::MSR_FP, ppc::HID2_PSE, BUS),
+            (fp_dr, ppc::HID2_PSE, 0x817f_fffc),
+            (fp_dr, ppc::HID2_PSE, 0x4000_0000),
+        ] {
+            for m in [&mut emitted, &mut fallback] {
+                m.cpu.pc = pc;
+                m.cpu.msr = memory_msr | msr;
+                m.cpu.spr[920] = hid2;
+                m.cpu.spr[912 + usize::from(gqr)] = 0;
+                m.cpu.gpr[4] = address - 4;
+                m.cpu.gpr[5] = 4;
+                m.cpu.fpr[reg] = [0x3ff0_0000_0000_0000, 0x4000_0000_0000_0000];
+                m.last_exception = None;
+                m.write_physical(0x017f_fffc, &[0x55; 4]).unwrap();
+            }
+            let stop = emitted.run(3);
+            assert_eq!(stop, fallback.run(3));
+            assert_eq!(stop, Stop::Budget, "word {word:08x}, address {address:08x}");
+            assert_eq!(
+                emitted.cpu, fallback.cpu,
+                "word {word:08x}, address {address:08x}"
+            );
+            assert_eq!(emitted.last_exception, fallback.last_exception);
+            assert_eq!(emitted.ram(0x017f_fffc, 4), fallback.ram(0x017f_fffc, 4));
+            assert_eq!(*emitted_io.borrow(), *fallback_io.borrow());
+            emitted_io.borrow_mut().clear();
+            fallback_io.borrow_mut().clear();
+        }
+        for m in [&mut emitted, &mut fallback] {
+            m.cpu.msr = memory_msr | fp_dr;
+            m.cpu.spr[920] = ppc::HID2_PSE;
+        }
+    }
+}
+
+fn compare_after_each_instruction(code: &'static [u8]) {
+    let (mut fallback, fallback_io) = machine(1, code);
+    let (mut emitted, emitted_io) = machine(1, code);
+    emitted.install(&TRANSLATED).unwrap();
+    for _ in 0..4_000 {
+        let time = fallback.time;
+        let pc = fallback.cpu.pc;
+        let stop = fallback.run(1);
+        assert_eq!(emitted.run(1), stop, "stop at {pc:#010x}, cycle {time}");
+        assert_eq!(emitted.cpu, fallback.cpu, "CPU at {pc:#010x}, cycle {time}");
+        assert_eq!(emitted.ram(SCRATCH, 256), fallback.ram(SCRATCH, 256));
+        assert_eq!(emitted.last_exception, fallback.last_exception);
+        assert_eq!(*emitted_io.borrow(), *fallback_io.borrow());
+        assert_eq!(emitted.time, fallback.time);
+        if matches!(stop, Stop::Halted(_)) {
+            return;
+        }
+        assert_eq!(stop, Stop::Budget);
+    }
+    panic!("instruction-by-instruction comparison reached its limit");
+}
+
+#[path = "support/exception_programs.rs"]
+mod exception_programs;
+
+fn exception_machine(code: &[u8], pc: u32, msr: u32, r4: u32) -> Machine {
+    let mut machine = Machine::new(Config::new(Profile::GameCube), alchemii_runtime::NullBus);
+    machine.write_physical(START, code).unwrap();
+    machine.map_boot_memory();
+    machine.cpu.pc = pc;
+    machine.cpu.msr = msr;
+    machine.cpu.gpr[4] = r4;
+    machine.cpu.spr[22] = u32::MAX;
+    machine
+}
+
+// Model the service schedule independently of Machine::run. The test inputs exercise
+// one instruction-boundary exception at a time, with default clocks and cycle cost.
+fn reference_boundary(
+    machine: &mut Machine,
+    code: &[u8],
+    external_at: Option<u64>,
+    reset_at: Option<u64>,
+) -> (ppc::Fault, u64, u32, u32) {
+    let mut dec_pending = false;
+    for elapsed in 1..=100_000 {
+        let pc = machine.cpu.pc;
+        let msr = machine.cpu.msr;
+        let old_dec = machine.cpu.spr[22];
+        let result = if pc == 0x1000 && msr & ppc::MSR_IR != 0 {
+            // The fixture installs no BAT covering this effective address.
+            Err(ppc::Fault::Storage {
+                address: pc,
+                cause: 0x4000_0000,
+                instruction: true,
+            }
+            .into())
+        } else {
+            let offset = ((pc & 0x7fff_ffff) - START) as usize;
+            let word = u32::from_be_bytes(code[offset..offset + 4].try_into().unwrap());
+            ppc::evaluate(machine, &ppc::lower(word))
+        };
+        if elapsed % 12 == 0 {
+            machine.cpu.spr[22] = machine.cpu.spr[22].wrapping_sub(1);
+        }
+        if let Err(ppc::Error::Fault(kind)) = result {
+            let resume = if kind == ppc::Fault::SystemCall {
+                pc + 4
+            } else {
+                pc
+            };
+            return (kind, elapsed, resume, msr);
+        }
+        result.unwrap();
+
+        dec_pending |= old_dec & 0x8000_0000 == 0 && machine.cpu.spr[22] & 0x8000_0000 != 0;
+        let next = machine.cpu.pc;
+        let now_msr = machine.cpu.msr;
+        if elapsed % 2048 == 0 || next <= pc || (msr ^ now_msr) & ppc::MSR_EE != 0 {
+            if reset_at.is_some_and(|t| t <= elapsed) {
+                return (ppc::Fault::Reset, elapsed, next, now_msr);
+            }
+            if now_msr & ppc::MSR_EE != 0 {
+                if external_at.is_some_and(|t| t <= elapsed) {
+                    return (ppc::Fault::External, elapsed, next, now_msr);
+                }
+                if dec_pending {
+                    return (ppc::Fault::Decrementer, elapsed, next, now_msr);
+                }
+            }
+        }
+    }
+    panic!("reference did not reach an exception");
+}
+
+fn exception_and_translation_cases(code: &'static [u8]) {
+    use exception_programs::{
+        ICACHE_CROSS_CASE, ICACHE_SAME_CASE, RECURSION_CASE, REGION_DSI_CASE, RETURN_MISMATCH_CASE,
+        align_case,
+    };
+    use alchemii_runtime::Event;
+    use ppc::{Fault, MSR_DR, MSR_EE, MSR_FP, MSR_IR, MSR_ME, MSR_RI};
+    let mut slot = exception_programs::CASE_BASE / 4;
+    for (index, program) in exception_programs::programs().iter().enumerate() {
+        slot = align_case(slot);
+        let physical_pc = START + slot as u32 * 4;
+        slot += program.len() + 1;
+        if index == exception_programs::INDIRECT_CASE {
+            indirect_entry_and_unseen_return(code, physical_pc);
+            continue;
+        }
+        if index == exception_programs::UNDISCOVERED_LINE_CASE {
+            undiscovered_lines(code, physical_pc);
+            continue;
+        }
+        if (exception_programs::DIRECT_CONTEXT_CASE..=exception_programs::INTERRUPT_CONTEXT_CASE)
+            .contains(&index)
+        {
+            context_switches(
+                code,
+                physical_pc,
+                index == exception_programs::INTERRUPT_CONTEXT_CASE,
+            );
+            continue;
+        }
+        if index == exception_programs::CACHE_MAINTENANCE_CASE {
+            cache_maintenance(physical_pc);
+            continue;
+        }
+        if index == exception_programs::RAM_POLL_CASE {
+            ram_poll(physical_pc);
+            continue;
+        }
+        if index == exception_programs::WORD_PAIR_CASE {
+            word_pair(physical_pc);
+            continue;
+        }
+        if matches!(
+            index,
+            exception_programs::WORD_PAIR_BASE_ALIAS_CASE
+                | exception_programs::WORD_PAIR_SAME_DEST_CASE
+        ) {
+            word_pair_aliases(physical_pc, index);
+            continue;
+        }
+        if (10..=12).contains(&index) {
+            translation_case(code, physical_pc, index);
+            continue;
+        }
+        let (msr, r4, kind, cycles, vector, cause) = match index {
+            RECURSION_CASE => {
+                deep_compiled_recursion(physical_pc);
+                continue;
+            }
+            REGION_DSI_CASE => {
+                resumable_region_dsi(physical_pc);
+                continue;
+            }
+            RETURN_MISMATCH_CASE => {
+                return_mismatches(physical_pc);
+                continue;
+            }
+            ICACHE_SAME_CASE | ICACHE_CROSS_CASE => {
+                call_target_invalidation(physical_pc, index == ICACHE_CROSS_CASE);
+                continue;
+            }
+            0 => (
+                MSR_FP | MSR_DR | MSR_IR | MSR_RI,
+                0,
+                Fault::SystemCall,
+                1,
+                0xc00,
+                0,
+            ),
+            1 => (
+                MSR_DR,
+                0x4000_0000,
+                Fault::Storage {
+                    address: 0x4000_0004,
+                    cause: 0x4000_0000,
+                    instruction: false,
+                },
+                3,
+                0x300,
+                0,
+            ),
+            2 => (
+                MSR_IR,
+                0,
+                Fault::Storage {
+                    address: 0x1000,
+                    cause: 0x4000_0000,
+                    instruction: true,
+                },
+                2,
+                0x400,
+                0x4000_0000,
+            ),
+            3 => (0, 0, Fault::Program(0x0002_0000), 1, 0x700, 0x0002_0000),
+            4 => (0, 0, Fault::FloatingPointUnavailable, 1, 0x800, 0),
+            5 => (0, 0x1000, Fault::Alignment(0x1001), 1, 0x600, 0),
+            6 => (MSR_ME, 0x4000_0000, Fault::MachineCheck(0), 1, 0x200, 0),
+            7 => (0, MSR_EE, Fault::Decrementer, 5, 0x900, 0),
+            8 => (MSR_EE, 0, Fault::External, 51_200, 0x500, 0),
+            9 => (0, 0, Fault::Reset, 1, 0x100, 0),
+            13 => (
+                MSR_FP | 0x800,
+                0,
+                Fault::Program(0x0010_0000),
+                1,
+                0x700,
+                0x0010_0000,
+            ),
+            _ => unreachable!(),
+        };
+        let pc = if msr & MSR_IR != 0 {
+            physical_pc | 0x8000_0000
+        } else {
+            physical_pc
+        };
+        let saved_pc = match kind {
+            Fault::SystemCall => pc + 4,
+            Fault::Storage {
+                instruction: true, ..
+            } => 0x1000,
+            Fault::Storage {
+                instruction: false, ..
+            } => pc + 8,
+            Fault::Decrementer | Fault::External => pc + 4 * cycles as u32,
+            _ => pc,
+        };
+        let external_at = (kind == Fault::External).then_some(50_001);
+        let reset_at = (kind == Fault::Reset).then_some(1);
+        let saved_msr = if kind == Fault::Decrementer {
+            MSR_EE
+        } else {
+            msr
+        };
+        let mut reference = fault_machine(code, pc, msr, r4, index);
+        assert_eq!(
+            reference_boundary(&mut reference, code, external_at, reset_at),
+            (kind, cycles, saved_pc, saved_msr),
+            "reference case {index}"
+        );
+        let record = ExceptionRecord {
+            kind,
+            time: cycles,
+            srr0: saved_pc,
+            srr1: saved_msr | cause,
+        };
+        for generated in [false, true] {
+            let mut actual = fault_machine(code, pc, msr, r4, index);
+            if generated {
+                actual.install(&TRANSLATED).unwrap();
+            }
+            if let Some(t) = external_at {
+                actual.schedule(t, Event::External(true));
+                actual.schedule(cycles + 1, Event::External(false));
+            }
+            if let Some(t) = reset_at {
+                actual.schedule(t, Event::Reset);
+            }
+            let handler = if kind == Fault::SystemCall {
+                RFI
+            } else {
+                0x38e0_002a
+            }; // li r7,42
+            actual
+                .write_physical(vector, &handler.to_be_bytes())
+                .unwrap();
+            if kind == Fault::External {
+                actual
+                    .write_physical(vector + 4, &RFI.to_be_bytes())
+                    .unwrap();
+            }
+            if kind == Fault::Decrementer {
+                assert_eq!(actual.run(cycles - 1), Stop::Budget);
+                assert!(actual.last_exception.is_none());
+            }
+            let remaining = cycles - actual.time;
+            let stop = if index == 1 {
+                actual.run_to_pc(remaining + 2, vector)
+            } else {
+                actual.run(remaining)
+            };
+            assert_eq!(stop, Stop::Budget);
+            assert_eq!(
+                actual.last_exception,
+                Some(record),
+                "case {index}, generated {generated}"
+            );
+            assert_eq!(actual.time, cycles);
+            assert_eq!(actual.cpu.pc, vector);
+            assert_eq!(actual.cpu.msr & (MSR_DR | MSR_IR | MSR_EE), 0);
+            assert_eq!(actual.cpu.gpr, reference.cpu.gpr);
+            assert_eq!(actual.cpu.fpr, reference.cpu.fpr);
+            assert_eq!(actual.cpu.spr[22], reference.cpu.spr[22]);
+            if kind
+                == (Fault::Storage {
+                    address: 0x4000_0004,
+                    cause: 0x4000_0000,
+                    instruction: false,
+                })
+            {
+                assert_eq!(actual.cpu.spr[18], 0x4000_0000);
+                assert_eq!(actual.cpu.spr[19], 0x4000_0004);
+                assert_eq!(actual.cpu.gpr[4], r4);
+            }
+            if generated {
+                // An instruction-fetch exception has no instruction for the emitter to run.
+                assert_eq!(actual.translated, cycles - u64::from(index == 2));
+            } else {
+                assert_eq!(actual.translated, 0);
+            }
+            assert_eq!(actual.run(1), Stop::Budget);
+            if kind == Fault::SystemCall {
+                assert_eq!(actual.cpu.pc, saved_pc);
+                assert_eq!(actual.cpu.msr, msr);
+            } else {
+                assert_eq!(actual.cpu.gpr[7], 42);
+            }
+            if kind == Fault::External {
+                // Complete the 100,000 increments, plus the two handler instructions.
+                assert_eq!(actual.run(100_002 - actual.time), Stop::Budget);
+                assert_eq!(actual.cpu.gpr[3], 100_000);
+                assert_eq!(actual.time, 100_002);
+                assert_eq!(actual.last_exception, Some(record));
+            }
+        }
+    }
+}
+
+fn translation_case(code: &[u8], physical_pc: u32, index: usize) {
+    use ppc::{MSR_DR, MSR_IR};
+    let pc = if index == 12 {
+        physical_pc | 0x8000_0000
+    } else {
+        physical_pc
+    };
+    let msr = match index {
+        10 => MSR_DR,
+        11 => MSR_IR | MSR_DR,
+        12 => MSR_IR,
+        _ => unreachable!(),
+    };
+    let physical_page = physical_pc & !0x1ffff;
+    let remapped_pc = 0x80000 + ((physical_pc + 4) & 0x1ffff);
+    let r4 = if index == 10 {
+        0x6000_0010
+    } else {
+        0x0008_0010
+    };
+    for path in 0..3 {
+        let mut machine = exception_machine(code, pc, msr, r4);
+        machine.cpu.gpr[3] = 0x4567_89ab;
+        machine.cpu.gpr[5] = if index == 10 { 0x6000_0002 } else { 0 };
+        machine.cpu.gpr[6] = 0x0008_0002;
+        if index >= 11 {
+            machine.write_spr(528, (pc & !0x1ffff) | 2).unwrap();
+            machine.write_spr(529, physical_page | 2).unwrap();
+        }
+        if index == 12 {
+            // IBAT0 maps the next effective PC to an offset in the new physical block.
+            machine
+                .write_physical(remapped_pc, &0x3860_002au32.to_be_bytes())
+                .unwrap();
+        }
+        let cycles = match index {
+            10 => 4,
+            11 => 3,
+            12 => 2,
+            _ => unreachable!(),
+        };
+        if path == 0 {
+            for _ in 0..cycles {
+                let at = if index == 12 && machine.cpu.pc != pc {
+                    remapped_pc
+                } else {
+                    machine.cpu.pc & 0x7fff_ffff
+                };
+                let word = u32::from_be_bytes(machine.ram(at, 4).unwrap().try_into().unwrap());
+                ppc::evaluate(&mut machine, &ppc::lower(word)).unwrap();
+                machine.time += 1;
+            }
+        } else {
+            if path == 2 {
+                machine.install(&TRANSLATED).unwrap();
+            }
+            assert_eq!(machine.run(cycles), Stop::Budget);
+            assert!(machine.last_exception.is_none());
+            if path == 2 {
+                assert_eq!(machine.translated, cycles - u64::from(index == 12));
+            }
+        }
+        assert_eq!(machine.time, cycles);
+        if index == 12 {
+            assert_eq!(machine.cpu.gpr[3], 42);
+        } else {
+            assert_eq!(machine.ram(0x80010, 4).unwrap(), &[0x45, 0x67, 0x89, 0xab]);
+            assert_eq!(machine.ram(0x10, 4).unwrap(), &[0; 4]);
+            assert_eq!(machine.cpu.gpr[7], 0x4567_89ab);
+            assert_eq!(machine.cpu.msr, if index == 10 { MSR_DR } else { 0 });
+        }
+    }
+}
+
+fn fault_machine(code: &[u8], pc: u32, msr: u32, r4: u32, index: usize) -> Machine {
+    let mut machine = exception_machine(code, pc, msr, r4);
+    if index == 13 {
+        machine.cpu.fpscr = 0x80; // invalid-operation enable
+        machine.cpu.fpr[2][0] = 0x7ff0_0000_0000_1234; // signaling NaN
+        machine.cpu.fpr[3][0] = 1f64.to_bits();
+    }
+    machine
+}
+
+fn indirect_entry_and_unseen_return(code: &[u8], pc: u32) {
+    let trace = Trace::default();
+    let mut machine = Machine::new(Config::new(Profile::GameCube), TraceBus(trace));
+    machine.install(&TRANSLATED).unwrap();
+    machine.write_physical(START, code).unwrap();
+    machine.cpu.pc = pc;
+    machine.cpu.ctr = pc + exception_programs::FUNCTION_OFFSET + 4;
+    machine.cpu.lr = pc + 8;
+    machine.cpu.gpr[3] = 41;
+    machine.cpu.gpr[29] = BUS;
+    assert_eq!(machine.run(8), Stop::Halted(42));
+    assert_eq!((machine.translated, machine.fallback), (3, 1));
+}
+
+fn undiscovered_lines(code: &[u8], pc: u32) {
+    use exception_programs::{
+        UNDISCOVERED_BOUND_RESULT, UNDISCOVERED_ENTRY_SLOT, UNDISCOVERED_NEXT_LINE_SLOT,
+        UNDISCOVERED_REPLACEMENT, UNDISCOVERED_RESULT, UNDISCOVERED_SAME_LINE_SLOT,
+        UNDISCOVERED_START_SLOT,
+    };
+    // The discovered entry shares the second line with the rewritten word.
+    assert_eq!(UNDISCOVERED_ENTRY_SLOT / 8, UNDISCOVERED_NEXT_LINE_SLOT / 8);
+    let mut fetched = Vec::new();
+    let mut bound = Vec::new();
+    // (installed, forced fallback, one instruction per run)
+    for (installed, forced, step) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (true, false, true),
+    ] {
+        let trace = Trace::default();
+        let mut machine = Machine::new(Config::new(Profile::GameCube), TraceBus(trace));
+        if installed {
+            machine.install(&TRANSLATED).unwrap();
+        }
+        machine.force_fallback(forced);
+        machine.write_physical(START, code).unwrap();
+        // This case is in the second text section, after the cross-section callee.
+        let sections: Vec<_> = TRANSLATED
+            .regions
+            .iter()
+            .filter(|region| region.module == 0)
+            .collect();
+        let base = sections[0].address.unwrap();
+        for section in &sections[1..] {
+            let address = START + (section.address.unwrap() - base);
+            machine.write_physical(address, section.original).unwrap();
+        }
+        machine.cpu.pc = pc;
+        machine.cpu.ctr = pc + UNDISCOVERED_START_SLOT * 4;
+        machine.cpu.gpr[3] = 41;
+        machine.cpu.gpr[6] = UNDISCOVERED_REPLACEMENT;
+        machine.cpu.gpr[7] = pc + UNDISCOVERED_SAME_LINE_SLOT * 4;
+        machine.cpu.gpr[8] = pc + UNDISCOVERED_NEXT_LINE_SLOT * 4;
+        machine.cpu.gpr[29] = BUS;
+        let stop = if step {
+            loop {
+                match machine.run(1) {
+                    Stop::Budget => {}
+                    stop => break stop,
+                }
+            }
+        } else {
+            machine.run(100)
+        };
+        let translated = installed && !forced;
+        let expected = if translated {
+            UNDISCOVERED_BOUND_RESULT
+        } else {
+            UNDISCOVERED_RESULT
+        };
+        assert_eq!(stop, Stop::Halted(expected), "{installed} {forced} {step}");
+        if translated {
+            // The eleven undiscovered instructions fall back; the entry and halt do not.
+            assert!(machine.fallback >= 11, "{step}");
+            assert_eq!(machine.translated + machine.fallback, 14, "{step}");
+        }
+        let state = (
+            machine.cpu.clone(),
+            machine.time,
+            machine.ram(0, 0x0180_0000).unwrap().to_vec(),
+        );
+        if translated { &mut bound } else { &mut fetched }.push(state);
+    }
+    for results in [fetched, bound] {
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+struct ContextBus;
+impl Bus for ContextBus {
+    fn read(&mut self, _: u32, _: u8) -> BusRead {
+        BusRead::Unclaimed
+    }
+
+    fn write(&mut self, address: u32, width: u8, value: u32) -> BusWrite {
+        match (address - BUS, width) {
+            (0x20, 4) => BusWrite::Halt(value),
+            (0x24, 4) => BusWrite::Interrupt(value != 0),
+            _ => BusWrite::Unclaimed,
+        }
+    }
+}
+
+fn context_switches(code: &'static [u8], pc: u32, interrupt: bool) {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            for generated in [false, true] {
+                let mut machine = Machine::new(Config::new(Profile::GameCube), ContextBus);
+                if generated {
+                    machine.install(&TRANSLATED).unwrap();
+                }
+                machine.write_physical(START, code).unwrap();
+                machine.cpu.pc = pc;
+                machine.cpu.msr = if interrupt { ppc::MSR_EE } else { 0 };
+                machine.cpu.gpr[1] = 0x2000;
+                machine.cpu.gpr[3] = 1_000_001;
+                machine.cpu.gpr[4] = BUS;
+                machine.cpu.gpr[6] = 1;
+                machine.cpu.gpr[7] = 0x2400;
+                machine.cpu.gpr[8] = 0x2410;
+                for (context, stack) in [(0x2400, 0x2000u32), (0x2410, 0x3000)] {
+                    let saved: Vec<u8> = [stack, 0, pc, machine.cpu.msr]
+                        .into_iter()
+                        .flat_map(u32::to_be_bytes)
+                        .collect();
+                    machine.write_physical(context, &saved).unwrap();
+                }
+                // The real-mode vector branches to the handler embedded in DOL text.
+                let handler = pc + exception_programs::INTERRUPT_HANDLER_OFFSET;
+                machine
+                    .write_physical(0x500, &(0x4800_0002 | handler).to_be_bytes())
+                    .unwrap();
+                assert_eq!(machine.run(27_000_000), Stop::Halted(0));
+                assert_eq!((machine.cpu.gpr[1], machine.cpu.gpr[15]), (0x2000, 500_000));
+                for context in [0x2400, 0x2410] {
+                    assert_eq!(
+                        machine.ram(context + 4, 4).unwrap(),
+                        &500_000u32.to_be_bytes()
+                    );
+                    assert_eq!(
+                        machine.ram(context + 8, 4).unwrap(),
+                        &(pc + 20).to_be_bytes()
+                    );
+                }
+                if generated {
+                    assert!(machine.translated > 1_000_000);
+                    assert_eq!(machine.fallback, if interrupt { 1_000_000 } else { 0 });
+                } else {
+                    assert_eq!(machine.translated, 0);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn directed_pair(pc: u32) -> [(Machine, Trace); 2] {
+    [false, true].map(|generated| {
+        let trace = Trace::default();
+        let mut machine = Machine::new(Config::new(Profile::GameCube), TraceBus(trace.clone()));
+        if generated {
+            machine.install(&TRANSLATED).unwrap();
+        }
+        for region in TRANSLATED
+            .regions
+            .iter()
+            .filter(|region| region.module == 0)
+        {
+            let physical = region.address.unwrap() & 0x7fff_ffff;
+            machine.write_physical(physical, region.original).unwrap();
+        }
+        machine.cpu.pc = pc;
+        machine.cpu.gpr[4] = BUS;
+        (machine, trace)
+    })
+}
+
+fn assert_directed_equivalence(
+    [(fallback, fallback_io), (emitted, emitted_io)]: &mut [(Machine, Trace); 2],
+) {
+    assert_eq!(emitted.cpu, fallback.cpu);
+    assert_eq!(emitted.time, fallback.time);
+    assert_eq!(emitted.last_exception, fallback.last_exception);
+    assert_eq!(
+        emitted.read_spr(268).unwrap(),
+        fallback.read_spr(268).unwrap()
+    );
+    assert_eq!(emitted.ram(0, 0x0180_0000), fallback.ram(0, 0x0180_0000));
+    assert_eq!(*emitted_io.borrow(), *fallback_io.borrow());
+    assert_eq!(fallback.translated, 0);
+    assert_eq!(fallback.fallback, fallback.time);
+}
+
+fn ram_poll(pc: u32) {
+    use alchemii_runtime::Event;
+
+    for observe in [false, true] {
+        let mut pair = directed_pair(pc);
+        for (machine, _) in &mut pair {
+            machine.map_boot_memory();
+            machine.cpu.msr = ppc::MSR_DR | ppc::MSR_EE;
+            machine.cpu.gpr[4] = 0x8000_0000 | SCRATCH;
+            machine.cpu.gpr[8] = SCRATCH;
+            machine.cpu.gpr[9] = 42;
+            machine.cpu.spr[22] = 0x7fff_ffff;
+            let handler: Vec<_> = [0x9128_0004u32, RFI] // stw r9,4(r8); rfi
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            machine.write_physical(0x500, &handler).unwrap();
+            machine.schedule(101, Event::External(true));
+            machine.schedule(105, Event::External(false));
+            if observe {
+                machine.measure_fallback(true, false, false);
+            }
+
+            assert_eq!(machine.run(111), Stop::Budget);
+            assert_eq!(machine.last_exception.unwrap().srr0, pc);
+            assert_eq!(machine.cpu.gpr[5..=7], [0, 42, 1]);
+        }
+        assert_directed_equivalence(&mut pair);
+        assert_eq!(pair[1].0.idle_skipped(), if observe { 0 } else { 96 });
+    }
+}
+
+fn deep_compiled_recursion(pc: u32) {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            for depth in [64, 65, 82, 100_001] {
+                let mut pair = directed_pair(pc);
+                let result = 3 * (depth - 1);
+                // Each non-base frame executes 11 instructions, the base frame
+                // executes 3, and the caller executes a branch and the halt.
+                let cycles = 11 * u64::from(depth - 1) + 5;
+                for (machine, _) in &mut pair {
+                    machine.cpu.gpr[1] = SCRATCH;
+                    machine.cpu.gpr[3] = depth;
+                    assert_eq!(
+                        machine.run(cycles + 1),
+                        Stop::Halted(result),
+                        "depth {depth}"
+                    );
+                    assert_eq!(machine.time, cycles, "depth {depth}");
+                    assert_eq!(machine.cpu.gpr[1], SCRATCH);
+                    assert_eq!(machine.cpu.gpr[3], 0);
+                    assert_eq!(machine.cpu.gpr[14], result);
+                    assert_eq!(machine.cpu.lr, pc + 4);
+                    assert!(machine.last_exception.is_none());
+                }
+                assert_directed_equivalence(&mut pair);
+                assert_eq!(
+                    (pair[1].0.translated, pair[1].0.fallback),
+                    (cycles, 0),
+                    "depth {depth}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn resumable_region_dsi(pc: u32) {
+    use exception_programs::{REGION_DSI_FAULT, region_dsi_handler};
+
+    let vector = 0x300;
+    let bad_base = 0x4000_0000;
+    let saved_r6 = 0xfeed_face;
+    let word = 0x4567_89abu32.to_be_bytes();
+    let handler: Vec<_> = region_dsi_handler()
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let record = ExceptionRecord {
+        kind: ppc::Fault::Storage {
+            address: bad_base + 4,
+            cause: 0x4000_0000,
+            instruction: false,
+        },
+        time: 4,
+        srr0: pc + REGION_DSI_FAULT,
+        srr1: ppc::MSR_DR,
+    };
+
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.map_boot_memory();
+        machine.cpu.msr = ppc::MSR_DR;
+        machine.cpu.gpr[4] = BUS | 0xc000_0000;
+        machine.cpu.gpr[5] = bad_base;
+        machine.cpu.gpr[6] = saved_r6;
+        machine.cpu.gpr[8] = SCRATCH | 0x8000_0000;
+        machine.write_physical(vector, &handler).unwrap();
+        machine.write_physical(SCRATCH + 4, &word).unwrap();
+
+        // Run through the fault and retry with room for the entire fast region.
+        assert_eq!(machine.run(32), Stop::Halted(42));
+        assert_eq!(machine.time, 12);
+        assert_eq!(machine.last_exception, Some(record));
+        assert_eq!(machine.cpu.spr[18], 0x4000_0000);
+        assert_eq!(machine.cpu.spr[19], bad_base + 4);
+        assert_eq!(machine.cpu.msr, ppc::MSR_DR);
+        assert_eq!(machine.cpu.gpr[5], machine.cpu.gpr[8] + 4);
+        assert_eq!(machine.cpu.gpr[6], u32::from_be_bytes(word));
+        assert_eq!(machine.cpu.gpr[9], bad_base);
+        assert_eq!(machine.cpu.gpr[10], saved_r6);
+        assert_eq!(machine.ram(SCRATCH + 8, 4).unwrap(), &word);
+    }
+    assert_directed_equivalence(&mut pair);
+    assert_eq!((pair[1].0.translated, pair[1].0.fallback), (8, 4));
+}
+
+fn return_mismatches(pc: u32) {
+    use exception_programs::{RETURN_DISCOVERED_OFFSET, RETURN_UNDISCOVERED_OFFSET};
+
+    for (offset, result, fallback) in [
+        (RETURN_DISCOVERED_OFFSET, 41, 0),
+        (RETURN_UNDISCOVERED_OFFSET, 42, 2),
+    ] {
+        let mut pair = directed_pair(pc);
+        for (machine, _) in &mut pair {
+            machine.cpu.gpr[7] = pc + offset;
+            assert_eq!(machine.run(16), Stop::Halted(result));
+            assert_eq!(machine.time, 6);
+            assert_eq!(machine.cpu.lr, pc + offset);
+            assert_eq!(machine.cpu.pc, pc + offset + 8);
+            assert!(machine.last_exception.is_none());
+        }
+        assert_directed_equivalence(&mut pair);
+        assert_eq!(
+            (pair[1].0.translated, pair[1].0.fallback),
+            (6 - fallback, fallback)
+        );
+    }
+}
+
+fn call_target_invalidation(pc: u32, cross_section: bool) {
+    use exception_programs::{ICACHE_REPLACEMENT, ICACHE_TARGET_SLOT};
+
+    let target = pc + ICACHE_TARGET_SLOT as u32 * 4;
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.cpu.gpr[6] = ICACHE_REPLACEMENT;
+        machine.cpu.gpr[7] = target;
+        assert_eq!(machine.run(32), Stop::Halted(13));
+        assert_eq!(machine.time, 14);
+        assert_eq!((machine.cpu.gpr[5], machine.cpu.gpr[8]), (9, 9));
+        assert_eq!(
+            machine.ram(target, 4).unwrap(),
+            &ICACHE_REPLACEMENT.to_be_bytes()
+        );
+        assert!(machine.last_exception.is_none());
+    }
+    assert_directed_equivalence(&mut pair);
+    let emitted = &pair[1].0;
+    // Same-section invalidation unbinds the caller's remaining instructions too.
+    let invalidated = if cross_section { 2 } else { 4 };
+    assert_eq!(
+        emitted.fallback_counts().invalidated,
+        invalidated,
+        "cross={cross_section} translated={} fallback={} counts={:?}",
+        emitted.translated,
+        emitted.fallback,
+        emitted.fallback_counts()
+    );
+    assert_eq!(
+        (emitted.translated, emitted.fallback),
+        (14 - invalidated, invalidated)
+    );
+}
+
+
+fn word_pair(pc: u32) {
+    const END: u32 = 0x0180_0000;
+    const LINE: u32 = 0x40000;
+    const WORDS: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+    for (alias, physical) in [
+        (0x8000_0000, SCRATCH),
+        (0xc000_0000, SCRATCH),
+        (0x8000_0000, SCRATCH + 1),
+        (0x8000_0000, LINE - 4),
+        (0x8000_0000, END - 8),
+    ] {
+        let mut pair = directed_pair(pc);
+        for (machine, _) in &mut pair {
+            machine.map_boot_memory();
+            machine.cpu.msr = ppc::MSR_DR;
+            machine.cpu.gpr[4] = alias | physical;
+            machine.write_physical(physical, &WORDS).unwrap();
+            assert_eq!(machine.run(16), Stop::Budget);
+            assert_eq!(machine.cpu.gpr[5..=6], [0x1234_5678, 0x9abc_def0]);
+        }
+        assert_directed_equivalence(&mut pair);
+        assert_eq!(pair[1].0.translated, 16);
+    }
+
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.map_boot_memory();
+        machine.cpu.msr = ppc::MSR_DR | ppc::MSR_ME;
+        machine.cpu.gpr[4] = 0x8000_0000 | (END - 4);
+        machine.cpu.gpr[6] = 17;
+        machine.write_physical(END - 4, &WORDS[..4]).unwrap();
+        machine.write_physical(0x200, &0x4800_0000u32.to_be_bytes()).unwrap();
+        assert_eq!(machine.run(16), Stop::Budget);
+        let fault = machine.last_exception.unwrap();
+        assert_eq!(fault.kind, ppc::Fault::MachineCheck(0));
+        assert_eq!((fault.time, fault.srr0), (2, pc + 4));
+        assert_eq!(machine.cpu.gpr[5..=6], [0x1234_5678, 17]);
+    }
+    assert_directed_equivalence(&mut pair);
+
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.map_boot_memory();
+        machine.cpu.msr = ppc::MSR_DR;
+        machine.cpu.gpr[4] = 0x8000_0000 | SCRATCH;
+        machine.cpu.gpr[6] = 17;
+        machine.write_physical(SCRATCH, &WORDS).unwrap();
+        assert_eq!(machine.run_to_pc(16, pc + 4), Stop::Budget);
+        assert_eq!((machine.time, machine.cpu.pc), (1, pc + 4));
+        assert_eq!(machine.cpu.gpr[5..=6], [0x1234_5678, 17]);
+        machine.write_physical(SCRATCH + 4, &42u32.to_be_bytes()).unwrap();
+        assert_eq!(machine.run(15), Stop::Budget);
+        assert_eq!(machine.cpu.gpr[6], 42);
+    }
+    assert_directed_equivalence(&mut pair);
+
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.write_physical(LINE - 4, &WORDS).unwrap();
+        let copy = pending_copy_fixture(machine, LINE, 1);
+        machine.map_boot_memory();
+        machine.cpu.msr = ppc::MSR_DR;
+        machine.cpu.gpr[4] = 0x8000_0000 | (LINE - 4);
+        assert_eq!(machine.run(16), Stop::Budget);
+        assert_eq!(*copy.borrow(), (true, 1));
+        assert_eq!(machine.cpu.gpr[5], 0x1234_5678);
+        assert_ne!(machine.cpu.gpr[6], 0x9abc_def0);
+    }
+    assert_directed_equivalence(&mut pair);
+}
+
+fn word_pair_aliases(pc: u32, index: usize) {
+    let mut pair = directed_pair(pc);
+    for (machine, _) in &mut pair {
+        machine.map_boot_memory();
+        machine.cpu.msr = ppc::MSR_DR;
+        machine.cpu.gpr[4] = (0x8000_0000 | SCRATCH) + 4;
+        let replacement = (0x8000_0000 | SCRATCH) + 16;
+        for (offset, data) in [(0, 7), (4, replacement), (8, 8), (20, 42)] {
+            machine.write_physical(SCRATCH + offset, &data.to_be_bytes()).unwrap();
+        }
+        assert_eq!(machine.run(16), Stop::Budget);
+        if index == exception_programs::WORD_PAIR_BASE_ALIAS_CASE {
+            assert_eq!(machine.cpu.gpr[4], replacement);
+            assert_eq!(machine.cpu.gpr[6], 42);
+        } else {
+            assert_eq!(machine.cpu.gpr[5], 7);
+        }
+    }
+    assert_directed_equivalence(&mut pair);
+    assert_eq!(pair[1].0.translated, 16);
+}
+
+fn pending_copy_fixture(
+    machine: &mut Machine,
+    line: u32,
+    ready_at: u32,
+) -> Rc<RefCell<(bool, u32)>> {
+    use alchemii_runtime::{
+        HardwareConfig, Host, RenderMode,
+        hw::{CP, FIFO, PI},
+        rendering::{Command, CopyPixels, Range, Sink},
+    };
+    use ppc::{Access, Store};
+
+    struct Silent;
+    impl Host for Silent {}
+
+    struct TrackCopy {
+        line: u32,
+        ready_at: u32,
+        record: Rc<RefCell<(bool, u32)>>,
+    }
+    impl Sink for TrackCopy {
+        fn submit(&mut self, command: Command) {
+            if let Command::Copy(copy) = command {
+                assert_eq!(copy.range.unwrap().address, self.line);
+                self.record.borrow_mut().0 = true;
+            }
+        }
+
+        fn read_copy(&mut self, _: Range) -> Option<CopyPixels> {
+            let mut record = self.record.borrow_mut();
+            record.1 += 1;
+            (record.1 >= self.ready_at).then(|| CopyPixels {
+                size: [8, 4],
+                rgba: vec![71; 8 * 4 * 4],
+            })
+        }
+    }
+
+    let store = |machine: &mut Machine, address, width, value| {
+        machine
+            .store(Store {
+                access: Access { address, width },
+                value,
+            })
+            .unwrap();
+    };
+    let submitted = Rc::new(RefCell::new((false, 0)));
+    machine.attach_gamecube(HardwareConfig::default(), Vec::new(), None, Silent);
+    machine.set_render_sink(
+        RenderMode::External,
+        TrackCopy {
+            line,
+            ready_at,
+            record: Rc::clone(&submitted),
+        },
+    );
+    for (offset, value) in [(12, 0x8000), (16, 0x8fe0), (20, 0x8000)] {
+        store(machine, PI + offset, 4, value);
+    }
+    for (offset, value) in [
+        (0x20, 0x8000u32),
+        (0x24, 0x8fe0),
+        (0x34, 0x8000),
+        (0x38, 0x8000),
+    ] {
+        store(machine, CP + offset, 4, u64::from(value.rotate_left(16)));
+    }
+    store(machine, CP + 2, 2, 0x11);
+    let mut commands = [0; 32];
+    for (bytes, (reg, value)) in commands.chunks_exact_mut(5).zip([
+        (0x4a, 7 | (3 << 10)),
+        (0x4b, line >> 5),
+        (0x4d, 1),
+        (0x52, 0x10),
+    ]) {
+        bytes[0] = 0x61;
+        bytes[1..].copy_from_slice(&((reg << 24) | value).to_be_bytes());
+    }
+    for word in commands.chunks_exact(4) {
+        store(
+            machine,
+            FIFO,
+            4,
+            u32::from_be_bytes(word.try_into().unwrap()).into(),
+        );
+    }
+    assert!(submitted.borrow().0);
+    submitted
+}
+
+fn cache_maintenance(pc: u32) {
+    use ppc::{Access, Fault, Store};
+
+    const LINE: u32 = 0x3ffe0;
+    const MMIO: u32 = 0xcc00_0000;
+    const LOCKED_LAST_WORD: u32 = 0xe000_3ffc;
+
+    for pending in [false, true] {
+        let mut pair = directed_pair(pc);
+        for (machine, io) in &mut pair {
+            machine.write_physical(LINE - 1, &[0x5a; 66]).unwrap();
+            let submitted = pending.then(|| pending_copy_fixture(machine, LINE, 2));
+            machine.map_boot_memory();
+            machine.write_spr(540, 0xcc00_0002).unwrap();
+            machine.write_spr(541, BUS | 0x2a).unwrap();
+            machine.write_spr(920, ppc::HID2_LCE).unwrap();
+            machine.cpu.msr = ppc::MSR_DR;
+            machine.cpu.gpr[4] = MMIO;
+            machine.cpu.gpr[6] = 0x8000_0000 | (LINE + 31);
+            machine.cpu.gpr[7] = LOCKED_LAST_WORD + 3;
+            machine.cpu.ctr = 2;
+            machine
+                .store(Store {
+                    access: Access { address: LOCKED_LAST_WORD, width: 4 },
+                    value: 42,
+                })
+                .unwrap();
+            io.borrow_mut().clear();
+
+            assert_eq!(machine.run(64), Stop::Budget);
+            assert!(machine.last_exception.is_none());
+            assert!(io.borrow().is_empty(), "cache probes must not access MMIO");
+            assert_eq!(machine.cpu.ctr, 0);
+            if let Some(submitted) = submitted {
+                assert_eq!(submitted.borrow().1, 2);
+            }
+            assert_eq!(machine.cpu.gpr[9], 0x5a5a_5a5a);
+            assert_eq!(machine.cpu.gpr[10], 0);
+            assert_eq!(machine.ram(LINE - 1, 1).unwrap(), [0x5a]);
+            assert_eq!(machine.ram(LINE, 64).unwrap(), [0; 64]);
+            assert_eq!(machine.ram(LINE + 64, 1).unwrap(), [0x5a]);
+            assert_eq!(
+                machine
+                    .load(Access {
+                        address: LOCKED_LAST_WORD,
+                        width: 4
+                    })
+                    .unwrap(),
+                0
+            );
+        }
+        assert_directed_equivalence(&mut pair);
+        assert!(pair[1].0.translated >= 20);
+    }
+
+    let mut pair = directed_pair(pc);
+    for (machine, io) in &mut pair {
+        machine.map_boot_memory();
+        machine.write_spr(540, 0xcc00_0002).unwrap();
+        machine.write_spr(541, BUS | 0x2a).unwrap();
+        machine.cpu.msr = ppc::MSR_DR;
+        machine.cpu.gpr[6] = MMIO + 31;
+        machine.cpu.ctr = 1;
+        assert_eq!(machine.run(5), Stop::Budget);
+        assert_eq!(
+            machine.last_exception.as_ref().unwrap().kind,
+            Fault::Alignment(MMIO + 31)
+        );
+        assert_eq!(*io.borrow(), [(false, BUS + 28, 4, 0xa1b2c3d4)]);
+    }
+    assert_directed_equivalence(&mut pair);
+}

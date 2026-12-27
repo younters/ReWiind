@@ -1,0 +1,118 @@
+// Wii Remote and Nunchuk acceleration computed on the page (spec 06 section 7.2): gravity after
+// tilt, shake, and a swing from the mouse or the right stick. Values are in g in the Remote's
+// frame: x toward its left, y toward the player, z up out of the buttons.
+
+// Desktop strengths (spec 03f section 5).
+const SHAKE_G = 3;
+const SHAKE_HZ = 6;
+const TILT_MAX = Math.PI / 4;
+const TILT_SECONDS = 0.15;
+
+const G0 = 9.80665;
+const OMEGA = 25;
+const ARM_METRES = 0.6;
+const STEP_MS = 1;
+const GAP_MS = 100;
+const STICK_METRES = 0.3;
+const STICK_CENTRE = 0.2;
+
+export const REMOTE_RANGE = 3;
+export const NUNCHUK_RANGE = 2;
+export const REST = [0, 0, 1];
+
+const clamp = (value, range) => Math.max(-range, Math.min(range, value));
+
+// A critically damped follower of a target in metres (x right, y up), stepped every 1 ms.
+export class Follower {
+    constructor(now) {
+        this.reset(now);
+    }
+
+    reset(now) {
+        this.time = now;
+        this.target = [0, 0];
+        this.position = [0, 0];
+        this.velocity = [0, 0];
+        this.acceleration = [0, 0];
+    }
+
+    // Takes the target sampled at this write and steps up to `now` toward it.
+    advance(now, target) {
+        this.target = target;
+        if (now - this.time > GAP_MS) {
+            this.position = [...this.target];
+            this.velocity = [0, 0];
+            this.acceleration = [0, 0];
+            this.time = now;
+        }
+        for (; this.time + STEP_MS <= now; this.time += STEP_MS) {
+            for (let axis = 0; axis < 2; axis++) {
+                const a = OMEGA * OMEGA * (this.target[axis] - this.position[axis]) - 2 * OMEGA * this.velocity[axis];
+                this.acceleration[axis] = a;
+                this.velocity[axis] += a * STEP_MS / 1000;
+                this.position[axis] += this.velocity[axis] * STEP_MS / 1000;
+            }
+        }
+    }
+
+    // The swing's added acceleration in g.
+    added() {
+        const [ax, ay] = this.acceleration;
+        const [ux, uy] = this.velocity;
+        return [-ax / G0, (ux * ux + uy * uy) / (ARM_METRES * G0), ay / G0];
+    }
+}
+
+const add = (a, b) => a.map((value, axis) => value + b[axis]);
+
+// One Remote's motion state: tilt and shake (desktop behaviour) and the swing followers.
+export class RemoteMotion {
+    tilt = 0;
+    shakeSeconds = 0;
+    remoteSwing;
+    nunchukSwing;
+    stickSwing;
+
+    constructor(now = 0) {
+        this.time = now;
+    }
+
+    // Input for one write: shake and tilt keys, swing targets in metres while the swing keys are
+    // held (undefined otherwise), and the right stick when it may swing.
+    update(now, { shake, tiltLeft, tiltRight, remoteTarget, nunchukTarget, stick }) {
+        const dt = Math.max(0, (now - this.time) / 1000);
+        this.time = now;
+
+        const goal = tiltLeft === tiltRight ? 0 : tiltLeft ? TILT_MAX : -TILT_MAX;
+        const step = TILT_MAX / TILT_SECONDS * dt;
+        this.tilt = Math.abs(goal - this.tilt) <= step ? goal : this.tilt + Math.sign(goal - this.tilt) * step;
+        const [sin, cos] = [Math.sin(this.tilt), Math.cos(this.tilt)];
+        let remote = [0, sin, cos];
+        if (shake) {
+            this.shakeSeconds += dt;
+            remote[0] += SHAKE_G * Math.sin(2 * Math.PI * SHAKE_HZ * this.shakeSeconds);
+        } else {
+            this.shakeSeconds = 0;
+        }
+
+        this.remoteSwing = follow(this.remoteSwing, now, remoteTarget);
+        this.nunchukSwing = follow(this.nunchukSwing, now, nunchukTarget);
+        const stickTarget = !remoteTarget && stick && Math.hypot(...stick) >= STICK_CENTRE
+            ? stick.map(value => value * STICK_METRES) : stick && !remoteTarget ? [0, 0] : undefined;
+        this.stickSwing = follow(this.stickSwing, now, stickTarget);
+        for (const swing of [this.remoteSwing, this.stickSwing]) if (swing) remote = add(remote, swing.added());
+        const nunchuk = this.nunchukSwing ? add(REST, this.nunchukSwing.added()) : REST;
+        return {
+            remote: remote.map(value => clamp(value, REMOTE_RANGE)),
+            nunchuk: nunchuk.map(value => clamp(value, NUNCHUK_RANGE)),
+        };
+    }
+}
+
+// A follower exists while its target does; it starts at rest when the target appears.
+function follow(follower, now, target) {
+    if (!target) return undefined;
+    follower ??= new Follower(now);
+    follower.advance(now, target);
+    return follower;
+}
