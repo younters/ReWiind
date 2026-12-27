@@ -3,9 +3,11 @@
 Alchemii runs GameCube and Wii games on your computer. It translates PowerPC code from a disc image into native code for the desktop or WebAssembly for a browser. The original image stays on your drive and supplies the game data as you play.
 
 - Use the native homescreen or upload your Wii dump
-- Use a gamepad, a keyboard and mouse, or a Wii Remote.
+- Use a gamepad, a keyboard and mouse, DSU app, or a Wii Remote. MotionPlus supported. 
 - Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
 - Adjust the resolution, aspect ratio and filtering for each game.
+- RPi used as a performance target for native arm code
+- First class support for both native and the web browser. Games compile to LLVM IR, native ARM assembly, or native WebASM. 
 
 [<img src="docs/images/library.png" alt="Alchemii library with fictional game titles" width="49%">](docs/images/library.png)
 [<img src="docs/images/display.png" alt="Display settings for a test game in dark mode" width="49%">](docs/images/display.png)
