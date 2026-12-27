@@ -1,0 +1,325 @@
+/// Application heap ownership, records and allocation rules. Header bytes are observations:
+/// they never create a heap or redirect a list into unrelated storage.
+namespace cafe.runtime
+
+const LIMIT: u64 = 65536
+
+@derive(Copy, Eq)
+enum Kind { Exp, Frame }
+
+fn Kind.tag(k: Kind) -> u32 { match k { .Frame => 0x4652_4d48, .Exp => 0x4558_5048 } }
+fn Kind.header(k: Kind) -> u32 { match k { .Frame => 0x4c, .Exp => 0x54 } }
+
+/// The last request a heap call could not meet. It keeps no heap address and no guest bytes.
+struct Refusal { cycle: u64, kind: Kind, size: u32, alignment: i32, reason: str, live: u64, free: u32, largest: u32 }
+
+struct Heap {
+    base: u32
+    end: u32
+    kind: Kind
+    flags: u32
+    initial: bool
+    /// By payload address.
+    live: Sorted<Live> = Sorted<Live> {}
+    /// What a frame heap has left.
+    low: u32 = 0
+    high: u32 = 0
+    blocks: Blocks = Blocks {}
+}
+
+struct Heaps {
+    /// In address order. Extents are nested or disjoint.
+    all: Vec<Heap> = []
+    /// A retired handle stays an invalid identity until a new heap starts there.
+    retired: Set<u32> = Set.new()
+    initial: [u32; 3] = [0; 3]
+    active: [u32; 3] = [0; 3]
+}
+
+fn identity(argument: u64) -> cafe.Failure { .Fault { detail: cafe.detail("service_argument").with("argument", cafe.number(argument)) } }
+
+fn Heap.new(mut m: cafe.Memory, kind: Kind, base: u32, end: u32, flags: u32, initial: bool) -> Heap {
+    let data = base + kind.header()
+    let h = Heap { base, end, kind, flags: flags & 7, initial }
+    let _ = m.fill(base, data - base, 0)
+    let _ = m.set_word(base, kind.tag())
+    let _ = m.set_word(base + 0x18, data)
+    let _ = m.set_word(base + 0x1c, end)
+    let _ = m.set_word(base + 0x30, h.flags)
+    if h.flags & 2 != 0 { let _ = m.fill(data, end - data, 0xf3) }
+    if kind == .Frame {
+        let _ = m.set_word(base + 0x40, data)
+        let _ = m.set_word(base + 0x44, end)
+        h.low = data
+        h.high = end
+    } else { h.blocks.insert(mut m, base, data, end) }
+    h
+}
+
+fn Heap.left(h: Heap) -> u32 { if h.kind == .Frame { h.high - h.low } else { h.blocks.bytes } }
+
+fn Heap.unused_initial(h: Heap) -> bool {
+    let whole = h.end - h.base - h.kind.header()
+    h.initial && h.live.count == 0 && h.left() == (if h.kind == .Frame { whole } else { whole - HEADER })
+}
+
+/// Whether one live allocation supplies the whole span.
+fn Heap.holds(h: Heap, start: u32, end: u64) -> bool {
+    let at = h.live.seek(start)
+    if h.live.within(at) && h.live.key(at) == start { return end <= h.live.value(at).end.to_u64() }
+    if h.live.before(at) is .Some(p) { end <= h.live.value(p).end.to_u64() } else { false }
+}
+
+fn Heap.append_live(h: Heap, mut out: Vec<(u32, u32)>) {
+    let at = h.live.seek(0)
+    while h.live.within(at) {
+        out.push((h.live.key(at), h.live.value(at).end - h.live.key(at)))
+        at = h.live.after(at)
+    }
+}
+
+fn Heap.largest(h: Heap, signed: i32) -> u32 {
+    let align = Alignment.of(signed) ?? return 0
+    if h.live.count >= LIMIT { return 0 }
+    if h.kind == .Frame { align.largest(h.low, h.high) } else { h.blocks.largest(align) }
+}
+
+fn refused(h: Heap, size: u32, signed: i32) -> str {
+    if size == 0 || size > 0xffff_fffc { return "size" }
+    if Alignment.of(signed).is_none() { return "alignment" }
+    if h.live.count >= LIMIT { "limit" } else { "space" }
+}
+
+fn Heap.request(h: Heap, size: u32, signed: i32) -> Option<(u32, Alignment)> {
+    if size == 0 || size > 0xffff_fffc || h.live.count >= LIMIT { return .None }
+    .Some(((size + 3) & ~3, Alignment.of(signed)?))
+}
+
+fn Heap.refusal(h: Heap, cycle: u64, size: u32, alignment: i32) -> Refusal {
+    Refusal { cycle, kind: h.kind, size, alignment, reason: refused(h, std.num.max(size, 4), alignment), live: h.live.count, free: h.left(), largest: h.largest(alignment) }
+}
+
+/// Only application heap calls have a minimum size.
+fn Heap.allocate(mut h: Heap, mut m: cafe.Memory, size: u32, signed: i32) -> u32 { h.allocate_avoiding(mut m, std.num.max(size, 4), signed, []) }
+
+fn Heap.allocate_avoiding(mut h: Heap, mut m: cafe.Memory, size: u32, signed: i32, avoid: [(u32, u32)]) -> u32 {
+    let (rounded, align) = h.request(size, signed) ?? return 0
+    let at: u32 = 0
+    let end: u32 = 0
+    if h.kind == .Frame {
+        at = align.fit(h.low, h.high, rounded) ?? return 0
+        end = at + rounded
+        // Only the payload and one bound change.
+        let bound = h.base + (if align.high { 0x44u32 } else { 0x40u32 })
+        if touched(avoid, bound, 4) || touched(avoid, at, rounded) { return 0 }
+        if align.high { h.high = at } else { h.low = end }
+        let _ = m.set_word(bound, if align.high { at } else { end })
+        h.live.set(at, Live { start: at, end })
+    } else {
+        let (first, last) = h.take(mut m, rounded, align, avoid) ?? return 0
+        at = first
+        end = last
+    }
+    if h.flags & 3 != 0 { let _ = m.fill(at, end - at, if h.flags & 1 != 0 { 0 } else { 0xd3 }) }
+    at
+}
+
+fn Heaps.install(mut hs: Heaps, mut m: cafe.Memory) fails { cafe.Failure } {
+    let arena = m.mem2
+    hs.initial = [MEM1, FOREGROUND, arena]
+    hs.active = hs.initial
+    for (kind, base, end) in [(Kind.Exp, arena, MEM2_END), (Kind.Frame, FOREGROUND, FOREGROUND_END), (Kind.Frame, MEM1, MEM1_END)] {
+        if !m.check(base, end - base, true) { fail .Host { message: "unmapped application arena" } }
+        hs.all.push(Heap.new(mut m, kind, base, end, 5, true))
+    }
+}
+
+/// Index of the first heap at or above an address.
+fn Heaps.seek(hs: Heaps, base: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = hs.all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hs.all[mid].base < base { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Heaps.find(hs: Heaps, handle: u32) -> Option<u64> {
+    let i = hs.seek(handle)
+    if i < hs.all.len() && hs.all[i].base == handle { .Some(i) } else { .None }
+}
+
+/// Whether a heap starts inside the span.
+fn Heaps.nested(hs: Heaps, start: u32, end: u32) -> bool { start < end && hs.seek(start) < hs.seek(end) }
+
+fn Heaps.create(mut s: cafe.System, kind: Kind) -> u32 fails { cafe.Failure } {
+    let end = s.args[0].to_u64() + s.args[1].to_u64()
+    if s.args[0] > 0xffff_fffc || end > 0xffff_ffff { return 0 }
+    let start = (s.args[0] + 3) & ~3
+    let stop = end.to_u32() & ~3
+    let least = kind.header() + 4 + (if kind == .Exp { HEADER } else { 0 })
+    if stop < start || stop - start < least { return 0 }
+    s.span(1, start, stop - start, true)?
+    let replacing: Option<u64> = .None
+    for i in 0..s.runtime.heaps.seek(stop) {
+        let h = s.runtime.heaps.all[i]
+        if h.end <= start || h.holds(start, stop.to_u64()) { continue }
+        if s.phase != .Preinit || !h.unused_initial() || h.base > start || stop > h.end { return 0 }
+        replacing = .Some(i)
+    }
+    if replacing is .Some(i) {
+        let base = s.runtime.heaps.all[i].base
+        let _ = try s.runtime.heaps.all.remove(i)
+        s.put_word(base, 0)
+        for slot in 0..3u64 { if s.runtime.heaps.active[slot] == base { s.runtime.heaps.active[slot] = start } }
+    }
+    s.runtime.heaps.retired.remove(start)
+    let h = Heap.new(mut s.memory, kind, start, stop, s.args[2], false)
+    let at = s.runtime.heaps.seek(start)
+    let _ = try s.runtime.heaps.all.insert(at, move h)
+    start
+}
+
+/// A mapping can vanish under a heap. In address order a retired parent comes before all its
+/// children, even those whose own storage survives. The lost bytes are never read.
+fn Heaps.unmapped(mut hs: Heaps, base: u32, size: u32, mut freed: Vec<(u32, u32)>) {
+    let end = std.num.min(base.to_u64() + size.to_u64(), 0xffff_ffff).to_u32()
+    if size == 0 || !hs.all.any({ h => h.base < end && h.end > base }) { return }
+    let retiring: u32 = 0
+    let old = std.mem.take(mut hs.all)
+    for h in move old {
+        if h.base >= retiring && (h.base >= end || h.end <= base) { hs.all.push(move h); continue }
+        retiring = std.num.max(retiring, h.end)
+        h.append_live(mut freed)
+        hs.retired.insert(h.base)
+        hs.deactivate(h.base)
+    }
+}
+
+fn Heaps.deactivate(mut hs: Heaps, handle: u32) { for i in 0..3u64 { if hs.active[i] == handle { hs.active[i] = 0 } } }
+
+fn Heaps.expandable(hs: Heaps, handle: u32) -> bool { if hs.find(handle) is .Some(i) { hs.all[i].kind == .Exp } else { false } }
+
+fn Heaps.overlaps(hs: Heaps, start: u32, size: u32) -> bool {
+    for i in 0..hs.seek(start + size) { if hs.all[i].end > start { return true } }
+    false
+}
+
+/// Allocations in one heap are disjoint, so the scan down stops at the first that ends below the
+/// span. Nested heaps can supply the same bytes again.
+fn Heaps.backing(hs: Heaps, start: u32, end: u32, mut out: Vec<(u32, u32)>) {
+    for i in 0..hs.seek(end) {
+        let h = hs.all[i]
+        if h.end <= start { continue }
+        let at = h.live.seek(end)
+        while h.live.before(at) is .Some(p) {
+            let stop = h.live.value(p).end
+            if stop <= start { break }
+            out.push((h.live.key(p), stop - h.live.key(p)))
+            at = p
+        }
+    }
+}
+
+fn Heaps.valid_extent(hs: Heaps, at: u32, size: u32) -> bool {
+    let end = at.to_u64() + size.to_u64()
+    // The last byte of the address space can end an ordinary mapping, but never a heap.
+    if end > 0xffff_ffff { return end == 0x1_0000_0000 && hs.all.all({ h => h.end <= at }) }
+    if size == 0 { return false }
+    for i in 0..hs.seek(end.to_u32()) { if hs.all[i].end > at && !hs.all[i].holds(at, end) { return false } }
+    true
+}
+
+/// The expandable heap that supplied an allocation, and its capacity.
+fn Heaps.owner(hs: Heaps, at: u32) -> Option<(u32, u32)> {
+    let i = hs.seek(at)
+    while i > 0 {
+        i -= 1
+        if hs.all[i].kind == .Exp { if hs.all[i].live.get(at) is .Some(l) { return .Some((hs.all[i].base, l.end - at)) } }
+    }
+    .None
+}
+
+fn Heaps.check(hs: Heaps, m: cafe.Memory, handle: u32, kind: Kind, argument: u32) -> u64 fails { cafe.Failure } {
+    if hs.retired.contains(handle) { fail identity(argument.to_u64()) }
+    let i = hs.find(handle)
+    // A frame heap can end before the size of an expandable header. Don't probe beyond it.
+    if i is .Some(n) { if hs.all[n].kind != kind { fail cafe.argument() } }
+    if handle == 0 || handle & 3 != 0 || !m.check(handle, kind.header(), true) { fail cafe.unreadable(argument, handle, kind.header(), true) }
+    i ?? fail cafe.argument()
+}
+
+fn Heaps.base(hs: Heaps, mem1: bool) -> Option<u64> {
+    let i = hs.find(hs.active[if mem1 { 0u64 } else { 2u64 }])?
+    if mem1 || hs.all[i].kind == .Exp { .Some(i) } else { .None }
+}
+
+fn dump(s: cafe.System, handle: u32) fails { cafe.Failure } {
+    if s.runtime.heaps.retired.contains(handle) { fail identity(1) }
+    if handle == 0 { fail cafe.unreadable(1, handle, 0x40, true) }
+    s.aligned(1, handle, 0x40, true)?
+    let i = s.runtime.heaps.find(handle) ?? fail cafe.argument()
+    s.aligned(1, handle, s.runtime.heaps.all[i].kind.header(), true)?
+}
+
+fn reset_frame(mut s: cafe.System, handle: u32, mode: u32) fails { cafe.Failure } {
+    let i = s.runtime.heaps.check(s.memory, handle, .Frame, 1)?
+    if mode > 3 { fail cafe.argument() }
+    if mode == 0 { return }
+    let start = handle + Kind.Frame.header()
+    let h = s.runtime.heaps.all[i]
+    let (end, first, last, debug) = (h.end, h.low, h.high, h.flags & 2 != 0)
+    let low = mode & 1 != 0
+    let high = mode & 2 != 0
+    // Another heap can only sit inside an allocation. Check both sides before releasing either.
+    if low && s.runtime.heaps.nested(start, first) || high && s.runtime.heaps.nested(last, end) { fail cafe.argument() }
+    let live: Vec<(u32, u32)> = []
+    s.runtime.heaps.all[i].append_live(mut live)
+    s.runtime.heaps.all[i].live = Sorted<Live> {}
+    for (at, size) in live {
+        if low && at < first || high && at >= last {
+            if debug { s.fill(at, size, 0xb3) }
+            s.runtime.freed.push((at, size))
+        } else { s.runtime.heaps.all[i].live.set(at, Live { start: at, end: at + size }) }
+    }
+    if low {
+        s.runtime.heaps.all[i].low = start
+        s.put_word(handle + 0x40, start)
+    }
+    if high {
+        s.runtime.heaps.all[i].high = end
+        s.put_word(handle + 0x44, end)
+    }
+}
+
+fn destroy(mut s: cafe.System, handle: u32, kind: Kind) fails { cafe.Failure } {
+    let i = s.runtime.heaps.check(s.memory, handle, kind, 1)?
+    if s.runtime.heaps.nested(handle + 1, s.runtime.heaps.all[i].end) { fail cafe.argument() }
+    let first = s.runtime.freed.len()
+    let debug = s.runtime.heaps.all[i].flags & 2 != 0
+    s.runtime.heaps.all[i].append_live(mut s.runtime.freed)
+    let _ = try s.runtime.heaps.all.remove(i)
+    s.put_word(handle, 0)
+    s.runtime.heaps.deactivate(handle)
+    if debug { for n in first..s.runtime.freed.len() { let (at, size) = s.runtime.freed[n]; s.fill(at, size, 0xb3) } }
+}
+
+/// Size of an allocation that no other heap still uses.
+fn Heaps.releasable(hs: Heaps, handle: u32, at: u32) -> Option<u32> {
+    let i = hs.find(handle)?
+    let l = hs.all[i].live.get(at)?
+    if hs.nested(at, l.end) { .None } else { .Some(l.end - at) }
+}
+
+fn give_back(mut s: cafe.System, handle: u32, at: u32, argument: u32) fails { cafe.Failure } {
+    if at == 0 { return }
+    let size = s.runtime.heaps.releasable(handle, at) ?? fail identity(argument.to_u64())
+    let i = s.runtime.heaps.find(handle) ?? fail cafe.argument()
+    if s.runtime.heaps.all[i].kind == .Frame {
+        // Ownership ends, but neither bound of the frame heap moves.
+        s.runtime.heaps.all[i].live.drop(at)
+        if s.runtime.heaps.all[i].flags & 2 != 0 { s.fill(at, size, 0xb3) }
+    } else { s.runtime.heaps.all[i].give(mut s.memory, at) }
+    s.runtime.freed.push((at, size))
+}
