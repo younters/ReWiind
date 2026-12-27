@@ -1,0 +1,321 @@
+/// The attachments that take part in a draw, the late tests of each sample, and the writes.
+/// Disabled views never cause memory accesses or shrink the area.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+enum Pass { Draw, Clear, ClearDepth, Copy, ExpandColour, ExpandDepth, DepthSample, DepthMinimum, Resolve, ClearRed }
+
+fn pass_kind(word: u32) -> Pass fails { cafe.Failure } {
+    match (word >> 16) & 15 {
+        0 => .Draw
+        1 => .Clear
+        2 => .ClearDepth
+        3 => .Copy
+        4 => .ExpandColour
+        5 => .ExpandDepth
+        6 => .DepthSample
+        7 => .DepthMinimum
+        8 => .Resolve
+        9 => .ClearRed
+        _ => fail cafe.argument()
+    }
+}
+
+@derive(Copy)
+struct Output {
+    target: Target
+    walk: Walk
+    slot: u32
+    export: u32
+    channels: u32
+    mask: Bits
+    overwrite: bool
+    blends: bool
+    blend: Blend
+}
+
+fn Output.new(target: Target, slot: u32, export: u32, channels: u32, blend: Option<Blend>, logic: u32) -> Output {
+    let format = target.image.level.main.format
+    let mask = format.mask(channels)
+    let l = logic & 15
+    // Only these four truth tables ignore the old bit. Even a complete channel mask may leave
+    // padding that has to stay.
+    let overwrite = blend.is_none() && (l == 0 || l == 3 || l == 12 || l == 15) && mask.ones() == format.bits()
+    Output { target, walk: target.image.level.main.walk(target.image.storage.base), slot, export, channels, mask, overwrite, blends: blend.is_some(), blend: blend ?? Blend {} }
+}
+
+struct Targets {
+    outputs: Vec<Output> = []
+    depth: Option<Target> = .None
+    depth_walk: Walk = Walk {}
+    pass: Pass = .Draw
+    clear_depth: f32 = 0.0
+    clear_stencil: u32 = 0
+    tests: Tests = Tests {}
+    alpha: Alpha = Alpha {}
+    logic: u32 = 0
+    shader: bool = false
+    samples: Samples = Samples {}
+    bounds: Bounds = Bounds {}
+}
+
+/// One covered sample.
+@derive(Copy)
+struct Covered { x: u32, y: u32, index: u32, layer: u32, front: bool, z: f32 }
+
+fn blend_control(regs: Registers, i: u32) -> Option<u32> {
+    let control = regs.get(0x28808)
+    if regs.get(0x28d0c) & 0xf0000 == 0 && (control >> 16) & 255 == 0xcc && control & 1u32 << (8 + i) != 0 && regs.get(0x280a0 + 4 * i) & 1 << 22 == 0 {
+        return .Some(regs.get(0x28780 + 4 * i))
+    }
+    .None
+}
+
+/// A constant one in the second export follows the first target's numeric class only when the
+/// blend equation really reads that export.
+fn uses_secondary(regs: Registers) -> bool {
+    if regs.get(0x28808) & 16 != 0 || regs.get(0x287a0) & 1 == 0 || regs.get(0x28238) & regs.get(0x2823c) & 15 == 0 || regs.colour(0).is_none() { return false }
+    match blend_control(regs, 0) { .Some(word) => Blend.new(word, [0.0; 4]).secondary(), .None => false }
+}
+
+fn valid_equation(w: u32) -> bool { w & 31 <= 20 && (w >> 8) & 31 <= 20 && (w >> 5) & 7 <= 4 }
+
+fn blend_equation(regs: Registers, word: u32) -> Blend fails { cafe.Failure } {
+    require(valid_equation(word) && (word & 1 << 29 == 0 || valid_equation(word >> 16)))?
+    let constant: [f32; 4] = [0.0; 4]
+    for i in 0..4u32 {
+        constant[i.to_u64()] = std.f32.from_bits(regs.get(0x28414 + 4 * i))
+        require(constant[i.to_u64()].is_finite())?
+    }
+    Blend.new(word, constant)
+}
+
+fn Targets.join(mut t: Targets, regs: Registers, m: cafe.Memory, target: Target, mut constrained: bool) fails { cafe.Failure } {
+    regs.check_target(m, target)?
+    let plane = target.image.level.main
+    if constrained { require(plane.samples == t.samples.count)? }
+    t.samples.count = plane.samples
+    constrained = true
+    t.bounds = t.bounds.intersect(Bounds { right: plane.width, bottom: plane.height })
+}
+
+fn Targets.open(mut t: Targets, regs: Registers, m: cafe.Memory, has_pixel: bool) fails { cafe.Failure } {
+    t.pass = pass_kind(regs.get(0x28d0c))?
+    t.outputs.clear()
+    let drawn = t.pass == .Draw || t.pass == .Clear
+    t.shader = drawn && has_pixel
+    let control = regs.get(0x28808)
+    let application = if control & 16 == 0 { regs.get(0x28238) } else { 0 }
+    t.logic = if t.pass == .Draw { (control >> 16) & 255 } else { 0xcc }
+    if t.shader {
+        let enabled = regs.get(0x287a0)
+        let masks = regs.get(0x2823c)
+        let count = (regs.get(0x28854) >> 1) & 15
+        let secondary = false
+        for i in 0..8u32 {
+            let channels = (application >> (4 * i)) & 15
+            if channels == 0 || i == 1 && secondary { continue }
+            // Multiwrite supplies a missing export. An enabled one keeps its own mask, even if no
+            // channel survives.
+            let export = i
+            if enabled & 1u32 << i == 0 {
+                if control & 2 == 0 || enabled & 1 == 0 || !regs.has_colour(i) { continue }
+                export = 0
+            }
+            channels &= masks >> (4 * export)
+            if channels == 0 { continue }
+            require(export < count && count <= 8 && t.logic & 15 == t.logic >> 4)?
+            let .Some(target) = regs.colour(i) else { fail cafe.argument() }
+            let blend: Option<Blend> = .None
+            if blend_control(regs, i) is .Some(word) { blend = .Some(blend_equation(regs, word)?) }
+            if i == 0 { secondary = match blend { .Some(b) => b.secondary(), .None => false } }
+            t.outputs.push(Output.new(target, i, export, channels, blend, t.logic))
+        }
+    } else if drawn {
+        for i in 0..8u32 { require((application >> (4 * i)) & 15 == 0 || !regs.has_colour(i))? }
+    } else if t.pass != .ClearDepth && t.pass != .ExpandDepth {
+        let .Some(target) = regs.colour(0) else { fail cafe.argument() }
+        let count = target.image.level.main.samples
+        require(t.pass != .ExpandColour || count > 1)?
+        require(t.pass != .Resolve || count == 1)?
+        t.outputs.push(Output.new(target, 0, 0, application & (if t.pass == .ClearRed { 1 } else { 15 }), .None, t.logic))
+    }
+    let c = regs.get(0x28800)
+    t.tests = Tests { control: c, masks: [regs.get(0x28430), regs.get(0x28434)], hierarchical: [regs.get(0x28d28), regs.get(0x28d2c)] }
+    t.depth = .None
+    if t.pass == .Draw && t.tests.needs_depth() || t.pass == .Clear && c & 5 != 0 {
+        if regs.depth_view()? is .Some(target) {
+            let stencil = target.image.level.main.format.stencil()
+            if if t.pass == .Draw { c & 2 != 0 || stencil } else { c & 4 != 0 || stencil && c & 1 != 0 } { t.depth = .Some(target) }
+        }
+    } else if t.pass == .ClearDepth || t.pass == .ExpandDepth {
+        t.depth = regs.depth_view()?
+        require(t.depth.is_some())?
+    } else if t.pass == .ClearRed { require(regs.depth_view()?.is_some())? }
+    let (from, to) = (regs.get(0x28240), regs.get(0x28244))
+    t.bounds = Bounds { left: from & 0x3fff, top: (from >> 16) & 0x3fff, right: to & 0x3fff, bottom: (to >> 16) & 0x3fff }
+    t.samples = Samples { count: 1u32 << (regs.get(0x28c04) & 3), enabled: regs.get(0x28a4c) & 1 != 0, mask: regs.get(0x28c48) }
+    let constrained = t.samples.enabled
+    for i in 0..t.outputs.len() {
+        let target = t.outputs[i].target
+        t.join(regs, m, target, mut constrained)?
+    }
+    if t.depth is .Some(d) {
+        let target = d
+        t.depth_walk = target.image.level.main.walk(target.image.storage.base)
+        t.join(regs, m, target, mut constrained)?
+    }
+    if t.pass == .Copy || t.pass == .DepthSample || t.pass == .DepthMinimum || t.pass == .Resolve {
+        let .Some(image) = regs.texture(0, 0) else { fail cafe.argument() }
+        if t.pass == .Copy { require(image.samples() == t.samples.count || image.samples() == 1 || t.samples.count == 1)? }
+        else if t.pass != .Resolve { require(image.depth())? }
+    }
+    t.alpha = Alpha {
+        check: regs.get(0x28410), reference: std.f32.from_bits(regs.get(0x28438))
+        coverage: if t.shader && regs.get(0x2880c) & 1 << 12 != 0 { 0 } else { regs.get(0x28d44) }
+    }
+    t.clear_depth = std.f32.from_bits(regs.get(0x2802c))
+    t.clear_stencil = regs.get(0x28028) & 255
+}
+
+fn Targets.check_layer(t: Targets, layer: u32) fails { cafe.Failure } {
+    for i in 0..t.outputs.len() { require(layer < t.outputs[i].target.count)? }
+    if t.depth is .Some(d) { require(layer < d.count)? }
+}
+
+/// The samples that remain after the pixel program and the alpha tests.
+fn Targets.kept(t: Targets, x: u32, y: u32, covered: u32, f: Fragment) -> u32 fails { cafe.Failure } {
+    let mask = covered
+    if t.shader {
+        if f.discard { return 0 }
+        if f.has_mask { mask &= f.sample_mask }
+        if mask != 0 {
+            for i in 0..t.outputs.len() { require(f.exported & 1u32 << t.outputs[i].export != 0)? }
+        }
+    }
+    if t.pass == .Draw && (t.alpha.check & 8 != 0 || t.alpha.coverage & 1 != 0) {
+        let a = if f.exported & 1 != 0 { std.f32.from_bits(f.colours[0][3]) } else { 1.0f32 }
+        mask &= t.alpha.mask(a, x, y, t.samples.count)
+    }
+    mask
+}
+
+fn Targets.test_depth(t: Targets, d: Target, mut m: cafe.Memory, s: Covered, f: Fragment, mut written: u32) -> bool {
+    if t.pass == .ExpandDepth { written |= 256; return true }
+    let format = d.image.level.main.format
+    let at = t.depth_walk.at(s.x, s.y, d.first + s.layer, s.index)
+    let bytes = t.depth_walk.bytes
+    let old = load_bits(m, at, bytes)
+    let (depth, held) = format.depth(old)
+    let stencil = held.to_u32()
+    let pass = true
+    let value = old
+    let flags: u32 = 0
+    if t.pass == .Draw {
+        let candidate = s.z.to_f64()
+        let (quantized, _) = format.depth(format.with_depth(Bits {}, candidate, 0, 1))
+        let exported: Option<u32> = if f.has_stencil { .Some(f.stencil.to_u32()) } else { .None }
+        let v = t.tests.evaluate(s.front, quantized, depth, stencil, exported, format.stencil())
+        flags = (if v.write_depth { 1 } else { 0 }) | (if v.stencil != stencil { 2 } else { 0 })
+        pass = v.pass
+        if flags != 0 { value = format.with_depth(old, candidate, v.stencil.to_u8(), flags) }
+    } else {
+        let mask = (t.tests.masks[0] >> 16) & 255
+        flags = (if t.pass == .ClearDepth || t.tests.control & 4 != 0 { 1 } else { 0 }) | (if t.pass == .Clear && t.tests.control & 1 != 0 { 2 } else { 0 })
+        if flags != 0 { value = format.with_depth(old, t.clear_depth.to_f64(), (stencil & ~mask | t.clear_stencil & mask).to_u8(), flags) }
+    }
+    if flags != 0 {
+        store_bits(mut m, at, bytes, value)
+        written |= 256
+    }
+    pass
+}
+
+/// The colour a fixed operation writes.
+fn Targets.fixed(t: Targets, regs: Registers, m: cafe.Memory, s: Covered) -> [f64; 4] fails { cafe.Failure } {
+    if t.pass == .ClearRed { return [t.clear_depth.to_f64(), 0.0, 0.0, 1.0] }
+    let .Some(source) = regs.texture(0, 0) else { fail cafe.argument() }
+    let size = source.dimensions(0)
+    if s.x >= size[0] || s.y >= size[1] || size[2] == 0 { return [0.0; 4] }
+    let at: [i32; 3] = [s.x.to_i32(), s.y.to_i32(), 0]
+    if t.pass == .DepthSample || t.pass == .DepthMinimum {
+        let value = source.load_depth(m, s.x, s.y, 0)?[0]
+        if t.pass == .DepthMinimum {
+            for i in 1..source.samples() { value = std.f64.min(value, source.load_depth(m, s.x, s.y, i)?[0]) }
+        }
+        return [value, 0.0, 0.0, 1.0]
+    }
+    if t.pass == .Copy {
+        let same = source.samples() == t.samples.count
+        if source.depth() { return source.load_depth(m, s.x, s.y, if same { s.index } else { 0 })? }
+        if same && t.samples.count > 1 { return source.load(m, at, s.index.to_i32())? }
+    }
+    require(t.pass == .Copy || t.pass == .Resolve)?
+    source.resolve(m, at[0], at[1], 0)?
+}
+
+@inline
+fn reals(b: [u32; 4]) -> [f32; 4] { [std.f32.from_bits(b[0]), std.f32.from_bits(b[1]), std.f32.from_bits(b[2]), std.f32.from_bits(b[3])] }
+@inline
+fn widened(v: [f32; 4]) -> [f64; 4] { [v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()] }
+
+/// Test one sample and write it. `written` gets one bit per changed colour slot, and the ninth
+/// for depth.
+fn Targets.store(t: Targets, regs: Registers, mut m: cafe.Memory, s: Covered, f: Fragment, mut written: u32) -> bool fails { cafe.Failure } {
+    if t.depth is .Some(d) { if !t.test_depth(d, mut m, s, f, mut written) { return false } }
+    if t.pass == .ExpandColour { written |= 1; return true }
+    for i in 0..t.outputs.len() { t.write_colour(t.outputs[i], regs, mut m, s, f, mut written)? }
+    true
+}
+
+fn Targets.write_colour(t: Targets, c: Output, regs: Registers, mut m: cafe.Memory, s: Covered, f: Fragment, mut written: u32) fails { cafe.Failure } {
+    let format = c.target.image.level.main.format
+    let e = c.export.to_u64()
+    let channels = if t.shader { c.channels & f.masks[e] } else { c.channels }
+    let whole = channels == c.channels
+    let mask = if whole { c.mask } else { format.mask(channels) }
+    if mask.is_zero() { return }
+    let at = c.walk.at(s.x, s.y, c.target.first + s.layer, s.index)
+    let bytes = c.walk.bytes
+    let old = if c.overwrite && (whole || mask == c.mask) { Bits {} } else { load_bits(m, at, bytes) }
+    let rgba: [f64; 4] = [0.0; 4]
+    if t.shader {
+        let bits = f.colours[e]
+        if c.blends {
+            let under = format.decode(old)
+            let d: [f32; 4] = [under[0].to_f32(), under[1].to_f32(), under[2].to_f32(), under[3].to_f32()]
+            let second: [f32; 4] = if c.slot == 0 && f.exported & 2 != 0 { reals(f.colours[1]) } else { [0.0; 4] }
+            rgba = widened(c.blend.combine(reals(bits), d, second))
+        } else {
+            let class = format.class()
+            if class == 1 { for i in 0..4u64 { rgba[i] = bits[i].to_f64() } }
+            else if class == 3 { for i in 0..4u64 { rgba[i] = bits[i].to_i32().to_f64() } }
+            else { rgba = widened(reals(bits)) }
+        }
+    } else { rgba = t.fixed(regs, m, s)? }
+    let value = logic(t.logic, format.encode(rgba), old)
+    store_bits(mut m, at, bytes, old.merge(value, mask))
+    written |= 1u32 << c.slot
+}
+
+/// Expanded maps are per pixel. The answer has a bit for each tile summary to update, so a tile
+/// of depth values is read just once.
+fn Targets.finish_pixel(t: Targets, mut m: cafe.Memory, x: u32, y: u32, layer: u32, written: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..t.outputs.len() {
+        let bit = 1u32 << t.outputs[i].slot
+        if written & bit != 0 && t.outputs[i].target.enabled {
+            t.outputs[i].target.expand_pixel(mut m, x, y, t.outputs[i].target.first + layer)
+            out |= bit
+        }
+    }
+    if t.depth is .Some(d) { if d.enabled { out |= written & 256 } }
+    out
+}
+
+fn Targets.finish_tile(t: Targets, mut m: cafe.Memory, x: u32, y: u32, layer: u32, dirty: u32) {
+    for i in 0..t.outputs.len() {
+        if dirty & 1u32 << t.outputs[i].slot != 0 { t.outputs[i].target.expand_tile(mut m, x, y, t.outputs[i].target.first + layer) }
+    }
+    if dirty & 256 != 0 { if t.depth is .Some(d) { d.expand_tile(mut m, x, y, d.first + layer) } }
+}

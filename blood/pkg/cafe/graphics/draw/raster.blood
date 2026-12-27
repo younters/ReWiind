@@ -1,0 +1,409 @@
+/// Primitive setup and raster traversal. A quad of pixels is shaded once, in window order, before
+/// any of its samples are written.
+namespace cafe.graphics
+
+struct Raster {
+    open: bool = false
+    targets: Targets = Targets {}
+    linkage: Linkage = Linkage {}
+    clipper: Clipper = Clipper {}
+    polygon: u32 = 0
+    controls: u32 = 0
+    point: [f32; 2] = [0.0; 2]
+    limits: [f32; 2] = [0.0; 2]
+    width: f32 = 0.0
+    /// The viewport of the last primitive.
+    index: u32 = NONE
+    view: Viewport = Viewport {}
+    corners: Vec<Corner> = []
+    spare: Vec<Corner> = []
+    /// One entry per tile of the current row of tiles.
+    dirty: Vec<u32> = []
+    inputs: [[u32; 4]; 132] = [[0; 4]; 132]
+    blank: Fragment = Fragment {}
+}
+
+fn real(regs: Registers, address: u32) -> f32 { std.f32.from_bits(regs.get(address)) }
+
+fn viewport_state(regs: Registers, index: u32) -> Viewport fails { cafe.Failure } {
+    require(index < 16)?
+    let at = 0x2843c + 24 * index
+    let v = Viewport { z: [real(regs, 0x282d0 + 8 * index), real(regs, 0x282d4 + 8 * index)], discard: [real(regs, 0x28c18), real(regs, 0x28c10)] }
+    let finite = true
+    let used = index == 0
+    for i in 0..3u32 {
+        let k = i.to_u64()
+        v.scale[k] = real(regs, at + 8 * i)
+        v.offset[k] = real(regs, at + 4 + 8 * i)
+        if !v.scale[k].is_finite() || !v.offset[k].is_finite() { finite = false }
+        if v.scale[k] != 0.0 || v.offset[k] != 0.0 { used = true }
+    }
+    for i in 0..2u64 {
+        if !v.z[i].is_finite() || !v.discard[i].is_finite() { finite = false }
+        if v.z[i] != 0.0 { used = true }
+    }
+    require(finite && v.z[0] <= v.z[1])?
+    require(used)?
+    v
+}
+
+fn viewport_index(regs: Registers, v: Vertex) -> u32 { if regs.get(0x2881c) & 1 << 19 != 0 && v.has_misc { v.misc[3] } else { 0 } }
+
+/// The largest depth slope of a piece.
+fn Piece.slope(p: Piece) -> f32 {
+    if p.size == 1 { return 0.0 }
+    let o = p.corners[0].p
+    let a = p.corners[1].p
+    let (dx, dy, dz) = (a[0] - o[0], a[1] - o[1], a[2] - o[2])
+    if p.size == 2 {
+        let squared = dx * dx + dy * dy
+        return if squared == 0.0 { 0.0 } else { std.f32.max((dz * dx / squared).abs(), (dz * dy / squared).abs()) }
+    }
+    let b = p.corners[2].p
+    let (du, dv, dw) = (b[0] - o[0], b[1] - o[1], b[2] - o[2])
+    let determinant = dx * dv - dy * du
+    if determinant == 0.0 { return 0.0 }
+    std.f32.max(((dz * dv - dy * dw) / determinant).abs(), ((dx * dw - dz * du) / determinant).abs())
+}
+
+/// The smallest depth step at a piece.
+fn Piece.unit(p: Piece, format: u32) -> f32 {
+    if format == 0x05 { return 1.0 / 65535.0 }
+    if format == 0x11 { return 1.0 / 16777215.0 }
+    let most: f32 = 0.0
+    for i in 0..p.size { most = std.f32.max(most, p.corners[i].p[2].abs()) }
+    if most == std.f32.MAX { most - std.f32.from_bits(most.to_bits() - 1) } else { std.f32.from_bits(most.to_bits() + 1) - most }
+}
+
+@inline
+fn eighth_units(v: u32) -> f32 { (v & 65535).to_f32() / 8.0 }
+
+fn Raster.start(mut r: Raster, regs: Registers, m: cafe.Memory) fails { cafe.Failure } {
+    r.targets.open(regs, m, has_pixel(regs))?
+    r.linkage = if r.targets.shader { Linkage.new(regs)? } else { Linkage {} }
+    r.controls = regs.get(0x2881c)
+    r.clipper = Clipper {
+        guard: [real(regs, 0x28c14), real(regs, 0x28c0c)], control: regs.get(0x28810), distances: r.controls & 255
+        linear: r.linkage.linear, flat: r.linkage.flat, inputs: r.linkage.count
+    }
+    require(r.clipper.guard[0].is_finite() && r.clipper.guard[1].is_finite())?
+    let size = regs.get(0x28a00)
+    let limits = regs.get(0x28a04)
+    r.limits = [eighth_units(limits), eighth_units(limits >> 16)]
+    require(r.limits[0] <= r.limits[1])?
+    r.polygon = regs.get(0x28814)
+    r.point = [eighth_units(size >> 16), eighth_units(size)]
+    r.width = eighth_units(regs.get(0x28a08))
+    r.index = NONE
+    r.inputs = [[0; 4]; 132]
+    r.open = true
+}
+
+fn Raster.bias(r: Raster, regs: Registers, p: Piece, polygon: bool) -> f32 {
+    let .Some(target) = r.targets.depth else { return 0.0 }
+    let enable: u32 = if !polygon { 13 } else if p.front { 11 } else { 12 }
+    if r.polygon & 1u32 << enable == 0 { return 0.0 }
+    let address: u32 = if p.front { 0x28e00 } else { 0x28e08 }
+    let scale = real(regs, address) / 16.0
+    let constant = real(regs, address + 4)
+    let limit = real(regs, 0x28dfc)
+    let amount = constant * p.unit(target.image.level.main.format.code) + scale * p.slope()
+    if limit > 0.0 { std.f32.min(amount, limit) } else if limit < 0.0 { std.f32.max(amount, limit) } else { amount }
+}
+
+fn Raster.corner(mut r: Raster, v: Vertex, origin: Vertex, provoking: Vertex) fails { cafe.Failure } {
+    require(v.has_position)?
+    let c = Corner { p: v.position, size: r.point, edge: true }
+    if v.has_misc {
+        if r.controls & 1 << 16 != 0 { c.size = [std.f32.from_bits(v.misc[0]); 2] }
+        if r.controls & 1 << 17 != 0 { c.edge = v.misc[1] & 1 != 0 }
+    }
+    for i in 0..4u64 { c.distances[i] = v.distances[0][i]; c.distances[4 + i] = v.distances[1][i] }
+    r.linkage.values(mut c.values, v, origin, provoking)
+    r.corners.push(c)
+}
+
+fn Raster.finite(r: Raster) -> bool {
+    for i in 0..r.corners.len() { if !r.corners[i].finite() { return false } }
+    true
+}
+
+/// Draw one assembled primitive. Answers how many samples passed.
+fn Raster.draw(mut r: Raster, regs: Registers, mut m: cafe.Memory, mut programs: Programs, records: [Record], g: Assembled, first: bool, line: Segment) -> u64 fails { cafe.Failure } {
+    let origin = g.main_at(0)
+    let provoking = if r.polygon & 1 << 19 == 0 { origin } else { g.main_at(g.corners.to_u64() - 1) }
+    let layer: u32 = if r.controls & 1 << 18 != 0 && records[provoking].vertex.has_misc { records[provoking].vertex.misc[2] } else { 0 }
+    r.targets.check_layer(layer)?
+    let index = viewport_index(regs, records[provoking].vertex)
+    if index != r.index || index == NONE { r.view = viewport_state(regs, index)?; r.index = index }
+    r.corners.clear()
+    let killed = false
+    for i in 0..g.corners.to_u64() {
+        let at = g.corner_at(i)
+        require(viewport_index(regs, records[at].vertex) == index)?
+        r.corner(records[at].vertex, records[origin].vertex, records[provoking].vertex)?
+        if r.controls & 1 << 20 != 0 && records[at].vertex.has_misc && records[at].vertex.misc[1] & 2 != 0 { killed = true }
+    }
+    if killed || r.view.scale[0] == 0.0 || r.view.scale[1] == 0.0 || !r.finite() { return 0 }
+    for i in 0..8u64 {
+        if r.controls & 1u32 << (8 + i.to_u32()) == 0 { continue }
+        let outside = true
+        for k in 0..r.corners.len() { if !(r.corners[k].distances[i] < 0.0) { outside = false } }
+        if outside { return 0 }
+    }
+    let polygon = g.kind != .Point && g.kind != .Line
+    let front = true
+    if polygon {
+        if g.kind == .Rectangle {
+            complete_rectangle(mut r.corners, r.view, r.clipper)?
+            if !r.finite() { return 0 }
+        }
+        r.clipper.polygon(mut r.corners, mut r.spare)
+        if r.corners.len() < 3 { return 0 }
+        front = (orientation(r.corners) > 0.0) == (r.polygon & 4 == 0)
+        if r.polygon & (if front { 1 } else { 2 }) != 0 { return 0 }
+    } else if g.kind == .Line { if !r.clipper.line(mut r.corners) { return 0 } }
+    else if !r.clipper.point(r.corners[0]) { return 0 }
+    let count = r.corners.len()
+    for i in 0..count {
+        let p = r.view.window(r.corners[i].p)
+        p[2] = p[2].clamp(r.view.z[0], r.view.z[1])
+        r.corners[i].p = p
+        if !r.corners[i].finite() { return 0 }
+    }
+    let mode: u32 = if !polygon { if g.kind == .Line { 1 } else { 0 } } else if r.polygon & 8 != 0 { (r.polygon >> (if front { 5 } else { 8 })) & 7 } else { 2 }
+    require(mode <= 2)?
+    let passed: u64 = 0
+    let blank = Corner {}
+    if mode == 0 {
+        for i in 0..count {
+            let c = r.corners[i]
+            if polygon && !c.edge { continue }
+            let size: [f32; 2] = [c.size[0].clamp(r.limits[0], r.limits[1]), c.size[1].clamp(r.limits[0], r.limits[1])]
+            if point_shape([c.p[0], c.p[1]], size) is .Some(shape) {
+                passed += r.piece(regs, mut m, mut programs, Piece { shape, size: 1, corners: [c, blank, blank], front }, polygon, layer, first)?
+            }
+        }
+    } else if mode == 1 {
+        let part: Segment = if polygon || regs.get(0x28c00) & 1 << 10 == 0 { .HalfOpen } else { line }
+        for i in 0..(if polygon { count } else { 1 }) {
+            let a = r.corners[i]
+            let b = r.corners[(i + 1) % count]
+            if polygon && !a.edge { continue }
+            if line_shape([a.p[0], a.p[1]], [b.p[0], b.p[1]], r.width, part) is .Some(shape) {
+                passed += r.piece(regs, mut m, mut programs, Piece { shape, size: 2, corners: [a, b, blank], front }, polygon, layer, first)?
+            }
+        }
+    } else {
+        for i in 1..count - 1 {
+            if triangle_shape(r.corners[0].p, r.corners[i].p, r.corners[i + 1].p) is .Some(shape) {
+                let piece = Piece { shape, size: 3, corners: [r.corners[0], r.corners[i], r.corners[i + 1]], front }
+                passed += r.piece(regs, mut m, mut programs, piece, polygon, layer, first)?
+            }
+        }
+    }
+    passed
+}
+
+fn Raster.piece(mut r: Raster, regs: Registers, mut m: cafe.Memory, mut programs: Programs, from: Piece, polygon: bool, layer: u32, first: bool) -> u64 fails { cafe.Failure } {
+    let area = r.targets.bounds.intersect(from.shape.bounds())
+    if area.left >= area.right || area.top >= area.bottom { return 0 }
+    let piece = from
+    piece.bias = r.bias(regs, piece, polygon)
+    let v = r.view
+    // Between two accepted positions every position is accepted.
+    let open = v.accepts(area.left.to_f32(), area.top.to_f32()) && v.accepts(area.right.to_f32(), area.bottom.to_f32())
+    r.fill(regs, mut m, mut programs, piece, Cover.new(piece.shape, r.targets.samples), area, open, layer, first)?
+}
+
+/// Edge functions with the inside at zero and above, for the samples of a pixel.
+@derive(Copy)
+struct Cover {
+    exact: bool = false
+    a: [i64; 3] = [0; 3]
+    b: [i64; 3] = [0; 3]
+    c: [i64; 3] = [0; 3]
+    /// What each sample adds to the value at the pixel's corner. The last one is the centre.
+    add: [[i64; 3]; 9] = [[0; 3]; 9]
+}
+
+fn Cover.new(s: Shape, samples: Samples) -> Cover {
+    let out = Cover { exact: s.exact }
+    if !s.exact { return out }
+    for i in 0..3u64 {
+        let turn: i64 = if s.area < 0.0 { -1 } else { 1 }
+        out.a[i] = s.a[i] * turn
+        out.b[i] = s.b[i] * turn
+        out.c[i] = s.c[i] * turn - (if s.inclusive[i] { 0 } else { 1 })
+        for k in 0..samples.count {
+            let o = samples.offset(k)
+            out.add[k.to_u64()][i] = out.a[i] * (o[0].to_i64() * 16) + out.b[i] * (o[1].to_i64() * 16)
+        }
+        out.add[8][i] = (out.a[i] + out.b[i]) * 128
+    }
+    out
+}
+
+@inline
+fn Cover.at(c: Cover, x: u32, y: u32) -> [i64; 3] {
+    let (u, v) = (x.to_i64() * 256, y.to_i64() * 256)
+    [c.c[0] + c.a[0] * u + c.b[0] * v, c.c[1] + c.a[1] * u + c.b[1] * v, c.c[2] + c.a[2] * u + c.b[2] * v]
+}
+@inline
+fn Cover.has(c: Cover, e: [i64; 3], sample: u64) -> bool { (e[0] + c.add[sample][0]) | (e[1] + c.add[sample][1]) | (e[2] + c.add[sample][2]) >= 0 }
+
+/// The columns that two rows of pixels can touch.
+fn Cover.columns(c: Cover, y: u32, left: u32, right: u32) -> (u32, u32) {
+    let low = left.to_i64() * 256
+    let high = right.to_i64() * 256
+    let top = y.to_i64() * 256
+    for i in 0..3u64 {
+        let most = c.c[i] + std.num.max(c.b[i] * top, c.b[i] * (top + 512))
+        if c.a[i] > 0 { if most < 0 { low = std.num.max(low, -most / c.a[i]) } }
+        else if most < 0 { return (left, left) }
+        else if c.a[i] < 0 { high = std.num.min(high, most / -c.a[i] + 1) }
+    }
+    if low >= high { return (left, left) }
+    ((low / 256).to_u32(), std.num.min(right, ((high + 255) / 256).to_u32()))
+}
+
+fn Raster.fill(mut r: Raster, regs: Registers, mut m: cafe.Memory, mut programs: Programs, piece: Piece, cover: Cover, area: Bounds, open: bool, layer: u32, first: bool) -> u64 fails { cafe.Failure } {
+    let samples = r.targets.samples
+    let bounds = r.targets.bounds
+    let frequency = r.linkage.sample_frequency
+    let constant = r.linkage.constant()
+    let shader = r.targets.shader
+    let centroid = r.linkage.centroid && samples.enabled && samples.count > 1
+    let deep = r.targets.depth.is_some() && r.targets.pass == .Draw
+    let every = (1u32 << samples.count) - 1
+    let saved: Option<[Fragment; 4]> = .None
+    let places = Places {}
+    let depths: [[f32; 4]; 8] = [[0.0; 4]; 8]
+    let single = !samples.enabled || samples.count == 1
+    let passed: u64 = 0
+    let first_tile = area.left / 8
+    let tiles = (area.right + 7) / 8 - first_tile
+    r.dirty.clear()
+    for _ in 0..tiles { r.dirty.push(0) }
+    let y = area.top & ~1
+    while y < area.bottom {
+        let (from, to) = if cover.exact { cover.columns(y, area.left & ~1, area.right) } else { (area.left, area.right) }
+        let x = from & ~1
+        while x < to {
+            let masks: [u32; 4] = [0; 4]
+            let union: u32 = 0
+            for i in 0..4u32 {
+                let (px, py) = (x + (i & 1), y + (i >> 1))
+                if !bounds.contains(px, py) { continue }
+                let mask = samples.kept(px, py)
+                if mask == 0 { continue }
+                if cover.exact && open {
+                    let e = cover.at(px, py)
+                    if !samples.enabled { if !cover.has(e, 0) { mask = 0 } }
+                    else { for s in 0..samples.count { if !cover.has(e, s.to_u64()) { mask &= ~(1u32 << s) } } }
+                } else if !samples.enabled { if !r.inside(piece.shape, samples.position(px, py, 0)) { mask = 0 } }
+                else { for s in 0..samples.count { if mask & 1u32 << s != 0 && !r.inside(piece.shape, samples.position(px, py, s)) { mask &= ~(1u32 << s) } } }
+                masks[i.to_u64()] = mask
+                union |= mask
+            }
+            if union == 0 { x += 2; continue }
+            let written: [u32; 4] = [0; 4]
+            if shader && !(constant && saved.is_some()) {
+                for i in 0..4u32 {
+                    places.centre.x[i.to_u64()] = 16 * (x + (i & 1)) + 8
+                    places.centre.y[i.to_u64()] = 16 * (y + (i >> 1)) + 8
+                }
+                piece.place(mut places.centre)
+                if centroid {
+                    for i in 0..4u32 {
+                        let k = i.to_u64()
+                        let (px, py) = (x + (i & 1), y + (i >> 1))
+                        let at: [u32; 2] = [8, 8]
+                        if masks[k] != 0 {
+                            let centre = if cover.exact && open { cover.has(cover.at(px, py), 8) } else { r.inside(piece.shape, [px.to_f32() + 0.5, py.to_f32() + 0.5]) }
+                            if !centre { at = samples.offset(masks[k].trailing_zeros()) }
+                        }
+                        places.centroid.x[k] = 16 * px + at[0]
+                        places.centroid.y[k] = 16 * py + at[1]
+                    }
+                    piece.place(mut places.centroid)
+                } else if r.linkage.centroid { places.centroid = places.centre }
+            }
+            if deep {
+                if single && shader && !(constant && saved.is_some()) { depths[0] = places.centre.depth }
+                else {
+                    for s in 0..(if single { 1 } else { samples.count }) {
+                        if !single && union & 1u32 << s == 0 { continue }
+                        let o = samples.offset(s)
+                        let (u, v) = (16 * x + o[0], 16 * y + o[1])
+                        depths[s.to_u64()] = piece.depths([u, u + 16, u, u + 16], [v, v, v + 16, v + 16])
+                    }
+                }
+            }
+            let index: u32 = 0
+            loop {
+                let active = if frequency { 1u32 << index } else { every }
+                if union & active != 0 {
+                    if shader {
+                        let valid: u32 = 0
+                        for i in 0..4u32 { if masks[i.to_u64()] & active != 0 { valid |= 1u32 << i } }
+                        if !(constant && saved.is_some()) {
+                            if frequency {
+                                let o = samples.offset(index)
+                                for i in 0..4u32 {
+                                    places.sample.x[i.to_u64()] = 16 * (x + (i & 1)) + o[0]
+                                    places.sample.y[i.to_u64()] = 16 * (y + (i >> 1)) + o[1]
+                                }
+                                piece.place(mut places.sample)
+                            }
+                            r.linkage.inputs(piece, places, x, y, mut r.inputs)
+                        }
+                        if constant && valid == 15 { programs.flat_pixel(regs, mut m, mut saved, r.inputs, first)? }
+                        else { programs.pixel(regs, mut m, r.inputs, valid, first)? }
+                    }
+                    for i in 0..4u32 {
+                        let k = i.to_u64()
+                        let covered = masks[k] & active
+                        if covered == 0 { continue }
+                        passed += if shader { r.merge(regs, mut m, piece, programs.pixels.fragments[k], x + (i & 1), y + (i >> 1), covered, layer, depths, single, mut written[k])? }
+                            else { r.merge(regs, mut m, piece, r.blank, x + (i & 1), y + (i >> 1), covered, layer, depths, single, mut written[k])? }
+                    }
+                }
+                index += 1
+                if !frequency || index == samples.count { break }
+            }
+            for i in 0..4u32 {
+                let w = written[i.to_u64()]
+                if w != 0 { r.dirty[(x / 8 - first_tile).to_u64()] |= r.targets.finish_pixel(mut m, x + (i & 1), y + (i >> 1), layer, w) }
+            }
+            x += 2
+        }
+        if y % 8 == 6 || y + 2 >= area.bottom {
+            for i in 0..tiles {
+                let flags = r.dirty[i.to_u64()]
+                if flags == 0 { continue }
+                r.targets.finish_tile(mut m, first_tile + i, y / 8, layer, flags)
+                r.dirty[i.to_u64()] = 0
+            }
+        }
+        y += 2
+    }
+    passed
+}
+
+@inline
+fn Raster.inside(r: Raster, s: Shape, p: [f32; 2]) -> bool { r.view.accepts(p[0], p[1]) && s.inside(p[0], p[1]) }
+
+/// Test and write the covered samples of one pixel.
+fn Raster.merge(r: Raster, regs: Registers, mut m: cafe.Memory, piece: Piece, f: Fragment, x: u32, y: u32, covered: u32, layer: u32, depths: [[f32; 4]; 8], single: bool, mut written: u32) -> u64 fails { cafe.Failure } {
+    let kept = r.targets.kept(x, y, covered, f)?
+    let passed: u64 = 0
+    while kept != 0 {
+        let index = kept.trailing_zeros()
+        kept &= kept - 1
+        let z = if f.has_depth { f.depth } else { depths[if single { 0 } else { index.to_u64() }][parity(x, y).to_u64()] + piece.bias }
+        z = z.clamp(r.view.z[0], r.view.z[1])
+        if r.targets.store(regs, mut m, Covered { x, y, index, layer, front: piece.front, z }, f, mut written)? { passed += 1 }
+    }
+    passed
+}

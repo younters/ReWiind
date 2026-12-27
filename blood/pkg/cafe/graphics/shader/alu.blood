@@ -1,0 +1,365 @@
+/// Arithmetic clauses. Each group latches its operands, then publishes all results at once.
+/// Literal pairs occupy storage in the clause but do not issue as instructions.
+namespace cafe.graphics
+
+/// Two banked constant windows in 14 bits each: block, mode and first line.
+fn window(a: u32, b: u32, i: u32) -> u32 {
+    let mode = if i == 0 { a >> 30 } else { b & 3 }
+    ((a >> (22 + 4 * i)) & 15) << 10 | mode << 8 | (b >> (2 + 8 * i)) & 255
+}
+
+/// A window without a mode of its own may inherit the one of the pair before.
+fn windows(a: u32, b: u32, inherited: Option<u32>) -> u32 {
+    let low = window(a, b, 0)
+    let high = window(a, b, 1)
+    if inherited is .Some(before) {
+        if low & 0x300 == 0 { low = before & 0x3fff }
+        if high & 0x300 == 0 { high = before >> 14 }
+    }
+    low | high << 14
+}
+
+/// The constant vector, or a negative number outside the window.
+fn window_vector(w: u32, base: u32, relative: bool, offset: i32, index: i32) -> i64 fails { cafe.Failure } {
+    let mode = (w >> 8) & 3
+    let count: u32 = if mode == 0 { 0 } else if mode == 1 { 16 } else { 32 }
+    require(base < count)?
+    let local = base.to_i64() + (if relative { offset.to_i64() } else { 0 })
+    if local < 0 || local >= count.to_i64() { return OUTSIDE_WINDOW }
+    let line = (w & 255).to_i64() + (if mode == 3 { index.to_i64() } else { 0 })
+    line * 16 + local
+}
+const OUTSIDE_WINDOW: i64 = -0x4000_0000_0000
+
+@derive(Copy)
+struct Instruction { op: Op = Op {}, a: u32 = 0, b: u32 = 0, channel: u32 = 0, slot: u32 = 0, live: u32 = 0, produces: bool = false, two: bool = true }
+
+@inline
+fn Instruction.field(i: Instruction, n: u32) -> u32 { if n == 2 { i.b } else if n == 1 { i.a >> 13 } else { i.a } }
+
+@inline
+fn Instruction.enabled(i: Instruction, predicate: bool) -> bool {
+    let want = (i.a >> 29) & 3
+    want == 0 || (want == 3) == predicate
+}
+
+@inline
+fn Instruction.flag(i: Instruction, bit: u32) -> bool { i.two && i.b & 1u32 << bit != 0 }
+
+fn Instruction.operand(i: Instruction, n: u32, field: u32, raw: u32, fp: u32) -> u32 {
+    let absolute = i.flag(n)
+    let negative = field & 4096 != 0
+    let plain = i.op.code == 0x19 && i.b & (3 << 5 | 1 << 31) == 0
+    if !absolute && !negative && (fp & 1 == 0 || plain) { return raw }
+    if i.op.paired() && i.channel & 1 == 0 && i.op.code != 0x1d && !i.op.integer_input(n) { return raw }
+    i.op.source(n, raw, absolute, negative, fp)
+}
+
+fn Instruction.double(i: Instruction, fp: u32) -> Double { Double { fp, scale: if i.two { (i.b >> 5) & 3 } else { 0 }, clamp: i.b >> 31 != 0 } }
+
+fn Instruction.modify(i: Instruction, value: u32, fp: u32) -> u32 {
+    let d = i.double(fp)
+    let plain = i.op.code == 0x19 && !i.flag(0) && i.a & 4096 == 0
+    if d.scale == 0 && !d.clamp && (fp & 2 == 0 || plain) || i.op.code == 0x52 && i.channel == 3 { return value }
+    i.op.modify(value, d.scale, d.clamp, fp)
+}
+
+@derive(Copy)
+struct Group {
+    /// By slot: four vector channels and the scalar unit.
+    ops: [Instruction; 5] = [Instruction {}; 5]
+    present: u32 = 0
+    /// Slots in instruction order.
+    order: [u8; 5] = [0; 5]
+    count: u32 = 0
+    literal: [u32; 4] = [0; 4]
+    /// The pair after the group and its literals.
+    next: u32 = 0
+    /// Whether preparing a plan was tried.
+    tried: bool = false
+    plan: Plan = Plan {}
+}
+
+/// Decode a group in instruction order. Each instruction is charged as it is read.
+fn Machine.decode_group(mut m: Machine, regs: Registers, memory: cafe.Memory, first: u32, end: u32) -> Group fails { cafe.Failure } {
+    let g = Group {}
+    let cursor = first
+    let literals: u32 = 0
+    loop {
+        require(cursor < end && g.count < 5)?
+        let words = m.code.pair(regs, memory, cursor)?
+        let (a, b) = (words[0], words[1])
+        cursor += 1
+        m.flow.charge(1)?
+        let op = Op.decode(b)?
+        let channel = (b >> 29) & 3
+        let last = a >> 31 != 0
+        let slot = if op.scalar() || g.present & 1u32 << channel != 0 { 4 } else { channel }
+        require((a >> 29) & 3 != 1 && (slot != 4 || last && !op.paired() && !op.reduction()))?
+        let i = Instruction { op, a, b, channel, slot, live: op.live_operands(channel), produces: op.produces(channel), two: !op.three() }
+        for n in 0..i.live {
+            let source = i.field(n)
+            if source & 511 == 253 { literals = std.num.max(literals, 1 + ((source >> 11) & 1)) }
+        }
+        g.ops[slot.to_u64()] = i
+        g.present |= 1u32 << slot
+        g.order[g.count.to_u64()] = slot.to_u8()
+        g.count += 1
+        if last { break }
+    }
+    for i in 0..literals.to_u64() {
+        require(cursor < end)?
+        let words = m.code.pair(regs, memory, cursor)?
+        cursor += 1
+        g.literal[2 * i] = words[0]
+        g.literal[2 * i + 1] = words[1]
+    }
+    for slot in 0..5u32 {
+        if g.present & 1u32 << slot == 0 { continue }
+        let op = g.ops[slot.to_u64()].op
+        if op.reduction() || op.code == 7 { require(g.has(0, op) && g.has(1, op) && g.has(2, op) && g.has(3, op))? }
+        else if op.paired() { require(g.has(g.ops[slot.to_u64()].channel ^ 1, op))? }
+    }
+    g.next = cursor
+    g
+}
+
+fn Group.has(g: Group, slot: u32, op: Op) -> bool { g.present & 1u32 << slot != 0 && g.ops[slot.to_u64()].op == op }
+
+/// Every result of a group for one lane.
+fn Group.answers(g: Group, args: [[u32; 3]; 5], enabled: u32, fp: u32) -> [Answer; 5] fails { cafe.Failure } {
+    let out: [Answer; 5] = [Answer {}; 5]
+    for i in 0..5u64 {
+        if g.present & 1u32 << i.to_u32() == 0 { continue }
+        let ins = g.ops[i]
+        if ins.op.reduction() {
+            if i == 0 {
+                let r = reduce(ins.op.code, [args[0][0], args[1][0], args[2][0], args[3][0]], [args[0][1], args[1][1], args[2][1], args[3][1]])?
+                for n in 0..4u64 { out[n].bits = r[n] }
+            }
+        } else if ins.op.code == 7 {
+            if i == 0 {
+                let r = split_double(args[0][0], args[1][0], ins.double(fp))
+                for n in 0..4u64 { out[n].bits = r[n] }
+            }
+        } else if ins.op.paired() {
+            if i & 1 == 0 {
+                let r = pair_answers(ins.op, args[i], args[i + 1], ins.double(fp))?
+                out[i] = r[0]
+                out[i + 1] = r[1]
+            }
+        } else if enabled & 1u32 << i.to_u32() != 0 { out[i] = evaluate(ins.op, args[i][0], args[i][1], args[i][2])? }
+    }
+    out
+}
+
+/// State of one arithmetic clause. Temporaries live in the machine and start at zero.
+struct Clause { windows: u32, alternate: bool, saved: bool, passing: u32 }
+
+/// Windows, bank and, where a window follows the loop, its index.
+fn Clause.key(c: Clause, index: i32) -> u64 {
+    let looped = c.windows & 0x300 == 0x300 || (c.windows >> 14) & 0x300 == 0x300
+    c.windows.to_u64() | (if c.alternate { 1u64 << 28 } else { 0 }) | (if looped { index.to_u32().to_u64() << 32 } else { 0 })
+}
+
+fn Machine.arithmetic(mut m: Machine, regs: Registers, memory: cafe.Memory, mut code: ProgramCache, a: u32, b: u32) fails { cafe.Failure } {
+    let kind = (b >> 26) & 15
+    let cursor = a & 0x3f_ffff
+    let end = cursor + ((b >> 18) & 127) + 1
+    let c = Clause { windows: windows(a, b, m.inherited), alternate: b & 1 << 25 != 0, saved: kind == 9, passing: m.flow.active }
+    m.inherited = .None
+    if c.saved { m.flow.push()? }
+    // Only fields supplied by this pair can reach the next one.
+    if kind == 12 { m.inherited = .Some(windows(a, b, .None)) }
+    if m.temporaries_used {
+        for i in TEMPORARIES..PREVIOUS { m.file[i.to_u64()] = [0; 4] }
+        m.temporaries_used = false
+    }
+    for id in 0..m.width.to_u64() {
+        if m.flow.active & 1u32 << id.to_u32() == 0 { continue }
+        for i in PREVIOUS..PREVIOUS + 5 { m.file[i.to_u64()][id] = 0 }
+        m.predicate[id] = false
+    }
+    while cursor < end && m.flow.active != 0 {
+        let entry: u64 = 0
+        let slot = m.slot(cursor)
+        if slot != NONE { entry = code.slots[slot.to_u64()].group.to_u64() }
+        if entry != 0 {
+            // The same first pair can start clauses of different lengths.
+            require(code.groups[entry].next <= end)?
+            m.flow.charge(code.groups[entry].count)?
+        } else {
+            let decoded = m.decode_group(regs, memory, cursor, end)?
+            if slot != NONE {
+                entry = code.groups.len()
+                code.groups.push(decoded)
+                code.slots[slot.to_u64()].group = entry.to_u32()
+            } else { code.groups[0] = decoded }
+        }
+        cursor = code.groups[entry].next
+        let mask = m.flow.active & m.flow.valid
+        let left = m.flow.active
+        while left != 0 {
+            if code.groups[entry].plan.count != 0 && code.groups[entry].plan.fits(c.key(m.flow.index), m.fp, left) {
+                code.groups[entry].plan.apply(mut m.file, left, m.flow.live)?
+                if code.groups[entry].plan.temporaries { m.temporaries_used = true }
+                break
+            }
+            let id = left.trailing_zeros()
+            left &= left - 1
+            m.group(regs, memory, code.groups[entry], mut code.constants, mut c, id, mask)?
+            // A helper lane can use zero for a failed read. Only a covered lane shows that every
+            // constant was accessible.
+            if slot != NONE && m.initial & 1u32 << id != 0 && (!code.groups[entry].tried || code.groups[entry].plan.count != 0) {
+                code.groups[entry].tried = true
+                code.groups[entry].plan = m.prepare(code.groups[entry], c.key(m.flow.index))
+            }
+        }
+    }
+    if kind == 13 || kind == 14 {
+        m.flow.transfer(c.passing, kind == 14)?
+        return
+    }
+    m.flow.active &= c.passing
+    match kind {
+        10 | 11 => m.flow.pop(kind - 9)?
+        15 => {
+            m.flow.pop(1)?
+            m.flow.complement()?
+        }
+        _ => {}
+    }
+}
+
+fn Machine.address_offset(m: Machine, a: u32, id: u64) -> i32 {
+    let mode = (a >> 26) & 7
+    if mode < 4 { m.address[id][mode.to_u64()] } else if mode == 4 { m.flow.index } else if mode < 7 { m.constant[id][(mode - 5).to_u64()] } else { 0 }
+}
+
+/// Evaluate one lane without a plan. The latched operands and destinations stay in the machine
+/// for `prepare`.
+fn Machine.group(mut m: Machine, regs: Registers, memory: cafe.Memory, g: Group, mut constants: Constants, mut c: Clause, lane: u32, mask: u32) fails { cafe.Failure } {
+    let id = lane.to_u64()
+    let bit = 1u32 << lane
+    let limits = m.main.limits
+    let fp = m.fp[id]
+    let args: [[u32; 3]; 5] = [[0; 3]; 5]
+    let outs: [u32; 5] = [NONE; 5]
+    let enabled: u32 = 0
+    let consumed: u32 = 0
+    for position in 0..g.count.to_u64() {
+        let slot = g.order[position].to_u64()
+        let ins = g.ops[slot]
+        if !ins.enabled(m.predicate[id]) { continue }
+        enabled |= 1u32 << slot.to_u32()
+        let offset = m.address_offset(ins.a, id)
+        if ins.op.kills() { m.kill_allowed(regs)? }
+        for n in 0..ins.live {
+            let field = ins.field(n)
+            let selector = field & 511
+            let channel = (field >> 10) & 3
+            let relative = field & 512 != 0
+            let raw: u32 = if selector < 128 {
+                let t = limits.temporary(selector, relative, channel)?
+                let at = if t != NONE { TEMPORARIES + 4 * t + channel } else { 4 * limits.source(selector, relative, offset, channel)? + channel }
+                m.file[at.to_u64()][id]
+            } else if selector < 192 {
+                let w = c.windows >> (14 * ((selector - 128) / 32))
+                let vector = window_vector(w, selector & 31, relative, offset, m.flow.index)?
+                if vector == OUTSIDE_WINDOW { 0x7fff_ffff } else {
+                    try { constants.word(regs, memory, m.main.stage, (w >> 10) & 15, vector, channel)? } catch { e => { m.excuse(lane, move e)?; 0 } }
+                }
+            } else if selector >= 256 {
+                let vector = (selector - 256).to_i64() + (if relative { offset.to_i64() } else { 0 })
+                if vector >= 0 && vector < 256 {
+                    let base: u32 = if (m.main.stage.bank() != 0) != c.alternate { 0x31000 } else { 0x30000 }
+                    regs.get(base + 16 * vector.to_u32() + 4 * channel)
+                } else { 0x7fff_ffff }
+            } else {
+                match selector {
+                    219 | 220 | 221 | 222 | 223 | 224 => {
+                        let r = (selector - 219) & 1
+                        if selector == 221 || selector == 222 { consumed |= 1u32 << r }
+                        m.results[id][r.to_u64()]
+                    }
+                    227 | 228 => {
+                        // Bus cycles to shader cycles.
+                        let bus = regs.issue_cycle()
+                        let cycle = bus / 1989 * 880 + bus % 1989 * 880 / 1989
+                        if selector == 227 { (cycle >> 32).to_u32() } else { cycle.to_u32() }
+                    }
+                    229 | 231 | 232 | 233 | 234 | 235 | 240 | 242 | 244 | 246 | 248 => 0
+                    230 => mask
+                    236 | 250 => 1
+                    237 => lane & 1
+                    238 => m.flow.index.to_u32()
+                    241 => mask_of(m.first)
+                    243 => m.initial
+                    245 => 0x3ff0_0000
+                    247 => 0x3fe0_0000
+                    249 => 0x3f80_0000
+                    251 => 0xffff_ffff
+                    252 => 0x3f00_0000
+                    253 => g.literal[channel.to_u64()]
+                    254 => m.file[(PREVIOUS + channel).to_u64()][id]
+                    255 => m.file[SCALAR.to_u64()][id]
+                    _ => fail cafe.argument()
+                }
+            }
+            args[slot][n.to_u64()] = ins.operand(n, field, raw, fp)
+        }
+        if ins.produces && (!ins.two || ins.b & 16 != 0) {
+            let register = (ins.b >> 21) & 127
+            let relative = ins.b & 1 << 28 != 0
+            let t = limits.temporary(register, relative, ins.channel)?
+            if t != NONE { outs[slot] = TEMPORARIES + 4 * t + ins.channel }
+            else {
+                let r = limits.destination(register, relative, offset, 1u32 << ins.channel)?
+                if r != NONE { outs[slot] = 4 * r + ins.channel }
+            }
+        }
+    }
+    let answers = g.answers(args, enabled, fp)?
+    m.latched = args
+    m.outs = outs
+    m.latched_fp = fp
+    if consumed & 1 != 0 { m.results[id][0] = 0 }
+    if consumed & 2 != 0 { m.results[id][1] = 0 }
+    for i in PREVIOUS..PREVIOUS + 5 { m.file[i.to_u64()][id] = 0 }
+    for i in 0..5u64 {
+        if enabled & 1u32 << i.to_u32() == 0 { continue }
+        let ins = g.ops[i]
+        let answer = answers[i]
+        let value = args[i][0]
+        match ins.op.code {
+            0x15 | 0x16 | 0x18 | 0x60 => m.address[id][ins.channel.to_u64()] = answer.bits.to_i32()
+            0x57 => { m.fp[id] = value & 3; m.fp_used = true }
+            0x58 => m.constant[id][0] = value.to_i32()
+            0x59 => m.constant[id][1] = value.to_i32()
+            0x5a => {
+                require(value <= 32768)?
+                m.local_limit[id] = value
+            }
+            _ => {}
+        }
+        if answer.kill { m.flow.kill(bit) }
+        if answer.predicate != 0 {
+            let success = answer.predicate == 2
+            if ins.flag(3) { m.predicate[id] = success }
+            if ins.flag(2) {
+                if ins.op.counter_push() && !c.saved {
+                    m.flow.push()?
+                    c.saved = true
+                }
+                if !success { c.passing &= ~bit }
+            }
+        }
+        if !ins.produces { continue }
+        let result = ins.modify(answer.bits, fp)
+        if i == 0 || i == 4 || ins.op.code != 0x50 && ins.op.code != 0x51 && ins.op.code != 0x53 { m.file[PREVIOUS.to_u64() + i][id] = result }
+        if outs[i] != NONE {
+            m.file[outs[i].to_u64()][id] = result
+            if outs[i] >= TEMPORARIES { m.temporaries_used = true }
+        }
+    }
+}

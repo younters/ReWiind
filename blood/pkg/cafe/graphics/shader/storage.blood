@@ -1,0 +1,193 @@
+/// Ordered memory effects. Scratch, reduction and linear reads are coherent with earlier stores.
+/// Streams and geometry records travel to the draw stage with their actual component masks.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+enum Area { Output, Scratch, Reduction, Linear, Pixel, Local }
+
+/// Words private to a lane, zero until written.
+fn exchange(mut store: Vec<u32>, at: u64, count: u64, mut data: [u32; 4], write: bool) {
+    if write {
+        while store.len() < at + count { store.push(0) }
+        for i in 0..count { store[at + i] = data[i] }
+    } else {
+        for i in 0..count { data[i] = if at + i < store.len() { store[at + i] } else { 0 } }
+    }
+}
+
+/// Move whole words in guest byte order. False means a helper lane read outside its storage and
+/// got zero.
+fn Machine.access(mut m: Machine, regs: Registers, mut memory: cafe.Memory, mut code: ProgramCache, lane: u32, area: Area, byte: u32, count: u32, mut data: [u32; 4], write: bool) -> bool fails { cafe.Failure } {
+    let id = lane.to_u64()
+    let helper = m.initial & 1u32 << lane == 0
+    let size = 4 * count
+    let end = byte.to_u64() + size.to_u64()
+    if write && (helper || m.preliminary && area != .Local && area != .Scratch) { return true }
+    if area == .Local {
+        if end > m.local_limit[id].to_u64() {
+            require(helper)?
+            data = [0; 4]
+            return false
+        }
+        m.private_used = true
+        exchange(mut m.local[id], (byte / 4).to_u64(), count.to_u64(), mut data, write)
+        return true
+    }
+    let (reg, step): (u32, u32) = match area {
+        .Scratch => {
+            let slot: u32 = match m.main.stage { .Export => 0, .Geometry => 1, .Pixel => 3, _ => 2 }
+            (0x08c50 + 8 * slot, regs.get(0x288b0 + 4 * slot))
+        }
+        .Reduction => (0x08c78, regs.get(0x288c4))
+        .Pixel => (0x08c70, regs.get(0x288c0))
+        _ => (0x08c70, 0)
+    }
+    let capacity = regs.get(reg + 4).to_u64() * 256
+    if area == .Scratch && (capacity == 0 || m.preliminary || helper) {
+        if end > 16384 {
+            require(helper)?
+            data = [0; 4]
+            return false
+        }
+        m.private_used = true
+        exchange(mut m.scratch[id], (byte / 4).to_u64(), count.to_u64(), mut data, write)
+        return true
+    }
+    require(capacity != 0)?
+    code.ordered = true
+    let stride = if step == 0 { capacity } else { step.to_u64() * 4 }
+    require(stride <= capacity)?
+    let start = regs.get(reg).to_u64() * 256 + m.ordinal[id] % (capacity / stride) * stride + byte.to_u64()
+    let address = start.to_u32()
+    if end > stride || start + size.to_u64() > 1u64 << 32 { fail cafe.unreadable(0, address, size, write) }
+    regs.span(memory, reg, address, size, write)?
+    if !write && (area == .Reduction || area == .Linear) { regs.span(memory, reg, address, size, true)? }
+    if write {
+        // Guest stores are always individual enabled words.
+        if m.width == 4 && m.initial != 15 { m.quad.before_store(memory, address)? }
+        let bytes = Bits.join(data).to_bytes()
+        if !memory.write(address, bytes[0..size.to_u64()]) { fail cafe.unreadable(0, address, size, true) }
+        return true
+    }
+    let out: [u8; 16] = [0; 16]
+    let done = if m.preliminary { memory.read_original(address, mut out[0..size.to_u64()]) } else { memory.read(address, mut out[0..size.to_u64()]) }
+    if !done { fail cafe.unreadable(0, address, size, false) }
+    data = Bits.from_bytes(out).words()
+    true
+}
+
+/// Append an output word, or replace an earlier one at the same place. `fresh` is the first
+/// offset of each stream above every earlier one.
+fn put_store(mut out: Vec<Store>, mut fresh: [u32; 4], stream: u32, offset: u32, value: u32) {
+    if offset >= fresh[stream.to_u64()] { fresh[stream.to_u64()] = offset + 1 } else {
+        for i in 0..out.len() { if out[i].stream == stream && out[i].offset == offset { out[i].value = value; return } }
+    }
+    out.push(Store { stream, offset, value })
+}
+
+fn Machine.memory_export(mut m: Machine, regs: Registers, mut memory: cafe.Memory, mut code: ProgramCache, a: u32, b: u32, op: u32, mask: u32) fails { cafe.Failure } {
+    let write = a & 1 << 14 == 0
+    let stage = m.code.stage
+    let area: Area = match op {
+        0x20 | 0x21 | 0x22 | 0x23 => {
+            require(write && (stage == .Vertex || stage == .Copy))?
+            .Output
+        }
+        0x24 => .Scratch
+        0x25 => .Reduction
+        0x26 => {
+            require(write && (stage == .Export || stage == .Geometry || stage == .Pixel))?
+            if stage == .Pixel { .Pixel } else { .Output }
+        }
+        0x3a => .Linear
+        _ => fail cafe.argument()
+    }
+    let channels = (b >> 12) & 15
+    if channels == 0 { return }
+    let size = 1 + (a >> 30)
+    let relative = a & 1 << 22 != 0
+    let limits = m.main.limits
+    for lane in 0..m.width {
+        if mask & 1u32 << lane == 0 { continue }
+        let id = lane.to_u64()
+        let index = if a & 1 << 13 != 0 { m.file[(4 * limits.source((a >> 23) & 127, false, 0, 0)?).to_u64()][id] } else { 0 }
+        for burst in 0..((b >> 17) & 15) + 1 {
+            if index.to_u64() + burst.to_u64() > (b & 4095).to_u64() { break }
+            let register = ((a >> 15) & 127) + burst
+            let word = ((a & 8191) + index + burst) * size
+            for channel in 0..4u32 {
+                if channels & 1u32 << channel == 0 { continue }
+                let offset = word + channel
+                let data: [u32; 4] = [0; 4]
+                if !write {
+                    let to = limits.destination(register, relative, m.flow.index, 1u32 << channel)?
+                    if to == NONE { continue }
+                    let _ = m.access(regs, mut memory, mut code, lane, area, 4 * offset, 1, mut data, false)?
+                    m.file[(4 * to + channel).to_u64()][id] = data[0]
+                    continue
+                }
+                data[0] = m.file[(4 * limits.source(register, relative, m.flow.index, channel)? + channel).to_u64()][id]
+                if area != .Output { let _ = m.access(regs, mut memory, mut code, lane, area, 4 * offset, 1, mut data, true)? }
+                else if !m.preliminary {
+                    if op == 0x26 { put_store(mut m.vertex.ring, mut m.fresh, 0, offset, data[0]) } else { put_store(mut m.vertex.streams, mut m.fresh, op - 0x20, offset, data[0]) }
+                }
+            }
+        }
+    }
+}
+
+fn Machine.memory_instruction(mut m: Machine, regs: Registers, mut memory: cafe.Memory, mut code: ProgramCache, words: [u32; 4], mask: u32) fails { cafe.Failure } {
+    let (a, b, c) = (words[0], words[1], words[2])
+    require(a & 0xc000_e000 == 0 && b & 0x0020_0100 == 0 && c & 0x000c_e000 == 0x0008_0000 && words[3] == 0)?
+    let kind = (a >> 8) & 7
+    let area: Area = match kind { 0 => .Scratch, 1 => .Reduction, 2 => .Linear, 4 | 5 => .Local, _ => fail cafe.argument() }
+    let store = kind == 4
+    let count = 1 + ((a >> 5) & 3)
+    let swap = 1u32 << ((c >> 16) & 3)
+    require(count != 3 && swap <= 4)?
+    let mapping: [u32; 4] = if store { [0; 4] } else { selectors(b >> 9)? }
+    let converted = (b >> 22) & 63 != 0
+    let field = Attribute {}
+    if converted {
+        // A local store has no destination, but its format still has to fit the element.
+        field = Attribute.new(if store { b & ~(0xfff << 9) } else { b }, 0)?
+        require(field.bytes <= 4 * count)?
+    }
+    let source = (a >> 16) & 127
+    let relative = a & 1 << 23 != 0
+    let limits = m.main.limits
+    for lane in 0..m.width {
+        if mask & 1u32 << lane == 0 { continue }
+        let id = lane.to_u64()
+        let index: u32 = 0
+        if a & 1 << 12 != 0 {
+            let channel = (a >> 24) & 3
+            index = m.at_entry(limits.source(source, relative, m.flow.index, channel)?, channel, id)
+        }
+        for burst in 0..((a >> 26) & 15) + 1 {
+            if index.to_u64() + burst.to_u64() > (c >> 20).to_u64() { break }
+            let offset = ((c & 8191) + index + burst) * 4 * count
+            let data: [u32; 4] = [0; 4]
+            if store {
+                for i in 0..count { data[i.to_u64()] = m.at_entry(limits.source(source + burst, relative, m.flow.index, i)?, i, id) }
+                data = Bits.join(data).swap(swap).words()
+                let _ = m.access(regs, mut memory, mut code, lane, area, offset, count, mut data, true)?
+                continue
+            }
+            let loaded = try { m.access(regs, mut memory, mut code, lane, area, offset, count, mut data, false)? } catch { e => {
+                m.excuse(lane, move e)?
+                data = [0; 4]
+                false
+            } }
+            let raw = Bits.join(data).swap(swap)
+            data = raw.words()
+            if kind == 5 { m.results[id] = [data[0], data[1]] }
+            let write = write_mask(mapping)
+            if write == 0 { continue }
+            let to = limits.destination((b & 127) + burst, b & 128 != 0, m.flow.index, write)?
+            if to == NONE { continue }
+            if converted { m.assign(to, id, if loaded { field.unpack(raw) } else { [0; 4] }, field.selectors, field.one()) }
+            else { m.assign(to, id, data, mapping, 1) }
+        }
+    }
+}

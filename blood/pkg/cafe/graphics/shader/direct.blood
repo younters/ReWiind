@@ -1,0 +1,212 @@
+/// Within a draw, unconditional arithmetic with direct operands reads the same constants and
+/// register locations for every lane. A plan keeps the checked locations, never register data,
+/// and runs all lanes of an instruction together.
+namespace cafe.graphics
+
+/// Places in the register file: four channels for each of 128 registers and 15 temporaries, then
+/// the previous vector and scalar results.
+const TEMPORARIES: u32 = 512
+const PREVIOUS: u32 = 572
+const SCALAR: u32 = 576
+const FILE: u64 = 577
+
+const FLUSH: u32 = 1
+const ABSOLUTE: u32 = 2
+const NEGATIVE: u32 = 4
+
+@derive(Copy)
+struct Input {
+    place: u32 = NONE
+    value: u32 = 0
+    /// Modifiers of a binary32 operand: bits kept, bits flipped.
+    keep: u32 = 0xffff_ffff
+    flip: u32 = 0
+    /// Rarer changes: flushing, or modifiers of an integer.
+    extra: u32 = 0
+}
+
+@derive(Copy)
+struct Planned {
+    code: u32 = 0
+    slot: u32 = 0
+    out: u32 = NONE
+    /// Output scale, then a clamp and a flush bit. Zero leaves the result alone.
+    post: u32 = 0
+    inputs: [Input; 3] = [Input {}; 3]
+}
+
+@derive(Copy)
+struct Plan { steps: [Planned; 5] = [Planned {}; 5], count: u32 = 0, key: u64 = 0, fp: u32 = 0, temporaries: bool = false }
+
+@inline
+fn Plan.fits(p: Plan, key: u64, fp: [u32; 4], lanes: u32) -> bool {
+    if p.key != key { return false }
+    let left = lanes
+    while left != 0 {
+        if fp[left.trailing_zeros().to_u64()] != p.fp { return false }
+        left &= left - 1
+    }
+    true
+}
+
+/// Only independent single results and sums over the vector slots. Everything that touches
+/// predicates, addresses or modes stays with the general evaluator.
+fn plannable(op: Op) -> bool {
+    let c = op.code
+    c <= 6 || within(c, 8, 0x14) || c == 0x19 || c == 0x1a || within(c, 0x30, 0x3f) || c == 0x50 || c == 0x51 || c == 0x53 ||
+        c == 0x5b || c == 0x5c || within(c, 0x61, 0x79) || within(c, 0x104, 0x107) || within(c, 0x10c, 0x11a) || within(c, 0x11c, 0x11e)
+}
+
+/// Called only after the general path read and evaluated a real lane. No guest memory is read.
+fn Machine.prepare(m: Machine, g: Group, key: u64) -> Plan {
+    let p = Plan { key, fp: m.latched_fp }
+    let limits = m.main.limits
+    for slot in 0..5u64 {
+        if g.present & 1u32 << slot.to_u32() == 0 { continue }
+        let ins = g.ops[slot]
+        if !plannable(ins.op) || ins.a & 3 << 29 != 0 || ins.b & 1 << 28 != 0 { return Plan {} }
+        let step = Planned { code: ins.op.code, slot: slot.to_u32(), out: m.outs[slot] }
+        for n in 0..ins.live {
+            let field = ins.field(n)
+            let selector = field & 511
+            let channel = (field >> 10) & 3
+            if field & 512 != 0 { return Plan {} }
+            let input = Input { value: m.latched[slot][n.to_u64()] }
+            if selector < 128 {
+                let t = try { limits.temporary(selector, false, channel)? } catch { _ => return Plan {} }
+                input.place = (if t != NONE { TEMPORARIES + 4 * t } else { 4 * selector }) + channel
+            } else if selector == 254 { input.place = PREVIOUS + channel }
+            else if selector == 255 { input.place = SCALAR }
+            else if !(selector < 192 || within(selector, 248, 253) || selector >= 256) { return Plan {} }
+            if input.place != NONE { input.modifiers(ins, n, field, p.fp) }
+            step.inputs[n.to_u64()] = input
+        }
+        let d = ins.double(p.fp)
+        let plain = ins.op.code == 0x19 && !ins.flag(0) && ins.a & 4096 == 0
+        if !ins.op.integer_output() && !(d.scale == 0 && !d.clamp && (p.fp & 2 == 0 || plain)) {
+            step.post = d.scale | (if d.clamp { 4 } else { 0 }) | (if p.fp & 2 != 0 { 8 } else { 0 })
+        }
+        if step.out != NONE && step.out >= TEMPORARIES { p.temporaries = true }
+        p.steps[p.count.to_u64()] = step
+        p.count += 1
+    }
+    p
+}
+
+fn Input.modifiers(mut input: Input, ins: Instruction, n: u32, field: u32, fp: u32) {
+    let absolute = ins.flag(n)
+    let negative = field & 4096 != 0
+    if ins.op.integer_input(n) {
+        input.extra = (if absolute { ABSOLUTE } else { 0 }) | (if negative { NEGATIVE } else { 0 })
+        return
+    }
+    if absolute { input.keep = 0x7fff_ffff }
+    if negative { input.flip = 0x8000_0000 }
+    let plain = ins.op.code == 0x19 && ins.b & (3 << 5 | 1 << 31) == 0 && !absolute && !negative
+    if fp & 1 != 0 && !plain { input.extra = FLUSH }
+}
+
+@inline
+fn Input.fetch(i: Input, file: [[u32; 4]]) -> [u32; 4] {
+    if i.place == NONE { return [i.value; 4] }
+    let v = file[i.place.to_u64()]
+    let out: [u32; 4] = [v[0] & i.keep ^ i.flip, v[1] & i.keep ^ i.flip, v[2] & i.keep ^ i.flip, v[3] & i.keep ^ i.flip]
+    if i.extra != 0 {
+        for l in 0..4u64 { out[l] = if i.extra == FLUSH { flush(out[l]) } else { integer_modifiers(out[l], i.extra & ABSOLUTE != 0, i.extra & NEGATIVE != 0) } }
+    }
+    out
+}
+
+@inline
+fn f(x: u32) -> f32 { std.f32.from_bits(x) }
+
+/// One operation over four lanes. Lanes outside the mask hold anything.
+fn lanes(code: u32, a: [u32; 4], b: [u32; 4], c: [u32; 4], mask: u32) -> [u32; 4] fails { cafe.Failure } {
+    match code {
+        0 => [rounded(f(a[0]) + f(b[0])), rounded(f(a[1]) + f(b[1])), rounded(f(a[2]) + f(b[2])), rounded(f(a[3]) + f(b[3]))]
+        1 => [rounded(product(f(a[0]), f(b[0]), false)), rounded(product(f(a[1]), f(b[1]), false)),
+            rounded(product(f(a[2]), f(b[2]), false)), rounded(product(f(a[3]), f(b[3]), false))]
+        2 => [rounded(f(a[0]) * f(b[0])), rounded(f(a[1]) * f(b[1])), rounded(f(a[2]) * f(b[2])), rounded(f(a[3]) * f(b[3]))]
+        0x19 => a
+        0x1a => [0; 4]
+        0x110 => [rounded(product(f(a[0]), f(b[0]), false) + f(c[0])), rounded(product(f(a[1]), f(b[1]), false) + f(c[1])),
+            rounded(product(f(a[2]), f(b[2]), false) + f(c[2])), rounded(product(f(a[3]), f(b[3]), false) + f(c[3]))]
+        0x114 => [rounded(f(a[0]) * f(b[0]) + f(c[0])), rounded(f(a[1]) * f(b[1]) + f(c[1])),
+            rounded(f(a[2]) * f(b[2]) + f(c[2])), rounded(f(a[3]) * f(b[3]) + f(c[3]))]
+        _ => {
+            let out: [u32; 4] = [0; 4]
+            let left = mask
+            while left != 0 {
+                let l = left.trailing_zeros().to_u64()
+                out[l] = evaluate(Op { code }, a[l], b[l], c[l])?.bits
+                left &= left - 1
+            }
+            out
+        }
+    }
+}
+
+/// Run the plan on the lanes of a mask. All sources precede every write, and the scalar slot
+/// commits last even where it aliases a vector destination.
+fn Plan.apply(p: Plan, mut file: [[u32; 4]], mask: u32, live: u32) fails { cafe.Failure } {
+    let out: [[u32; 4]; 5] = [[0; 4]; 5]
+    let previous: [[u32; 4]; 5] = [[0; 4]; 5]
+    let i: u64 = 0
+    while i < p.count.to_u64() {
+        let code = p.steps[i].code
+        let slot = p.steps[i].slot.to_u64()
+        if code >= 0x50 && code <= 0x53 {
+            // The four vector slots come first and share one result.
+            let a: [[u32; 4]; 4] = [[0; 4]; 4]
+            let b: [[u32; 4]; 4] = [[0; 4]; 4]
+            for n in 0..4u64 {
+                a[n] = p.steps[n].inputs[0].fetch(file)
+                b[n] = p.steps[n].inputs[1].fetch(file)
+            }
+            let sum: [u32; 4] = [0; 4]
+            if code == 0x50 {
+                for l in 0..4u64 {
+                    sum[l] = rounded(product(f(a[0][l]), f(b[0][l]), false) + product(f(a[1][l]), f(b[1][l]), false) +
+                        product(f(a[2][l]), f(b[2][l]), false) + product(f(a[3][l]), f(b[3][l]), false))
+                }
+            } else if code == 0x51 {
+                for l in 0..4u64 { sum[l] = rounded(f(a[0][l]) * f(b[0][l]) + f(a[1][l]) * f(b[1][l]) + f(a[2][l]) * f(b[2][l]) + f(a[3][l]) * f(b[3][l])) }
+            } else {
+                for l in 0..4u64 { sum[l] = reduce(code, [a[0][l], a[1][l], a[2][l], a[3][l]], [0; 4])?[0] }
+            }
+            for n in 0..4u64 { out[n] = post_scale(sum, p.steps[n].post) }
+            previous[0] = out[0]
+            i += 4
+            continue
+        }
+        let a = p.steps[i].inputs[0].fetch(file)
+        let r = if code == 0x19 { a } else {
+            let b = p.steps[i].inputs[1].fetch(file)
+            let c: [u32; 4] = if code >= THREE { p.steps[i].inputs[2].fetch(file) } else { [0; 4] }
+            lanes(code, a, b, c, mask)?
+        }
+        out[slot] = post_scale(r, p.steps[i].post)
+        previous[slot] = out[slot]
+        i += 1
+    }
+    if mask == live {
+        for n in 0..5u64 { file[PREVIOUS.to_u64() + n] = previous[n] }
+        for n in 0..p.count.to_u64() { if p.steps[n].out != NONE { file[p.steps[n].out.to_u64()] = out[p.steps[n].slot.to_u64()] } }
+        return
+    }
+    let left = mask
+    while left != 0 {
+        let l = left.trailing_zeros().to_u64()
+        for n in 0..5u64 { file[PREVIOUS.to_u64() + n][l] = previous[n][l] }
+        for n in 0..p.count.to_u64() { if p.steps[n].out != NONE { file[p.steps[n].out.to_u64()][l] = out[p.steps[n].slot.to_u64()][l] } }
+        left &= left - 1
+    }
+}
+
+@inline
+fn post_scale(values: [u32; 4], post: u32) -> [u32; 4] {
+    if post == 0 { return values }
+    let clamp = post & 4 != 0
+    let fp = (post & 8) >> 2
+    [rescaled(values[0], post & 3, clamp, fp), rescaled(values[1], post & 3, clamp, fp), rescaled(values[2], post & 3, clamp, fp), rescaled(values[3], post & 3, clamp, fp)]
+}
