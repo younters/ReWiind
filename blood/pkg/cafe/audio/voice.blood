@@ -1,0 +1,351 @@
+/// Voice ownership, apart from playback. A stopped voice is still live, and a displaced voice
+/// keeps its address until its owner's callback returns.
+namespace cafe.audio
+
+const RECORDS: u32 = 0x0156_0000
+const STRIDE: u32 = 0x58
+const COUNT: u64 = 96
+const CALLBACK: u32 = 0x20
+const USER: u32 = 0x24
+const EXTENDED_CALLBACK: u32 = 0x48
+/// The words of a voice record that belong to the application.
+const APPLICATION_WORDS: [u32; 3] = [CALLBACK, USER, EXTENDED_CALLBACK]
+
+fn record_address(slot: u64) -> u32 { RECORDS + STRIDE * slot.to_u32() }
+
+fn voice_index(at: u32) -> u64 fails { cafe.Failure } {
+    let offset = at.wrapping_sub(RECORDS)
+    if offset % STRIDE != 0 || offset >= COUNT.to_u32() * STRIDE { fail cafe.argument() }
+    (offset / STRIDE).to_u64()
+}
+
+@derive(Copy)
+struct Protection { owner: u32 = 0, depth: u32 = 0 }
+
+fn Protection.held(p: Protection) -> bool { p.depth != 0 }
+fn Protection.permit(p: Protection, thread: u32) fails { cafe.Failure } { if p.held() && p.owner != thread { fail cafe.argument() } }
+fn Protection.exit(mut p: Protection, thread: u32) { if p.owner == thread { p = Protection {} } }
+
+fn Protection.change(mut p: Protection, thread: u32, begin: bool) -> cafe.Return {
+    if p.held() && p.owner != thread || begin && p.depth == 0x7fff_ffff || !begin && p.depth == 0 { return status(-1) }
+    if begin {
+        p.owner = thread
+        p.depth += 1
+    } else { p.depth -= 1 }
+    .Word(p.depth)
+}
+
+/// A level that changes by a step after each sample.
+@derive(Copy)
+struct Gain { value: u16 = 0, step: i16 = 0 }
+
+fn gain_of(pair: u32) -> Gain { Gain { value: (pair >> 16).to_u16(), step: pair.to_i16() } }
+
+@inline
+fn Gain.apply(mut g: Gain, sample: i32) -> i32 {
+    let out = scale(sample, g.value)
+    let next = g.value.to_i32() + g.step.to_i32()
+    g.value = (if next < 0 { 0 } else if next > 65535 { 65535 } else { next }).to_u16()
+    out
+}
+
+@derive(Copy)
+pub struct Owner { priority: u32 = 0, callback: u32 = 0, extended: bool = false, user: u32 = 0 }
+
+fn Owner.callback_offset(o: Owner) -> u32 { if o.extended { EXTENDED_CALLBACK } else { CALLBACK } }
+
+@derive(Copy)
+struct Voice {
+    live: bool = false
+    owner: Owner = Owner {}
+    age: u64 = 0
+    playing: bool = false
+    renderer: u32 = 0
+    protection: Protection = Protection {}
+    source: Source = Source {}
+    filters: Filters = Filters {}
+    envelope: Gain = Gain { value: UNITY }
+    sends: [Gain; 60] = [Gain {}; 60]
+    remote: bool = false
+    channel: Option<Channel> = .None
+}
+
+struct Displaced {
+    slot: u64
+    thread: u32
+    voice: Voice
+    /// Ownership of the samples can end before the readable record does.
+    binding: Option<(u32, u32)>
+    cancelled: bool = false
+    released: bool = false
+}
+
+struct Voices {
+    slots: Vec<Voice> = []
+    serial: u64 = 0
+    renderer: u32 = 2
+    mode: Option<u32> = .None
+}
+
+fn Voice.record(v: Voice, slot: u64, displaced: bool) -> [u32; 22] {
+    let f: [u32; 22] = [0; 22]
+    f[0] = slot.to_u32()
+    f[1] = if v.playing { 1 } else { 0 }
+    f[2] = v.envelope.value.to_u32()
+    f[3] = v.renderer
+    f[7] = v.owner.priority
+    f[(v.owner.callback_offset() / 4).to_u64()] = v.owner.callback
+    f[(USER / 4).to_u64()] = v.owner.user
+    let offsets = v.source.offsets()
+    for i in 0..5u64 { f[13 + i] = offsets[i] }
+    f[19] = if displaced { 1 } else { 0 }
+    f
+}
+
+fn Voice.refresh(v: Voice, mut s: cafe.System, slot: u64, displaced: bool) {
+    let base = record_address(slot)
+    let record = v.record(slot, displaced)
+    for offset in APPLICATION_WORDS { record[(offset / 4).to_u64()] = s.word(base + offset) }
+    if displaced { let _ = s.memory.set_record_words(base, []) }
+    let _ = s.memory.update_ro(base, words(record))
+}
+
+fn Voice.set_mix(mut v: Voice, s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let d = s.args[1].to_u64()
+    let i = s.args[2].to_u64()
+    let matrix = s.args[3]
+    if d >= DEVICES { return status(-1) }
+    if i >= device_count(d) { return status(-2) }
+    let channels = device_channels(d)
+    span(s, 4, matrix, channels.to_u32() * 16, 2, false)?
+    for channel in 0..channels {
+        for bus in 0..(if d == REMOTE { 1u64 } else { 4 }) {
+            v.sends[lane(d, i, channel, bus)] = gain_of(s.word(matrix + 16 * channel.to_u32() + 4 * bus.to_u32()))
+        }
+    }
+    status(0)
+}
+
+/// Convert once per voice, then route whole runs, so a silent send costs one test a frame.
+fn Voice.render(mut v: Voice, bytes: [u8], mut b: Buses) fails { cafe.Failure } {
+    b.playing += 1
+    b.remote = b.remote || v.remote
+    let main: [i32; 96] = [0; 96]
+    let far: [i32; 96] = [0; 96]
+    let count: u64 = 0
+    while count < INPUT {
+        let (sample, stop) = v.source.next(bytes)?
+        let out = v.envelope.apply(v.filters.apply(sample))
+        main[count] = out
+        if v.remote { far[count] = v.filters.remote(out) }
+        count += 1
+        if stop { v.playing = false; break }
+    }
+    b.samples += count
+    for wire in 0..LANES {
+        let gain = v.sends[wire]
+        if gain.value == 0 && gain.step == 0 { continue }
+        let at = wire * INPUT
+        if wire < lane(REMOTE, 0, 0, 0) { mix(mut b.sums[at..at + count], main[0..count], mut gain) }
+        else { mix(mut b.sums[at..at + count], far[0..count], mut gain) }
+        v.sends[wire] = gain
+    }
+}
+
+fn mix(mut sums: [i64], samples: [i32], mut gain: Gain) {
+    if gain.step == 0 {
+        let level = gain.value
+        for i in 0..samples.len { sums[i] += scale(samples[i], level).to_i64() }
+        return
+    }
+    for i in 0..samples.len { sums[i] += gain.apply(samples[i]).to_i64() }
+}
+
+/// The slot of a live voice.
+fn State.live(own: State, slot: u64) -> u64 fails { cafe.Failure } {
+    own.active()?
+    if !own.session.voices.slots[slot].live { fail cafe.argument() }
+    slot
+}
+
+fn State.install_voice(mut own: State, mut s: cafe.System, slot: u64, owner: Owner, replace: bool) -> cafe.Return fails { cafe.Failure } {
+    own.active()?
+    own.session.voices.serial += 1
+    let voice = Voice { live: true, owner, age: own.session.voices.serial, renderer: own.session.voices.renderer }
+    let base = record_address(slot)
+    let data = words(voice.record(slot, false))
+    // Reuse also resets the callback word of the other kind.
+    if replace { let _ = s.memory.update_ro(base, data) }
+    else { try { s.memory.map(base, data, .Read)? } catch { cafe.Error { reason } => fail .Host { message: reason } } }
+    let _ = s.memory.set_record_words(base, APPLICATION_WORDS)
+    own.session.voices.slots[slot] = voice
+    .Word(base)
+}
+
+/// Render on copies until every packet has proved good, so a late failure advances nothing.
+fn Voices.render(mut p: Voices, mut s: cafe.System, move sums: Vec<i64>) -> Buses fails { cafe.Failure } {
+    let b = Buses { sums }
+    b.clear()
+    let changed: Vec<(u64, Voice)> = []
+    for slot in 0..COUNT {
+        if !p.slots[slot].live || !p.slots[slot].playing || p.slots[slot].protection.held() { continue }
+        let next = p.slots[slot]
+        let (at, size) = next.source.data.check(s, 1, next.source.cursor.position)?
+        if cafe.in_aperture(at) { next.render(read(s, at, size), mut b)? } else { next.render(s.memory.span(at, size), mut b)? }
+        changed.push((slot, next))
+    }
+    for (slot, voice) in changed {
+        if p.slots[slot].record(slot, false) != voice.record(slot, false) { voice.refresh(mut s, slot, false) }
+        p.slots[slot] = voice
+    }
+    b
+}
+
+fn State.end_session(mut own: State, mut s: cafe.System) {
+    if own.session.open {
+        if own.session.output.is_some() { for at in DMA { let _ = s.memory.unmap(at) } }
+        for slot in 0..COUNT { if own.session.voices.slots[slot].live { let _ = s.memory.unmap(record_address(slot)) } }
+        own.session = Session {}
+    }
+    for old in mut own.displaced {
+        old.cancelled = true
+        old.binding = .None
+    }
+}
+
+fn State.old(own: State, slot: u64) -> Option<u64> { own.displaced.find_index({ d => d.slot == slot }) }
+
+fn State.acquire(mut own: State, mut s: cafe.System, extended: bool) -> cafe.Return fails { cafe.Failure } {
+    let priority = s.args[0]
+    own.active()?
+    if priority < 1 || priority > 31 { return status(0) }
+    optional_callback(s, 2, s.args[1])?
+    let owner = Owner { priority, callback: s.args[1], extended, user: s.args[2] }
+    for slot in 0..COUNT {
+        if !own.session.voices.slots[slot].live && own.old(slot).is_none() { return own.install_voice(mut s, slot, owner, false)? }
+    }
+    let victim: Option<u64> = .None
+    for i in 0..COUNT {
+        let v = own.session.voices.slots[i]
+        if !v.live || v.owner.priority >= priority || v.protection.held() { continue }
+        if victim is .Some(j) {
+            let best = own.session.voices.slots[j]
+            if (best.owner.priority, best.age) <= (v.owner.priority, v.age) { continue }
+        }
+        victim = .Some(i)
+    }
+    let slot = victim ?? return status(0)
+    let old = own.session.voices.slots[slot]
+    // The guest may have changed its callback. The other kind's word has no effect.
+    let base = record_address(slot)
+    let target = s.word(base + old.owner.callback_offset())
+    if target == 0 { return own.install_voice(mut s, slot, owner, true)? }
+    callback(s, 2, target)?
+    let args: Vec<u32> = [base]
+    if old.owner.extended { args.push(s.word(base + USER)); args.push(1) }
+    old.channel = .None
+    old.refresh(mut s, slot, true)
+    own.session.voices.slots[slot].live = false
+    own.displaced.push(Displaced { slot, thread: s.thread, voice: old, binding: old.source.area() })
+    .Callback { target, args, resume: .Audio(.Displaced { slot, owner }) }
+}
+
+fn State.displaced_returned(mut own: State, mut s: cafe.System, slot: u64, owner: Owner) -> cafe.Return fails { cafe.Failure } {
+    let i = own.old(slot) ?? fail cafe.argument()
+    let cancelled = own.displaced[i].cancelled
+    let _ = own.displaced.try_remove(i)
+    if cancelled {
+        let _ = s.memory.unmap(record_address(slot))
+        return status(0)
+    }
+    own.install_voice(mut s, slot, owner, true)?
+}
+
+fn State.voice(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let at = s.args[0]
+    let value = s.args[1]
+    match symbol {
+        "AXUserBegin" | "AXUserEnd" => { own.active()?; return own.session.protection.change(s.thread, symbol == "AXUserBegin") }
+        "AXUserIsProtected" => { own.active()?; return word_of(own.session.protection.held()) }
+        "AXAcquireVoice" => return own.acquire(mut s, false)?
+        "AXAcquireVoiceEx" => return own.acquire(mut s, true)?
+        "AXSetDefaultMixerSelect" => {
+            own.active()?
+            if at > 2 { return status(-13) }
+            own.session.voices.renderer = at
+            return status(0)
+        }
+        _ => {}
+    }
+    let slot = voice_index(at)?
+    // A displaced record still answers queries.
+    let old = own.old(slot)
+    let current = if old is .Some(i) { own.displaced[i].voice } else { own.session.voices.slots[own.live(slot)?] }
+    match symbol {
+        "AXVoiceIsProtected" => return word_of(current.protection.held())
+        "AXIsVoiceRunning" => return word_of(current.playing)
+        "AXGetVoiceLoopCount" => return .Word(current.source.cursor.loops)
+        "AXGetVoiceCurrentOffsetEx" => return .Word(current.source.current(value)?)
+        "AXGetVoiceOffsets" => {
+            own.output(s, 2, value, 20, 4)?
+            s.put(value, words(current.source.offsets()))
+            return .Void
+        }
+        "AXVoiceBegin" | "AXVoiceEnd" => {
+            let i = own.live(slot)?
+            return own.session.voices.slots[i].protection.change(s.thread, symbol == "AXVoiceBegin")
+        }
+        _ => {}
+    }
+    current.protection.permit(s.thread)?
+    if symbol == "AXFreeVoice" {
+        if old is .Some(i) {
+            if own.displaced[i].released || own.displaced[i].cancelled { fail cafe.argument() }
+            own.displaced[i].released = true
+            own.displaced[i].binding = .None
+        } else {
+            own.session.voices.slots[slot].live = false
+            let _ = s.memory.unmap(at)
+        }
+        return .Void
+    }
+    let voice = own.session.voices.slots[own.live(slot)?]
+    let result = own.changed(s, mut voice, symbol)?
+    if own.session.voices.slots[slot].record(slot, false) != voice.record(slot, false) { voice.refresh(mut s, slot, false) }
+    own.session.voices.slots[slot] = voice
+    result
+}
+
+/// Apply one setter to a copy of the voice. A copy that a refusal leaves unchanged is harmless
+/// to keep.
+fn State.changed(own: State, s: cafe.System, mut voice: Voice, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let value = s.args[1]
+    match symbol {
+        "AXSetVoicePriority" => {
+            if value < 1 || value > 31 { fail cafe.argument() }
+            voice.owner.priority = value
+        }
+        "AXSetVoiceMixerSelect" => {
+            if value > 2 { return status(-13) }
+            voice.renderer = value
+            return status(0)
+        }
+        "AXSetVoiceState" => {
+            if value > 1 || value != 0 && voice.source.area().is_none() { fail cafe.argument() }
+            voice.playing = value != 0
+        }
+        "AXSetVoiceOffsets" | "AXSetVoiceSamplesAddr" | "AXSetVoiceCurrentOffset" | "AXSetVoiceEndOffsetEx" |
+            "AXSetVoiceLoopOffsetEx" | "AXSetVoiceLoop" => {
+            let area = voice.source.bind(s, symbol)?
+            if s.media_written(area.0, area.1) || covers(own.effects.spans(), area) || overlaps(own.session.profile.span(), area) ||
+                covers(own.scratch(), area) { fail cafe.argument() }
+        }
+        "AXSetVoiceVe" => voice.envelope = gain_of(word(input(s, 2, 4, 2)?, 0))
+        "AXSetVoiceRmtOn" => voice.remote = value.to_u16() != 0
+        "AXSetVoiceDeviceMix" => return voice.set_mix(s)?
+        "AXSetVoiceLpf" | "AXSetVoiceLpfCoefs" | "AXSetVoiceBiquad" | "AXSetVoiceBiquadCoefs" | "AXSetVoiceRmtIIR" |
+            "AXSetVoiceRmtIIRCoefs" => voice.filters.set(s, symbol)?
+        _ => return voice.source.set(s, symbol)?
+    }
+    .Void
+}

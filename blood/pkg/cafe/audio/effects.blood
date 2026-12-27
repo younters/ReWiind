@@ -1,0 +1,327 @@
+/// The AXFX effects. Their objects and allocation hooks belong to the process, not to any
+/// audio session.
+namespace cafe.audio
+
+const HEAP_FREE: u32 = cafe.HEAP_ALLOC + 8
+const LIVE_LIMIT: u64 = 256
+
+@derive(Copy, Eq)
+enum Family { Chorus, Delay, Standard, High }
+
+@derive(Copy, Eq)
+enum Operation { Size, Start, Restart, Retune, Shutdown, Process }
+
+fn operation(symbol: str) -> Option<(Family, Operation)> {
+    for (name, family) in [("AXFXChorusExp", Family.Chorus), ("AXFXDelayExp", Family.Delay), ("AXFXReverbStdExp", Family.Standard), ("AXFXReverbHiExp", Family.High)] {
+        if !symbol.starts_with(name) { continue }
+        let rest: view str = symbol[name.len()..]
+        let op: Operation = match rest {
+            "GetMemSize" => .Size
+            "Init" => .Start
+            "Settings" => if family == .Chorus { return .None } else { .Restart }
+            "SettingsUpdate" => .Retune
+            "Shutdown" => .Shutdown
+            "Callback" => .Process
+            _ => return .None
+        }
+        return .Some((family, op))
+    }
+    .None
+}
+
+fn effect(symbol: str) -> bool { symbol == "AXFXGetHooks" || symbol == "AXFXSetHooks" || operation(symbol).is_some() }
+
+@derive(Copy)
+struct Block { address: u32, bytes: u32, release: u32 }
+
+fn Block.span(b: Block) -> (u32, u32) { (b.address, b.bytes) }
+fn Block.check(b: Block, s: cafe.System, arg: u32) fails { cafe.Failure } { span(s, arg, b.address, b.bytes, 4, true)? }
+
+fn Block.check_release(b: Block, s: cafe.System) fails { cafe.Failure } {
+    implicit_target(s, b.release)?
+    if b.release == HEAP_FREE && !cafe.runtime.can_release(s, b.address, b.bytes) { fail cafe.argument() }
+}
+
+struct Instance { object: u32, settings: Settings, block: Block, sound: Sound }
+
+fn new_instance(mut s: cafe.System, object: u32, settings: Settings, block: Block) -> Instance {
+    let sound = new_sound(block.address, settings)
+    s.fill(block.address, block.bytes, 0)
+    s.fill(object, settings.family.active() + 4, 0)
+    sound.publish(mut s, object, settings)
+    Instance { object, settings, block, sound }
+}
+
+@derive(Copy)
+struct Request { settings: Settings, release: u32, replacing: bool }
+
+@derive(Copy)
+enum Hook { Allocate { request: Request, lost: bool }, Release { old: Option<(u32, u32)> } }
+
+/// A waiting guest hook pins its object and, for a release, the old work area until the guest
+/// takes it back.
+struct Busy { object: u32, thread: u32, family: Family, action: Hook }
+
+struct Effects { hooks: Option<[u32; 2]> = .None, live: Vec<Instance> = [], busy: Vec<Busy> = [] }
+
+fn Effects.find(e: Effects, object: u32) -> Option<u64> { e.live.find_index({ i => i.object == object }) }
+fn Effects.waiting(e: Effects, object: u32) -> bool { e.busy.any({ b => b.object == object }) }
+
+fn Effects.targets(e: Effects, s: cafe.System) -> [u32; 2] { e.hooks ?? [s.word(cafe.HEAP_CELL), s.word(cafe.HEAP_CELL + 8)] }
+
+fn Effects.full(e: Effects) -> bool {
+    let count = e.live.len()
+    for b in e.busy { if b.action is .Allocate { request, .. } { if !request.replacing { count += 1 } } }
+    count >= LIVE_LIMIT
+}
+
+fn Effects.spans(e: Effects) -> Vec<(u32, u32)> {
+    let spans: Vec<(u32, u32)> = []
+    for i in e.live {
+        spans.push((i.object, i.settings.family.size()))
+        spans.push(i.block.span())
+    }
+    for b in e.busy {
+        if e.find(b.object).is_none() { spans.push((b.object, b.family.size())) }
+        if b.action is .Release { old: .Some(area) } { spans.push(area) }
+    }
+    spans
+}
+
+/// The callbacks and objects that went away with this range.
+fn Effects.free(mut e: Effects, area: (u32, u32)) -> Vec<(u32, u32)> {
+    for b in mut e.busy {
+        let action = b.action
+        b.action = match action {
+            .Allocate { request, lost } => {
+                let kept = request
+                kept.settings.retire(area)
+                .Allocate { request: kept, lost: lost || overlaps(area, (b.object, b.family.size())) }
+            }
+            .Release { old } => .Release { old: if old is .Some(held) { if overlaps(area, held) { .None } else { old } } else { .None } }
+        }
+    }
+    let ended: Vec<(u32, u32)> = []
+    for i in mut e.live {
+        if overlaps(area, (i.object, i.settings.family.size())) || overlaps(area, i.block.span()) { ended.push((i.settings.family.callback(), i.object)) }
+        else { i.settings.retire(area) }
+    }
+    e.live.retain({ i => !ended.any({ x => x.1 == i.object }) })
+    ended
+}
+
+fn implicit_target(s: cafe.System, at: u32) fails { cafe.Failure } {
+    if at == 0 || !s.memory.executable(at) { fail .Fault { detail: cafe.memory_fault("service_memory", at, 4, "execute") } }
+}
+
+/// The stack frame a hook would use, checked before the hook can see any state.
+fn hook_frame(s: cafe.System, record: (u32, u32), old: Option<Block>) -> (u32, u32) fails { cafe.Failure } {
+    let frame = std.num.max(s.stack & ~15, 64) - 64
+    if frame == 0 || !s.memory.check(frame, 64, true) { fail cafe.unallocated(frame, 64) }
+    if overlaps((frame, 64), record) { fail cafe.argument() }
+    if old is .Some(b) { if overlaps((frame, 64), b.span()) { fail cafe.argument() } }
+    (frame, 64)
+}
+
+fn State.effect_call(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let b = s.args[1]
+    if symbol == "AXFXSetHooks" {
+        if a == 0 && b == 0 { own.effects.hooks = .None; return .Void }
+        if a == 0 || b == 0 { fail cafe.argument() }
+        callback(s, 1, a)?
+        callback(s, 2, b)?
+        own.effects.hooks = .Some([a, b])
+        return .Void
+    }
+    if symbol == "AXFXGetHooks" {
+        own.output(s, 1, a, 4, 4)?
+        own.output(s, 2, b, 4, 4)?
+        if a == b { fail cafe.argument() }
+        let targets = own.effects.targets(s)
+        s.put_word(a, targets[0])
+        s.put_word(b, targets[1])
+        return .Void
+    }
+    let (family, op) = operation(symbol) ?? fail cafe.fault("unresolved_import")
+    if op == .Process { return own.process_effect(mut s, family)? }
+    let record = (a, family.size())
+    span(s, 1, a, record.1, 4, op != .Size)?
+    if op == .Size {
+        if family.layout(s, a) is .Some(l) { return .Word(l.bytes) }
+        return .Word(0xffff_ffff)
+    }
+    if own.effects.waiting(a) { if op == .Shutdown { fail cafe.argument() } else { return status(0) } }
+    if op == .Shutdown { return own.shutdown_effect(mut s, family, a)? }
+    let prior = own.effects.find(a)
+    if op == .Start {
+        if prior.is_some() || own.effects.full() { return status(0) }
+        own.unoccupied(s, record)?
+    } else if prior is .Some(i) { if own.effects.live[i].settings.family != family { return status(0) } }
+    else { return status(0) }
+    let settings = read_settings(s, family, a) ?? return status(0)
+    let bytes = settings.layout.bytes
+    let old: Option<Block> = .None
+    if prior is .Some(i) {
+        let block = own.effects.live[i].block
+        block.check(s, 1)?
+        if block.bytes == bytes {
+            if op == .Retune {
+                own.effects.live[i].settings = settings
+                own.effects.live[i].sound.publish(mut s, a, settings)
+            } else {
+                own.effects.live[i] = new_instance(mut s, a, settings, block)
+            }
+            return status(1)
+        }
+        if op == .Retune { return status(0) }
+        block.check_release(s)?
+        old = .Some(block)
+    }
+    let targets = own.effects.targets(s)
+    implicit_target(s, targets[0])?
+    implicit_target(s, targets[1])?
+    let private = if old is .Some(o) { o.release != HEAP_FREE } else { false }
+    let frame: Option<(u32, u32)> = if targets[0] != cafe.HEAP_ALLOC || private { .Some(hook_frame(s, record, old)?) } else { .None }
+    let request = Request { settings, release: targets[1], replacing: prior.is_some() }
+    if targets[0] == cafe.HEAP_ALLOC {
+        // A replaced release hook runs after publication, so refuse a conflicting frame before
+        // the heap changes.
+        if frame is .Some(held) {
+            let candidate = cafe.runtime.default_candidate(s, bytes)
+            if candidate != 0 && overlaps((candidate, bytes), held) { fail cafe.argument() }
+        }
+        let avoid = own.media_spans()
+        avoid.push(record)
+        avoid.append_copy(s.media)
+        avoid.append_copy(s.frames)
+        let work = cafe.runtime.allocate_default_avoiding(mut s, bytes, avoid)
+        return own.allocated(mut s, a, request, work, frame)?
+    }
+    own.effects.busy.push(Busy { object: a, thread: s.thread, family, action: .Allocate { request, lost: false } })
+    .Callback { target: targets[0], args: [bytes], resume: .Audio(.Allocated { object: a, frame }) }
+}
+
+fn State.hook_allocated(mut own: State, mut s: cafe.System, object: u32, work: u32, frame: Option<(u32, u32)>) -> cafe.Return fails { cafe.Failure } {
+    let i = own.effects.busy.find_index({ b => b.object == object }) ?? fail cafe.argument()
+    let action = own.effects.busy[i].action
+    let _ = own.effects.busy.try_remove(i)
+    let .Allocate { request, lost } = action else { fail cafe.argument() }
+    if lost { fail cafe.argument() }
+    own.allocated(mut s, object, request, work, frame)?
+}
+
+fn State.unoccupied(own: State, s: cafe.System, area: (u32, u32)) fails { cafe.Failure } {
+    if s.media_used(area.0, area.1) || covers(own.media_spans(), area) { fail cafe.argument() }
+}
+
+fn State.allocated(mut own: State, mut s: cafe.System, object: u32, request: Request, at: u32, frame: Option<(u32, u32)>) -> cafe.Return fails { cafe.Failure } {
+    let family = request.settings.family
+    let record = (object, family.size())
+    let prior = own.effects.find(object)
+    if request.replacing != prior.is_some() { fail cafe.argument() }
+    span(s, 1, object, record.1, 4, true)?
+    if at == 0 { return status(0) }
+    let area = (at, request.settings.layout.bytes)
+    if at & 3 != 0 || !s.memory.check(at, area.1, true) || !cafe.runtime.valid_extent(s, at, area.1) { fail cafe.unallocated(at, area.1) }
+    if overlaps(area, record) || covers(s.frames, area) { fail cafe.argument() }
+    if frame is .Some(f) { if overlaps(area, f) { fail cafe.argument() } }
+    own.unoccupied(s, area)?
+    let old: Option<Block> = if prior is .Some(i) { .Some(own.effects.live[i].block) } else { .None }
+    if old is .Some(block) {
+        block.check(s, 1)?
+        block.check_release(s)?
+        if block.release != HEAP_FREE { let _ = hook_frame(s, record, old)? }
+    } else { own.unoccupied(s, record)? }
+    implicit_target(s, request.release)?
+    let instance = new_instance(mut s, object, request.settings, Block { address: at, bytes: area.1, release: request.release })
+    if prior is .Some(i) { own.effects.live[i] = move instance } else { own.effects.live.push(move instance) }
+    if old is .Some(block) { own.release_effect(mut s, object, family, block, true)? } else { status(1) }
+}
+
+fn State.shutdown_effect(mut own: State, mut s: cafe.System, family: Family, object: u32) -> cafe.Return fails { cafe.Failure } {
+    let i = own.effects.find(object) ?? return .Void
+    if own.effects.live[i].settings.family != family { fail cafe.argument() }
+    if own.has_effect(family.callback(), object) { own.permit(s.thread)? }
+    let block = own.effects.live[i].block
+    block.check(s, 1)?
+    block.check_release(s)?
+    if block.release != HEAP_FREE { let _ = hook_frame(s, (object, family.size()), .Some(block))? }
+    own.cancel_effect(family.callback(), object)
+    let _ = own.effects.live.try_remove(i)
+    s.fill(object, family.active() + 4, 0)
+    s.put_word(object + family.active(), 1)
+    own.release_effect(mut s, object, family, block, false)?
+}
+
+fn State.release_effect(mut own: State, mut s: cafe.System, object: u32, family: Family, block: Block, answer: bool) -> cafe.Return fails { cafe.Failure } {
+    if block.release == HEAP_FREE {
+        cafe.runtime.release(mut s, false, block.address)?
+        return if answer { .Word(1) } else { .Void }
+    }
+    own.effects.busy.push(Busy { object, thread: s.thread, family, action: .Release { old: .Some(block.span()) } })
+    .Callback { target: block.release, args: [block.address], resume: .Audio(.Released { object, answer }) }
+}
+
+@derive(Copy, Eq)
+enum Bus3 { Primary, Input, Send }
+
+fn reserve(mut used: Vec<(u32, u32)>, area: (u32, u32)) fails { cafe.Failure } {
+    if covers(used, area) { fail cafe.argument() }
+    used.push(area)
+}
+
+/// Resolve three planes again before any sample is read.
+fn State.effect_planes(own: State, s: cafe.System, kind: Bus3, descriptor: u32, mut used: Vec<(u32, u32)>) -> [u32; 3] fails { cafe.Failure } {
+    let arg: u32 = if kind == .Primary { 1 } else { 2 }
+    let size = INPUT.to_u32() * 4
+    span(s, arg, descriptor, 12, 4, false)?
+    reserve(mut used, (descriptor, 12))?
+    let planes: [u32; 3] = [0; 3]
+    for ch in 0..3u64 {
+        let at = s.word(descriptor + 4 * ch.to_u32())
+        if kind == .Input { span(s, arg, at, size, 4, false)? } else {
+            own.output(s, arg, at, size, 4)?
+            if kind == .Send && covers(own.scratch(), (at, size)) { fail cafe.argument() }
+        }
+        reserve(mut used, (at, size))?
+        planes[ch] = at
+    }
+    planes
+}
+
+fn State.process_effect(mut own: State, mut s: cafe.System, family: Family) -> cafe.Return fails { cafe.Failure } {
+    let object = s.args[1]
+    let used: Vec<(u32, u32)> = []
+    let primary = own.effect_planes(s, .Primary, s.args[0], mut used)?
+    span(s, 2, object, family.size(), 4, true)?
+    let i = own.effects.find(object) ?? fail cafe.argument()
+    let settings = own.effects.live[i].settings
+    let block = own.effects.live[i].block
+    if settings.family != family || own.effects.waiting(object) { fail cafe.argument() }
+    block.check(s, 2)?
+    reserve(mut used, (object, family.size()))?
+    reserve(mut used, block.span())?
+    let from = settings.input.address()?
+    let input: [u32; 3] = if from is .Some(at) { own.effect_planes(s, .Input, at, mut used)? } else { [0; 3] }
+    let to = settings.send.address()?
+    let send: [u32; 3] = if to is .Some(at) { own.effect_planes(s, .Send, at, mut used)? } else { [0; 3] }
+    for j in 0..INPUT.to_u32() {
+        let x: [i32; 3] = [0; 3]
+        for ch in 0..3u64 {
+            let dry = s.word(primary[ch] + j * 4).to_i32().to_i64()
+            let other: i64 = if from.is_some() { s.word(input[ch] + j * 4).to_i32().to_i64() } else { 0 }
+            x[ch] = saturate(dry + other)
+        }
+        let wet = own.effects.live[i].sound.step(mut s, settings, x)
+        for ch in 0..3u64 {
+            s.put_word(primary[ch] + j * 4, add_gain(0, settings.output_gain, wet[ch]).to_u32())
+            if to.is_some() {
+                let dest = send[ch] + j * 4
+                s.put_word(dest, add_gain(s.word(dest).to_i32(), settings.send_gain, wet[ch]).to_u32())
+            }
+        }
+    }
+    own.effects.live[i].sound.publish(mut s, object, settings)
+    .Void
+}

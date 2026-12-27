@@ -1,0 +1,177 @@
+/// One frame's buses. Voices add up in wide signed units, and each guest effect sees only its
+/// own set of planes.
+namespace cafe.audio
+
+/// Television and GamePad channels have four sends each, and every remote has one.
+const LANES: u64 = 60
+
+fn lane(d: u64, index: u64, channel: u64, bus: u64) -> u64 {
+    if d == TV { channel * 4 + bus } else if d == DRC { (6 + index * 4 + channel) * 4 + bus } else { 56 + index }
+}
+
+struct Buses { sums: Vec<i64> = [], playing: u32 = 0, samples: u64 = 0, remote: bool = false }
+
+fn Buses.clear(mut b: Buses) {
+    if b.sums.is_empty() { b.sums = Vec.filled(LANES * INPUT, 0i64) } else { std.slice.fill(mut b.sums, 0i64) }
+}
+
+/// Planes are 144 samples apart.
+fn Buses.auxiliary(b: Buses, d: u64, index: u64, aux: u64) -> Vec<i32> {
+    let out = Vec.filled(device_channels(d) * OUTPUT, 0i32)
+    for channel in 0..device_channels(d) {
+        let from = lane(d, index, channel, aux + 1) * INPUT
+        for j in 0..INPUT { out[channel * OUTPUT + j] = saturate(b.sums[from + j]) }
+    }
+    out
+}
+
+fn Buses.merge(mut b: Buses, d: u64, index: u64, planes: [i32], volume: u16) {
+    for channel in 0..device_channels(d) {
+        let to = lane(d, index, channel, 0) * INPUT
+        for j in 0..INPUT { b.sums[to + j] += scale(planes[channel * OUTPUT + j], volume).to_i64() }
+    }
+}
+
+fn Buses.planes(b: Buses, d: u64, c: Controls) -> Vec<i32> {
+    let out = Vec.filled(device_planes(d) * OUTPUT, 0i32)
+    for index in 0..device_count(d) {
+        for channel in 0..device_channels(d) {
+            let from = lane(d, index, channel, 0) * INPUT
+            let at = (index * device_channels(d) + channel) * OUTPUT
+            if d == REMOTE {
+                for j in 0..REMOTE_SAMPLES { out[at + j] = saturate(b.sums[from + 16 * j / 3]) }
+                continue
+            }
+            for j in 0..INPUT { out[at + j] = saturate(b.sums[from + j]) }
+            if !c.routes[d].upsample_late { upsample(mut out[at..at + OUTPUT], c.routes[d].endpoints[index].linear) }
+        }
+    }
+    out
+}
+
+const TABLE: u32 = 0x0156_4000
+const DESC: u32 = 0x0156_4040
+
+fn plane_address(i: u64) -> u32 { 0x0156_4100 + i.to_u32() * 0x240 }
+
+/// The guest code a frame waits for.
+@derive(Copy)
+enum Pending { Frame, Exceed, Aux { d: u64, i: u64, a: u64 }, Final { d: u64, samples: u64 } }
+
+/// How many planes the guest sees, and their length.
+fn Pending.layout(p: Pending) -> (u64, u64) {
+    match p {
+        .Aux { d, .. } => (device_channels(d), INPUT)
+        .Final { d, samples } => (device_planes(d), samples)
+        _ => (0, 0)
+    }
+}
+
+/// The pointer table, the description and the planes.
+fn Pending.scratch(p: Pending) -> Vec<(u32, u32)> {
+    let (count, samples) = p.layout()
+    if count == 0 { return [] }
+    let out = [(TABLE, count.to_u32() * 4), (DESC, if p is .Final { .. } { 12u32 } else { 8u32 })]
+    for i in 0..count { out.push((plane_address(i), samples.to_u32() * 4)) }
+    out
+}
+
+fn Pending.expose(p: Pending, mut s: cafe.System, planes: [i32]) fails { cafe.Failure } {
+    let (count, samples) = p.layout()
+    let last = p is .Final { .. }
+    let description = match p {
+        .Final { d, .. } => words([TABLE, device_channels(d).to_u32() << 16 | samples.to_u32(), device_count(d).to_u32() << 16 | device_channels(d).to_u32()])
+        _ => words([count.to_u32(), INPUT.to_u32()])
+    }
+    let areas = p.scratch()
+    for n in 0..areas.len() {
+        let bytes: Vec<u8> = []
+        if n == 0 { for i in 0..count { bytes.push_u32_be(plane_address(i)) } }
+        else if n == 1 { bytes = std.mem.take(mut description) }
+        else { for j in 0..samples { bytes.push_u32_be(planes[(n - 2) * OUTPUT + j].to_u32()) } }
+        let writable = n > 1 || n == 1 && last
+        try { s.memory.map(areas[n].0, bytes, if writable { .Write } else { .Read })? } catch { cafe.Error { reason } => {
+            for k in 0..n { let _ = s.memory.unmap(areas[k].0) }
+            fail .Host { message: reason }
+        } }
+    }
+}
+
+fn Pending.hide(p: Pending, mut s: cafe.System) { for (at, _) in p.scratch() { let _ = s.memory.unmap(at) } }
+
+fn Pending.capture(p: Pending, s: cafe.System) -> Vec<i32> fails { cafe.Failure } {
+    let (count, samples) = p.layout()
+    let size = samples.to_u32() * 4
+    let out = Vec.filled(count * OUTPUT, 0i32)
+    for i in 0..count {
+        let at = plane_address(i)
+        if !s.memory.check(at, size, false) { fail cafe.unreadable(1, at, size, false) }
+        let bytes = s.memory.span(at, size)
+        for j in 0..samples { out[i * OUTPUT + j] = word(bytes, j * 4).to_i32() }
+    }
+    out
+}
+
+struct Mix {
+    controls: Controls
+    buses: Buses
+    callbacks: Vec<Pending>
+    /// Channels and planes a guest's final mix left behind. No channels means it did not run.
+    channels: [u64; 3] = [0; 3]
+    edited: [Vec<i32>; 3] = [[], [], []]
+}
+
+fn new_mix(controls: Controls, move buses: Buses) -> Mix {
+    let callbacks: Vec<Pending> = []
+    for d in 0..REMOTE { for i in 0..device_count(d) { for a in 0..3u64 {
+        if controls.routes[d].endpoints[i].aux[a].target != 0 { callbacks.push(.Aux { d, i, a }) }
+    } } }
+    for d in 0..DEVICES {
+        if controls.routes[d].final_mix != 0 { callbacks.push(.Final { d, samples: device_samples(d, controls.routes[d].upsample_late) }) }
+    }
+    Mix { controls, buses, callbacks }
+}
+
+/// Show the guest the planes for its next effect.
+fn Mix.enter(m: Mix, next: Pending, mut s: cafe.System) -> (u32, Vec<u32>) fails { cafe.Failure } {
+    match next {
+        .Aux { d, i, a } => {
+            let aux = m.controls.routes[d].endpoints[i].aux[a]
+            callback(s, 4, aux.target)?
+            next.expose(mut s, m.buses.auxiliary(d, i, a))?
+            (aux.target, [TABLE, aux.context, DESC])
+        }
+        .Final { d, .. } => {
+            let target = m.controls.routes[d].final_mix
+            callback(s, 2, target)?
+            next.expose(mut s, m.buses.planes(d, m.controls))?
+            (target, [DESC])
+        }
+        _ => fail cafe.argument()
+    }
+}
+
+fn Mix.returned(mut m: Mix, pending: Pending, s: cafe.System) fails { cafe.Failure } {
+    match pending {
+        .Aux { d, i, a } => m.buses.merge(d, i, pending.capture(s)?, m.controls.routes[d].endpoints[i].aux[a].volume)
+        .Final { d, .. } => {
+            // Only the last halfword is an input. An edited pointer or length has no effect.
+            let shape = s.memory.word(DESC + 8) ?? fail cafe.unreadable(1, DESC, 12, false)
+            let channels = shape.to_u16().to_u64()
+            if channels != device_channels(d) && (channels > device_channels(d) || channels != 1 && channels != 2) { fail cafe.argument() }
+            m.edited[d] = pending.capture(s)?
+            m.channels[d] = channels
+        }
+        _ => {}
+    }
+}
+
+fn Mix.output(mut m: Mix) -> Output {
+    let out = Output { samples: [[], [], []] }
+    for d in 0..DEVICES {
+        let edited = m.channels[d] != 0
+        let planes = if edited { std.mem.take(mut m.edited[d]) } else { m.buses.planes(d, m.controls) }
+        out.samples[d] = m.controls.finish(d, mut planes, if edited { m.channels[d] } else { device_channels(d) })
+    }
+    out
+}

@@ -1,0 +1,246 @@
+/// Device controls and the final interleaved output the guest sees.
+namespace cafe.audio
+
+const TV: u64 = 0
+const DRC: u64 = 1
+const REMOTE: u64 = 2
+const DEVICES: u64 = 3
+/// Mixes, channels, rate, sample times and bytes of each output.
+const LAYOUTS: [[u32; 5]; 3] = [[2, 1, 48000, 144, 576], [2, 2, 48000, 144, 1152], [1, 4, 6000, 18, 144]]
+const DMA: [u32; 2] = [0x0156_f000, 0x0156_f400]
+
+fn device_count(d: u64) -> u64 { if d == TV { 1 } else if d == DRC { 2 } else { 4 } }
+fn device_channels(d: u64) -> u64 { if d == TV { 6 } else if d == DRC { 4 } else { 1 } }
+fn device_planes(d: u64) -> u64 { device_count(d) * device_channels(d) }
+fn device_samples(d: u64, late: bool) -> u64 { if d == REMOTE { REMOTE_SAMPLES } else if late { INPUT } else { OUTPUT } }
+
+@derive(Copy)
+struct Auxiliary { target: u32 = 0, context: u32 = 0, volume: u16 = UNITY }
+
+@derive(Copy)
+struct Endpoint { aux: [Auxiliary; 3] = [Auxiliary {}; 3], linear: bool = false, volume: u16 = UNITY }
+
+@derive(Copy)
+struct Route { endpoints: [Endpoint; 4] = [Endpoint {}; 4], final_mix: u32 = 0, upsample_late: bool = false, compressor: bool = false }
+
+@derive(Copy)
+struct Controls { routes: [Route; 3] = [Route {}; 3], surround: Surround = Surround {} }
+
+/// Samples of the television, the GamePad and the remotes.
+struct Output { samples: [Vec<i16>; 3] }
+
+/// The last 1024 sample times of the four remote speakers.
+struct Ring { items: Vec<[i16; 4]> = [], head: u64 = 0, count: u64 = 0 }
+
+const RING: u64 = 1024
+
+/// Returns whether the oldest entry was lost.
+fn Ring.push(mut r: Ring, value: [i16; 4]) -> bool {
+    if r.items.is_empty() { r.items = Vec.filled(RING, [0i16; 4]) }
+    let full = r.count == RING
+    if full { r.advance(1) }
+    r.items[(r.head + r.count) % RING] = value
+    r.count += 1
+    full
+}
+
+fn Ring.advance(mut r: Ring, times: u64) {
+    r.head = (r.head + times) % RING
+    r.count -= times
+}
+
+fn sample_bytes(samples: [i16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(samples.len * 2)
+    for v in samples { out.push_u16_be(v.to_u16()) }
+    out
+}
+
+fn publish_dma(mut s: cafe.System, out: Output, first: bool) fails { cafe.Failure } {
+    for i in 0..DMA.len {
+        let bytes = sample_bytes(out.samples[i])
+        if !first { let _ = s.memory.update_ro(DMA[i], bytes); continue }
+        try { s.memory.map(DMA[i], bytes, .Read)? } catch { cafe.Error { reason } => {
+            if i != 0 { let _ = s.memory.unmap(DMA[0]) }
+            fail .Host { message: reason }
+        } }
+    }
+}
+
+@inline
+fn saturate(v: i64) -> i32 { (if v < -0x8000_0000 { -0x8000_0000 } else if v > 0x7fff_ffff { 0x7fff_ffff } else { v }).to_i32() }
+
+@inline
+fn scale(value: i32, gain: u16) -> i32 { saturate(value.to_i64() * gain.to_i64() / 32768) }
+
+@inline
+fn pcm(sample: i32, gain: u16, compress: bool) -> i16 {
+    let v = scale(sample, gain).to_i64()
+    if compress {
+        if v > 24576 { v = 24576 + (v - 24576) / 4 } else if v < -24576 { v = -24576 - (-v - 24576) / 4 }
+    }
+    clamp16(v)
+}
+
+/// Stretch 96 samples to 144 in place. Going backwards keeps both neighbors intact until
+/// their last use.
+fn upsample(mut plane: [i32], linear: bool) {
+    let j = OUTPUT
+    while j > 0 {
+        j -= 1
+        let lower = 2 * j / 3
+        let frac = (2 * j % 3).to_i64()
+        plane[j] = if linear && lower + 1 < INPUT {
+            ((plane[lower].to_i64() * (3 - frac) + plane[lower + 1].to_i64() * frac) / 3).to_i32()
+        } else { plane[lower] }
+    }
+}
+
+/// A guest's final mix may have reduced the channels to a mono or stereo pair. The planes
+/// keep the device's own spacing.
+fn Controls.finish(c: Controls, d: u64, mut planes: [i32], channels: u64) -> Vec<i16> {
+    let r = c.routes[d]
+    let out: Vec<i16> = Vec.with_capacity((LAYOUTS[d][4] / 2).to_u64())
+    if d == REMOTE {
+        for j in 0..REMOTE_SAMPLES { for i in 0..4u64 { out.push(pcm(planes[i * OUTPUT + j], r.endpoints[i].volume, r.compressor)) } }
+        return out
+    }
+    let stride = device_channels(d) * OUTPUT
+    if r.upsample_late {
+        for i in 0..device_count(d) { for p in 0..channels {
+            let at = i * stride + p * OUTPUT
+            upsample(mut planes[at..at + OUTPUT], r.endpoints[i].linear)
+        } }
+    }
+    for j in 0..OUTPUT {
+        for i in 0..device_count(d) {
+            let group = planes[i * stride..(i + 1) * stride]
+            let pair: [i32; 2] = match channels {
+                1 => [group[j], group[j]]
+                2 => [group[j], group[OUTPUT + j]]
+                4 => c.surround.pair(i, [group[j], group[OUTPUT + j], group[2 * OUTPUT + j], group[3 * OUTPUT + j]])
+                _ => {
+                    // Quarter units until the one division.
+                    let shared = 2 * group[4 * OUTPUT + j].to_i64() + group[5 * OUTPUT + j].to_i64()
+                    [
+                        saturate((4 * group[j].to_i64() + 2 * group[2 * OUTPUT + j].to_i64() + shared) / 4)
+                        saturate((4 * group[OUTPUT + j].to_i64() + 2 * group[3 * OUTPUT + j].to_i64() + shared) / 4)
+                    ]
+                }
+            }
+            out.push(pcm(pair[0], r.endpoints[i].volume, r.compressor))
+            out.push(pcm(pair[1], r.endpoints[i].volume, r.compressor))
+        }
+    }
+    out
+}
+
+fn State.dma(own: State, s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    if symbol == "AXPrepareEfxData" {
+        span(s, 1, s.args[0], s.args[1], 1, false)?
+        return .Void
+    }
+    if own.session.output.is_none() { return status(0) }
+    .Word(match symbol {
+        "AIGetDMALength" => LAYOUTS[TV][4]
+        "AIGetDMAStartAddr" => DMA[0]
+        "AI2GetDMALength" => LAYOUTS[DRC][4]
+        _ => DMA[1]
+    })
+}
+
+fn State.final_output(own: State, mut s: cafe.System, d: u64) -> cafe.Return fails { cafe.Failure } {
+    let dest = s.args[1]
+    let info = s.args[3]
+    let .Some(out) = own.session.output else { return status(-4) }
+    let layout = LAYOUTS[d]
+    let size = layout[4]
+    if s.args[2] < size { return status(-5) }
+    own.output(s, 2, dest, size, 2)?
+    own.output(s, 4, info, 20, 4)?
+    if overlaps((dest, size), (info, 20)) { fail cafe.argument() }
+    s.put(dest, sample_bytes(out.samples[d]))
+    s.put(info, words(layout))
+    status(0)
+}
+
+fn State.remote(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let a = s.args[0]
+    let count = own.session.remote.count.to_u32()
+    if symbol == "AXRmtGetSamplesLeft" { return .Word(count) }
+    if symbol == "AXRmtAdvancePtr" {
+        let times = std.num.min(a, count)
+        own.session.remote.advance(times.to_u64())
+        return .Word(times)
+    }
+    if a >= 4 { return status(0) }
+    let times = std.num.min(s.args[2], count)
+    own.output(s, 2, s.args[1], 2 * times, 2)?
+    let bytes: Vec<u8> = []
+    for i in 0..times.to_u64() { bytes.push_u16_be(own.session.remote.items[(own.session.remote.head + i) % RING][a.to_u64()].to_u16()) }
+    s.put(s.args[1], bytes)
+    .Word(times)
+}
+
+fn State.device(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    own.active()?
+    if symbol.starts_with("AXRmt") { return own.remote(mut s, symbol)? }
+    let d = s.args[0].to_u64()
+    let second = s.args[1]
+    let a = s.args[2]
+    let b = s.args[3]
+    let c = s.args[4]
+    if d >= DEVICES { return status(-1) }
+    // A bad selection comes before any fault of a pointer it leaves unused.
+    match symbol {
+        "AXGetDeviceFinalOutput" => return own.final_output(mut s, d)?
+        "AXGetDeviceMode" | "AXGetDeviceUpsampleStage" | "AXGetDeviceFinalMixCallback" => {
+            let value: u32 = match symbol {
+                "AXGetDeviceMode" => if d == REMOTE { 5 } else { 0 }
+                "AXGetDeviceUpsampleStage" => if own.session.controls.routes[d].upsample_late { 1 } else { 0 }
+                _ => own.session.controls.routes[d].final_mix
+            }
+            own.output(s, 2, second, 4, 4)?
+            s.put_word(second, value)
+            return status(0)
+        }
+        "AXRegisterDeviceFinalMixCallback" => {
+            optional_callback(s, 2, second)?
+            own.session.controls.routes[d].final_mix = second
+            return status(0)
+        }
+        "AXSetDeviceUpsampleStage" => {
+            if d == REMOTE { return status(-1) }
+            own.session.controls.routes[d].upsample_late = second != 0
+            return status(0)
+        }
+        "AXSetDeviceCompressor" => {
+            own.session.controls.routes[d].compressor = second != 0
+            return status(0)
+        }
+        "AXSetDeviceLinearUpsampler" => if d == REMOTE { return status(-1) }
+        _ => {}
+    }
+    let i = second.to_u64()
+    if i >= device_count(d) { return status(-2) }
+    if symbol == "AXSetDeviceLinearUpsampler" { own.session.controls.routes[d].endpoints[i].linear = a != 0; return status(0) }
+    if symbol == "AXSetDeviceVolume" { own.session.controls.routes[d].endpoints[i].volume = a.to_u16(); return status(0) }
+    if d == REMOTE || a >= 3 { return status(-3) }
+    let n = a.to_u64()
+    match symbol {
+        "AXSetAuxReturnVolume" => own.session.controls.routes[d].endpoints[i].aux[n].volume = b.to_u16()
+        "AXRegisterAuxCallback" => {
+            optional_callback(s, 4, b)?
+            own.session.controls.routes[d].endpoints[i].aux[n].target = b
+            own.session.controls.routes[d].endpoints[i].aux[n].context = if b == 0 { 0 } else { c }
+        }
+        _ => {
+            own.output(s, 4, b, 4, 4)?
+            own.output(s, 5, c, 4, 4)?
+            if b == c { fail cafe.argument() }
+            let aux = own.session.controls.routes[d].endpoints[i].aux[n]
+            s.put_word(b, aux.target)
+            s.put_word(c, aux.context)
+        }
+    }
+    status(0)
+}
