@@ -1,39 +1,47 @@
 # Packaging ReWiind
 
-The [packager](../scripts/package.py) writes an archive and its SHA-256 checksum to `target/packages/`. Running it again with the same version, system and architecture replaces those files. Publishing is a separate step.
+The [packager](../scripts/package.py) writes to `target/packages/`. Repeating a build replaces the file and its SHA-256 checksum. Publish these eight desktop downloads on GitHub.
+
+| Platform | Architecture | Files |
+| --- | --- | --- |
+| macOS | Apple Silicon | `.dmg` |
+| Windows | x86-64 | `.zip` |
+| Linux | ARM64 and x86-64 | `.tar.gz`, `.deb` and `.rpm` for each |
 
 ## macOS
 
 [Build the app](build.md#macos) on Apple Silicon. Use the same SDL3 library and its license for packaging.
 
 ```sh
+python3 -m venv target/packaging-env
+target/packaging-env/bin/python -m pip install dmgbuild==2.0.0
 sdl="$(brew --prefix sdl3)"
 SDL3_LIB="$sdl/lib/libSDL3.dylib" ./scripts/build.sh
-python3 scripts/package.py macos 0.1.1 \
+target/packaging-env/bin/python scripts/package.py macos 0.1.1 \
   --sdl "$sdl/lib/libSDL3.dylib" --sdl-license "$sdl/LICENSE.txt"
 ```
 
-The ZIP contains `ReWiind.app` with a private copy of SDL3 and a folder of license files. The minimum macOS version is the higher of the app and SDL3 deployment targets. For a macOS 15 build, use an SDL3 library built for macOS 15 or earlier.
+The disk image contains `ReWiind.app` and an Applications shortcut. The app includes SDL3 and keeps the license files in `Contents/Resources/Licenses`. The minimum macOS version is the higher of the app and SDL3 deployment targets. For a macOS 15 build, use an SDL3 library built for macOS 15 or earlier.
 
-Extract the ZIP and run `plutil -extract LSMinimumSystemVersion raw ReWiind.app/Contents/Info.plist` and `codesign --verify --deep --strict ReWiind.app`. Preview builds use an ad hoc signature. A Developer ID signature and notarization are needed for the usual Gatekeeper checks.
+Open the DMG, drag the app to a test folder and eject the image. From that folder, run `plutil -extract LSMinimumSystemVersion raw ReWiind.app/Contents/Info.plist` and `codesign --verify --deep --strict ReWiind.app`. Open the copy and test a game. Preview builds use an ad hoc signature. A Developer ID signature and notarization are needed for the usual Gatekeeper checks.
 
 ## Linux
 
-The [container recipe](../scripts/linux/Dockerfile) produces a tarball, an Arch package, a Debian package and an RPM. Run it on ARM64 or x86-64 with a local Docker builder. This command packages the committed files at `HEAD`.
+The [container recipe](../scripts/linux/Dockerfile) produces a tarball, a Debian package and an RPM. Run it on ARM64 or x86-64 with a local Docker builder. This command packages the committed files at `HEAD`.
 
 ```sh
 git archive HEAD | docker build -f scripts/linux/Dockerfile \
   --build-arg VERSION=0.1.1 --output type=local,dest=target/packages -
 ```
 
-For a [native build](build.md#linux) from the working tree, run these commands after `./scripts/build.sh`. The [installer script](../scripts/linux/installers.py) uses `makepkg`, `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format arch`, `--format deb` or `--format rpm` to build just one.
+For a [native build](build.md#linux) from the working tree, run these commands after `./scripts/build.sh`. The [installer script](../scripts/linux/installers.py) uses `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format deb` or `--format rpm` to build just one.
 
 ```sh
 python3 scripts/package.py linux 0.1.1
 python3 scripts/linux/installers.py target/packages/ReWiind-0.1.1-linux-arm64.tar.gz
 ```
 
-Use `x86_64` in the filename on Intel and AMD machines. Install with your [package manager](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that Settings opens from the title bar and with F10 in full screen.
+Use `x86_64` in the filename on Intel and AMD machines. Follow the [installation guide](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that Settings opens from the title bar and with F10 in full screen.
 
 ## Windows
 
@@ -41,9 +49,9 @@ Follow the [Windows cross-build instructions](build.md#windows). With `--package
 
 Extract the full archive to an empty folder on Windows. Open `ReWiind.exe` without arguments and drop a game onto the window. Test on a system without a developer toolchain on its PATH to confirm the bundled compiler works. The x64 executable also runs under emulation on Windows on ARM.
 
-## Web
+## Local web builds
 
-After [building the browser runtime](web.md#build-the-runtime-from-source), run `python3 scripts/package.py web 0.1.1`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
+To reuse a [browser runtime built from source](web.md#build-the-runtime-from-source) on another machine, run `python3 scripts/package.py web 0.1.1`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
 
 ## Before publishing
 

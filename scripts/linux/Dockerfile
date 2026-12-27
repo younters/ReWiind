@@ -2,9 +2,8 @@
 FROM rust:1.100.1-slim AS builder
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential ca-certificates clang curl desktop-file-utils git lld llvm pkg-config python3 \
-    fakeroot libarchive-tools makepkg pacman-package-manager rpm zstd \
+    rpm zstd \
     libsdl3-dev libgtk-3-dev liblzma-dev zlib1g-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
-    && mkdir -p /var/lib/pacman/local /var/lib/pacman/sync \
     && rm -rf /var/lib/apt/lists/*
 
 # Debian's asm headers can be symlinks into /usr/lib/linux/uapi. Blood 0.0.20 checks

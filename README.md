@@ -18,8 +18,8 @@ For **16:9**, open **Display Settings…** from **File** on macOS or **Settings*
 
 ## What works
 
+- [x] Native x86-64 game builds on Windows and Linux
 - [x] Direct ARM64 and WebAssembly code generation
-- [x] Native x86-64 builds through LLVM
 - [x] Game library and an optional Wii Menu from your own dump
 - [x] Gamepads, keyboard and mouse, and Wii Remotes
 - [x] Wii MotionPlus and DSU motion input on desktop
@@ -31,12 +31,13 @@ Compatibility and performance vary by game. The screenshots use sample games.
 
 ## Not yet
 
+- [ ] Direct x86-64 code generation without LLVM
 - [ ] Netplay
 - [ ] Gecko codes
-- [ ] Direct x86-64 code generation
-- [ ] Native Windows ARM64 builds
 
 ## Development
+
+On x86-64, ReWiind translates PowerPC instructions into LLVM IR, which Clang compiles to native code. You only need the [Wasmtime adapter](docs/source.md#choosing-a-backend) to run WebAssembly games in the desktop app.
 
 ReWiind is written in [Blood](https://github.com/anomalyco/blood). You can [build from source](docs/build.md), [build a game for the browser](docs/web.md) or [explore the code and run the tests](docs/source.md).
 

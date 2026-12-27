@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2). The desktop packages include the game library. The web host is a separate download for [building browser games](web.md).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2).
 
 This is a preview. Back up your saves before trying a new version.
 
@@ -8,17 +8,34 @@ This is a preview. Back up your saves before trying a new version.
 
 Run `uname -m` if you’re unsure which package to download. The names `aarch64` and `arm64` mean the same thing. An Intel or AMD computer normally reports `x86_64`, also called `amd64`.
 
-Use the command for your distribution in the folder where you downloaded the package. The package manager installs the dependencies and adds **ReWiind** to the app launcher. The graphics driver must support Vulkan 1.3. ReWiind uses system fonts for characters missing from Inter. If Chinese, Japanese or Korean titles show boxes, install a font such as Noto Sans CJK.
+Choose the format for your distribution. The Debian and Fedora packages install dependencies and add **ReWiind** to the launcher. All Linux builds need a Vulkan 1.3 driver. If some game titles show boxes, install a font such as Noto Sans CJK.
 
-### Omarchy and Arch Linux
+### Omarchy, Arch Linux and other distributions
 
-On an ARM64 machine, install the `aarch64` package.
+Download the Linux `.tar.gz` for your processor. On Omarchy or Arch, install the dependencies once.
 
 ```sh
-sudo pacman -U ./rewiind-0.1.1-1-aarch64.pkg.tar.zst
+sudo pacman -S --needed clang lld curl ca-certificates gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
 ```
 
-For an Intel or AMD machine, use `rewiind-0.1.1-1-x86_64.pkg.tar.zst`.
+From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
+
+```sh
+tar -xzf ReWiind-0.1.1-linux-arm64.tar.gz
+cd ReWiind-0.1.1-linux-arm64
+./bin/rewiind home
+```
+
+To add ReWiind to your app launcher, close it and run these commands from the extracted folder.
+
+```sh
+sudo install -Dm755 bin/rewiind /usr/local/bin/rewiind
+sudo cp -R share/. /usr/local/share/
+sudo install -d /usr/local/share/licenses/rewiind
+sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
+```
+
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` and the system’s CA certificates to fetch cover art.
 
 ### Debian and Ubuntu
 
@@ -36,13 +53,9 @@ Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 sudo dnf install ./rewiind-0.1.1-1.x86_64.rpm
 ```
 
-### Other distributions
-
-Extract the Linux `.tar.gz` archive and run `./bin/rewiind home` from the extracted directory. This uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` to fetch cover art.
-
 ## macOS
 
-On an Apple Silicon Mac with macOS 15 or newer, unzip the macOS archive and move **ReWiind.app** to Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game.
+On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game.
 
 The preview has an ad hoc signature and hasn’t been notarized. macOS may block it on first launch.
 

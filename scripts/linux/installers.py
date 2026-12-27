@@ -77,7 +77,7 @@ def main():
     parser.add_argument("archive", type=Path, help="Linux tar.gz created by scripts/package.py")
     parser.add_argument("--revision", type=int, default=1)
     builders = {"arch": arch_linux, "deb": debian, "rpm": rpm}
-    parser.add_argument("--format", choices=builders, action="append", help="Repeat to select formats. Defaults to all.")
+    parser.add_argument("--format", choices=builders, action="append", help="Repeat for multiple formats. Defaults to deb and rpm.")
     args = parser.parse_args()
     match = re.fullmatch(r"ReWiind-(\d+\.\d+\.\d+)-linux-(arm64|x86_64)\.tar\.gz", args.archive.name)
     if not match or args.revision < 1:
@@ -86,7 +86,7 @@ def main():
     cpu = "aarch64" if arch == "arm64" else arch
     if sys.platform != "linux" or cpu != platform.machine():
         parser.error("Run on Linux with the same architecture as the archive.")
-    for name in args.format or builders:
+    for name in args.format or ("deb", "rpm"):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             with tarfile.open(args.archive) as src:

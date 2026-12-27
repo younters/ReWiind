@@ -164,9 +164,47 @@ def macos(folder, binary, sdl, version):
         "NSLocalNetworkUsageDescription": "ReWiind uses your local network for phone and motion controllers.",
     }
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    for item in (lib, app):
-        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", item], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", lib], check=True)
+
+
+def macos_dmg(folder, archive):
+    """Keep the notices with the app when it is dragged to Applications."""
+    try:
+        from dmgbuild import build_dmg
+    except ImportError:
+        sys.exit("Install dmgbuild in your packaging environment. See docs/packaging.md.")
+    app = folder / "ReWiind.app"
+    resources = app / "Contents/Resources"
+    (folder / "Licenses").rename(resources / "Licenses")
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", app], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+
+    # Finder measures icon positions in points. dmgbuild combines both scales.
+    background = folder / "install.png"
+    for width, suffix in ((576, ""), (1152, "@2x")):
+        output("sips", "-s", "format", "png", "-Z", str(width), ROOT / "scripts/macos/install.svg",
+               "--out", folder / f"install{suffix}.png")
+    build_dmg(str(archive), "ReWiind", settings={
+        "files": [str(app)],
+        "symlinks": {"Applications": "/Applications"},
+        "icon": str(resources / "ReWiind.icns"),
+        "background": str(background),
+        "window_rect": ((240, 180), (576, 288)),
+        "icon_locations": {"ReWiind.app": (140, 130), "Applications": (436, 130)},
+        "icon_size": 112,
+        "text_size": 14,
+    })
+    subprocess.run(["hdiutil", "verify", "-quiet", archive], check=True)
+    # Finder attributes added during imaging can invalidate an otherwise valid signature.
+    mount = folder / "mounted"
+    mount.mkdir()
+    subprocess.run(["hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount, archive], check=True)
+    try:
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", mount / app.name], check=True)
+        if (mount / "Applications").readlink() != Path("/Applications"):
+            sys.exit("The disk image is missing the Applications shortcut.")
+    finally:
+        subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
 
 
 def linux(folder, binary):
@@ -246,7 +284,10 @@ def package(args):
         for item in folder.rglob("*"):
             if item.is_file():
                 check_paths(item, upstream_llvm=system == "windows" and (folder / "toolchain") in item.parents)
-        if system == "linux":
+        if system == "macos":
+            archive = root / (name + ".dmg")
+            macos_dmg(folder, archive)
+        elif system == "linux":
             archive = root / (name + ".tar.gz")
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(folder, arcname=name, filter=anonymous)

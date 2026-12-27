@@ -2,21 +2,9 @@
 
 ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` links those objects with the browser runtime to make `rewiind-game.wasm`. You can reuse the same runtime for every game.
 
-## Use the prebuilt runtime
-
-On macOS or Linux, [install ReWiind](install.md) and download `ReWiind-0.1.1-web-host.zip` from the [same preview](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2). Extract it and set `REWIIND_WEB_HOST` to the directory containing `link.json`. Install LLD for `wasm-ld`. The game build uses the [direct WebAssembly backend](../blood/pkg/wasm_emit) and needs no Clang step.
-
-```sh
-export REWIIND_WEB_HOST="/path/to/ReWiind-0.1.1-web-host/web-host"
-```
-
-In the commands below, replace `./target/rewiind` with `rewiind` on Linux or `/Applications/ReWiind.app/Contents/MacOS/rewiind` on macOS. The Windows preview can’t run the local server.
-
-Skip to [building a game](#build-and-play-one-game) if you’re using the download.
-
 ## Build the runtime from source
 
-Start with a [desktop build](build.md) and run the commands below from the repository root. You’ll need the Rust WebAssembly target for the disc reader, `wasm-ld` from LLD and a compiler that can build the runtime’s small C adapters for WebAssembly.
+On macOS or Linux, start with a [desktop build](build.md) and run these commands from the repository root. You’ll need the Rust WebAssembly target for the disc reader, `wasm-ld` from LLD and a compiler that can build the runtime’s small C adapters for WebAssembly.
 
 On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/build-web-host.py) looks for Homebrew’s Clang there. On Linux, make sure `clang` and `wasm-ld` are on your PATH. Set `BLOOD_CC` if you need to select a different compiler for the adapters.
 
@@ -25,7 +13,7 @@ rustup target add wasm32-unknown-unknown
 python3 scripts/build-web-host.py target/web-host
 ```
 
-Repeat this step after changing the runtime or [page files](../web). ReWiind looks for `web-host` next to its executable. If you build it elsewhere, set `REWIIND_WEB_HOST` to the folder containing `link.json`.
+Repeat this step after changing the runtime or [page files](../web). The [game compiler](../blood/pkg/wasm_emit) writes WebAssembly directly. Clang is only needed when building the runtime. ReWiind looks for `web-host` next to its executable. If you build it elsewhere, set `REWIIND_WEB_HOST` to the folder containing `link.json`.
 
 ## Build and play one game
 
