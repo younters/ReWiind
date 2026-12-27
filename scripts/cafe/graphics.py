@@ -1,12 +1,15 @@
 """Drive the graphics services with synthetic programs and compare both Wii U runners."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import random
 import struct
 import sys
+import tempfile
+import zlib
 
 from check import ROOT, module, words
-from program import DATA, LOG, Program, SLOTS, compare, load
+from program import DATA, LOG, Program, SLOTS, compare, execute, load
 
 STAGING = DATA + 0x10000
 STAGED = 0x40000
@@ -861,8 +864,211 @@ def display():
     p.fault("swap-stalled", "WaitForFreeScanBuffer", kind=None, limit=20_000_000_000)
 
 
+def heaps():
+    """Storage from the application's heaps and from the hooks that replace them."""
+    d, other, a, b, empty = RECORD, RECORD + 64, 0x1B000000, 0x1C000000, (0x10, 12, 7, 0)
+    p = Guest(False)
+    heap = p.gx("MEMGetBaseHeapHandle", 1)
+    free = lambda q: q.call("MEMGetTotalFreeSizeForExpHeap", heap)
+    p.write(DATA, 7, 1, 8, DATA + 32, 0), p.write(DATA + 32, DATA + 64), p.write(DATA + 64, b"name\0\0\0\0")
+    free(p), p.gx("Init", DATA), free(p), p.sum(heap, 0x200), p.gx("Init", 0), p.gx("Flush")
+    p.gx("SetPrimitiveRestartIndex", 4), p.gx("Shutdown"), free(p), p.sum(heap, 0x200), p.gx("Shutdown")
+    p.write(DATA, 2, 0x3000, 0), p.gx("Init", DATA), free(p), p.gx("Shutdown"), free(p)
+    p.done("heap-pool")
+    for width in (12, 16):
+        for supplied in (None, a, 0):
+            p = Guest(context=True)
+            p.write(d, *empty), p.gx("RCreateBuffer", d), p.sum(d, 16)
+            old = p.gx("RLockBufferEx", d, 0)
+            p.fill(a, 0x7B, 256), p.write(old, b"\x56" * 128), p.gx("RUnlockBufferEx", d, 0)
+            words4 = [p.peek(d + 4 * i) for i in range(4)]
+            p.gx("RSetAttributeBuffer", d, 3, 12, 12), p.write(d, 0x10, width, 7, 0)
+            if supplied is None:
+                p.gx("RCreateBuffer", d)
+            else:
+                p.gx("RCreateBufferUserMemory", d, supplied or old, width * 7)
+            p.sum(d, 16), p.state()
+            q = p.fork()
+            for i, value in enumerate(words4):
+                q.value(12, value), q.value(11, other), q.code.append(0x918B0000 | 4 * i)
+            q.fault(f"heap-stale-{width}-{supplied}", "RDestroyBufferEx", other, 0)
+            p.gx("RLockBufferEx", d, 0), p.gx("RUnlockBufferEx", d, 0), p.gx("RDestroyBufferEx", d, 0), p.sum(d, 16)
+            p.sum(old, 128), p.sum(a, 128), p.call("MEMFreeToDefaultHeap", old), p.call("MEMAllocFromDefaultHeapEx", 128, 64)
+            p.gx("Flush"), p.done(f"heap-reuse-{width}-{supplied}")
+    for option in (0, 1 << 22):
+        p = Guest()
+        p.write(d, *empty), p.gx("RCreateBuffer", d), p.gx("RLockBufferEx", d, option), p.write(d, *empty)
+        p.gx("RCreateBuffer", d), p.gx("RCreateBufferUserMemory", d, a, 84), p.sum(d, 16)
+        p.fault(f"heap-locked-destroy-{option}", "RDestroyBufferEx", d, 0), p.fault(f"heap-locked-unlock-{option}", "RUnlockBufferEx", d, 0)
+        p.done(f"heap-locked-{option}")
+    p = Guest(False)
+    for flags, width, count in [(0x10, 0, 7), (0x10, 12, 0), (0x10, 0x80000000, 2), (0x10, 1, 0xFFFFFFC1), (0x60010, 12, 7)]:
+        p.write(d, flags, width, count, 0), p.gx("RGetBufferAllocationSize", d), p.gx("RCreateBuffer", d), p.sum(d, 16)
+        p.gx("RCreateBufferUserMemory", d, a, 0xFFFFFFFF), p.sum(d, 16)
+    p.done("heap-sizes")
+    p = Guest(context=True)
+    mem1 = p.call("MEMGetBaseHeapHandle", 0)
+    p.write(d, 0x20010, 12, 7, 0), p.gx("RCreateBuffer", d), p.sum(d, 16), p.gx("RSetAttributeBuffer", d, 3, 12, 12), p.state()
+    p.gx("RDestroyBufferEx", d, 0), p.sum(d, 16), p.gx("RCreateBuffer", d), p.sum(d, 16), p.gx("RDestroyBufferEx", d, 0)
+    p.call("MEMFreeToFrmHeap", mem1, 1), p.gx("RCreateBuffer", d), p.sum(d, 16), p.gx("RDestroyBufferEx", d, 0)
+    p.call("MEMDestroyFrmHeap", mem1), p.gx("RCreateBuffer", d), p.sum(d, 16)
+    p.done("heap-mem1")
+    p = Guest(False)
+    p.write(d, 0x10, 16, 64, 0), p.gx("RCreateBuffer", d)
+    child = p.call("MEMCreateFrmHeapEx", p.peek(d + 12) + 16, 512, 0)
+    p.fault("heap-child", "RDestroyBufferEx", d, 0), p.call("MEMDestroyFrmHeap", child), p.gx("RDestroyBufferEx", d, 0), p.sum(d, 16)
+    p.done("heap-child-gone")
+
+    def hooked(build=lambda p: None, result=a, freed=lambda p: None, start=True):
+        p = Guest(start)
+        p.poke(0x01400004, p.routine(build, result, 1)), p.poke(0x01400008, p.routine(freed, 0, 2))
+        p.write(d, *empty), p.write(other, *empty), p.fill(a, 0x6E, 132), p.fill(b, 0xB7, 132)
+        return p
+    for i, result in enumerate((a, 0, a + 4, d, END - 64)):
+        p = hooked(result=result)
+        p.gx("RCreateBuffer", d), p.sum(d, 16), p.sum(a, 132), p.gx("RCreateBuffer", other), p.sum(other, 16)
+        p.gx("RDestroyBufferEx", d, 0), p.sum(d, 16), p.done(f"heap-hook-{i}", stop=None)
+    p = hooked(result=a)
+    p.gx("RCreateBuffer", d), p.gx("RDestroyBufferEx", d, 0), p.sum(d, 16), p.gx("RDestroyBufferEx", d, 0), p.sum(a, 132)
+    p.done("heap-hook-release")
+    again = lambda name, *args: lambda p: p.gx(name, *args)
+    for i, build in enumerate([again("RCreateBuffer", d), again("RCreateBufferUserMemory", d, a, 84), again("RDestroyBufferEx", d, 0),
+                               again("RCreateBufferUserMemory", other, b, 84), lambda p: p.poke(d + 4, 16), again("Flush"), again("Shutdown")]):
+        for freeing in (False, True):
+            p = hooked(freed=build) if freeing else hooked(build)
+            p.gx("RCreateBuffer", d), p.sum(d, 16), p.gx("RDestroyBufferEx", d, 0), p.sum(d, 80), p.sum(a, 132), p.sum(b, 132)
+            p.done(f"heap-nested-{i}-{'free' if freeing else 'allocate'}", stop=None)
+    for i, (pool, build) in enumerate([(VIDEO, None), (VIDEO + 4, None), (0, None), (VIDEO, again("Init", 0)), (VIDEO, again("Shutdown"))]):
+        p = hooked(build or (lambda p: None), result=pool, start=False)
+        p.gx("Init", 0), p.gx("Flush"), p.gx("Shutdown"), p.gx("Shutdown"), p.done(f"heap-pool-hook-{i}", stop=None)
+    p = hooked(freed=again("Shutdown"), result=VIDEO, start=False)
+    p.gx("Init", 0), p.write(OUT, 0), p.gx("SetGPUFence", OUT, 1, 2, 1), p.gx("Flush")
+    p.fault("heap-pool-fence", "Shutdown", kind="thread_wait", limit=20_000_000_000)
+    p.write(OUT, 1), p.gx("Shutdown"), p.gx("Init", 0), p.gx("Shutdown"), p.done("heap-pool-nested")
+
+
+def transitions():
+    """The last frame shown before a move to the background, read back afterwards."""
+    tv, pad, pixels = VIDEO + 0x1000000, VIDEO + 0x2000000, DATA + 0x4000
+    for n, (allowed, hooked, screens, copies) in enumerate([(1, False, 5, 2), (0, False, 5, 1), (1, True, 5, 1), (1, False, 1, 1), (1, False, 4, 2), (1, False, 5, 0)]):
+        p = Guest()
+        save = SLOTS["OSSavesDone_ReadyToRelease"]
+        if hooked:
+            heap = VIDEO + 0x4000000
+            p.write(OUT + 0x100, heap)
+            # Each allocation takes the next 16 MiB.
+            hook = p.routine(lambda p: (p.peek(OUT + 0x100), p.code.extend([0x3D830100, *load(11, OUT + 0x100), 0x918B0000])))
+            free = p.routine(result=0, tag=2)
+        p.gx("SetTVBuffer", tv, 0x708000, 3, 0x1A, 2), p.gx("SetDRCBuffer", pad, 0x32A000, 1, 0x41A, 2)
+        p.gx("SetTVEnable", 1), p.gx("SetDRCEnable", 1)
+        p.surface(RECORD, 2, 2, 0x1A, 16, pixels, usage=2), p.gx("InitColorBufferRegs", RECORD)
+        p.call("ProcUIInit", save), p.call("OSSetScreenCapturePermission", allowed)
+        for turn in range(2):
+            for i in range(copies):
+                p.write(pixels, bytes([200 - 40 * turn, 10 * i, 77, 0, 0, 0, 255, 230, 0, 255, 0, 0, 9, 8, 7, 6]))
+                p.gx("CopyColorBufferToScanBuffer", RECORD, screens), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+            p.gx("GetLastFrame", 1, OUT), p.gx("GetLastFrame", 4, OUT)
+            p.call("_SYSSwitchTo", 5), p.call("ProcUIProcessMessages", 1), p.call("ProcUIDrawDoneRelease")
+            for _ in range(3):
+                p.call("ProcUIProcessMessages", 0)
+            if hooked:
+                p.poke(0x01400004, hook), p.poke(0x01400008, free)
+            for bit in (1, 4):
+                p.fill(OUT, 0x5A, 0x9C)
+                p.gx("GetLastFrame", bit, OUT), p.sum(OUT, 0x9C), p.gx("GetLastFrame", bit, OUT), p.sum(OUT, 0x9C)
+                if copies and screens & bit:
+                    p.sum(p.peek(OUT + 36), 0x8000)
+        p.gx("Shutdown"), p.call("ProcUIShutdown")
+        p.done(f"transition-{n}", limit=PERIOD * 200, stop=None)
+    p = Guest()
+    handler = p.recorder(OUT + 0x100)
+    p.fill(OUT + 0x100, 0, 256), p.gx("SetEventCallback", 0, handler, 10), p.gx("SetEventCallback", 2, handler, 20)
+    level = p.call("OSDisableInterrupts")
+    p.gx("SubmitUserTimeStamp", OUT, 0, 0, 101, 0, 1), p.gx("SetEventCallback", 0, handler, 11), p.sum(OUT + 0x100, 256)
+    p.gx("SubmitUserTimeStamp", OUT + 8, 0, 0, 102, 1, 1), p.gx("SubmitUserTimeStamp", OUT + 8, 0, 0, 103, 0, 1)
+    # Spin past several blanks while notices are held.
+    p.code += [*load(12, 60_000_000), 0x7D8903A6, 0x42000000]
+    p.sum(OUT, 16), p.sum(OUT + 0x100, 256)
+    p.call("OSRestoreInterrupts", level), p.gx("WaitForVsync"), p.sum(OUT + 0x100, 256), p.gx("Shutdown")
+    p.done("transition-masked", limit=PERIOD * 40)
+
+
+def frames():
+    """Programs whose frames are compared as pixels."""
+    tv, pad, pixels = VIDEO + 0x1000000, VIDEO + 0x2000000, VIDEO + 0x3000000
+    pattern = bytes((i * 151 ^ i >> 5) & 255 for i in range(0x4000))
+    out = []
+    for name, mode, pad_mode, code, record, scale, gamma in [
+        ("native", 3, 1, 0x1A, (64, 64, 0x1A, 4), None, None), ("srgb", 1, 1, 0x41A, (64, 64, 0x41A, 4), None, 2.0),
+        ("scaled", 2, 2, 0x1A, (64, 32, 0x41A, 4), (500, 300), 0.7), ("packed", 4, 1, 0x19, (32, 32, 0x19, 2), None, None),
+        ("large", 5, 1, 0x1A, (100, 40, 0x1A, 16), (1280, 720), 1.8),
+    ]:
+        p = Guest()
+        for screen, buffer, size, value in (("TV", tv, "CalcTVSize", mode), ("DRC", pad, "CalcDRCSize", pad_mode)):
+            p.gx(size, value, code, 2, OUT, OUT + 4), p.gx(f"Set{screen}Buffer", buffer, p.peek(OUT), value, code, 2), p.gx(f"Set{screen}Enable", 1)
+        p.surface(RECORD, *record, pixels, usage=2), p.gx("InitColorBufferRegs", RECORD), p.write(pixels, pattern)
+        if scale:
+            p.gx("SetTVScale", *scale), p.gx("SetDRCScale", *scale)
+        if gamma:
+            p.gx("SetTVGamma", f=[gamma]), p.gx("SetDRCGamma", f=[1 / gamma])
+        for i in range(3):
+            p.gx("CopyColorBufferToScanBuffer", RECORD, 5 if i != 1 else 4), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+            p.write(pixels + 64 * i, pattern[::-1][:4096 + 1024 * i])
+        p.gx("WaitForVsync"), p.gx("WaitForVsync")
+        out.append((name, p.image()))
+    return out
+
+
+def pixels(path):
+    data, at, body = path.read_bytes(), 8, b""
+    while at < len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        chunk = data[at + 8:at + 8 + size]
+        if kind == b"IHDR":
+            header = chunk
+        body += chunk if kind == b"IDAT" else b""
+        at += size + 12
+    width, _, depth, colour = struct.unpack_from(">IIBB", header)
+    step = {2: 3, 6: 4}[colour] * depth // 8
+    data, row, rows = zlib.decompress(body), bytes(width * step), []
+    for at in range(0, len(data), width * step + 1):
+        kind, line = data[at], bytearray(data[at + 1:at + 1 + width * step])
+        for i in range(len(line)) if kind else ():
+            a, b, c = line[i - step] if i >= step else 0, row[i], row[i - step] if i >= step else 0
+            d = (abs(b - c), abs(a - c), abs(a + b - 2 * c))
+            line[i] = line[i] + (0, a, b, a + b >> 1, (a, b, c)[d.index(min(d))])[kind] & 255
+        row = bytes(line)
+        rows.append(row)
+    return header[:8], b"".join(rows)
+
+
+def compare_frames(exe, original, programs):
+    def one(program):
+        name, image = program
+        with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
+            path = Path(folder) / "in" / "Test.rpx"
+            path.parent.mkdir()
+            path.write_bytes(image)
+            sets = []
+            for runner in (exe, original):
+                pictures = Path(folder) / f"out-{runner.name}"
+                pictures.mkdir()
+                execute(runner, path, PERIOD * 30, ("--png", pictures, "0,1,2,3"))
+                sets.append({f.name: pixels(f) for f in sorted(pictures.iterdir())})
+            wrong = [k for k in sets[0].keys() | sets[1].keys() if sets[0].get(k) != sets[1].get(k)]
+            plain = [k for k, (_, rgb) in sets[1].items() if len(set(rgb)) < 3]
+            return name, len(sets[1]), wrong, plain
+
+    ok = True
+    with ThreadPoolExecutor(4) as pool:
+        for name, count, wrong, plain in pool.map(one, programs):
+            ok &= bool(count) and not wrong
+            print(f"frames {name}: {count} compared, different: {', '.join(wrong) or 'none'}, plain: {', '.join(plain) or 'none'}")
+    return ok
+
+
 GROUPS = [dma, session, controls, lists, contexts, queries, streams, formats, descriptors, bindings, buffers, apertures, clears, copies,
-          programs, events, display]
+          programs, events, display, heaps, transitions]
 
 
 if __name__ == "__main__":
@@ -871,6 +1077,7 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
     parser.add_argument("--only", default="")
     parser.add_argument("--prefix", type=int, help="stop the selected program after this many calls")
+    parser.add_argument("--frames", action="store_true", help="also compare displayed frames, for a runner with --png")
     args = parser.parse_args()
     for group in GROUPS:
         group()
@@ -886,4 +1093,7 @@ if __name__ == "__main__":
             p.code, stop = p.code[:code], None
         chosen.append((label, p.image(*ranges), limit, stop))
     print("Services without a program here:", ", ".join(unused) or "none")
-    sys.exit(0 if compare(args.exe.resolve(), args.original.resolve(), chosen) else 1)
+    ok = compare(args.exe.resolve(), args.original.resolve(), chosen)
+    if args.frames:
+        ok &= compare_frames(args.exe.resolve(), args.original.resolve(), frames())
+    sys.exit(0 if ok else 1)
