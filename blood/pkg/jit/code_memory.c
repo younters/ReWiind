@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(__wasm__)
+#if !defined(__wasm__) && !defined(_WIN32)
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -20,7 +20,7 @@ uint64_t rewiind_jit_address(const void *items, size_t count) {
     return (uint64_t)(uintptr_t)items;
 }
 
-#if defined(__wasm__)
+#if defined(__wasm__) || defined(_WIN32)
 
 // A module cannot add code to itself, so there are no blocks: every request is refused.
 uint64_t rewiind_jit_page_bytes(void) { return 16384; }

@@ -1,33 +1,42 @@
-# Source guide
+# Finding your way around the code
 
-Start with [the desktop entry point](../blood/pkg/rewiind/start.blood). It connects the command line to the library, settings screens and game session. The individual packages are under [blood/pkg](../blood/pkg).
+Start in [the desktop entry point](../blood/pkg/rewiind/start.blood). For a first look at how a game gets built, follow [the build command](../blood/pkg/commands/build.blood) into [the recompiler](../blood/pkg/recompiler).
 
-| Area | Packages | Responsibility |
-| --- | --- | --- |
-| Front end | `commands`, `home`, `screens`, `desktop` | Parse commands, manage the catalog and connect a running game to the host |
-| Loading | `disc`, `boot` | Read the image, find the executable and prepare memory |
-| Translation | `ppc`, `recompiler`, `codegen`, `wasm_emit` | Decode PowerPC instructions, discover functions and emit native or WebAssembly objects |
-| Execution | `program`, `machine`, `hw`, `jit` | Load game code, advance the CPU and devices, and handle code discovered during play |
-| Graphics | `gx`, `gpu`, `shader`, `metal`, `vulkan`, `webgpu` | Turn console graphics commands into work for the host GPU |
-| Browser | `web`, `web_audio`, `webgpu_worker`, `web_screens` | Provide the game module, audio worklet, graphics worker and menus |
+## From a disc image to a running game
 
-Native builds produce a game library. ReWiind loads it and supplies the runtime functions it calls. The browser build links the translated objects with the WebAssembly runtime. Both paths still read the original disc image.
+1. [disc](../blood/pkg/disc) opens the image through the [Rust disc reader](../crates/nod-ffi). [boot](../blood/pkg/boot) sets up memory for the game.
+2. [ppc](../blood/pkg/ppc) decodes PowerPC instructions. The recompiler identifies functions and translates them for the selected target.
+3. The desktop app loads a compiled library. [program](../blood/pkg/program) runs it, [machine](../blood/pkg/machine) coordinates the CPU and devices, and [jit](../blood/pkg/jit) handles code discovered during play. The game still needs access to its original data.
+4. [gx](../blood/pkg/gx) and [gpu](../blood/pkg/gpu) process graphics commands. The renderer uses Metal on macOS, Vulkan on Linux and Windows, and WebGPU in the browser.
 
-The [disc adapter](../crates/nod-ffi) connects Blood to the Rust library `nod`. The optional [Wasmtime adapter](../crates/wasm-engine) runs WebAssembly modules on the desktop. To use it, run `cargo build --locked --release -p rewiind-wasm-engine` and point `REWIIND_WASM_ENGINE` at the resulting dynamic library.
+### Choosing a backend
 
-Some comments refer to numbered design notes or to crates from the original implementation. Those references describe where the behavior came from. The [archived source](https://github.com/younters/ReWiind/tree/archive/rust) is independent of this build.
+- On Apple Silicon and ARM64 Linux, [ReWiind’s code generator](../blood/pkg/codegen) handles native game libraries. Clang compiles functions it can’t handle. Other desktop architectures use the LLVM path. See [native.blood](../blood/pkg/recompiler/native.blood) for compiler selection.
+- For [browser builds](web.md), [wasm_emit](../blood/pkg/wasm_emit) writes WebAssembly objects directly. [The web build command](../blood/pkg/commands/web.blood) links them to the runtime with `wasm-ld`.
+- The [optional Wasmtime adapter](../crates/wasm-engine) runs WebAssembly on the desktop. Build it with `cargo build --locked --release -p rewiind-wasm-engine` and set `REWIIND_WASM_ENGINE` to the resulting dynamic library. Both hosts use the [same module interface](wasm-host-abi.md).
+
+## Library, menus and input
+
+[home](../blood/pkg/home) manages the library and launches games. [screens](../blood/pkg/screens) draws the library, settings and HOME screen. [desktop](../blood/pkg/desktop) owns the windows, gamepads, Wii Remotes, phone input and audio. [web](../web) contains the browser page and workers. [web_screens](../blood/pkg/web_screens) connects the shared screens to that page.
+
+The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, regenerate both README images from the repository root.
+
+```sh
+(cd blood && blood build screens_shots.main.main --release -o ../target/shots)
+./target/shots docs/images readme
+```
 
 ## Testing changes
 
-After building the desktop app, run these commands from the root.
+After [building the desktop app](build.md), run these checks from the repository root.
 
 ```sh
 python3 scripts/blood-exports.py --check
 (cd blood && blood check && blood test)
 ```
 
-If you change the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the wrappers for the desktop, test player and browser.
+When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
 
-For a bug report, include the platform, ReWiind commit, command, expected result and what happened. For game-specific issues, give the title, region and revision. Remove personal paths from logs and leave out disc images, translated code, console backups, keys and saves.
+For a bug report, include your platform, the commit you built, the command or steps you used, and what you expected to happen. For an issue with one game, include the title, region and revision. Remove personal paths from logs. Keep disc images, translated game code, console backups, keys and saves out of the report.
 
-For desktop distribution work, see [local packaging and verification](packaging.md). The [Twin artwork](brand) includes the README wordmarks, app icon and platform icon files.
+The [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) preserves the earlier implementation. Some comments still refer to its crate names and design notes.

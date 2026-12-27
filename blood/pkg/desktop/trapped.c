@@ -9,6 +9,25 @@
 #include <stdlib.h>
 #include <time.h>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static volatile LONG requested;
+static BOOL WINAPI handle_interrupt(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    InterlockedExchange(&requested, 1);
+    return TRUE;
+}
+
+void rewiind_desktop_interrupts(bool enable) {
+    if (enable) InterlockedExchange(&requested, 0);
+    SetConsoleCtrlHandler(handle_interrupt, enable);
+}
+
+bool rewiind_desktop_end_asked(void) { return InterlockedCompareExchange(&requested, 0, 0) != 0; }
+#endif
+
 static _Atomic int32_t handed_over, trapped;
 static _Thread_local int writes;
 

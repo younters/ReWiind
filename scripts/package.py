@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Stage one native desktop build for local testing. No network, signing account or upload step."""
+"""Package a desktop build or the reusable WebAssembly runtime without publishing it."""
 
 import argparse
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -27,8 +28,12 @@ def copy(source, destination):
     return destination
 
 
-def check_paths(path):
-    if re.search(rb"(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\x00\n]+[/\\]", path.read_bytes()):
+def check_paths(path, *, upstream_llvm=False):
+    data = path.read_bytes()
+    if upstream_llvm:
+        # The checksum-pinned upstream libraries contain GitHub Actions build paths.
+        data = data.replace(b"/home/runner/", b"/github-actions/")
+    if re.search(rb"(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\x00\n]+[/\\]", data):
         sys.exit(f"Local home directory embedded in {path.name}. Rebuild with path remapping.")
 
 
@@ -53,13 +58,65 @@ def architecture(path, system, *, library=False):
     sys.exit(f"{path.name} is not a supported {system} {'library' if library else 'executable'}.")
 
 
-def notices(folder):
+def dependencies(folder, target):
+    # Collect notices from the exact crate versions that Cargo linked.
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    command = ["cargo", "tree", "--locked", "--offline", "-p", "rewiind-nod-ffi",
+               "--prefix", "none", "--edges", "normal", "--format", "{p}|{l}"]
+    if target:
+        command.extend(["--target", target])
+    tree = subprocess.check_output(command, cwd=ROOT, text=True)
+    entries = {}
+    for line in tree.splitlines():
+        package, terms = line.split("|", 1)
+        name, version = package.split()[:2]
+        if name != "rewiind-nod-ffi":
+            entries[name, version[1:]] = terms.removesuffix(" (*)")
+    embedded = {
+        "bzip2-sys": ["bzip2-*/LICENSE"],
+        "liblzma-sys": ["xz/COPYING", "xz/COPYING.0BSD"],
+        "libz-sys": ["src/zlib/LICENSE"],
+        "zstd-sys": ["zstd/LICENSE"],
+    }
+    with (folder / "Rust-dependencies.txt").open("w", encoding="utf-8") as out:
+        for (name, version), terms in sorted(entries.items()):
+            candidates = list((home / "registry/src").glob(f"*/{name}-{version}"))
+            if not candidates:
+                sys.exit(f"Missing Cargo source for {name} {version}. Build the disc reader first.")
+            source = candidates[0]
+            files = [file for file in source.iterdir() if file.is_file() and
+                     file.name.lower().startswith(("license", "licence", "copying", "notice"))]
+            # The published nod crate refers to the license at the workspace root.
+            if name == "nod" and version == "2.0.0-alpha.9":
+                files.append(ROOT / "crates/nod-ffi/LICENSE-nod")
+            if not files:
+                sys.exit(f"Missing license for {name} {version}.")
+            for pattern in embedded.get(name, []):
+                extra = list(source.glob(pattern))
+                if not extra:
+                    sys.exit(f"Missing {pattern} in {name} {version}.")
+                files.extend(extra)
+            print(f"{name} {version} ({terms})\nhttps://crates.io/crates/{name}/{version}", file=out)
+            for file in sorted(files):
+                print("\n" + file.read_text(encoding="utf-8").strip(), file=out)
+            print("\n" + "-" * 72 + "\n", file=out)
+
+
+def notices(folder, system, arch):
     for name in ("LICENSE", "NOTICE.md", "blood/pkg/ppc/LICENSE-ppc750cl",
                  "blood/pkg/codegen/LICENSE-object", "blood/pkg/letters/font/Inter-LICENSE.txt"):
         copy(ROOT / name, folder / name)
     shader = (ROOT / "blood/pkg/shader/fsr1.blood").read_text(encoding="utf-8")
     heading, end = shader.index("// Copyright"), shader.index("// THE SOFTWARE.\n") + len("// THE SOFTWARE.\n")
     (folder / "LICENSE-FSR.txt").write_text(re.sub("^// ?", "", shader[heading:end], flags=re.M), encoding="utf-8")
+    compiler = shutil.which(os.environ.get("REWIIND_BLOOD", "blood"))
+    if not compiler:
+        sys.exit("Install Blood or set REWIIND_BLOOD to locate its runtime notices.")
+    for name in ("LICENSE", "UNICODE-LICENSE.txt", "THIRD-PARTY-NOTICES.md"):
+        copy(Path(compiler).resolve().parent / name, folder / "Blood" / name)
+    dependencies(folder, {"web": "wasm32-unknown-unknown", "windows": "x86_64-pc-windows-gnu" if arch == "x86_64" else "aarch64-pc-windows-msvc"}.get(system))
+    if system in {"web", "windows"}:
+        return
     tls = list((Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "mbedtls").glob("mbedtls-mbedtls-*/LICENSE"))
     if len(tls) != 1:
         sys.exit("Expected one mbedTLS source license in the build directory. Check the TLS build.")
@@ -117,14 +174,45 @@ def linux(folder, binary):
     name = IDENTIFIER + ".desktop"
     copy(ROOT / "scripts/linux" / name, folder / "share/applications" / name)
     copy(BRAND / "app-icon.svg", folder / "share/icons/hicolor/scalable/apps" / (IDENTIFIER + ".svg"))
+    copy(BRAND / "app-icon.png", folder / "share/icons/hicolor/1024x1024/apps" / (IDENTIFIER + ".png"))
 
 
-def windows(folder, binary, sdl, arch):
+def web(folder):
+    """Resolve LLVM bitcode once. Ship a relocatable object with no local build paths."""
+    source = ROOT / "target/web-host"
+    host = folder / "web-host"
+    host.mkdir()
+    args = json.loads((source / "link.json").read_text(encoding="utf-8"))
+    objects = [word for word in args if word.endswith(".o")]
+    if not objects or any(not re.fullmatch(r"\{host\}/[\w.-]+\.o", word) for word in objects):
+        sys.exit("Expected WebAssembly object files from scripts/build-web-host.py.")
+    flags = [word for word in args if word.startswith(("--mllvm=", "--lto-", "-O"))]
+    subprocess.run(["wasm-ld", "-r", "--strip-debug", *flags,
+                    *(source / Path(word).name for word in objects), "-o", host / "runtime.o"], check=True)
+    index = args.index(objects[0])
+    args = [word for word in args if not word.endswith(".o")]
+    args.insert(index, "{host}/runtime.o")
+    (host / "link.json").write_text(json.dumps(args, indent=1) + "\n", encoding="utf-8")
+    for name in ("librewiind_nod_ffi.a", "graphics-bindings_bg.wasm", "audio-stream.wasm"):
+        copy(source / name, host / name)
+    for name in ("app_bg.wasm", "app.js", "webgpu-imports.mjs", "Inter-Medium.ttf",
+                 "Inter-LICENSE.txt", "pointer.png", "pressed.png", "select-lifted.png"):
+        copy(source / "shell" / name, host / "shell" / name)
+    for file in sorted((ROOT / "web").iterdir()):
+        if file.suffix in {".js", ".mjs", ".html"}:
+            copy(source / "files" / file.name, host / "files" / file.name)
+
+
+def windows(folder, binary, sdl, arch, toolchain):
+    from windows.dependencies import compiler_files
+
+    if arch != "x86_64":
+        sys.exit("The bundled game compiler targets Windows x64.")
     if architecture(sdl, "windows", library=True) != arch:
         sys.exit("SDL3.dll and ReWiind.exe target different architectures.")
     copy(binary, folder / "ReWiind.exe")
     copy(sdl, folder / "SDL3.dll")
-    copy(BRAND / "ReWiind.ico", folder / "ReWiind.ico")
+    compiler_files(toolchain, folder / "toolchain")
 
 
 def anonymous(info):
@@ -138,24 +226,26 @@ def anonymous(info):
 def package(args):
     system = args.system
     binary = args.binary or ROOT / ("target/rewiind.exe" if system == "windows" else "target/rewiind")
-    arch = architecture(binary, system)
+    arch = "host" if system == "web" else architecture(binary, system)
     name = f"ReWiind-{args.version}-{system}-{arch}"
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as work:
         root = Path(work)
         folder = root / name
-        notices(folder / "Licenses")
-        if system != "linux":
+        notices(folder / "Licenses", system, arch)
+        if system in {"macos", "windows"}:
             copy(args.sdl_license, folder / "Licenses/LICENSE-SDL3.txt")
-        if system == "macos":
+        if system == "web":
+            web(folder)
+        elif system == "macos":
             macos(folder, binary, args.sdl, args.version)
         elif system == "windows":
-            windows(folder, binary, args.sdl, arch)
+            windows(folder, binary, args.sdl, arch, args.toolchain)
         else:
             linux(folder, binary)
         for item in folder.rglob("*"):
             if item.is_file():
-                check_paths(item)
+                check_paths(item, upstream_llvm=system == "windows" and (folder / "toolchain") in item.parents)
         if system == "linux":
             archive = root / (name + ".tar.gz")
             with tarfile.open(archive, "w:gz") as tar:
@@ -174,20 +264,25 @@ def package(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("system", choices=["macos", "linux", "windows"])
+    parser.add_argument("system", choices=["macos", "linux", "windows", "web"])
     parser.add_argument("version", help="Numeric version, e.g. 0.1.0")
     parser.add_argument("--binary", type=Path, help="Defaults to target/rewiind or target/rewiind.exe")
     parser.add_argument("--sdl", type=Path, help="SDL3 dynamic library to bundle on macOS or Windows")
     parser.add_argument("--sdl-license", type=Path, help="License supplied with that exact copy of SDL3")
+    parser.add_argument("--toolchain", type=Path, help="Pinned LLVM-MinGW ZIP for Windows game builds")
     args = parser.parse_args()
+    if (args.system == "windows") != bool(args.toolchain):
+        parser.error("Only Windows packages require --toolchain.")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a numeric version like 0.1.0.")
     if args.system == "macos" and sys.platform != "darwin":
         parser.error("Build the application bundle on macOS with the Xcode command line tools.")
-    if args.system != "linux" and not (args.sdl and args.sdl_license):
+    if args.system in {"macos", "windows"} and not (args.sdl and args.sdl_license):
         parser.error("Both --sdl and --sdl-license are required when bundling SDL3.")
-    if args.system == "linux" and (args.sdl or args.sdl_license):
-        parser.error("The Linux package uses system SDL3.")
+    if args.system in {"linux", "web"} and (args.sdl or args.sdl_license):
+        parser.error("Only macOS and Windows packages include SDL3.")
+    if args.system == "web" and args.binary:
+        parser.error("The web package uses target/web-host.")
     try:
         package(args)
     except (OSError, subprocess.CalledProcessError) as exc:

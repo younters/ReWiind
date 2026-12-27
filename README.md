@@ -3,34 +3,41 @@
   <img src="docs/brand/rewiind.svg" alt="ReWiind" width="360">
 </picture>
 
-ReWiind runs GameCube and Wii games on your computer or in a browser. It recompiles the PowerPC code from your disc image and reads the game data from that image as you play.
+ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your disc image into native code for your computer or WebAssembly for a browser.
 
-- Browse your games in ReWiind’s library or add the Wii Menu from one of your own disc dumps.
-- Play with a gamepad, a keyboard and mouse, or a Wii Remote. MotionPlus and DSU motion input are supported.
-- Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
-- Set the resolution, aspect ratio and filtering for each game.
-
-[<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and Twin icons in the empty slots" width="49%">](docs/images/rewiind-library.png)
-[<img src="docs/images/rewiind-home.png" alt="Dark HOME menu with the ReWiind button selected" width="49%">](docs/images/rewiind-home.png)
-
-The screenshots use sample data. Compatibility and performance vary by title.
+[<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and the Twin logo on the Settings button" width="49%">](docs/images/rewiind-library.png)
+[<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with the ReWiind button selected" width="49%">](docs/images/rewiind-home.png)
 
 ## Getting started
 
-ReWiind is available as source while we test the desktop builds. There are no prebuilt downloads yet. The [build guide](docs/build.md) covers Apple Silicon Macs and experimental Linux builds. The Windows port is incomplete.
+[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.0-preview.1) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
 
-After building, open the library and choose the folder containing your disc images.
+Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
 
-```sh
-./target/rewiind home
-```
+For **16:9**, open **Display Settings…** from **File** on macOS or **Settings** in the Linux or Windows title bar. You can also select the Twin button at the bottom left, then **Display**. Under **Widescreen (16:9)** choose **Aspect only** for a widescreen game or **Full** to widen supported 4:3 scenes. Select **Save**.
 
-You can also [run a game from the terminal](docs/build.md#running-a-game) or [build a local browser version](docs/web.md).
+## What works
+
+- [x] Direct ARM64 and WebAssembly code generation
+- [x] Native x86-64 builds through LLVM
+- [x] Game library and an optional Wii Menu from your own dump
+- [x] Gamepads, keyboard and mouse, and Wii Remotes
+- [x] Wii MotionPlus and DSU motion input on desktop
+- [x] Higher internal resolutions, upscaling and per-game display settings
+- [x] Virtual memory cards, Wii saves and save states
+
+Compatibility and performance vary by game. The screenshots use sample games.
+
+## Not yet
+
+- [ ] Netplay
+- [ ] Direct x86-64 code generation
+- [ ] Native Windows ARM64 builds
 
 ## Development
 
-The current implementation uses [Blood](https://github.com/anomalyco/blood). The recompiler can emit native ARM64 code, use LLVM IR for desktop builds, or produce WebAssembly for the browser. Raspberry Pi is a performance target for the ARM64 backend.
+ReWiind is written in [Blood](https://github.com/anomalyco/blood). You can [build from source](docs/build.md), [build a game for the browser](docs/web.md) or [explore the code and run the tests](docs/source.md).
 
-[Source guide](docs/source.md) · [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
+[Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
 
 ReWiind is independent of Nintendo. You supply your own games. This repository includes no games, firmware or console keys.

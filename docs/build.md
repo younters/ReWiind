@@ -2,7 +2,7 @@
 
 Use [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), a recent stable Rust toolchain with Cargo, Git and Python 3.12 or newer. Put `blood` on your PATH or set `REWIIND_BLOOD` to its absolute path. The workspace pins the UI packages that go with this compiler.
 
-The first build downloads dependencies, including a checksum-verified copy of mbedTLS for the phone controller server. The app links a small Rust library for disc access.
+ReWiind links a small Rust library for disc access. The first macOS or Linux build downloads and checks a copy of Mbed TLS for the phone controller server.
 
 ## macOS
 
@@ -17,10 +17,10 @@ Keep SDL3 installed when running the command-line executable. Desktop graphics u
 
 ## Linux
 
-The Linux build is experimental. The [container build](packaging.md#linux) provides a Debian 13 environment for local tests. It needs a C23-capable Clang, LLD, SDL3, font libraries and a Vulkan driver. On Debian 13, install the build dependencies and run the script from the repository root.
+You can build on ARM64 or x86-64. The [container build](packaging.md#linux) uses Debian 13. To build on your own Debian 13 installation, install these dependencies and run the script from the repository root. You’ll also need a Vulkan 1.3 driver to open the app.
 
 ```sh
-sudo apt install build-essential clang lld llvm pkg-config git python3 libsdl3-dev liblzma-dev libbz2-dev zlib1g-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev
+sudo apt install build-essential clang lld llvm pkg-config git python3 curl libsdl3-dev libgtk-3-dev liblzma-dev zlib1g-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev
 ./scripts/build.sh
 ```
 
@@ -28,11 +28,19 @@ The script selects [the Linux compiler wrapper](../scripts/blood-clang). Set `RE
 
 ## Windows
 
-The native port is incomplete. The [Windows packaging instructions](packaging.md#windows) cover the icon resource and archive layout for a future Windows build.
+We build Windows x64 on macOS. Install Homebrew’s LLVM, LLD and MinGW-w64, then add the Windows GNU target to Rust.
+
+```sh
+brew install llvm lld mingw-w64
+rustup target add x86_64-pc-windows-gnu
+python3 scripts/windows/build.py --package 0.1.0
+```
+
+The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources, links the Twin icon and includes the game compiler in the [Windows ZIP](packaging.md#windows). Extract the whole ZIP on Windows before running `ReWiind.exe`. The app uses DirectWrite for text and Vulkan for graphics.
 
 ## Running a game
 
-Run these commands from the repository root. Replace the example paths with your own.
+On macOS or Linux, run these commands from the repository root. Replace the example paths with your own.
 
 ```sh
 ./target/rewiind home --folder "$HOME/Games"
@@ -40,10 +48,10 @@ Run these commands from the repository root. Replace the example paths with your
 ./target/rewiind run "/path/to/disc.iso" --desktop --play
 ```
 
-The library builds a game on first launch. Keep the source image available for later disc reads. The command line can also run a fixed number of frames without opening a window.
+The library builds each new game in the background. Keep the source image available for later disc reads. The command line can also run a fixed number of frames without opening a window.
 
 ```sh
 ./target/rewiind run "/path/to/disc.iso" --out out/test --desktop --play -- --headless --frames 60
 ```
 
-Settings and Wii storage live under `~/Library/Application Support/ReWiind` on macOS and `$XDG_DATA_HOME/ReWiind` on Linux (normally `~/.local/share/ReWiind`). Back up your saves before testing a new build.
+Back up your saves before testing a new build. See [where ReWiind stores settings and saves](install.md#where-data-lives) on each system.

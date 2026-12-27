@@ -1,0 +1,25 @@
+Name: rewiind
+Version: %{rw_version}
+Release: %{rw_revision}
+Summary: GameCube and Wii recompiler
+License: MIT
+URL: https://github.com/younters/ReWiind
+Requires: clang, lld, /usr/bin/curl, vulkan-loader, librsvg2, hicolor-icon-theme
+
+# The binary and non-native resources are already staged and checked.
+%global _build_id_links none
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%description
+ReWiind recompiles games from your own GameCube and Wii disc images.
+
+%install
+mkdir -p "%{buildroot}"
+cp -R "%{_topdir}/stage/usr" "%{buildroot}/"
+
+%files
+/usr/bin/rewiind
+/usr/share/applications/io.github.younters.ReWiind.desktop
+/usr/share/icons/hicolor/scalable/apps/io.github.younters.ReWiind.svg
+/usr/share/icons/hicolor/1024x1024/apps/io.github.younters.ReWiind.png
+%license /usr/share/licenses/rewiind

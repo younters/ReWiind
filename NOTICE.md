@@ -8,8 +8,12 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 | Object file layout | The [object](https://github.com/gimli-rs/object) crate, [MIT notice](blood/pkg/codegen/LICENSE-object) |
 | Spatial display filter | AMD FidelityFX Super Resolution 1.0, with the MIT notice in [fsr1.blood](blood/pkg/shader/fsr1.blood) |
 | Inter Medium | The Inter Project Authors, [SIL Open Font License 1.1](blood/pkg/letters/font/Inter-LICENSE.txt) |
+| Disc access | [nod](https://github.com/encounter/nod) and its [MIT notice](crates/nod-ffi/LICENSE-nod) |
+| Input and audio | [SDL3](https://github.com/libsdl-org/SDL), zlib license. The macOS and Windows apps include SDL3. Linux uses the system library. |
+| Phone controller server | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), built into the macOS and Linux apps by the [TLS build script](scripts/build-tls.py) |
+| Windows game compiler | Selected tools and libraries from [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw). The Windows ZIP includes the LLVM license in `toolchain/LICENSE.TXT` and MinGW-w64 notices under `toolchain/x86_64-w64-mingw32/share/mingw32/`. |
 
-The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) list the packages fetched for the build. SDL3 comes from the host system. The [TLS build script](scripts/build-tls.py) fetches mbedTLS separately. These dependencies have their own licenses.
+The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) record the package versions used to build ReWiind. Each download includes license texts for the components it distributes.
 
 ## Project sources
 
