@@ -1,7 +1,8 @@
-"""Compare heaps, locked caches, library locks and process state with a reference runner."""
+"""Compare heaps, locked caches, library locks, process state and controllers with a reference runner."""
 import argparse
 from pathlib import Path
 import random
+import struct
 import sys
 
 from check import ROOT, module
@@ -14,8 +15,8 @@ EXP, FRM = "MEMAllocFromExpHeapEx", "MEMAllocFromFrmHeapEx"
 cases = []
 
 
-def done(name, program, *ranges, limit=2_000_000, stop="returned"):
-    cases.append((name, program.image(*ranges), limit, stop))
+def done(name, program, *ranges, limit=2_000_000, stop="returned", script=()):
+    cases.append((name, program.image(*ranges), limit, stop, [word for record in script for word in ("--vpad-state", record)]))
 
 
 def fault(name, prepare, *call, stop="service_argument"):
@@ -632,6 +633,208 @@ def destinations():
     fault("relaunch-bound", lambda p: p.put(0x1000, b"\1" * 4096).put(0, DATA + 0x1000), "SYSRelaunchTitle", 1, DATA)
 
 
+SAMPLE, LONG, RECORDS, RING = 345_313, 1 << 42, DATA + 0x1000, DATA + 0x10000
+
+
+def wait(p, samples=1, extra=0):
+    ticks = int(samples * SAMPLE) + extra
+    p.call("OSSleepTicks", ticks >> 32, ticks)
+
+
+def look(p, count=1):
+    p.call("VPADRead", 0, RECORDS, count, OUT), p.peek(OUT)
+    for offset in [*range(0, 0x38, 4), 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, *range(0x68, 0xAC, 4)]:
+        p.peek(RECORDS + offset)
+
+
+def script(r, last):
+    records, at = [], 0
+    while at < last:
+        touch = f"{r.randrange(4096)},{r.randrange(4096)}" if r.random() < .5 else "-1,-1"
+        sticks = ",".join(str(r.choice([0, 0, 1, -1, 4095, 4096, -4096, 16383, 16384, -16384, 32767, -32767, r.randrange(-32767, 32768)])) for _ in range(4))
+        records.append(f"{at},{r.choice([0, 0, 1, 0x8000, 0x7FFFF, r.randrange(1 << 19)]):08x},{sticks},{touch},{r.randrange(2)}")
+        at += r.choice([1, 1, 2, 5, r.randrange(1, 20)])
+    return records
+
+
+def gamepad(seed):
+    """Random input, settings and waits, with every publication field read back."""
+    r = random.Random(seed)
+    p = Program()
+    names = ["Direction", "DirReviseBase"]
+    for i in range(12):
+        p.put(0x300 + 36 * i, struct.pack(">9f", *(r.choice([0, 1, -1, .5, r.uniform(-1, 1)]) for _ in range(9))))
+    p.put(0x280, bytes(r.getrandbits(8) for _ in range(60)))
+    handler = p.routine(lambda p: (p.call("VPADRead", 0, RECORDS + 0xAC0, 2, OUT + 8), p.peek(RECORDS + 0xAC0)), tag=1)
+    weight = lambda: r.choice([0.0, 1.0, .5, .03125, r.random()])
+    choices = [lambda: wait(p, r.choice([.2, 1, 1, 2, 3, 7, 20]))] * 8 + [lambda: look(p, r.choice([0, 1, 1, 17]))] * 5 + [
+        lambda: p.call("VPADSetBtnRepeat", 0, floats=[r.choice([0.0, .015625, .02, .1]), r.choice([0.0, .0078125, .0055, .03])]),
+        lambda: p.call("VPADSetStickOrigin", r.randrange(2)), lambda: p.call("VPADEnableStickCrossClamp", r.randrange(2)) if r.random() < .3 else None,
+        lambda: p.call("VPADSetGyro" + r.choice(names), 0, DATA + 0x300 + 36 * r.randrange(12)), lambda: p.call("VPADSetGyroDirReviseParam", 0, floats=[weight()]),
+        lambda: p.call(r.choice(["VPADEnableGyroDirRevise", "VPADDisableGyroDirRevise", "VPADEnableGyroAccRevise"]), r.randrange(2)),
+        lambda: p.call("VPADSetGyroAccReviseParam", 0, floats=[weight(), .4]), lambda: p.call("VPADControlMotor", 0, DATA + 0x280 + r.randrange(40), r.choice([0, 1, 7, 60, 120, 121, 256])),
+        lambda: p.call("VPADStopMotor", r.randrange(2)), lambda: p.call("VPADBASEGetHeadphoneStatus", r.randrange(2)), lambda: p.call("VPADSetSamplingCallback", 0, r.choice([0, handler])),
+        lambda: p.call("VPADGetTPCalibratedPoint", r.randrange(2), OUT + 0x10, RECORDS + r.choice([0x52, 0, 2]))]
+    look(p)
+    for _ in range(70):
+        r.choice(choices)()
+    p.call("VPADSetSamplingCallback", 0, 0), look(p, 16)
+    done(f"gamepad-{seed}", p, (RECORDS, 0xC18), limit=LONG, script=script(r, 150) if seed else ())
+
+
+def samples():
+    # Controls of several remotes, a masked interval, a thread that ends inside its handler and an alarm.
+    p = Program()
+    p.call("OSInitEvent", DATA + 0x900, 0, 1)
+    pad = p.routine(lambda p: (p.call("VPADRead", 0, RECORDS, 16, OUT), p.peek(RECORDS), wait(p, .4)), tag=1)
+    remote = p.routine(tag=2)
+    signal = p.routine(lambda p: p.call("OSSignalEvent", DATA + 0x900), tag=3)
+    for channel in range(4):
+        p.call("KPADSetControlDpdCallback", channel, remote), p.call("KPADSetControlMplsCallback", channel, remote)
+    p.call("KPADEnableDPD", 0), p.call("KPADInit"), p.call("KPADEnableDPD", 2), p.call("KPADEnableMpls", 2, 4), p.call("KPADEnableMpls", 2, 5)
+    p.call("KPADEnableMpls", 0, 7), p.call("KPADEnableDPD", 1), p.call("VPADSetSamplingCallback", 0, pad)
+    wait(p, 3)
+    old = p.call("OSDisableInterrupts")
+    p.call("KPADDisableDPD", 1), p.call("KPADDisableMpls", 0), p.call("KPADEnableDPD", 5), wait(p, 3), p.call("KPADSetControlDpdCallback", 1, remote)
+    p.call("OSRestoreInterrupts", old), wait(p, 2)
+    p.call("KPADEnableDPD", 1), p.call("KPADEnableDPD", 3), p.call("WPADDisconnect", 1), wait(p, 1.2), p.call("KPADSetControlDpdCallback", 3, 0), wait(p, 2)
+    p.call("KPADSetMaxControllers", 7), p.call("KPADSetControlDpdCallback", 6, remote), p.call("KPADEnableDPD", 6), wait(p, 1.1), p.call("KPADSetMaxControllers", 4), wait(p, 2)
+    p.call("KPADEnableDPD", 0), p.call("KPADReset"), wait(p, 2), p.call("VPADSetSamplingCallback", 0, remote), wait(p, 2), p.call("VPADSetSamplingCallback", 0, 0)
+    p.call("KPADSetControlDpdCallback", 2, signal), p.call("KPADEnableDPD", 2), p.call("OSWaitEvent", DATA + 0x900), p.call("OSGetUPID")
+    done("controls", p, limit=LONG, script=["1,00008000,32767,0,0,0,-1,-1,0", "9,00000001,0,0,0,0,-1,-1,1"])
+
+    p = Program()
+    ending = p.routine(lambda p: p.call("OSExitThread", 37), tag=1)
+    worker = p.routine(lambda p: (p.call("VPADSetSamplingCallback", 0, ending), wait(p, 5)), tag=2)
+    old = p.call("OSDisableInterrupts")
+    p.call("OSCreateThread", DATA + 0x2000, worker, 0, 0, DATA + 0x6000, 0x2000, 30, 4), p.call("OSResumeThread", DATA + 0x2000), p.call("OSJoinThread", DATA + 0x2000, OUT), p.peek(OUT)
+    p.call("VPADSetSamplingCallback", 0, p.routine(tag=3)), p.call("OSRestoreInterrupts", old), wait(p, 3)
+    done("sampling-exit", p, limit=LONG)
+    for i, limit in enumerate([6_906_249, 6_906_250, 6_906_251, 6_906_262, 13_812_500]):
+        p = Program()
+        p.call("VPADSetSamplingCallback", 0, p.routine(lambda p: p.call("VPADRead", 0, RECORDS, 1, 0))), wait(p, 2.5)
+        done(f"sampling-limit-{i}", p, limit=limit, stop="cycle_limit", script=["1,00008000,32767,0,0,0,-1,-1,0"])
+    p = Program()
+    p.call("VPADSetSamplingCallback", 0, p.routine())
+    p.value(1, 32), wait(p, 2)
+    done("sampling-stack", p, limit=LONG, stop="service_memory")
+    # A handler that outlasts the interval leaves its thread no time of its own.
+    p = Program()
+    p.call("VPADSetSamplingCallback", 0, p.routine(lambda p: wait(p, 1.5))), wait(p)
+    done("sampling-starved", p, limit=100_000_000, stop="cycle_limit")
+    p = Program()
+    p.call("OSInitEvent", DATA + 0x900, 0, 1), p.call("KPADInit"), p.call("KPADEnableDPD", 1), p.call("OSWaitEvent", DATA + 0x900)
+    done("devices-deadlock", p, limit=LONG, stop=None)
+
+
+def microphone():
+    p = Program(size=0x18000)
+    state = lambda: (p.call("MICGetStatus", 1, OUT), p.peek(OUT), p.peek(OUT + 4), p.peek(OUT + 8), p.call("VPADRead", 0, RECORDS, 1, 0), p.peek(RECORDS + 0xA0))
+    p.put(0x10000, b"\x55" * 0x5000)
+    for instance, size, ring in [(1, 0x2800, RING), (0, 0x27FF, RING), (0, 0x100001, RING), (0, 0x2800, RING + 4), (0, 0x2800, RING), (0, 0x2800, RING)]:
+        words(p, DATA, size, ring), p.call("MICInit", instance, 5, DATA, OUT), p.peek(OUT)
+    state(), p.call("MICSetDataConsumed", 1, 0), p.call("MICClose", 1), p.call("MICOpen", 0), p.call("MICOpen", 1), p.call("MICSetState", 1, 31, 0xCAFEBABE), p.call("MICSetState", 1, 32, 1)
+    for index in (0, 31, 32, -1):
+        p.call("MICGetState", 1, index, OUT), p.peek(OUT)
+    for samples in (.01, .5, 1, 70, 5, 100, 1):
+        wait(p, samples), state(), p.poke(RING, 0xABCD1234), p.call("MICSetDataConsumed", 1, 70), p.call("MICSetDataConsumed", 1, 0x2801), state(), p.peek(RING)
+    p.call("MICClose", 1), p.call("MICClose", 1), wait(p), state(), p.call("MICOpen", 1), p.call("MICOpen", 1), wait(p), state(), p.call("MICUninit", 1), p.call("MICUninit", 1), state()
+    # Released storage ends the capture.
+    block = p.call("MEMAllocFromDefaultHeapEx", 0x5000, 64)
+    p.poke(DATA + 4, block), p.call("MICInit", 0, 0, DATA, OUT), p.call("MICOpen", 2), wait(p, 1), p.call("MICGetStatus", 2, OUT), p.peek(OUT + 4)
+    p.call("MEMFreeToDefaultHeap", block), p.call("MICGetStatus", 2, OUT), wait(p, 2)
+    for name in ("Open", "OpenQuery", "Close", "GetState", "GetStatus", "SetDataConsumed", "SetState", "Start", "Stop"):
+        for handle, selector in [(1, 0), (1, 11), (1, 12), (0, 0), (-1, 0)]:
+            p.call("USBMIC" + name, handle, selector, 1)
+    done("microphone", p, (RING, 0x5000), limit=LONG)
+    ready = lambda p: (words(p, DATA, 0x2800, RING), p.call("MICInit", 0, 0, DATA, OUT))
+    wide = lambda name, prepare, *call, stop="service_argument": (lambda p: (prepare(p), p.call(*call), cases.append((name, p.image(), 100_000, stop))))(Program(size=0x18000))
+    wide("microphone-state", ready, "MICGetState", 1, 0, RING), wide("microphone-read", ready, "VPADRead", 0, RING, 1, 0), wide("microphone-motion", ready, "KPADSetMplsWorkarea", RING)
+    wide("microphone-extra", ready, "KPADInitEx", RING, 4), wide("microphone-error", lambda p: words(p, DATA, 0x2800, RING), "MICInit", 0, 0, DATA, RING + 0x4FFC)
+    wide("microphone-zero", lambda p: words(p, DATA, 0x2800, 0), "MICInit", 0, 0, DATA, OUT, stop="service_memory"), wide("microphone-self", lambda p: words(p, DATA, 0x2800, DATA), "MICInit", 0, 0, DATA, OUT)
+    wide("microphone-output", lambda p: 0, "MICInit", 1, 0, 1, 0, stop="service_memory")
+
+
+def remotes():
+    p = Program(size=0x18000)
+    at = p.routine()
+    each = lambda: [p.call(name, channel, param, 1) for name in ("WPADGetInfoAsync", "WPADControlSpeaker", "WPADControlDpd") for channel in (0, 3, 4, 6, 7) for param in (0, 1, 2, 3, 5, 6)]
+    probe = lambda: [(p.call(name, channel, OUT), p.peek(OUT)) for name in ("WPADProbe", "WPADIsMplsAttached") for channel in (0, 5, 9)]
+    read = lambda: (p.call("KPADReadEx", 0, RECORDS, 1, OUT), p.peek(OUT), p.call("KPADReadEx", 9, 1, 0, 0))
+    each(), probe(), read(), p.call("WPADStartSyncDevice")
+    for count in (0, 1, 20, 21):
+        p.call("WPADSendStreamData", 0, 1, count), p.call("WPADSendStreamData", 4, 1, count), p.call("WPADSendStreamData", 0, 0, count)
+    p.call("WPADInit"), each(), probe(), read(), p.call("WPADSendStreamData", 0, 1, 1)
+    for name, value in [("WPADEnableWiiRemote", 0), ("WPADEnableURCC", 2), ("WPADEnableURCC", 0), ("WPADEnableWiiRemote", 1)]:
+        p.call(name, value), p.call("WPADStartSyncDevice"), p.call("WPADStartSyncDevice")
+    wait(p, 179), p.call("WPADStartSyncDevice"), wait(p, 2), p.call("WPADStartSyncDevice")
+    for name in ("WPADSetExtensionCallback", "KPADSetConnectCallback", "KPADSetSamplingCallback"):
+        for channel in (0, 6, 7):
+            p.call(name, channel, at if channel < 7 else 1), p.call(name, channel, 0)
+    for name, last in [("HPADSetConnectCallback", 7), ("HPADSetGgggConnectCallback", 1), ("HPADSetSamplingCallback", 1)]:
+        p.call(name, last, at), p.call(name, last + 1, 1), p.call(name, 0, at), p.call(name, last, 0)
+    for _ in range(2):
+        for port in (0, 7, 8):
+            p.call("HPADRead", port, 1, 16), p.call("HPADRead", port, 1, 1), p.call("HPADControlMotor", port, 2), p.call("HPADControlMotor", port, 3)
+        p.call("HPADInit")
+    for limit, count in [(5, 0), (7, 14), (4, 7), (7, 28), (4, 4)]:
+        p.call("KPADSetMaxControllers", limit), p.call("KPADInitEx", RING, count) if count % 7 == 0 else 0, p.call("KPADSetMaxControllers", 4), p.call("KPADSetMaxControllers", 7)
+    p.call("KPADInitEx", RING, 14), p.call("KPADInitEx", RING, 7), read(), p.call("KPADSetMplsWorkarea", RING + 0x1000), p.call("KPADSetMplsWorkarea", RING + 0x1000), p.call("KPADSetMplsWorkarea", 0)
+    p.call("KPADInit"), p.call("KPADInitEx", 1, 0), p.call("KPADGetMplsWorkSize")
+    for i, value in enumerate((0, 2, 1)):
+        p.call("KPADSetMplsZeroDriftMode", i, value), p.call("KPADGetMplsZeroDriftMode", i, OUT), p.peek(OUT)
+    p.call("KPADReset"), p.call("KPADGetMplsZeroDriftMode", 1, OUT), p.peek(OUT)
+    p.put(0x300, struct.pack(">9f", 0, 1, -1, .5, 0, 0, 0, 0, 0))
+    p.call("KPADSetMplsDirection", 6, DATA + 0x300), p.call("KPADSetMplsDirReviseBase", 6, DATA + 0x300)
+    for name in ("KPADSetAccParam", "KPADSetDistParam", "KPADSetHoriParam", "KPADSetPosParam", "KPADSetBtnRepeat", "KPADSetMplsDirReviseParam", "KPADSetMplsDpdReviseParam", "VPADSetAccParam"):
+        p.call(name, 1, floats=[.125, .875])
+    for name in ("KPADEnableMplsDirRevise", "KPADDisableMplsDirRevise", "KPADEnableMplsDpdRevise", "KPADDisableMplsDpdRevise", "KPADEnableStickCrossClamp", "WPADControlMotor", "WPADGetSpeakerVolume",
+                 "WPADGetBatteryLevel", "WBCSetupCalibration", "WPADCanSendStreamData"):
+        p.call(name, 6, 1)
+    p.call("KPADSetFSStickClamp", 0x100, 0x17F), p.call("WPADRegisterAllocator", at, at), p.call("WPADRegisterAllocator", 0, 0)
+    p.call("WPADSetAutoSleepTime", 0x107), p.call("WPADResetAutoSleepTimeCount", 6), wait(p, 400)
+    for i in range(3):
+        p.call("VPADInit"), p.call("VPADGetLcdMode", i, OUT), p.peek(OUT), p.call("VPADRead", i, RECORDS, 1, OUT), p.peek(OUT)
+        if i < 2:
+            p.call("VPADGetTVMenuStatus", i), p.call("VPADSetGyroZeroDriftMode", i, 3 - i), p.call("VPADGetGyroZeroDriftMode", i, OUT), p.peek(OUT)
+    done("remotes", p, limit=LONG)
+
+    nan, inf = float("nan"), float("inf")
+    aligned = lambda p: (p.put(0x300, struct.pack(">9f", 0, 1, -1, .5, 0, 0, 0, 0, nan)), p.call("KPADInit"))
+    for i, (stop, floats, *call) in enumerate([
+            ("service_argument", (), "KPADInitEx", RECORDS, 7), ("service_argument", (), "KPADInitEx", RECORDS, -1), ("service_memory", (), "KPADInitEx", RECORDS + 1, 4),
+            ("service_argument", (), "KPADSetFSStickClamp", 0xFF, 127), ("service_argument", (), "KPADSetFSStickClamp", 20, 20), ("service_argument", (), "KPADSetFSStickClamp", 1, 128),
+            ("service_argument", (), "KPADEnableMpls", 0, 6), ("service_argument", (), "KPADSetControlDpdCallback", 7, 0), ("service_memory", (), "KPADSetControlMplsCallback", 0, DATA),
+            ("service_argument", (), "WPADRegisterAllocator", 0, 0x02000000), ("service_memory", (), "WPADRegisterAllocator", 0x02000000, DATA), ("service_argument", (), "WPADControlMotor", 7, 1),
+            ("service_argument", (nan, 1.0), "KPADSetHoriParam", 0), ("service_argument", (-.01, 1.0), "KPADSetAccParam", 0), ("service_argument", (0.0, inf), "KPADSetDistParam", 0),
+            ("service_argument", (inf, 0.0), "VPADSetAccParam", 0), ("service_argument", (3600.1, 0.0), "KPADSetBtnRepeat", 0), ("service_argument", (1.00001,), "VPADSetGyroDirReviseParam", 0),
+            ("service_argument", (.25, -1.0), "VPADSetGyroAccReviseParam", 0), ("service_argument", (0.0, 3601.0), "VPADSetBtnRepeat", 0), ("service_argument", (), "VPADSetGyroDirection", 0, DATA + 0x300),
+            ("service_memory", (), "KPADSetMplsDirection", 0, END - 32), ("service_argument", (), "KPADSetMplsZeroDriftMode", 0, 3), ("service_argument", (), "VPADSetGyroZeroDriftMode", 0, 4),
+            ("service_argument", (), "VPADGetTVMenuStatus", 2), ("service_memory", (), "VPADSetSamplingCallback", 0, DATA), ("service_memory", (), "HPADSetConnectCallback", 7, 0x02000001),
+            ("service_argument", (), "VPADRead", 0, RECORDS, 1, RECORDS + 4), ("service_memory", (), "VPADRead", 0, END - 4, 1, OUT), ("service_memory", (), "VPADRead", 0, RECORDS, 1, 1),
+            ("service_memory", (), "VPADControlMotor", 0, END - 14, 1), ("service_memory", (), "VPADGetTPCalibratedPoint", 0, RECORDS + 1, RECORDS), ("service_memory", (), "VPADGetTPCalibratedPoint", 0, RECORDS, 1),
+            ("service_memory", (), "WPADProbe", 0, 1), ("service_argument", (), "WENCGetEncodeData", RECORDS, 2, 0, 0, 0), ("service_argument", (), "WENCGetEncodeData", RECORDS, 0, RECORDS + 16, 16, OUT),
+            ("service_argument", (), "WENCGetEncodeData", DATA, 1, RECORDS, 4, OUT), ("service_memory", (), "WENCGetEncodeData", RECORDS, 0, 1, 4, OUT), ("service_argument", (), "WENCGetEncodeData", RECORDS, 0, 0, 0x100001, 0)]):
+        p = Program()
+        aligned(p), p.call(*call, floats=floats)
+        cases.append((f"devices-fault-{i}", p.image(), 100_000, stop))
+
+
+def speaker():
+    r = random.Random(9)
+    p = Program()
+    value, pcm = 0, []
+    for i in range(3000):
+        value = r.choice([value, 32767, -32768, max(-32768, min(32767, value + r.randrange(-3000, 3000)))]) if i % 700 > 300 else r.randrange(-200, 200)
+        pcm.append(value)
+    p.put(0x1000, struct.pack(">3000h", *pcm))
+    for i, (start, count) in enumerate([(0, 0), (0, 1), (1, 40), (41, 41), (82, 1500), (1582, 1417)]):
+        p.call("WENCGetEncodeData", DATA, int(i > 2), DATA + 0x1000 + 2 * start, count, DATA + 0x3000 + i * 0x400), p.peek(DATA), p.peek(DATA + 4)
+    # The output may overlap its own samples.
+    p.call("WENCGetEncodeData", DATA, 1, DATA + 0x1002, 600, DATA + 0x1101), p.call("WENCGetEncodeData", DATA, 1, DATA + 0x1802, 600, DATA + 0x1801)
+    done("speaker", p, (DATA, 0x5000))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
@@ -640,6 +843,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     arenas(), limits(), lifetime(), allocators(), caches(), library(), startup()
     identity(), configuration(), registers(), activity(), foreground(), arguments(), destinations()
+    samples(), microphone(), remotes(), speaker()
+    for seed in range(24):
+        gamepad(seed)
     for seed in range(40):
         random_foreground(seed)
     for seed in range(24):
