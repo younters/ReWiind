@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -150,7 +151,14 @@ def compare(exe, original, cases):
             # The reference refuses a folder that changes while it reads.
             path = Path(folder) / name / "Test.rpx"
             path.parent.mkdir()
-            path.write_bytes(image)
+            if isinstance(image, dict):
+                # An extracted title.
+                path = path.parent / "title"
+                for member, data in image.items():
+                    (path / member).parent.mkdir(parents=True, exist_ok=True)
+                    (path / member).write_bytes(data)
+            else:
+                path.write_bytes(image)
             try:
                 actual, expected = execute(exe, path, limit, *extra), execute(original, path, limit, *extra)
                 shared = actual.get("media", {})
@@ -163,7 +171,7 @@ def compare(exe, original, cases):
             except (AssertionError, subprocess.TimeoutExpired) as error:
                 return str(error)[:1500]
             finally:
-                path.unlink()
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
             return None
 
         with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
