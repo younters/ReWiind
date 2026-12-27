@@ -1,4 +1,4 @@
-/// Entry sequencing, charged steps and thread switches.
+/// Step sequencing, charged steps and thread switches.
 namespace cafe
 
 const ARGV: u32 = 0x4e00_0000
@@ -25,10 +25,11 @@ fn arguments(args: [str]) -> Vec<u8> fails { Error } {
 
 pub fn hex(value: u32) -> str { "0x${std.text.fmt_hex_u64(value.to_u64(), 8)}" }
 
-pub enum Stop { Returned(i32), Exited(i32), Fault(Fields), Cycles, Host }
+/// `Read` and `Look` only pause the loop, for title content and for the host's clock.
+pub enum Stop { Returned(i32), Exited(i32), Fault(Fields), Cycles, Host, Read(Request), Look }
 
 @derive(Copy)
-struct Entry { phase: Phase, handle: u32, pc: u32, lr: u32, args: [u32; 3] }
+struct Step { phase: Phase, handle: u32, pc: u32, lr: u32, args: [u32; 3] }
 
 /// Registers a guest callback replaced, and the work it interrupted.
 struct Frame { saved: ppc.Cpu, caller: u32, callback: Callback, cycle: u64 }
@@ -44,7 +45,7 @@ const LINES: u64 = 65536
 pub struct Process {
     cpu: ppc.Cpu
     services: Services
-    entries: Vec<Entry>
+    entries: Vec<Step>
     current: u64 = 0
     preinit: bool
     /// The last instruction, which is a service's call site.
@@ -60,29 +61,36 @@ pub struct Process {
     keys: Vec<u32>
     ops: Vec<ppc.Op>
     final: Option<Stop> = .None
+    source: Source
+    /// When to look at the host's clock.
+    look: u64 = FOREVER
 }
 
-pub struct Launch { limit: u64 = 10_000_000, seconds: Option<u64> = .None, capture: Set<u64> = Set.new() }
+/// `folder` receives the frames listed in `capture`.
+pub struct Launch { limit: u64 = 10_000_000, seconds: Option<u64> = .None, folder: str = "", capture: Set<u64> = Set.new(), report: Option<str> = .None }
 
 pub fn Process.new(move program: Program) -> Process fails { Error } {
+    let source = std.mem.replace(mut program.source, Source {})
+    let content = std.mem.replace(mut program.content, Content {})
     let title = Title { id: program.id, version: program.version, args: program.args.clone(), slots: std.mem.replace(mut program.slots, Catalogue {}) }
     let memory = program.link(mut title)?
     memory.map(ARGV, arguments(title.args)?, .Read)?
     memory.map_zero(0x4f00_0000, 0x0100_0000)?
-    let entries: Vec<Entry> = []
+    let entries: Vec<Step> = []
     for (handle, pc) in program.initializers()? {
-        entries.push(Entry { phase: .Rpl, handle, pc, lr: RPL_RETURN, args: [handle, 1, 0] })
+        entries.push(Step { phase: .Rpl, handle, pc, lr: RPL_RETURN, args: [handle, 1, 0] })
     }
     let preinit = program.object.preinit
     if preinit is .Some(pc) {
-        entries.push(Entry { phase: .Preinit, handle: 1, pc, lr: PREINIT_RETURN, args: [HEAP_OUTPUTS, HEAP_OUTPUTS + 4, HEAP_OUTPUTS + 8] })
+        entries.push(Step { phase: .Preinit, handle: 1, pc, lr: PREINIT_RETURN, args: [HEAP_OUTPUTS, HEAP_OUTPUTS + 4, HEAP_OUTPUTS + 8] })
     }
-    entries.push(Entry { phase: .Rpx, handle: 1, pc: program.object.entry, lr: RETURN, args: [title.args.len().to_u32(), ARGV, 0] })
+    entries.push(Step { phase: .Rpx, handle: 1, pc: program.object.entry, lr: RETURN, args: [title.args.len().to_u32(), ARGV, 0] })
     let code = program.code()
     let count = title.modules.len()
     let services = Services.new(move memory, move title, program.object.entry, program.application)?
+    services.system.content = move content
     let p = Process {
-        cpu: ppc.Cpu.new(), services, entries, preinit: preinit.is_some(), until: if program.application { 0 } else { FOREVER }, code
+        cpu: ppc.Cpu.new(), services, source, entries, preinit: preinit.is_some(), until: if program.application { 0 } else { FOREVER }, code
         counts: Vec.filled(count, 0u64), keys: Vec.filled(LINES, 0xffff_ffffu32), ops: Vec.filled(LINES, ppc.lower(0))
     }
     p.start()?
@@ -94,7 +102,7 @@ fn Program.code(p: Program) -> Vec<Code> {
     for i in 0..p.libraries.len() + 1 {
         let obj = if i == 0 { p.object } else { p.libraries[i-1].object }
         for s in obj.sections {
-            if s.allocated() && s.payload() && s.code() && s.size != 0 { code.push(Code { start: obj.address(s.base), end: obj.address(s.base) + s.size.to_u32(), module: i }) }
+            if s.mapped() && s.code() { code.push(Code { start: obj.address(s.base), end: obj.address(s.base) + s.size.to_u32(), module: i }) }
         }
     }
     code.sort_by_key({ c => c.start })
@@ -192,7 +200,7 @@ fn Process.settle(mut p: Process, move outcome: Outcome, cycle: u64) -> Option<S
             p.blocked = true
             .None
         }
-        .Pending(_) => .Some(p.fault(detail("pending_read"), cycle))
+        .Pending(request) => .Some(.Read(request))
     }
 }
 
@@ -280,8 +288,51 @@ fn Process.schedule(mut p: Process, budget: u64) -> Option<Stop> fails { Error }
     .None
 }
 
-/// Run until the budget or a final stop.
-pub fn Process.run(mut p: Process, budget: u64) -> Stop fails { Error } {
+/// Run until the budget, a final stop or the host's deadline in nanoseconds.
+pub fn Process.run(mut p: Process, budget: u64, deadline: Option<u64>, folder: str) -> Stop needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if deadline.is_some() { p.look = 0 }
+    while true {
+        let stop = p.proceed(budget)?
+        if p.services.system.pictures.len() > 1 { p.save(folder)? }
+        match move stop {
+            .Look => {
+                if deadline is .Some(end) && std.sys.Clock.now() >= end { return .Host }
+                p.look = p.services.system.clock + 4_000_000
+            }
+            .Read(request) => {
+                let found = p.deliver(request)
+                let outcome = p.services.complete(mut p.cpu, move request, move found)?
+                if move p.settle(move outcome, p.services.system.clock - 1) is .Some(stop) { p.save(folder)?; return stop }
+            }
+            stop => { p.save(folder)?; return stop }
+        }
+    }
+    fail Error { reason: "unexpected interpreter stop" }
+}
+
+/// Write finished frames under their final names in one step.
+fn Process.save(mut p: Process, folder: str) needs { std.sys.Fs } fails { Error } {
+    if p.services.system.pictures.is_empty() { return }
+    for picture in std.mem.take(mut p.services.system.pictures) {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            let whole = std.path.join(folder, picture.name)
+            let part = std.path.join(folder, ".${picture.name}.part")
+            std.sys.Fs.write(part, picture.png.clone())?
+            std.sys.Fs.rename(part, whole)?
+        } catch { std.sys.IoError { kind, .. } => fail Error { reason: "cannot save ${picture.name}: $kind" } }
+    }
+}
+
+fn Process.deliver(mut p: Process, request: Request) -> Delivery needs { std.sys.Fs } {
+    match request {
+        .File(read) => .Bytes(p.source.bytes(p.services.system.content, read.node, read.at.to_u64(), read.size.to_u64()))
+        .Addon => .Addon(p.services.system.content.addon(mut p.source))
+    }
+}
+
+/// Run until something the interpreter cannot do itself.
+fn Process.proceed(mut p: Process, budget: u64) -> Stop fails { Error } {
     // Code sections never change, so an operation stays decoded for the whole run.
     let start: u32 = 1
     let end: u32 = 0
@@ -323,6 +374,7 @@ pub fn Process.run(mut p: Process, budget: u64) -> Stop fails { Error } {
         }
         let cycle = p.services.system.clock
         if cycle >= budget { return .Cycles }
+        if cycle >= p.look { return .Look }
         if cycle >= p.until {
             if move p.schedule(budget)? is .Some(stop) { return stop }
             continue
@@ -353,7 +405,7 @@ pub fn Process.run(mut p: Process, budget: u64) -> Stop fails { Error } {
             }
         }
         // A write watch ends the step so a waiting call can look again.
-        let limit = std.num.min(budget, p.until)
+        let limit = std.num.min(std.num.min(budget, p.until), p.look)
         if p.services.system.memory.watching {
             p.services.system.memory.written = false
             limit = cycle + 1
@@ -417,7 +469,7 @@ pub fn Process.report(p: Process, reason: Stop) -> Fields {
         total += p.counts[i]
         modules.push(Fields { items: [("handle", number(i + 1)), ("translated", number(0)), ("fallback", number(p.counts[i]))] }.build())
     }
-    out.put("stop", text(match reason { .Returned(_) => "returned", .Exited(_) => "exited", .Fault(_) => "fault", .Cycles => "cycle_limit", .Host => "host_limit" }))
+    out.put("stop", text(match reason { .Returned(_) => "returned", .Exited(_) => "exited", .Fault(_) => "fault", .Cycles => "cycle_limit", _ => "host_limit" }))
     out.put("guest_status", match reason { .Returned(n) | .Exited(n) => std.json.Value.from_i64(n.to_i64()), _ => .Null })
     out.put("phase", text(entry.phase.name()))
     out.put("module", text(p.services.system.title.modules[(entry.handle - 1).to_u64()].basename))
@@ -434,9 +486,11 @@ pub fn Process.report(p: Process, reason: Stop) -> Fields {
     out
 }
 
-pub fn run(move program: Program, launch: Launch) -> (Stop, Fields) fails { Error } {
+pub fn run(move program: Program, launch: Launch) -> (Stop, Fields) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let p = Process.new(move program)?
-    let reason = p.run(launch.limit)?
+    p.services.system.capture = launch.capture.clone()
+    let deadline: Option<u64> = if launch.seconds is .Some(n) { .Some(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(n, 1_000_000_000))) } else { .None }
+    let reason = p.run(launch.limit, deadline, launch.folder)?
     let stop = p.finish(move reason)?
     let report = p.report(stop)
     (stop, report)

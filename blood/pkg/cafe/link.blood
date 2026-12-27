@@ -8,7 +8,7 @@ fn Object.has(obj: Object, i: u64, kind: u32) -> bool {
 fn Object.executable(obj: Object, pc: u32) -> bool {
     if pc % 4 != 0 { return false }
     for s in obj.sections {
-        if s.allocated() && s.code() && s.kind == PROGBITS && pc >= s.base && (pc - s.base).to_u64() + 4 <= s.size {
+        if s.mapped() && s.code() && s.kind == PROGBITS && pc >= s.base && (pc - s.base).to_u64() + 4 <= s.size {
             return true
         }
     }
@@ -18,7 +18,7 @@ fn Object.executable(obj: Object, pc: u32) -> bool {
 fn Object.validate(obj: Object) fails { Error } {
     if obj.version != 0xcafe0402 { fail Error { reason: "unsupported file information version" } }
     for s in obj.sections {
-        if s.kind == 9 || s.flags & 0x400 != 0 { fail Error { reason: "unsupported REL section or section flags" } }
+        if s.kind == REL && obj.patches(s) { fail Error { reason: "unsupported REL section" } }
         if s.kind == SYMTAB {
             if !obj.has(s.link, STRTAB) || nonzero(s.bytes[..16]) { fail Error { reason: "invalid symbol table" } }
             for i in 1..s.size / 16 {
@@ -29,10 +29,16 @@ fn Object.validate(obj: Object) fails { Error } {
                 }
             }
         }
-        if !s.allocated() || s.size == 0 || s.kind == IMPORTS || s.kind == EXPORTS { continue }
+        if !s.allocated() { continue }
+        if s.kind > RELA && s.kind != NOBITS && s.kind != REL && (s.kind < EXPORTS || s.kind > INFO) {
+            fail Error { reason: "unsupported allocated section" }
+        }
+        if s.size == 0 { continue }
+        if s.flags & 0x400 != 0 { fail Error { reason: "unsupported thread section flags" } }
+        if !s.payload() || s.base >= LOADER && !s.code() { continue }
         let data = s.base >= 0x1000_0000
-        let limit: u64 = if data { 0x4000_0000 } else { 0x1000_0000 }
-        if !s.payload() || s.base < 0x0200_0000 || s.base.to_u64() + s.size > limit ||
+        let limit: u64 = if data { LOADER.to_u64() } else { 0x1000_0000 }
+        if s.base < 0x0200_0000 || s.base.to_u64() + s.size > limit ||
             !data && s.flags & 1 != 0 || s.code() && (data || s.kind != PROGBITS || s.base % 4 != 0 || s.size % 4 != 0) {
             fail Error { reason: "invalid allocated section" }
         }
@@ -50,7 +56,7 @@ fn Object.resolve(obj: Object, table: u64, index: u64, title: Title, export_patc
     let info = symbols.bytes[pos + 12]
     if info >> 4 > 2 || info & 15 > 3 { fail Error { reason: "unsupported symbol type" } }
     if section == 0xfff1 { return (value, false) }
-    if section == 0 && info >> 4 == 2 && !export_patch { return (0, true) }
+    if section == 0 && !export_patch && (info >> 4 == 2 || obj.zeros.contains(table << 32 | index)) { return (0, true) }
     if section == 0 || section >= obj.count() { fail Error { reason: "undefined symbol" } }
     let s = obj.sections[section]
     if s.kind == IMPORTS {
@@ -66,7 +72,11 @@ fn Object.resolve(obj: Object, table: u64, index: u64, title: Title, export_patc
         if s.code() && (try title.traps.get("$provider\0$name")) is .Ok(address) { return (address, true) }
         fail Error { reason: "unresolved import $provider.$name" }
     }
-    if !s.allocated() || !s.payload() || value < s.base || (value - s.base).to_u64() + size.to_u64() > s.size {
+    if s.mapped() && size == 0 && info & 15 < 2 && s.base >= 0x1000_0000 && value >= 0x1000_0000 && value < LOADER {
+        // A reference point may lie outside the section it is measured from.
+        return (if export_patch { value } else { obj.address(value) }, false)
+    }
+    if !s.mapped() || value < s.base || (value - s.base).to_u64() + size.to_u64() > s.size {
         fail Error { reason: "symbol is outside its mapped section" }
     }
     (if export_patch { value } else { obj.address(value) }, false)
@@ -149,12 +159,47 @@ fn Section.patch(mut s: Section, at: u64, bits: u32, width: u8) fails { Error } 
     store_be(mut s.bytes, at, width, bits.to_u64())
 }
 
+/// Named data symbols that no module defines read as zero when code tests their address and
+/// calls through them, which is how optional functions are linked.
+fn Object.optional(obj: Object) -> Set<u64> {
+    let uses: Map<u64, (bool, bool, bool)> = Map.new()
+    for rel in obj.sections {
+        if rel.kind != RELA && rel.kind != REL || !obj.has(rel.link, SYMTAB) || rel.info >= obj.count() { continue }
+        let target = obj.sections[rel.info]
+        let table = obj.sections[rel.link]
+        let stride: u64 = if rel.kind == RELA { 12 } else { 8 }
+        for i in 0..rel.size / stride {
+            let info = word(rel.bytes, i * stride + 4)
+            let kind = info.to_u8()
+            let pos = (info >> 8).to_u64() * 16
+            if kind == 0 || pos + 16 > table.size || half(table.bytes, pos + 14) != 0 { continue }
+            if word(table.bytes, pos) == 0 || table.bytes[pos + 12] != 0x11 || table.bytes[pos + 13] != 0 ||
+                word(table.bytes, pos + 4) != 0 || word(table.bytes, pos + 8) != 0 { continue }
+            let key = rel.link << 32 | (info >> 8).to_u64()
+            let (called, tested, invalid) = uses.lookup(key) ?? (false, false, false)
+            if target.mapped() {
+                if kind == 10 { called = true } else { tested = true }
+                if kind != 1 && kind != 10 && (kind < 4 || kind > 6) || stride == 12 && word(rel.bytes, i * stride + 8) != 0 { invalid = true }
+            } else if !target.payload() || target.allocated() { invalid = true }
+            uses.insert(key, (called, tested, invalid))
+        }
+    }
+    let found: Set<u64> = Set.new()
+    for key in uses.keys_view() {
+        let (called, tested, invalid) = uses.lookup(key) ?? (false, false, false)
+        if called && tested && !invalid { let _ = found.insert(key) }
+    }
+    found
+}
+
 fn Object.relocate(mut obj: Object, mut title: Title, exports: bool) fails { Error } {
+    if !exports { obj.zeros = obj.optional() }
     for table in 0..obj.count() {
         if obj.sections[table].kind != RELA { continue }
         let target = obj.sections[table].info
-        if target >= obj.count() || obj.sections[target].kind != EXPORTS && (!obj.sections[target].payload() || !obj.sections[target].allocated()) ||
-            !obj.has(obj.sections[table].link, SYMTAB) { fail Error { reason: "invalid relocation table" } }
+        if target < obj.count() && !obj.patches(obj.sections[table]) && obj.sections[target].kind != 0 &&
+            !obj.sections[target].allocated() && obj.sections[target].payload() { continue }
+        if !obj.patches(obj.sections[table]) || !obj.has(obj.sections[table].link, SYMTAB) { fail Error { reason: "invalid relocation table" } }
         if (obj.sections[target].kind == EXPORTS) != exports { continue }
         let count = obj.sections[table].size / 12
         for i in 0..count {
@@ -167,7 +212,7 @@ fn Object.relocate(mut obj: Object, mut title: Title, exports: bool) fails { Err
 fn Object.install(mut obj: Object, mut memory: Memory, mut title: Title) fails { Error } {
     let shift = obj.shift
     for s in mut obj.sections {
-        if s.allocated() && s.payload() && s.size != 0 {
+        if s.mapped() {
             if s.tls() && obj.tls_start is .Some(first) {
                 let at = obj.tls_base + (s.base - first)
                 memory.map_tls(at, s.bytes)?

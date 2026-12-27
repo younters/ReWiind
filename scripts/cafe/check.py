@@ -284,7 +284,7 @@ def check(exe, compare):
                                 "--report", report], check=True, timeout=10)
                 assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 4
         cos.write_text("<app><argstr>../Test.rpx</argstr></app>")
-        assert "no matching" in invoke("run", direct, ok=False)
+        assert "basename" in invoke("run", direct, ok=False)
         cos.write_text("<app><argstr/><argstr/></app>")
         assert "duplicate" in invoke("run", direct, ok=False)
         assert invoke("run", direct, "--rpx", "Another.rpx")["guest_status"] == 42

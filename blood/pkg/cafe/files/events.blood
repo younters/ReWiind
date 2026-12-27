@@ -1,0 +1,269 @@
+/// File errors, results that arrive later and the callbacks that announce them. Guest callbacks
+/// only start from the scheduler.
+namespace cafe.files
+
+const QUEUE: u32 = 0x3c
+
+@derive(Copy)
+struct Due { thread: u32, cycle: u64, eligible: bool = false }
+
+fn after(s: cafe.System) -> Due { Due { thread: s.thread, cycle: std.u64.saturating_add(s.cycle, 1) } }
+
+/// Masking interrupts inside a tied alarm cannot make an earlier completion independent of it.
+fn Due.enable(mut d: Due, unmasked: u64) {
+    if d.eligible { return }
+    d.cycle = std.num.max(d.cycle, unmasked)
+    d.eligible = true
+}
+
+@derive(Copy)
+struct Delivery { function: u32, context: u32, queue: u32, backing: u32 = 0, capacity: u32 = 0, occupied: u32 = 0 }
+
+fn callable(s: cafe.System, at: u32) fails { cafe.Failure } {
+    if at == 0 || at >= 0x0100_0000 && at <= 0x0100_0010 || !s.memory.executable(at) { fail cafe.argument() }
+}
+
+fn delivery(s: cafe.System, index: u32, optional: bool) -> Option<Delivery> fails { cafe.Failure } {
+    let at = s.arg(index)?
+    if optional && at == 0 { return .None }
+    s.aligned(index, at, 12, false)?
+    let d = Delivery { function: s.word(at), context: s.word(at + 4), queue: s.word(at + 8) }
+    if (d.function == 0) == (d.queue == 0) {
+        if optional && d.function != 0 { fail cafe.argument() }
+        return .None
+    }
+    if d.queue == 0 { callable(s, d.function)?; return .Some(d) }
+    let (backing, capacity, occupied) = cafe.kernel.queue_info(s, index, d.queue)?
+    d.backing = backing
+    d.capacity = capacity
+    d.occupied = occupied
+    .Some(d)
+}
+
+fn Delivery.uses(d: Delivery, at: u32, size: u32) -> bool {
+    d.queue != 0 && (cafe.overlaps(d.queue, QUEUE, at, size) || cafe.overlaps(d.backing, d.capacity * 16, at, size))
+}
+
+fn Delivery.separate(d: Delivery, client: u32, block: u32, out: u32) fails { cafe.Failure } {
+    let spaces = [(client, CLIENT), (block, BLOCK), (out, STAT), (d.queue, QUEUE), (d.backing, d.capacity * 16)]
+    let count: u64 = if d.queue != 0 { 5 } else { 3 }
+    for i in 0..count { for j in 0..i {
+        if cafe.overlaps(spaces[i].0, spaces[i].1, spaces[j].0, spaces[j].1) { fail cafe.argument() }
+    } }
+}
+
+@derive(Copy)
+struct Notice { delivery: Delivery, pending: Option<Due> = .None }
+
+@derive(Copy)
+struct Completion { client: u32, message: [u32; 4], serial: u64, status: i32, delivery: Delivery, waiting: Option<Due> }
+
+struct Block { address: u32, priority: u32 = 16, current: Option<Completion> = .None }
+
+fn Block.busy(b: Block) -> bool { if b.current is .Some(c) { c.waiting.is_some() } else { false } }
+fn Block.remove_client(mut b: Block, client: u32) {
+    let gone = if b.current is .Some(c) { c.client == client } else { false }
+    if gone { b.current = .None }
+}
+
+fn detailed(status: i32, wrong: Option<bool>) -> i32 {
+    -(match status {
+        -2 => 0x30004
+        -3 => 0x3002c
+        -4 => 0x30015
+        -5 => 0x30016
+        -6 => 0x30017
+        -7 => 0x30028
+        -8 => 0x30029
+        -9 => 0x30019
+        -10 => 0x3001a
+        -11 => 0x3002a
+        -12 => 0x3001c
+        -14 => 0x30020
+        -15 => 0x30040
+        -1024 => match wrong { .Some(true) => 0x30027, .Some(false) => 0x30026, .None => 0x30021 }
+        _ => 0
+    })
+}
+
+fn State.outcome(mut own: State, address: u32, due: Due, status: i32, wrong: Option<bool>) {
+    let i = own.client(address) ?? return
+    own.clients[i].detail = detailed(status, wrong)
+    own.clients[i].viewer = if status == -15 { 1_501_014 } else if status == SPACE && own.family == SAVE { 1_550_100 } else { 0 }
+    let state: u32 = if status == -15 { 2 } else if status >= 0 { 1 } else { return }
+    if own.clients[i].state == state { return }
+    own.clients[i].state = state
+    if own.clients[i].notice is .Some(n) { own.clients[i].notice = .Some(Notice { delivery: n.delivery, pending: .Some(due) }) }
+}
+
+fn State.stat_async(mut own: State, mut s: cafe.System, path: [u8], out: u32, route: Option<Delivery>) -> cafe.Return fails { cafe.Failure } {
+    let client = s.args[0]
+    let block = s.args[1]
+    let d = route ?? fail status(RANGE)
+    d.separate(client, block, out)?
+    if d.queue != 0 && d.occupied == d.capacity { fail status(EXHAUSTED) }
+    if own.last_serial == 0xffff_ffff_ffff_ffff { fail status(EXHAUSTED) }
+    let serial = own.last_serial + 1
+    let result: i32 = 0
+    let record: Vec<u8> = match move (try own.stat_of(s, path)) {
+        .Ok(bytes) => bytes
+        .Err(.File { result: n }) => { result = n; [] }
+        .Err(e) => fail e
+    }
+    let at = (block + 63 & ~63) + 0x96c
+    let message = [at, (serial >> 32).to_u32(), serial.to_u32(), 8u32]
+    // Take the message's room before a state notice can. Nothing runs until the call is over.
+    if d.queue != 0 && !cafe.kernel.enqueue(mut s, 6, d.queue, message)? { fail status(EXHAUSTED) }
+    s.put(out, record)
+    let words = [d.function, d.context, d.queue, message[0], message[1], message[2], message[3], client, block, result.to_u32()]
+    for i in 0..10u32 { s.put_word(at + i * 4, words[i.to_u64()]) }
+    own.last_serial = serial
+    let due = after(s)
+    let waiting: Option<Due> = if d.function != 0 { .Some(due) } else { .None }
+    let (i, _) = own.block(block)
+    own.blocks[i].current = .Some(Completion { client, message, serial, status: result, delivery: d, waiting })
+    if waiting.is_some() && !own.waiting.contains(block) { own.waiting.push(block) }
+    own.outcome(client, due, result, .None)
+    if result < 0 { own.error("FSGetStatAsync", result, s.caller) }
+    own.queue_space(mut s, 0)?
+    .Word(0)
+}
+
+fn State.async_result(own: State, s: cafe.System) -> cafe.Return fails { cafe.Failure } {
+    let input = s.args[0]
+    s.aligned(1, input, 16, false)?
+    own.require_active()?
+    let message = [s.word(input), s.word(input + 4), s.word(input + 8), s.word(input + 12)]
+    // Live blocks are disjoint, so only one can own the result. The message is never followed.
+    let (at, exact) = own.block(message[0])
+    let i = if exact { at + 1 } else { at }
+    let found = i != 0 && (if own.blocks[i - 1].current is .Some(c) { c.message == message && own.client(c.client).is_some() } else { false })
+    .Word(if found { message[0] } else { 0 })
+}
+
+pub fn State.queue_reset(mut own: State, queue: u32) {
+    if queue == 0 { return }
+    for c in mut own.clients {
+        let lost = if c.notice is .Some(n) { n.delivery.queue == queue } else { false }
+        if lost { c.notice = .None }
+    }
+}
+
+/// Deliver completions that were waiting for room in a message queue, any queue for zero.
+pub fn State.queue_space(mut own: State, mut s: cafe.System, queue: u32) fails { cafe.Failure } {
+    // Clients stay in the order they were added.
+    for i in 0..own.clients.len() {
+        let .Some(n) = own.clients[i].notice else { continue }
+        let d = n.delivery
+        if n.pending.is_none() || d.queue == 0 || queue != 0 && queue != d.queue { continue }
+        let valid = match (try cafe.kernel.queue_info(s, 2, d.queue)) {
+            .Ok((backing, capacity, _)) => backing == d.backing && capacity == d.capacity
+            .Err(_) => false
+        }
+        if !valid { own.clients[i].notice = .None }
+        else if cafe.kernel.enqueue(mut s, 2, d.queue, [own.clients[i].address, own.clients[i].state, d.context, 11])? {
+            own.clients[i].notice = .Some(Notice { delivery: d })
+        }
+    }
+}
+
+/// A running callback holds back what was tied with it.
+pub fn State.defer_before(mut own: State, through: Option<u64>) { own.held = through }
+
+/// Called for every thread that can take callbacks, before one is chosen.
+pub fn State.callback_boundary(mut own: State, thread: u32, unmasked: u64, preferred: bool) {
+    if preferred { own.fallback = .Some(thread) }
+    for i in 0..own.clients.len() {
+        let .Some(n) = own.clients[i].notice else { continue }
+        let .Some(due) = n.pending else { continue }
+        if n.delivery.function == 0 || due.thread != thread && !(due.thread == 0 && preferred) { continue }
+        due.enable(unmasked)
+        own.clients[i].notice = .Some(Notice { delivery: n.delivery, pending: .Some(due) })
+    }
+    for address in own.waiting {
+        let (i, _) = own.block(address)
+        let .Some(c) = own.blocks[i].current else { continue }
+        let .Some(due) = c.waiting else { continue }
+        if due.thread != thread { continue }
+        due.enable(unmasked)
+        c.waiting = .Some(due)
+        own.blocks[i].current = .Some(c)
+    }
+}
+
+/// State notices go before results of the same cycle, then by priority and age.
+@derive(Copy)
+struct Candidate { order: (u64, u32, u64), stat: bool, address: u32 }
+
+fn sooner(a: (u64, u32, u64), b: (u64, u32, u64)) -> bool {
+    a.0 < b.0 || a.0 == b.0 && (a.1 < b.1 || a.1 == b.1 && a.2 < b.2)
+}
+
+fn State.candidate(own: State, thread: u32) -> Option<Candidate> {
+    let best: Option<Candidate> = .None
+    let hold = own.held
+    if own.active_state.is_none() {
+        for c in own.clients {
+            let .Some(n) = c.notice else { continue }
+            let .Some(due) = n.pending else { continue }
+            if n.delivery.function == 0 || due.thread != thread && !(due.thread == 0 && own.fallback == .Some(thread)) { continue }
+            if hold is .Some(limit) && due.cycle <= limit { continue }
+            let order = (due.cycle, 0u32, c.order)
+            if best is .Some(b) && !sooner(order, b.order) { continue }
+            best = .Some(Candidate { order, stat: false, address: c.address })
+        }
+    }
+    for address in own.waiting {
+        let (i, _) = own.block(address)
+        let .Some(c) = own.blocks[i].current else { continue }
+        let .Some(due) = c.waiting else { continue }
+        if due.thread != thread || hold is .Some(limit) && due.cycle <= limit { continue }
+        let order = (due.cycle, 1 + own.blocks[i].priority, c.serial)
+        if best is .Some(b) && !sooner(order, b.order) { continue }
+        best = .Some(Candidate { order, stat: true, address })
+    }
+    best
+}
+
+/// Cycle, rank and serial of this thread's next completion callback.
+pub fn State.callback_order(own: State, thread: u32) -> Option<(u64, u32, u64)> {
+    if own.candidate(thread) is .Some(c) { .Some(c.order) } else { .None }
+}
+
+pub fn State.next_callback(mut own: State, mut s: cafe.System, thread: u32) -> Option<cafe.Return> fails { cafe.Failure } {
+    let .Some(next) = own.candidate(thread) else { return .None }
+    if !next.stat {
+        let i = own.client(next.address) ?? return .None
+        let .Some(n) = own.clients[i].notice else { return .None }
+        callable(s, n.delivery.function)?
+        own.clients[i].notice = .Some(Notice { delivery: n.delivery })
+        own.active_state = .Some(thread)
+        return .Some(.Callback { target: n.delivery.function, args: [next.address, own.clients[i].state, n.delivery.context], resume: .Files(.State) })
+    }
+    let (i, _) = own.block(next.address)
+    let .Some(c) = own.blocks[i].current else { return .None }
+    callable(s, c.delivery.function)?
+    c.waiting = .None
+    own.blocks[i].current = .Some(c)
+    own.settle_waiting()
+    .Some(.Callback { target: c.delivery.function, args: [c.client, next.address, c.status.to_u32(), c.delivery.context], resume: .Done })
+}
+
+pub fn thread_exit(mut own: State, mut s: cafe.System, thread: u32) {
+    if own.fallback == .Some(thread) { own.fallback = .None }
+    if own.active_state == .Some(thread) { own.active_state = .None }
+    for i in 0..own.clients.len() {
+        let .Some(n) = own.clients[i].notice else { continue }
+        let .Some(due) = n.pending else { continue }
+        if due.thread == thread { own.clients[i].notice = .Some(Notice { delivery: n.delivery, pending: .Some(Due { thread: 0, cycle: due.cycle, eligible: due.eligible }) }) }
+    }
+    for address in own.waiting {
+        let (i, _) = own.block(address)
+        let .Some(c) = own.blocks[i].current else { continue }
+        let .Some(due) = c.waiting else { continue }
+        if due.thread != thread { continue }
+        c.waiting = .None
+        own.blocks[i].current = .Some(c)
+    }
+    own.settle_waiting()
+}

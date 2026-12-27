@@ -1,0 +1,377 @@
+/// Decode a request completely before looking anything up. Every provider then shares the same
+/// operations on volumes and open handles.
+namespace cafe.files
+
+enum Naming {
+    Change
+    OpenDir(u32)
+    OpenFile { mode: Vec<u8>, create: u32, flags: u32, preallocate: u32, out: u32 }
+    Stat(u32)
+    Space(u32)
+    Flush
+    Rollback
+    Create
+    Remove
+    Others(u32)
+}
+
+@derive(Copy)
+enum Handling { CloseFile, CloseDir, ReadDir(u32), Rewind, Position(u32), Seek(u32), Stat(u32), Flush, Transfer(Transfer) }
+
+fn Handling.directory(h: Handling) -> bool { h is .CloseDir || h is .ReadDir(_) || h is .Rewind }
+
+enum Command {
+    Cwd { out: u32, capacity: u32 }
+    Name(Vec<u8>, Naming)
+    Handle(u32, Handling)
+    Async { path: Vec<u8>, out: u32, route: Option<Delivery> }
+    Source(u32)
+    Mount(u32)
+    Unmount(Vec<u8>)
+}
+
+@derive(Copy, Eq)
+enum Direction { Read, Write, Zeros }
+
+@derive(Copy)
+struct Transfer { direction: Direction, address: u32, element: u32, count: u32, position: Option<u32>, flags: u32 }
+
+fn stat_out(s: cafe.System, index: u32) -> u32 fails { cafe.Failure } {
+    let out = s.arg(index)?
+    s.aligned(index, out, STAT, true)?
+    out
+}
+
+fn transfer(s: cafe.System, symbol: str) -> Command fails { cafe.Failure } {
+    if symbol == "FSAppendFile" {
+        return .Handle(s.args[4], .Transfer(Transfer { direction: .Zeros, address: 0, element: s.args[2], count: s.args[3], position: .None, flags: 0 }))
+    }
+    let positioned = symbol == "FSReadFileWithPos" || symbol == "FSWriteFileWithPos"
+    // Read even when the handle, flags or length turn out to be wrong.
+    if positioned { let _ = s.arg(9)? }
+    let t = Transfer {
+        direction: if symbol.starts_with("FSWrite") { .Write } else { .Read }
+        address: s.args[2], element: s.args[3], count: s.args[4]
+        position: if positioned { .Some(s.args[5]) } else { .None }, flags: s.args[if positioned { 7u64 } else { 6u64 }]
+    }
+    .Handle(s.args[if positioned { 6u64 } else { 5u64 }], .Transfer(t))
+}
+
+fn decode(s: cafe.System, module: str, symbol: str) -> Command fails { cafe.Failure } {
+    let a = s.args[2]
+    let b = s.args[3]
+    let n: u32 = match module { "nn_save" => 4, "nn_temp" => 5, _ => 3 }
+    match symbol {
+        "FSGetCwd" => .Cwd { out: a, capacity: b }
+        "FSChangeDir" => .Name(s.string(n, PATH_LIMIT)?, .Change)
+        "FSGetStat" | "SAVEGetStat" => { let path = s.string(n, PATH_LIMIT)?; .Name(path, .Stat(stat_out(s, n + 1)?)) }
+        "FSGetStatAsync" => {
+            let path = s.string(n, PATH_LIMIT)?
+            let out = stat_out(s, 4)?
+            .Async { path, out, route: delivery(s, 6, false)? }
+        }
+        "FSOpenDir" | "SAVEOpenDir" => { let path = s.string(n, PATH_LIMIT)?; .Name(path, .OpenDir(s.output(n + 1)?)) }
+        "FSOpenFile" | "FSOpenFileEx" | "SAVEOpenFile" | "TEMPOpenFile" => {
+            let path = s.string(n, PATH_LIMIT)?
+            let mode = s.string(n + 1, 16)?
+            if symbol == "FSOpenFileEx" {
+                let out = s.output(8)?
+                let _ = s.arg(9)?
+                return .Name(path, .OpenFile { mode, create: s.args[4], flags: s.args[5], preallocate: s.args[6], out })
+            }
+            .Name(path, .OpenFile { mode, create: 0, flags: 0, preallocate: 0, out: s.output(n + 2)? })
+        }
+        "FSGetFreeSpaceSize" => { let path = s.string(n, PATH_LIMIT)?; .Name(path, .Space(doubleword(s, 4)?)) }
+        "SAVEGetFreeSpaceSize" => .Name([], .Space(doubleword(s, 4)?))
+        "FSFlushQuota" => .Name(s.string(n, PATH_LIMIT)?, .Flush)
+        "SAVEFlushQuota" => .Name([], .Flush)
+        "SAVERollbackQuota" => .Name([], .Rollback)
+        "FSMakeDir" | "SAVEMakeDir" => .Name(s.string(n, PATH_LIMIT)?, .Create)
+        "FSRemove" | "SAVERemove" => .Name(s.string(n, PATH_LIMIT)?, .Remove)
+        "TEMPChangeOthersMode" => .Name(s.string(n, PATH_LIMIT)?, .Others(s.args[5]))
+        "FSGetStatFile" => .Handle(a, .Stat(stat_out(s, 4)?))
+        "FSGetPosFile" => .Handle(a, .Position(s.output(4)?))
+        "FSSetPosFile" => .Handle(a, .Seek(b))
+        "FSReadDir" => { s.aligned(4, b, ENTRY, true)?; .Handle(a, .ReadDir(b)) }
+        "FSRewindDir" => .Handle(a, .Rewind)
+        "FSCloseDir" => .Handle(a, .CloseDir)
+        "FSCloseFile" => .Handle(a, .CloseFile)
+        "FSFlushFile" => .Handle(a, .Flush)
+        "FSReadFile" | "FSWriteFile" | "FSReadFileWithPos" | "FSWriteFileWithPos" | "FSAppendFile" => transfer(s, symbol)?
+        "FSGetMountSource" => { s.aligned(4, b, 0x300, true)?; .Source(a) }
+        "FSMount" => {
+            s.aligned(3, a, 0x300, false)?
+            if s.args[4] <= PATH_LIMIT { s.span(4, b, s.args[4], true)? }
+            .Mount(s.args[4])
+        }
+        "FSUnmount" => .Unmount(s.string(n, PATH_LIMIT)?)
+        _ => fail cafe.fault("unresolved_import")
+    }
+}
+
+/// Which counters an error belongs to.
+fn State.family_for(own: State, s: cafe.System, module: str, command: Command) -> u64 {
+    if module != "coreinit" { return own.family }
+    let raw: Vec<u8> = match command {
+        .Handle(number, _) => return own.handle_family(number)
+        .Name(path, _) => path.clone()
+        .Async { path, .. } => path.clone()
+        .Unmount(path) => path.clone()
+        .Cwd { .. } => []
+        _ => return CONTENT
+    }
+    if !raw.is_empty() && raw[0] == '/' {
+        let at: u64 = 0
+        return match (try mount(components(raw), mut at, s, own.addon)) { .Ok(v) => family_of(v), .Err(_) => CONTENT }
+    }
+    if own.client(s.args[0]) is .Some(i) { family_of(own.clients[i].cwd.volume) } else { CONTENT }
+}
+
+fn State.command(mut own: State, mut s: cafe.System, module: str, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let client = s.args[0]
+    let block = s.args[1]
+    let command = decode(s, module, symbol)?
+    own.family = own.family_for(s, module, command)
+    own.require_active()?
+    if own.client(client).is_none() { fail status(BAD_HANDLE) }
+    let later = command is .Async { .. }
+    // A refused request still becomes the client's last error, but the block keeps its result.
+    let accepted = false
+    let wrong: Option<bool> = .None
+    let (_, known) = own.block(block)
+    let result: Result<cafe.Return, cafe.Failure> = if !known { .Err(status(BAD_HANDLE)) } else if own.busy(block) { .Err(status(BUSY)) } else {
+        try own.perform(mut s, module, move command, mut accepted, mut wrong)
+    }
+    let code: i32 = match result {
+        .Ok(.Word(_)) if !later => 0
+        .Err(.File { result: n }) => n
+        // A deferred result publishes its own status, a content read only after it succeeds.
+        _ => return move result?
+    }
+    if accepted {
+        let (i, _) = own.block(block)
+        own.blocks[i].current = .None
+    }
+    own.outcome(client, after(s), code, wrong)
+    own.queue_space(mut s, 0)?
+    move result?
+}
+
+fn State.perform(mut own: State, mut s: cafe.System, module: str, move command: Command, mut accepted: bool, mut wrong: Option<bool>) -> cafe.Return fails { cafe.Failure } {
+    let client = s.args[0]
+    match move command {
+        .Async { path, out, route } => own.stat_async(mut s, path, out, route)?
+        .Handle(number, op) => {
+            let i = own.handle(number) ?? own.handles.len()
+            if i == own.handles.len() || own.handles[i].client != client || own.handles[i].mode.is_none() != op.directory() {
+                wrong = .Some(op.directory())
+                fail status(BAD_HANDLE)
+            }
+            accepted = true
+            own.by_handle(mut s, i, op)?
+        }
+        .Name(path, op) => own.by_name(mut s, module, path, move op, mut accepted)?
+        .Unmount(path) => own.unmount_target(s, path, mut accepted)?
+        .Cwd { out, capacity } => {
+            accepted = true
+            let i = own.client(client) ?? fail status(BAD_HANDLE)
+            let name = own.absolute(s.content, own.clients[i].cwd)
+            name.push(0)
+            if name.len() > capacity.to_u64() { fail status(TOO_LARGE) }
+            s.span(3, out, name.len().to_u32(), true)?
+            s.put(out, name)
+            .Word(0)
+        }
+        .Mount(n) => { accepted = true; fail status(if n > PATH_LIMIT { TOO_LARGE } else { -15 }) }
+        .Source(n) => { accepted = true; fail status(if n <= 1 { -2 } else { -14 }) }
+    }
+}
+
+/// The starting point of a name and the index of its first part below the mount.
+fn State.path_start(own: State, s: cafe.System, module: str, raw: [u8], parts: [Vec<u8>]) -> (Path, u64) fails { cafe.Failure } {
+    let at: u64 = 0
+    let path = if module == "nn_save" { Path.top(Volume.save(s.args[2])?) }
+        else if module == "nn_temp" { Path.top(.Temp(cafe.pair(s.args[2], s.args[3]))) }
+        else if raw.len != 0 && raw[0] == '/' { Path.top(mount(parts, mut at, s, own.addon)?) }
+        else { own.clients[own.client(s.args[0]) ?? fail status(BAD_HANDLE)].cwd.clone() }
+    own.mounted(path.volume)?
+    (path, at)
+}
+
+fn ends(raw: [u8]) -> bool { raw.len != 0 && raw[raw.len - 1] == '/' }
+
+fn State.stat_of(own: State, s: cafe.System, raw: [u8]) -> Vec<u8> fails { cafe.Failure } {
+    if raw.len == 0 || s.application && absent_system_content(raw) { fail status(MISSING) }
+    let parts = components(raw)
+    let (start, at) = own.path_start(s, "coreinit", raw, parts)?
+    let found = own.lookup(s.content, move start, parts[at..], ends(raw), .Existing)?
+    own.info(s.content, found.path).stat()?
+}
+
+fn State.by_name(mut own: State, mut s: cafe.System, module: str, raw: [u8], move op: Naming, mut accepted: bool) -> cafe.Return fails { cafe.Failure } {
+    let client = s.args[0]
+    if module == "coreinit" && s.application && absent_system_content(raw) {
+        // There is no mount to accept, so the block's earlier result stays.
+        match op {
+            .OpenFile { mode: how, flags, preallocate, .. } => { let _ = mode(how, .Content, flags, preallocate)?; fail status(MISSING) }
+            .Stat(_) | .OpenDir(_) => fail status(MISSING)
+            _ => fail status(DENIED)
+        }
+    }
+    let parts = components(raw)
+    let (start, at) = own.path_start(s, module, raw, parts)?
+    accepted = true
+    if module == "coreinit" && raw.len == 0 { fail status(MISSING) }
+    if module != "coreinit" && raw.len != 0 && raw[0] == '/' { fail status(DENIED) }
+    let volume = start.volume
+    if volume.read_only() && (op is .Create || op is .Remove || op is .Flush) { fail status(DENIED) }
+    if op is .OpenFile { mode: how, create, flags, preallocate, out } {
+        let m = mode(how, volume, flags, preallocate)?
+        let found = own.lookup(s.content, move start, parts[at..], ends(raw), if m.creates() { .File } else { .Existing })?
+        let number = own.open(s.content, client, move found, .Some(m), create)?
+        s.put_word(out, number)
+        return .Word(0)
+    }
+    let found = own.lookup(s.content, move start, parts[at..], ends(raw), if op is .Create { .Directory } else { .Existing })?
+    let r = own.root(volume)
+    match move op {
+        .Change => {
+            if !own.info(s.content, found.path).directory { fail status(NOT_DIR) }
+            let i = own.client(client) ?? fail status(BAD_HANDLE)
+            own.clients[i].cwd = found.path.clone()
+        }
+        .OpenDir(out) => {
+            let number = own.open(s.content, client, move found, .None, 0)?
+            s.put_word(out, number)
+        }
+        .Stat(out) => { let record = own.info(s.content, found.path).stat()?; s.put(out, record) }
+        .Space(out) => s.put_double(out, if r < own.roots.len() { own.roots[r].1.free().to_u64() } else { 0 })
+        .Flush => { own.roots[r].1.flush(); own.counts[family_of(volume)].quota_flushes += 1 }
+        .Rollback => own.rollback(volume)?
+        .Create => own.create_directory(move found)?
+        .Remove => own.remove(found.path.clone())?
+        .Others(bits) => {
+            if bits & ~4 != 0 { fail status(DENIED) }
+            let id = found.path.private_index()
+            own.roots[r].1.nodes[id].mode = own.roots[r].1.nodes[id].mode & ~4 | bits
+        }
+        .OpenFile { .. } => {}
+    }
+    .Word(0)
+}
+
+fn State.unmount_target(own: State, s: cafe.System, raw: [u8], mut accepted: bool) -> cafe.Return fails { cafe.Failure } {
+    if raw.len == 0 { fail status(MISSING) }
+    let parts = components(raw)
+    let at: u64 = 0
+    let depth: u64 = 0
+    if raw[0] == '/' {
+        // Even a mount that is absent is a boundary no part may step over.
+        let volume = try mount(parts, mut at, s, own.addon)
+        for i in 0..at { if parent(parts[i]) || forbidden(parts[i]) { fail status(DENIED) } }
+        accepted = match volume { .Ok(v) => (try own.mounted(v)).is_ok(), .Err(_) => false }
+    } else {
+        accepted = true
+        depth = own.clients[own.client(s.args[0]) ?? fail status(BAD_HANDLE)].cwd.ids.len()
+    }
+    for i in at..parts.len() {
+        if dot(parts[i]) { continue }
+        if parent(parts[i]) {
+            if depth == 0 { fail status(DENIED) }
+            depth -= 1
+        } else { permitted(parts[i])?; depth += 1 }
+    }
+    fail status(if accepted && depth == 0 { DENIED } else { MISSING })
+}
+
+fn State.by_handle(mut own: State, mut s: cafe.System, i: u64, op: Handling) -> cafe.Return fails { cafe.Failure } {
+    let volume = own.handles[i].path.volume
+    match op {
+        .CloseFile | .CloseDir => own.close(i)
+        .Stat(out) => { let record = own.info(s.content, own.handles[i].path).stat()?; s.put(out, record) }
+        .Position(out) => s.put_word(out, own.handles[i].position)
+        .Seek(offset) => {
+            if offset.to_u64() > own.info(s.content, own.handles[i].path).size { fail status(RANGE) }
+            own.handles[i].position = offset
+        }
+        .Rewind => { own.handles[i].position = 0; own.handles[i].after = [] }
+        .ReadDir(out) => {
+            let (record, after) = own.directory_entry(s.content, own.handles[i])?
+            s.put(out, record)
+            if volume.read_only() { own.handles[i].position += 1 } else { own.handles[i].after = move after }
+        }
+        .Flush => {
+            let writable = if own.handles[i].mode is .Some(m) { m.write } else { false }
+            if !writable { fail status(DENIED) }
+            let r = own.root(volume)
+            let id = own.handles[i].path.private_index()
+            own.roots[r].1.nodes[id].pending = false
+            own.counts[family_of(volume)].file_flushes += 1
+        }
+        .Transfer(t) => return own.transfer(mut s, i, t)?
+    }
+    .Word(0)
+}
+
+fn State.transfer(mut own: State, mut s: cafe.System, i: u64, t: Transfer) -> cafe.Return fails { cafe.Failure } {
+    let volume = own.handles[i].path.volume
+    let how = own.handles[i].mode ?? fail status(BAD_HANDLE)
+    let node = own.handles[i].path.index(s.content)
+    let family = family_of(volume)
+    let reading = t.direction == .Read
+    let zeros = t.direction == .Zeros
+    if t.flags != 0 && !(t.position.is_some() && t.flags == 1) { fail status(-14) }
+    if reading && !how.read || !reading && !how.write { fail status(DENIED) }
+    // The request is limited before the end of the file shortens it. Only delivered bytes need memory.
+    let product = t.element.to_u64() * t.count.to_u64()
+    if product > 0xffff_ffff || product > 64 << 20 && !(reading && s.application) { fail status(TOO_LARGE) }
+    if product == 0 {
+        own.counts[family].transfer(reading, 0)
+        return .Word(0)
+    }
+    let size = own.info(s.content, own.handles[i].path).size
+    let offset = (t.position ?? own.handles[i].position).to_u64()
+    if offset > size { fail status(RANGE) }
+    let start = if zeros || !reading && how.append { size } else { offset }
+    let amount = if reading { std.num.min(product, size - start) } else { product }
+    let end = start + amount
+    if end > 0xffff_ffff { fail status(TOO_LARGE) }
+    if !zeros { s.span(3, t.address, amount.to_u32(), reading)? }
+    if reading && amount != 0 {
+        if volume.read_only() {
+            return .Pending(.File(Request {
+                node, at: start.to_u32(), size: amount.to_u32(), client: s.args[0], block: s.args[1], target: t.address
+                number: own.handles[i].number, element: t.element, due: after(s)
+            }))
+        }
+        let r = own.root(volume)
+        s.put(t.address, own.roots[r].1.nodes[node].data[start..end])
+    } else if !reading {
+        let r = own.root(volume)
+        own.roots[r].1.write(node, start.to_u32(), end.to_u32(), if zeros { .None } else { .Some(t.address) }, s.memory)?
+    }
+    own.handles[i].position = end.to_u32()
+    own.counts[family].transfer(reading, amount.to_u32())
+    .Word((amount / t.element.to_u64()).to_u32())
+}
+
+/// Finish the read the process loop performed.
+pub fn State.complete(mut own: State, mut s: cafe.System, move read: Request, bytes: Option<Vec<u8>>) -> u32 fails { cafe.Failure } {
+    let i = own.handle(read.number) ?? fail cafe.fault("source_io")
+    let .Some(data) = bytes else {
+        let d = cafe.detail("source_io")
+        d.put("handle", cafe.number(read.number.to_u64()))
+        d.put("member", cafe.text(own.handles[i].path.image_name(s.content)))
+        d.put("offset", cafe.number(read.at.to_u64()))
+        d.put("length", cafe.number(read.size.to_u64()))
+        fail cafe.Failure.Fault { detail: d }
+    }
+    s.span(3, read.target, read.size, true)?
+    s.put(read.target, data)
+    own.handles[i].position = read.at + read.size
+    own.counts[CONTENT].transfer(true, read.size)
+    let (b, found) = own.block(read.block)
+    if found { own.blocks[b].current = .None }
+    own.outcome(read.client, read.due, 0, .None)
+    read.size / read.element
+}
