@@ -1,0 +1,276 @@
+/// Guest allocations owned by the resolver and by transfers. A block ends when its storage is
+/// freed by anyone, and the same address handed out again is a different block.
+namespace cafe.network
+
+@derive(Copy, Eq)
+struct Span { at: u32, size: u32 }
+
+fn Span.meets(a: Span, b: Span) -> bool { a.size != 0 && b.size != 0 && cafe.overlaps(a.at, a.size, b.at, b.size) }
+
+fn distinct(spans: [Span]) fails { cafe.Failure } {
+    for i in 0..spans.len { for j in 0..i { if spans[i].meets(spans[j]) { fail cafe.argument() } } }
+}
+
+@derive(Copy, Eq)
+enum Policy { Resolver, Curl, Timer }
+
+@derive(Copy, Eq)
+enum Kind { Resolver, Easy, Multi, Share, List, Form, Escape, Copy }
+
+fn Kind.limit(k: Kind) -> u32 {
+    match k { .Resolver | .Multi | .Share => 64, .Easy => 256, .List => 4096, .Form | .Escape => 1024, .Copy => 0xffff_ffff }
+}
+fn Kind.index(k: Kind) -> u64 {
+    match k { .Resolver => 0, .Easy => 1, .Multi => 2, .Share => 3, .List => 4, .Form => 5, .Escape => 6, .Copy => 7 }
+}
+fn Kind.policy(k: Kind) -> Policy { if k == .Resolver { .Resolver } else { .Curl } }
+
+/// Handles are never reused, so a stale one finds nothing.
+@derive(Copy, Eq)
+struct Block { id: u64, span: Span }
+
+@derive(Copy)
+struct Allocation {
+    span: Span
+    release: u32
+    kind: Kind
+    busy: bool = false
+}
+
+/// What happens once a guest allocator has answered.
+enum Publish {
+    Addresses { out: u32, watch: u64, answer: Answer }
+}
+
+/// What follows the last release.
+@derive(Copy)
+enum Done { Void, Word(u32) }
+
+/// Work a guest callback interrupted. It belongs to the thread, and ends with it.
+enum Work {
+    Allocate { kind: Kind, size: u32, release: u32, exclude: Vec<Span>, publish: Publish }
+    Release { block: Block, rest: Vec<Block>, done: Done }
+}
+
+fn Work.policy(w: Work, p: Pool) -> Policy {
+    match w {
+        .Allocate { kind, .. } => kind.policy()
+        .Release { block, .. } => if p.releasing.lookup(block.id) is .Some(kind) { kind.policy() } else { .Curl }
+    }
+}
+
+struct Pool {
+    next: u64 = 1
+    blocks: Map<u64, Allocation> = Map.new()
+    watches: Map<u64, Span> = Map.new()
+    /// Kinds of the blocks whose release hook is running.
+    releasing: Map<u64, Kind> = Map.new()
+    counts: [u32; 8] = [0; 8]
+    bytes: u32 = 0
+    active: Vec<(u32, Work)> = []
+}
+
+fn Pool.reserve(mut p: Pool, kind: Kind, size: u32) -> bool {
+    if p.counts[kind.index()] >= kind.limit() { return false }
+    if kind != .Resolver {
+        if p.bytes.to_u64() + size.to_u64() > 32 << 20 { return false }
+        p.bytes += size
+    }
+    p.counts[kind.index()] += 1
+    true
+}
+
+fn Pool.cancel(mut p: Pool, kind: Kind, size: u32) {
+    p.counts[kind.index()] -= 1
+    if kind != .Resolver { p.bytes -= size }
+}
+
+fn Pool.save(mut p: Pool, at: u32, size: u32, release: u32, kind: Kind) -> Block {
+    let id = p.next
+    p.next += 1
+    p.blocks.insert(id, Allocation { span: Span { at, size }, release, kind })
+    Block { id, span: Span { at, size } }
+}
+
+fn Pool.span(p: Pool, id: u64) -> Span { (p.blocks.lookup(id) ?? return Span { at: 0, size: 0 }).span }
+fn Pool.live(p: Pool, b: Block) -> bool { p.blocks.contains(b.id) }
+fn Pool.valid(p: Pool, m: cafe.Memory, b: Block) -> bool { p.live(b) && m.check(b.span.at, b.span.size, true) }
+
+/// End a block and return its share of the limits.
+fn Pool.retire(mut p: Pool, id: u64) {
+    if p.blocks.remove(id) is .Some(gone) { p.cancel(gone.kind, gone.span.size) }
+}
+
+/// A guest span that must survive until it is used. Zero watches nothing.
+fn Pool.watch(mut p: Pool, span: Span) -> u64 {
+    let id = p.next
+    p.next += 1
+    p.watches.insert(id, span)
+    id
+}
+
+/// Whether anything was lost with the range.
+fn Pool.invalidate(mut p: Pool, lost: Span) -> bool {
+    if lost.size == 0 { return false }
+    let gone: Vec<u64> = []
+    for id in p.watches.keys_view() { if (p.watches.lookup(id) ?? lost).meets(lost) { gone.push(id) } }
+    for id in gone { let _ = p.watches.remove(id) }
+    gone.clear()
+    for id in p.blocks.keys_view() { if p.span(id).meets(lost) { gone.push(id) } }
+    for id in gone { p.retire(id) }
+    !gone.is_empty()
+}
+
+fn Pool.spans(p: Pool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for id in p.blocks.keys_view() { out.push(p.span(id)) }
+    // A guest deallocator may free its payload before returning. Nothing new may take that
+    // place until the hook ends.
+    for (_, work) in p.active { if work is .Release { block, .. } { out.push(block.span) } }
+    out
+}
+
+fn Pool.has_curl(p: Pool) -> bool {
+    p.bytes != 0 || p.active.any({ w => w.1.policy(p) != .Resolver })
+}
+
+fn Pool.in_callback(p: Pool, thread: u32, policy: Policy) -> bool {
+    p.active.any({ w => w.0 == thread && w.1.policy(p) == policy })
+}
+
+fn Pool.thread_exit(mut p: Pool, thread: u32) {
+    for (owner, work) in std.mem.take(mut p.active) {
+        if owner != thread { p.active.push((owner, move work)); continue }
+        match move work {
+            .Allocate { kind, size, .. } => p.cancel(kind, size)
+            .Release { block, rest, .. } => {
+                p.retire(block.id)
+                let _ = p.releasing.remove(block.id)
+                for b in rest { p.retire(b.id) }
+            }
+        }
+    }
+}
+
+/// A guest function that may be called back.
+fn target(s: cafe.System, index: u32, at: u32) fails { cafe.Failure } {
+    if !s.memory.executable(at) {
+        if index != 0 { fail cafe.unexecutable(index, at) }
+        fail .Fault { detail: cafe.memory_fault("service_memory", at, 4, "execute") }
+    }
+    if at >= 0x0100_0000 && at <= 0x0100_0010 || s.trap(at).is_some() { fail cafe.argument() }
+}
+
+/// Spans no new allocation or callback frame may touch, even while another provider operates.
+fn State.guarded(own: State, s: cafe.System, extra: [Span]) -> Vec<(u32, u32)> {
+    let out = own.allocations()
+    for f in s.frames { out.push(f) }
+    for f in s.siblings { out.push(f) }
+    for f in extra { if f.size != 0 { out.push((f.at, f.size)) } }
+    out
+}
+
+fn State.check_frame(own: State, s: cafe.System, extra: [Span]) fails { cafe.Failure } {
+    let frame = std.num.max(s.stack & ~15, 64) - 64
+    if frame == 0 || !s.memory.check(frame, 64, true) { fail cafe.unallocated(frame, 64) }
+    if own.guarded(s, extra).any({ g => g.1 != 0 && cafe.overlaps(g.0, g.1, frame, 64) }) { fail cafe.argument() }
+}
+
+fn State.callback(mut own: State, s: cafe.System, move work: Work, index: u32, at: u32, args: [u32]) -> cafe.Return fails { cafe.Failure } {
+    target(s, index, at)?
+    own.check_frame(s, [])?
+    if work is .Release { block, .. } {
+        if own.pool.blocks.lookup(block.id) is .Some(a) { own.pool.releasing.insert(block.id, a.kind) }
+    }
+    own.pool.active.push((s.thread, move work))
+    .Callback { target: at, args: args.to_vec(), resume: .Network(.Hook) }
+}
+
+fn State.resume_hook(mut own: State, mut s: cafe.System, r3: u32) -> cafe.Return fails { cafe.Failure } {
+    let last: Option<u64> = .None
+    for i in 0..own.pool.active.len() { if own.pool.active[i].0 == s.thread { last = .Some(i) } }
+    let .Ok((_, work)) = try own.pool.active.remove(last ?? fail cafe.argument()) else { fail cafe.argument() }
+    // The finished frame is popped after this. Its successor may reuse that one frame, never a parent's.
+    let used: (u32, u32) = (std.num.max(s.stack & ~15, 64) - 64, 64)
+    for i in 0..s.frames.len() {
+        let j = s.frames.len() - 1 - i
+        if s.frames[j] == used { let _ = try s.frames.remove(j); break }
+    }
+    match move work {
+        .Allocate { kind, size, release, exclude, publish } => {
+            if r3 == 0 {
+                own.pool.cancel(kind, size)
+                return own.publish(mut s, move publish, .None)?
+            }
+            let bad = r3 & 3 != 0 || !s.memory.check(r3, size, true) || !cafe.runtime.valid_extent(s, r3, size)
+            if bad || own.guarded(s, exclude).any({ g => g.1 != 0 && cafe.overlaps(g.0, g.1, r3, size) }) {
+                own.pool.cancel(kind, size)
+                if bad { fail cafe.unallocated(r3, size) }
+                fail .Fault { detail: cafe.memory_fault("service_argument", r3, size, "write") }
+            }
+            let block = own.pool.save(r3, size, release, kind)
+            own.publish(mut s, move publish, .Some(block))?
+        }
+        .Release { block, rest, done } => {
+            let _ = own.pool.releasing.remove(block.id)
+            if own.pool.live(block) { own.lose(block.span) }
+            own.release(mut s, move rest, done)?
+        }
+    }
+}
+
+/// Ask the guest's allocator, or the default heap, then publish the block or its absence.
+fn State.allocate(mut own: State, mut s: cafe.System, kind: Kind, size: u32, hooks: (u32, u32), args: [u32], index: u32, move exclude: Vec<Span>, move publish: Publish) -> cafe.Return fails { cafe.Failure } {
+    if !own.pool.reserve(kind, size) { return own.publish(mut s, move publish, .None)? }
+    if hooks.0 == 0 {
+        let avoid = own.guarded(s, exclude)
+        let at = cafe.runtime.allocate_avoiding(mut s, size, avoid)
+        if at == 0 {
+            own.pool.cancel(kind, size)
+            return own.publish(mut s, move publish, .None)?
+        }
+        let block = own.pool.save(at, size, 0, kind)
+        return own.publish(mut s, move publish, .Some(block))?
+    }
+    try {
+        own.check_frame(s, exclude)?
+        // The current frame may already be popped by the time the answer is read.
+        if s.stack & ~15 >= 64 { exclude.push(Span { at: (s.stack & ~15) - 64, size: 64 }) }
+        own.callback(s, .Allocate { kind, size, release: hooks.1, exclude: move exclude, publish: move publish }, index, hooks.0, args)?
+    } catch { e => {
+        own.pool.cancel(kind, size)
+        fail e
+    } }
+}
+
+/// Validate the whole release set before detaching a handle or beginning the first hook.
+fn State.check_release(own: State, s: cafe.System, blocks: [Block], extra: [Span]) fails { cafe.Failure } {
+    let hook = false
+    for b in blocks {
+        let release = (own.pool.blocks.lookup(b.id) ?? continue).release
+        if release == 0 {
+            if !cafe.runtime.can_release_original(s, b.span.at, b.span.size) { fail cafe.argument() }
+        } else {
+            target(s, 1, release)?
+            hook = true
+        }
+    }
+    if hook { own.check_frame(s, extra)? }
+}
+
+/// Release in reverse, using the original order and not links a free hook may have rewritten.
+fn State.release(mut own: State, mut s: cafe.System, move blocks: Vec<Block>, done: Done) -> cafe.Return fails { cafe.Failure } {
+    while (try blocks.pop()) is .Ok(block) {
+        if !own.pool.valid(s.memory, block) { own.pool.retire(block.id); continue }
+        let release = (own.pool.blocks.lookup(block.id) ?? continue).release
+        if release != 0 { return own.callback(s, .Release { block, rest: move blocks, done }, 1, release, [block.span.at])? }
+        cafe.runtime.release_original(mut s, block.span.at)?
+        own.lose(block.span)
+    }
+    match done { .Void => .Void, .Word(n) => .Word(n) }
+}
+
+fn State.lose(mut own: State, lost: Span) {
+    if own.pool.invalidate(lost) { own.resolver.discard(own.pool) }
+    own.uds.free(lost)
+}
