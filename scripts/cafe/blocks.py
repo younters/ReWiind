@@ -163,13 +163,18 @@ def program(dice):
     start = len(code)
     # Misaligned doubles, multiples and reservations fault.
     odd = dice.random() < 0.1
+    # Some only once the code is compiled.
+    late = odd and dice.random() < 0.6
     for register in range(24, 28):
         at = dice.choice([0x1000 * dice.randrange(1, 12) - dice.randrange(1, 200), dice.randrange(0x400, 0xC000), 32 * dice.randrange(0x20, 0x600)])
-        code += load(register, DATA + (at if odd else at & ~3))
+        code += load(register, DATA + (at if odd and not late else at & ~3))
+    if late:
+        base = dice.randrange(24, 28)
+        code += [0x2C1C0000 | dice.randrange(1, 4), 0x40820008, 0x38000000 | base << 21 | base << 16 | dice.randrange(1, 4)]
     if dice.random() < 0.06:
         # Sometimes the first turns are fine, and a later one leaves the data.
         code += [0x7C1C0000 | 25 << 21 | 28 << 11 | 266 << 1] if dice.random() < 0.5 else [*load(26, 0x0FFFFFF0)]
-    code += Body(dice, odd).build()
+    code += Body(dice, odd and not late).build()
     code += [0x379CFFFF, 0x41820008, 0x48000000 | (4 * start - 4 * (len(code) + 2) & 0x03FFFFFC)]
     # Keep every register, and answer with a digest of all data.
     code += [0xBC7F0000, 0x7C000026, 0x901F0080, 0x7C0102A6, 0x901F0084, 0x7C0902A6, 0x901F0088]
