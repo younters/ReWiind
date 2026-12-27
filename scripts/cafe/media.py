@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -609,6 +610,237 @@ def compression_cases(seed):
         yield f"misuse {n}", p
 
 
+WORK, INPUT, IMAGES = DATA + 0x20000, DATA + 0x100000, DATA + 0x200000
+BASE = ("--threads", "1", "--no-asm", "--no-progress", "--quiet", "--fps", "30", "--crf", "24", "--keyint", "8", "--no-scenecut")
+VIDEO = {
+    "baseline": "--profile baseline --ref 1",
+    "baseline-refs": "--profile baseline --ref 4 --partitions all --me umh --subme 8",
+    "baseline-slices": "--profile baseline --slices 3 --deblock 2:-2",
+    "main-cavlc": "--profile main --no-cabac --bframes 2 --weightb --partitions all --ref 3",
+    "main-spatial": "--profile main --bframes 3 --direct spatial --partitions all --ref 3 --b-adapt 0",
+    "main-temporal": "--profile main --bframes 3 --direct temporal --partitions all --ref 3 --b-adapt 0",
+    "main-temporal-cavlc": "--profile main --no-cabac --bframes 3 --direct temporal --partitions all --b-adapt 0",
+    "main-pyramid": "--profile main --bframes 3 --b-pyramid normal --b-adapt 0 --ref 4 --direct auto",
+    "main-weighted": "--profile main --weightp 2 --ref 4 --bframes 0",
+    "main-slices": "--profile main --slices 4 --bframes 2 --direct temporal --b-adapt 0",
+    "main-plain": "--profile main --no-deblock --bframes 1 --constrained-intra",
+    "main-coarse": "--profile main --crf 45 --bframes 2 --aq-mode 2",
+    "main-fine": "--profile main --crf 4 --bframes 2 --partitions all",
+    "high": "--profile high --8x8dct --partitions all --bframes 2 --ref 3 --trellis 2 --subme 9",
+    "high-cavlc": "--profile high --8x8dct --no-cabac --partitions all --bframes 2 --ref 3",
+    "high-matrix": "--profile high --8x8dct --cqm jvt --partitions all --bframes 2",
+    "high-matrix-cavlc": "--profile high --8x8dct --cqm jvt --no-cabac --crf 12",
+    "high-chroma": "--profile high --8x8dct --chroma-qp-offset 7 --crf 30 --slices 2 --constrained-intra",
+    "high-lossy": "--profile high --8x8dct --crf 40 --bframes 3 --b-pyramid strict --deblock 6:6",
+    "high-refresh": "--profile high --8x8dct --intra-refresh --bframes 1 --ref 5",
+    "high-fine": "--profile high --8x8dct --qp 3 --bframes 1 --partitions all",
+    "high-static": "--profile high --8x8dct --bframes 3 --direct auto --weightp 2 --qpmin 30",
+}
+
+
+def film(rng, width, height, count, still=False):
+    """Raw frames with moving gradients, blocks and noise."""
+    def noise(n):
+        return bytes(rng.randrange(256) for _ in range(n))
+
+    texture = [noise(64) for _ in range(64)]
+    boxes = [[rng.randrange(width), rng.randrange(height), rng.randrange(-5, 6), rng.randrange(-4, 5), rng.randrange(8, 32)] for _ in range(4)]
+    frames = []
+    for n in range(count):
+        light = rng.choice((0, 0, 10, 25)) if not still else 0
+        y = bytearray((x * 2 + r * 3 + (0 if still else n * 4) + light) % 220 + 16 for r in range(height) for x in range(width))
+        u = bytearray((x + 2 * r + n) % 200 + 20 for r in range(height // 2) for x in range(width // 2))
+        v = bytearray((3 * x - r - 2 * n) % 200 + 20 for r in range(height // 2) for x in range(width // 2))
+        for i, (bx, by, dx, dy, size) in enumerate(boxes):
+            if still and i:
+                continue
+            for r in range(size):
+                for c in range(size):
+                    px, py = (bx + n * dx + c) % width, (by + n * dy + r) % height
+                    y[py * width + px] = texture[(r + i * 9) % 64][c]
+                    if c % 2 == 0 and r % 2 == 0:
+                        u[py // 2 * (width // 2) + px // 2] = texture[r][(c + 32) % 64]
+        frames.append(bytes(y + u + v))
+    return b"".join(frames)
+
+
+def encode(raw, width, height, options):
+    """Access units of an encoded film."""
+    with tempfile.TemporaryDirectory(prefix="media-film-", dir=ROOT / "target") as folder:
+        source, target = Path(folder) / "film.yuv", Path(folder) / "film.264"
+        source.write_bytes(raw)
+        subprocess.run(["x264", *BASE, *options.split(), "--input-res", f"{width}x{height}", "-o", target, source], check=True,
+                       capture_output=True)
+        return units(target.read_bytes())
+
+
+def units(data):
+    """Split a stream before every first slice, with the parameter sets that lead it."""
+    parts = data.split(b"\0\0\1")[1:]
+    out, open_unit = [b""], False
+    for part in parts:
+        kind = part[0] & 31
+        coded = kind in (1, 5)
+        if open_unit and (not coded or part[1] & 0x80):
+            out.append(b"")
+            open_unit = False
+        out[-1] += b"\0\0\1" + part.rstrip(b"\0")
+        open_unit = open_unit or coded
+    return out
+
+
+def play(p, stream, width, height, individual=1, target="notice"):
+    pitch, rows = width + 255 & ~255, height + 15 & ~15
+    size = pitch * rows * 3 // 2
+    p.call("H264DECInitParam", 0x40000 + size, WORK)
+    p.call("H264DECSetParam_FPTR_OUTPUT", WORK, p.callback("notice", DUMP) if target else 0)
+    p.call("H264DECSetParam_OUTPUT_PER_FRAME", WORK, individual)
+    p.call("H264DECSetParam_USER_MEMORY", WORK, 0x1234567)
+    p.call("H264DECOpen", WORK)
+    p.call("H264DECBegin", WORK)
+    at = INPUT
+    for n, unit in enumerate(stream):
+        p.put(at, unit)
+        p.call("H264DECSetBitstream", WORK, at, len(unit), floats=(n / 30,))
+        p.call("H264DECExecute", WORK, IMAGES + n * size)
+        p.digest(WORK + 0x100, 0x200)
+        at += len(unit) + 3 & ~3
+    assert at <= IMAGES
+    p.call("H264DECEnd", WORK)
+    p.call("H264DECClose", WORK)
+    p.digest(WORK, 0x300)
+    p.digest(IMAGES, len(stream) * size)
+
+
+def movie_cases(seed):
+    rng = random.Random(seed)
+    encoded = {}
+    for name, options in VIDEO.items():
+        width, height = rng.choice(((96, 80), (128, 64), (90, 74), (64, 96)))
+        stream = encode(film(rng, width, height, 12, name.endswith("static")), width, height, options)
+        encoded[name] = stream, width, height
+        p = Program(0x400000)
+        play(p, stream, width, height, rng.randrange(2))
+        yield f"video-{name}", p
+    # Damage inside the coded samples, which the checks cannot see in arithmetic slices.
+    for n in range(60):
+        name = rng.choice(list(encoded))
+        stream, width, height = encoded[name]
+        stream = [bytearray(u) for u in stream]
+        for _ in range(rng.choice((1, 1, 3))):
+            unit = rng.choice(stream)
+            place = rng.randrange(len(unit) // 2, len(unit)) if rng.random() < 0.7 else rng.randrange(4, len(unit))
+            if rng.random() < 0.2:
+                del unit[place:]
+            else:
+                unit[place] ^= 1 << rng.randrange(8)
+        p = Program(0x400000)
+        play(p, [bytes(u) for u in stream], width, height)
+        yield f"damage{n}-{name}", p
+    # Pictures lost between others.
+    for n in range(12):
+        name = rng.choice(list(encoded))
+        stream, width, height = encoded[name]
+        stream = [u for i, u in enumerate(stream) if i == 0 or rng.random() < 0.8]
+        p = Program(0x400000)
+        play(p, stream, width, height, rng.randrange(2), rng.choice(("notice", "")))
+        yield f"lost{n}-{name}", p
+
+
+def nested(*calls):
+    """A callback that makes calls of its own with constant arguments."""
+    helper = Program()
+    for name, *args in calls:
+        helper.call(name, *args, keep=False)
+    return 0x7C0802A6, 0x9421FFC0, 0x90010044, *helper.code, 0x80010044, 0x38210040, 0x7C0803A6, 0x4E800020
+
+
+def movie_faults(seed):
+    """Calls in any order with odd arguments, damaged headers, two decoders and calls from callbacks."""
+    rng = random.Random(seed)
+    films = [encode(film(rng, 32, 32, 9), 32, 32, VIDEO[name] + extra) for name, extra in (
+        ("baseline", ""), ("main-spatial", ""), ("main-pyramid", ""), ("high-cavlc", ""), ("main-temporal-cavlc", ""), ("high-matrix", " --colorprim bt709 --videoformat pal --sar 4:3 --crop-rect 2,0,4,6"),
+        ("baseline-slices", " --nal-hrd vbr --vbv-maxrate 500 --vbv-bufsize 500"), ("main-plain", " --tff"), ("high", " --profile high --keyint 3"))]
+    size = 256 * 32 * 3 // 2
+    second = WORK + 0x14000
+    # The default heap begins after the data, and its header belongs to another provider.
+    odd = (0, 1, 2, 16, 0x100, 0x1000, 0xFFFFFFFF, DATA + 0x3FFFF0, 0x0F000000, 0x20000000, 0x01000000, WORK, WORK + 0x100)
+
+    def damage(unit, reach):
+        unit = bytearray(unit)
+        for _ in range(rng.choice((1, 1, 2))):
+            unit[rng.randrange(3, min(len(unit), reach))] ^= 1 << rng.randrange(8)
+        return bytes(unit)
+
+    for n in range(400):
+        p = Program(0x400000)
+        works = [WORK, second]
+        pool, at = [], INPUT
+        streams_ = [list(rng.choice(films)) for _ in works]
+        calm = n % 3 != 0
+        for i, stream in enumerate(streams_):
+            for k, unit in enumerate(stream):
+                if rng.random() < (0.02 if calm else 0.15):
+                    unit = damage(unit, rng.choice((12, 30, 60)))
+                if rng.random() < 0.05:
+                    unit = unit + rng.choice((b"\0", b"\0\0\0", b"\0\0\1\x09\x10", b"\0\0\1\x06\x05\x01\x01\x80", b"\0\0\1", b"\0\0\1\x0a", b"\0\0\1\x0c\xff\x80", b"\0\0\1\x4f\x80", b"\x80"))
+                if rng.random() < 0.03:
+                    unit = unit[:rng.randrange(1, len(unit) + 1)]
+                stream[k] = unit
+                p.put(at, unit)
+                pool.append((i, k, at, len(unit)))
+                at += len(unit) + 3 & ~3
+        images = [IMAGES + size * k for k in range(24)]
+        inner = [(rng.choice(("H264DECClose", "H264DECEnd", "H264DECBegin", "H264DECOpen")), rng.choice(works)),
+                 ("H264DECSetBitstream", rng.choice(works), *rng.choice(pool)[2:]),
+                 ("H264DECExecute", rng.choice(works), rng.choice(images)),
+                 ("OSExitThread", 5), ("DCInvalidateRange", rng.choice(images), 256), ("H264DECSetParam_USER_MEMORY", rng.choice(works), 7)]
+        p.callback("plain", DUMP)
+        p.callback("busy", *nested(*rng.sample(inner, rng.choice((1, 1, 2)))))
+        target = "plain" if rng.random() < 0.7 else "busy"
+        p.call("H264DECMemoryRequirement", rng.choice((66, 77, 100, 100, 88)), rng.choice((30, 41, 51, 9)), 32, 32, BLOCK)
+        for i, w in enumerate(works):
+            _, _, first, length = next(x for x in pool if x[0] == i)
+            p.call("H264DECGetImageSize", first, length, rng.choice((0, 0, 3, 4, 40)), BLOCK + 8, BLOCK + 12)
+            p.call("H264DECCheckMemSegmentation", w, rng.choice((0x14000, 0x11800, 0)))
+            p.call("H264DECInitParam", 0x14000 if calm or rng.random() < 0.9 else rng.choice((0x11800, 0x100, 0)), w)
+            p.call("H264DECSetParam_FPTR_OUTPUT", w, target if rng.random() < 0.95 else rng.choice((0, WORK)))
+            p.call("H264DECSetParam_OUTPUT_PER_FRAME", w, rng.randrange(2))
+            p.call("H264DECSetParam_USER_MEMORY", w, rng.choice((0, 5, BLOCK, INPUT)))
+            p.call("H264DECOpen", w)
+            p.call("H264DECBegin", w)
+        queue = [[x for x in pool if x[0] == i] for i in (0, 1)]
+        shown = 0
+        for _ in range(rng.randrange(2, 20)):
+            i = 0 if rng.random() < 0.7 else 1
+            if rng.random() < (0.05 if calm else 0.3):
+                name = rng.choice(("Open", "Begin", "SetBitstream", "Execute", "End", "Close", "SetParam_OUTPUT_PER_FRAME", "InitParam",
+                                   "SetParam_FPTR_OUTPUT", "SetParam_USER_MEMORY", "CheckMemSegmentation", "GetImageSize", "MemoryRequirement"))
+                values = [rng.choice(works), rng.choice(odd + tuple(images)), rng.choice(odd), rng.choice((BLOCK, WORK, 0)), BLOCK + 4]
+                if name == "InitParam":
+                    values = [0x14000, rng.choice((WORK, IMAGES + 0x100000, WORK + 0x8000))]
+                p.call("H264DEC" + name, *values, floats=(rng.choice((0.5, 1.5, float("inf"), float("nan"))),))
+                continue
+            if not queue[i]:
+                continue
+            _, _, place, length = queue[i].pop(0)
+            if rng.random() < 0.05:
+                p.put(BLOCK, bytes(64))
+                p.call("AXInit", keep=False)
+            p.call("H264DECSetBitstream", works[i], place, length, floats=(shown / 7,))
+            p.call("H264DECExecute", works[i], images[shown % 24])
+            shown += 1
+            p.digest(works[i] + 0x100, 0x200)
+        order = [("End", 0), ("Close", 0), ("End", 1), ("Close", 1)]
+        if not calm:
+            rng.shuffle(order)
+        for name, i in order:
+            p.call("H264DEC" + name, works[i])
+            p.digest(works[i] + 0x100, 0x200)
+        p.digest(IMAGES, size * 24)
+        yield f"order {n}", p
+
+
 def compare(cases, original, exe, keep):
     failures = []
 
@@ -651,11 +883,12 @@ def compare(cases, original, exe, keep):
     return len(results), stops, failures
 
 
-GROUPS = {"audio": audio_cases, "faults": audio_faults, "compression": compression_cases, "heap": heap_cases}
+GROUPS = {"audio": audio_cases, "faults": audio_faults, "compression": compression_cases, "heap": heap_cases, "movie": movie_cases,
+          "movie-faults": movie_faults}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("groups", nargs="*", default=["audio", "faults", "compression"])
+    parser.add_argument("groups", nargs="*", default=["audio", "faults", "compression", "movie", "movie-faults"])
     parser.add_argument("--original", type=Path, default=ROOT / "target/cafe-reference/original")
     parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
     parser.add_argument("--seed", type=int, default=1)
@@ -671,4 +904,6 @@ if __name__ == "__main__":
         for f in failures[:12]:
             print("  ", f)
         bad = bad or bool(failures)
+    if not bad:
+        shutil.rmtree(keep)
     raise SystemExit(bad)

@@ -5,6 +5,7 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 | Component | Source and terms |
 | --- | --- |
 | PowerPC instruction table | [ppc750cl](https://github.com/encounter/ppc750cl) 0.3.3 by Luke Street and contributors, used under the [MIT license](blood/pkg/ppc/LICENSE-ppc750cl) |
+| H.264 decoding | [rust_h264](https://github.com/roticv/rust_h264) 0.6.1 by roticv, used under the [MIT license](blood/pkg/cafe/movie/h264/LICENSE-rust_h264) |
 | Object file layout | The [object](https://github.com/gimli-rs/object) crate, [MIT notice](blood/pkg/codegen/LICENSE-object) |
 | Spatial display filter | AMD FidelityFX Super Resolution 1.0, with the MIT notice in [fsr1.blood](blood/pkg/shader/fsr1.blood) |
 | Inter Medium | The Inter Project Authors, [SIL Open Font License 1.1](blood/pkg/letters/font/Inter-LICENSE.txt) |
