@@ -9,9 +9,12 @@ struct Surface {
     image: cafe.graphics.Image
     object: metal.Obj
     how: Native
-    /// The GPU has contents, and guest memory does not have them yet.
+    /// The texture shows what the memory should hold now.
     valid: bool = false
+    /// Its pixels never reached guest memory. Where a later surface covers them they are old.
     dirty: bool = false
+    /// When the GPU wrote to it last.
+    stamp: u64 = 0
     /// The guest may have written to it.
     suspect: bool = false
     print: Option<u64> = .None
@@ -93,9 +96,12 @@ fn Gpu.new_texture(g: Gpu, format: u64, kind: u64, width: u32, height: u32, dept
     object
 }
 
-/// The surface of an image, made if it is new. Surfaces with other layouts in the same memory go
-/// away, after their pixels reached guest memory unless `whole` says that all of it is replaced.
-fn Gpu.surface(mut g: Gpu, mut memory: cafe.Memory, image: cafe.graphics.Image, whole: bool) -> u64 needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+/// Surfaces that may exist before those not in use leave.
+const SURFACES: u64 = 64
+
+/// The surface of an image, made if it is new. Others in the same memory stay, and `refresh` has
+/// their pixels when something needs what was there before.
+fn Gpu.surface(mut g: Gpu, mut memory: cafe.Memory, image: cafe.graphics.Image) -> u64 needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
     for i in 0..g.surfaces.len() {
         if same(g.surfaces[i].image, image) { g.surfaces[i].used = g.frame; return i }
     }
@@ -103,17 +109,10 @@ fn Gpu.surface(mut g: Gpu, mut memory: cafe.Memory, image: cafe.graphics.Image, 
     if p.samples != 1 { fail Unsupported { reason: "several samples" } }
     if image.level.chroma.is_some() || p.format.bc() || p.width > 16384 || p.height > 16384 || p.slices > 2048 { fail Unsupported { reason: "an image that is no target" } }
     if image.storage.stale || !memory.check(image.storage.base, image.storage.size, true) { fail Unsupported { reason: "an unmapped image" } }
-    let end = image.storage.base.to_u64() + image.storage.size.to_u64()
-    let hits = false
-    for s in g.surfaces {
-        if !s.dirty || !touches(s.image, image.storage.base, image.storage.size) { continue }
-        let inside = s.image.storage.base >= image.storage.base && s.image.storage.base.to_u64() + s.image.storage.size.to_u64() <= end
-        if !whole || !inside { hits = true }
-    }
-    if hits { g.store(mut memory, image.storage.base, image.storage.size) }
-    let i: u64 = 0
-    while i < g.surfaces.len() {
-        if touches(g.surfaces[i].image, image.storage.base, image.storage.size) { g.drop_surface(i) } else { i += 1 }
+    if g.surfaces.len() >= SURFACES {
+        g.store(mut memory, 0, 0)
+        let i: u64 = 0
+        while i < g.surfaces.len() { if g.surfaces[i].used != g.frame { g.drop_surface(i) } else { i += 1 } }
     }
     let how = native(p.format, p.depth)
     let object = g.new_texture(how.format, if p.slices > 1 { 3 } else { 2 }, p.width, p.height, p.slices, 1, true)?
@@ -134,18 +133,33 @@ fn Gpu.drop_surface(mut g: Gpu, i: u64) needs { metal.Sys } {
 }
 
 /// Bring a surface up to date with what the guest wrote, or fill a new one.
-fn Gpu.refresh(mut g: Gpu, memory: cafe.Memory, i: u64) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+fn Gpu.refresh(mut g: Gpu, mut memory: cafe.Memory, i: u64) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
     let at = g.surfaces[i].image.storage
     let load = !g.surfaces[i].valid
     if g.surfaces[i].suspect || load && g.surfaces[i].print.is_none() {
         let print = g.sample(memory, at.base, at.size)
         if g.surfaces[i].print != .Some(print) {
-            if g.surfaces[i].print.is_some() { load = true }
+            if g.surfaces[i].print.is_some() { load = true; g.surfaces[i].dirty = false }
             g.surfaces[i].print = .Some(print)
         }
         g.surfaces[i].suspect = false
     }
     if !load { return }
+    let sources = g.unwritten(memory, at.base, at.size)
+    if kernel(g.surfaces[i]) is .Some(_) && !sources.any({ s => kernel(g.surfaces[s]).is_none() }) {
+        let guest = g.place(memory.span(at.base, at.size), 0)?
+        for s in sources { g.gather(s, guest, at.base, at.size)? }
+        g.scatter(i, guest)?
+        g.counts.uploads += 1
+        g.counts.uploaded += at.size.to_u64()
+        g.surfaces[i].colour = .None
+        g.surfaces[i].depth = .None
+        g.surfaces[i].stencil = .None
+        g.surfaces[i].valid = true
+        g.surfaces[i].version += 1
+        return
+    }
+    if sources.len() != 0 { g.store(mut memory, at.base, at.size) }
     g.surfaces[i].colour = .None
     g.surfaces[i].depth = .None
     g.surfaces[i].stencil = .None
@@ -188,29 +202,70 @@ fn Gpu.settle(mut g: Gpu, i: u64) needs { metal.Sys, Calls, std.sys.Clock } fail
     }
 }
 
-fn Gpu.wrote(mut g: Gpu, i: u64) {
-    g.surfaces[i].valid = true
-    g.surfaces[i].dirty = true
-    g.surfaces[i].version += 1
+/// What `newer` answers without surfaces whose memory the guest wrote to since. Its bytes count.
+fn Gpu.unwritten(mut g: Gpu, memory: cafe.Memory, base: u32, size: u32) -> Vec<u64> needs { std.sys.Clock } {
+    let chosen = g.newer(base, size)
+    let lost = false
+    for i in 0..g.surfaces.len() {
+        let at = g.surfaces[i].image.storage
+        if !g.surfaces[i].suspect || !chosen.any({ c => touches(g.surfaces[c].image, at.base, at.size) }) { continue }
+        let print = g.sample(memory, at.base, at.size)
+        g.surfaces[i].suspect = false
+        if g.surfaces[i].print != .Some(print) {
+            g.surfaces[i].print = .Some(print)
+            g.surfaces[i].valid = false
+            g.surfaces[i].dirty = false
+            lost = true
+        }
+    }
+    if lost { g.newer(base, size) } else { chosen }
 }
 
 /// Write surfaces that are newer than guest memory back to it, where they overlap a range.
 fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { metal.Sys, Calls, std.sys.Clock } {
-    let found: Vec<(u64, Vec<(metal.Obj, u64)>)> = []
-    for i in 0..g.surfaces.len() {
-        if !g.surfaces[i].dirty || !touches(g.surfaces[i].image, base, size) { continue }
-        if g.surfaces[i].suspect {
-            // The guest wrote there since, so its bytes are the newer ones.
-            let at = g.surfaces[i].image.storage
-            let print = g.sample(memory, at.base, at.size)
-            g.surfaces[i].suspect = false
-            if g.surfaces[i].print != .Some(print) {
-                g.surfaces[i].print = .Some(print)
-                g.surfaces[i].valid = false
-                g.surfaces[i].dirty = false
-                continue
-            }
+    let chosen = g.unwritten(memory, base, size)
+    if chosen.len() == 0 { return }
+    let places: Vec<Place> = []
+    try {
+        // Each has what older ones left below it.
+        for k in 0..chosen.len() {
+            let at = g.surfaces[chosen[k]].image.storage
+            if chosen.any({ c => kernel(g.surfaces[c]).is_none() }) { places.clear(); break }
+            let guest = g.place(memory.span(at.base, at.size), 0)?
+            for older in 0..k { if touches(g.surfaces[chosen[older]].image, at.base, at.size) { g.gather(chosen[older], guest, at.base, at.size)? } }
+            g.gather(chosen[k], guest, at.base, at.size)?
+            places.push(guest)
         }
+    } catch { Unsupported { .. } => places.clear() }
+    if places.len() != chosen.len() { g.store_slowly(mut memory, chosen) } else {
+        g.submit()
+        g.counts.waits += 1
+        g.queue.wait(g.queue.submitted)
+        for k in 0..chosen.len() {
+            let at = g.surfaces[chosen[k]].image.storage
+            let bytes = Vec.zeroed_u8(at.size.to_u64())
+            let _ = metal.Sys.copy_out(mut bytes, places[k].address, at.size.to_u64())
+            if !memory.settle(at.base, bytes) { let _ = memory.write(at.base, bytes) }
+        }
+    }
+    for i in chosen {
+        g.surfaces[i].dirty = false
+        g.counts.stores += 1
+        g.counts.stored += g.surfaces[i].image.storage.size.to_u64()
+    }
+    for i in 0..g.surfaces.len() {
+        let at = g.surfaces[i].image.storage
+        if chosen.any({ c => touches(g.surfaces[c].image, at.base, at.size) }) { g.surfaces[i].print = .Some(g.sample(memory, at.base, at.size)) }
+    }
+    for t in 0..g.textures.len() {
+        for (b, n) in g.textures[t].images { if chosen.any({ c => touches(g.surfaces[c].image, b, n) }) { g.textures[t].suspect = true } }
+    }
+}
+
+/// The same with the CPU rearranging the pixels, for layouts and formats that have no program.
+fn Gpu.store_slowly(mut g: Gpu, mut memory: cafe.Memory, chosen: [u64]) needs { metal.Sys, Calls, std.sys.Clock } {
+    let found: Vec<(u64, Vec<(metal.Obj, u64)>)> = []
+    for i in chosen {
         let settled = try g.settle(i)
         if settled.is_err() { g.reason("a clear that failed"); continue }
         let p = g.surfaces[i].image.level.main
@@ -260,14 +315,6 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
         }
         for b in 0..found[k].1.len() { metal.Sys.release(found[k].1[b].0) }
         if !memory.settle(storage.base, bytes) { let _ = memory.write(storage.base, bytes) }
-        g.surfaces[i].dirty = false
-        g.surfaces[i].print = .Some(g.sample(memory, storage.base, storage.size))
-        g.surfaces[i].suspect = false
-        g.counts.stores += 1
-        g.counts.stored += storage.size.to_u64()
-        for t in 0..g.textures.len() {
-            for (b, n) in g.textures[t].images { if cafe.overlaps(b, n, storage.base, storage.size) { g.textures[t].suspect = true } }
-        }
     }
 }
 
@@ -307,10 +354,12 @@ fn Gpu.texture(mut g: Gpu, mut memory: cafe.Memory, t: cafe.graphics.Texture, dr
     if levels == 1 && kind != 7 && !first.format.bc() && t.images[0].level.chroma.is_none() {
         let found: Option<u64> = .None
         for i in 0..g.surfaces.len() { if same(g.surfaces[i].image, t.images[0]) { found = .Some(i) } }
-        if found.is_none() && first.depth { found = .Some(g.surface(mut memory, t.images[0], false)?) }
+        // One that shows nothing of its own leaves the texture to the cache, which compares all bytes.
+        if found is .Some(i) { if !first.depth && !g.surfaces[i].valid && g.newer(t.images[0].storage.base, t.images[0].storage.size).len() == 0 { found = .None } }
+        if found.is_none() && first.depth { found = .Some(g.surface(mut memory, t.images[0])?) }
         if found is .Some(i) {
             g.surfaces[i].used = g.frame
-            g.refresh(memory, i)?
+            g.refresh(mut memory, i)?
             g.settle(i)?
             if drawn.any({ d => d == i }) { return g.frozen(i, how.format, kind, t.first, count)? }
             return g.view(i, how.format, kind, t.first, count)?

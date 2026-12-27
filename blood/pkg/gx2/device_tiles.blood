@@ -1,0 +1,220 @@
+/// Surfaces to and from the guest's layout on the GPU. Images that share memory pass their pixels
+/// on this way, without a wait and without the guest's memory.
+namespace gx2
+
+const TILES: str = "#include <metal_stdlib>
+using namespace metal;
+struct Job { uint shift, limit, bytes, pad; };
+static inline bool inside(uint at, constant Job& j, uint n) { return at < j.limit && j.limit - at >= n; }
+kernel void tile_raw(device const uchar* rows [[buffer(0)]], device uchar* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] + j.shift;
+    if (!inside(at, j, j.bytes)) return;
+    if (j.bytes < 4u) { for (uint b = 0u; b < j.bytes; b++) guest[at + b] = rows[i * j.bytes + b]; return; }
+    for (uint b = 0u; b < j.bytes; b += 4u) *(device uint*)(guest + at + b) = *(device const uint*)(rows + i * j.bytes + b);
+}
+kernel void untile_raw(device uchar* rows [[buffer(0)]], device const uchar* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i];
+    if (j.bytes < 4u) { for (uint b = 0u; b < j.bytes; b++) rows[i * j.bytes + b] = guest[at + b]; return; }
+    for (uint b = 0u; b < j.bytes; b += 4u) *(device uint*)(rows + i * j.bytes + b) = *(device const uint*)(guest + at + b);
+}
+kernel void tile_depth(device const float* rows [[buffer(0)]], device uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], device const uchar* held [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] + j.shift;
+    if (!inside(at, j, 4u)) return;
+    // The nearest of 24 bits, with what one product rounds away.
+    float d = clamp(rows[i], 0.0f, 1.0f), p = d * 16777215.0f, r = rint(p), e = (p - r) + fma(d, 16777215.0f, -p);
+    if (e > 0.5f) r += 1.0f; else if (e < -0.5f) r -= 1.0f;
+    guest[at / 4u] = uint(r) | uint(held[i]) << 24;
+}
+kernel void untile_depth(device float* rows [[buffer(0)]], device const uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], device uchar* held [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint w = guest[table[i] / 4u];
+    rows[i] = float(w & 0xffffffu) / 16777215.0f;
+    held[i] = uchar(w >> 24);
+}
+kernel void tile_short(device const short4* rows [[buffer(0)]], device uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] + j.shift;
+    if (!inside(at, j, 4u)) return;
+    uint4 c = uint4(int4(rint(max(float4(rows[i]) / 32767.0f, -1.0f) * float4(511.0f, 511.0f, 511.0f, 1.0f))));
+    guest[at / 4u] = (c.x & 1023u) | (c.y & 1023u) << 10 | (c.z & 1023u) << 20 | c.w << 30;
+}
+kernel void untile_short(device short4* rows [[buffer(0)]], device const uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    int w = int(guest[table[i] / 4u]);
+    float4 c = float4(int4(w << 22, w << 12, w << 2, w) >> int4(22, 22, 22, 30));
+    rows[i] = short4(rint(max(c / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f) * 32767.0f));
+}
+"
+
+const KERNELS: [str; 6] = ["tile_raw", "untile_raw", "tile_depth", "untile_depth", "tile_short", "untile_short"]
+
+/// The first of the two programs for a surface, or nothing when the CPU has to rearrange it.
+fn kernel(s: Surface) -> Option<u64> {
+    let p = s.image.level.main
+    if p.slices != 1 || p.samples != 1 || is_aperture(s.image.storage.base) || s.image.storage.base & 3 != 0 { return .None }
+    match s.how.way {
+        .Raw => .Some(0)
+        .Apart => if p.format.code == 0x11 { .Some(2) } else { .None }
+        .Shorts => if p.format.base() == 0x19 { .Some(4) } else { .None }
+        _ => .None
+    }
+}
+
+/// Where each element of a surface is, counted from the start of its memory.
+fn Gpu.table(mut g: Gpu, image: cafe.graphics.Image) -> metal.Obj needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let p = image.level.main
+    let bytes: Vec<u8> = []
+    for w in [p.width, p.height, p.pitch, p.rows, p.mode, p.format.bytes(), p.selector, p.stripe, if p.depth { 1 } else { 0 }] {
+        for b in 0..4u32 { bytes.push_byte((w >> (8 * b)).to_u8()) }
+    }
+    let key = std.hash.wyhash(bytes, 13)
+    if g.tables.lookup(key) is .Some(found) { return found }
+    let began = std.sys.Clock.now()
+    let words = Vec.with_capacity<u32>((p.width * p.height).to_u64())
+    let walk = p.walk(0)
+    for y in 0..p.height { for x in 0..p.width { words.push(walk.at(x, y, 0, 0)) } }
+    let len = 4 * words.len()
+    let .Some(object) = metal.Sys.new_buffer(g.device.object, len, 0) else { fail Unsupported { reason: "no memory for a buffer" } }
+    let _ = Calls.words(metal.Sys.contents(object).raw(), words, len)
+    g.tables.insert(key, object)
+    g.counts.untiling += std.sys.Clock.now() - began
+    object
+}
+
+fn Gpu.kernel_state(mut g: Gpu, which: u64) -> metal.Obj needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    if g.kernels.len() == 0 {
+        try {
+            let library = metal.compile_library(g.device, TILES)?
+            for name in KERNELS {
+                let function = metal.library_function(library, name, [])?
+                let error: Option<metal.Obj> = .None
+                let made = Calls.new_compute(g.device.object, function, mut error)
+                metal.Sys.release(function)
+                g.kernels.push(made ?? metal.NIL)
+            }
+            metal.Sys.release(library)
+        } catch { metal.Error { message, .. } => fail Unsupported { reason: "tiles: $message" } }
+    }
+    if g.kernels[which].is_nil() { fail Unsupported { reason: "a program for tiles" } }
+    g.kernels[which]
+}
+
+/// Private memory that is good until the next rearrangement. Commands use it in order.
+fn Gpu.scratch(mut g: Gpu, which: u64, size: u64) -> metal.Obj needs { metal.Sys } fails { Unsupported } {
+    if g.scratch_sizes[which] >= size { return g.scratches[which] }
+    let old = g.scratches[which]
+    g.retire(old)
+    g.scratch_sizes[which] = 0
+    g.scratches[which] = metal.NIL
+    let .Some(object) = metal.Sys.new_buffer(g.device.object, size, 32) else { fail Unsupported { reason: "no memory for a buffer" } }
+    g.scratches[which] = object
+    g.scratch_sizes[which] = size
+    object
+}
+
+/// Rearrange all elements of a surface, from the rows in scratch memory or to them. The bytes at
+/// `guest` are those of `size` bytes from `base`.
+fn Gpu.rearrange(mut g: Gpu, i: u64, program: u64, guest: Place, base: u32, size: u32, held: Option<metal.Obj>) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let image = g.surfaces[i].image
+    let p = image.level.main
+    let table = g.table(image)?
+    let state = g.kernel_state(program)?
+    let job = g.place_words([image.storage.base.wrapping_sub(base), size, p.format.bytes(), 0])?
+    g.end_pass()
+    let command = g.commands()
+    let .Some(e) = Calls.compute_encoder(command) else { fail Unsupported { reason: "no compute pass" } }
+    Calls.set_compute(e, state)
+    Calls.set_buffer(e, g.scratches[0], 0, 0)
+    Calls.set_buffer(e, guest.object, guest.offset, 1)
+    Calls.set_buffer(e, table, 0, 2)
+    Calls.set_buffer(e, job.object, job.offset, 3)
+    if held is .Some(o) { Calls.set_buffer(e, o, 0, 4) }
+    Calls.dispatch(e, metal.Size { width: (p.width * p.height).to_u64(), height: 1 }, metal.Size { width: 256, height: 1 })
+    metal.Sys.end_encoding(e)
+    g.counts.rearranged += 1
+}
+
+/// Put the pixels of a surface among guest bytes, where they fall into the range.
+fn Gpu.gather(mut g: Gpu, i: u64, guest: Place, base: u32, size: u32) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    g.settle(i)?
+    let program = kernel(g.surfaces[i]) ?? fail Unsupported { reason: "tiles for the CPU" }
+    let p = g.surfaces[i].image.level.main
+    let how = g.surfaces[i].how
+    let object = g.surfaces[i].object
+    let row = p.width.to_u64() * how.bytes.to_u64()
+    let len = row * p.height.to_u64()
+    let extent = metal.Size { width: p.width.to_u64(), height: p.height.to_u64() }
+    let rows = g.scratch(0, len)?
+    let held: Option<metal.Obj> = .None
+    if how.way == .Apart { held = .Some(g.scratch(1, extent.width * extent.height)?) }
+    let e = g.blit()
+    Calls.copy_out(e, object, 0, 0, metal.Origin {}, extent, rows, 0, row, len, if how.way == .Apart { 1 } else { 0 })
+    if held is .Some(o) { Calls.copy_out(e, object, 0, 0, metal.Origin {}, extent, o, 0, extent.width, extent.width * extent.height, 2) }
+    metal.Sys.end_encoding(e)
+    g.rearrange(i, program, guest, base, size, held)?
+}
+
+/// Fill a surface from the guest bytes of its memory.
+fn Gpu.scatter(mut g: Gpu, i: u64, guest: Place) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let program = kernel(g.surfaces[i]) ?? fail Unsupported { reason: "tiles for the CPU" }
+    let storage = g.surfaces[i].image.storage
+    let p = g.surfaces[i].image.level.main
+    let how = g.surfaces[i].how
+    let object = g.surfaces[i].object
+    let row = p.width.to_u64() * how.bytes.to_u64()
+    let len = row * p.height.to_u64()
+    let extent = metal.Size { width: p.width.to_u64(), height: p.height.to_u64() }
+    let rows = g.scratch(0, len)?
+    let held: Option<metal.Obj> = .None
+    if how.way == .Apart { held = .Some(g.scratch(1, extent.width * extent.height)?) }
+    g.rearrange(i, program + 1, guest, storage.base, storage.size, held)?
+    let e = g.blit()
+    Calls.copy_in(e, rows, 0, row, len, extent, object, 0, 0, metal.Origin {}, if how.way == .Apart { 1 } else { 0 })
+    if held is .Some(o) { Calls.copy_in(e, o, 0, extent.width, extent.width * extent.height, extent, object, 0, 0, metal.Origin {}, 2) }
+    metal.Sys.end_encoding(e)
+}
+
+/// The surfaces whose pixels are newer than guest memory in a range, oldest first, with the older
+/// ones below them.
+fn Gpu.newer(g: Gpu, base: u32, size: u32) -> Vec<u64> {
+    let chosen: Vec<u64> = []
+    for i in 0..g.surfaces.len() { if g.surfaces[i].dirty && touches(g.surfaces[i].image, base, size) { chosen.push(i) } }
+    let k: u64 = 0
+    while k < chosen.len() {
+        let top = g.surfaces[chosen[k]].image.storage
+        let stamp = g.surfaces[chosen[k]].stamp
+        for i in 0..g.surfaces.len() {
+            if g.surfaces[i].dirty && g.surfaces[i].stamp < stamp && touches(g.surfaces[i].image, top.base, top.size) && !chosen.any({ c => c == i }) { chosen.push(i) }
+        }
+        k += 1
+    }
+    for a in 1..std.num.max(chosen.len(), 1) {
+        let b = a
+        while b > 0 && g.surfaces[chosen[b]].stamp < g.surfaces[chosen[b - 1]].stamp {
+            let t = chosen[b]
+            chosen[b] = chosen[b - 1]
+            chosen[b - 1] = t
+            b -= 1
+        }
+    }
+    chosen
+}
+
+/// The GPU wrote to a surface. What others show of the same memory is old now.
+fn Gpu.wrote(mut g: Gpu, i: u64) {
+    g.clock += 1
+    let at = g.surfaces[i].image.storage
+    let end = at.base.to_u64() + at.size.to_u64()
+    g.surfaces[i].valid = true
+    g.surfaces[i].dirty = true
+    g.surfaces[i].version += 1
+    g.surfaces[i].stamp = g.clock
+    for k in 0..g.surfaces.len() {
+        if k == i || !g.surfaces[k].dirty && !g.surfaces[k].valid || !touches(g.surfaces[k].image, at.base, at.size) { continue }
+        g.surfaces[k].valid = false
+        let other = g.surfaces[k].image.storage
+        if other.base >= at.base && other.base.to_u64() + other.size.to_u64() <= end {
+            g.surfaces[k].dirty = false
+            g.surfaces[k].colour = .None
+            g.surfaces[k].depth = .None
+            g.surfaces[k].stencil = .None
+        }
+    }
+}
