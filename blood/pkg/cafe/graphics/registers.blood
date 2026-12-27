@@ -1,0 +1,342 @@
+/// Register addresses, context shadows and the lifetimes of live resources. A context restores
+/// guest words. It is never a handle into a host cache.
+namespace cafe.graphics
+
+const CONTEXT_SIZE: u32 = 0xa100
+const LIST: u32 = 0x9e00
+const RESOURCES: u32 = 0x38000
+const SAMPLERS: u32 = 0x3c000
+/// By stage: pixel, vertex, geometry.
+const TEXTURE: [u32; 3] = [0, 160, 336]
+const UNIFORM: [u32; 3] = [128, 288, 464]
+const BORDER: [u32; 3] = [0xa400, 0xa600, 0xa900]
+const REGISTER_WORDS: u64 = 0x3e38c / 4
+
+@derive(Copy)
+pub struct Bank {
+    base: u32
+    count: u32
+    /// Place of the bank in a context.
+    offset: Option<u32>
+}
+
+const BANKS: [Bank; 8] = [
+    Bank { base: 0x08000, count: 0xb00, offset: .Some(0) },
+    Bank { base: 0x28000, count: 0x400, offset: .Some(0x2c00) },
+    Bank { base: 0x30000, count: 0x800, offset: .Some(0x3c00) },
+    Bank { base: 0x3e380, count: 3, offset: .None },
+    Bank { base: 0x3e200, count: 0x60, offset: .Some(0x5c00) },
+    Bank { base: 0x38000, count: 0xd9e, offset: .Some(0x5e00) },
+    Bank { base: 0x3c000, count: 0xa2, offset: .Some(0x9500) },
+    Bank { base: 0x3cff0, count: 2, offset: .None }
+]
+
+/// The address of a run within the bank.
+fn Bank.start(b: Bank, index: u32, count: u32) -> u32 fails { cafe.Failure } {
+    require(count != 0 && index < b.count && count <= b.count - index)?
+    b.base + index * 4
+}
+
+fn bank(address: u32) -> u64 fails { cafe.Failure } {
+    if address & 3 == 0 {
+        for i in 0..BANKS.len {
+            let b = BANKS[i]
+            if address.wrapping_sub(b.base) < 4 * b.count { return i }
+        }
+    }
+    fail cafe.argument()
+}
+
+fn resource(slot: u32) -> u32 { RESOURCES + 28 * slot }
+
+/// Aligned guest words, faulting on the whole span.
+fn words(m: cafe.Memory, base: u32, count: u32, arg: u32) -> Vec<u32> fails { cafe.Failure } {
+    let length = try { count.checked_mul(4)? } catch { _ => fail cafe.argument() }
+    aligned(m, arg, base, length, 4, false)?
+    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..count { out.push(m.word(base + 4 * i) ?? 0) }
+    out
+}
+
+fn push_sequential(mut changes: Vec<(u32, u32)>, base: u32, values: [u32]) {
+    for i in 0..values.len { changes.push((base + i.to_u32() * 4, values[i])) }
+}
+
+fn sequential(base: u32, values: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity(values.len)
+    push_sequential(mut out, base, values)
+    out
+}
+
+pub struct Registers {
+    values: Vec<u32>
+    pub context: Option<Binding> = .None
+    pub index_type: u32 = 0
+    pub instances: u32 = 1
+    pub cycle: u64 = 0
+    /// Buffers the CPU may write, and those it may only read.
+    pub locks: Vec<Binding> = []
+    pub read_locks: Vec<Binding> = []
+    /// Allocations whose copied descriptors are still valid.
+    pub identities: Set<u64> = Set.new()
+    pub shader_inputs: Map<u32, ShaderInput> = Map.new()
+    bindings: Map<u32, Binding> = Map.new()
+    pub colour_records: [[u32; 39]; 8] = [[0; 39]; 8]
+    pub depth_record: [u32; 43] = [0; 43]
+    pub views: Views = Views {}
+}
+
+pub fn Registers.new() -> Registers {
+    let r = Registers { values: Vec.filled(REGISTER_WORDS, 0u32) }
+    for i in 0x28380u64 / 4..0x28400 / 4 { r.values[i] = 0xff }
+    for i in 0x28614u64 / 4..0x2863c / 4 { r.values[i] = 0xffff_ffff }
+    for (at, value) in defaults() { r.values[(at / 4).to_u64()] = value }
+    r
+}
+
+@inline
+pub fn Registers.get(r: Registers, address: u32) -> u32 { r.values[(address / 4).to_u64()] }
+
+/// For tests of single stages. Packets go through `write`.
+pub fn Registers.set(mut r: Registers, address: u32, value: u32) { r.values[(address / 4).to_u64()] = value }
+
+/// Consecutive registers without a copy.
+pub fn Registers.run(r: Registers, address: u32, count: u32) -> [u32] {
+    r.values[(address / 4).to_u64()..(address / 4 + count).to_u64()]
+}
+
+pub fn Registers.mode(r: Registers) -> u32 {
+    if r.get(0x28a40) & (1 << 14) != 0 { 3 } else if r.get(0x08c04) & (1 << 30) != 0 { 2 } else if r.get(0x08c00) & 4 != 0 { 0 } else { 1 }
+}
+
+pub fn Registers.issue_cycle(r: Registers) -> u64 { r.cycle }
+
+pub fn Registers.free(mut r: Registers, base: u32, size: u32) {
+    r.views.free(base, size)
+    if r.context is .Some(c) { let b = c; b.free(base, size); r.context = .Some(b) }
+    let hit: Vec<u32> = []
+    for key in r.bindings.keys_view() {
+        if r.bindings.lookup(key) is .Some(b) { if !b.stale && size != 0 && b.size != 0 && cafe.overlaps(b.base, b.size, base, size) { hit.push(key) } }
+    }
+    for key in hit { if r.bindings.lookup(key) is .Some(b) { r.bindings.insert(key, Binding { stale: true, ..b }) } }
+}
+
+pub fn Registers.unlocked(r: Registers, base: u32, size: u32) fails { cafe.Failure } {
+    require(size == 0 || !r.locks.any({ b => cafe.overlaps(base, size, b.base, b.size) }))?
+}
+
+/// The owning stage checks declared bounds. Errors name the exact attempted access even when
+/// the original allocation was much larger.
+pub fn Registers.span(r: Registers, m: cafe.Memory, register: u32, address: u32, size: u32, write: bool) fails { cafe.Failure } {
+    if r.bindings.lookup(register) is .Some(b) { if b.stale { fail cafe.unreadable(0, address, size, write) } }
+    if r.shader_inputs.lookup(register) is .Some(input) {
+        input.check(r, m, 0)?
+        input.contains(address, size)?
+    }
+    r.unlocked(address, size)?
+    Binding.new(address, size).check(m, 0, write)?
+}
+
+/// The context is an implicit shadow target, independent of any setter or draw argument.
+pub fn Registers.live(r: Registers, m: cafe.Memory) fails { cafe.Failure } {
+    if r.context is .Some(c) {
+        if !c.usable(m, true) { fail command_fault(cafe.unreadable(0, c.base, c.size, true), false) }
+    }
+}
+
+fn Registers.binding(r: Registers, register: u32) -> Option<Binding> {
+    let at = r.get(register)
+    let b = match register {
+        0x28840 | 0x28858 | 0x2886c | 0x28880 | 0x28894 => Binding.new(at << 8, r.get(register + 4).saturating_mul(8))
+        0x8c40 | 0x8c48 | 0x8c50 | 0x8c58 | 0x8c60 | 0x8c68 | 0x8c70 | 0x8c78 => Binding.new(at << 8, r.get(register + 4).saturating_mul(256))
+        0x28ad8 | 0x28ae8 | 0x28af8 | 0x28b08 => Binding.new(at << 8, r.get(register - 8).saturating_mul(4))
+        _ => {
+            if register >= 0x28940 && register <= 0x289fc {
+                let i = (register - 0x28940) / 4
+                let slot = UNIFORM[(i / 16).to_u64()] + i % 16
+                let bytes = r.get(resource(slot) + 4).saturating_add(1)
+                Binding.new(at << 8, std.num.min(bytes, r.get(register - 0x800).saturating_mul(256)))
+            } else if register >= RESOURCES && register <= 0x3b674 && r.get(register + 24) == 0xc000_0000 {
+                Binding.new(at, r.get(register + 4).saturating_add(1))
+            } else { return .None }
+        }
+    }
+    if b.size == 0 { .None } else { .Some(b) }
+}
+
+/// The binding whose address or extent a register holds. A partial packet can change a live
+/// extent independently of its address. Only an address write can bind new storage.
+fn changed(address: u32) -> Option<u32> {
+    if address >= RESOURCES {
+        if address > 0x3b674 { return .None }
+        let slot = (address - RESOURCES) / 28
+        let at = resource(slot)
+        let field = address - at
+        let buffer = slot >= 128 && slot <= 143 || slot >= 288 && slot <= 303 || slot >= 319 && slot <= 335 ||
+            slot >= 464 && slot <= 479 || slot == 495
+        return if buffer && (field == 0 || field == 4 || field == 24) { .Some(at) } else { .None }
+    }
+    match address {
+        0x28840 | 0x28858 | 0x2886c | 0x28880 | 0x28894 | 0x28ad8 | 0x28ae8 | 0x28af8 | 0x28b08 => .Some(address)
+        0x28844 | 0x2885c | 0x28870 | 0x28884 | 0x28898 => .Some(address - 4)
+        0x28ad0 | 0x28ae0 | 0x28af0 | 0x28b00 => .Some(address + 8)
+        _ => {
+            if address >= 0x28940 && address <= 0x289fc { .Some(address) }
+            else if address >= 0x28140 && address <= 0x281fc { .Some(address + 0x800) }
+            else if address >= 0x8c40 && address <= 0x8c7c { .Some(address & ~4) }
+            else { .None }
+        }
+    }
+}
+
+fn touched(mut list: Vec<(u32, bool)>, register: u32, rebound: bool) {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].0 == register { if rebound { list[i].1 = true }; return }
+    }
+    list.push((register, rebound))
+}
+
+pub fn Registers.write(mut r: Registers, mut m: cafe.Memory, changes: [(u32, u32)]) fails { cafe.Failure } {
+    r.live(m)?
+    let hit: Vec<(u32, bool)> = []
+    let views = Dirty {}
+    for (address, value) in changes {
+        let b = BANKS[bank(address)?]
+        if changed(address) is .Some(register) {
+            touched(mut hit, register, register == address)
+            if register >= RESOURCES {
+                let slot = (register - RESOURCES) / 28
+                for stage in 0..3u32 {
+                    let i = slot.wrapping_sub(UNIFORM[stage.to_u64()])
+                    if i < 16 { touched(mut hit, 0x28940 + stage * 64 + i * 4, false) }
+                }
+            }
+        }
+        views.touch(address)
+        r.values[(address / 4).to_u64()] = value
+        if r.context is .Some(c) { if b.offset is .Some(offset) { let _ = m.set_word(c.base + offset + address - b.base, value) } }
+    }
+    views.refresh(mut r, m)
+    for (register, rebound) in hit {
+        if rebound { let _ = r.shader_inputs.remove(register) }
+        let old = r.bindings.lookup(register)
+        let stale = !rebound && (if old is .Some(b) { b.stale } else { false })
+        if r.binding(register) is .Some(b) { r.bindings.insert(register, Binding { stale, ..b }) }
+        else if !stale && old.is_some() { let _ = r.bindings.remove(register) }
+    }
+}
+
+fn Registers.store_record(r: Registers, mut m: cafe.Memory, offset: u32, values: [u32]) fails { cafe.Failure } {
+    r.live(m)?
+    if r.context is .Some(c) { put_words(mut m, c.base + offset, values) }
+}
+
+fn Registers.setup(mut r: Registers, mut m: cafe.Memory, base: u32, flags: u32) fails { cafe.Failure } {
+    aligned(m, 1, base, CONTEXT_SIZE, 256, true)?
+    require(flags < 4)?
+    // Active CPU locks belong to the process across context setup.
+    let fresh = Registers.new()
+    fresh.context = .Some(Binding.new(base, CONTEXT_SIZE))
+    fresh.locks = std.mem.take(mut r.locks)
+    fresh.read_locks = std.mem.take(mut r.read_locks)
+    fresh.identities = std.mem.replace(mut r.identities, Set.new())
+    r = move fresh
+    let _ = m.fill(base, CONTEXT_SIZE, 0)
+    r.write(mut m, defaults())?
+    r.write(mut m, sequential(0x28380, [0xffu32; 32]))?
+    r.write(mut m, sequential(0x28614, [0xffff_ffffu32; 10]))?
+    r.store_record(mut m, 0x9800, [flags & 1])?
+    if flags & 2 != 0 { return }
+    let list: Vec<u32> = []
+    for i in 0..BANKS.len {
+        let b = BANKS[i]
+        if b.offset is .Some(offset) {
+            for word in [0xc003_6000 + (i.to_u32() << 8), base + offset, 0, 0, b.count] { list.push(word) }
+        }
+    }
+    list.push(0x8000_0000)
+    list.push(0x8000_0000)
+    r.store_record(mut m, 0x9804, [128])?
+    r.store_record(mut m, LIST, list)?
+}
+
+fn Registers.attach(mut r: Registers, m: cafe.Memory, base: u32) fails { cafe.Failure } {
+    aligned(m, 1, base, CONTEXT_SIZE, 256, true)?
+    for i in 0..8u32 {
+        for j in 0..39u32 { r.colour_records[i.to_u64()][j.to_u64()] = m.word(base + 0x9808 + 0x9c * i + 4 * j) ?? 0 }
+    }
+    for i in 0..43u32 { r.depth_record[i.to_u64()] = m.word(base + 0x9ce8 + 4 * i) ?? 0 }
+    r.context = .Some(Binding.new(base, CONTEXT_SIZE))
+    Dirty.targets().refresh(mut r, m)
+}
+
+/// Select a context. Answers the list that restores it, if it has one.
+fn Registers.switch(mut r: Registers, mut m: cafe.Memory, base: u32) -> Option<(u32, u32)> fails { cafe.Failure } {
+    if base == 0 { r.context = .None; return .None }
+    aligned(m, 1, base, CONTEXT_SIZE, 256, true)?
+    let size = m.word(base + 0x9804) ?? 0
+    require((m.word(base + 0x9800) ?? 2) <= 1 && size <= 0x300 && size & 3 == 0)?
+    r.attach(m, base)?
+    if size != 0 { return .Some((base + LIST, size)) }
+    for i in 0..BANKS.len {
+        let b = BANKS[i]
+        if b.offset is .Some(offset) { r.write(mut m, sequential(b.base, words(m, base + offset, b.count, 1)?))? }
+    }
+    .None
+}
+
+fn Registers.load(mut r: Registers, mut m: cafe.Memory, index: u64, payload: [u32]) fails { cafe.Failure } {
+    require(payload.len >= 4 && payload[1] == 0 && payload.len % 2 == 0)?
+    let base = payload[0]
+    let b = BANKS[index]
+    let changes: Vec<(u32, u32)> = []
+    let i: u64 = 2
+    while i < payload.len {
+        let first = payload[i]
+        let count = payload[i + 1]
+        let address = b.start(first, count)?
+        let source = base.wrapping_add(first * 4)
+        if source < base { fail cafe.unreadable(1, source, count * 4, false) }
+        push_sequential(mut changes, address, words(m, source, count, 1)?)
+        i += 2
+    }
+    if index == 0 && payload.len == 4 && payload[2] == 0 && payload[3] == b.count && base & 255 == 0 && m.check(base, CONTEXT_SIZE, true) {
+        let size = m.word(base + 0x9804) ?? 1
+        if (m.word(base + 0x9800) ?? 2) <= 1 && size <= 0x300 && size & 3 == 0 { r.attach(m, base)? }
+    }
+    r.write(mut m, changes)?
+}
+
+fn context_implemented(symbol: str) -> bool {
+    symbol == "GX2SetupContextStateEx" || symbol == "GX2GetContextStateDisplayList" || symbol == "GX2SetContextState" || symbol == "GX2SetDefaultState"
+}
+
+fn State.context(mut own: State, mut s: cafe.System, symbol: str) -> cafe.Return fails { cafe.Failure } {
+    let base = s.args[0]
+    let pointer = s.args[1]
+    let size_out = s.args[2]
+    match symbol {
+        "GX2SetupContextStateEx" => {
+            own.active()?
+            require(!own.session.recordings.contains(s.thread))?
+            own.session.regs.setup(mut s.memory, base, pointer)?
+        }
+        "GX2GetContextStateDisplayList" => {
+            aligned(s.memory, 1, base, CONTEXT_SIZE, 256, false)?
+            if pointer != 0 { let _ = s.output(2)? }
+            if size_out != 0 {
+                let _ = s.output(3)?
+                require(size_out != pointer)?
+            }
+            let size = s.word(base + 0x9804)
+            if pointer != 0 { s.put_word(pointer, base + LIST) }
+            if size_out != 0 { s.put_word(size_out, size) }
+        }
+        "GX2SetContextState" => return own.operation(mut s, [0x1c8, base])?
+        "GX2SetDefaultState" => return own.operation(mut s, [0x1e4])?
+        _ => fail cafe.argument()
+    }
+    .Void
+}
