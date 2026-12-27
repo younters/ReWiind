@@ -85,18 +85,36 @@ pub fn is_left_out(op: ppc.Op) -> bool { !is_supported(op) }
 
 // The code around blocks.
 
+/// The calls that blocks have made, so that a return goes to its place as the host's returns do: the address to
+/// return to and the code for it, in a ring of 32 pairs on the host's stack. After it is where the chain leaves to.
+const RING_BYTES: u32 = 512
+const R_RING: u32 = 23
+/// The last pair, in bytes from `R_RING`.
+const R_RING_AT: u32 = 24
+
 fn flat_entry_code() -> Vec<u32> {
     let a = Assembler.new()
     a.push_pair(X29, X30, SP, 96)
     for i in 0u32..5 { a.stp64(19 + i * 2, 20 + i * 2, SP, 16 + i * 16) }
+    a.sub64_imm(SP, SP, RING_BYTES + 16)
+    a.add64_imm(R_RING, SP, 0)
+    a.movz32(R_RING_AT, 0)
+    // No address is odd.
+    a.mov_imm64(X2, 0xffff_ffff_ffff_ffff)
+    for i in 0u32..RING_BYTES / 16 { a.stp64(X2, X2, SP, i * 16) }
+    let back = a.label()
+    a.adr(X2, back)
+    a.str64(X2, SP, RING_BYTES)
     a.mov64(R_CHAIN, X0)
     a.ldr64(R_RECORD, R_CHAIN, CHAIN_RECORD)
     a.ldr64(R_MEM1, R_CHAIN, CHAIN_MEM1)
     a.ldr64(R_WATCHED, R_CHAIN, CHAIN_WATCHED1)
     a.ldr64(R_ADMITTED, R_CHAIN, CHAIN_ADMITTED)
     a.ldr32(R_MASK, R_CHAIN, CHAIN_MASK)
-    a.blr(X1)
+    a.br(X1)
+    a.bind(back)
     a.str64(R_ADMITTED, R_CHAIN, CHAIN_ADMITTED)
+    a.add64_imm(SP, SP, RING_BYTES + 16)
     for back in 0u32..5 {
         let i = 4 - back
         a.ldp64(19 + i * 2, 20 + i * 2, SP, 16 + i * 16)
@@ -106,18 +124,110 @@ fn flat_entry_code() -> Vec<u32> {
     Assembler.finish(move a)
 }
 
+/// Returns to who entered the chain.
+fn Lowering.leave_chain(mut c: Lowering) {
+    if !c.is_flat() { return c.a.ret() }
+    c.a.ldr64(T0, R_RING, RING_BYTES)
+    c.a.br(T0)
+}
+
+/// Whether the block that starts a call also has its return, with LR as the call set it.
+fn returns_inside(rest: [Insn]) -> bool {
+    for i in 0..rest.len() {
+        if rest[i].op is .Special { special: .Spr(8), write: true, .. } { return false }
+        if rest[i].op is .Branch(b) {
+            if b.link { return false }
+            if i + 1 == rest.len() { return b.target == .Link }
+        }
+    }
+    false
+}
+
+/// Adds the call at `pc` to the ring, with the code at `back`. Keeps `T0`.
+fn Lowering.flat_push(mut c: Lowering, pc: u32, back: Label) {
+    c.a.add32_imm(R_RING_AT, R_RING_AT, 16)
+    c.a.and32_imm(R_RING_AT, R_RING_AT, RING_BYTES - 16)
+    c.a.mov_imm32(T1, pc.wrapping_add(4))
+    c.a.adr(T2, back)
+    c.a.add64(T3, R_RING, R_RING_AT)
+    c.a.stp64(T1, T2, T3, 0)
+}
+
+/// Where a call at `pc` returns to, from a branch at the address in `T4`. This must follow the host's call.
+fn Lowering.flat_back(mut c: Lowering, pc: u32, back: Label) {
+    let target = pc.wrapping_add(4)
+    c.a.bind(back)
+    c.exits.push(Exit { target, backward: false, at: c.a.position() })
+    c.a.nop()
+    c.a.mov_imm32(T0, target)
+    c.a.str32(T0, R_RECORD, c.at.pc)
+    c.a.str32(T4, R_CHAIN, CHAIN_LAST_PC)
+    c.flat_end_block()
+}
+
+fn Lowering.flat_end_block(mut c: Lowering) {
+    c.a.mov_imm32(T1, c.start)
+    c.a.str32(T1, R_CHAIN, CHAIN_BLOCK)
+    c.a.str32(ZR, R_CHAIN, CHAIN_ENDED)
+    c.leave_chain()
+}
+
+/// Leaves for a function, whose address is in `T0` if it is not known.
+fn Lowering.flat_call(mut c: Lowering, target: Option<u32>, pc: u32) {
+    let (back, leave) = (c.a.label(), c.a.label())
+    c.flat_push(pc, back)
+    if target is .Some(address) {
+        let at = c.a.position()
+        c.a.b(leave)
+        c.flat_back(pc, back)
+        c.exits.push(Exit { target: address, backward: address <= pc, at, call: .Some((c.a.position() - at).to_u32()) })
+        c.a.bind(leave)
+        return c.end_chain(address, pc)
+    }
+    c.flat_find_target(leave)
+    c.a.blr(X16)
+    c.flat_back(pc, back)
+    c.a.bind(leave)
+    c.flat_miss(pc)
+}
+
+/// A call whose function goes on in this block.
+fn Lowering.flat_call_inside(mut c: Lowering, pc: u32) {
+    let (back, on) = (c.a.label(), c.a.label())
+    c.flat_push(pc, back)
+    c.a.bl(on)
+    c.flat_back(pc, back)
+    c.a.bind(on)
+}
+
+/// Leaves for the address in `T0`, which LR had: to the code of the last call in the ring if that expects it.
+fn Lowering.flat_return(mut c: Lowering, branch: u32) {
+    if c.linked is .Some(address) { return c.leave_for(address, branch) }
+    let other = c.a.label()
+    c.a.add64(T3, R_RING, R_RING_AT)
+    c.a.ldp64(T1, T2, T3, 0)
+    c.a.cmp32(T1, T0)
+    c.a.b_if(.Ne, other)
+    c.a.sub32_imm(R_RING_AT, R_RING_AT, 16)
+    c.a.and32_imm(R_RING_AT, R_RING_AT, RING_BYTES - 16)
+    c.a.mov_imm32(T4, branch)
+    c.a.ret_to(T2)
+    c.a.bind(other)
+    c.flat_leave_for_register(branch)
+}
+
 /// What an exit has while it leads nowhere, and to go to a block.
-fn flat_unlinked() -> Vec<u32> {
+fn flat_unlinked(exit: Exit) -> Vec<u32> {
     let a = Assembler.new()
-    a.nop()
+    if exit.call is .Some(words) { a.b_by(words.to_i64()) } else { a.nop() }
     Assembler.finish(move a)
 }
 
-fn flat_link(from: u64, to: u64) -> Option<Vec<u32>> {
+fn flat_link(exit: Exit, from: u64, to: u64) -> Option<Vec<u32>> {
     let words = (to.to_i64() - from.to_i64()) >> 2
     if distance(words, .Bits26).is_none() { return .None }
     let a = Assembler.new()
-    a.b_by(words)
+    if exit.call.is_some() { a.bl_by(words) } else { a.b_by(words) }
     .Some(Assembler.finish(move a))
 }
 
@@ -134,9 +244,8 @@ fn Lowering.give_back(mut c: Lowering, instructions: u32) {
     if instructions != 0 { c.a.add64_imm(R_ADMITTED, R_ADMITTED, instructions) }
 }
 
-/// `leave_for_register` for blocks that look at the time themselves.
-fn Lowering.flat_leave_for_register(mut c: Lowering, branch: u32) {
-    let miss = c.a.label()
+/// Puts the code for the address in `T0` into `X16`, if the table has it.
+fn Lowering.flat_find_target(mut c: Lowering, miss: Label) {
     c.a.ldr64(T1, R_CHAIN, CHAIN_TARGETS)
     c.a.ubfx32(T2, T0, 2, c.setting.layout.target_bits)
     c.a.add64_shifted(T1, T1, T2, 4)
@@ -144,15 +253,22 @@ fn Lowering.flat_leave_for_register(mut c: Lowering, branch: u32) {
     c.a.ldr64(X16, T1, 8)
     c.a.cmp32(T2, T0)
     c.a.b_if(.Ne, miss)
-    c.a.br(X16)
-    c.a.bind(miss)
+}
+
+fn Lowering.flat_miss(mut c: Lowering, branch: u32) {
     c.a.str32(T0, R_RECORD, c.at.pc)
     c.a.mov_imm32(T1, branch)
     c.a.str32(T1, R_CHAIN, CHAIN_LAST_PC)
-    c.a.mov_imm32(T1, c.start)
-    c.a.str32(T1, R_CHAIN, CHAIN_BLOCK)
-    c.a.str32(ZR, R_CHAIN, CHAIN_ENDED)
-    c.a.ret()
+    c.flat_end_block()
+}
+
+/// `leave_for_register` for blocks that look at the time themselves.
+fn Lowering.flat_leave_for_register(mut c: Lowering, branch: u32) {
+    let miss = c.a.label()
+    c.flat_find_target(miss)
+    c.a.br(X16)
+    c.a.bind(miss)
+    c.flat_miss(branch)
 }
 
 fn Lowering.flat_loop_back(mut c: Lowering, top: Label, stop: Label, branch: u32) {
@@ -172,7 +288,7 @@ fn Lowering.flat_end_inside(mut c: Lowering, how: u32) {
     c.a.mov_imm32(T0, how)
     c.a.str32(T0, R_CHAIN, CHAIN_ENDED)
     c.a.str32(T1, R_CHAIN, CHAIN_COMPLETED)
-    c.a.ret()
+    c.leave_chain()
 }
 
 // Memory.
