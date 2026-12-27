@@ -44,12 +44,14 @@ def target(self, slot, form, mode=4, aa=0):
 
 
 def shown(self, *draws):
+    self.gx("QueryBegin", 0, shaders.QUERY)
     for name, *args in draws:
         self.gx(name, *args)
+    self.gx("QueryEnd", 0, shaders.QUERY)
     show(self)
 
 
-# A count of samples or a digest of memory would keep the draws in software.
+# A count of primitives would keep the draws in software, and a digest of memory shows small differences as large ones.
 original, Scene.target, Scene.shown = Scene.target, target, shown
 Scene.begin = Scene.end = lambda self, kind=0: None
 Scene.look = lambda self: None
@@ -140,6 +142,10 @@ def one(exe, case, tolerance, keep):
         renderer = reports[1]["gx2"]["renderer"]
         why = Counter({k: v for k, v in renderer["fallbacks"].items()})
         why["drawn on the GPU"] = renderer["draws"]
+        # The counted samples have a "frame" of their own.
+        counts = [r["gx2"]["passed_samples"] for r in reports]
+        apart = 100 * abs(counts[0] - counts[1]) // max(1, *counts)
+        found.append(("samples", 0, abs(counts[0] - counts[1]), apart, max(counts)))
         stops = [r["stop"] for r in reports]
         return label, found, why, "" if stops[0] == stops[1] else f"stops {stops}"
 
@@ -167,7 +173,7 @@ if __name__ == "__main__":
         for label, found, why, error in pool.map(lambda c: one(args.exe.resolve(), c, args.tolerance, args.keep and args.keep.resolve()), chosen):
             wrong = [f"{i} ({form:x}): {n} of {size}, most {most}" for i, form, n, most, size in found if n > max(2, args.share * size)]
             total.update(why)
-            frames += len(found)
+            frames += max(0, len(found) - 1)
             bad += bool(wrong or error)
             if wrong or error:
                 print(f"DIFFERENT {label}: {error} {'; '.join(wrong)}", {k: v for k, v in why.items()})
