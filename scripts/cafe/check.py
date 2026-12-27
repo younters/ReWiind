@@ -17,7 +17,8 @@ def words(*values):
     return struct.pack(f">{len(values)}I", *values)
 
 
-def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, preinit=None, tls=False, payload=b""):
+def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, preinit=None,
+           tls=False, payload=b"", export=None):
     sections = []
 
     def add(kind, flags=0, base=0, data=b"", link=0, info=0, stride=0):
@@ -29,6 +30,9 @@ def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, pr
     add(1 if payload else 8, 3, 0x10000000, payload.ljust(256, b"\0"))
     if preinit is not None:
         add(0x80000001, 6, 0xC0001000, words(1, 0, preinit, 16) + b"__preinit_user\0")
+    if export is not None:
+        name, address = export
+        add(0x80000001, 6, 0xC0002000, words(1, 0, address, 16) + name.encode() + b"\0")
     if tls:
         data_slot = add(1, 0x04000003, 0x10000200, words(0, 57))
         strings = add(3, data=b"\0key\0")
@@ -40,8 +44,9 @@ def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, pr
         names, symbols, relas = b"\0", bytes(16), b""
         for index, (symbol, call) in enumerate(imports, start=1):
             provider = 0xC0000000 + index * 64
+            owner, _, symbol = symbol.rpartition(":")
             data = symbol.startswith("MEM")
-            slot = add(0x80000002, 2 if data else 6, provider, (words(1, 0) + b"coreinit").ljust(64, b"\0"))
+            slot = add(0x80000002, 2 if data else 6, provider, (words(1, 0) + (owner or "coreinit").encode()).ljust(64, b"\0"))
             symbols += words(len(names), provider + 24, 0, (0x11000000 if data else 0x12000000) | slot)
             names += symbol.encode() + b"\0"
             if data:
@@ -76,19 +81,22 @@ def module(code, *, compressed=False, library=False, imports=(), entry=ENTRY, pr
     return image
 
 
-def archive(code):
+def archive(code, library=b"", padding=0):
     # Split the module across a raw block and one Zstandard frame made
     # of a raw literals block and a final RLE block of padding.
     first = bytes(65520) + code[:16]
-    body = code[16:]
+    body = code[16:] + library
     second = (bytes.fromhex("28 b5 2f fd 60 00 ff") +
               (len(body) << 3).to_bytes(3, "little") + body +
               ((65536 - len(body)) << 3 | 3).to_bytes(3, "little") + b"\0")
     index = struct.pack(">QHH", 0, 65535, len(second) - 1).ljust(40, b"\0")
     names = b"\x130005000012345600_v0\x04code\x08Test.rpx"
-    records = words(0x7FFFFFFF, 1, 1, 0, 0, 2, 1, 0, 20, 3, 1, 0,
+    records = words(0x7FFFFFFF, 1, 1, 0, 0, 2, 1, 0, 20, 3, 2 if library else 1, 0,
                     0x80000019, 65520, len(code), 0)
-    data, footer = bytearray(), bytearray()
+    if library:
+        records += words(0x80000000 | len(names), 65520 + len(code), len(library), 0)
+        names += b"\x0bExample.rpl"
+    data, footer = bytearray(padding), bytearray()
     for part in [first + second, index, names, records, b"", b""]:
         footer.extend(struct.pack(">QQ", len(data), len(part)))
         data.extend(part)
@@ -113,6 +121,7 @@ def check(exe, compare):
             path.write_bytes(module(code, **options))
             args = ["run", path, "--max-cycles", str(limit)]
             actual = invoke(*args, ok=stop in ("returned", "exited"))
+            assert isinstance(actual, dict), (args, actual)
             keys = ("stop", "cycles", "guest_status", "fault")
             assert tuple(actual.get(k) for k in keys) == (stop, cycles, status, fault), actual
             if compare:
@@ -171,8 +180,28 @@ def check(exe, compare):
             "returned", 8, -2147483647, imports=[("OSDynLoad_Acquire", 3)], payload=b"coreinit.rpl\0")
         run([0x3C601000, 0x38830020, 0x48000000],
             "returned", 4, -6, imports=[("OSDynLoad_IsModuleLoaded", 2)], payload=b"absent.rpl\0")
-        path.write_bytes(module([0x48000000], imports=[("UnknownService", 0)]))
-        assert "unresolved import" in invoke("run", path, ok=False)
+        lib = path.with_name("Example.rpl")
+        lib.write_bytes(module([0x38600000, BLR, 0x38600025, BLR], library=True,
+                               export=("answer", ENTRY + 8)))
+        run([0x48000000], "returned", 5, 37, imports=[("example:answer", 0)])
+        lib.write_bytes(module([0x38600001, BLR, 0x38600025, BLR], library=True,
+                               export=("answer", ENTRY + 8)))
+        run([0x48000000], "fault", 2, fault="rpl_init", imports=[("example:answer", 0)])
+        lib.write_bytes(module([0x48000000], library=True, entry=0,
+                               imports=[("util:value", 0)], export=("answer", ENTRY)))
+        util = path.with_name("Util.rpl")
+        util.write_bytes(module([0x3860002A, BLR], library=True, entry=0, export=("value", ENTRY)))
+        run([0x48000000], "returned", 4, 42, imports=[("Example.rpl:answer", 0)])
+        assert invoke("inspect", path)["libraries"] == ["example", "util"]
+        util.write_bytes(module([0x48000000], library=True, entry=0,
+                                imports=[("example:answer", 0)], export=("value", ENTRY)))
+        assert "cycle" in invoke("run", path, ok=False)
+        lib.unlink()
+        util.unlink()
+        run([0x48000000], "fault", 2, fault="unresolved_import", imports=[("UnknownService", 0)])
+        run([BLR, 0x48000000], "returned", 1, 1, imports=[("UnknownService", 1)])
+        run([0x48000000, 0x48000000], "fault", 2, fault="unresolved_import",
+            imports=[("ZZZ", 0), ("AAA", 1)])
         path.write_bytes(module([0x48000000], imports=[("exit", 0), ("exit", 0)]))
         assert "overlapping" in invoke("run", path, ok=False)
         data = module([BLR])
@@ -203,6 +232,18 @@ def check(exe, compare):
         data[-1] ^= 1
         path.write_bytes(data)
         assert "footer" in invoke("run", path, ok=False)
+        # A second archive includes a referenced RPL and enough padding to
+        # exercise the streaming digest across multiple input buffers.
+        caller = module([0x48000000], imports=[("example:answer", 0)])
+        callee = module([0x38600025, BLR], library=True, entry=0, export=("answer", ENTRY))
+        path.write_bytes(archive(caller, callee, padding=1 << 20))
+        assert invoke("inspect", path, "--verify-archive")["libraries"] == ["example"]
+        assert invoke("run", path)["guest_status"] == 37
+        if compare:
+            for name in ("original", "hybrid"):
+                subprocess.run([ROOT / "target/cafe-reference" / name, "run", path,
+                                "--report", report], check=True, timeout=10)
+                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 37
         collection = Path(directory) / "collection"
         for title, number in (("0005000012345600_v0", 1), ("0005000e12345600_v9", 2),
                               ("0005000E12345600_v16", 3), ("0005000e12345700_v80", 4)):
@@ -244,6 +285,13 @@ def check(exe, compare):
         (patch / "app.xml").write_text(app.read_text().replace("00050000", "0005000e"))
         (patch / "cos.xml").write_text("<app><argstr>Test.rpx</argstr></app>")
         assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 3
+        (patch / "Test.rpx").write_bytes(caller)
+        base = collection / "0005000012345600_v0" / "code"
+        (base / "Example.rpl").write_bytes(callee)
+        assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 37
+        (patch / "Example.rpl").write_bytes(module([0x38600019, BLR], library=True, entry=0,
+                                                   export=("answer", ENTRY)))
+        assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 25
     print("Café module and execution checks passed" + (" against both reference builds" if compare else ""))
 
 
