@@ -160,7 +160,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.geometry):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
