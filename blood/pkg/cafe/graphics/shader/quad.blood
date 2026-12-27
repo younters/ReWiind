@@ -1,0 +1,176 @@
+/// Pixel groups and their demand for helper calculations. Execution starts with covered lanes.
+/// If a calculation needs an absent neighbour, the group repeats from entry with that
+/// neighbour. A fault in speculative work needs a narrower check, stopping each helper at the
+/// last request that used its inputs.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+enum Demand { None, Horizontal, Vertical, Both, Whole }
+
+fn Demand.neighbours(d: Demand, lane: u32) -> u32 {
+    let x = 1u32 << (lane ^ 1)
+    let y = 1u32 << (lane ^ 2)
+    match d { .Horizontal => x, .Vertical => y, .Both => x | y, .Whole => 15, .None => 0 }
+}
+
+/// A request by its ordinal on the requesting lane. Another lane's branch can change the group
+/// order but not this ordinal. Order only compares requests of one execution.
+@derive(Copy)
+struct Request { order: u32 = 0, lane: u32 = 0, ordinal: u32 = 0 }
+
+fn extend(mut needs: [Request; 4], more: [Request; 4]) { for i in 0..4u64 { if more[i].order > needs[i].order { needs[i] = more[i] } } }
+
+struct Quad {
+    until: [Request; 4] = [Request {}; 4]
+    missing: [Request; 4] = [Request {}; 4]
+    dependencies: [[Request; 4]; 4] = [[Request {}; 4]; 4]
+    order: u32 = 0
+    counts: [u32; 4] = [0; 4]
+    retiring: u32 = 0
+    retired: u32 = 0
+    recorded: Set<u32> = Set.new()
+    undo: Vec<(u32, u32)> = []
+}
+
+fn Quad.reset(mut q: Quad, until: [Request; 4]) {
+    q.until = until
+    q.missing = [Request {}; 4]
+    q.dependencies = [[Request {}; 4]; 4]
+    q.order = 0
+    q.counts = [0; 4]
+    q.retiring = 0
+    q.retired = 0
+    if !q.undo.is_empty() {
+        q.undo.clear()
+        q.recorded = Set.new()
+    }
+}
+
+/// Stores are single words. Save first writes in guest order and undo in reverse, so aliased
+/// views end up as they were.
+fn Quad.before_store(mut q: Quad, memory: cafe.Memory, address: u32) fails { cafe.Failure } {
+    if q.recorded.contains(address) { return }
+    q.recorded.insert(address)
+    if memory.word(address) is .Some(old) { q.undo.push((address, old)) } else { fail cafe.unreadable(0, address, 4, true) }
+}
+
+fn Quad.rewind(q: Quad, mut memory: cafe.Memory) fails { cafe.Failure } {
+    let i = q.undo.len()
+    while i > 0 {
+        i -= 1
+        let (address, old) = q.undo[i]
+        if !memory.set_word(address, old) { fail cafe.unreadable(0, address, 4, true) }
+    }
+}
+
+@inline
+fn Quad.pending(q: Quad) -> bool { q.missing[0].order | q.missing[1].order | q.missing[2].order | q.missing[3].order != 0 }
+
+fn Quad.required(q: Quad, valid: u32) -> [Request; 4] {
+    let out: [Request; 4] = [Request {}; 4]
+    for lane in 0..4u64 { if valid & 1u32 << lane.to_u32() != 0 { extend(mut out, q.dependencies[lane]) } }
+    out
+}
+
+fn Quad.observe(mut q: Quad, mask: u32, valid: u32, need: Demand) {
+    q.order += 1
+    for i in 0..4u64 { if mask & 1u32 << i.to_u32() != 0 { q.counts[i] += 1 } }
+    for i in 0..4u64 {
+        let end = q.until[i]
+        if end.ordinal != 0 && mask & 1u32 << end.lane != 0 && q.counts[end.lane.to_u64()] == end.ordinal { q.retiring |= 1u32 << i.to_u32() }
+    }
+    let actors = if need == .Whole { mask & valid } else { mask & ~q.retiring }
+    // Each lane supplies its entry value. Include dependencies of earlier calculations only,
+    // never of another output of this step.
+    let prior = q.dependencies
+    for lane in 0..4u32 {
+        if actors & 1u32 << lane == 0 { continue }
+        let request = Request { order: q.order, lane, ordinal: q.counts[lane.to_u64()] }
+        let neighbours = need.neighbours(lane) & ~valid
+        for i in 0..4u64 {
+            if neighbours & 1u32 << i.to_u32() == 0 { continue }
+            extend(mut q.dependencies[lane.to_u64()], prior[i])
+            q.dependencies[lane.to_u64()][i] = request
+            if q.until[i].order == 0 || q.retired & 1u32 << i.to_u32() != 0 { q.missing[i] = request }
+        }
+    }
+}
+
+@inline
+fn Machine.request(mut m: Machine, mask: u32, need: Demand) -> bool {
+    if m.width != 4 || m.initial == 15 { return false }
+    m.quad.observe(mask, m.initial, need)
+    m.quad.pending()
+}
+
+@inline
+fn Machine.finish_request(mut m: Machine) {
+    let retiring = m.quad.retiring
+    if retiring == 0 { return }
+    m.quad.retiring = 0
+    m.flow.kill(retiring)
+    m.quad.retired |= retiring
+}
+
+/// Shade up to four pixels. `inputs` holds the interpolated registers by channel and lane. The
+/// results stay in `fragments` until the next group.
+pub fn Programs.pixel(mut p: Programs, regs: Registers, mut memory: cafe.Memory, inputs: [[u32; 4]], valid: u32, first: bool) fails { cafe.Failure } {
+    require(valid > 0 && valid <= 15)?
+    // Delay even the resource check until a covered pixel needs the shader.
+    if !p.pixel_ready {
+        p.pixel_cache.open(Program.load(regs, memory, .Pixel)?, memory.in_draw())
+        p.pixel_ready = memory.in_draw()
+    }
+    let ordinals: [u64; 4] = [0; 4]
+    for i in 0..4u64 { if valid & 1u32 << i.to_u32() != 0 { ordinals[i] = p.ordinal(.Pixel) } }
+    let reservation = memory.reservation
+    let written = memory.written
+    let until: [Request; 4] = [Request {}; 4]
+    let bounded = false
+    loop {
+        p.pixels.start(p.pixel_cache.program, p.pixel_cache.own, 4, valid, first)
+        p.pixels.quad.reset(until)
+        let count = std.num.min(inputs.len, 4 * p.pixels.main.limits.count.to_u64())
+        for i in 0..count { p.pixels.file[i] = inputs[i] }
+        for i in 0..4u32 {
+            if valid & 1u32 << i == 0 && until[i.to_u64()].order == 0 { p.pixels.flow.kill(1u32 << i) }
+            p.pixels.ordinal[i.to_u64()] = ordinals[i.to_u64()]
+        }
+        let outcome = try p.pixels.run(regs, mut memory, mut p.pixel_cache)
+        if p.pixels.quad.pending() {
+            for i in 0..4u64 {
+                if p.pixels.quad.missing[i].order != 0 { until[i] = if bounded { p.pixels.quad.missing[i] } else { Request { order: 1 } } }
+            }
+        } else {
+            match move outcome {
+                .Ok(_) => {
+                    for i in 0..4u32 { p.pixels.fragments[i.to_u64()].discard = p.pixels.flow.valid & 1u32 << i == 0 }
+                    return
+                }
+                .Err(e) => {
+                    if bounded || until[0].order | until[1].order | until[2].order | until[3].order == 0 { fail move e }
+                    // An uncovered lane may have failed either before a later demand or after its
+                    // final use. Check the actual prefixes.
+                    until = p.pixels.quad.required(valid)
+                    bounded = true
+                }
+            }
+        }
+        p.pixels.quad.rewind(mut memory)?
+        memory.reservation = reservation
+        memory.written = written
+        memory.arm()
+    }
+}
+
+/// A full group with constant inputs and no ordered storage observes only the start of the
+/// draw. The caller keeps the result for one flat piece. Edge groups still execute.
+pub fn Programs.flat_pixel(mut p: Programs, regs: Registers, mut memory: cafe.Memory, mut saved: Option<[Fragment; 4]>, inputs: [[u32; 4]], first: bool) fails { cafe.Failure } {
+    if saved is .Some(before) {
+        for i in 0..4u32 { let _ = p.ordinal(.Pixel) }
+        p.pixels.fragments = before
+        return
+    }
+    p.pixel(regs, mut memory, inputs, 15, first)?
+    if p.pixel_ready && !p.pixel_cache.ordered { saved = .Some(p.pixels.fragments) }
+}

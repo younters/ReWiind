@@ -1,0 +1,178 @@
+/// Guest address translation for program pairs and constant vectors. Checks apply to each
+/// executed operation with its own width, never to a path that is not executed.
+namespace cafe.graphics
+
+@derive(Copy, Eq)
+pub enum Stage { Pixel, Vertex, Geometry, Copy, Export, Fetch }
+
+/// No register, slot or place.
+const NONE: u32 = 0xffff_ffff
+
+fn Stage.bank(s: Stage) -> u32 { match s { .Pixel => 0, .Geometry => 2, _ => 1 } }
+
+fn Stage.start(s: Stage) -> u32 {
+    match s { .Pixel => 0x28840, .Vertex | .Copy => 0x28858, .Geometry => 0x2886c, .Export => 0x28880, .Fetch => 0x28894 }
+}
+
+fn Stage.offset(s: Stage) -> u32 {
+    match s { .Pixel => 0x288cc, .Vertex | .Copy => 0x288d0, .Geometry => 0x288d4, .Export => 0x288d8, .Fetch => 0x288dc }
+}
+
+/// Registers and stack entries reserved for the stage.
+fn Stage.budgets(s: Stage, regs: Registers) -> (u32, u32) {
+    let (reg, shift): (u32, u32) = match s {
+        .Pixel => (0x08c04, 0)
+        .Vertex => (0x08c04, 16)
+        .Geometry => (0x08c08, 0)
+        .Export => (0x08c08, 16)
+        .Copy => return (64, 64)
+        .Fetch => return (0, 0)
+    }
+    ((regs.get(reg) >> shift) & 255, (regs.get(reg + 12) >> shift) & 4095)
+}
+
+/// Clause temporaries have their own storage. The primitive identifier, when enabled, is an
+/// ordinary, persistent lane of the last register.
+@derive(Copy)
+struct Limits { count: u32 = 0, first_temporary: u32 = 0, primitive: bool = false }
+
+/// The temporary that a register names, or `NONE`. Only an ordinary base can be indexed.
+@inline
+fn Limits.temporary(l: Limits, register: u32, relative: bool, channel: u32) -> u32 fails { cafe.Failure } {
+    if relative {
+        if register >= l.count { fail cafe.argument() }
+        return NONE
+    }
+    if register >= l.first_temporary && register < 128 && !(l.primitive && register == 127 && channel == 3) { register - l.first_temporary } else { NONE }
+}
+
+/// A missing relative destination suppresses the write, and a missing source reads the first
+/// register. A relative export may overflow the declared range but not from a temporary.
+@inline
+fn Limits.gpr(l: Limits, register: u32, relative: bool, index: i32) -> u32 fails { cafe.Failure } {
+    if register >= l.count && !(relative && register < l.first_temporary) { fail cafe.argument() }
+    if !relative { return register }
+    let at = register.to_i64() + index.to_i64()
+    if at >= 0 && at < l.count.to_i64() { at.to_u32() } else { NONE }
+}
+
+@inline
+fn Limits.source(l: Limits, register: u32, relative: bool, index: i32, channel: u32) -> u32 fails { cafe.Failure } {
+    if l.primitive && !relative && register == 127 && channel == 3 { return 127 }
+    let at = l.gpr(register, relative, index)?
+    if at == NONE { 0 } else { at }
+}
+
+@inline
+fn Limits.destination(l: Limits, register: u32, relative: bool, index: i32, mask: u32) -> u32 fails { cafe.Failure } {
+    if l.primitive && !relative && register == 127 && mask == 8 { return 127 }
+    l.gpr(register, relative, index)?
+}
+
+/// Bytes from the start of the draw, zero past `size`. The span is already checked.
+@inline
+fn original(memory: cafe.Memory, address: u32, size: u32) -> Bits {
+    if address < 0xe7ff_fff0 && !memory.changed(address, size) {
+        let at = address.to_u64()
+        let lo = std.bytes.load_u64_le(memory.flat, at)
+        if size <= 8 { return Bits { lo: if size == 8 { lo } else { lo & (1u64 << (8 * size).to_u64()) - 1 } } }
+        let hi = std.bytes.load_u64_le(memory.flat, at + 8)
+        return Bits { lo, hi: if size >= 16 { hi } else { hi & (1u64 << (8 * (size - 8)).to_u64()) - 1 } }
+    }
+    let out: [u8; 16] = [0; 16]
+    let _ = memory.read_original(address, mut out[0..std.num.min(size, 16).to_u64()])
+    Bits.from_bytes(out)
+}
+
+/// Whether this draw may have written to a span.
+@inline
+fn cafe.Memory.changed(memory: cafe.Memory, address: u32, size: u32) -> bool {
+    if memory.draw is .Some(draw) { address <= draw.highest && address.to_u64() + size.to_u64() > draw.lowest.to_u64() } else { false }
+}
+
+/// A view stays bounded by the original resource length even after a base change. When `clear`,
+/// the whole resource was found accessible and only its bounds need another check.
+@derive(Copy)
+struct Buffer { register: u32 = 0, base: u64 = 0, length: u64 = 0, clear: bool = false }
+
+fn Buffer.resource(regs: Registers, slot: u32) -> Buffer fails { cafe.Failure } {
+    require(slot < BANKS[5].count / 7)?
+    let register = RESOURCES + 28 * slot
+    require(regs.get(register + 24) & 0xc000_0000 == 0xc000_0000)?
+    Buffer { register, base: regs.get(register).to_u64(), length: regs.get(register + 4).to_u64() + 1 }
+}
+
+/// Mappings and locks stay fixed while a draw runs, so one check can stand for all of them.
+fn Buffer.survey(mut b: Buffer, regs: Registers, memory: cafe.Memory) {
+    b.clear = b.length != 0 && b.length <= 0xffff_ffff && b.base + b.length <= 0xe800_0000 &&
+        (try regs.span(memory, b.register, b.base.to_u32(), b.length.to_u32(), false)).is_ok()
+}
+
+fn Buffer.load(b: Buffer, regs: Registers, memory: cafe.Memory, offset: i64, size: u32) -> Bits fails { cafe.Failure } {
+    let address = b.base.to_i64() + offset
+    if offset < 0 || offset.to_u64() + size.to_u64() > b.length || address + size.to_i64() > 1i64 << 32 {
+        fail unreadable_word(address.to_u32(), size)
+    }
+    let at = address.to_u32()
+    if !b.clear { regs.span(memory, b.register, at, size, false)? }
+    original(memory, at, size)
+}
+
+/// Shader reads name no argument.
+fn unreadable_word(address: u32, size: u32) -> cafe.Failure { cafe.unreadable(0, address, size, false) }
+
+@derive(Copy)
+struct Program {
+    storage: Buffer = Buffer {}
+    entry: u32 = 0
+    stage: Stage = .Pixel
+    limits: Limits = Limits {}
+}
+
+fn Program.load(regs: Registers, memory: cafe.Memory, stage: Stage) -> Program fails { cafe.Failure } {
+    let register = stage.start()
+    let pairs = regs.get(register + 4)
+    require(pairs != 0)?
+    let resources = regs.get(register + 16)
+    let (gprs, stack) = stage.budgets(regs)
+    let declared = resources & 255
+    if stage != .Fetch { require(gprs > 0 && declared <= gprs && (resources >> 8) & 255 <= stack)? }
+    let count = std.num.min(if declared == 0 { gprs } else { declared }, 128)
+    // An unspecified count uses the full reservation. Ordinary registers win on overlap.
+    let reserved = regs.get(0x08c04) >> 28
+    if reserved == 0 { reserved = 15 }
+    let storage = Buffer { register, base: regs.get(register).to_u64() * 256, length: pairs.to_u64() * 8 }
+    storage.survey(regs, memory)
+    Program {
+        storage, entry: regs.get(stage.offset()), stage
+        limits: Limits {
+            count, first_temporary: std.num.max(128 - reserved, count)
+            primitive: (stage == .Vertex || stage == .Export) && regs.get(0x28a84) & 1 != 0
+        }
+    }
+}
+
+fn Program.pairs(p: Program) -> u32 { (p.storage.length / 8).to_u32() }
+
+fn Program.pair(p: Program, regs: Registers, memory: cafe.Memory, index: u32) -> [u32; 2] fails { cafe.Failure } {
+    let raw = p.storage.load(regs, memory, index.to_i64() * 8, 8)?.lo
+    [raw.to_u32(), (raw >> 32).to_u32()]
+}
+
+fn Program.instruction(p: Program, regs: Registers, memory: cafe.Memory, index: u32) -> [u32; 4] fails { cafe.Failure } {
+    p.storage.load(regs, memory, index.to_i64() * 8, 16)?.words()
+}
+
+@inline
+fn Bits.words(b: Bits) -> [u32; 4] { [b.lo.to_u32(), (b.lo >> 32).to_u32(), b.hi.to_u32(), (b.hi >> 32).to_u32()] }
+@inline
+fn Bits.join(w: [u32; 4]) -> Bits { Bits { lo: w[0].to_u64() | w[1].to_u64() << 32, hi: w[2].to_u64() | w[3].to_u64() << 32 } }
+/// Reverse the bytes of every 1, 2 or 4 byte element.
+@inline
+fn Bits.swap(b: Bits, element: u32) -> Bits {
+    match element { 2 => Bits { lo: swap_halves(b.lo), hi: swap_halves(b.hi) }, 4 => Bits { lo: swap_words(b.lo), hi: swap_words(b.hi) }, _ => b }
+}
+@inline
+fn swap_halves(x: u64) -> u64 { (x & 0x00ff_00ff_00ff_00ff) << 8 | (x >> 8) & 0x00ff_00ff_00ff_00ff }
+@inline
+fn swap_words(x: u64) -> u64 { let y = x.swap_bytes(); y >> 32 | y << 32 }
