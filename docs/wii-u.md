@@ -59,6 +59,7 @@ This opens a window with both screens, plays their sound, and gives the title a 
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. |
 | `--interpret` | Run every instruction in the interpreter. |
+| `--renderer NAME` | `software` (the default) draws exactly and slowly. `metal` draws on the GPU. |
 
 A controller's buttons go by their place, and both stick presses count. The keyboard uses the Classic Controller bindings of the Wii settings, by default:
 

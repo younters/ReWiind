@@ -1,0 +1,183 @@
+"""Draw the synthetic scenes of shaders.py in software and on the GPU, and compare what is shown with a tolerance."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import graphics
+from graphics import OUT, ROOT, VIDEO, PERIOD, cases
+import shaders
+from shaders import Scene
+from program import DATA
+
+SCREEN = VIDEO + 0x1000000
+SHOWN = DATA + 0x2000
+WIDTH, HEIGHT = 640, 480
+
+
+def show(p):
+    """Put each target on the screen."""
+    for slot in range(len(p.formats)):
+        p.gx("CopyColorBufferToScanBuffer", SHOWN + 0x100 * slot, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+        p.frames.append(p.formats[slot])
+
+
+def target(self, slot, form, mode=4, aa=0):
+    aa = 0 if getattr(self, "tame", False) else aa
+    if slot == 0:
+        self.formats, self.frames = [], []
+        self.gx("CalcTVSize", 1, 0x1A, 2, OUT, OUT + 4), self.gx("SetTVBuffer", SCREEN, self.peek(OUT), 1, 0x1A, 2), self.gx("SetTVEnable", 1)
+    original(self, slot, form, mode, aa)
+    # The renderer looks at invalidated memory again, but a hash cannot show the same bytes twice.
+    image = graphics.COLOUR + 0x20000 * slot
+    self.fill(image, 0x33 * slot + 0x11 * len(self.formats), 0x10000), self.gx("Invalidate", 0x40, image, 0x10000)
+    at = SHOWN + 0x100 * slot
+    self.surface(at, self.width, self.height, form, mode, graphics.COLOUR + 0x20000 * slot, aa=aa, usage=2)
+    if aa:
+        self.write(at + 128, graphics.AUX + 0x10000 * slot, 0x10000)
+    self.gx("InitColorBufferRegs", at)
+    self.formats.append(form)
+
+
+def shown(self, *draws):
+    self.gx("QueryBegin", 0, shaders.QUERY)
+    for name, *args in draws:
+        self.gx(name, *args)
+    self.gx("QueryEnd", 0, shaders.QUERY)
+    show(self)
+
+
+# A count of primitives would keep the draws in software, and a digest of memory shows small differences as large ones.
+original, Scene.target, Scene.shown = Scene.target, target, shown
+Scene.begin = Scene.end = lambda self, kind=0: None
+Scene.look = lambda self: None
+
+
+def tame():
+    """Keep most random states to those that the GPU draws. One scene in five stays as it is."""
+    call, pixel, begin, write = Scene.gx, Scene.pixel, Scene.__init__, Scene.write
+
+    def init(self, width=16, height=12, form=0x1A, mode=4, aa=0, *rest, **named):
+        seed = rest[1] if len(rest) > 1 else named.get("seed", 0)
+        self.tame = len(rest) > 2 and seed % 5 != 0
+        begin(self, width, height, form, mode, 0 if self.tame else aa, *rest, **named)
+
+    def gx(self, name, *args, **named):
+        if getattr(self, "tame", False):
+            args = list(args)
+            if name == "SetPointSize": named["f"] = [named["f"][0]] * 2
+            if name == "SetLineWidth": named["f"] = [1]
+            if name == "SetPolygonControl": args[3], args[7] = 0, args[6]
+            if name == "SetPolygonOffset": named["f"] = [*named["f"][:2], *named["f"][:2], named["f"][4]]
+            if name == "SetColorControl": args[0] = 0xCC
+            if name == "DrawEx":
+                # Each picks its own pixels for a thin line, a crossed quad has one face in software, and
+                # the fourth corner of a rectangle in perspective is a guess.
+                args[0] = {2: 4, 3: 5, 17: 4, 18: 6, 19: 4, 20: 6}.get(args[0], args[0])
+        return call(self, name, *args, **named)
+
+    def shader(self, *code, inputs=(), **named):
+        if getattr(self, "tame", False):
+            inputs = [v & ~255 | 7 + i for i, v in enumerate(inputs)]
+        return pixel(self, *code, inputs=inputs, **named)
+
+    def store(self, address, *values):
+        # Corners behind the viewer: a clipped edge has other values without perspective.
+        if getattr(self, "tame", False) and address == shaders.CORNERS and len(values) == 64 * 16:
+            values = [v ^ 1 << 31 if values[i // 16 * 16 + 3] >> 31 and i % 16 < 4 else v for i, v in enumerate(values)]
+        return write(self, address, *values)
+
+    Scene.__init__, Scene.gx, Scene.pixel, Scene.write = init, gx, shader, store
+
+
+def run(exe, path, renderer, folder, frames, limit):
+    folder.mkdir(parents=True, exist_ok=True)
+    report = folder / "report.json"
+    for old in [report, *folder.glob("gx2-*.png")]:
+        old.unlink(missing_ok=True)
+    command = [exe, "run", path, "--application", "--renderer", renderer, "--max-cycles", str(limit), "--report", report,
+               "--png", folder, ",".join(map(str, range(frames)))]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    assert report.exists(), result.stderr[-400:]
+    return json.loads(report.read_text())
+
+
+def differences(a, b, width, height, tolerance):
+    """The texels that differ by more than the tolerance in a channel, and the largest difference."""
+    out, most = 0, 0
+    for y in range(height):
+        for x in range(width):
+            at = 3 * ((2 * y + 1) * HEIGHT // (2 * height) * WIDTH + (2 * x + 1) * WIDTH // (2 * width))
+            d = max(abs(i - j) for i, j in zip(a[at:at + 3], b[at:at + 3]))
+            out, most = out + (d > tolerance), max(most, d)
+    return out, most
+
+
+def one(exe, case, tolerance, keep):
+    label, p, limit = case
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
+        folder = Path(folder) if not keep else keep / label
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "Test.rpx"
+        path.write_bytes(p.image())
+        try:
+            reports = [run(exe, path, name, folder / name, len(p.frames), limit) for name in ("software", "metal")]
+        except (AssertionError, subprocess.TimeoutExpired) as error:
+            return label, [], Counter(), str(error)[:300]
+        found = []
+        for i, form in enumerate(p.frames):
+            files = [folder / name / f"gx2-tv-{i}.png" for name in ("software", "metal")]
+            if not files[0].exists() and not files[1].exists():
+                continue
+            if not all(f.exists() for f in files):
+                return label, found, Counter(), f"frame {i} is missing"
+            a, b = (graphics.pixels(f)[1] for f in files)
+            # The GPU keeps eight bits where the guest has four to six.
+            coarse = {0x08: 9, 0x0A: 9, 0x0B: 18}.get(form & 63, 0)
+            found.append((i, form, *differences(a, b, p.width, p.height, max(tolerance, coarse)), p.width * p.height))
+        renderer = reports[1]["gx2"]["renderer"]
+        why = Counter({k: v for k, v in renderer["fallbacks"].items()})
+        why["drawn on the GPU"] = renderer["draws"]
+        # The counted samples have a "frame" of their own.
+        counts = [r["gx2"]["passed_samples"] for r in reports]
+        apart = 100 * abs(counts[0] - counts[1]) // max(1, *counts)
+        found.append(("samples", 0, abs(counts[0] - counts[1]), apart, max(counts)))
+        stops = [r["stop"] for r in reports]
+        return label, found, why, "" if stops[0] == stops[1] else f"stops {stops}"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u-metal")
+    parser.add_argument("--only", default="")
+    parser.add_argument("--count", type=int, default=30, help="random programs of each kind")
+    parser.add_argument("--tolerance", type=int, default=6, help="of 255, in a channel")
+    parser.add_argument("--share", type=float, default=0.03, help="of the texels that may differ more, such as edges")
+    parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry):
+        group()
+    plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
+    tame(), shaders.states(args.count)
+    Scene.__init__, Scene.gx, Scene.pixel, Scene.write = plain
+    shaders.textures(args.count)
+    chosen = [(label, p, PERIOD * 200) for label, p, _, _, stop in cases if stop == "returned" and args.only in label and getattr(p, "frames", None)]
+    total, bad, frames = Counter(), 0, 0
+    (ROOT / "target").mkdir(exist_ok=True)
+    with ThreadPoolExecutor(args.jobs) as pool:
+        for label, found, why, error in pool.map(lambda c: one(args.exe.resolve(), c, args.tolerance, args.keep and args.keep.resolve()), chosen):
+            wrong = [f"{i} ({form:x}): {n} of {size}, most {most}" for i, form, n, most, size in found if n > max(2, args.share * size)]
+            total.update(why)
+            frames += max(0, len(found) - 1)
+            bad += bool(wrong or error)
+            if wrong or error:
+                print(f"DIFFERENT {label}: {error} {'; '.join(wrong)}", {k: v for k, v in why.items()})
+    print(f"{len(chosen) - bad} of {len(chosen)} programs look the same, {frames} frames")
+    for reason, count in total.most_common():
+        print(f"{count:6} {reason}")
+    sys.exit(1 if bad else 0)

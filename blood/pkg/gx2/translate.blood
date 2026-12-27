@@ -1,0 +1,420 @@
+/// Shader programs to Metal source. One invocation carries its execution mask in `act`, so a jump
+/// that only skips masked work needs no code. Registers hold bits, as they do in the machine.
+namespace gx2
+
+/// Why something stays with the software renderer.
+pub struct Unsupported { pub reason: str }
+
+fn no<T>(reason: str) -> T fails { Unsupported } { fail Unsupported { reason: reason.clone() } }
+
+/// A state that decided how the source looks. It holds while `(ask(id) & mask) == value`.
+@derive(Copy, Eq)
+pub struct Fact { pub id: u32, pub mask: u32, pub value: u32 }
+
+/// Facts that are no registers: a bound texture, a colour target, and what the vertex program
+/// exports.
+pub const IMAGE: u32 = 0xf000_0000
+pub const COLOUR: u32 = 0xf100_0000
+pub const EXPORTS: u32 = 0xf200_0000
+
+/// Words of the first shader buffer.
+pub const FLIP: u32 = 0
+pub const DEPTH_SCALE: u32 = 2
+pub const ALPHA: u32 = 4
+pub const LOOPS: u32 = 16
+/// Lengths of the memory buffers, then where the copied part of each starts.
+pub const LENGTHS: u32 = 48
+pub const STARTS: u32 = 80
+pub const FACT_WORDS: u32 = 112
+/// The first memory buffer.
+pub const MEMORY: u32 = 3
+pub const MOST_MEMORY: u64 = 27
+
+/// Guest memory that a program reads. A constant block has at least `need` bytes in reach of
+/// fixed addresses. The elements of a stream follow the vertex index when `vertex` is set.
+@derive(Copy, Eq)
+pub struct Block { pub uniform: bool, pub slot: u32, pub need: u32 = 0, pub stride: u32 = 0, pub vertex: bool = true }
+
+@derive(Copy, Eq)
+pub struct Unit { pub unit: u32, pub sampler: u32, pub compare: bool, pub nearest: bool }
+
+/// A translated program.
+pub struct Shader {
+    pub source: str = ""
+    pub facts: Vec<Fact> = []
+    pub blocks: Vec<Block> = []
+    /// Texture units in binding order, then pairs of unit and sampler.
+    pub units: Vec<u32> = []
+    pub samplers: Vec<Unit> = []
+    /// A bit for each constant file: pixel and vertex.
+    pub files: u32 = 0
+    /// Parameters of a vertex program or colours of a pixel program, a bit each.
+    pub exports: u32 = 0
+    /// Channels that a pixel program can write, four bits for each colour.
+    pub channels: u32 = 0
+    pub depth: bool = false
+    pub stencil: bool = false
+    pub kills: bool = false
+}
+
+pub struct Code { pub words: Vec<u32>, pub entry: u32 = 0 }
+
+struct Translator {
+    main: Code
+    fetch: Code
+    vertex: bool
+    rectangle: bool
+    limits: cafe.graphics.Limits
+    exports: u32
+    shader: Shader = Shader {}
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_fetch: bool = false
+    depth: u32 = 0
+    deepest: u32 = 0
+    /// The innermost loop, from one, and how many there are.
+    level: u32 = 0
+    loops: u32 = 0
+    /// How deep the stack was at the innermost loop or call.
+    floor: u32 = 0
+    calls: u32 = 0
+    ended: bool = false
+    inherited: Option<u32> = .None
+    /// Registers have to be an array.
+    indexed: bool = false
+    addressed: bool = false
+    temporaries: u32 = 0
+    serial: u32 = 0
+    size: bool = false
+    positions: u32 = 0
+    colours: [u32; 8] = [0; 8]
+    gradients: bool = false
+}
+
+const LANES: [str; 4] = ["x", "y", "z", "w"]
+
+fn Translator.line(mut t: Translator, text: str) {
+    t.out.push_str(text)
+    t.out.push_byte(10)
+}
+
+fn Translator.ask(mut t: Translator, regs: cafe.graphics.Registers, id: u32, mask: u32) -> u32 {
+    let value = observe(regs, t.exports, id) & mask
+    for f in t.shader.facts { if f.id == id && f.mask & mask == mask { return value } }
+    t.shader.facts.push(Fact { id, mask, value })
+    value
+}
+
+/// The present value of a fact.
+pub fn observe(regs: cafe.graphics.Registers, exports: u32, id: u32) -> u32 {
+    if id < IMAGE { return regs.get(id) }
+    if id == EXPORTS { return exports }
+    if id >= COLOUR {
+        if regs.colour(id - COLOUR) is .Some(t) { return t.image.level.main.format.class() + 1 }
+        return 0
+    }
+    if regs.texture((id >> 8) & 255, id & 255) is .Some(t) {
+        let map: u32 = 0
+        for i in 0..4u64 { map |= t.map[i].to_u32() << (12 + 3 * i.to_u32()) }
+        return 1 | t.dimension << 1 | (if t.depth() { 16 } else { 0 }) | t.format().class() << 5 | map
+    }
+    0
+}
+
+pub fn Shader.holds(s: Shader, regs: cafe.graphics.Registers, exports: u32) -> bool {
+    for f in s.facts { if observe(regs, exports, f.id) & f.mask != f.value { return false } }
+    true
+}
+
+fn Translator.pair(t: Translator, at: u32) -> (u32, u32) fails { Unsupported } {
+    let i = 2 * at.to_u64()
+    if t.in_fetch {
+        if i + 1 >= t.fetch.words.len() { no<()>("a program that runs past its end")? }
+        return (t.fetch.words[i], t.fetch.words[i + 1])
+    }
+    if i + 1 >= t.main.words.len() { no<()>("a program that runs past its end")? }
+    (t.main.words[i], t.main.words[i + 1])
+}
+
+/// Registers of the stage's bank: zero for pixels and one for vertices.
+fn Translator.bank(t: Translator) -> u32 { if t.vertex { 1 } else { 0 } }
+
+/// The invocations that a pop can bring back.
+fn Translator.available(t: Translator) -> str {
+    if t.level == 0 { return "live" }
+    let n = t.level
+    "(live && on$n && !next$n)"
+}
+
+fn Translator.push(mut t: Translator) {
+    let d = t.depth
+    t.line("s$d = act;")
+    t.depth += 1
+    t.deepest = std.num.max(t.deepest, t.depth)
+}
+
+fn Translator.pop(mut t: Translator, count: u32) fails { Unsupported } {
+    if count == 0 { return }
+    if t.depth < t.floor + count { no<()>("unbalanced branches")? }
+    t.depth -= count
+    let d = t.depth
+    let a = t.available()
+    t.line("act = s$d && $a;")
+}
+
+fn Translator.complement(mut t: Translator) fails { Unsupported } {
+    if t.depth <= t.floor { no<()>("unbalanced branches")? }
+    let d = t.depth - 1
+    let a = t.available()
+    t.line("act = s$d && !act && $a;")
+}
+
+/// Walk control pairs until the program, the subroutine or the loop ends. Answers the pair after
+/// that.
+fn Translator.walk(mut t: Translator, regs: cafe.graphics.Registers, first: u32) -> u32 fails { Unsupported, cafe.Failure } {
+    let at = first
+    loop {
+        let (a, b) = t.pair(at)?
+        at += 1
+        if b & 1 << 29 != 0 { t.arithmetic(regs, a, b)?; continue }
+        t.inherited = .None
+        let last = b & 1 << 21 != 0
+        let op = (b >> 23) & 127
+        if op >= 0x20 {
+            if op != 0x27 && op != 0x28 { no<()>("a memory export")? }
+            t.export(regs, a, b)?
+            if last { return t.end(at)? }
+            continue
+        }
+        let condition = (b >> 8) & 3
+        let set = condition >= 2 && t.ask(regs, 0x3e380 + 4 * t.bank(), 1u32 << ((b >> 3) & 31)) != 0
+        let on = condition == 0 || condition == 2 && set || condition == 3 && !set
+        let count = b & 7
+        match op {
+            0 | 0x1a => {}
+            1 | 2 | 3 | 0x1b | 0x1c | 0x1d | 0x1e | 0x1f => {
+                if on { t.data(regs, op == 1 || op == 0x1b || op == 0x1e, a, ((b >> 10) & 7) + ((b >> 16) & 8) + 1)? }
+            }
+            4 | 6 | 7 => {
+                if on { t.repeat(regs, op, (b >> 3) & 31, at, a)? }
+                at = a
+                if t.ended { return at }
+            }
+            5 => {
+                if t.level == 0 { no<()>("a loop end outside a loop")? }
+                return at
+            }
+            8 | 9 => {
+                if t.level == 0 { no<()>("a break outside a loop")? }
+                let n = t.level
+                if on { t.line(if op == 9 { "if (act) { on$n = false; act = false; }" } else { "if (act) { next$n = true; act = false; }" }) }
+            }
+            // Masked invocations simply pass through what lies between. Only a constant decides
+            // for all of them.
+            0x0a | 0x0f => if !on {
+                t.pop(count)?
+                at = t.skip(at, a)?
+            }
+            0x0b | 0x0c | 0x10 | 0x11 => {
+                if on || op == 0x0c || op == 0x11 { t.push() } else {
+                    t.line("act = false;")
+                    t.pop(count)?
+                    at = t.skip(at, a)?
+                }
+            }
+            0x0d => t.complement()?
+            0x0e => {
+                t.pop(count)?
+                if !on { t.line("act = false;") }
+            }
+            0x12 | 0x13 => {
+                if on {
+                    if (b >> 13) & 63 > 1 { no<()>("a repeated call")? }
+                    t.call(regs, op == 0x13, a)?
+                    if t.ended { return at }
+                }
+            }
+            0x14 => {
+                if t.calls == 0 { no<()>("a return outside a call")? }
+                return at
+            }
+            0x18 => if on { t.kill("act") }
+            0x19 => return t.end(at)?
+            _ => no<()>("geometry control")?
+        }
+        if last { return t.end(at)? }
+    }
+}
+
+fn Translator.end(mut t: Translator, at: u32) -> u32 fails { Unsupported } {
+    if t.level != 0 { no<()>("an end inside a loop")? }
+    t.ended = true
+    at
+}
+
+fn Translator.skip(t: Translator, at: u32, target: u32) -> u32 fails { Unsupported } {
+    if target < at { no<()>("a jump backwards")? }
+    target
+}
+
+fn Translator.kill(mut t: Translator, condition: str) {
+    t.shader.kills = true
+    t.line("if ($condition) { live = false; act = false; }")
+}
+
+fn Translator.call(mut t: Translator, regs: cafe.graphics.Registers, fetch: bool, target: u32) fails { Unsupported, cafe.Failure } {
+    if t.calls >= 8 || fetch && t.in_fetch { no<()>("a nested call")? }
+    let (depth, floor, outer) = (t.depth, t.floor, t.in_fetch)
+    if fetch { t.in_fetch = true }
+    t.calls += 1
+    t.floor = t.depth
+    // The caller's own mask comes back afterwards.
+    t.push()
+    t.floor = t.depth
+    let _ = t.walk(regs, if fetch { t.fetch.entry } else { target })?
+    t.calls -= 1
+    t.in_fetch = outer
+    t.depth = depth
+    t.floor = floor
+    let a = t.available()
+    t.line("act = s$depth && $a;")
+}
+
+fn Translator.repeat(mut t: Translator, regs: cafe.graphics.Registers, op: u32, constant: u32, first: u32, exit: u32) fails { Unsupported, cafe.Failure } {
+    if exit < first { no<()>("a loop that ends before it starts")? }
+    t.loops += 1
+    let (outer, depth, floor) = (t.level, t.depth, t.floor)
+    if outer != 0 && t.loops > 64 { no<()>("too many loops")? }
+    let n = t.loops
+    let word = LOOPS + constant
+    t.line("{ bool on$n = act, next$n = false, was$n = act; int outer$n = al; uint left$n = ${if op == 6 { "0x7fffffffu" } else { "S[$word] & 4095u" }};")
+    if op == 4 { t.line("al = int((S[$word] >> 12) & 4095u);") }
+    t.line("if (left$n == 0u) on$n = false;")
+    t.line("for (uint n$n = 0u; n$n < 65536u && on$n && live; n$n++) { act = true; next$n = false;")
+    t.level = n
+    t.floor = t.depth
+    let after = t.walk(regs, first)?
+    if t.ended || after > exit { no<()>("a loop without an end")? }
+    t.depth = depth
+    t.floor = floor
+    t.level = outer
+    t.line("if (--left$n == 0u) break;")
+    if op == 4 { t.line("al += int(S[$word]) >> 24;") }
+    let a = t.available()
+    t.line("} al = outer$n; act = was$n && $a; }")
+}
+
+/// The file and memory buffers, textures and samplers as parameters or arguments.
+fn Translator.resources(t: Translator, declare: bool, attributes: bool, regs: cafe.graphics.Registers) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str(if declare { "constant uint* S" } else { "S" })
+    if attributes { o.push_str(" [[buffer(0)]]") }
+    for i in 0..2u32 {
+        if t.shader.files & 1u32 << i == 0 { continue }
+        let at = i + 1
+        o.push_str(if declare { ", constant uint4* C$i" } else { ", C$i" })
+        if attributes { o.push_str(" [[buffer($at)]]") }
+    }
+    for i in 0..t.shader.blocks.len() {
+        let at = MEMORY.to_u64() + i
+        let uniform = t.shader.blocks[i].uniform
+        o.push_str(if !declare { ", M$i" } else if uniform { ", constant uint4* M$i" } else { ", device const uint* M$i" })
+        if attributes { o.push_str(" [[buffer($at)]]") }
+    }
+    for i in 0..t.shader.units.len() {
+        let u = t.shader.units[i]
+        let ty = texture_type(observe(regs, t.exports, IMAGE | t.bank() << 8 | u))
+        o.push_str(if declare { ", $ty T$u" } else { ", T$u" })
+        if attributes { o.push_str(" [[texture($i)]]") }
+    }
+    for i in 0..t.shader.samplers.len() {
+        o.push_str(if declare { ", sampler P$i" } else { ", P$i" })
+        if attributes { o.push_str(" [[sampler($i)]]") }
+    }
+    o.to_str() ?? ""
+}
+
+fn texture_type(fact: u32) -> str {
+    let class = (fact >> 5) & 15
+    let depth = fact & 16 != 0
+    let kind = match (fact >> 1) & 7 { 2 => "3d", 3 | 4 | 5 => "2d_array", 6 => "2d_ms", 7 => "2d_ms_array", _ => "2d" }
+    if depth && (fact >> 1) & 7 != 2 { return "depth$kind<float>" }
+    let scalar = if class == 1 { "uint" } else if class == 3 { "int" } else { "float" }
+    "texture$kind<$scalar>"
+}
+
+fn Translator.variables(mut t: Translator, body: std.bytes.Bytes) {
+    t.line("bool act = true, live = true, pred = false; int al = 0; uint4 pv = 0u; uint ps = 0u;")
+    if t.addressed { t.line("int4 ar = 0; int ci0 = 0, ci1 = 0;") }
+    if t.gradients { t.line("float3 gh = 0.0f, gv = 0.0f; int cube = 0;") }
+    let count = std.num.max(t.limits.count, 1)
+    if t.indexed { t.line("uint4 R[$count] = {};") } else {
+        for i in 0..count { t.line("uint4 r$i = 0u;") }
+    }
+    for i in 0..t.deepest { t.line("bool s$i = false;") }
+    let _ = body
+}
+
+fn Translator.register(t: Translator, i: u32) -> str { if t.indexed { "R[$i]" } else { "r$i" } }
+
+const PRELUDE: str = "#include <metal_stdlib>
+using namespace metal;
+static inline float F(uint x) { return as_type<float>(x); }
+static inline float4 F(uint4 x) { return as_type<float4>(x); }
+static inline uint U(float x) { return as_type<uint>(x); }
+static inline uint4 U(float4 x) { return as_type<uint4>(x); }
+static inline uint4 U(int4 x) { return as_type<uint4>(x); }
+static inline uint4 U(uint4 x) { return x; }
+static inline float mz(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+static inline float sat(float x) { return fmin(fmax(x, 0.0f), 1.0f); }
+static inline uint ia(uint x) { return uint(abs(int(x))); }
+static inline uint mask(bool b) { return b ? 0xffffffffu : 0u; }
+static inline float unit(bool b) { return b ? 1.0f : 0.0f; }
+static inline int f2i(float x) { return isnan(x) ? 0 : x >= 2147483648.0f ? 2147483647 : x < -2147483648.0f ? int(0x80000000) : int(x); }
+static inline uint f2u(float x) { return !(x > 0.0f) ? 0u : x >= 4294967296.0f ? 0xffffffffu : uint(x); }
+static inline int near(int x) { return clamp(x, -256, 255); }
+static inline float turns(float x, bool c) { float t = 2.0f * fmod(x, 1.0f); return c ? cospi(t) : sinpi(t); }
+static inline float limited(float x, uint mode) { return !isinf(x) ? x : mode == 0u ? copysign(FLT_MAX, x) : mode == 1u ? copysign(0.0f, x) : x; }
+static inline uint field(uint v, uint s, uint n, bool sign) {
+    s &= 31u; n = min(n & 31u, 32u - s);
+    if (n == 0u) return 0u;
+    uint x = (v >> s) << (32u - n);
+    return sign ? uint(int(x) >> (32u - n)) : x >> (32u - n);
+}
+static inline float lit(float x, float y, float z) { return (!(z > 0.0f) || !(y > -FLT_MAX)) ? -FLT_MAX : mz(x, y); }
+static inline uint4 cubic(float z, float x, float y) {
+    float s, t, m, f;
+    if (fabs(x) >= fabs(y) && fabs(x) >= fabs(z)) { m = x; if (x < 0.0f) { s = z; t = -y; f = 1.0f; } else { s = -z; t = -y; f = 0.0f; } }
+    else if (fabs(y) >= fabs(z)) { m = y; if (y < 0.0f) { s = x; t = -z; f = 3.0f; } else { s = x; t = z; f = 2.0f; } }
+    else { m = z; if (z < 0.0f) { s = -x; t = -y; f = 5.0f; } else { s = x; t = -y; f = 4.0f; } }
+    return U(float4(t, s, 2.0f * m, f));
+}
+static inline float3 face(float3 v) {
+    float3 a = fabs(v);
+    float d = max(max(a.x, a.y), a.z);
+    float s, t, f;
+    if (a.x == d) { t = -v.y; if (v.x >= 0.0f) { s = -v.z; f = 0.0f; } else { s = v.z; f = 1.0f; } }
+    else if (a.y == d) { s = v.x; if (v.y >= 0.0f) { t = v.z; f = 2.0f; } else { t = -v.z; f = 3.0f; } }
+    else { t = -v.y; if (v.z >= 0.0f) { s = v.x; f = 4.0f; } else { s = -v.x; f = 5.0f; } }
+    return float3(0.5f * (s / d) + 0.5f, 0.5f * (t / d) + 0.5f, f);
+}
+static inline uint far(constant uint4* k, uint bytes, int i, uint c) { return i >= 0 && uint(i) * 16u + 4u * c + 4u <= bytes ? k[i][c] : 0u; }
+static inline uint word(device const uint* m, uint at) {
+    device const uchar* p = (device const uchar*)m + at;
+    return uint(p[0]) | uint(p[1]) << 8 | uint(p[2]) << 16 | uint(p[3]) << 24;
+}
+static inline uint part(device const uint* m, uint at, uint n) {
+    device const uchar* p = (device const uchar*)m + at;
+    uint v = 0u;
+    for (uint i = 0u; i < n; i++) v |= uint(p[i]) << (8u * i);
+    return v;
+}
+static inline uint swap2(uint x) { return (x & 0x00ff00ffu) << 8 | (x >> 8 & 0x00ff00ffu); }
+static inline uint swap4(uint x) { return x << 24 | (x & 0xff00u) << 8 | (x >> 8 & 0xff00u) | x >> 24; }
+static inline float small(uint v, uint n) {
+    uint f = n - 5u;
+    uint e = v >> f, m = v & ((1u << f) - 1u);
+    float s = float(m) / float(1u << f);
+    return e == 0u ? s * 6.103515625e-5f : e == 31u ? (m == 0u ? INFINITY : NAN) : F((e + 112u) << 23) * (1.0f + s);
+}
+static inline float curve(float x) { return x <= 0.04045f ? x / 12.92f : pow((x + 0.055f) / 1.055f, 2.4f); }
+"

@@ -284,6 +284,19 @@ def uniforms():
     p.done("uniforms")
 
 
+def packed():
+    """Places of three words in a buffer that ends with the last one."""
+    p = Scene()
+    p.write(CORNERS + 0x2000, *[bits(v) for v in (-0.8, 0.8, 0.2, 0.8, 0.8, 0.4, -0.8, -0.8, 0.6, 0.8, -0.8, 0.8)])
+    p.gx("SetAttribBuffer", 1, 48, 12, CORNERS + 0x2000)
+    (a, b), rest = semantic(3, 0)
+    body = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000), (a + 0x100, b), rest]
+    for i in range(1, 4):
+        body += semantic(3 + i, 16 * i)
+    p.write(FETCH, pairs(*body)), p.write(FS, 0, 0, 8 * len(body), FETCH, 4, 0, 0, 0), p.gx("SetFetchShader", FS)
+    p.shown(("DrawEx", 5, 4, 0, 1)), p.shown(("DrawEx", 19, 4, 0, 1)), p.done("packed")
+
+
 def geometry():
     """Each triangle becomes two strips. The copy program reads them back from the ring."""
     for kind in range(3):
@@ -335,7 +348,7 @@ if __name__ == "__main__":
     parser.add_argument("--only", default="")
     parser.add_argument("--count", type=int, default=40, help="random programs of each kind")
     args = parser.parse_args()
-    for group in (indices, packets, conditions, streams, uniforms, geometry, patches):
+    for group in (indices, packets, conditions, streams, uniforms, packed, geometry, patches):
         group()
     states(args.count), textures(args.count)
     chosen = [(label, p.image(*ranges), limit, stop) for label, p, ranges, limit, stop in cases if args.only in label]

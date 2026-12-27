@@ -1,0 +1,312 @@
+/// The Metal side of the renderer: command buffers, passes, the memory ring and small state
+/// objects.
+namespace gx2
+
+const CHUNK: u64 = 8 << 20
+
+/// Shared memory that draws copy their inputs to. A chunk is free again when the GPU is done.
+@derive(Copy)
+struct Chunk { object: metal.Obj, address: u64, len: u64, serial: u64 }
+
+/// Bytes in a buffer.
+@derive(Copy)
+struct Place { object: metal.Obj, offset: u64, address: u64 }
+
+/// The attachments of a pass: a texture (or a view of one) and its slice.
+@derive(Copy, Eq)
+struct Attachment { object: metal.Obj = metal.NIL, slice: u32 = 0, surface: u32 = 0 }
+
+@derive(Copy, Eq)
+struct Pass { colours: [Attachment; 8] = [Attachment {}; 8], depth: Attachment = Attachment {}, stencil: bool = false, counted: bool = false }
+
+@derive(Copy)
+struct Shown { screen: u32, frame: u64, object: metal.Obj, address: u64, len: u64, width: u32, height: u32, row: u64, serial: u64 }
+
+struct Variant { shader: Shader, function: metal.Obj }
+
+struct Counts {
+    draws: u64 = 0, declined: u64 = 0, clears: u64 = 0, scans: u64 = 0, passes: u64 = 0, submissions: u64 = 0, waits: u64 = 0
+    uploads: u64 = 0, uploaded: u64 = 0, stores: u64 = 0, stored: u64 = 0, hashed: u64 = 0, compiles: u64 = 0, copies: u64 = 0, counted: u64 = 0, rearranged: u64 = 0
+    /// Nanoseconds inside the renderer, of those for shaders, hashes and untiling, and at the ends of frames.
+    time: u64 = 0, hashing: u64 = 0, untiling: u64 = 0, compiling: u64 = 0, waited: u64 = 0
+}
+
+pub struct Gpu {
+    device: metal.Device
+    queue: metal.Queue
+    clear_selector: metal.Obj
+    view_selector: metal.Obj
+    command: metal.Obj = metal.NIL
+    serial: u64 = 0
+    encoder: metal.Obj = metal.NIL
+    pass: Pass = Pass {}
+    chunks: Vec<Chunk> = []
+    chunk: u64 = 0
+    used: u64 = 0
+    surfaces: Vec<Surface> = []
+    textures: Vec<Cached> = []
+    variants: Vec<Variant> = []
+    programs: Map<u64, Vec<u32>> = Map.new()
+    /// The frame whose calls are listed in the dump folder, and the list.
+    traced: Option<u64> = .None
+    trace: str = ""
+    /// Functions by their source.
+    functions: Map<u64, metal.Obj> = Map.new()
+    pipelines: Map<u64, metal.Obj> = Map.new()
+    states: Map<u64, metal.Obj> = Map.new()
+    samplers: Map<u64, metal.Obj> = Map.new()
+    list: Vec<u32> = []
+    shown: Vec<Shown> = []
+    scan_library: metal.Obj = metal.NIL
+    frame: u64 = 0
+    /// Changes when surfaces get other numbers.
+    epoch: u64 = 0
+    ends: [u64; 2] = [0; 2]
+    counts: Counts = Counts {}
+    /// Writes to surfaces so far.
+    clock: u64 = 0
+    /// Programs and memory that rearrange surfaces, and the layouts by a hash of their shape.
+    kernels: Vec<metal.Obj> = []
+    tables: Map<u64, metal.Obj> = Map.new()
+    scratches: [metal.Obj; 2] = [metal.NIL; 2]
+    scratch_sizes: [u64; 2] = [0; 2]
+    /// Draws count the samples that pass, one number for each pass, while a query is open.
+    counting: bool = false
+    tally: metal.Obj = metal.NIL
+    tallied: u64 = 0
+    reasons: Map<str, u64> = Map.new()
+    dump: Option<str> = .None
+}
+
+fn Gpu.open() -> Option<Gpu> needs { metal.Sys } {
+    let .Some(device) = metal.Device.open() else { return .None }
+    let made = try metal.Queue.new(device)
+    let queue = match move made { .Ok(q) => q, .Err(_) => return .None }
+    .Some(Gpu {
+        device, queue: move queue, clear_selector: metal.Sys.selector(c"setClearColor:")
+        view_selector: metal.Sys.selector(c"newTextureViewWithPixelFormat:textureType:levels:slices:")
+    })
+}
+
+/// The open command buffer.
+fn Gpu.commands(mut g: Gpu) -> metal.Obj needs { metal.Sys } {
+    if g.command.is_nil() {
+        g.command = g.queue.command_buffer()
+        g.serial = g.queue.next_serial()
+    }
+    g.command
+}
+
+fn Gpu.end_pass(mut g: Gpu) needs { metal.Sys } {
+    if g.encoder.is_nil() { return }
+    metal.Sys.end_encoding(g.encoder)
+    metal.Sys.release(g.encoder)
+    g.encoder = metal.NIL
+    g.pass = Pass {}
+}
+
+/// Hand everything encoded so far to the GPU.
+fn Gpu.submit(mut g: Gpu) needs { metal.Sys } {
+    if g.command.is_nil() { return }
+    g.end_pass()
+    g.queue.commit(g.command, g.serial)
+    g.command = metal.NIL
+    g.counts.submissions += 1
+}
+
+/// Release an object once the GPU no longer uses it.
+fn Gpu.retire(mut g: Gpu, object: metal.Obj) needs { metal.Sys } {
+    if !object.is_nil() { g.queue.retire(object, if g.command.is_nil() { g.queue.submitted } else { g.serial }) }
+}
+
+/// Room for `size` bytes that the present command buffer reads.
+fn Gpu.room(mut g: Gpu, size: u64) -> Place needs { metal.Sys } fails { Unsupported } {
+    let _ = g.commands()
+    let at = (g.used + 255) & ~255
+    if g.chunks.len() == 0 || at + size > g.chunks[g.chunk].len {
+        g.queue.reap(0)
+        let found: Option<u64> = .None
+        for i in 0..g.chunks.len() {
+            if g.chunks[i].serial <= g.queue.done && g.chunks[i].len >= size { found = .Some(i) }
+        }
+        if found is .Some(i) { g.chunk = i } else {
+            let len = std.num.max(size, CHUNK)
+            let .Some(object) = metal.Sys.new_buffer(g.device.object, len, 0) else { fail Unsupported { reason: "no memory for a buffer" } }
+            g.chunk = g.chunks.len()
+            g.chunks.push(Chunk { object, address: metal.Sys.contents(object).raw(), len, serial: 0 })
+        }
+        at = 0
+    }
+    g.used = at + size
+    g.chunks[g.chunk].serial = g.serial
+    let c = g.chunks[g.chunk]
+    Place { object: c.object, offset: at, address: c.address + at }
+}
+
+fn Gpu.place(mut g: Gpu, bytes: [u8], least: u64) -> Place needs { metal.Sys } fails { Unsupported } {
+    let p = g.room(std.num.max(std.num.max(bytes.len(), least), 16))?
+    if bytes.len() != 0 { let _ = metal.Sys.copy_in(p.address, bytes, bytes.len()) }
+    p
+}
+
+fn Gpu.place_words(mut g: Gpu, words: [u32]) -> Place needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let p = g.room(4 * words.len())?
+    let _ = Calls.words(p.address, words, 4 * words.len())
+    p
+}
+
+fn Gpu.blit(mut g: Gpu) -> metal.Obj needs { metal.Sys } {
+    g.end_pass()
+    let command = g.commands()
+    metal.Sys.blit_encoder(command) ?? metal.NIL
+}
+
+/// Passes that can count samples between two waits.
+const TALLIES: u64 = 4096
+
+/// The samples that passed since counting began, which goes on or ends now.
+fn Gpu.count(mut g: Gpu, on: bool) -> u64 needs { metal.Sys } {
+    let sum: u64 = 0
+    if g.tallied != 0 {
+        g.submit()
+        g.counts.waits += 1
+        g.queue.wait(g.queue.submitted)
+        let bytes = Vec.zeroed_u8(8 * g.tallied)
+        let _ = metal.Sys.copy_out(mut bytes, metal.Sys.contents(g.tally).raw(), 8 * g.tallied)
+        for i in 0..g.tallied { sum = sum.wrapping_add(std.bytes.load_u64_le(bytes, 8 * i)) }
+        g.tallied = 0
+    }
+    if on && g.tally.is_nil() { g.tally = metal.Sys.new_buffer(g.device.object, 8 * TALLIES, 0) ?? metal.NIL }
+    g.counting = on && !g.tally.is_nil()
+    sum
+}
+
+/// Start or continue the pass with these attachments.
+fn Gpu.begin_pass(mut g: Gpu, pass: Pass) needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let clears = false
+    for i in 0..8u64 { if !pass.colours[i].object.is_nil() && g.surfaces[pass.colours[i].surface.to_u64()].colour.is_some() { clears = true } }
+    if !pass.depth.object.is_nil() {
+        let s = pass.depth.surface.to_u64()
+        if g.surfaces[s].depth.is_some() || g.surfaces[s].stencil.is_some() { clears = true }
+    }
+    if !g.encoder.is_nil() && g.pass == pass && !clears { return }
+    g.end_pass()
+    let command = g.commands()
+    let descriptor = metal.Sys.pass_descriptor(metal.Sys.pass_class())
+    for i in 0..8u64 {
+        let c = pass.colours[i]
+        if c.object.is_nil() { continue }
+        let a = metal.Sys.at(metal.Sys.colour_attachments(descriptor), i)
+        metal.Sys.set_texture(a, c.object)
+        Calls.set_slice(a, c.slice.to_u64())
+        metal.Sys.set_store(a, 1)
+        let s = c.surface.to_u64()
+        if g.surfaces[s].colour is .Some(k) {
+            metal.Sys.set_load(a, 2)
+            metal.Sys.set_clear_colour(a, g.clear_selector, k[0].to_f64(), k[1].to_f64(), k[2].to_f64(), k[3].to_f64())
+            g.surfaces[s].colour = .None
+        } else { metal.Sys.set_load(a, 1) }
+    }
+    if !pass.depth.object.is_nil() {
+        let s = pass.depth.surface.to_u64()
+        let a = metal.Sys.depth_attachment(descriptor)
+        metal.Sys.set_texture(a, pass.depth.object)
+        Calls.set_slice(a, pass.depth.slice.to_u64())
+        metal.Sys.set_store(a, 1)
+        if g.surfaces[s].depth is .Some(z) {
+            metal.Sys.set_load(a, 2)
+            metal.Sys.set_clear_depth(a, z.to_f64())
+            g.surfaces[s].depth = .None
+        } else { metal.Sys.set_load(a, 1) }
+        if pass.stencil {
+            let b = Calls.stencil_attachment(descriptor)
+            metal.Sys.set_texture(b, pass.depth.object)
+            Calls.set_slice(b, pass.depth.slice.to_u64())
+            metal.Sys.set_store(b, 1)
+            if g.surfaces[s].stencil is .Some(v) {
+                metal.Sys.set_load(b, 2)
+                Calls.set_clear_stencil(b, v)
+                g.surfaces[s].stencil = .None
+            } else { metal.Sys.set_load(b, 1) }
+        }
+    }
+    if pass.counted { Calls.set_tally(descriptor, g.tally) }
+    let .Some(encoder) = metal.Sys.render_encoder(command, descriptor) else { fail Unsupported { reason: "no render pass" } }
+    g.encoder = metal.Sys.retain(encoder)
+    if pass.counted {
+        Calls.set_counting(encoder, 2, 8 * g.tallied)
+        g.tallied += 1
+    }
+    g.pass = pass
+    g.counts.passes += 1
+}
+
+/// Depth and stencil tests of a draw. `control` is the guest's word, of which stencil only counts
+/// with a stencil plane.
+fn Gpu.depth_state(mut g: Gpu, control: u32, masks: [u32; 2]) -> metal.Obj needs { metal.Sys, Calls, std.sys.Clock } {
+    let key = std.hash.wymix(control.to_u64() << 32 | masks[0].to_u64() >> 8, 0x9e37_79b9_7f4a_7c15 ^ masks[1].to_u64() >> 8)
+    if g.states.lookup(key) is .Some(found) { return found }
+    let descriptor = metal.Sys.new(metal.Sys.depth_descriptor())
+    metal.Sys.set_compare(descriptor, if control & 2 != 0 { ((control >> 4) & 7).to_u64() } else { 7 })
+    metal.Sys.set_depth_write(descriptor, control & 6 == 6)
+    if control & 1 != 0 {
+        for i in 0..2u64 {
+            let back = i == 1 && control & 128 != 0
+            let ops = control >> (if back { 20 } else { 8 })
+            let mask = masks[if back { 1 } else { 0 }]
+            let face = metal.Sys.new(Calls.stencil_descriptor())
+            Calls.set_stencil_compare(face, (ops & 7).to_u64())
+            Calls.set_stencil_fail(face, ((ops >> 3) & 7).to_u64())
+            Calls.set_pass(face, ((ops >> 6) & 7).to_u64())
+            Calls.set_depth_fail(face, ((ops >> 9) & 7).to_u64())
+            Calls.set_read_mask(face, (mask >> 8) & 255)
+            Calls.set_write_bits(face, (mask >> 16) & 255)
+            if i == 0 { Calls.set_front(descriptor, face) } else { Calls.set_back(descriptor, face) }
+            metal.Sys.release(face)
+        }
+    }
+    let made = metal.Sys.new_depth_state(g.device.object, descriptor) ?? metal.NIL
+    metal.Sys.release(descriptor)
+    g.states.insert(key, made)
+    made
+}
+
+/// Metal's address modes. The shader limits or mirrors the coordinate for those it lacks.
+const WRAPS: [u64; 8] = [2, 3, 0, 1, 5, 5, 5, 5]
+
+fn Gpu.sampler(mut g: Gpu, words: [u32], border: [u32], how: Unit) -> metal.Obj needs { metal.Sys, Calls, std.sys.Clock } {
+    let flags = words[0]
+    let colour: u64 = match (flags >> 22) & 3 {
+        0 => 0
+        1 => 1
+        2 => 2
+        _ => {
+            let bright = std.f32.from_bits(border[0]) + std.f32.from_bits(border[1]) + std.f32.from_bits(border[2]) > 1.5
+            if bright { 2 } else if std.f32.from_bits(border[3]) > 0.5 { 1 } else { 0 }
+        }
+    }
+    let kind: u64 = colour | (if how.compare { 4 } else { 0 }) | (if how.nearest { 8 } else { 0 })
+    let key = std.hash.wymix((flags & 0x1fff_ffff).to_u64() << 32 | (words[1] & 0xf_ffff).to_u64(), 0x9e37_79b9_7f4a_7c15 ^ kind)
+    if g.samplers.lookup(key) is .Some(found) { return found }
+    let d = metal.Sys.new(metal.Sys.sampler_descriptor())
+    metal.Sys.set_address_s(d, WRAPS[(flags & 7).to_u64()])
+    metal.Sys.set_address_t(d, WRAPS[((flags >> 3) & 7).to_u64()])
+    metal.Sys.set_address_r(d, WRAPS[((flags >> 6) & 7).to_u64()])
+    let mag = (flags >> 9) & 7 != 0 && !how.nearest
+    let min = (flags >> 12) & 7 != 0 && !how.nearest
+    metal.Sys.set_mag_filter(d, if mag { 1 } else { 0 })
+    metal.Sys.set_min_filter(d, if min { 1 } else { 0 })
+    let mip = (flags >> 17) & 3
+    metal.Sys.set_mip_filter(d, if mip == 2 && how.nearest { 1 } else { mip.to_u64() })
+    metal.Sys.set_lod_min(d, (words[1] & 1023).to_f32() / 64.0)
+    metal.Sys.set_lod_max(d, ((words[1] >> 10) & 1023).to_f32() / 64.0)
+    Calls.set_border(d, colour)
+    let taps = 1u64 << ((flags >> 19) & 7).to_u64()
+    // Metal's anisotropic samples are always linear.
+    if taps > 1 && mag && min { Calls.set_anisotropy(d, std.num.min(taps, 16)) }
+    if how.compare { Calls.set_sampler_compare(d, ((flags >> 26) & 7).to_u64()) }
+    let made = metal.Sys.new_sampler(g.device.object, d) ?? metal.NIL
+    metal.Sys.release(d)
+    g.samplers.insert(key, made)
+    made
+}
