@@ -8,10 +8,11 @@ import struct
 import subprocess
 import tempfile
 
-from check import ROOT, differ, missing, module
+from check import ENTRY, ROOT, differ, missing, module
 
 DATA = 0x10000000
 LOG = DATA + 0x8000
+EVENTS = 0x7000
 SLOTS = {}
 for _row in re.finditer(r'address: (0x\w+), module: "(\w+)", symbol: "(\w+)"', (ROOT / "blood/pkg/cafe/names.blood").read_text()):
     SLOTS[f"{_row[2]}:{_row[3]}"] = int(_row[1], 16)
@@ -34,6 +35,7 @@ class Program:
         self.code = [0x7FC802A6, *load(31, LOG + 0x8000)]  # mflr r30
         self.data = bytearray(data.ljust(size, b"\0"))
         self.steps = 0
+        self.events = False
 
     def put(self, offset, *values):
         """Place words or bytes in the initial data."""
@@ -76,10 +78,30 @@ class Program:
         self.code.append(0x80630000)
         return self.keep()
 
+    def second(self):
+        """Log r4 of the last call."""
+        self.code.append(0x7C832378)
+        return self.keep()
+
+    def routine(self, build=lambda p: None, result=None, tag=0):
+        """Place a guest callback here. It records its arguments, core and tag, then runs the steps."""
+        if not self.events:
+            self.events = True
+            self.put(EVENTS, DATA + EVENTS + 4)
+        start = len(self.code)
+        self.code += [0, 0x7FA802A6, *load(31, LOG + 0x8000), *load(11, DATA + EVENTS), 0x818B0000, 0x906C0000, 0x908C0004,  # mflr r29
+                      0x7D4FFAA6, 0x914C0008, *load(10, tag), 0x914C000C, 0x398C0010, 0x918B0000]
+        build(self)
+        if result is not None:
+            self.value(3, result)
+        self.code += [0x7FA803A6, 0x4E800020]
+        self.code[start] = 0x48000000 | 4 * (len(self.code) - start)
+        return ENTRY + 4 * start + 4
+
     def digest(self, *ranges):
         """Code that returns a digest of the log and of these (address, bytes) ranges."""
         code = [0x38600000]
-        for at, size in [(LOG, self.steps * 4), *ranges]:
+        for at, size in [(LOG, self.steps * 4), *([(DATA + EVENTS, 0x1000)] if self.events else []), *ranges]:
             if not size:
                 continue
             code += [*load(5, at - 4), *load(6, size // 4), 0x7CC903A6,  # mtctr r6
@@ -111,7 +133,7 @@ def execute(exe, path, limit, extra=()):
 
 
 def compare(exe, original, cases):
-    """Run (name, image, cycle limit, expected stop) cases in both runners. Every failure is listed."""
+    """Run (name, image, cycle limit, expected stop or None) cases in both runners. Every failure is listed."""
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
     failures = []
@@ -126,7 +148,7 @@ def compare(exe, original, cases):
                 actual, expected = execute(exe, path, limit), execute(original, path, limit)
                 differ(name, actual, expected)
                 kind = (expected.get("fault") or {}).get("kind", expected["stop"])
-                assert kind == stop, (name, "stopped with", expected.get("fault") or expected["stop"])
+                assert stop in (None, kind), (name, "stopped with", expected.get("fault") or expected["stop"])
             except (AssertionError, subprocess.TimeoutExpired) as error:
                 return str(error)[:1500]
             finally:
