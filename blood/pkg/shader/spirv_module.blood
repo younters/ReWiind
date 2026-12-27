@@ -1,0 +1,374 @@
+/// A small SPIR-V 1.3 module builder. It allocates ids, declares each type and constant once,
+/// keeps instructions in the sections the layout requires and encodes the words. Targets
+/// Vulkan 1.1 with the Logical GLSL450 memory model.
+namespace shader
+
+const SPIRV_VERSION: u32 = 0x00010300
+
+/// Where a declaration starts, and what tells apart declarations of equal words.
+@derive(Copy)
+struct Slot { hash: u32, at: u32, stride: u32 }
+
+const EMPTY_SLOT: Slot = Slot { hash: 0, at: 0xffffffff, stride: 0 }
+
+/// The sections of a module, in the order they are written.
+struct Module {
+    next_id: u32
+    capabilities: Vec<u32>
+    ext_imports: Vec<u32>
+    entry_points: Vec<u32>
+    execution_modes: Vec<u32>
+    debug: Vec<u32>
+    annotations: Vec<u32>
+    declarations: Vec<u32>
+    functions: Vec<u32>
+    /// An open-addressed table of the types and constants in `declarations`.
+    slots: Vec<Slot>
+    declared: u64
+    glsl: u32
+    /// Ids of the scalar and vector types seen so far.
+    types: [u32; 16]
+}
+
+@derive(Copy)
+struct IfFrame { merge: u32, else_label: u32, else_created: bool, chain_close: u32 }
+
+/// A function being built. Blocks are appended in order, so its body is one stream of words.
+struct Function {
+    id: u32 = 0
+    result: u32 = 0
+    signature: u32 = 0
+    params: Vec<u32> = Vec.new()
+    /// Pointer types and ids of the local variables, which belong at the start of the first block.
+    variables: Vec<u32> = Vec.new()
+    body: Vec<u32> = Vec.new()
+    terminated: bool = false
+    ifs: Vec<IfFrame> = Vec.new()
+}
+
+fn Module.new() -> Module {
+    let slots = Vec.with_capacity<Slot>(512)
+    for _ in 0..512 { slots.push(EMPTY_SLOT) }
+    Module {
+        next_id: 1, capabilities: Vec.new(), ext_imports: Vec.new(), entry_points: Vec.new(), execution_modes: Vec.new()
+        debug: Vec.new(), annotations: Vec.new(), declarations: Vec.with_capacity<u32>(2048)
+        functions: Vec.with_capacity<u32>(8192), slots: move slots, declared: 0, glsl: 0, types: [0; 16]
+    }
+}
+
+@inline
+fn instruction(mut words: Vec<u32>, opcode: u32, operands: [u32]) {
+    words.push(((operands.len().to_u32() + 1) << 16) | opcode)
+    for operand in operands { words.push(operand) }
+}
+
+/// An instruction with a zero-terminated string among its operands.
+fn named(mut words: Vec<u32>, opcode: u32, before: [u32], text: str, after: [u32]) {
+    let bytes: [u8] = text
+    let length = bytes.len() / 4 + 1
+    words.push(((before.len() + length + after.len() + 1).to_u32() << 16) | opcode)
+    for operand in before { words.push(operand) }
+    for at in 0..length {
+        let word: u32 = 0
+        for i in 0..4 {
+            let position = at * 4 + i
+            if position < bytes.len() { word |= bytes[position].to_u32() << (8 * i).to_u32() }
+        }
+        words.push(word)
+    }
+    for operand in after { words.push(operand) }
+}
+
+@inline
+fn Module.new_id(mut m: Module) -> u32 {
+    let id = m.next_id
+    m.next_id += 1
+    id
+}
+
+fn Module.add_capability(mut m: Module, capability: u32) {
+    for known in m.capabilities { if known == capability { return } }
+    m.capabilities.push(capability)
+}
+
+@overflow(wrap)
+priv fn declaration_hash(opcode: u32, operands: [u32], stride: u32) -> u32 {
+    let hash = opcode ^ (stride << 16)
+    for operand in operands { hash = (hash ^ operand) * 0x9e3779b1 ^ (hash >> 15) }
+    hash ^ (hash >> 13)
+}
+
+/// The id of a type or constant, declared on first use. Its result id is operand `id_at`, which
+/// `operands` leaves out.
+fn Module.declare(mut m: Module, opcode: u32, operands: [u32], id_at: u64, stride: u32) -> u32 {
+    let header = ((operands.len().to_u32() + 2) << 16) | opcode
+    let hash = declaration_hash(opcode, operands, stride)
+    let mask = m.slots.len() - 1
+    let at = hash.to_u64() & mask
+    while m.slots[at].at != EMPTY_SLOT.at {
+        let slot = m.slots[at]
+        if slot.hash == hash && slot.stride == stride && m.same_declaration(slot.at.to_u64(), header, operands, id_at) {
+            return m.declarations[slot.at.to_u64() + 1 + id_at]
+        }
+        at = (at + 1) & mask
+    }
+    let id = m.new_id()
+    m.slots[at] = Slot { hash, at: m.declarations.len().to_u32(), stride }
+    m.declarations.push(header)
+    for i in 0..operands.len() {
+        if i == id_at { m.declarations.push(id) }
+        m.declarations.push(operands[i])
+    }
+    if operands.len() == id_at { m.declarations.push(id) }
+    m.declared += 1
+    if m.declared * 2 > m.slots.len() { m.grow_slots() }
+    if stride != 0 { m.decorate(id, DECORATION_ARRAY_STRIDE, [stride]) }
+    id
+}
+
+priv fn Module.same_declaration(m: Module, at: u64, header: u32, operands: [u32], id_at: u64) -> bool {
+    if m.declarations[at] != header { return false }
+    for i in 0..operands.len() {
+        if m.declarations[at + 1 + (if i < id_at { i } else { i + 1 })] != operands[i] { return false }
+    }
+    true
+}
+
+priv fn Module.grow_slots(mut m: Module) {
+    let size = m.slots.len() * 2
+    let slots = Vec.with_capacity<Slot>(size)
+    for _ in 0..size { slots.push(EMPTY_SLOT) }
+    for slot in m.slots {
+        if slot.at == EMPTY_SLOT.at { continue }
+        let at = slot.hash.to_u64() & (size - 1)
+        while slots[at].at != EMPTY_SLOT.at { at = (at + 1) & (size - 1) }
+        slots[at] = slot
+    }
+    m.slots = move slots
+}
+
+fn Module.type_void(mut m: Module) -> u32 { m.declare(OP_TYPE_VOID, [], 0, 0) }
+
+fn Module.type_id(mut m: Module, t: Ty) -> u32 {
+    let base: u64 = match t.scalar {
+        .Boolean => 0
+        .I32 => 4
+        .U32 => 8
+        .F32 => 12
+    }
+    let at = base + t.width.to_u64() - 1
+    if m.types[at] == 0 {
+        m.types[at] = if t.width > 1 {
+            m.declare(OP_TYPE_VECTOR, [m.type_id(t.of_width(1)), t.width], 0, 0)
+        } else {
+            match t.scalar {
+                .Boolean => m.declare(OP_TYPE_BOOL, [], 0, 0)
+                .I32 => m.declare(OP_TYPE_INT, [32, 1], 0, 0)
+                .U32 => m.declare(OP_TYPE_INT, [32, 0], 0, 0)
+                .F32 => m.declare(OP_TYPE_FLOAT, [32], 0, 0)
+            }
+        }
+    }
+    m.types[at]
+}
+
+/// A sampled 2D float image of unknown format.
+fn Module.type_image(mut m: Module, multisampled: bool) -> u32 {
+    m.declare(OP_TYPE_IMAGE, [m.type_id(F32), 1, 0, 0, flag(multisampled, 0), 1, 0], 0, 0)
+}
+
+fn Module.type_sampler(mut m: Module) -> u32 { m.declare(OP_TYPE_SAMPLER, [], 0, 0) }
+
+fn Module.type_sampled_image(mut m: Module, image: u32) -> u32 { m.declare(OP_TYPE_SAMPLED_IMAGE, [image], 0, 0) }
+
+/// A zero stride leaves local arrays without an explicit memory layout.
+fn Module.type_array(mut m: Module, element: Ty, count: u32, stride: u32) -> u32 {
+    let element = m.type_id(element)
+    m.declare(OP_TYPE_ARRAY, [element, m.constant_uint(count)], 0, stride)
+}
+
+fn Module.type_pointer(mut m: Module, storage: u32, pointee: u32) -> u32 { m.declare(OP_TYPE_POINTER, [storage, pointee], 0, 0) }
+
+fn Module.type_struct(mut m: Module, members: [u32]) -> u32 { m.declare(OP_TYPE_STRUCT, members, 0, 0) }
+
+fn Module.constant(mut m: Module, t: Ty, bits: u32) -> u32 { m.declare(OP_CONSTANT, [m.type_id(t), bits], 1, 0) }
+
+fn Module.constant_uint(mut m: Module, value: u32) -> u32 { m.constant(U32, value) }
+
+fn Module.constant_boolean(mut m: Module, value: bool) -> u32 {
+    m.declare(if value { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, [m.type_id(BOOL)], 1, 0)
+}
+
+/// Named specialization constants are distinct even when their defaults coincide.
+fn Module.specialization(mut m: Module, t: Ty, index: u32, name: str, fallback: u32) -> u32 {
+    let id = m.new_id()
+    let type_id = m.type_id(t)
+    if t.scalar is .Boolean {
+        instruction(mut m.declarations, if fallback != 0 { OP_SPEC_CONSTANT_TRUE } else { OP_SPEC_CONSTANT_FALSE }, [type_id, id])
+    } else {
+        instruction(mut m.declarations, OP_SPEC_CONSTANT, [type_id, id, fallback])
+    }
+    named(mut m.debug, OP_NAME, [id], name, [])
+    m.decorate(id, DECORATION_SPEC_ID, [index])
+    id
+}
+
+fn Module.glsl_import(mut m: Module) -> u32 {
+    if m.glsl == 0 {
+        m.glsl = m.new_id()
+        named(mut m.ext_imports, OP_EXT_INST_IMPORT, [m.glsl], "GLSL.std.450", [])
+    }
+    m.glsl
+}
+
+fn Module.decorate(mut m: Module, target: u32, decoration: u32, literals: [u32]) {
+    m.annotations.push(((literals.len().to_u32() + 3) << 16) | OP_DECORATE)
+    m.annotations.push(target)
+    m.annotations.push(decoration)
+    for literal in literals { m.annotations.push(literal) }
+}
+
+fn Module.member_offset(mut m: Module, structure: u32, member: u32, offset: u32) {
+    instruction(mut m.annotations, OP_MEMBER_DECORATE, [structure, member, DECORATION_OFFSET, offset])
+}
+
+fn Module.global_variable(mut m: Module, storage: u32, pointee: u32) -> u32 {
+    let pointer = m.type_pointer(storage, pointee)
+    let id = m.new_id()
+    instruction(mut m.declarations, OP_VARIABLE, [pointer, id, storage])
+    id
+}
+
+/// A variable in descriptor set 0.
+fn Module.binding(mut m: Module, binding: u32, storage: u32, t: u32) -> u32 {
+    let id = m.global_variable(storage, t)
+    m.decorate(id, DECORATION_DESCRIPTOR_SET, [0])
+    m.decorate(id, DECORATION_BINDING, [binding])
+    id
+}
+
+fn Module.execution_mode(mut m: Module, function: u32, mode: u32) {
+    instruction(mut m.execution_modes, OP_EXECUTION_MODE, [function, mode])
+}
+
+fn Module.entry_point(mut m: Module, model: u32, function: u32, name: str, interface: [u32]) {
+    named(mut m.entry_points, OP_ENTRY_POINT, [model, function], name, interface)
+}
+
+fn Module.function(mut m: Module, result: u32, params: [u32]) -> Function {
+    let types = Vec.with_capacity<u32>(params.len() + 1)
+    types.push(result)
+    for param in params { types.push(param) }
+    let signature = m.declare(OP_TYPE_FUNCTION, types, 0, 0)
+    let id = m.new_id()
+    // The parameters' ids follow the function's, then the first block's label.
+    m.next_id += params.len().to_u32() + 1
+    Function { id, result, signature, params: params.to_vec(), body: Vec.with_capacity<u32>(1024) }
+}
+
+/// Writes a finished function out.
+fn Module.close(mut m: Module, f: Function) {
+    instruction(mut m.functions, OP_FUNCTION, [f.result, f.id, 0, f.signature])
+    let id = f.id + 1
+    for param in f.params {
+        instruction(mut m.functions, OP_FUNCTION_PARAMETER, [param, id])
+        id += 1
+    }
+    instruction(mut m.functions, OP_LABEL, [id])
+    for i in 0..f.variables.len() / 2 {
+        instruction(mut m.functions, OP_VARIABLE, [f.variables[2 * i], f.variables[2 * i + 1], STORAGE_FUNCTION])
+    }
+    m.functions.append_copy(f.body)
+    instruction(mut m.functions, OP_FUNCTION_END, [])
+}
+
+fn Module.finish(m: Module) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(m.declarations.len() + m.functions.len() + m.annotations.len() + 512)
+    for word in [0x07230203u32, SPIRV_VERSION, 0, m.next_id, 0] { out.push(word) }
+    for capability in m.capabilities { instruction(mut out, OP_CAPABILITY, [capability]) }
+    out.append_copy(m.ext_imports)
+    // Logical addressing, GLSL450 memory.
+    instruction(mut out, OP_MEMORY_MODEL, [0, 1])
+    out.append_copy(m.entry_points)
+    out.append_copy(m.execution_modes)
+    out.append_copy(m.debug)
+    out.append_copy(m.annotations)
+    out.append_copy(m.declarations)
+    out.append_copy(m.functions)
+    out
+}
+
+/// Starts the next block.
+fn Function.block(mut f: Function, label: u32) {
+    instruction(mut f.body, OP_LABEL, [label])
+    f.terminated = false
+}
+
+fn Function.branch(mut f: Function, target: u32) {
+    instruction(mut f.body, OP_BRANCH, [target])
+    f.terminated = true
+}
+
+fn Function.branch_if(mut f: Function, condition: u32, yes: u32, no: u32) {
+    instruction(mut f.body, OP_BRANCH_CONDITIONAL, [condition, yes, no])
+    f.terminated = true
+}
+
+fn Function.leave(mut f: Function, opcode: u32, operands: [u32]) {
+    instruction(mut f.body, opcode, operands)
+    f.terminated = true
+}
+
+/// Leaves the current block for the end of its `if`, unless it already ended.
+priv fn Function.join(mut f: Function, target: u32) { if !f.terminated { f.branch(target) } }
+
+/// Begins a structured `if`. `else_start` or `else_if_start` fills the else block; `end_if`
+/// leaves it empty otherwise. `chain_close` counts the selections around it that end with it.
+fn Function.open_if(mut f: Function, mut m: Module, condition: u32, chain_close: u32) {
+    let merge = m.new_id()
+    let then_label = m.new_id()
+    let else_label = m.new_id()
+    instruction(mut f.body, OP_SELECTION_MERGE, [merge, 0])
+    f.branch_if(condition, then_label, else_label)
+    f.ifs.push(IfFrame { merge, else_label, else_created: false, chain_close })
+    f.block(then_label)
+}
+
+/// Ends the current branch, and starts the block where the next condition is computed.
+fn Function.next_condition(mut f: Function) {
+    let top = f.ifs[f.ifs.len() - 1]
+    f.join(top.merge)
+    f.block(top.else_label)
+}
+
+/// An `else if` is a nested selection whose merge flows to the enclosing one once the chain ends.
+fn Function.chain_if(mut f: Function, mut m: Module, condition: u32) {
+    f.open_if(mut m, condition, f.ifs[f.ifs.len() - 1].chain_close + 1)
+}
+
+fn Function.open_else(mut f: Function) {
+    f.next_condition()
+    f.ifs[f.ifs.len() - 1].else_created = true
+}
+
+priv fn Function.pop_if(mut f: Function) -> IfFrame {
+    let last = f.ifs.len() - 1
+    let top = f.ifs[last]
+    f.ifs.truncate(last)
+    top
+}
+
+fn Function.close_if(mut f: Function) {
+    let inner = f.pop_if()
+    f.join(inner.merge)
+    if !inner.else_created {
+        f.block(inner.else_label)
+        f.branch(inner.merge)
+    }
+    f.block(inner.merge)
+    for _ in 0..inner.chain_close {
+        let outer = f.pop_if()
+        f.branch(outer.merge)
+        f.block(outer.merge)
+    }
+}

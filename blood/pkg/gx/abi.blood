@@ -1,0 +1,368 @@
+/// What crates/gx/tests/blood.rs and crates/gx/examples/blood-compare.rs link.
+namespace gx.abi
+
+/// Options of `Host`, one bit each.
+priv const LENDS_MEMORY: u32 = 1
+priv const DEFERS: u32 = 2
+priv const BORROWS: u32 = 4
+priv const KEEPS_RUNS: u32 = 8
+priv const WATCHES: u32 = 16
+priv const TRACES: u32 = 32
+
+/// Lent memory excludes this range, as a display with copies still to land there would.
+priv const BUSY_FIRST: u64 = 0x3000
+priv const BUSY_LENGTH: u64 = 0x200
+
+/// Writing this BP register changes the byte of MEM1 it names.
+priv const POKE: u8 = 0x47
+
+/// Writes everything a decoder asks of it or tells it into `log`.
+struct Host {
+    options: u32
+    mem1: [u8]
+    mem2: [u8]
+    log: Vec<u64>
+    writes: u64
+    runs: Vec<u64>
+    mirror: gx.RegisterMirror
+    copy: gx.State
+    deltas: gx.DeltaStatistics
+}
+
+priv fn mix(hash: u64, value: u64) -> u64 { (hash ^ value).rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+
+priv fn hash_bytes(bytes: [u8]) -> u64 {
+    let hash: u64 = bytes.len()
+    for byte in bytes { hash = mix(hash, byte.to_u64()) }
+    hash
+}
+
+priv fn hash_words(words: [u32]) -> u64 {
+    let hash: u64 = 0
+    for word in words { hash = mix(hash, word.to_u64()) }
+    hash
+}
+
+priv fn hash_vertices(vertices: [gx.Vertex]) -> u64 {
+    let hash: u64 = 0
+    for v in vertices {
+        let words: [u32; 32] = [0; 32]
+        flatten(v, mut words)
+        hash = mix(hash, hash_words(words))
+    }
+    hash
+}
+
+/// The floats' bits, then the colours and matrix indices, a word for each four bytes.
+priv fn flatten(v: gx.Vertex, mut words: [u32]) {
+    for i in 0..3u64 {
+        words[i] = v.position[i].to_bits()
+        for n in 0..3u64 { words[3 + i * 3 + n] = v.normals[i][n].to_bits() }
+    }
+    for i in 0..8u64 {
+        words[12 + i * 2] = v.textures[i][0].to_bits()
+        words[13 + i * 2] = v.textures[i][1].to_bits()
+    }
+    for i in 0..2u64 {
+        words[28 + i] = std.bytes.load_u32_le(v.colours[i], 0)
+        words[30 + i] = std.bytes.load_u32_le(v.texture_matrices, i * 4)
+    }
+    words[30] = words[30] ^ (v.position_matrix.to_u32() << 24)
+}
+
+priv fn has(h: Host, option: u32) -> bool { h.options & option != 0 }
+
+/// The state a draw was made with, as is and by way of its changed words.
+priv fn log_state(mut h: Host, state: gx.State) {
+    let changes: Vec<(u16, u32)> = Vec.new()
+    let same = h.mirror.same(state)
+    let changed: u64 = 0
+    state.changed_register_words(h.copy) { at, word => changed = mix(changed, mix(at, word.to_u64())) }
+    h.mirror.record_changes(state, mut changes, mut h.deltas)
+    assert !same || changes.is_empty()
+    assert h.copy.apply_register_delta(changes.view_of())
+    assert h.copy == state
+    let hash: u64 = 0
+    for change in changes { hash = mix(hash, mix(change.0.to_u64(), change.1.to_u64())) }
+    assert hash == changed
+    h.log.push(hash_words(state.register_words()))
+    h.log.push(changes.len())
+    h.log.push(hash)
+}
+
+priv fn log_draw(mut h: Host, state: gx.State, kind: u64, primitive: gx.Primitive, format: u64, vertices: u64, hash: u64) {
+    let number: u64 = match primitive {
+        .Quads => 0
+        .Triangles => 1
+        .TriangleStrip => 2
+        .TriangleFan => 3
+        .Lines => 4
+        .LineStrip => 5
+        .Points => 6
+    }
+    h.log.push(kind)
+    h.log.push(number << 32 | format)
+    h.log.push(vertices)
+    h.log.push(hash)
+    log_state(mut h, state)
+}
+
+/// Where `length` bytes at `address` are: the bank's number and the offset in it.
+priv fn place(h: Host, address: u32, length: u64) -> Option<(bool, u64)> {
+    let mem2 = address >= 0x1000_0000
+    let at = (if mem2 { address - 0x1000_0000 } else { address }).to_u64()
+    let size = if mem2 { h.mem2.len() } else { h.mem1.len() }
+    if at + length <= size { .Some((mem2, at)) } else { .None }
+}
+
+priv fn meets_busy(first: u64, length: u64) -> bool { first < BUSY_FIRST + BUSY_LENGTH && BUSY_FIRST < first + length }
+
+priv fn classify(arrays: gx.VertexArrays, mut memo: gx.IndexMemo) -> (bool, bool) {
+    arrays.may_overlap_classified(mut memo, { (first, length) -> bool => meets_busy(first.to_u64(), length) })
+}
+
+impl gx.Memory for Host {
+    fn read(mut h: Host, address: u32, mut out: [u8]) -> bool {
+        h.log.push(100)
+        h.log.push(address.to_u64() << 32 | out.len())
+        let .Some(at) = place(h, address, out.len()) else {
+            for byte in mut out { byte = 0 }
+            return false
+        }
+        if at.0 { out.copy_from(h.mem2[at.1..at.1 + out.len()]) } else { out.copy_from(h.mem1[at.1..at.1 + out.len()]) }
+        true
+    }
+
+    fn vertex_memory(mut h: Host, arrays: gx.VertexArrays, mut memo: gx.IndexMemo) -> Option<gx.VertexMemory> {
+        if !has(h, LENDS_MEMORY) { return .None }
+        let busy = classify(arrays, mut memo)
+        h.log.push(101)
+        h.log.push(arrays.format().to_u64() << 2 | (if busy.0 { 2u64 } else { 0 }) | (if busy.1 { 1u64 } else { 0 }))
+        if busy.0 { return .None }
+        .Some(gx.VertexMemory { mem1: h.mem1, mem2: h.mem2 })
+    }
+
+    fn watch(mut h: Host, ranges: [(u32, u32)]) -> Option<u64> {
+        if !has(h, WATCHES) { return .None }
+        h.log.push(102)
+        for range in ranges { h.log.push(range.0.to_u64() << 32 | range.1.to_u64()) }
+        .Some(h.writes)
+    }
+
+    fn unchanged(mut h: Host, ranges: [(u32, u32)], stamp: u64) -> bool { h.writes == stamp }
+
+    // Rust compares a list at every call, so it doesn't ask for this, and reads the pieces that are still the same.
+    fn follow_list(mut h: Host, address: u32, bytes: u32) -> Option<u64> { if has(h, WATCHES) { .Some(h.writes) } else { .None } }
+    fn still_same(mut h: Host, address: u32, bytes: u64, stamp: u64) -> bool {
+        if h.writes != stamp || place(h, address, bytes) is .None { return false }
+        h.log.push(100)
+        h.log.push(address.to_u64() << 32 | bytes)
+        true
+    }
+}
+
+impl gx.Sink for Host {
+    fn draw(mut h: Host, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex]) {
+        log_draw(mut h, state, 1, primitive, 0, vertices.len(), hash_vertices(vertices))
+    }
+
+    fn defer_direct_vertices(h: Host) -> bool { has(h, DEFERS) }
+    fn borrows_direct_vertices(h: Host) -> bool { has(h, BORROWS) }
+    fn keeps_runs(h: Host) -> bool { has(h, KEEPS_RUNS) }
+
+    fn draw_batch(mut h: Host, state: gx.State, primitive: gx.Primitive, move vertices: gx.VertexBatch) {
+        let direct = vertices is .Direct(_)
+        let count = vertices.len()
+        let decoded = gx.VertexBatch.decode(move vertices, state)
+        let hash = hash_vertices(decoded.view_of())
+        log_draw(mut h, state, if direct { 3 } else { 2 }, primitive, 0, count, hash)
+    }
+
+    fn draw_direct(mut h: Host, state: gx.State, primitive: gx.Primitive, format: u8, count: u64, bytes: [u8]) {
+        log_draw(mut h, state, 4, primitive, format.to_u64(), count, hash_bytes(bytes))
+    }
+
+    fn draw_new_run(mut h: Host, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8]) -> Option<u64> {
+        let total: u64 = 0
+        for count in counts { total += count.to_u64() }
+        log_draw(mut h, state, 5, primitive, format.to_u64(), total, hash_bytes(bytes))
+        h.runs.push(total)
+        // Refuse some, as a sink with little room would.
+        if h.runs.len() % 5 == 0 { .None } else { .Some(h.runs.len() - 1) }
+    }
+
+    fn draw_kept_run(mut h: Host, state: gx.State, primitive: gx.Primitive, format: u8, vertices: u64, id: u64) -> bool {
+        assert h.runs[id] == vertices
+        if h.log.len() % 7 == 0 { return false }
+        log_draw(mut h, state, 6, primitive, format.to_u64(), vertices, id)
+        true
+    }
+
+    fn bp_write(mut h: Host, state: gx.State, register: u8, value: u32) {
+        h.log.push(7)
+        h.log.push(register.to_u64() << 32 | value.to_u64())
+        if register == POKE && value.to_u64() < h.mem1.len() {
+            h.mem1[value.to_u64()] = h.mem1[value.to_u64()] ^ 0x11
+            h.writes += 1
+        }
+    }
+
+    fn display_list(mut h: Host, address: u32, length: u32) {
+        h.log.push(8)
+        h.log.push(address.to_u64() << 32 | length.to_u64())
+    }
+
+    fn problem(mut h: Host, problem: gx.Problem) {
+        h.log.push(9)
+        match problem {
+            .UnknownCommand { byte, position } => {
+                h.log.push(byte.to_u64())
+                h.log.push(position)
+            }
+            .NestedDisplayList { address } => {
+                h.log.push(1000)
+                h.log.push(address.to_u64())
+            }
+            .TruncatedDisplayList { address } => {
+                h.log.push(1001)
+                h.log.push(address.to_u64())
+            }
+            .UnreadableMemory { address, length } => {
+                h.log.push(1002)
+                h.log.push(address.to_u64() << 32 | length.to_u64())
+            }
+        }
+    }
+
+    fn command(mut h: Host, command: [u8], position: u64, in_list: bool) {
+        h.log.push(10)
+        h.log.push(hash_bytes(command))
+        h.log.push(position << 1 | (if in_list { 1u64 } else { 0 }))
+    }
+}
+
+/// Feeds `stream` in pieces of the lengths in `cuts` to a decoder, which starts from `saved` if that
+/// is not empty. Writes the log of its host to `log` and the decoder's saved state to `saved_out`.
+/// Returns their lengths in the halves of a number, or 0 if `saved` does not hold a valid decoder.
+@export("alchemii_gx_run")
+pub fn run(options: u32, saved: [u8], stream: [u8], cuts: [u32], mut mem1: [u8], mut mem2: [u8], mut log: [u64], mut saved_out: [u8]) -> u64 {
+    let decoder = gx.Decoder.new()
+    if saved.len() != 0 {
+        try { decoder = std.json.decode_bytes<gx.Decoder>(saved)? } catch { std.json.Bad => return 0 }
+        if !decoder.is_valid() { return 0 }
+    }
+    decoder.set_trace_commands(options & TRACES != 0)
+    let host = Host {
+        options
+        mem1
+        mem2
+        log: Vec.new()
+        writes: 0
+        runs: Vec.new()
+        mirror: gx.RegisterMirror.new(decoder.state())
+        copy: decoder.state().to_owned()
+        deltas: gx.DeltaStatistics {}
+    }
+    let at: u64 = 0
+    for i in 0..cuts.len() {
+        let piece = stream[at..at + cuts[i].to_u64()]
+        // Both ways to take the middle of a command.
+        if i % 2 == 1 && decoder.only_gathers(piece.len()) { decoder.gather(piece) } else { provide { gx.AtOnce } { decoder.feed(piece, mut host) } }
+        at += piece.len()
+    }
+    assert decoder.snapshot() == decoder
+    let lists = decoder.list_statistics()
+    let gathers = decoder.gather_statistics()
+    for number in [decoder.pending(), decoder.position(), lists.found, lists.promoted, lists.inserted, gathers.planned_draws, gathers.planned_vertices, host.deltas.deltas, host.deltas.words] {
+        host.log.push(number)
+    }
+    let _ = std.slice.copy_from<u64>(mut log[..host.log.len()], host.log.view_of())
+    let text = std.json.encode(decoder)
+    let _ = std.slice.copy_bytes(mut saved_out[..text.len()], std.bytes.of_str(text).view_of())
+    host.log.len() << 32 | text.len()
+}
+
+/// Decodes `count` vertices of `bytes` and writes 32 words for each. False if that is rejected.
+@export("alchemii_gx_decode_fifo")
+pub fn decode_fifo(registers: [u32], format: u8, count: u64, bytes: [u8], mut out: [u32]) -> bool {
+    let .Some(state) = gx.State.from_register_words(registers) else { return false }
+    let vertices: Vec<gx.Vertex> = Vec.new()
+    let cache = gx.DirectLayoutCache.new()
+    // The second time the layout comes from the cache.
+    for _ in 0..2 {
+        if !cache.decode_fifo(state, format, count, bytes, mut vertices) { return false }
+    }
+    for i in 0..vertices.len() { flatten(vertices[i], mut out[i * 32..(i + 1) * 32]) }
+    true
+}
+
+/// Lends memory and draws nothing.
+@derive(Copy)
+struct Idle { mem1: [u8], mem2: [u8], borrows: bool, seen: u64 }
+
+impl gx.Memory for Idle {
+    fn read(mut i: Idle, address: u32, mut out: [u8]) -> bool {
+        let at = address.to_u64()
+        if at + out.len() > i.mem1.len() { return false }
+        out.copy_from(i.mem1[at..at + out.len()])
+        true
+    }
+
+    fn read_changed(mut i: Idle, address: u32, mut out: [u8], cached: [u8]) -> Option<bool> {
+        let at = address.to_u64()
+        if at + out.len() > i.mem1.len() { return .None }
+        let bytes = i.mem1[at..at + out.len()]
+        if std.slice.eq<u8>(bytes, cached) { return .Some(false) }
+        out.copy_from(bytes)
+        .Some(true)
+    }
+
+    fn vertex_memory(mut i: Idle, arrays: gx.VertexArrays, mut memo: gx.IndexMemo) -> Option<gx.VertexMemory> {
+        .Some(gx.VertexMemory { mem1: i.mem1, mem2: i.mem2 })
+    }
+}
+
+impl gx.Sink for Idle {
+    fn draw(mut i: Idle, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex]) { i.seen += vertices.len() }
+    fn borrows_direct_vertices(i: Idle) -> bool { i.borrows }
+    fn draw_direct(mut i: Idle, state: gx.State, primitive: gx.Primitive, format: u8, count: u64, bytes: [u8]) { i.seen += bytes.len() }
+    fn draw_direct_run(mut i: Idle, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8]) { i.seen += bytes.len() }
+    fn bp_write(mut i: Idle, state: gx.State, register: u8, value: u32) { i.seen += 1 }
+    fn display_list(mut i: Idle, address: u32, length: u32) {}
+    fn problem(mut i: Idle, problem: gx.Problem) { i.seen += 1 << 32 }
+}
+
+/// Feeds `stream` `rounds` times.
+@export("alchemii_gx_time_feed")
+pub fn time_feed(borrows: bool, stream: [u8], mut mem1: [u8], mut mem2: [u8], rounds: u64) -> u64 {
+    let decoder = gx.Decoder.new()
+    let host = Idle { mem1, mem2, borrows, seen: 0 }
+    provide { gx.AtOnce } { for _ in 0..rounds { decoder.feed(stream, mut host) } }
+    host.seen
+}
+
+/// Decodes the same vertices `rounds` times.
+@export("alchemii_gx_time_decode")
+pub fn time_decode(registers: [u32], format: u8, count: u64, bytes: [u8], rounds: u64) -> u64 {
+    let .Some(state) = gx.State.from_register_words(registers) else { return 0 }
+    let vertices: Vec<gx.Vertex> = Vec.new()
+    let cache = gx.DirectLayoutCache.new()
+    let seen: u64 = 0
+    for _ in 0..rounds {
+        if cache.decode_fifo(state, format, count, bytes, mut vertices) { seen += vertices[count / 2].position[0].to_bits().to_u64() }
+    }
+    seen
+}
+
+/// Keeps a copy of the state for each of `rounds` changes to a few registers, 64 at a time.
+@export("alchemii_gx_time_states")
+pub fn time_states(rounds: u64) -> u64 {
+    let state = gx.State.new()
+    let kept: Vec<gx.State> = Vec.new()
+    for round in 0..rounds {
+        assert state.apply_register_delta([(1u16, round.to_u32()), (300u16, round.to_u32()), (1000u16, round.to_u32())])
+        if kept.len() == 64 { kept.clear() }
+        kept.push(state.clone())
+    }
+    kept[0].register_words()[1].to_u64()
+}

@@ -1,0 +1,284 @@
+/// The registers and transfers of the DSP on the real device, as its program sees them.
+namespace hw_dsp
+
+const DSCR: u16 = 0xffc9
+const DSBL: u16 = 0xffcb
+const DSPA: u16 = 0xffcd
+const DSMAH: u16 = 0xffce
+const DSMAL: u16 = 0xffcf
+const AMDM: u16 = 0xffef
+const DIRQ: u16 = 0xfffb
+const DMBH: u16 = 0xfffc
+const DMBL: u16 = 0xfffd
+const CMBH: u16 = 0xfffe
+const CMBL: u16 = 0xffff
+
+/// Holds the device while its processor runs. The processor itself is held apart.
+priv struct DeviceBus<M> {
+    units: Vec<Unit>
+    cx: Context<M>
+    raised: u8
+    /// Counts what the program did to anything but its own registers and memory.
+    side_effects: u64
+}
+
+/// Auxiliary RAM as the accelerator reads it, with at most one watch on it.
+priv struct DeviceSamples {
+    bytes: [u8]
+    watch: [SampleWatch]
+}
+
+impl accelerator.Memory for DeviceSamples {
+    @inline
+    fn read_byte(memory: DeviceSamples, address: u32) -> u8 {
+        if memory.watch.len() != 0 { memory.watch[0].note_read(address.to_u64()) }
+        if address.to_u64() < memory.bytes.len() { memory.bytes[address.to_u64()] } else { 0 }
+    }
+
+    fn write_byte(mut memory: DeviceSamples, address: u32, value: u8) {}
+}
+
+/// Keeps the two bytes that a write through the accelerator stores.
+priv struct RawWrite {
+    address: u32 = 0
+    bytes: [u8; 2] = [0; 2]
+    count: u64 = 0
+}
+
+impl accelerator.Memory for RawWrite {
+    fn read_byte(memory: RawWrite, address: u32) -> u8 { 0 }
+
+    fn write_byte(mut memory: RawWrite, address: u32, value: u8) {
+        if memory.count == 0 { memory.address = address }
+        memory.bytes[memory.count] = value
+        memory.count += 1
+    }
+}
+
+impl<M: Machine> dsp.Bus for DeviceBus<M> {
+    fn read_register(mut bus: DeviceBus<M>, address: u16) -> u16 {
+        if accelerator.Accelerator.owns(address) { return bus.read_accelerator(address) }
+        match address {
+            DSCR => bus.units[0].registers.dma_control
+            DSPA => bus.units[0].registers.dsp_address
+            DSMAH => bus.units[0].registers.main_high
+            DSMAL => bus.units[0].registers.main_low
+            DIRQ | DSBL => 0
+            DMBH => bus.units[0].dsp_mail_high()
+            DMBL => bus.units[0].dsp_mail_low()
+            CMBH => {
+                if bus.units[0].arriving_at_poll is .Some(voices) { bus.units[0].report_arrival(voices, bus.cx.time) }
+                bus.units[0].cpu_mail_high()
+            }
+            CMBL => {
+                let .Some(mail) = bus.units[0].to_dsp else { return bus.units[0].to_low }
+                bus.side_effects += 1
+                bus.units[0].to_dsp = .None
+                bus.units[0].invalidate_horizon()
+                bus.units[0].execution.cpu_mail_taken += 1
+                mail.to_u16()
+            }
+            _ => bus.units[0].registers.stored_value(address)
+        }
+    }
+
+    fn write_register(mut bus: DeviceBus<M>, address: u16, value: u16) {
+        bus.side_effects += 1
+        if accelerator.Accelerator.owns(address) {
+            bus.write_accelerator(address, value)
+            return
+        }
+        match address {
+            DSCR => { bus.units[0].registers.dma_control = value & ~4 }
+            DSPA => { bus.units[0].registers.dsp_address = value }
+            DSMAH => { bus.units[0].registers.main_high = value }
+            DSMAL => { bus.units[0].registers.main_low = value }
+            DMBH => { bus.units[0].registers.out_high = value & ~PENDING }
+            DMBL => {
+                let mail = bus.units[0].registers.out_high.to_u32() << 16 | value.to_u32()
+                bus.units[0].send_mail(mail)
+            }
+            DIRQ => { if value & 1 != 0 { bus.units[0].signal_cpu() } }
+            CMBH | CMBL => {}
+            _ => bus.units[0].registers.stored.put(address.to_u64(), value)
+        }
+    }
+
+    fn take_interrupts(mut bus: DeviceBus<M>) -> u8 {
+        let raised = bus.raised
+        bus.raised = 0
+        raised
+    }
+
+    fn dma(mut bus: DeviceBus<M>, length: u16, mut instructions: [u16], mut data: [u16]) {
+        bus.side_effects += 1
+        let control = bus.units[0].registers.dma_control
+        if control & 3 == 2 { bus.units[0].dry.budget = HORIZON_STEPS }
+        let main = bus.units[0].registers.main_high.to_u32() << 16 | bus.units[0].registers.main_low.to_u32()
+        let local = bus.units[0].registers.dsp_address
+        let to_main = control & 1 != 0
+        if Machine.defers_copies(bus.cx.machine) && !to_main && bus.cx.waits_for_words(main, length) {
+            bus.units[0].held_dma = .Some(length)
+            return
+        }
+        if control & 2 != 0 {
+            let _ = bus.units[0].transfer_words(mut bus.cx, main, local, length, mut instructions, to_main)
+        } else {
+            let _ = bus.units[0].transfer_words(mut bus.cx, main, local, length, mut data, to_main)
+        }
+    }
+
+    fn dma_changes_instruction_memory(bus: DeviceBus<M>) -> bool { bus.units[0].registers.dma_control & 3 == 2 }
+}
+
+fn DeviceBus.read_accelerator<M: Machine>(mut bus: DeviceBus<M>, address: u16) -> u16 {
+    bus.side_effects += 1
+    let start = bus.units[0].registers.accelerator
+    let state = start
+    let result: (u16, Option<accelerator.Overflow>) = (0, .None)
+    if bus.cx.memory.mem2.is_empty() {
+        let memory = DeviceSamples { bytes: bus.units[0].aux, watch: bus.units[0].sample_watch }
+        result = state.read(address, memory)
+    } else {
+        loop {
+            state = start
+            let memory: MainSamples<M> = MainSamples {
+                cx: bus.cx,
+                any_pending: Machine.any_frame_copy_pending(bus.cx.machine),
+                blocked: std.sync.Atomic.new(0u64),
+            }
+            result = state.read(address, memory)
+            let blocked = memory.blocked.load(.Relaxed)
+            if blocked == 0 { break }
+            bus.cx.prepare_read((blocked - 1).to_u32(), 1)
+        }
+    }
+    bus.units[0].registers.accelerator = state
+    if result.1 is .Some(overflow) { bus.raised |= 1u8 << overflow.level() }
+    result.0
+}
+
+fn DeviceBus.write_accelerator<M: Machine>(mut bus: DeviceBus<M>, address: u16, value: u16) {
+    let write = RawWrite {}
+    let overflow = bus.units[0].registers.accelerator.write(address, value, mut write)
+    if overflow is .Some(kind) { bus.raised |= 1u8 << kind.level() }
+    let on_wii = !bus.cx.memory.mem2.is_empty()
+    for i in 0..write.count {
+        let at = write.address + i.to_u32()
+        if on_wii {
+            let _ = bus.cx.write(at, [write.bytes[i]])
+        } else if at.to_u64() < bus.units[0].aux.len() {
+            bus.units[0].aux[at.to_u64()] = write.bytes[i]
+            bus.cx.memory.changes.mark(.Aux, at.to_u64(), 1)
+        }
+    }
+}
+
+/// The interpreter is back at the mailbox after a list that ran natively but outside the measured
+/// timing. Says why it does not go on natively.
+fn Unit.report_arrival(mut u: Unit, voices: u64, time: u64) {
+    u.arriving_at_poll = .None
+    let reason: Fallback = if voices > 0 {
+        .DelayDuringList
+    } else if u.uncovered_access {
+        .DspInterface
+    } else {
+        .UncoveredTiming
+    }
+    u.hand_off(reason, time, voices)
+}
+
+/// A transfer between main memory and `words`, the DSP's instruction or data memory. Returns the
+/// bytes transferred.
+fn Unit.transfer_words<M: Machine>(
+    mut u: Unit,
+    mut cx: Context<M>,
+    main: u32,
+    local: u16,
+    length: u16,
+    mut words: [u16],
+    to_main: bool,
+) -> u64 {
+    let address = main & cx.address_mask()
+    if u.replaying { return u.journal.replay(address, local, length, mut words, to_main) }
+    let start = local.to_u64()
+    let wanted = round_up(length.to_u64(), 4)
+    let size = std.num.min(std.num.min(wanted, words.len().saturating_sub(start) * 2), cx.room(address) & ~1)
+    if size != wanted {
+        u.execution.unmapped_dma += 1
+        if u.execution.unmapped_dma == 1 {
+            Machine.log_line(mut cx.machine,
+                "DSP DMA crossed memory at main ${hex(address, 8)}, DSP ${hex(local.to_u32(), 4)}, length $wanted")
+        }
+    }
+    if size == 0 { return 0 }
+    if to_main {
+        if cx.prepare_write(address, size) {
+            let target = cx.memory.range_mut(address, size)
+            store_words(words[start..start + size / 2], mut target)
+        }
+        return size
+    }
+    cx.prepare_read(address, size)
+    let source = cx.bytes(address, size)
+    for i in 0..size / 2 { words[start + i] = std.bytes.load_u16_be(source, i * 2) }
+    if !u.history.is_empty() { u.history[0].note_sample(address, start, source, false) }
+    if (u.native_allowed || u.seeks_native) && start == 0xc00 {
+        if List.decode(words[start..start + size / 2], u.play_audio) is .Some(list) {
+            u.begin_list(list.clone())
+        } else {
+            u.hand_off(.CommandLayout, cx.time, 0)
+        }
+    }
+    size
+}
+
+fn Unit.begin_list(mut u: Unit, move list: List) {
+    if u.delay_scratch is .Some(scratch) { list.scratch = scratch.clone() }
+    u.native_list.clear()
+    u.native_list.push(move list)
+    u.lists_native += 1
+}
+
+/// Whether a transfer from main memory has to wait for the renderer.
+fn Context.waits_for_words<M: Machine>(mut cx: Context<M>, main: u32, length: u16) -> bool {
+    let address = main & cx.address_mask()
+    cx.must_wait(address, std.num.min(round_up(length.to_u64(), 4), cx.room(address) & ~1))
+}
+
+/// Whether the program is about to have another one loaded that waits for the renderer.
+fn Unit.switch_waits<M: Machine>(u: Unit, core: dsp.Core, mut cx: Context<M>, cycle: u64) -> bool {
+    if core.pc() < 0x8000 || core.pc() > 0x8fff { return false }
+    let .Some(address) = core.instruction_address() else { return false }
+    if !(dsp.RomRoutine.at(address) is .Some(.SwitchProgram)) { return false }
+    cx.time = cycle
+    let request = core.program_switch()
+    cx.waits_for_words(request.instruction_source, request.instruction_bytes) || cx.waits_for_words(request.data_source, request.data_bytes)
+}
+
+/// Loads the program that the running one asks for, and starts it.
+fn Unit.load_switched_program<M: Machine>(mut u: Unit, mut core: dsp.Core, request: dsp.ProgramSwitch, mut cx: Context<M>) {
+    let instructions = core.instruction_memory_mut()
+    let code = u.transfer_words(mut cx, request.instruction_source, request.instruction_destination,
+        request.instruction_bytes, mut instructions, false)
+    let words = core.data_memory_mut()
+    let data = u.transfer_words(mut cx, request.data_source, request.data_destination, request.data_bytes, mut words, false)
+    let hash = std.crypto.sha256(cx.bytes(request.instruction_source & cx.address_mask(), code))
+    let upload = Upload {
+        length: request.instruction_bytes.to_u32(),
+        sha256: std.enc.hex_str(hash),
+        destination: request.instruction_destination.to_u32(),
+        start: request.start.to_u32(),
+        switch: .Some(SwitchUpload {
+            cycle: cx.time,
+            instruction_bytes_copied: code,
+            data_length: request.data_bytes,
+            data_destination: request.data_destination,
+            data_bytes_copied: data,
+        }),
+        audio_hle: .None,
+    }
+    u.record_upload(move upload, request.instruction_source, (request.data_source, data), mut cx)
+    u.dry.budget = HORIZON_STEPS
+    core.resume_switched_program(request.start)
+}

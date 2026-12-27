@@ -1,0 +1,429 @@
+/// The video interface: where the beam is, its interrupts, and the field to show.
+namespace hw_graphics
+
+priv const IRQ_STATUS: u32 = 0x8000_0000
+priv const IRQ_ENABLE: u32 = 0x1000_0000
+priv const NON_INTERLACED: u32 = 4
+
+@derive(Eq)
+pub struct Video {
+    priv regs: [u32; 32] = [0; 32]
+    /// The beam was at `phase` at this time.
+    priv anchor: u64 = 0
+    /// Processor cycles since the field began, times the sample clock: a half-line need not be a
+    /// whole number of cycles.
+    priv phase: u64 = 0
+    priv at_start: bool = false
+    priv presented: bool = false
+    /// The comparators that wait for the next frame, and those that fired, one bit each.
+    priv compares: u8 = 0
+    priv fired: u8 = 0
+    priv field: u64 = 0
+    priv even: bool = false
+    priv frozen: Option<FrozenBeam> = .None
+    priv non_interlaced_written: bool = false
+}
+
+/// The beam as it was when the interface was switched off.
+@derive(Copy, Eq)
+struct FrozenBeam {
+    phase: u64 = 0
+    even: bool = false
+    at_start: bool = false
+    presented: bool = false
+    compares: u8 = 0
+    fired: u8 = 0
+}
+
+/// Lengths in samples (`half`, of half a line) and half-lines (the others).
+@derive(Copy)
+priv struct Timing { sync: u64, active: u64, before: [u64; 2], after: [u64; 2], half: u64, rate: u64 }
+
+@inline
+priv fn side(even: bool) -> u64 { if even { 1 } else { 0 } }
+
+@inline
+priv fn Timing.active_end(t: Timing, even: bool) -> u64 { (t.sync + t.before[side(even)] + t.active) * t.half }
+
+@inline
+priv fn Timing.field_samples(t: Timing, even: bool) -> u64 { t.active_end(even) + t.after[side(even)] * t.half }
+
+/// The samples of the frame before this field.
+@inline
+priv fn Timing.field_start(t: Timing, even: bool) -> u64 { if even { t.field_samples(false) } else { 0 } }
+
+@inline
+priv fn Timing.is_usable(t: Timing) -> bool { t.field_samples(false) != 0 && t.field_samples(true) != 0 }
+
+/// The sample of this field at which a comparator matches.
+priv fn Timing.compare(t: Timing, even: bool, register: u32) -> Option<u64> {
+    let (h, v) = ((register & 0x7ff).to_u64(), ((register >> 16) & 0x7ff).to_u64())
+    if h == 0 || h > t.half * 2 || v == 0 { return .None }
+    let sample = (v - 1) * t.half * 2 + h - 1
+    let start = t.field_start(even)
+    if sample >= start && sample - start < t.field_samples(even) { .Some(sample - start) } else { .None }
+}
+
+/// What a field asks of the rest of the machine.
+@derive(Copy, Eq, Show)
+pub struct FieldEvents {
+    /// The serial interface starts its polls for this field.
+    pub started: Option<FieldStart> = .None
+    /// The serial interface drops its polls, as no field runs.
+    pub cancel_polls: bool = false
+    /// The sink has a field to show: return to the host soon.
+    pub yield_now: bool = false
+    /// Whether the window should be wide, when a field was judged.
+    pub wide: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldStart {
+    pub time: u64
+    pub cycles: u64
+    /// Samples in a line, and in a second.
+    pub line: u64
+    pub rate: u32
+    /// How far the beam is into the field, in cycles times the sample clock.
+    pub phase: u64
+}
+
+pub fn Video.new() -> Video { Video {} }
+
+pub fn Video.is_valid(v: Video, time: u64) -> bool { v.anchor <= time }
+
+pub fn Video.is_polling(v: Video) -> bool { v.is_enabled() && v.timing().is_usable() }
+
+/// The number of fields so far.
+pub fn Video.fields(v: Video) -> u64 { v.field }
+
+/// Whether the title ever chose a non-interlaced picture.
+pub fn Video.chose_non_interlaced(v: Video) -> bool { v.non_interlaced_written }
+
+priv fn Video.is_enabled(v: Video) -> bool { v.regs[0] & 1 != 0 }
+
+@inline
+priv fn Video.timing(v: Video) -> Timing {
+    let (odd, even) = (v.regs[3], v.regs[4])
+    Timing {
+        sync: ((v.regs[0] >> 16) & 15).to_u64() * 3
+        active: ((v.regs[0] >> 20) & 1023).to_u64() * 2
+        before: [(odd & 1023).to_u64(), (even & 1023).to_u64()]
+        after: [((odd >> 16) & 1023).to_u64(), ((even >> 16) & 1023).to_u64()]
+        half: (v.regs[1] & 511).to_u64()
+        rate: if v.regs[27] & 0x0001_0000 != 0 { 27_000_000 } else { 13_500_000 }
+    }
+}
+
+@inline
+priv fn Video.phase_at(v: Video, time: u64, timing: Timing) -> u64 { v.phase.saturating_add((time - v.anchor).saturating_mul(timing.rate)) }
+
+pub fn Video.interrupt(v: Video) -> bool {
+    for i in 12..16u64 {
+        if v.regs[i] & (IRQ_STATUS | IRQ_ENABLE) == IRQ_STATUS | IRQ_ENABLE { return true }
+    }
+    false
+}
+
+/// When the beam next does something, or `u64.MAX`.
+pub fn Video.deadline(v: Video, hz: u32) -> u64 {
+    let timing = v.timing()
+    if !timing.is_usable() { return u64.MAX }
+    if v.at_start { return v.anchor }
+    let sample = timing.field_samples(v.even)
+    if !v.presented { sample = std.num.min(sample, timing.active_end(v.even)) }
+    if v.is_enabled() {
+        for i in 0..4u64 {
+            if ((v.compares | v.fired) >> i.to_u8()) & 1 == 0 && timing.compare(v.even, v.regs[12 + i]) is .Some(compare) {
+                sample = std.num.min(sample, compare)
+            }
+        }
+    }
+    v.anchor.saturating_add(div_ceil((sample * hz.to_u64()).saturating_sub(v.phase), timing.rate))
+}
+
+/// Does what is due at `guest.time`.
+pub fn Video.service<S: render.Sink>(mut v: Video, hz: u32, mut graphics: Graphics<S>, mut guest: hw_dsp.Memory) -> FieldEvents needs { gx.Answers } {
+    let events = FieldEvents {}
+    let timing = v.timing()
+    if v.deadline(hz) != guest.time || !timing.is_usable() { return events }
+    let hz = hz.to_u64()
+    let samples = timing.field_samples(v.even)
+    let cycles = div_ceil(samples * hz, timing.rate)
+    v.phase = v.phase_at(guest.time, timing)
+    v.anchor = guest.time
+    let enabled = v.is_enabled()
+    if v.at_start && enabled {
+        events.started = .Some(FieldStart { time: guest.time, cycles, line: timing.half * 2, rate: timing.rate.to_u32(), phase: v.phase })
+    }
+    v.at_start = false
+    events.cancel_polls = !enabled
+    if enabled {
+        for i in 0..4u64 {
+            let bit = 1u8 << i.to_u8()
+            if (v.compares | v.fired) & bit == 0 && timing.compare(v.even, v.regs[12 + i]) is .Some(compare) && compare * hz <= v.phase {
+                v.regs[12 + i] |= IRQ_STATUS
+                v.fired |= bit
+            }
+        }
+    }
+    if !v.presented && timing.active_end(v.even) * hz <= v.phase {
+        v.presented = true
+        events.wide = graphics.present_field(v.scan(cycles), mut guest)
+        events.yield_now = graphics.unit.output.external()
+    }
+    if samples * hz <= v.phase {
+        v.phase -= samples * hz
+        v.field += 1
+        v.even = !v.even
+        if !v.even { v.fired = 0 }
+        v.presented = false
+        v.compares = 0
+        v.at_start = true
+    }
+    events
+}
+
+/// The field that the registers select.
+@derive(Copy)
+struct Scan {
+    number: u64
+    cycles: u64
+    even: bool
+    interlaced: bool
+    /// None when there is nothing to show. The address is not masked yet.
+    place: Option<FieldPlace>
+    stride: u64
+}
+
+priv fn Video.scan(v: Video, cycles: u64) -> Scan {
+    let picture = v.regs[18] >> 16
+    let width = ((picture >> 8) & 127).to_u64() * 16
+    let height = ((v.regs[0] >> 20) & 1023).to_u64()
+    let stride = (picture & 255).to_u64() * 32
+    let interlaced = v.regs[0] & NON_INTERLACED == 0
+    let buffer = v.regs[if v.even && interlaced { 9 } else { 7 }] & 0x00ff_ffff
+    let address = if v.regs[7] & 0x1000_0000 != 0 { buffer << 5 } else { buffer }
+    let shown = v.is_enabled() && width != 0 && height != 0
+    Scan {
+        number: v.field, cycles, even: v.even, interlaced, stride
+        place: if shown { .Some(FieldPlace { address, width, height, stride }) } else { .None }
+    }
+}
+
+/// Shows a field: to the sink, and as a frame for the host in the software modes. Returns whether
+/// the window should be wide, if that was judged.
+fn Graphics.present_field<S: render.Sink>(mut g: Graphics<S>, scan: Scan, mut guest: hw_dsp.Memory) -> Option<bool> needs { gx.Answers } {
+    let defer = g.unit.output.external()
+    g.unit.output.end_field(mut guest.marks)
+    let field: Option<FieldPlace> = .None
+    if scan.place is .Some(place) {
+        let masked = FieldPlace { address: place.address & guest.address_mask(), ..place }
+        if masked.address != 0 && guest.spans(masked.address, masked.bytes()) { field = .Some(masked) }
+    }
+    // The sink shows its own copy of a field that it kept, and RAM does not have the pixels.
+    let kept = false
+    let bands: Vec<render.Band> = []
+    if field is .Some(place) {
+        let copied = g.unit.output.active() && g.unit.output.copy_range_overlaps(place.address, place.bytes())
+        kept = copied && g.unit.output.keeps_field(place)
+        if !kept && defer {
+            bands = g.unit.output.field_bands(place)
+            kept = copied && g.unit.output.keeps_bands(bands)
+        }
+        if copied && !kept { g.unit.output.finish_field(place, mut guest) }
+    }
+    let frame = render.Frame {
+        number: scan.number, time: guest.time, field_cycles: scan.cycles, width: 640, height: 480
+        even: scan.even, interlaced: scan.interlaced, rgb: []
+    }
+    let range: Option<render.Range> = .None
+    let yuyv: Option<Vec<u8>> = .None
+    let wide: Option<bool> = .None
+    if field is .Some(place) {
+        frame.width = place.width
+        frame.height = place.height
+        let pixels = guest.bytes(place.address, place.bytes())
+        if defer {
+            if !kept { yuyv = .Some(gx.copy_of(pixels)) }
+        } else { frame.rgb = render.decode_yuyv(pixels, place.width, place.height, place.stride) ?? [] }
+        if g.unit.output.active() { range = .Some(g.unit.output.generations.watch_range(mut guest.marks, place.address, place.bytes())) }
+    } else { frame.rgb = std.Vec.filled(640 * 480 * 3, 0u8) }
+    if g.unit.output.active() && g.unit.output.detects_aspect {
+        let evidence = g.unit.output.aspect.judge_field(g.unit.output.generations, field, guest.widescreen)
+        wide = .Some(evidence.aspect == .Anamorphic)
+        render.Sink.window_field(mut g.unit.output.sink, evidence)
+    }
+    if g.unit.output.active() && g.unit.output.captures {
+        g.unit.output.publish_live_copies()
+        if !defer { g.unit.frames.push(frame.clone()) }
+        let present = render.Present { frame: move frame, range, stride: scan.stride.to_u32(), yuyv: move yuyv, bands: move bands }
+        render.Sink.submit(mut g.unit.output.sink, .Present(move present), g.unit.output.textures.packets)
+    } else if !defer { g.unit.frames.push(move frame) }
+    wide
+}
+
+/// Finishes the copies that a field needs, but not those in the gaps between its lines.
+priv fn Output.finish_field<S: render.Sink>(mut out: Output<S>, field: FieldPlace, mut guest: hw_dsp.Memory) needs { gx.Answers } {
+    let tight = field.stride <= field.width * 2
+    let (rows, bytes): (u64, u64) = if tight { (1, field.bytes()) } else { (field.height, field.width * 2) }
+    for row in 0..rows {
+        let address = field.address + (row * field.stride).to_u32()
+        if out.copy_pending(guest.marks, address, bytes) { let _ = out.await_copies(.Some((address, bytes)), mut guest) }
+    }
+}
+
+/// The first cycle at which any of these bytes can change without a device event. None if reading
+/// them means more than that.
+pub fn Video.poll_deadline(v: Video, offset: u32, width: u8, time: u64, hz: u32) -> Option<u64> {
+    let timing = v.timing()
+    let hz = hz.to_u64()
+    let deadline = u64.MAX
+    for byte in offset..offset + width.to_u32() {
+        let steady = byte <= 0x2b || (byte >= 0x30 && byte <= 0x67) || (byte >= 0x6c && byte <= 0x6f) || (byte >= 0x72 && byte <= 0x75)
+        if steady { continue }
+        if byte < 0x2c || byte > 0x2f { return .None }
+        if v.frozen.is_some() || !timing.is_usable() { continue }
+        if hz == 0 || time < v.anchor { return .None }
+        let phase = v.phase_at(time, timing)
+        let start = timing.field_start(v.even)
+        let line = timing.half * 2
+        let sample = start + phase / hz
+        let (y, x) = (sample / line + 1, sample % line + 1)
+        let next = match byte {
+            // The upper byte of the line counts lines in units of 256.
+            0x2c => (y | 255) * line
+            0x2d => y * line
+            0x2e => {
+                if line < 256 { continue }
+                (y - 1) * line + std.num.min(x | 255, line)
+            }
+            _ => sample + 1
+        }
+        let target = (next - start).saturating_mul(hz)
+        if target == u64.MAX || target < phase { return .None }
+        deadline = std.num.min(deadline, time.saturating_add(div_ceil(target - phase, timing.rate)))
+    }
+    .Some(deadline)
+}
+
+/// `cable` is what the connected cable reports. None where there is no register.
+pub fn Video.read(v: Video, offset: u32, width: u8, time: u64, hz: u32, cable: u16) -> Option<u32> {
+    let last = offset % 4 + width.to_u32()
+    if last <= 4 && width != 0 && offset < 128 {
+        // Within one register, which is then read once and not for each byte.
+        let word = v.read_register((offset / 4).to_u64(), time, hz, cable) >> (32 - last * 8)
+        return .Some(if width >= 4 { word } else { word & ((1 << (width.to_u32() * 8)) - 1) })
+    }
+    let value: u32 = 0
+    let found = false
+    for byte in offset..offset + width.to_u32() {
+        let index = (byte / 4).to_u64()
+        let word = if index < 32 {
+            found = true
+            v.read_register(index, time, hz, cable)
+        } else { 0 }
+        value = value << 8 | (word >> (24 - byte % 4 * 8)) & 255
+    }
+    if found { .Some(value) } else { .None }
+}
+
+priv fn Video.read_register(v: Video, index: u64, time: u64, hz: u32, cable: u16) -> u32 {
+    match index {
+        11 => {
+            let timing = v.timing()
+            if timing.half == 0 { return 1 << 16 | 1 }
+            let (phase, even) = if v.frozen is .Some(beam) { (beam.phase, beam.even) } else {
+                (if timing.is_usable() { v.phase_at(time, timing) } else { 0 }, v.even)
+            }
+            let line = timing.half * 2
+            let sample = timing.field_start(even) + phase / hz.to_u64()
+            (sample / line + 1).to_u32() << 16 | (sample % line + 1).to_u32()
+        }
+        27 => v.regs[27] & 0xffff_0000 | cable.to_u32()
+        _ => v.regs[index]
+    }
+}
+
+/// The bits of a register that a write changes.
+priv fn writable_bits(index: u64) -> u32 {
+    match index {
+        0 => 0x3fff_03fd
+        1 => 0x7f7f_01ff
+        2 => 0x07ff_ffff
+        3 | 4 => 0x03ff_03ff
+        7 => 0x1fff_ffff
+        9 => 0x10ff_ffff
+        11 => 0
+        12 | 13 | 14 | 15 => 0x17ff_07ff
+        18 => 0x7fff_ffff
+        27 => 0x0001_ffff
+        _ => 0xffff_ffff
+    }
+}
+
+/// Returns false where there is no register.
+pub fn Video.write(mut v: Video, offset: u32, width: u8, value: u32, time: u64, hz: u32) -> bool {
+    let old = v.timing()
+    let was_enabled = v.is_enabled()
+    let reset = false
+    let handled = false
+    let end = offset + width.to_u32()
+    let start = offset
+    while start < end {
+        // The bytes that go to one register.
+        let stop = std.num.min(end, (start / 4 + 1) * 4)
+        let shift = 32 - (start % 4 + stop - start) * 8
+        let mask = (u32.MAX >> (32 - (stop - start) * 8)) << shift
+        let bits = (value >> ((end - stop) * 8)) << shift & mask
+        let index = (start / 4).to_u64()
+        start = stop
+        if index < 32 {
+            handled = true
+            if index == 0 {
+                reset = bits & 2 != 0
+                v.non_interlaced_written = v.non_interlaced_written || bits & NON_INTERLACED != 0
+            }
+            // Writing a comparator's status as 0 acknowledges it.
+            if index >= 12 && index <= 15 { v.regs[index] &= bits | ~mask | ~IRQ_STATUS }
+            let changed = mask & writable_bits(index)
+            v.regs[index] = v.regs[index] & ~changed | bits & changed
+        }
+    }
+    let timing = v.timing()
+    if offset <= 0x13 || offset == 0x6c || offset == 0x6d { v.retime(old, timing, was_enabled, reset, time, hz) }
+    // A comparator set to a position already passed waits for the next frame.
+    if offset >= 0x30 && offset < 0x40 {
+        let index = ((offset - 0x30) / 4).to_u64()
+        let bit = 1u8 << index.to_u8()
+        let passed = if timing.compare(v.even, v.regs[12 + index]) is .Some(sample) { sample * hz.to_u64() < v.phase_at(time, timing) } else { false }
+        if passed { v.compares |= bit } else { v.compares &= ~bit }
+    }
+    handled
+}
+
+/// The timing registers may have changed.
+priv fn Video.retime(mut v: Video, old: Timing, timing: Timing, was_enabled: bool, reset: bool, time: u64, hz: u32) {
+    if old.is_usable() { v.phase = v.phase_at(time, old) }
+    v.anchor = time
+    let enabled = v.is_enabled()
+    if was_enabled && !enabled {
+        v.frozen = .Some(FrozenBeam { phase: v.phase, even: v.even, at_start: v.at_start, presented: v.presented, compares: v.compares, fired: v.fired })
+    } else if !was_enabled && enabled {
+        if v.frozen is .Some(beam) { v.set_beam(beam) }
+        v.frozen = .None
+    }
+    if reset || !old.is_usable() || v.phase >= timing.field_samples(v.even) * hz.to_u64() {
+        v.set_beam(FrozenBeam { at_start: true })
+        v.frozen = if enabled { .None } else { .Some(FrozenBeam { at_start: true }) }
+    }
+}
+
+priv fn Video.set_beam(mut v: Video, beam: FrozenBeam) {
+    v.phase = beam.phase
+    v.even = beam.even
+    v.at_start = beam.at_start
+    v.presented = beam.presented
+    v.compares = beam.compares
+    v.fired = beam.fired
+}

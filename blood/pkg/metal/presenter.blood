@@ -1,0 +1,378 @@
+/// The presenter: a serial Dispatch queue that acquires the drawable (or an exported surface, or
+/// replay's offscreen target), draws the picture with the present pipeline, then presents the
+/// drawable or reads the target back. The graphics thread never presents.
+///
+/// `submit` enqueues the presentation's command buffer on the graphics thread, which reserves its
+/// place on the command queue: a later list that reuses the picture's texture as a render target
+/// still runs after the draw that reads it. A blocked `nextDrawable` would hold up every later
+/// buffer, so a window's owner takes the drawable first, with `Layer.next_drawable` on a thread of
+/// its own, and gives it to `Metal.keep_drawable`. Without that, the presenter waits for it here.
+namespace metal
+
+/// A `CAMetalLayer` attached to a window's view, configured for the device and BGRA8.
+@repr(C)
+@derive(Copy)
+pub struct Layer { pub object: Obj, selectors: Selectors }
+
+/// A layer attached to no view.
+pub fn Layer.detached(device: Device) -> Layer needs { Sys } {
+    let object = Sys.new(Sys.layer_class())
+    Sys.set_device(object, device.object)
+    Sys.set_pixel_format(object, BGRA8)
+    Layer { object, selectors: device.selectors }
+}
+
+/// Makes the live `NSView` at `view` layer-backed by a new Metal layer. For the main thread.
+pub fn Layer.of_view(device: Device, view: Obj) -> Layer needs { Sys } {
+    let layer = Layer.detached(device)
+    Sys.set_wants_layer(view, true)
+    Sys.set_layer(view, layer.object)
+    layer
+}
+
+/// The window owner keeps the drawable size equal to the view's pixel size.
+pub fn Layer.resize(layer: Layer, width: u32, height: u32) needs { Sys } {
+    Sys.set_drawable_size(layer.object, layer.selectors.drawable_size, width.to_f64(), height.to_f64())
+}
+
+/// The view's backing scale, so the layer's contents map to whole Retina pixels.
+pub fn Layer.set_contents_scale(layer: Layer, scale: f64) needs { Sys } { Sys.set_contents_scale(layer.object, scale) }
+
+/// Lets the presenter read drawables back. Framebuffer-only drawables, the default, are faster.
+pub fn Layer.set_framebuffer_only(layer: Layer, only: bool) needs { Sys } { Sys.set_framebuffer_only(layer.object, only) }
+
+pub fn Layer.set_vsync(layer: Layer, on: bool) needs { Sys } { Sys.set_display_sync(layer.object, on) }
+
+/// A drawable on its way to its picture, with the caller's reference to it.
+@derive(Copy)
+pub struct Drawable {
+    pub object: Obj
+    pub width: u64
+    pub height: u64
+    /// How long the display took to give it.
+    wait_ns: u64
+}
+
+/// Waits for a drawable: at once if one is free, up to a second or for as long as the system likes otherwise.
+pub fn Layer.next_drawable(layer: Layer) -> Option<Drawable> needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let asked = std.perf.now_ns()
+    let .Some(object) = Sys.next_drawable(layer.object) else { return .None }
+    let wait_ns = std.perf.now_ns() - asked
+    let texture = Sys.drawable_texture(object)
+    .Some(Drawable { object: Sys.retain(object), width: Sys.width(texture), height: Sys.height(texture), wait_ns })
+}
+
+pub fn Drawable.close(d: Drawable) needs { Sys } { let_go(d.object) }
+
+pub fn Layer.close(layer: Layer) needs { Sys } { let_go(layer.object) }
+
+/// What the presenter did with a presentation, written before it commits.
+@repr(C)
+@derive(Copy)
+struct Outcome {
+    /// The presenter has drawn and committed the presentation.
+    finished: bool = false
+    rendered: bool = false
+    /// The read-back: `size` bytes of BGRA rows `pitch` bytes apart.
+    pitch: u32 = 0
+    pixels: u64 = 0
+    size: u64 = 0
+}
+
+/// One field's picture on its way to the screen or the offscreen target, in C memory shared with
+/// the presenter. It keeps a reference to every object it names, and is retired at `serial`.
+@repr(C)
+@derive(Copy)
+struct Presentation {
+    /// First, so that it can be read alone.
+    outcome: Outcome = Outcome {}
+    serial: u64
+    /// The worker's address.
+    worker: u64
+    command: Obj
+    /// A group the presenter leaves once the command buffer is committed.
+    commit: Obj
+    /// The canvas the viewport is given in.
+    canvas_width: u32
+    canvas_height: u32
+    /// x, y, width, height of the picture on the canvas.
+    viewport: [f32; 4]
+    params: [u32; 4]
+    has_params: bool
+    /// Also read the drawable back (the layer must not be framebuffer-only).
+    capture: bool
+    pipeline: Obj
+    sampler: Obj
+    /// The picture, or its top field, at the utility texture slot.
+    top: Obj
+    /// A woven picture's bottom field, at Metal texture 1, or nil.
+    bottom: Obj
+    /// The interface drawn over the whole target with its own pipeline, or nil.
+    overlay: Obj
+    overlay_pipeline: Obj
+    /// The drawable taken for the picture, with a reference to it, or nil.
+    drawable: Obj
+    wait_ns: u64
+    /// The offscreen target and the read-back buffer, once the presenter made them.
+    target: Obj = NIL
+    buffer: Obj = NIL
+}
+
+/// Moves `p` to C memory, with a reference to each object it names. The presenter lets go of
+/// `command` and `commit` when it commits.
+fn Presentation.store(p: Presentation) -> u64 needs { Sys } {
+    let address = Sys.malloc(std.mem.size_of<Presentation>())
+    for o in [p.command, p.commit, p.pipeline, p.sampler, p.top, p.bottom, p.overlay, p.overlay_pipeline] { if !o.is_nil() { let _ = Sys.retain(o) } }
+    let _ = Sys.store_presentation(address, p, std.mem.size_of<Presentation>())
+    address
+}
+
+/// Frees a presentation whose serial has completed.
+@c_fn("alchemii_metal_free_presentation")
+pub fn on_free(address: u64) {
+    provide { std.Unsafe } { provide { Sys } {
+        let p = std.ffi.MutPtr.from_raw<Presentation>(address).read()
+        for o in [p.pipeline, p.sampler, p.top, p.bottom, p.overlay, p.overlay_pipeline, p.target, p.buffer] { let_go(o) }
+        Sys.free(address)
+    } }
+}
+
+/// Rows of a surface or drawable read back, BGRA.
+pub struct Pixels { pub bytes: Vec<u8>, pub pitch: u32 }
+
+/// What the presentation at `address` read back, once its serial has completed.
+fn presentation_pixels(address: u64, failed: bool) -> Pixels needs { Sys } fails { Error } {
+    let o = Outcome {}
+    let _ = Sys.load_outcome(mut o, address, std.mem.size_of<Outcome>())
+    if failed || !o.finished || !o.rendered { fail Error { kind: .Internal, message: "Metal presentation failed" } }
+    if o.pixels == 0 { fail Error { kind: .Internal, message: "no canvas read buffer" } }
+    Pixels { bytes: bytes_at(o.pixels, o.size), pitch: o.pitch }
+}
+
+/// What the presenter keeps between presentations, in C memory that only its queue touches.
+@repr(C)
+@derive(Copy)
+struct Worker {
+    device: Device
+    event: Obj
+    /// Signalled as each presentation leaves the waiting line.
+    waiting: Obj
+    /// Nil without a window.
+    layer: Obj
+    ring: Ring
+    upscaler: Upscaler
+    /// Whether `ALCHEMII_PRESENT_TIMING` asks for a trace, and its first and last rows.
+    traced: bool
+    first_row: u64 = 0
+    last_row: u64 = 0
+}
+
+@derive(Copy)
+pub struct Presenter { queue: Obj, waiting: Obj, worker: u64 }
+
+/// Starts the presenter. With no layer it draws into surfaces for `export`, or into offscreen
+/// targets it reads back. At most `frames` presentations wait at once.
+pub fn Presenter.new(device: Device, event: Obj, layer: Option<Layer>, export: Option<Sink>, frames: u32) -> Presenter needs { Sys } {
+    let waiting = Sys.semaphore_create(0)
+    for _ in 0..std.num.max(frames, 1) { let _ = Sys.semaphore_signal(waiting) }
+    let worker = Sys.malloc(std.mem.size_of<Worker>())
+    let shown = match layer {
+        .Some(l) => Sys.retain(l.object)
+        .None => NIL
+    }
+    let traced = Sys.getenv(c"ALCHEMII_PRESENT_TIMING") is .Some(_)
+    let started = Worker {
+        device, event: Sys.retain(event), waiting, layer: shown, ring: Ring { sink: export ?? Sink {} }, upscaler: Upscaler {}, traced
+    }
+    let _ = Sys.store_worker(worker, started, std.mem.size_of<Worker>())
+    Presenter { queue: Sys.queue_create(c"alchemii-metal-presenter", 0), waiting, worker }
+}
+
+/// Hands over the presentation at `address`, whose command buffer is enqueued. Call outside the
+/// executor's lock: it blocks while the presenter has its fill of waiting presentations.
+fn Presenter.send(presenter: Presenter, address: u64) needs { Sys } {
+    // Every back end's code is compiled everywhere, and only macOS links these.
+    if std.os.target() is .MacOs {
+        let _ = Sys.semaphore_wait(presenter.waiting, FOREVER)
+        Sys.run_async(presenter.queue, address, Sys.run_presentation())
+    }
+}
+
+/// Finishes what was sent, then stops.
+pub fn Presenter.close(presenter: Presenter) needs { Sys } {
+    Sys.run_sync(presenter.queue, presenter.worker, Sys.stop_presenter())
+    let_go(presenter.queue)
+    let_go(presenter.waiting)
+}
+
+@c_fn("alchemii_metal_stop_presenter")
+pub fn on_stop(address: u64) {
+    provide { std.Unsafe } { provide { Sys } {
+        let w = std.ffi.MutPtr.from_raw<Worker>(address).read()
+        w.ring.close()
+        w.upscaler.close()
+        let_go(w.layer)
+        let_go(w.event)
+        if w.first_row != 0 { write_trace(w.first_row) }
+        Sys.free(address)
+    } }
+}
+
+@c_fn("alchemii_metal_run_presentation")
+pub fn on_presentation(address: u64) {
+    // Its name is kept in every program, so it asks for nothing that only macOS links.
+    if std.os.target() is .MacOs { provide { std.Unsafe } { provide { Sys } {
+        let shared = std.ffi.MutPtr.from_raw<Presentation>(address)
+        let p = shared.read()
+        let worker = std.ffi.MutPtr.from_raw<Worker>(p.worker)
+        let w = worker.read()
+        let _ = Sys.semaphore_signal(w.waiting)
+        let pool = Sys.pool_push()
+        let exported: Option<u64> = .None
+        let rendered = render(mut w, mut exported, mut p)
+        Sys.pool_pop(pool)
+        p.outcome.rendered = rendered
+        p.outcome.finished = true
+        shared.write(p)
+        Sys.encode_signal(p.command, w.event, p.serial)
+        Sys.commit(p.command)
+        // From here on the graphics thread may free the presentation.
+        Sys.group_leave(p.commit)
+        let_go(p.commit)
+        let_go(p.command)
+        worker.write(w)
+        if exported is .Some(slot) {
+            if rendered { w.ring.send(slot, w.event, p.serial) } else { w.ring.abandon(slot) }
+        }
+    } } }
+}
+
+/// `value` in pixels of the target, rounded and kept inside `limit`.
+priv fn whole(value: f32, low: f32, limit: f32) -> f32 { std.f32.clamp(value.round(), low, limit) }
+
+priv fn render(mut w: Worker, mut exported: Option<u64>, mut p: Presentation) -> bool needs { Sys } {
+    let device = w.device
+    let drawable = NIL
+    let texture = NIL
+    let width = p.canvas_width
+    let height = p.canvas_height
+    if !w.layer.is_nil() {
+        if p.drawable.is_nil() {
+            let asked = std.perf.now_ns()
+            let .Some(shown) = Sys.next_drawable(w.layer) else { return false }
+            p.drawable = Sys.retain(shown)
+            p.wait_ns = std.perf.now_ns() - asked
+        }
+        drawable = p.drawable
+        release_on_completion(device, p.command, drawable)
+        if w.traced { trace_presentation(mut w, drawable, p.wait_ns) }
+        // The drawable can be unusable while the window is resized or hidden: the next field
+        // acquires again.
+        texture = Sys.drawable_texture(drawable)
+        let (wide, high) = (Sys.width(texture), Sys.height(texture))
+        if wide == 0 || high == 0 || wide > MAX_TEXTURE_SIZE.to_u64() || high > MAX_TEXTURE_SIZE.to_u64() { return false }
+        width = wide.to_u32()
+        height = high.to_u32()
+    } else if w.ring.sink.call != 0 {
+        // A free slot of the ring, or no picture this time.
+        exported = w.ring.acquire(device, width, height)
+        let .Some(slot) = exported else { return false }
+        texture = w.ring.texture(slot)
+    } else {
+        let .Some(target) = new_target(device, width, height) else { return false }
+        p.target = target
+        texture = target
+    }
+
+    let (wide, high) = (width.to_f32(), height.to_f32())
+    let scale_x = wide / p.canvas_width.to_f32()
+    let scale_y = high / p.canvas_height.to_f32()
+    let (x, y) = (p.viewport[0] * scale_x, p.viewport[1] * scale_y)
+    let (shown_width, shown_height) = (p.viewport[2] * scale_x, p.viewport[3] * scale_y)
+    let picture = p.top
+    if p.has_params {
+        x = std.f32.min(x.round(), (width - 1).to_f32())
+        y = std.f32.min(y.round(), (height - 1).to_f32())
+        shown_width = whole(shown_width, 1.0, wide - x)
+        shown_height = whole(shown_height, 1.0, high - y)
+        p.params[0] = shown_width.to_bits()
+        p.params[1] = shown_height.to_bits()
+        // MetalFX Spatial scales the picture to the viewport's pixels before the pass, then the
+        // Sharp bilinear pipeline draws it 1:1. Otherwise that pipeline draws the picture.
+        if p.params[3] != 0 && p.bottom.is_nil() {
+            if w.upscaler.encode(device, p.command, picture, shown_width.to_u32(), shown_height.to_u32()) is .Some(output) { picture = output }
+        }
+    }
+
+    let e = Encoder.new(device, p.command)
+    let colour = ColourAttachment { texture, start: .Clear, clear: [0.0, 0.0, 0.0, 1.0] }
+    if !e.begin(.Some(colour), .None, (width, height)) { return false }
+    if p.has_params { e.params(2, p.params) }
+    e.viewport([x, y, shown_width, shown_height, 0.0, 1.0])
+    e.set_pipeline(p.pipeline, NIL)
+    let textures: [u64; 17] = [0; 17]
+    let samplers: [u64; 16] = [0; 16]
+    textures[16] = picture.address()
+    textures[1] = p.bottom.address()
+    samplers[9] = p.sampler.address()
+    e.bindings(textures, samplers)
+    e.draw(0, 3, false)
+    if !p.overlay.is_nil() {
+        e.viewport([0.0, 0.0, wide, high, 0.0, 1.0])
+        e.set_pipeline(p.overlay_pipeline, NIL)
+        textures[16] = p.overlay.address()
+        textures[1] = 0
+        e.bindings(textures, samplers)
+        e.draw(0, 3, false)
+    }
+    e.finish()
+    if (drawable.is_nil() && (exported is .None)) || p.capture {
+        let pitch = gfx.align_up(width.to_u64() * 4, 256)
+        let .Some(buffer) = Buffer.create(device, pitch * height.to_u64()) else { return false }
+        e.read(texture, 0, gfx.Rect { width, height }, buffer.object, 0, pitch.to_u32())
+        e.finish_blit()
+        p.buffer = buffer.object
+        p.outcome = Outcome { pitch: pitch.to_u32(), pixels: buffer.address, size: buffer.len }
+    }
+    if !drawable.is_nil() { Sys.present_drawable(p.command, drawable) }
+    true
+}
+
+/// Records how long `nextDrawable` blocked and, once shown, the drawable's presented time. A row is
+/// three words: the next row's address, the wait and the time.
+/// Rows are never freed, because a drawable may be reported after the presenter stopped.
+priv fn trace_presentation(mut w: Worker, drawable: Obj, wait_ns: u64) needs { Sys } {
+    let row = Sys.malloc(24)
+    let _ = Sys.words_in(row, [0, wait_ns, 0], 24)
+    if w.last_row == 0 { w.first_row = row } else { let _ = Sys.words_in(w.last_row, [row], 8) }
+    w.last_row = row
+    Sys.on_presented(drawable, block(w.device, Sys.presented().raw(), row))
+}
+
+@c_fn("alchemii_metal_presented")
+pub fn on_presented(block: u64, drawable: Obj) {
+    provide { std.Unsafe } { provide { Sys } {
+        let time = Sys.presented_time(drawable)
+        // -1 marks a drawable the system reported as never shown.
+        let _ = Sys.words_in(captured(block) + 16, [(if time > 0.0 { time } else { -1.0 }).to_bits()], 8)
+    } }
+}
+
+priv fn write_trace(first: u64) needs { Sys } {
+    let file = open_trace(c"ALCHEMII_PRESENT_TIMING", "presentation\tacquire_ns\tpresented_s\n")
+    if file == 0 { return }
+    let row = first
+    let index: u64 = 1
+    while row != 0 {
+        let words: [u64; 3] = [0; 3]
+        let _ = Sys.words_out(mut words, row, 24)
+        let acquire = words[1]
+        let presented = std.text.fmt_f64_fixed_ties_even(f64.from_bits(words[2]), 6)
+        put_text(file, "$index\t$acquire\t$presented\n")
+        row = words[0]
+        index += 1
+    }
+    let _ = Sys.fclose(file)
+}

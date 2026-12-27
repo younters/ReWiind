@@ -1,0 +1,585 @@
+/// One run of a game in the page: its options, slices of the console, and what the page keeps of it.
+namespace web
+
+/// The machine of the run, as `std.hot` finds it.
+const KEY: machine.Key<desktop.CommandStream<PagePort>> = machine.Key { hot: std.hot.box_key<Vec<machine.Machine<desktop.CommandStream<PagePort>>>>() }
+
+/// All that a run needs besides the page's own functions.
+bundle Running = { Page, std.Unsafe, disc.Reading, hw.Host, machine.BlockRunner, real_remote.Angles }
+
+/// Cycles between two looks at the page.
+priv const SLICE: u64 = 200_000
+/// A state waits this many slices for the end of a field.
+priv const STATE_WAIT: u64 = 400
+/// What a `Change.Keep` calls the memory card (spec 06e section 7).
+priv const CARD_FILE: str = "memory-card"
+/// Megabits of a card that the page does not have yet.
+priv const NEW_CARD: u32 = 16
+/// Working memory to take at the start, for the renderer's packets, disc data and captures.
+priv const RESERVE: u64 = 100663296
+
+priv const OPTION_NAMES: [str; 18] = [
+    "script", "directory", "channel", "site", "launched", "max_cycles", "frames", "frame_hashes", "capture", "live", "card", "gpu"
+    "render_scale", "display_aspect", "settings", "pointer_calibrations", "remote_extensions", "compare_lists"
+]
+
+/// The page's options for the run.
+struct RunOptions {
+    script: Option<str> = .None
+    directory: bool = false
+    channel: bool = false
+    site: bool = false
+    launched: bool = false
+    max_cycles: u64 = machine.NEVER
+    frames: Option<u64> = .None
+    frame_hashes: bool = false
+    capture: bool = false
+    live: bool = false
+    card: bool = false
+    gpu: bool = false
+    render_scale: u32 = 1
+    display_aspect: bool = false
+    settings: desktop.Settings = desktop.Settings {}
+    accessories: [extension.Kind; 4] = [.Nunchuk; 4]
+    /// The calibrations that the page has kept.
+    fits: gui.json.Value = .Null
+    /// For `check-web-stream.mjs`: display lists are not followed, so the renderer is told the numbers that Rust's is.
+    compare_lists: bool = false
+}
+
+priv fn refuse<T>(reason: str) -> T fails { Failed } { fail Failed { reason: reason.clone() } }
+
+/// A number, or None where it is missing or null.
+priv fn number(o: gui.json.Object, name: str) -> Option<u64> fails { Failed } {
+    let .Some(value) = o.get(name) else { return .None }
+    if value is .Null { return .None }
+    let .Some(n) = value.as_u64() else { fail Failed { reason: "run options: $name is not a whole number" } }
+    .Some(n)
+}
+
+priv fn switch(o: gui.json.Object, name: str) -> bool fails { Failed } {
+    let .Some(value) = o.get(name) else { return false }
+    let .Some(on) = value.as_bool() else { fail Failed { reason: "run options: $name is not true or false" } }
+    on
+}
+
+priv fn accessory_named(value: gui.json.Value) -> extension.Kind fails { Failed } {
+    match value.as_text() ?? "" {
+        "none" => .None
+        "nunchuk" => .Nunchuk
+        "classic" => .Classic
+        _ => fail Failed { reason: "extension must be none, nunchuk or classic" }
+    }
+}
+
+fn RunOptions.parse(text: [u8]) -> RunOptions fails { Failed } {
+    let .Some(value) = gui.json.Value.parse(text) else { fail Failed { reason: "run options: not valid JSON" } }
+    let .Some(o) = value.as_object() else { fail Failed { reason: "run options: not an object" } }
+    for name in o.keys() { if !OPTION_NAMES.any({ own => own == name }) { fail Failed { reason: "run options: unknown field `$name`" } } }
+    let settings: desktop.Settings = if o.get("settings") is .Some(own) {
+        try { desktop.Settings.from_value(own)? } catch { desktop.Refused { reason } => fail Failed { reason: "run options: $reason" } }
+    } else { desktop.Settings {} }
+    settings.fast = settings.fast_selection()
+    if settings.fast.play_audio && settings.dsp_silent { fail Failed { reason: "play-audio conflicts with dsp_silent" } }
+    let options = RunOptions {
+        directory: switch(o, "directory")?, channel: switch(o, "channel")?, site: switch(o, "site")?, launched: switch(o, "launched")?
+        max_cycles: number(o, "max_cycles")? ?? machine.NEVER, frames: number(o, "frames")?, frame_hashes: switch(o, "frame_hashes")?
+        capture: switch(o, "capture")?, live: switch(o, "live")?, card: switch(o, "card")?, gpu: switch(o, "gpu")?
+        render_scale: std.num.max(number(o, "render_scale")? ?? 0, 1).to_u32(), display_aspect: switch(o, "display_aspect")?, settings
+        compare_lists: switch(o, "compare_lists")?
+    }
+    if o.get("script") is .Some(own) && own.as_text() is .Some(script) { options.script = .Some(script.to_owned()) }
+    if o.get("pointer_calibrations") is .Some(own) { options.fits = own.to_owned() }
+    if o.get("remote_extensions") is .Some(own) && own.as_list() is .Some(names) {
+        for i in 0..std.num.min(names.len(), 4) { options.accessories[i] = accessory_named(names[i])? }
+    }
+    options
+}
+
+struct Run {
+    /// One. It must not move, and the run does.
+    record: machine.Record
+    disc: disc.Disc
+    options: RunOptions
+    results: Vec<FieldResult> = []
+    previous: Option<render.Frame> = .None
+    first_card_write: bool = false
+    /// A state was loaded whose card is not what the page has (spec 06e section 6).
+    diverged: Option<card.Diverged> = .None
+    saved_at: u64 = 0
+    error: Option<str> = .None
+    game: desktop.GameIdentity
+    /// A state is to be saved at the end of the field. Counts the slices since.
+    pending_state: Option<u64> = .None
+    fields: u64 = 0
+}
+
+const RUN: std.hot.BoxKey<Vec<Run>> = std.hot.box_key<Vec<Run>>()
+
+fn open_disc(directory: bool, channel: bool) -> disc.Disc needs { disc.Reading } fails { disc.Error } {
+    if directory { return disc.Disc.open_directory("")? }
+    if channel { return disc.Disc.from_wad(disc.Wad.open("")?)? }
+    disc.Disc.open("")?
+}
+
+fn same_disc(own: disc.Disc, loaded: machine.Game) -> bool {
+    let identity = own.metadata.identity
+    identity.identifier == loaded.identifier && identity.disc_number == loaded.disc_number && identity.revision == loaded.revision
+}
+
+fn same_code(own: disc.Disc, loaded: machine.Game) -> bool { std.crypto.sha256(own.metadata.dol_bytes) == loaded.dol_hash }
+
+/// The disc, if it is the one that the game was built from.
+fn verified_disc(options: RunOptions, loaded: machine.Game) -> disc.Disc needs { disc.Reading } fails { Failed } {
+    let opened = try { open_disc(options.directory, options.channel)? } catch { disc.Error { message, .. } => fail Failed { reason: message } }
+    let own = opened.metadata.identity
+    if !same_disc(opened, loaded) {
+        fail Failed { reason: "Disc mismatch. Expected ${loaded.identifier} disc ${loaded.disc_number} revision ${loaded.revision}, received ${own.identifier} disc ${own.disc_number} revision ${own.revision}." }
+    }
+    if !same_code(opened, loaded) {
+        fail Failed { reason: "Disc mismatch. The main executable in ${loaded.identifier} differs from the one used for this build." }
+    }
+    opened
+}
+
+fn read_options() -> RunOptions needs { Page } fails { Failed } { RunOptions.parse(contents(OPTIONS)?)? }
+
+priv fn script_of(options: RunOptions) -> Option<desktop.InputScript> fails { Failed } {
+    let .Some(text) = options.script else { return .None }
+    try { .Some(desktop.InputScript.parse(text)?) } catch { desktop.BadScript { line, reason } => fail Failed { reason: "Input script line $line: $reason" } }
+}
+
+/// The page's side of the console, before the console.
+fn connect_page(options: RunOptions, loaded: machine.Game) -> u64 needs { Page } fails { Failed } {
+    let script = script_of(options)?
+    let kinds = options.accessories
+    if script is .Some(own) { for i in 0..4u64 { if own.extensions[i] is .Some(kind) { kinds[i] = kind } } }
+    let recorder = desktop.InputRecorder.new(.None)
+    recorder.boot_extensions(kinds)
+    let live = Live {
+        core_hz: loaded.config.core_hz, calibration: calibration_of(options, loaded, script.is_some())
+        live: options.live, capture: options.capture, wii: loaded.config.profile == .Wii, script: move script, recorder, real: Remotes.new()
+        extensions: [.Some(kinds[0]), .Some(kinds[1]), .Some(kinds[2]), .Some(kinds[3])]
+    }
+    match Live.share(move live) {
+        .Ok(handle) => {
+            Page.keep_host(handle)
+            handle
+        }
+        .Err(back) => {
+            release_live(move back)
+            fail Failed { reason: "no memory" }
+        }
+    }
+}
+
+/// The entries of the Wii's storage in `text`.
+fn storage_of(text: [u8]) -> Vec<wii.storage.Change> fails { Failed } {
+    try { desktop.changes_of(text)? } catch { desktop.Refused { reason } => fail Failed { reason } }
+}
+
+fn identity_of(loaded: machine.Game) -> desktop.GameIdentity {
+    desktop.GameIdentity { identifier: loaded.identifier.clone(), number: loaded.disc_number, revision: loaded.revision, dol_hash: std.enc.hex_str(loaded.dol_hash) }
+}
+
+/// Commits memory for later use: the allocator keeps what is given back.
+fn reserve_memory() {
+    let room: Vec<u8> = Vec.with_capacity(RESERVE)
+    room.push(0)
+}
+
+/// Starts the title. `hw.Host` is the page over `host`.
+fn Run.start(move options: RunOptions, move title: disc.Disc, move loaded: machine.Game, host: u64, unbound: u64) -> Run
+    needs { Running, std.sys.Stdio } fails { Failed }
+{
+    if options.site && !options.capture && disc.Banner.read(mut title, options.settings.language) is .Some(banner) {
+        send(SEND_BANNER, std.bytes.of_str("${std.json.encode(banner)}\n"))?
+    }
+    let settings = options.settings
+    if settings.boot_rom.is_some() || settings.dsp_irom.is_some() || settings.dsp_coefficients.is_some() {
+        fail Failed { reason: "Browser settings cannot refer to local ROM paths" }
+    }
+    let setup = boot.Setup {
+        hardware: settings.console(loaded.config.pal), play: settings.fast.play, silent_dsp: settings.dsp_silent
+        home_region: settings.console_region, language: settings.language, widescreen: settings.widescreen
+        storage: storage_of(contents(WII_STORAGE)?)?
+        sets_progressive: settings.chose_progressive()
+    }
+    let stream = desktop.CommandStream.new(PagePort.new(host), desktop.StreamOptions {
+        capture: options.capture, render_scale: options.render_scale, fast_depth: settings.fast.depth, snapshots: false
+        fast_transform: settings.fast.transform
+    })
+    if options.gpu { stream.begin() }
+    let mode: hw_graphics.Mode = if options.gpu { .External } else { .Software }
+    let context = machine.hardware_context(loaded.config, mode, move stream)
+    let record = machine.Record.new(machine.Clock.new(loaded.config.core_hz, loaded.config.bus_hz, loaded.config.cycles_per_instruction))
+    machine.start(mut record, machine.Machine.new(loaded.config, hw.Hardware.new(setup.hardware, [], boot.disc_size(title), move context)))
+    record.own.host = host
+    let game = identity_of(loaded)
+    let run = Run { record: move record, disc: move title, options: move options, game }
+    run.put_title(setup, move loaded, host, unbound)?
+    // The page keeps the renderer's reset from the start until the old game is gone, so it must have it now.
+    deliver(host)
+    reserve_memory()
+    run
+}
+
+/// Puts the title, its Remotes, its card and its code in the machine.
+priv fn Run.put_title(mut run: Run, setup: boot.Setup, move loaded: machine.Game, host: u64, unbound: u64) needs { Running } fails { Failed } {
+    let kinds = on_live(host) { mut l => l[0].extensions }
+    let (launched, fast) = (run.options.launched, run.options.settings.fast)
+    let (searches, captures) = (run.options.display_aspect, run.options.capture)
+    let follows = !run.options.compare_lists
+    let image: Option<Vec<u8>> = .None
+    if run.options.card {
+        let own = contents(CARD_A)?
+        if own.is_empty() {
+            run.first_card_write = true
+            let .Some(made) = card.format(card.flash_identifier(.A, NEW_CARD), NEW_CARD) else { fail Failed { reason: "invalid memory card size" } }
+            own = made
+        }
+        image = .Some(move own)
+    }
+    let problem: str = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        try {
+            boot.boot(mut held[0], mut record, mut run.disc, setup)?
+            configure(mut held[0], mut record, fast, launched, loaded)
+            held[0].enable_report(false)
+            for i in 0..4u64 { held[0].devices.plug_extension(i, kinds[i] ?? .Nunchuk, false) }
+            if image is .Some(own) && !held[0].devices.insert_card(0, own.clone()) { fail boot.Refused { reason: "no memory card has an image of this size" } }
+            held[0].devices_changed()
+            find_places(mut held[0])?
+            held[0].install(record.cpu, loaded.interface, loaded.sections.clone())?
+            held[0].set_calls(record.cpu, loaded.functions.clone(), loaded.block_lengths.clone(), unbound)
+            held[0].devices.follow_lists(follows)
+            if !captures { held[0].devices.look_for_shape(searches) }
+            held[0].publish(mut record)
+            ""
+        } catch {
+            disc.Error { message, .. } => message
+            boot.Refused { reason } => reason
+            machine.WrongInterface { reason } => reason
+        }
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+}
+
+/// The options that this module has, as its saved states list them.
+priv fn play_names(fast: desktop.FastMode) -> Vec<str> {
+    [name.clone() for name in fast.names() if name != "leaf-depth" && name != "quiet-nan-widen"]
+}
+
+/// Whether the compiled code rounds as the host does.
+fn has_fast_floats(loaded: machine.Game) -> bool { loaded.interface == machine.PLAY_INTERFACE_VERSION || loaded.tiers == .Some("fast-float") }
+
+/// What the settings change after `boot.boot`.
+fn configure(mut m: machine.Machine<desktop.CommandStream<PagePort>>, mut record: machine.Record, fast: desktop.FastMode, launched: bool, loaded: machine.Game) {
+    m.fast_float = has_fast_floats(loaded)
+    if loaded.interface != machine.PLAY_INTERFACE_VERSION { m.fast_options = !fast.is_exact() }
+    record.fast_idle = machine.truth(fast.idle)
+    if fast.play { m.play_run = .Some(machine.PlayRun { play: true, options: play_names(fast) }) }
+    m.devices.sound.set_reads_ahead(false)
+    m.queues_port = !fast.is_exact()
+    if fast.audio { m.devices.sound.request_audio_hle() }
+    if launched { boot.note_launch(mut m, record.cpu) }
+}
+
+/// Takes the list of sections whose addresses the game's code wants (`machine/places.blood`). That code does not ask whether
+/// it was taken.
+fn find_places(mut m: machine.Machine<desktop.CommandStream<PagePort>>) needs { Page, std.Unsafe } fails { machine.WrongInterface } {
+    let list = Page.places()
+    let places = machine.connect_places(list)
+    if list != 0 && places.is_empty() { fail machine.WrongInterface { reason: "this game was built for another version of the browser's half" } }
+    m.know_places(move places)
+}
+
+/// To be called once the run is where it stays: the record holds addresses in itself.
+fn Run.settle(mut run: Run) needs { machine.Addresses } {
+    machine.on_loan(mut run.record, KEY) { mut held, mut record => held[0].publish(mut record) }
+}
+
+/// Runs a slice. False when the run is over.
+fn Run.step(mut run: Run, host: u64) -> bool needs { Running } fails { Failed } {
+    if run.options.frames is .Some(most) && most <= on_live(host, { mut l => l[0].fields }) { return false }
+    let budget = std.num.min(run.options.max_cycles.saturating_sub(run.record.time), SLICE)
+    if budget == 0 {
+        if run.options.frames.is_some() { fail Failed { reason: "guest reached the cycle limit (${run.options.max_cycles})" } }
+        return false
+    }
+    if run.options.live && run.options.script.is_none() { run.follow_remotes(host) }
+    let stop = machine.run(mut run.record, KEY, budget)
+    deliver(host)
+    if run.options.live { send_rumble(host) }
+    complete_wii_reads(mut run.record, mut run.disc)
+    // The image's sector groups go after unencrypted reads (spec 05d).
+    run.disc.release_image()
+    match stop {
+        .Waiting(request) => complete_read(mut run.record, mut run.disc, request)?
+        .Budget => {}
+        .Halted(value) => fail Failed { reason: "guest halted before capture completed ($value)" }
+        .Fatal(reason) => fail Failed { reason }
+        .Stm(_, _) | .FormatRefused(_) | .LaunchDisc(_) => return false
+        .Launch(title) => {
+            send(SEND_TEXT, std.bytes.of_str(std.text.fmt_hex_u64(title, 16)))?
+            return false
+        }
+    }
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].diagnostics.clear() }
+    tick_calibration(host, run.record.time)
+    if run.pending_state is .Some(slices) { run.pending_state = .Some(slices + 1) }
+    let field = on_live(host) { mut l => std.mem.replace(mut l[0].field, .None) }
+    let ended = field.is_some()
+    if move field is .Some(own) { run.take_field(host, move own) }
+    // A state waits for the end of a field, or for about ten fields without one.
+    if run.pending_state is .Some(slices) && (ended || slices > STATE_WAIT) {
+        run.pending_state = .None
+        run.send_state()?
+    }
+    if run.options.live && !run.options.capture && run.record.time.saturating_sub(run.saved_at) >= run.record.own.clock.core_hz.to_u64() {
+        run.save(false)?
+    }
+    true
+}
+
+fn Run.follow_remotes(mut run: Run, host: u64) needs { Page, machine.Addresses, real_remote.Angles } {
+    poll_remotes(host)
+    let changes = on_live(host) { mut l => l[0].real.topology_changes() }
+    if changes.is_empty() { return }
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record =>
+        for (slot, kind, motion_plus) in changes { held[0].devices.plug_extension(slot, kind, motion_plus) }
+        held[0].devices_changed()
+    }
+}
+
+/// Advances the links of the real Remotes, also while the guest is paused.
+fn poll_remotes(host: u64) needs { Page, real_remote.Angles } {
+    // The Remotes leave `Live` meanwhile, since the page is called.
+    let remotes = on_live(host) { mut l => std.mem.replace(mut l[0].real, Remotes.new()) }
+    let lines = remotes.poll()
+    on_live(host) { mut l =>
+        for line in lines { l[0].note(line) }
+        std.mem.swap(mut l[0].real, mut remotes)
+    }
+    Remotes.release(move remotes)
+}
+
+priv fn send_rumble(host: u64) needs { Page } {
+    let news: Option<u32> = on_live(host) { mut l =>
+        if l[0].sent_rumble == .Some(l[0].rumble) { .None } else {
+            l[0].sent_rumble = .Some(l[0].rumble)
+            l[0].sent_rumble
+        }
+    }
+    if news is .Some(mask) { Page.rumble(mask) }
+}
+
+fn complete_read(mut record: machine.Record, mut title: disc.Disc, request: hw.ReadRequest) needs { Running } fails { Failed } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(request.size.to_u64())
+    let problem = ""
+    try { title.read(request.offset, mut bytes)? } catch { disc.Error { message, .. } => problem = message }
+    let refused = machine.on_loan(mut record, KEY) { mut held, mut record =>
+        try {
+            held[0].complete_read(mut record.cpu, if problem.is_empty() { .Some(bytes) } else { .None }, problem)?
+            ""
+        } catch { machine.Refused { reason } => reason }
+    }
+    if !refused.is_empty() { fail Failed { reason: refused } }
+}
+
+fn complete_wii_reads(mut record: machine.Record, mut title: disc.Disc) needs { Running } {
+    let reads = machine.on_loan(mut record, KEY) { mut held, mut _record => held[0].devices.wii_reads() }
+    for (id, read) in reads {
+        let bytes: Vec<u8> = Vec.zeroed_u8(read.size.to_u64())
+        let done = true
+        match read.source {
+            .Raw => title.read_wii_unencrypted(read.offset, mut bytes)
+            .Partition(partition) => {
+                try { title.read_wii_partition(partition, read.offset, mut bytes)? } catch { disc.Error { .. } => done = false }
+            }
+        }
+        let data: Option<Vec<u8>> = if done { .Some(bytes) } else { .None }
+        machine.on_loan(mut record, KEY) { mut held, mut record => held[0].complete_wii_read(mut record.cpu, id, move data) }
+    }
+}
+
+priv fn Run.take_field(mut run: Run, host: u64, move field: render.Frame) needs { Page } {
+    run.fields += 1
+    if run.options.capture { run.results.push(FieldResult.new(field, run.previous, run.options.frame_hashes)) }
+    if run.options.live && !run.options.gpu {
+        let wide = on_live(host) { mut l => l[0].wide }
+        let flags = (if field.even { 1u32 } else { 0 }) | (if field.interlaced { 2u32 } else { 0 }) | (if wide { 4u32 } else { 0 })
+        Page.show(field.width.to_u32(), field.height.to_u32(), flags, field.rgb, field.time.to_f64())
+    }
+    let observes = run.options.live && !run.options.gpu && on_live(host) { mut l => l[0].calibration.is_observing }
+    if observes { observe_field(host, field, run.previous) }
+    run.previous = if observes || run.options.frame_hashes { .Some(move field) } else { .None }
+}
+
+// Saves.
+
+/// The bytes of the card, if the run has one.
+priv fn Run.card_image(mut run: Run) -> Option<Vec<u8>> needs { machine.Addresses } {
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record =>
+        if held[0].devices.card_is_changed(0).is_some() { .Some(held[0].devices.card_image(0).to_vec()) } else { .None }
+    }
+}
+
+/// Sends what the guest saved. With `flush` also what it has not closed yet.
+fn Run.save(mut run: Run, flush: bool) needs { Page, machine.Addresses } fails { Failed } {
+    if run.options.capture { return }
+    let changes = machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.storage_changes(flush) }
+    if !changes.is_empty() { send(SEND_STORAGE, desktop.changes_text(changes))? }
+    let changed = machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.card_is_changed(0) }
+    if changed is .Some(news) && (news || run.first_card_write) {
+        if run.send_card(run.card_image() ?? [])? {
+            machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.note_card_saved(0) }
+            run.first_card_write = false
+        }
+    }
+    run.saved_at = run.record.time
+}
+
+/// False when the guest is in the middle of a change.
+priv fn Run.send_card(mut run: Run, image: [u8]) -> bool needs { Page } fails { Failed } {
+    let merged: Option<card.Merged> = if run.diverged is .Some(_) {
+        let .Some(own) = std.mem.replace(mut run.diverged, .None) else { return true }
+        let diverged = move own
+        let result = diverged.update(image)
+        run.diverged = .Some(move diverged)
+        .Some(move result)
+    } else { .None }
+    match merged {
+        .None => send(SEND_CARD, image)?
+        .Some(.File { image: file, replaced }) => {
+            if replaced { send(SEND_STORAGE, desktop.changes_text([.Keep { path: CARD_FILE }]))? }
+            send(SEND_CARD, file)?
+        }
+        .Some(.Unfinished) => return false
+        .Some(.Impossible { reason }) => send(SEND_NOTICE, std.bytes.of_str("This save isn't on the memory card. $reason"))?
+    }
+    true
+}
+
+/// Sends the machine's state as a slot file. The page dates it.
+fn Run.send_state(mut run: Run) needs { Page, hw.Host, machine.Addresses } fails { Failed } {
+    let problem = ""
+    let state = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        try { held[0].save_state(mut record)? } catch { machine.Refused { reason } => { problem = reason; [] } }
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+    let header = desktop.StateHeader { game: run.game.clone(), host: "web", created: 0, field: run.fields }
+    send(SEND_STATE, desktop.encode_state(header, [], state))?
+}
+
+/// Loads the slot file that the page holds. `resume` keeps the game's own files as they are now.
+fn Run.load_state(mut run: Run, resume: bool) needs { Page, hw.Host, machine.Addresses } fails { Failed } {
+    let slot = try { desktop.decode_state(contents(STATE)?, run.game)? } catch {
+        desktop.StateFailed { reason } => fail Failed { reason }
+        Failed { reason } => fail Failed { reason }
+    }
+    // The page gets what this machine still held. Its card file is what it was given last.
+    run.save(true)?
+    let file: Option<Vec<u8>> = if run.diverged is .Some(own) { .Some(own.file().to_vec()) } else { run.card_image() }
+    run.diverged = .None
+    let refused = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        try {
+            held[0].load_state(mut record, slot.state, !resume)?
+            ""
+        } catch { machine.Refused { reason } => reason }
+    }
+    if !refused.is_empty() { fail Failed { reason: refused } }
+    if file is .Some(kept) && run.card_image() is .Some(guest) { run.diverged = card.Diverged.new(guest, kept) }
+    run.fields = slot.header.field
+    run.previous = .None
+    run.pending_state = .None
+}
+
+// The end, and what the page asks for.
+
+fn Run.report(mut run: Run, host: u64) needs { Page, gx.Answers, machine.Addresses } fails { Failed } {
+    let hardware = run.options.settings.console(false)
+    let fast = run.options.settings.fast
+    let display: Option<(u16, bool)> = if fast.play { .Some((hardware.cable_type, hardware.progressive)) } else { .None }
+    let more: Vec<(str, str)> = []
+    if run.options.capture { more.push(("audio_capture", on_live(host) { mut l => desktop.sound_summary(l[0].sound).encode() })) }
+    if on_live(host, { mut l => l[0].calibration.report() }) is .Some(own) { more.push(("automatic_pointer_calibration", own.encode())) }
+    let facts = on_live(host) { mut l => machine.RunFacts { transport: l[0].log.clone(), fields: l[0].fields } }
+    let whole = machine.RunFacts { failure: run.error.clone(), display, more, ..facts }
+    let text = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        held[0].run_report(record, machine.RunFacts { fast: fast.facts(held[0].fast_float), ..whole.clone() })
+    }
+    send(SEND_REPORT, std.bytes.of_str(text))?
+}
+
+fn Run.interpreted(mut run: Run) -> u64 needs { machine.Addresses } {
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].counts.interpreted }
+}
+
+fn Run.finish(mut run: Run, host: u64) needs { Page, gx.Answers, machine.Addresses } fails { Failed } {
+    if run.options.live && !run.options.capture { run.save(true)? }
+    run.report(host)?
+    if run.options.capture {
+        send(SEND_FRAMES, std.bytes.of_str(frames_text(run.results)))?
+        send(SEND_AUDIO, std.bytes.of_str(on_live(host) { mut l => sound_text(l[0].sound) }))?
+    }
+}
+
+fn Run.command(mut run: Run, host: u64, action: u32) needs { Page, hw.Host, machine.Addresses } fails { Failed } {
+    match action {
+        0 => run.finish(host)?
+        1 => run.save(true)?
+        2 => run.report(host)?
+        // The input so far, as a script.
+        3 => send(SEND_TEXT, std.bytes.of_str(on_live(host) { mut l => l[0].recorder.script() }))?
+        4 => run.pending_state = .Some(0)
+        5 => run.load_state(false)?
+        // Leaving: the state relies on what was stored before it.
+        6 => {
+            run.save(true)?
+            run.send_state()?
+        }
+        7 => run.load_state(true)?
+        _ => fail Failed { reason: "unknown machine command" }
+    }
+}
+
+fn Run.metric(mut run: Run, host: u64, which: u32) -> u64 needs { machine.Addresses } {
+    match which {
+        0 => run.record.time
+        1 => run.record.translated
+        2 => run.interpreted()
+        3 => on_live(host) { mut l => l[0].fields }
+        4 => run.record.own.clock.core_hz.to_u64()
+        // How the page names the run: exact, play, or with other approximations.
+        5 => if run.options.settings.fast.play { 1 } else if run.options.settings.fast.is_exact() { 0 } else { 2 }
+        6 => machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].counts.idle_skipped }
+        _ => 0
+    }
+}
+
+fn Run.show_aspect(mut run: Run, on: bool) needs { machine.Addresses } {
+    if run.options.capture { return }
+    run.options.display_aspect = on
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.look_for_shape(on) }
+}
+
+/// Of the real Remote in a slot: whether there is one, the page's number for it, whether it sees the sensor
+/// bar, and where it points.
+fn real_remote_value(host: u64, slot: u64, which: u32) -> f64 {
+    on_live(host) { mut l =>
+        if slot >= 4 { return 0.0 }
+        let .Some(device) = l[0].real.slots[slot] else { return 0.0 }
+        let inputs = l[0].real.manager.inputs()
+        let point: Option<[f32; 2]> = if inputs[slot] is .Some(input) && input.pointer is .Some(own) { .Some(match own {
+            .Plain(at) | .Picture(at) | .ExtendedPicture(at) => at
+        }) } else { .None }
+        match which {
+            0 => 1.0
+            1 => device.to_f64()
+            2 => if point.is_some() { 1.0 } else { 0.0 }
+            3 => if point is .Some(at) { at[0].to_f64() } else { 0.0 }
+            4 => if point is .Some(at) { at[1].to_f64() } else { 0.0 }
+            _ => 0.0
+        }
+    }
+}

@@ -1,0 +1,328 @@
+/// Instructions with an address that the game's loader puts in (specs/05h-relocated-instructions.md, class 3).
+///
+/// A module goes where the game puts it, and its loader then writes halves of addresses into its instructions. The
+/// code for such an instruction reads where the section it refers to is, and adds its own offset. Those addresses are in a table of the
+/// machine, which has them from the check that binds a section: `machine/places.blood`. Where the table has 0, the
+/// code leaves for the dispatcher, whose entry map has the id 1 there, and the interpreter runs what is in memory.
+///
+/// The library exports a constant `alchemii_module_places`: the address of a word, the version of what it means, and the list of
+/// places. A program that knows the version writes there where the machine's record has the table's address. Rust's
+/// program does not look, and the word stays 0: then every such instruction is interpreted, as it is in Rust's libraries.
+/// In a WebAssembly module the console's half has the word (`web/page.c`) and writes it before the first instruction, so
+/// that code does not ask whether it is 0 (`wasm_emit/moving.blood`).
+namespace recompiler
+
+pub const PLACES_SYMBOL: str = "alchemii_module_places"
+pub const PLACES_VERSION: u64 = 1
+/// A file beside the tables, for a library that has the constant.
+const PLACES_MARK: str = "places"
+pub const PLACES_WORD: str = "alchemii_places_word"
+const PLACES_WORD_EXTERNAL: str = "@alchemii_places_word = external hidden global [1 x i64]\n"
+
+/// A section that the instructions of the section `source` refer to.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct ModulePlace { pub source: u32, pub module: u32, pub section: u8 }
+
+/// How an instruction uses the 16 bits in its field.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum HalfUse { Signed, Unsigned, Upper }
+
+/// The half of an address that an instruction has in its field. `kind` is that of its relocation.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Moving { pub place: u32, pub addend: u32, pub kind: u8, pub half: HalfUse }
+
+priv fn module_place(mut places: Vec<ModulePlace>, wanted: ModulePlace) -> u32 {
+    for i in 0..places.len() { if places[i] == wanted { return i.to_u32() } }
+    places.push(wanted)
+    (places.len() - 1).to_u32()
+}
+
+/// How the instruction uses its field, told by what it makes of 0x8001 there.
+priv fn half_use(value: ppc.Value) -> Option<HalfUse> {
+    match value {
+        .Imm(0xffff_8001) => .Some(.Signed)
+        .Imm(0x8001) => .Some(.Unsigned)
+        .Imm(0x8001_0000) => .Some(.Upper)
+        _ => .None
+    }
+}
+
+/// `word` with `Moving` in place of the constant that its lower half makes. None for one that uses these bits
+/// otherwise.
+priv fn moving_instruction(word: u32, kind: u8, addend: u32) -> Option<Instruction> {
+    let high = word & 0xffff_0000
+    let op = ppc.lower(high | 0x8001)
+    let half: Option<HalfUse> = .None
+    match op {
+        .Assign(assign) => {
+            half = half_use(assign.b)
+            op = .Assign(ppc.Assign { b: .Moving, ..assign })
+        }
+        .Memory(found) => {
+            let transfer = found
+            if transfer.kind is .Unsigned(_) | .SignedHalf | .Float(_) {
+                half = half_use(transfer.address.offset)
+                transfer.address.offset = .Moving
+                op = .Memory(transfer)
+            }
+        }
+        _ => {}
+    }
+    let .Some(half) = half else { return .None }
+    if !can_batch_op(op) { return .None }
+    .Some(Instruction { op, word: high, moving: .Some(Moving { place: 0, addend, kind, half }) })
+}
+
+/// The value that the instruction has with this address of the section.
+fn Moving.value(m: Moving, start: u32) -> u32 {
+    let address = start.wrapping_add(m.addend)
+    let field = match m.kind {
+        5 => address >> 16
+        6 => address.wrapping_add(0x8000) >> 16
+        _ => address & 0xffff
+    }
+    match m.half {
+        .Signed => field.to_i16().to_i32().to_u32()
+        .Unsigned => field
+        .Upper => field << 16
+    }
+}
+
+/// Keep one section base live at most. A block can use the entry value or a
+/// subsequent checked load, provided every path to it preserves the binding.
+@derive(Copy, Eq)
+enum MovingBase { Missing, Unchecked, Known }
+
+struct MovingPlan {
+    shared: bool
+    place: Option<u32>
+    before: Vec<MovingBase>
+}
+
+/// Budget helpers can only resume if bindings have stayed current. For other
+/// instructions use an allowlist. In particular a memory operation may return
+/// from an out-of-line helper, even when its usual RAM access is in place.
+fn keeps_moving_base(block: RegionBlock) -> bool {
+    block.insns.all({ ins => match ins.op {
+        .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. } | .CrField { .. } | .Noop { .. } => true,
+        .Branch(branch) => !branch.link || branch.target == .Relative(4),
+        _ => false
+    } })
+}
+
+fn moving_block(block: RegionBlock) -> Option<u32> {
+    block.insns[0].moving.map({ move moving => moving.place })
+}
+
+fn moving_plan(blocks: [RegionBlock], loops: [Option<CopyLoopSite>], enabled: bool) -> MovingPlan {
+    if !enabled { return MovingPlan { shared: false, place: .None, before: [] } }
+    let places: Vec<u32> = []
+    for block in blocks {
+        if moving_block(block) is .Some(place) { places.push(place) }
+    }
+    if places.len() < 2 { return MovingPlan { shared: false, place: .None, before: [] } }
+    let place: Option<u32> = .None
+    let most = 1
+    for candidate in places {
+        let uses = places.count({ other => other == candidate })
+        if uses > most {
+            most = uses
+            place = .Some(candidate)
+        }
+    }
+    let .Some(place) = place else { return MovingPlan { shared: true, place: .None, before: [] } }
+    let before = moving_availability(blocks, loops, place)
+    MovingPlan { shared: true, place: .Some(place), before }
+}
+
+fn moving_availability(blocks: [RegionBlock], loops: [Option<CopyLoopSite>], place: u32) -> Vec<MovingBase> {
+    let count = blocks.len
+    let ways: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for index in 0..count {
+        for to in direct_successors(blocks, index) { ways[to].push(index) }
+        if loops[index] is .Some(site) { ways[site.exit].push(index) }
+    }
+    let generates = [moving_block(block) == .Some(place) for block in blocks]
+    let preserves = [keeps_moving_base(blocks[index]) && loops[index].is_none() for index in 0..count]
+    let before = Vec.filled(count, MovingBase.Known)
+    let after = Vec.filled(count, MovingBase.Known)
+    let changed = true
+    while changed {
+        changed = false
+        for index in 0..count {
+            // A dispatch entry also has the speculative load. Relocated sites
+            // have dispatch id 1 and only b0 has a generated entry edge.
+            let external = index == 0 || moving_block(blocks[index]).is_none() || ways[index].is_empty()
+            let incoming = if ways[index].any({ from => after[from] == .Missing }) {
+                MovingBase.Missing
+            } else if external || ways[index].any({ from => after[from] == .Unchecked }) {
+                MovingBase.Unchecked
+            } else { MovingBase.Known }
+            before[index] = incoming
+            let outgoing = if !preserves[index] { MovingBase.Missing }
+                else if generates[index] { MovingBase.Known }
+                else { incoming }
+            if after[index] != outgoing {
+                after[index] = outgoing
+                changed = true
+            }
+        }
+    }
+    before
+}
+
+/// The host publishes the offset before Play, and the table's allocation stays
+/// fixed. The disconnected path does not read the table and does not unwind.
+fn Func.moving_shared(mut f: Func, plan: MovingPlan) -> str {
+    if !plan.shared { return "" }
+    let by = f.value("load i64, ptr @alchemii_places_word, align 8")
+    let told = f.value("icmp ne i64 $by, 0")
+    let (read, absent, join) = (f.label("mtable"), f.label("mabsent"), f.label("mready"))
+    f.br_if(told, read, absent, LIKELY)
+    f.at(read)
+    let table_at = f.value("getelementptr inbounds i8, ptr %m, i64 $by")
+    let table = f.value("load ptr, ptr $table_at, align 8")
+    let start = if plan.place is .Some(place) { f.moving_load(table, place) } else { "" }
+    f.br(join)
+    f.at(absent)
+    f.br(join)
+    f.at(join)
+    let table = f.value("phi ptr [ $table, %$read ], [ null, %$absent ]")
+    if plan.place.is_some() {
+        let base = f.value("phi i32 [ $start, %$read ], [ 0, %$absent ]")
+        f.set("i32", "moving_base", base)
+    }
+    table
+}
+
+fn Func.moving_load(mut f: Func, table: str, place: u32) -> str {
+    let start_at = f.value("getelementptr inbounds i8, ptr $table, i64 ${4 * place.to_u64()}")
+    f.value("load i32, ptr $start_at, align 4")
+}
+
+/// Read a section's base, leaving for the interpreter when it is unknown.
+priv fn Func.moving_start(mut f: Func, cx: Cx, place: u32, shared: str, remember: bool, before: MovingBase) -> str {
+    if before == .Known { return f.get("i32", "moving_base") }
+    let (known, _, leave, go) = (f.label("mknown"), f.label("mthere"), f.label("munknown"), f.label("mgo"))
+    let start = if before == .Unchecked {
+        f.get("i32", "moving_base")
+    } else {
+        let table = if shared.is_empty() {
+            let by = f.value("load i64, ptr @alchemii_places_word, align 8")
+            let told = f.value("icmp ne i64 $by, 0")
+            f.br_if(told, known, leave, LIKELY)
+            f.at(known)
+            let table_at = f.value("getelementptr inbounds i8, ptr %m, i64 $by")
+            f.value("load ptr, ptr $table_at, align 8")
+        } else {
+            let told = f.value("icmp ne ptr $shared, null")
+            f.br_if(told, known, leave, LIKELY)
+            f.at(known)
+            shared
+        }
+        f.moving_load(table, place)
+    }
+    let placed = f.value("icmp ne i32 $start, 0")
+    f.br_if(placed, go, leave, LIKELY)
+    f.at(leave)
+    let cd = f.get("i32", "cd")
+    let pc = f.pc(cx.off)
+    f.play_unwind_exit(.ExternalFallthrough, cd, pc)
+    f.at(go)
+    if remember && before == .Missing { f.set("i32", "moving_base", start) }
+    start
+}
+
+/// Resolve the relocated field, preserving the instruction's own addend and half.
+fn Func.moving_head(mut f: Func, cx: Cx, m: Moving, shared: str, plan: MovingPlan) {
+    let remember = plan.place == .Some(m.place)
+    let before = if remember { plan.before[cx.index] } else { MovingBase.Missing }
+    let start = f.moving_start(cx, m.place, shared, remember, before)
+    let address = f.value("add i32 $start, ${c32(m.addend)}")
+    f.moving = match (m.kind, m.half) {
+        (6, .Upper) => {
+            let rounded = f.value("add i32 $address, 32768")
+            f.value("and i32 $rounded, -65536")
+        }
+        (5, .Upper) => f.value("and i32 $address, -65536")
+        _ => {
+            let field = if m.kind == 6 {
+                let rounded = f.value("add i32 $address, 32768")
+                f.value("lshr i32 $rounded, 16")
+            } else if m.kind == 5 { f.value("lshr i32 $address, 16") } else { address }
+            match m.half {
+                .Upper => f.value("shl i32 $field, 16")
+                .Unsigned => f.value("and i32 $field, 65535")
+                .Signed => {
+                    let low = f.value("trunc i32 $field to i16")
+                    f.value("sext i16 $low to i32")
+                }
+            }
+        }
+    }
+}
+
+test "an instruction keeps what it makes of an address" {
+    let start: u32 = 0x8123_9abc
+    // lis r3, @ha; lwz r4, @l(r3); addi r3, r3, @l; ori r5, r5, @l; stfs f1, @l(r3); lwzu r4, @l(r3)
+    for (word, kind) in [(0x3c60_0000u32, 6u8), (0x8083_0000, 4), (0x3863_0000, 4), (0x60a5_0000, 4), (0xd023_0000, 4), (0x8483_0000, 4), (0x3c60_0000, 5)] {
+        for addend in [0u32, 0x6543, 0x6544, 0x1_7fff] {
+            let made = moving_instruction(word, kind, addend)
+            assert made.is_some()
+            let .Some(instruction) = made else { return }
+            let .Some(moving) = instruction.moving else { return }
+            let address = start.wrapping_add(addend)
+            let field = match kind { 5 => address >> 16, 6 => address.wrapping_add(0x8000) >> 16, _ => address & 0xffff }
+            let wanted = ppc.lower(word | field)
+            let given = match instruction.op {
+                .Assign(a) => ppc.Op.Assign(ppc.Assign { b: .Imm(moving.value(start)), ..a })
+                .Memory(found) => {
+                    let m = found
+                    m.address.offset = .Imm(moving.value(start))
+                    ppc.Op.Memory(m)
+                }
+                _ => ppc.Op.Illegal
+            }
+            assert given == wanted
+        }
+    }
+    // lmw, psq_l, rlwinm and a compare stay with the interpreter.
+    for word in [0xb863_0000u32, 0xe023_0000, 0x5463_0000, 0x2c03_0000] { assert moving_instruction(word, 4, 0).is_none() }
+}
+
+priv fn moving_test_block(index: u8, word: u32, place: Option<u32>, branch_target: Option<u8>, fallthrough_target: Option<u8>) -> RegionBlock {
+    let ins = if place is .Some(section) {
+        let .Some(ins) = moving_instruction(word, 4, 0) else { assert false }
+        Instruction { moving: ins.moving.map({ move m => Moving { place: section, ..m } }), ..ins }
+    } else { Instruction { word, op: ppc.lower(word) } }
+    RegionBlock { split_branch: false, split_fallthrough: false, offset: 4 * index.to_u32(), insns: [ins], fast: true, branch_target, fallthrough_target }
+}
+
+test "moving bases reach both branch paths and a loop, with checks at unchecked entries" {
+    let blocks = [
+        moving_test_block(0, 0x3863_0000, .Some(2), .None, .Some(1)),
+        moving_test_block(1, 0x4182_0008, .None, .Some(3), .Some(2)),
+        moving_test_block(2, 0x3884_0000, .Some(2), .None, .Some(3)),
+        moving_test_block(3, 0x38a5_0000, .Some(2), .None, .Some(4)),
+        moving_test_block(4, 0x4182_fffc, .None, .Some(3), .None)
+    ]
+    let loops: Vec<Option<CopyLoopSite>> = Vec.filled(blocks.len(), .None)
+    let plan = moving_plan(blocks, loops, true)
+    assert plan.shared && plan.place == .Some(2)
+    assert plan.before == [MovingBase.Unchecked, .Unchecked, .Unchecked, .Unchecked, .Unchecked]
+    assert !moving_plan(blocks, loops, false).shared
+}
+
+test "calls, memory slow paths and icbi discard a cached base and a new lookup checks it" {
+    for barrier in [0x4800_0101u32, 0x8083_0000, 0x7c00_07ac] {
+        let blocks = [
+            moving_test_block(0, 0x3863_0000, .Some(2), .None, .Some(1)),
+            moving_test_block(1, barrier, .None, .None, .Some(2)),
+            moving_test_block(2, 0x3884_0000, .Some(2), .None, .Some(3)),
+            moving_test_block(3, 0x38a5_0000, .Some(2), .None, .None)
+        ]
+        let loops: Vec<Option<CopyLoopSite>> = Vec.filled(blocks.len(), .None)
+        let plan = moving_plan(blocks, loops, true)
+        assert plan.before == [MovingBase.Unchecked, .Unchecked, .Missing, .Known]
+    }
+}

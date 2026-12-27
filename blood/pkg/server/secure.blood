@@ -1,0 +1,210 @@
+/// HTTPS for phones, which only let secure pages use the sensors (spec 06b section 5.3): a certificate that
+/// signs itself, kept so that a phone's exception for it lasts, and connections over mbedTLS.
+namespace server
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+/// How long a phone may be silent between requests.
+priv const KEEP_ALIVE_MS: u32 = 60_000
+
+/// A file of the phone's page.
+pub struct PageFile { pub name: str, pub bytes: Vec<u8> }
+
+/// One value of DER: its kind, its length and what is in it.
+priv fn der(kind: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    if content.len < 0x80 { out.push(content.len.to_u8()) }
+    else if content.len < 0x100 { out.push_bytes([0x81, content.len.to_u8()]) }
+    else { out.push_bytes([0x82, (content.len >> 8).to_u8(), (content.len & 0xFF).to_u8()]) }
+    out.push_bytes(content)
+    out
+}
+
+/// PKCS #8 around the key as mbedTLS writes it, which is how the Rust program keeps it in the same file.
+priv fn wrapped_key(key: [u8]) -> Vec<u8> {
+    // Version 0, and an elliptic curve key on P-256.
+    let content: Vec<u8> = [
+        0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+    ]
+    content.push_bytes(der(0x04, key))
+    der(0x30, content)
+}
+
+priv fn stamp_of(t: i64) -> str { std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: t }, 0), "%Y%m%d%H%M%S") }
+
+/// The certificate and key for the address: those kept in `storage`, or new ones if it changed.
+priv fn certificate_for(ip: std.sys.IpAddr, storage: str) -> (Vec<u8>, Vec<u8>) needs { Tls, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let folder = std.path.join(storage, "phone")
+    let kept: Option<(Vec<u8>, Vec<u8>)> = try {
+        if std.bytes.of_str(ip.text()) == std.sys.Fs.read("$folder/address.txt")? {
+            .Some((std.sys.Fs.read("$folder/certificate.der")?, std.sys.Fs.read("$folder/key.pk8")?))
+        } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+    if kept is .Some(own) { return own.clone() }
+
+    let address: Vec<u8> = match ip {
+        .V4(own) => own.octets()[..].to_vec()
+        .V6(own) => own.octets()[..].to_vec()
+    }
+    let now = std.sys.Clock.wall().ns
+    let certificate: Vec<u8> = Vec.zeroed_u8(2048)
+    let key: Vec<u8> = Vec.zeroed_u8(512)
+    let sizes = Tls.certificate(address, std.bytes.of_str(stamp_of(now - DAY_NS)), std.bytes.of_str(stamp_of(now + 397 * DAY_NS)), mut certificate, mut key)
+    if sizes < 0 { fail Refused { reason: "could not make the phone certificate" } }
+    let made = (certificate[..(sizes & 0xFFFF).to_u64()].to_vec(), wrapped_key(key[..(sizes >> 16).to_u64()]))
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        write_private("$folder/key.pk8", made.1)?
+        std.sys.Fs.write_atomic("$folder/certificate.der", made.0)?
+        std.sys.Fs.write("$folder/address.txt", std.bytes.of_str(ip.text()))?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { reason: io_text(kind) } }
+    made
+}
+
+/// Only for the user's own eyes.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+/// Where phones connect. The socket and what mbedTLS has are there until the program ends.
+@derive(Copy)
+pub struct PhoneListener { pub socket: i32, pub ip: std.sys.IpAddr, pub port: u16, pub tls: u64 }
+
+pub fn PhoneListener.open(address: Option<std.sys.IpAddr>, port: u16, storage: str) -> PhoneListener
+    needs { System, Tls, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Refused }
+{
+    let .Some(ip) = (if address.is_some() { address } else { local_address() }) else {
+        fail Refused { reason: "could not find this machine's local network address for phone remotes; pass --phone-address" }
+    }
+    if !can_serve(ip) { fail Refused { reason: "${ip.text()} cannot serve phone remotes" } }
+    let (certificate, key) = certificate_for(ip, storage)?
+    let tls = Tls.new(certificate, key)
+    if tls == 0 { fail Refused { reason: "the phone certificate in $storage/phone is not valid" } }
+    let place: std.sys.SocketAddr = match ip {
+        .V4(own) => .V4 { ip: own, port }
+        .V6(own) => .V6 { ip: own, port }
+    }
+    let socket = listen_at(place)?
+    let own = try { std.sys.Net.local_port(socket)? } catch { std.sys.IoError { .. } => port }
+    PhoneListener { socket: std.os.into_raw(move socket), ip, port: own, tls }
+}
+
+pub fn listen_at(place: std.sys.SocketAddr) -> std.os.Fd from {} needs { std.sys.Net } fails { Refused } {
+    try { std.sys.Net.listen(place, std.sys.ListenOptions {})? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: io_text(kind) } }
+}
+
+/// Sends what mbedTLS has made ready.
+priv fn flush(socket: std.os.Fd, tls: u64) needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<u8> = Vec.zeroed_u8(17 * 1024)
+    loop {
+        let count = Tls.drain(tls, mut out).to_u64()
+        if count == 0 { return }
+        std.sys.Net.send(socket, out[..count])?
+    }
+}
+
+/// Puts more of what the phone says at the end of `into`. False once it has nothing more to say.
+priv fn receive(socket: std.os.Fd, tls: u64, mut into: std.bytes.Bytes) -> bool needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let plain: Vec<u8> = Vec.zeroed_u8(16 * 1024)
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let count = Tls.read(tls, mut plain)
+        flush(socket, tls)?
+        if count > 0 {
+            into.push_bytes(plain[..count.to_u64()])
+            return true
+        }
+        if count != -1 { return false }
+        raw.clear()
+        if std.sys.Net.recv_upto(socket, mut raw, 16 * 1024)? == 0 || Tls.feed(tls, raw.view_of()) != 0 { return false }
+    }
+}
+
+/// Answers phones, one connection after the other.
+pub fn serve_phones(jobs: std.sync.Channel<i32>, active: std.sync.Shared<std.sync.Atomic<u64>>, tls: u64, phone: Phone, page: [PageFile])
+    needs { System, Tls, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    loop {
+        let raw = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let socket = std.os.from_raw(raw)
+        if is_from_nearby(socket) {
+            let _ = System.timeout(raw, 0, KEEP_ALIVE_MS)
+            let _ = System.timeout(raw, 1, 10_000)
+            let line = Tls.open(tls)
+            if line != 0 {
+                // One that failed has nobody left to tell.
+                let _done: Result<(), std.sys.IoError> = try converse(socket, line, phone, page)
+                Tls.close(line)
+            }
+        } else {
+            std.sys.Stdio.eprintln("Phone remote: refused a connection from outside the local network")
+        }
+        std.sys.Net.close_quiet(move socket)
+        let _ = std.sync.Shared.with(active) { count => count.fetch_sub(1, .AcqRel) }
+    }
+}
+
+priv fn is_from_nearby(socket: std.os.Fd) -> bool needs { System } {
+    let raw: [u8; 16] = [0; 16]
+    let size = System.peer(number_of(socket), mut raw)
+    if size == 4 { return is_nearby(.V4(std.sys.Ipv4Addr.from_octets([raw[0], raw[1], raw[2], raw[3]]))) }
+    size == 16 && is_nearby(.V6(std.sys.Ipv6Addr.from_octets(raw)))
+}
+
+/// Answers requests until one is not valid or the phone ends the connection.
+priv fn converse(socket: std.os.Fd, tls: u64, phone: Phone, page: [PageFile]) needs { Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        // Empty lines before a request are allowed.
+        while held.len() >= 2 && held.view_of()[0] == '\r' && held.view_of()[1] == '\n' { held = rest_of(held, 2) }
+        let reader = HeadReader {}
+        let end: u64 = 0
+        while end == 0 {
+            match reader.look(held.view_of()) {
+                .More => if !receive(socket, tls, mut held)? { return }
+                .TooLong => return
+                .Ends(at) => {
+                    end = at
+                    if at == 2 {
+                        held = rest_of(held, 2)
+                        reader = HeadReader {}
+                        end = 0
+                    }
+                }
+            }
+        }
+        let request = Request.parse(std.text.from_utf8_lossy(held.view_of()[..end]))
+        let size = request.body_size()
+        let valid = request.valid && size.is_some()
+        let total = end + (if valid { size ?? 0 } else { 0 })
+        while held.len() < total { if !receive(socket, tls, mut held)? { return } }
+        let answer: PhoneAnswer = if valid { phone.answer(request, held.view_of()[end..total]) } else { .Said(refused("400 Bad Request", "invalid request")) }
+        held = rest_of(held, total)
+        let (status, mime, body) = match answer {
+            .File { mime, name } => ("200 OK", mime.clone(), page_file(page, name))
+            .Said(reply) => (reply.status.clone(), "application/json", std.bytes.of_str(reply.body))
+            .Unknown => ("404 Not Found", "text/plain; charset=utf-8", Vec.zeroed_u8(0))
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 $status\r\n${PHONE_HEADERS}Connection: keep-alive\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\n\r\n")
+        if !(answer is .File { .. }) || request.method != "HEAD" { out.push_bytes(body) }
+        if Tls.write(tls, out.view_of()) != 0 { return }
+        flush(socket, tls)?
+        if !valid {
+            Tls.finish(tls)
+            return flush(socket, tls)?
+        }
+    }
+}
+
+priv fn rest_of(bytes: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes.view_of()[from..])
+    rest
+}
+
+priv fn page_file(page: [PageFile], name: str) -> Vec<u8> {
+    for file in page { if file.name == name { return file.bytes.clone() } }
+    []
+}

@@ -1,0 +1,619 @@
+/// The rules `Opt.make` applies to each instruction.
+namespace codegen
+
+/// Applies the rules for `i`. Returns a value equal to it, or leaves the best form in `i`.
+pub fn Opt.simplify(mut o: Opt, mut i: Inst) -> Option<u32> {
+    if i.op is .Const | .Undef | .Param { return .None }
+    o.order(mut i)
+    if o.constant(i) is .Some(v) { return .Some(v) }
+    match i.op {
+        .Bitcast => o.bitcast(i)
+        .Add => o.add(i)
+        .Sub => o.sub(i)
+        .Mul => o.mul(i)
+        .Udiv | .Sdiv => if o.c(i.args[1]) is .Some(1) { .Some(i.args[0]) } else { .None }
+        .And => o.and(mut i)
+        .Or => o.or(i)
+        .Xor => o.xor(i)
+        .Shl | .Lshr | .Ashr => o.shift(i)
+        .Rotl => if o.c(i.args[1]) is .Some(0) { .Some(i.args[0]) } else { .None }
+        .Zext | .Sext => o.extend(i)
+        .Bswap => if o.op(i.args[0]) is .Bswap { .Some(o.arg(i.args[0], 0)) } else { .None }
+        .Trunc => o.truncate(i)
+        .Icmp(cc) => o.compare(cc, mut i)
+        .Fcmp(cc) => o.compare_floats(cc, i)
+        .Select => o.simplify_choice(i)
+        .Fneg => if o.op(i.args[0]) is .Fneg { .Some(o.arg(i.args[0], 0)) } else { .None }
+        .Fabs => {
+            if !(o.op(i.args[0]) is .Fneg | .Fabs) { return .None }
+            .Some(o.make1(.Fabs, i.ty, o.arg(i.args[0], 0)))
+        }
+        .Fptrunc | .Fpext => o.convert(i)
+        .Lane => o.lane(i.args[0], (i.imm.to_u64() & 0xffff_ffff))
+        .SetLane | .Splat | .Pack => o.assemble(i)
+        .Shuffle => o.shuffle(i)
+        .Part => if o.op(i.args[0]) is .MkPair { .Some(o.arg(i.args[0], i.imm.to_u64())) } else { .None }
+        _ => .None
+    }
+}
+
+/// Puts constants to the right, and the rest in one order.
+pub fn Opt.order(o: Opt, mut i: Inst) {
+    let commutes = i.op is .Add | .Mul | .And | .Or | .Xor | .Umin | .Umax | .Smin | .Smax | .Fadd | .Fmul
+    let swapped: Op = match i.op {
+        .Icmp(cc) => .Icmp(cc.swap())
+        _ if commutes => i.op
+        _ => return
+    }
+    let (a, b) = (i.args[0], i.args[1])
+    let (left, right) = (o.op(a) is .Const, o.op(b) is .Const)
+    let larger = commutes && left == right && a > b && !(i.op is .Add)
+    if (left && !right) || larger {
+        i.args = [b, a, i.args[2]]
+        i.op = swapped
+    }
+}
+
+/// The constant `i` is, where its operands or the bits known to be zero say so.
+pub fn Opt.constant(mut o: Opt, i: Inst) -> Option<u32> {
+    let ty = i.ty
+    if !ty.is_int() { return .None }
+    let count = i.arg_count()
+    let (a, b) = (i.args[0], i.args[1])
+    if count > 0 && o.f.ty(a).is_int() {
+        let from = o.f.ty(a)
+        if o.c(a) is .Some(x) {
+            if count == 1 {
+                if fold(i.op, ty, from, x, 0) is .Some(n) { return .Some(o.k(ty, n)) }
+            } else if count == 2 && o.c(b) is .Some(y) {
+                if i.op is .Icmp(cc) { return .Some(o.condition(cc.eval(x, y, from))) }
+                if fold(i.op, ty, from, x, y) is .Some(n) { return .Some(o.k(ty, n)) }
+            }
+        }
+    }
+    if i.op is .SymAddr | .SlotAddr | .Bitcast { return .None }
+    if o.zeros_of(i) == std.u64.MAX { .Some(o.k(ty, 0)) } else { .None }
+}
+
+/// The constant condition.
+pub fn Opt.condition(mut o: Opt, holds: bool) -> u32 { o.k(.I1, if holds { 1 } else { 0 }) }
+
+pub fn Opt.bitcast(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a) = (i.ty, i.args[0])
+    if o.f.ty(a) == ty { return .Some(a) }
+    let from = a
+    while o.op(from) is .Bitcast { from = o.arg(from, 0) }
+    if from != a { return .Some(o.make1(.Bitcast, ty, from)) }
+    let inner = o.f.at(a)
+    if inner.op is .Const {
+        let (low, high) = (inner.imm.to_u64(), o.f.high_bits(a))
+        return .Some(if ty.is_int() { o.k(ty, low) } else { o.vk(ty, low, high) })
+    }
+    if inner.op is .Undef {
+        let u = o.f.undef(ty)
+        o.track(u, 0)
+        return .Some(u)
+    }
+    // Lanes stay on the side that computes with them.
+    if ty == .F64 && o.double(a) is .Some(x) { return .Some(x) }
+    if inner.op is .Splat && ty.is_vector() && ty != .V2I64 && inner.ty.lane().bits() == ty.lane().bits() {
+        let x = o.make1(.Bitcast, ty.lane(), inner.args[0])
+        return .Some(o.make1(.Splat, ty, x))
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn Opt.add(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    let inner = o.f.at(a)
+    if o.c(b) is .Some(k) {
+        if k == 0 { return .Some(a) }
+        if inner.op is .Add && o.c(inner.args[1]) is .Some(j) {
+            if !short(ty, k) || words_to_add(ty, j + k) <= words_to_add(ty, j) {
+                return .Some(o.with_constant(.Add, ty, inner.args[0], j + k))
+            }
+        }
+    } else if inner.op is .Add && ty == .I64 && o.c(inner.args[1]) is .Some(j) {
+        // Move constants outward, to reach an address's offset.
+        let sum = o.make2(.Add, ty, inner.args[0], b)
+        return .Some(o.with_constant(.Add, ty, sum, j))
+    }
+    if o.op(b) is .Sub && o.c(o.arg(b, 0)) is .Some(0) { return .Some(o.make2(.Sub, ty, a, o.arg(b, 1))) }
+    .None
+}
+
+/// `v` without the constants added to it, and their sum.
+@overflow(wrap)
+pub fn Opt.without_constants(o: Opt, value: u32) -> (u32, u64) {
+    let v = value
+    let sum: u64 = 0
+    while o.op(v) is .Add {
+        let .Some(k) = o.c(o.arg(v, 1)) else { break }
+        sum += k
+        v = o.arg(v, 0)
+    }
+    (v, sum)
+}
+
+@overflow(wrap)
+pub fn Opt.sub(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    if o.c(b) is .Some(k) { return .Some(o.with_constant(.Add, ty, a, 0 - k)) }
+    if a == b { return .Some(o.k(ty, 0)) }
+    // (x + j) - (x + k), and either without its constant.
+    let (x, j) = o.without_constants(a)
+    let (y, k) = o.without_constants(b)
+    if x == y { .Some(o.k(ty, j - k)) } else { .None }
+}
+
+pub fn power_of_two(k: u64) -> bool { k != 0 && k & (k - 1) == 0 }
+
+pub fn Opt.mul(mut o: Opt, i: Inst) -> Option<u32> {
+    let .Some(k) = o.c(i.args[1]) else { return .None }
+    match k {
+        0 => .Some(i.args[1])
+        1 => .Some(i.args[0])
+        _ if power_of_two(k) => .Some(o.with_constant(.Shl, i.ty, i.args[0], k.trailing_zeros()))
+        _ => .None
+    }
+}
+
+pub fn Opt.and(mut o: Opt, mut i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    if a == b { return .Some(a) }
+    if o.c(b) is .Some(k) {
+        if k == 0 { return .Some(b) }
+        // Nothing outside the mask can be set.
+        if ~o.z(a) & ~k == 0 { return .Some(a) }
+        if o.op(a) is .And && o.c(o.arg(a, 1)) is .Some(j) {
+            return .Some(o.with_constant(.And, ty, o.arg(a, 0), j & k))
+        }
+        let x = o.demand(a, k, 6)
+        if x != a { return .Some(o.make2(.And, ty, x, b)) }
+        // Drop mask bits that are zero already, for one form of each mask.
+        if k & o.z(a) != 0 && !(o.op(a) is .Load) { i.args[1] = o.k(ty, k & ~o.z(a)) }
+        let inner = o.f.at(a)
+        match inner.op {
+            .Rotl => if o.c(inner.args[1]) is .Some(amount) {
+                return o.mask_rotation(ty, inner.args[0], (amount & 31), b, k)
+            }
+            .Select => if o.c(inner.args[1]).is_some() && o.c(inner.args[2]).is_some() {
+                let yes = o.make2(.And, ty, inner.args[1], b)
+                let no = o.make2(.And, ty, inner.args[2], b)
+                return .Some(o.choose(ty, inner.args[0], yes, no))
+            }
+            .Zext => {
+                let from = o.f.ty(inner.args[0])
+                if k <= from.mask() && from != .I1 {
+                    let low = o.with_constant(.And, from, inner.args[0], k)
+                    return .Some(o.make1(.Zext, ty, low))
+                }
+            }
+            _ => {}
+        }
+    }
+    if ty == .I1 { o.logic(true, a, b) } else { .None }
+}
+
+/// Rotations that only shift: `x` rotated left by `amount` and masked with `mask`, which is `k`.
+pub fn Opt.mask_rotation(mut o: Opt, ty: Ty, x: u32, amount: u64, mask: u32, k: u64) -> Option<u32> {
+    if amount == 0 { return .Some(o.make2(.And, ty, x, mask)) }
+    let low = (1u64 << amount) - 1
+    let shifted = if k & low == 0 {
+        o.with_constant(.Shl, ty, x, amount)
+    } else if k & ~low == 0 {
+        o.with_constant(.Lshr, ty, x, 32 - amount)
+    } else {
+        return .None
+    }
+    .Some(o.make2(.And, ty, shifted, mask))
+}
+
+pub fn Opt.or(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    if a == b { return .Some(a) }
+    if o.c(b) is .Some(k) {
+        if k == 0 { return .Some(a) }
+        if k == ty.mask() { return .Some(b) }
+        if o.op(a) is .Or && o.c(o.arg(a, 1)) is .Some(j) {
+            return .Some(o.with_constant(.Or, ty, o.arg(a, 0), j | k))
+        }
+    }
+    // Two masks of one value.
+    if o.op(a) is .And && o.op(b) is .And && o.arg(a, 0) == o.arg(b, 0) {
+        if o.c(o.arg(a, 1)) is .Some(j) && o.c(o.arg(b, 1)) is .Some(k) {
+            return .Some(o.with_constant(.And, ty, o.arg(a, 0), j | k))
+        }
+    }
+    if o.integer_idioms && (ty is .I32 | .I64) && (o.z(a) & o.z(b)) | 3 == std.u64.MAX {
+        // The two result bits must come from adjacent bits of the same source.
+        let low = if o.z(a) & 1 == 0 && o.z(b) & 1 != 0 { a } else { b }
+        let high = if low == a { b } else { a }
+        if o.z(low) & 2 != 0 && o.z(high) & 1 != 0 {
+            if o.bit(low, 0, 6) is .Of(source, bit) && o.bit(high, 1, 6) is .Of(other, next)
+                && source == other && next == bit + 1 && o.f.ty(source) == ty && next < ty.bits() {
+                let shifted = o.with_constant(.Lshr, ty, source, bit.to_u64())
+                return .Some(o.with_constant(.And, ty, shifted, 3))
+            }
+        }
+    }
+    if ty == .I1 { o.logic(false, a, b) } else { .None }
+}
+
+pub fn Opt.xor(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    let k = o.c(b)
+    if k is .Some(0) { return .Some(a) }
+    if a == b && ty.is_int() { return .Some(o.k(ty, 0)) }
+    let inner = o.f.at(a)
+    if k is .Some(bits) && inner.op is .Xor && o.c(inner.args[1]) is .Some(j) {
+        return .Some(o.with_constant(.Xor, ty, inner.args[0], j ^ bits))
+    }
+    if ty == .I1 && k is .Some(1) {
+        inner.op = match inner.op {
+            .Icmp(cc) => .Icmp(cc.not())
+            .Fcmp(cc) => .Fcmp(cc.not())
+            _ => return .None
+        }
+        return .Some(o.insert(inner, NONE))
+    }
+    .None
+}
+
+pub fn Opt.shift(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    let bits = ty.bits().to_u64()
+    if o.c(b) is .Some(s) {
+        if s == 0 { return .Some(a) }
+        let inner = o.f.at(a)
+        if inner.op is .Shl | .Lshr | .Ashr && o.c(inner.args[1]) is .Some(r) {
+            let x = inner.args[0]
+            if inner.op == i.op {
+                let sum = if i.op is .Ashr { std.num.min(r + s, bits - 1) } else { r + s }
+                if sum >= bits { return .Some(o.k(ty, 0)) }
+                return .Some(o.with_constant(i.op, ty, x, sum))
+            }
+            if r == s && inner.op is .Shl && i.op is .Lshr {
+                return .Some(o.with_constant(.And, ty, x, ty.mask() >> s))
+            }
+            if r == s && inner.op is .Lshr && i.op is .Shl {
+                return .Some(o.with_constant(.And, ty, x, (ty.mask() >> s) << s))
+            }
+        }
+        if i.op is .Lshr {
+            // The bits shifted out do not matter.
+            let x = o.demand(a, (ty.mask() >> s) << s, 4)
+            if x != a { return .Some(o.make2(.Lshr, ty, x, b)) }
+        }
+    }
+    if i.op is .Ashr && (o.z(a) >> (bits - 1)) & 1 != 0 { return .Some(o.make2(.Lshr, ty, a, b)) }
+    .None
+}
+
+pub fn Opt.extend(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a) = (i.ty, i.args[0])
+    let from = o.f.ty(a)
+    if from == ty { return .Some(a) }
+    if i.op is .Sext && from != .I1 && (o.z(a) >> (from.bits() - 1).to_u64()) & 1 != 0 {
+        return .Some(o.make1(.Zext, ty, a))
+    }
+    let x = o.arg(a, 0)
+    if o.op(a) is .Zext { return .Some(o.make1(.Zext, ty, x)) }
+    if o.op(a) is .Trunc && i.op is .Zext && o.z(x) | from.mask() == std.u64.MAX {
+        return .Some(o.make1(if o.f.ty(x).bits() > ty.bits() { .Trunc } else { .Zext }, ty, x))
+    }
+    .None
+}
+
+pub fn Opt.truncate(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a) = (i.ty, i.args[0])
+    if o.f.ty(a) == ty { return .Some(a) }
+    let inner = o.f.at(a)
+    let (x, y) = (inner.args[0], inner.args[1])
+    match inner.op {
+        .Trunc => return .Some(o.make1(.Trunc, ty, x))
+        .Zext | .Sext => {
+            let from = o.f.ty(x)
+            if from == ty { return .Some(x) }
+            return .Some(o.make1(if from.bits() > ty.bits() { .Trunc } else { inner.op }, ty, x))
+        }
+        // Compute in the narrow type where that costs nothing.
+        .Add | .Sub | .Mul | .And | .Or | .Xor if ty == .I32 => {
+            if o.op(x) is .Zext | .Sext | .Const && o.op(y) is .Zext | .Sext | .Const {
+                let left = o.make1(.Trunc, ty, x)
+                let right = o.make1(.Trunc, ty, y)
+                return .Some(o.make2(inner.op, ty, left, right))
+            }
+        }
+        .Shl | .Lshr if ty == .I32 && o.op(x) is .Zext => if o.c(y) is .Some(s) && s < 32 {
+            if inner.op is .Shl {
+                let low = o.make1(.Trunc, ty, x)
+                return .Some(o.with_constant(.Shl, ty, low, s))
+            }
+            if o.f.ty(o.arg(x, 0)) == .I32 { return .Some(o.with_constant(.Lshr, ty, o.arg(x, 0), s)) }
+        }
+        .Select => if o.c(y).is_some() || o.c(inner.args[2]).is_some() {
+            let yes = o.make1(.Trunc, ty, y)
+            let no = o.make1(.Trunc, ty, inner.args[2])
+            return .Some(o.choose(ty, x, yes, no))
+        }
+        _ => {}
+    }
+    if ty == .I1 {
+        return .Some(match o.bit(a, 0, 6) {
+            .Is(v) => v
+            .Of(v, k) => o.test_bit(v, k, true)
+        })
+    }
+    let low = o.demand(a, ty.mask(), 4)
+    if low != a { .Some(o.make1(.Trunc, ty, low)) } else { .None }
+}
+
+pub fn Opt.compare_floats(mut o: Opt, cc: Fcc, i: Inst) -> Option<u32> {
+    let (a, b) = (i.args[0], i.args[1])
+    if o.op(a) is .Const && !(o.op(b) is .Const) { return .Some(o.make2(.Fcmp(cc.swap()), i.ty, b, a)) }
+    // Widening both sides changes no comparison.
+    if o.op(a) is .Fpext && o.op(b) is .Fpext && !i.ty.is_vector() {
+        return .Some(o.make2(i.op, i.ty, o.arg(a, 0), o.arg(b, 0)))
+    }
+    .None
+}
+
+pub fn Opt.simplify_choice(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b, d) = (i.ty, i.args[0], i.args[1], i.args[2])
+    if b == d { return .Some(b) }
+    if o.narrowed(i) is .Some(x) { return .Some(x) }
+    if ty.is_vector() { return .None }
+    if o.c(a) is .Some(c) { return .Some(if c != 0 { b } else { d }) }
+    if o.fact(a) is .Some(holds) { return .Some(if holds { b } else { d }) }
+    if o.op(b) is .Undef { return .Some(d) }
+    if o.op(d) is .Undef { return .Some(b) }
+    if o.inverted(a) { return .Some(o.choose(ty, o.arg(a, 0), d, b)) }
+    let (yes, no) = (o.c(b), o.c(d))
+    if ty == .I1 {
+        if yes is .Some(x) {
+            if no.is_some() { return .Some(if x == 1 { a } else { o.not(a) }) }
+            if x == 1 { return .Some(o.make2(.Or, ty, a, d)) }
+            let opposite = o.not(a)
+            return .Some(o.make2(.And, ty, opposite, d))
+        }
+        if no is .Some(y) {
+            if y == 0 { return .Some(o.make2(.And, ty, a, b)) }
+            let opposite = o.not(a)
+            return .Some(o.make2(.Or, ty, opposite, b))
+        }
+    } else if yes is .Some(1) && no is .Some(0) {
+        return .Some(o.make1(.Zext, ty, a))
+    } else if yes is .Some(0) && no is .Some(1) {
+        let opposite = o.not(a)
+        return .Some(o.make1(.Zext, ty, opposite))
+    }
+    // An inner choice by the same condition.
+    if o.op(b) is .Select && o.arg(b, 0) == a { return .Some(o.choose(ty, a, o.arg(b, 1), d)) }
+    if o.op(d) is .Select && o.arg(d, 0) == a { return .Some(o.choose(ty, a, b, o.arg(d, 2))) }
+    .None
+}
+
+/// Between singles and doubles.
+pub fn Opt.convert(mut o: Opt, i: Inst) -> Option<u32> {
+    let ty = i.ty
+    let inner = o.f.at(i.args[0])
+    if i.op is .Fptrunc && inner.op is .Fpext { return .Some(inner.args[0]) }
+    if inner.op is .Splat {
+        let x = o.make1(i.op, ty.lane(), inner.args[0])
+        return .Some(o.make1(.Splat, ty, x))
+    }
+    if !(inner.op is .Const) { return .None }
+    let bits = inner.imm.to_u64()
+    if i.op is .Fptrunc && ty == .F32 { return .Some(o.vk(ty, single_bits(bits), 0)) }
+    if i.op is .Fpext && ty == .F64 { return .Some(o.vk(ty, std.f32.from_bits(bits.to_u32()).to_f64().to_bits(), 0)) }
+    .None
+}
+
+/// The bits of the single nearest to a double's.
+pub fn single_bits(double: u64) -> u64 { std.f64.from_bits(double).to_f32().to_bits().to_u64() }
+
+/// A lane of another vector that `value` is, whatever its type is called.
+pub fn Opt.lane_of(o: Opt, value: u32, n: i64) -> Option<u32> {
+    let v = value
+    while o.op(v) is .Bitcast { v = o.arg(v, 0) }
+    if o.op(v) is .Lane && o.f.at(v).imm == n { .Some(o.arg(v, 0)) } else { .None }
+}
+
+/// A vector put together from its lanes.
+pub fn Opt.assemble(mut o: Opt, i: Inst) -> Option<u32> {
+    let (ty, a, b) = (i.ty, i.args[0], i.args[1])
+    if ty == .V2I64 && o.in_doubles(i) is .Some(new) { return .Some(new) }
+    match i.op {
+        .SetLane => {
+            if o.lane(a, 1 - i.imm.to_u64()) is .Some(other) && !(o.op(other) is .Undef) {
+                let (first, second) = if i.imm == 0 { (b, other) } else { (other, b) }
+                return .Some(o.make2(.Pack, ty, first, second))
+            }
+            // A lane set twice in a row.
+            if o.op(a) is .SetLane && o.f.at(a).imm == i.imm {
+                return .Some(o.insert(Inst { op: .SetLane, ty, args: [o.arg(a, 0), b, NONE], imm: i.imm }, NONE))
+            }
+            // Putting a vector's own lane back.
+            if o.op(b) is .Lane && o.arg(b, 0) == a && o.f.at(b).imm == i.imm { return .Some(a) }
+        }
+        .Pack => {
+            if a == b { return .Some(o.make1(.Splat, ty, a)) }
+            // Both lanes of one vector, as they are or as other types of their size.
+            if o.lane_of(a, 0) is .Some(x) && o.lane_of(b, 1) is .Some(y) && x == y {
+                let from = o.f.ty(x)
+                if from.bits() == ty.bits() && from.lane().bits() == ty.lane().bits() {
+                    return .Some(o.make1(.Bitcast, ty, x))
+                }
+            }
+        }
+        _ => if o.op(a) is .Const {
+            let bits = o.f.at(a).imm.to_u64()
+            let (low, high) = if ty.lane().bits() == 32 { (bits | bits << 32, 0u64) } else { (bits, bits) }
+            return .Some(o.vk(ty, low, high))
+        }
+    }
+    .None
+}
+
+pub fn Opt.shuffle(mut o: Opt, i: Inst) -> Option<u32> {
+    if i.args[0] == i.args[1] && i.imm == 0b10 { return .Some(i.args[0]) }
+    let bits = i.imm.to_u64()
+    let x = o.lane(i.args[0], bits & 1)
+    let y = o.lane(i.args[1], (bits >> 1) & 1)
+    if x is .Some(first) && y is .Some(second) { .Some(o.make2(.Pack, i.ty, first, second)) } else { .None }
+}
+
+/// A conjunction or disjunction of conditions.
+pub fn Opt.logic(mut o: Opt, all: bool, a: u32, b: u32) -> Option<u32> {
+    if o.one_side(all, a, b) is .Some(v) { return .Some(v) }
+    if o.one_side(all, b, a) is .Some(v) { return .Some(v) }
+    let (i, j) = (o.f.at(a), o.f.at(b))
+    let same = i.args == j.args
+    if !same && !(i.args[0] == j.args[1] && i.args[1] == j.args[0]) { return .None }
+    if i.op is .Icmp(x) && j.op is .Icmp(other) {
+        let y = if same { other } else { other.swap() }
+        let (p, s) = parts(x)
+        let (q, t) = parts(y)
+        if s is .Some(one) && t is .Some(two) && one != two { return .None }
+        let bits = if all { p & q } else { p | q }
+        if bits == 0 || bits == 7 { return .Some(o.condition(bits == 7)) }
+        let cc = from_parts(bits, if s.is_some() { s } else { t })
+        return .Some(o.make2(.Icmp(cc), .I1, i.args[0], i.args[1]))
+    }
+    if i.op is .Fcmp(x) && j.op is .Fcmp(other) {
+        let y = if same { other } else { other.swap() }
+        let bits = if all { x.bits & y.bits } else { x.bits | y.bits }
+        if bits == 0 || bits == 15 { return .Some(o.condition(bits == 15)) }
+        return .Some(o.make2(.Fcmp(Fcc { bits }), .I1, i.args[0], i.args[1]))
+    }
+    .None
+}
+
+/// What `x` alone says about `x` and (or) `y`.
+pub fn Opt.one_side(mut o: Opt, all: bool, x: u32, y: u32) -> Option<u32> {
+    let known: Option<bool> = if o.c(x) is .Some(k) { .Some(k != 0) } else { o.fact(x) }
+    if known is .Some(holds) { return .Some(if holds == all { y } else { o.condition(!all) }) }
+    let i = o.f.at(x)
+    if (i.op is .And | .Or) && (i.args[0] == y || i.args[1] == y) {
+        // One implies the other, as in (x and p) and x, or absorbs it, as in (x or p) and x.
+        return .Some(if (i.op is .And) == all { x } else { y })
+    }
+    .None
+}
+
+/// Whether bit `k` of `v` is set (or clear).
+pub fn Opt.test_bit(mut o: Opt, v: u32, k: u32, set: bool) -> u32 {
+    let ty = o.f.ty(v)
+    if ty == .I1 { return if set { v } else { o.not(v) } }
+    let mask = o.k(ty, 1u64 << k.to_u64())
+    let zero = o.k(ty, 0)
+    let bit = o.make2(.And, ty, v, mask)
+    o.make2(.Icmp(if set { .Ne } else { .Eq }), .I1, bit, zero)
+}
+
+/// What an unsigned comparison of something at most `max` with `k` gives, if it is always that.
+priv fn bounded(cc: Cc, max: u64, k: u64) -> Option<bool> {
+    match cc {
+        .Ult if k == 0 => .Some(false)
+        .Uge if k == 0 => .Some(true)
+        .Ugt | .Ule if k == 0 => .None
+        .Ult if max < k => .Some(true)
+        .Ule if max <= k => .Some(true)
+        .Ugt if max <= k => .Some(false)
+        .Uge if max < k => .Some(false)
+        .Eq if k & ~max != 0 => .Some(false)
+        .Ne if k & ~max != 0 => .Some(true)
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+pub fn Opt.compare(mut o: Opt, cc: Cc, mut inst: Inst) -> Option<u32> {
+    let (a, b) = (inst.args[0], inst.args[1])
+    let ty = o.f.ty(a)
+    if ty.is_vector() { return .None }
+    if a == b { return .Some(o.condition(parts(cc).0 & 2 != 0)) }
+    let equality = cc is .Eq | .Ne
+    let .Some(k) = o.c(b) else {
+        // One order for equality.
+        if equality && a > b { inst.args = [b, a, NONE] }
+        return .None
+    }
+    if o.integer_idioms && o.op(a) is .Ctz && k == 1 && (cc is .Ult | .Uge) {
+        // A zero input either has the type's width in trailing zeros or is undefined.
+        return .Some(o.test_bit(o.arg(a, 0), 0, cc == .Ult))
+    }
+    let max = ~o.z(a)
+    if bounded(cc, max, k) is .Some(holds) { return .Some(o.condition(holds)) }
+    let (which, by_sign) = parts(cc)
+    if o.signs && by_sign == .Some(true) && (max | k) >> (ty.bits() - 1) & 1 == 0 {
+        return .Some(o.make2(.Icmp(from_parts(which, .Some(false))), .I1, a, b))
+    }
+    if k == 0 && cc is .Ugt | .Ule { return .Some(o.make2(.Icmp(if cc == .Ugt { .Ne } else { .Eq }), .I1, a, b)) }
+    if !equality { return .None }
+    let set = (cc == .Ne) == (k == 0)
+    if ty == .I1 { return .Some(if set { a } else { o.not(a) }) }
+    let i = o.f.at(a)
+    let (x, y) = (i.args[0], i.args[1])
+    match i.op {
+        .Zext => return .Some(o.against(inst.op, x, o.f.ty(x), k))
+        .Add => if o.c(y) is .Some(j) { return .Some(o.against(inst.op, x, ty, k - j)) }
+        .Sub | .Xor if k == 0 => return .Some(o.make2(inst.op, .I1, x, y))
+        .Select => if o.c(y).is_some() || o.c(i.args[2]).is_some() {
+            let yes = o.make2(inst.op, .I1, y, b)
+            let no = o.make2(inst.op, .I1, i.args[2], b)
+            if o.c(yes).is_some() || o.c(no).is_some() { return .Some(o.choose(.I1, x, yes, no)) }
+        }
+        _ => {}
+    }
+    // One possible bit: a test of it, wherever it came from.
+    if power_of_two(max) && (k == 0 || k == max) {
+        match o.bit(a, max.trailing_zeros().to_u32(), 8) {
+            .Is(v) => return .Some(if set { v } else { o.not(v) })
+            .Of(v, n) => {
+                if v != a && !(i.op is .And && v == x) { return .Some(o.test_bit(v, n, set)) }
+                if k != 0 { return .Some(o.against(.Icmp(if set { .Ne } else { .Eq }), a, ty, 0)) }
+            }
+        }
+    }
+    // A shift before a comparison with zero moves the mask instead.
+    if k == 0 && i.op is .And && o.op(x) is .Lshr && o.c(y) is .Some(m) && o.c(o.arg(x, 1)) is .Some(s) {
+        let mask = (m << s) & ty.mask()
+        if mask >> s == m {
+            let masked = o.with_constant(.And, ty, o.arg(x, 0), mask)
+            return .Some(o.make2(inst.op, .I1, masked, b))
+        }
+    }
+    .None
+}
+
+test "integer idioms compile to direct bit operations" {
+    let ctz = "declare i32 @llvm.cttz.i32(i32, i1)\ndefine i32 @f(i32 %x) {\nentry:\n  %count = call i32 @llvm.cttz.i32(i32 %x, i1 false)\n  %is = icmp ult i32 %count, 1\n  %bit = zext i1 %is to i32\n  ret i32 %bit\n}\n"
+    let bit = "define i32 @f(i32 %x) {\nentry:\n  %one = trunc i32 %x to i1\n  %bit = zext i1 %one to i32\n  ret i32 %bit\n}\n"
+    let extract = "define i32 @f(i32 %x) {\nentry:\n  %lo = lshr i32 %x, 29\n  %hi = lshr i32 %x, 30\n  %h = and i32 %hi, 1\n  %placed = shl i32 %h, 1\n  %l = and i32 %lo, 1\n  %two = or i32 %placed, %l\n  ret i32 %two\n}\n"
+    let field = "define i32 @f(i32 %x) {\nentry:\n  %shift = lshr i32 %x, 29\n  %two = and i32 %shift, 3\n  ret i32 %two\n}\n"
+    let ctz64 = ctz.replace("i32", "i64").replace("ult", "uge")
+    let clear64 = bit.replace("i32", "i64").replace(
+        "  %bit = zext i1 %one", "  %clear = xor i1 %one, true\n  %bit = zext i1 %clear",
+    )
+    let extract64 = extract.replace("i32", "i64").replace(", 29", ", 62").replace(", 30", ", 63")
+    let field64 = field.replace("i32", "i64").replace(", 29", ", 62")
+    for (source, simple) in [(ctz, bit), (extract, field), (ctz64, clear64), (extract64, field64)] {
+        let order = Order.none()
+        order.integer_idioms = true
+        let fast = compile_ordered(source, .MacosArm64, order)?
+        let normal = compile(source, .MacosArm64)?
+        let expected = compile(simple, .MacosArm64)?
+        assert fast.complete() && normal.complete() && expected.complete()
+        assert fast.object == expected.object
+        assert fast.object != normal.object
+    }
+    for (value, bit, field) in [(0u32, 0u32, 0u32), (1, 1, 0), (0x8000_0000, 0, 0), (0xffff_ffff, 1, 3)] {
+        assert (if value.trailing_zeros() < 1 { 1u32 } else { 0 }) == bit
+        assert value & 1 == bit
+        assert (value >> 29 & 1) | ((value >> 30 & 1) << 1) == field
+        assert value >> 29 & 3 == field
+    }
+}

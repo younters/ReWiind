@@ -1,0 +1,1049 @@
+/// Turns decoded draws, copies and clears into the command lists of a back end.
+namespace gpu
+
+/// Draw records (draws after merging adjacent ranges of one state) in one render pass.
+priv const MAX_BATCH: u64 = 4096
+/// Bindings keep old render targets alive independently of the decoded images' own limit. This
+/// limits that working set before it spills into the browser worker's spare pool. The estimate
+/// includes six bytes per texel.
+priv const BINDING_BYTES: u64 = if WEB { 16 << 20 } else { 64 << 20 }
+priv const MAX_BOUND_IMAGES: u64 = 256
+priv const MAX_PIPELINES: u64 = 2048
+priv const MAX_SAMPLERS: u64 = 512
+priv const MAX_BATCH_BYTES: u64 = 32 << 20
+/// A field that is submitted whole still goes to the GPU once a renderer's queued vertex, index
+/// and uniform bytes reach this many, so the queued lists stay small.
+priv const MAX_DEFERRED_UPLOAD: u64 = 16 << 20
+/// The most pipeline states kept for a later run.
+const MAX_DESCRIPTIONS: u64 = 512
+/// The uniform blocks a batch remembers for reuse.
+priv const UNIFORM_BLOCKS: u64 = 1024
+
+const PASSES: [Pass; 3] = [.Main, .Alpha, .Early]
+
+/// Why something cannot be done with these settings or on this device.
+pub struct Refused { pub reason: str }
+
+@derive(Copy)
+pub struct Options { pub scale: u32 = 1, pub efb_readbacks: bool = true }
+
+@derive(Copy)
+pub struct Statistics {
+    pub draws: u64 = 0
+    /// Visible draw commands using the general pipeline, before batching.
+    pub general_draws: u64 = 0
+    /// Changes of state that had to wait for their own pipeline because the general one was not
+    /// ready either.
+    pub general_misses: u64 = 0
+    /// Fields put together from the scaled copies their lines come from.
+    pub joined_fields: u64 = 0
+    /// Fields shown at the console's resolution from the pixels in RAM: no scaled copy has them.
+    pub unscaled_fields: u64 = 0
+    pub shaders: u64 = 0
+    /// Pipelines compiled when a draw needed them.
+    pub pipelines: u64 = 0
+    /// Pipelines taken from the background compiler.
+    pub pipelines_ahead: u64 = 0
+    pub approximated_logic: bool = false
+    /// Queue submissions of the rendering stream, and the lists they carried.
+    pub submits: u64 = 0
+    pub command_buffers: u64 = 0
+    /// Waits for the GPU at the end of fields whose pixels are not read.
+    pub field_waits: FieldWaits = FieldWaits {}
+    /// Uniform blocks written to batches, and draw states that reused an identical block already in
+    /// their batch instead of the one just before them.
+    pub uniform_blocks: u64 = 0
+    pub uniform_reuses: u64 = 0
+    /// The render passes the batches became, and what they carried.
+    pub flushes: Flushes = Flushes {}
+    /// Draws that kept the clip rectangle of the draw before: its registers were unchanged.
+    pub draw_reuses: u64 = 0
+    /// EFB copies read back before the machine asked for them.
+    pub early_reads: EarlyReads = EarlyReads {}
+}
+
+/// What made the renderer flush its batch.
+@derive(Copy, Eq, std.arena.Ordinal)
+enum FlushCause { DrawLimit, UploadLimit, ImageLimit, Copy, Readback, Reset, Other }
+
+/// Batches flushed into render passes, by what ended them, with the draws and upload bytes they
+/// carried. Empty flushes are not counted.
+@derive(Copy, Eq)
+pub struct Flushes {
+    /// By cause: the limits on draws, uploads and images, an EFB copy, an EFB read-back, a reset,
+    /// and any other.
+    pub causes: [u64; 7] = [0; 7]
+    /// Clears and direct EFB writes drawn among the draws, and the render passes that drew only
+    /// those. Neither is counted above.
+    pub fills: u64 = 0
+    pub fill_passes: u64 = 0
+    /// Draws in flushed batches, the draw records they became, and the states they used.
+    pub draws: u64 = 0
+    pub records: u64 = 0
+    pub states: u64 = 0
+    pub largest_draws: u64 = 0
+    pub largest_records: u64 = 0
+    /// Vertices added to batches, the zero bytes that started draws of another vertex layout at a
+    /// whole vertex of their own, and draws that planned a new state but produced no vertices.
+    pub vertices: u64 = 0
+    pub padding_bytes: u64 = 0
+    pub empty_plans: u64 = 0
+    /// Of those, draws whose plan was never built.
+    pub deferred_empty_plans: u64 = 0
+    pub vertex_bytes: u64 = 0
+    pub index_bytes: u64 = 0
+    pub uniform_bytes: u64 = 0
+    /// Deferred batches submitted early because their uploads reached their limit.
+    pub upload_submits: u64 = 0
+    /// Bound images dropped after a flush because there were too many, or too many bytes.
+    pub binding_drops: u64 = 0
+    pub binding_byte_drops: u64 = 0
+    /// Bindings recorded, and images bound anew.
+    pub bind_groups: u64 = 0
+    pub image_binds: u64 = 0
+}
+
+@derive(Copy)
+struct BoundImage { texture: gfx.Texture, from_copy: bool }
+
+@derive(Copy)
+struct Bindings { images: [u64; 8], samplers: [Sampling; 8], replacements: [u64; 8] }
+
+/// Batches and draws small enough to look at every vertex for the area of their pass.
+priv const MAX_BOUNDED_DRAWS: u64 = 64
+priv const MAX_BOUNDED_ELEMENTS: u64 = 64
+
+@derive(Copy)
+struct BatchDraw { start: u32, end: u32, indexed: bool, scissor: gfx.Rect, state: u32 }
+
+/// The pipelines a state draws with, by `Pass`.
+struct BatchState {
+    plan: Plan
+    uniform_offset: u32
+    bindings: Bindings
+    pipelines: [gfx.Pipeline; 3]
+    depths: [gfx.DepthState; 3]
+    ignores_depth: bool
+    /// The main and alpha pipelines for a pass without the depth buffer, once a batch needs them.
+    depthless: Option<[gfx.Pipeline; 2]>
+}
+
+/// A fill and the number of draw records before it.
+@derive(Copy)
+struct QueuedFill { before: u64, fill: Fill }
+
+/// The clip rectangle of the last draw and what it came from.
+@derive(Copy)
+struct ClipRect { valid: bool = false, xf: u64 = 0, bp: u64 = 0, fast: bool = false, rect: gfx.Rect = gfx.Rect { width: 0, height: 0 } }
+
+@derive(Copy)
+struct ImageConfig { anisotropy: u32, samples: u32, width: u32, replacements: bool }
+
+/// One EFB and everything drawn into it. The machine's own has those of the window's images inside.
+pub struct Renderer {
+    submission: Submission
+    scale: u32
+    reads_efb: bool = false
+    anisotropy: u32
+    samples: u32
+    colour: Image
+    depth: Image
+    blit: Blitter
+    /// The renderer of the enhanced window image, if there is one.
+    window: Vec<Renderer> = Vec.new()
+    /// The clears since the window image was made while the game ran, until every pixel of a picture
+    /// is known to be its own.
+    window_clears: Option<Vec<render.Clear>> = .None
+    wide: Vec<Widescreen> = Vec.new()
+    /// A field's lists are submitted together, also at each presentation.
+    batch_fields: bool = false
+    /// Whether draws can have textures from a pack.
+    replaces: bool = false
+    /// Whether the host looks at each draw's textures first, for a pack or to dump them.
+    inspects_draws: bool = false
+    /// Whether the window's images take textures from a pack.
+    has_pack: bool = false
+    lag: FieldLag = FieldLag {}
+    share_gradient_vertices: bool = false
+    fast_transform: bool = false
+    reuse_draws: bool = true
+    clip: ClipRect = ClipRect {}
+    msaa_valid: bool = true
+    formats: Formats = Formats {}
+    /// Whether the back end applies logic operations to the pixels' bits.
+    exact_logic: bool
+    reduced_msaa: [bool; 9] = [false; 9]
+    general: General = General {}
+    compiler: Compiler = Compiler {}
+    pipelines: Map<PipelineKey, gfx.Pipeline> = Map.new()
+    /// Pipelines that ignore depth, compiled for render passes without the depth buffer.
+    depthless_pipelines: Map<PipelineKey, gfx.Pipeline> = Map.new()
+    /// The states whose pipelines this renderer compiled itself, for the host to keep.
+    descriptions: Vec<Vec<u32>> = Vec.new()
+    shaders: Map<ShaderKey, gfx.Shader> = Map.new()
+    /// The textures bound for images, by image id. Id 0 is the empty one.
+    bound: Map<u64, BoundImage> = Map.new()
+    bound_replacements: Map<u64, gfx.Texture> = Map.new()
+    bound_bytes: u64 = 0
+    decoded: Contents = Contents.new()
+    samplers: Map<Sampling, gfx.Sampler> = Map.new()
+    packed: Packed = Packed.new()
+    uniforms: Vec<u8> = Vec.new()
+    /// The offsets of this batch's uniform blocks, by a hash of their bytes.
+    uniform_blocks: Map<u64, u64> = Map.new()
+    uniform_stride: u64
+    draws: Vec<BatchDraw> = Vec.new()
+    fills: Vec<QueuedFill> = Vec.new()
+    batch_draw_count: u64 = 0
+    batch_states: Vec<BatchState> = Vec.new()
+    last_state: DrawState = DrawState.new()
+    transform: transform.Cache = transform.Cache.new()
+    stats: Statistics = Statistics {}
+    /// Whether it says what it cannot draw exactly. The window's images stay silent.
+    reports: bool = false
+    fog_range_reported: bool = false
+    pending_read: Option<EfbRead> = .None
+    ready_read: Option<EfbSnapshot> = .None
+    /// A finished read whose slots serve the next one (the browser's).
+    spare_read: Option<EfbRead> = .None
+    capture_slot: Option<Transfer> = .None
+    copy_reads: Map<render.Range, CopyRead> = Map.new()
+    early: Guess<CopyRead> = Guess.new()
+}
+
+fn uniform_step(alignment: u32, size: u64) -> u64 {
+    let step = alignment.to_u64()
+    (size + step - 1) / step * step
+}
+
+fn Renderer.new(mut d: Device, scale: u32, config: ImageConfig) -> Renderer needs { gfx.Gpu } fails { Refused } {
+    if scale < 1 || scale > 4 { fail Refused { reason: "GPU scale must be between 1 and 4" } }
+    let height = render.HEIGHT * scale
+    if std.num.max(config.width, height) > d.max_texture_size {
+        fail Refused { reason: "GPU texture limit is too small for the selected EFB scale" }
+    }
+    let single = config.samples == 1
+    let base = gfx.TextureDesc { width: config.width, height, samples: config.samples, roles: gfx.TARGET | gfx.ZEROED }
+    let readable = if single { gfx.COPY_SOURCE } else { 0 }
+    let colour = d.create(gfx.TextureDesc { roles: base.roles | gfx.SAMPLED | readable, ..base })
+    let depth_roles = base.roles | readable | (if single { gfx.SAMPLED } else { 0 })
+    let depth = d.create(gfx.TextureDesc { format: .Depth32f, roles: depth_roles, ..base })
+    let empty = d.create(gfx.TextureDesc { width: 1, height: 1, roles: gfx.SAMPLED })
+    let uniform_stride = uniform_step(d.uniform_alignment, shader.UNIFORM_SIZE)
+    let blit = Blitter.new(mut d, config.samples, config.width != render.WIDTH * scale)
+    let e = Renderer {
+        submission: Submission.new(), scale, anisotropy: config.anisotropy, samples: config.samples, colour, depth, blit: move blit
+        replaces: config.replacements, uniform_stride, exact_logic: gfx.Gpu.caps().logic_op
+    }
+    e.bound.insert(0, BoundImage { texture: empty.id, from_copy: false })
+    let plain = Sampling.new(0, 0)
+    e.make_sampler(mut d, plain)
+    e.make_sampler(mut d, plain.minification())
+    e
+}
+
+/// Lets go of everything the renderer made. Its unsubmitted lists are dropped with it.
+pub fn Renderer.close(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    for image in mut e.window { image.close(mut d) }
+    for wide in mut e.wide { wide.close(mut d) }
+    e.stop_compiling(mut d)
+    e.close_reads(mut d)
+    if e.capture_slot is .Some(slot) { slot.close(mut d) }
+    e.submission.list.reset()
+    e.decoded.clear(mut d)
+    e.drop_bindings(mut d)
+    if e.bound.lookup(0) is .Some(empty) { d.drop(empty.texture) }
+    e.blit.close(mut d)
+    e.release_pipelines(mut d)
+    for sampler in e.samplers.values_view() { gfx.Gpu.release_sampler(sampler) }
+    for pipeline in e.general.variants.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+    gfx.Gpu.destroy_shader(e.general.module)
+    d.drop(e.colour.id)
+    d.drop(e.depth.id)
+}
+
+/// Runs `f` for the renderer of each of the window's own images: other sampling, geometry or
+/// textures than the machine's.
+fn Renderer.each_window_image(mut e: Renderer, mut d: Device, f: |mut Renderer, mut Device| -> ()) {
+    for image in mut e.window { f(mut image, mut d) }
+    for wide in mut e.wide {
+        for image in mut wide.image { f(mut image, mut d) }
+        for image in mut wide.single_sample { f(mut image, mut d) }
+    }
+}
+
+/// Takes the settings a window's image shares with the machine's renderer.
+fn Renderer.follow(mut e: Renderer, owner: Renderer) {
+    e.share_gradient_vertices = owner.share_gradient_vertices
+    e.fast_transform = owner.fast_transform
+    if owner.batch_fields {
+        e.submission.deferred = true
+        e.batch_fields = true
+    }
+}
+
+/// Collects a field's work and submits it together: at each presentation, before every read-back,
+/// before a host surface shows a presented target, and when a renderer's uploads reach their limit.
+/// On native back ends the work is one command buffer. A back end limits the submissions in flight,
+/// so with one for each pass, recording waited for the GPU many times a field. The window's images,
+/// now and later, join in: their work samples this renderer's copies and stays in the order it was
+/// recorded.
+pub fn Renderer.batch_field_submissions(mut e: Renderer, mut d: Device) {
+    e.submission.deferred = true
+    e.batch_fields = true
+    e.each_window_image(mut d) { mut image, mut device => image.batch_field_submissions(mut device) }
+}
+
+/// Lets strips, fans and quads share their vertices through indices even when their texture
+/// sampling depends on gradients. Only for a back end whose texture gradients at an edge do not
+/// depend on whether its triangles share vertices: on Metal they can.
+pub fn Renderer.set_share_gradient_vertices(mut e: Renderer, mut d: Device) {
+    e.share_gradient_vertices = true
+    e.each_window_image(mut d) { mut image, mut device => image.set_share_gradient_vertices(mut device) }
+}
+
+/// Selects the fast CPU vertex transform for triangle draws, which leaves clipping to the GPU and
+/// works out only what the draw's shaders read. Off, every draw keeps the exact transform.
+/// Widescreen draws always do.
+pub fn Renderer.set_fast_transform(mut e: Renderer, mut d: Device, enabled: bool) {
+    if e.fast_transform == enabled { return }
+    e.fast_transform = enabled
+    e.each_window_image(mut d) { mut image, mut device => image.set_fast_transform(mut device, enabled) }
+}
+
+/// Whether draws keep what the draw before worked out from registers that have not changed since,
+/// and plan their pipelines only once the fast transform finds something to draw. On by default.
+pub fn Renderer.set_draw_reuse(mut e: Renderer, mut d: Device, enabled: bool) {
+    e.reuse_draws = enabled
+    e.clip.valid = false
+    e.transform.set_setup_reuse(enabled)
+    e.each_window_image(mut d) { mut image, mut device => image.set_draw_reuse(mut device, enabled) }
+}
+
+pub fn Renderer.statistics(e: Renderer, d: Device) -> Statistics {
+    let (submits, command_buffers) = d.submission_counts(e.submission)
+    Statistics { submits, command_buffers, early_reads: e.early.stats, ..e.stats }
+}
+
+pub fn Renderer.transform_statistics(e: Renderer) -> transform.Statistics { e.transform.statistics() }
+
+/// Sends a batched field to the GPU before anything outside the batch must see it.
+fn Renderer.submit_batch(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
+    if e.batch_fields { d.finish_batch(mut e.submission) }
+}
+
+fn Renderer.target(e: Renderer) -> EfbTarget { EfbTarget { colour: e.colour.id, depth: e.depth.id, scale: e.scale } }
+
+/// Forgets the machine's pictures and clears the EFB.
+fn Renderer.reset(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    e.window_clears = .None
+    for wide in mut e.wide { wide.reset(mut d) }
+    for image in mut e.window { image.reset(mut d) }
+    e.flush_for(mut d, .Reset)
+    e.drop_bindings(mut d)
+    e.decoded.clear(mut d)
+    e.close_reads(mut d)
+    e.ready_read = .None
+    let target = e.target()
+    e.blit.reset(mut d, mut e.submission, target)
+    e.msaa_valid = true
+    e.formats = Formats {}
+}
+
+/// Lets go of the reads on their way.
+priv fn Renderer.close_reads(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
+    if e.pending_read is .Some(read) { read.close(mut d) }
+    if e.spare_read is .Some(read) { read.close(mut d) }
+    e.pending_read = .None
+    e.spare_read = .None
+    for read in e.copy_reads.values_view() { read.transfer.close(mut d) }
+    e.copy_reads.clear()
+    for read in e.early.clear() { read.transfer.close(mut d) }
+}
+
+/// The footprint of a copy's rectangle and its rows of filter taps, in EFB pixels.
+priv fn read_area(rect: render.Rect, scale: u32) -> gfx.Rect {
+    gfx.Rect { x: rect.x * scale, y: rect.y.saturating_sub(1) * scale, width: rect.width * scale, height: (rect.height + 2) * scale }
+}
+
+fn Renderer.copy_efb(mut e: Renderer, mut d: Device, copy: render.Copy, images: render.Images) needs { gfx.Gpu, Workshop } {
+    // A batch of fills alone stays queued for the next render pass when none of them changes what
+    // the copy reads.
+    let reads_depth = copy.state.bp(0x43) & 7 == 3
+    let area = read_area(copy.rect, e.scale)
+    if e.draws.is_empty() && !e.fills.any({ queued => !queued.fill.spares(reads_depth, area) }) {
+        e.last_state.forget()
+    } else {
+        e.flush_for(mut d, .Copy)
+    }
+    let target = e.target()
+    e.blit.copy_target(mut d, mut e.submission, target, copy, .None, copy.pending_ram)
+    if !WEB { e.read_early(mut d, copy) }
+    e.copy_window(mut d, copy)
+    let depth = e.depth.id
+    for wide in mut e.wide {
+        if wide.copy_efb(mut d, copy, images, depth) {
+            report_reduced_msaa(mut e.reduced_msaa, mut d, 1, "wide picture requires single-sample pixel operations")
+        }
+    }
+}
+
+fn Renderer.release_copy(mut e: Renderer, mut d: Device, range: render.Range) needs { gfx.Gpu } {
+    if e.copy_reads.remove(range) is .Some(read) { read.transfer.close(mut d) }
+    e.blit.release_copy(range)
+}
+
+priv fn covers_rect(outer: render.Rect, inner: render.Rect) -> bool { Bounds.of(outer).covers(Bounds.of(inner)) }
+
+fn Renderer.clear(mut e: Renderer, mut d: Device, clear: render.Clear) needs { gfx.Gpu, Workshop } {
+    let defines = defines_pixels(clear)
+    if defines && e.window_clears is .Some(_) {
+        let clears = std.mem.replace(mut e.window_clears, .None) ?? Vec.new()
+        clears.retain { previous => !covers_rect(clear.rect, previous.rect) }
+        if !clears.any({ previous => covers_rect(previous.rect, clear.rect) }) { clears.push(clear) }
+        e.window_clears = .Some(move clears)
+    }
+    if clear.colour_mask && clear.format != 3 { e.formats.wrote(clear.rect, word_format(clear.format)) }
+    for wide in mut e.wide { wide.clear(mut d, clear) }
+    for image in mut e.window { image.clear(mut d, clear) }
+    if e.samples > 1 && defines && covers_efb(clear) { e.msaa_valid = true }
+    let fill = e.blit.clear(mut d, e.samples, e.scale, clear, .Always)
+    e.queue_fill(mut d, fill)
+}
+
+fn Renderer.write(mut e: Renderer, mut d: Device, format: u32, write: EfbWrite) needs { gfx.Gpu, Workshop } {
+    for image in mut e.window { image.write(mut d, format, write) }
+    let fill = e.blit.poke(mut d, e.samples, e.scale, format, write)
+    e.queue_fill(mut d, fill)
+    for wide in mut e.wide { wide.poke(mut d) }
+}
+
+/// Adds a clear or direct EFB write to the batch after the draws so far. The pass that draws them
+/// draws it in its place, so it changes the EFB exactly as a render pass of its own between them
+/// would.
+fn Renderer.queue_fill(mut e: Renderer, mut d: Device, wanted: Option<Fill>) needs { gfx.Gpu, Workshop } {
+    let .Some(fill) = wanted else { return }
+    if e.draws.len() + e.fills.len() >= MAX_BATCH { e.flush_for(mut d, .DrawLimit) }
+    e.stats.flushes.fills += 1
+    e.fills.push(QueuedFill { before: e.draws.len(), fill })
+}
+
+/// Draws one draw, and again into the window's own images.
+pub fn Renderer.draw(mut e: Renderer, mut d: Device, draw: render.Draw, images: render.Images, replacements: Option<[Replacement; 8]>) needs { gfx.Gpu, Workshop } {
+    let _ = e.draw_shared(mut d, draw, images, [], Variation {})
+    if e.window.is_empty() && e.wide.is_empty() { return }
+    let guest = e.guest_textures(draw, images)
+    for image in mut e.window {
+        let _ = image.draw_shared(mut d, draw, images, [], Variation { guest: .Some(guest), replacements })
+    }
+    for wide in mut e.wide { wide.draw(mut d, draw, guest, replacements) }
+}
+
+/// The textures this renderer has for the draw's images.
+priv fn Renderer.guest_textures(e: Renderer, draw: render.Draw, images: render.Images) -> Guest {
+    let guest = Guest {}
+    for map in 0..8u64 {
+        let id = draw.inputs.images[map]
+        if id == 0 { continue }
+        if e.bound.lookup(id) is .Some(bound) {
+            guest.uploaded[map] = bound.texture
+            if bound.from_copy { guest.retained[map] = bound.texture }
+        } else if images.get(id) is .Some(image) && e.blit.retained_texture(image) is .Some(texture) {
+            guest.retained[map] = texture
+        }
+    }
+    guest
+}
+
+/// Whether the image's texture is, or would be, an EFB copy.
+pub fn Renderer.uses_retained_copy(e: Renderer, image: render.Image) -> bool {
+    if e.bound.lookup(image.id) is .Some(bound) { bound.from_copy } else { e.blit.samples_copy(image, e.scale) }
+}
+
+/// Whether `Renderer.draw_run` may draw runs of `primitive` with the settings as they are.
+pub fn Renderer.merges_runs(e: Renderer, primitive: gx.Primitive) -> bool {
+    !e.inspects_draws && e.fast_transform && e.reuse_draws && e.window.is_empty() && e.wide.is_empty() && fast_primitive(primitive)
+}
+
+/// Draws the draws that `counts` divides the vertices of `draw` into, which share everything else,
+/// as `Renderer.draw` would one by one. Returns false, having drawn nothing, when they have to be
+/// drawn that way.
+pub fn Renderer.draw_run(mut e: Renderer, mut d: Device, draw: render.Draw, images: render.Images, counts: [u16]) -> bool needs { gfx.Gpu, Workshop } {
+    e.merges_runs(draw.primitive) && e.draw_shared(mut d, draw, images, counts, Variation {})
+}
+
+/// Draws the run that `r` just gave as one, if its draws need not be drawn one by one. Otherwise `r`
+/// goes on to give them.
+pub fn Renderer.play_run(mut e: Renderer, mut d: Device, mut r: render.Reader) needs { gfx.Gpu, Workshop } fails { render.Error } {
+    if !e.merges_runs(r.draw().primitive) { return }
+    r.decode_run()?
+    if e.draw_run(mut d, r.draw(), r.images(), r.counts()) { r.finish_run() }
+}
+
+/// The part of the EFB the draw may touch. The fast transform leaves clipping to the GPU, which
+/// clips to the EFB rather than to the GX viewport, so the scissor keeps its draws inside that too.
+priv fn Renderer.clip_rect(mut e: Renderer, state: gx.State, fast: bool, wide: Option<Mapping>) -> gfx.Rect {
+    if wide is .Some(mapping) { return mapping.scissor(scissor(state), state, e.scale) }
+    // The rectangle comes from the BP scissor and the XF viewport alone.
+    let versions = state.bank_versions()
+    let known = e.clip
+    if e.reuse_draws && known.valid && known.xf == versions[5] && known.bp == versions[6] && known.fast == fast {
+        e.stats.draw_reuses += 1
+        return known.rect
+    }
+    let s = scissor(state)
+    let rect = gfx.Rect { x: s.x * e.scale, y: s.y * e.scale, width: s.width * e.scale, height: s.height * e.scale }
+    if fast { rect = within_viewport(rect, state, e.scale) }
+    e.clip = ClipRect { valid: true, xf: versions[5], bp: versions[6], fast, rect }
+    rect
+}
+
+/// Whether the last state was bound with other replacements.
+priv fn Renderer.replacements_changed(e: Renderer, replacements: Option<[Replacement; 8]>) -> bool {
+    if e.batch_states.is_empty() { return false }
+    let .Some(all) = replacements else { return false }
+    let bound = e.batch_states[e.batch_states.len() - 1].bindings.replacements
+    for map in 0..8u64 {
+        if bound[map] != all[map].id { return true }
+    }
+    false
+}
+
+/// The draw's texture maps with linear filtering between mips: those anisotropic filtering applies
+/// to when it is on.
+priv fn mipmapped_linear(draw: render.Draw) -> u32 {
+    let mask: u32 = 0
+    for map in 0..8u64 {
+        let filter = (draw.state.bp(0x80 + (map / 4 * 32 + map % 4).to_u8()) >> 5) & 7
+        if draw.inputs.images[map] != 0 && filter >= 4 && filter <= 6 { mask |= 1u32 << map.to_u32() }
+    }
+    mask
+}
+
+/// The draw's pipelines, given the pixels it finds. Notes the format it leaves them in.
+priv fn Renderer.plan(mut e: Renderer, draw: render.Draw, maps: DrawMaps, bitwise: bool) -> Plan {
+    let control = draw.state.bp(0x43)
+    let format = word_format(control)
+    let repack = false
+    if bitwise {
+        repack = (format is .Some(_)) && e.formats.under(draw) is .Some(stored) && format != Option.Some(stored)
+    } else if writes_colour(draw.state.bp(0x41)) && control & 7 != 3 {
+        e.formats.wrote(scissor(draw.state), format)
+    }
+    let anisotropic_maps = if e.anisotropy > 1 { mipmapped_linear(draw) } else { 0 }
+    Plan.new(draw, maps, e.anisotropy, anisotropic_maps, LogicMode { exact: e.exact_logic, repack })
+}
+
+/// Keeps the draw's state for a later run.
+fn Renderer.describe(mut e: Renderer, draw: render.Draw, maps: DrawMaps, repack: bool) {
+    if e.descriptions.len() >= MAX_DESCRIPTIONS { return }
+    e.descriptions.push(plan_description(draw, maps, if WEB && e.general.on { 0 } else { mipmapped_linear(draw) }, repack))
+}
+
+/// A draw, or with `counts` a run of them. Returns false if a run has to be drawn one by one;
+/// nothing is drawn then.
+fn Renderer.draw_shared(mut e: Renderer, mut d: Device, draw: render.Draw, images: render.Images, counts: [u16], how: Variation) -> bool needs { gfx.Gpu, Workshop } {
+    let draws = std.num.max(counts.len(), 1)
+    e.stats.draws += draws
+    let fast = e.fast_transform && (how.wide is .None) && fast_primitive(draw.primitive)
+    let clip = e.clip_rect(draw.state, fast, how.wide)
+    if clip.width == 0 || clip.height == 0 { return true }
+    // Merged draws cost nothing more to record, so the limit counts draw records.
+    if e.draws.len() + e.fills.len() >= MAX_BATCH {
+        e.flush_for(mut d, .DrawLimit)
+    } else if e.packed.vertices.len() + e.packed.indices.len() > MAX_BATCH_BYTES {
+        e.flush_for(mut d, .UploadLimit)
+    }
+    let bitwise = bitwise_logic(draw.state.bp(0x41)) is .Some(_)
+    let changes_state = bitwise || !e.last_state.matches(draw) || e.replacements_changed(how.replacements)
+    // The fast transform's position pass needs no vertex layout, so it runs first: a draw it leaves
+    // nothing of (a culled or clipped-away one) neither plans its pipelines nor pads the vertices.
+    let pass: transform.FastPass = .Exact
+    if fast && e.reuse_draws {
+        pass = begin_fast_run(draw, counts, mut e.transform)
+        if counts.len() != 0 && pass is .Exact {
+            e.stats.draws -= draws
+            return false
+        }
+        if pass is .Done(_) {
+            if changes_state {
+                e.stats.flushes.empty_plans += 1
+                e.stats.flushes.deferred_empty_plans += 1
+            }
+            return true
+        }
+    }
+    let maps = DrawMaps.of(draw, images)
+    // A draw that changes state plans its pipelines before its vertices are packed: the plan
+    // chooses the vertex layout.
+    let planned: Option<Plan> = .None
+    let layout = Layout.new(shader.ALL_INPUTS)
+    if changes_state {
+        let plan = e.plan(draw, maps, bitwise)
+        e.select_pipeline(mut d, mut plan, draw, maps)
+        layout = plan.layout
+        planned = .Some(move plan)
+    } else {
+        layout = e.batch_states[e.batch_states.len() - 1].plan.layout
+    }
+    let unaligned = e.packed.vertices.len()
+    let first_vertex = align_vertices(mut e.packed.vertices, layout.stride)
+    let padding = e.packed.vertices.len() - unaligned
+    let first_index = e.packed.indices.len()
+    let indexed_shapes = use_indices(draw, maps, e.share_gradient_vertices)
+    if fast {
+        if !e.reuse_draws { pass = begin_fast_run(draw, [], mut e.transform) }
+        finish_fast(draw, pass, mut e.transform, mut e.packed, layout, indexed_shapes)
+    } else {
+        let mapping: Option<Widened> = .None
+        if how.wide is .Some(wide) {
+            mapping = .Some(Widened { horizontal: wide.viewport(draw.state), width: e.colour.desc.width.to_f32() / e.scale.to_f32() })
+        }
+        append_shapes(draw, mut e.transform, mut e.packed, mapping, layout, indexed_shapes)
+    }
+    let end_vertex = vertex_count(e.packed.vertices, layout.stride)
+    if end_vertex == first_vertex {
+        // An empty draw leaves no padding, the same whether or not its plan was deferred.
+        e.packed.vertices.truncate(unaligned)
+        if planned is .Some(_) { e.stats.flushes.empty_plans += 1 }
+        return true
+    }
+    e.stats.flushes.padding_bytes += padding
+    e.stats.flushes.vertices += (end_vertex - first_vertex).to_u64()
+    let indexed = e.packed.indices.len() != first_index
+    let start = if indexed { (first_index / 4).to_u32() } else { first_vertex }
+    let end = if indexed { (e.packed.indices.len() / 4).to_u32() } else { end_vertex }
+    if move planned is .Some(plan) {
+        e.prepare_draw(mut d, draw, images, maps, how, move plan)
+        e.last_state.update(draw)
+    }
+    e.record_draw(BatchDraw { start, end, indexed, scissor: clip, state: (e.batch_states.len() - 1).to_u32() })
+    e.batch_draw_count += draws
+    if e.bound_bytes > BINDING_BYTES { e.flush_for(mut d, .ImageLimit) }
+    true
+}
+
+/// Adds a draw record, or lengthens the last one: single-pass triangle lists can keep their
+/// original primitive order in one range.
+@inline
+priv fn Renderer.record_draw(mut e: Renderer, draw: BatchDraw) {
+    let state = draw.state.to_u64()
+    if e.batch_states[state].plan.general { e.stats.general_draws += 1 }
+    let count = e.draws.len()
+    let single_pass = e.batch_states[state].plan.early.is_empty() && e.batch_states[state].plan.alpha.is_empty()
+    let follows_fill = !e.fills.is_empty() && e.fills[e.fills.len() - 1].before == count
+    if single_pass && !follows_fill && count != 0 {
+        let last = e.draws[count - 1]
+        if last.state == draw.state && last.scissor == draw.scissor && last.indexed == draw.indexed && last.end == draw.start {
+            e.draws[count - 1].end = draw.end
+            return
+        }
+    }
+    e.draws.push(draw)
+}
+
+priv fn Renderer.make_sampler(mut e: Renderer, mut d: Device, sampling: Sampling) needs { gfx.Gpu } {
+    if !e.samplers.contains(sampling) { e.samplers.insert(sampling, gfx.Gpu.create_sampler(sampling.desc())) }
+}
+
+/// Finds or makes the texture for an image of a draw.
+priv fn Renderer.bind_image(mut e: Renderer, mut d: Device, image: render.Image, images: render.Images, map: u64, guest: Option<Guest>) needs { gfx.Gpu } {
+    let retained: Option<gfx.Texture> = .None
+    let uploaded = gfx.Texture {}
+    if guest is .Some(textures) {
+        if !textures.retained[map].is_none() {
+            d.hold(textures.retained[map])
+            retained = .Some(textures.retained[map])
+        }
+        uploaded = textures.uploaded[map]
+    } else {
+        retained = e.blit.sample_texture(mut d, mut e.submission, image, e.scale)
+    }
+    let texture = gfx.Texture {}
+    if retained is .Some(copy) {
+        texture = copy
+    } else if !uploaded.is_none() {
+        d.hold(uploaded)
+        texture = uploaded
+    } else {
+        texture = e.decoded.resolve(mut d, images.contents(image))
+    }
+    e.bound.insert(image.id, BoundImage { texture, from_copy: retained is .Some(_) })
+    e.stats.flushes.image_binds += 1
+    e.bound_bytes += image.size[0].to_u64() * image.size[1].to_u64() * 6
+}
+
+/// Binds what the draw samples. Returns its bindings, its texture sizes and the maps with a
+/// replacement.
+priv fn Renderer.bind_draw(mut e: Renderer, mut d: Device, draw: render.Draw, images: render.Images, how: Variation) -> (Bindings, [[u32; 2]; 8], u32) needs { gfx.Gpu } {
+    let plain = Sampling.new(0, 0)
+    let bindings = Bindings { images: draw.inputs.images, samplers: [plain; 8], replacements: [0; 8] }
+    let sizes: [[u32; 2]; 8] = [[1; 2]; 8]
+    let replaced: u32 = 0
+    for map in 0..8u64 {
+        let id = draw.inputs.images[map]
+        if images.get(id) is .Some(image) {
+            sizes[map] = image.size
+            bindings.samplers[map] = Sampling.of_map(draw.state, map)
+            if !e.bound.contains(id) { e.bind_image(mut d, image, images, map, how.guest) }
+            if e.replaces && how.replacements is .Some(all) && all[map].id != 0 {
+                let replacement = all[map]
+                bindings.replacements[map] = replacement.id
+                replaced |= 1u32 << map.to_u32()
+                if !e.bound_replacements.contains(replacement.id) {
+                    e.bound_bytes += replacement.bytes
+                    d.hold(replacement.texture)
+                    e.bound_replacements.insert(replacement.id, replacement.texture)
+                }
+            }
+        }
+        e.make_sampler(mut d, bindings.samplers[map])
+        e.make_sampler(mut d, bindings.samplers[map].minification())
+    }
+    (bindings, sizes, replaced)
+}
+
+@inline
+priv fn colours_of(flat: [i32; 16]) -> [[i32; 4]; 4] {
+    let out: [[i32; 4]; 4] = [[0; 4]; 4]
+    for i in 0..16u64 { out[i / 4][i % 4] = flat[i] }
+    out
+}
+
+@inline
+priv fn constants_of(flat: [u8; 16]) -> [[u8; 4]; 4] {
+    let out: [[u8; 4]; 4] = [[0; 4]; 4]
+    for i in 0..16u64 { out[i / 4][i % 4] = flat[i] }
+    out
+}
+
+/// Whether the batch's uniform bytes at `offset` are `block`.
+@inline
+priv fn Renderer.has_block(e: Renderer, offset: u64, block: [u8]) -> bool {
+    std.slice.eq<u8>(e.uniforms.view_of()[offset..offset + block.len()], block)
+}
+
+/// Where the batch's uniforms have this block, added if they do not.
+priv fn Renderer.place_uniforms(mut e: Renderer, block: [u8]) -> u32 {
+    // A pipeline or texture binding can change without changing the uniform bytes.
+    if !e.batch_states.is_empty() {
+        let last = e.batch_states[e.batch_states.len() - 1].uniform_offset
+        if e.has_block(last.to_u64(), block) { return last }
+    }
+    // States often return to one used earlier in the batch.
+    let hash = std.hash.wyhash(block, 0)
+    if e.uniform_blocks.lookup(hash) is .Some(known) && e.has_block(known, block) {
+        e.stats.uniform_reuses += 1
+        return known.to_u32()
+    }
+    let offset = e.uniforms.len()
+    e.uniforms.push_bytes(block)
+    e.uniforms.resize_u8(offset + e.uniform_stride, 0)
+    e.stats.uniform_blocks += 1
+    if e.uniform_blocks.len() < UNIFORM_BLOCKS { e.uniform_blocks.insert(hash, offset) }
+    offset.to_u32()
+}
+
+/// Writes the draw's uniforms and returns their place.
+priv fn Renderer.write_uniforms(mut e: Renderer, draw: render.Draw, plan: Plan, sizes: [[u32; 2]; 8], replaced: u32) -> u32 {
+    let block: [u8; 848] = [0; 848]
+    let inputs = shader.UniformInputs {
+        colours: colours_of(draw.inputs.colours), constants: constants_of(draw.inputs.constants), texture_sizes: sizes, scale: e.scale.to_f32()
+    }
+    shader.uniforms(draw.state.bp_words(), inputs, mut block)
+    shader.destination_alpha(mut block, (draw.state.bp(0x42) & 0xff).to_u8())
+    if replaced != 0 { shader.replacement_maps(mut block, replaced.to_u8()) }
+    let biases: [i8; 8] = [0; 8]
+    for map in 0..8u64 {
+        let mode = draw.state.bp(0x80 + (map / 4 * 32 + map % 4).to_u8())
+        biases[map] = ((mode >> 9) & 0xff).to_u8().to_i8() >> 1
+    }
+    shader.lod_biases(mut block, biases)
+    if !plan.general { return e.place_uniforms(block[..shader.UNIFORM_SIZE]) }
+    shader.general_program(plan.main.shader.key, plan.main.shader.output, mut block)
+    e.place_uniforms(block)
+}
+
+/// Adds the draw's state to the batch.
+priv fn Renderer.prepare_draw(mut e: Renderer, mut d: Device, draw: render.Draw, images: render.Images, maps: DrawMaps, how: Variation, move plan: Plan) needs { gfx.Gpu, Workshop } {
+    let (bindings, sizes, replaced) = e.bind_draw(mut d, draw, images, how)
+    let uniform_offset = e.write_uniforms(draw, plan, sizes, replaced)
+    if draw.state.bp(0xec) & 1 != 0 && !e.fog_range_reported {
+        e.fog_range_reported = true
+        if e.reports { d.messages.push("graphics: fog range adjustment ignored") }
+    }
+    if plan.bitwise_logic && draw.state.bp(0x41) & 24 != 0 { e.msaa_valid = false }
+    if plan.approximated_logic {
+        if !e.stats.approximated_logic {
+            e.stats.approximated_logic = true
+            if e.reports { d.messages.push("graphics: bitwise logic operation approximated with GPU blending") }
+        }
+    }
+    let before = e.stats.pipelines
+    let pipelines: [gfx.Pipeline; 3] = [gfx.Pipeline {}; 3]
+    let depths: [gfx.DepthState; 3] = [gfx.DepthState {}; 3]
+    for pass in PASSES {
+        let .Some(key) = plan.key_of(pass) else { continue }
+        depths[pass.index()] = key.depth
+        pipelines[pass.index()] = if plan.compiled[pass.index()] is .Some(ready) { ready } else { e.pipeline_for(mut d, key, true, plan.general, pass) }
+    }
+    if e.stats.pipelines != before && (e.anisotropy == 1 || !WEB) && e.descriptions.len() < MAX_DESCRIPTIONS {
+        e.descriptions.push(plan_description(draw, maps, mipmapped_linear(draw), plan.repacks()))
+    }
+    let ignores_depth = plan.ignores_depth()
+    e.batch_states.push(BatchState { plan: move plan, uniform_offset, bindings, pipelines, depths, ignores_depth, depthless: .None })
+}
+
+priv fn Renderer.pipeline_for(mut e: Renderer, mut d: Device, key: PipelineKey, depth_buffer: bool, general: bool, pass: Pass) -> gfx.Pipeline needs { gfx.Gpu, Workshop } {
+    if general { e.general_variant(mut d, key.fixed(pass, depth_buffer)) } else { e.compile(mut d, key, depth_buffer) }
+}
+
+fn Renderer.module_for(mut e: Renderer, mut d: Device, key: ShaderKey) -> gfx.Shader needs { gfx.Gpu, Workshop } {
+    if e.shaders.lookup(key) is .Some(module) { return module }
+    if e.module_ahead(d, key) is .Some(module) { return module }
+    e.stats.shaders += 1
+    let module = key.compile(e.samples > 1, e.replaces)
+    e.shaders.insert(key.clone(), module)
+    module
+}
+
+/// The specialised pipeline, for a render pass with the depth buffer or without it.
+fn Renderer.compile(mut e: Renderer, mut d: Device, key: PipelineKey, depth_buffer: bool) -> gfx.Pipeline needs { gfx.Gpu, Workshop } {
+    if (if depth_buffer { e.pipelines.lookup(key) } else { e.depthless_pipelines.lookup(key) }) is .Some(ready) { return ready }
+    if e.compiled_ahead(mut d, key, depth_buffer) is .Some(ready) { return ready }
+    let module = e.module_for(mut d, key.shader)
+    let made = gfx.Gpu.create_pipeline(key.desc(module, e.samples, depth_buffer, e.replaces))
+    e.stats.pipelines += 1
+    if depth_buffer { e.pipelines.insert(key.clone(), made) } else { e.depthless_pipelines.insert(key.clone(), made) }
+    made
+}
+
+/// Whether the batch's render pass needs the depth buffer: one of its draw states or fills tests or
+/// writes depth. When all the pipelines for that are ready, a pass that does neither leaves it out.
+priv fn Renderer.batch_uses_depth(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu, Workshop } {
+    for state in e.batch_states { if !state.ignores_depth { return true } }
+    for queued in e.fills { if queued.fill.uses_depth() { return true } }
+    if !e.depthless_ready(mut d) { return true }
+    let states = std.mem.take(mut e.batch_states)
+    for at in 0..states.len() {
+        if states[at].depthless is .Some(_) { continue }
+        let found: [gfx.Pipeline; 2] = [gfx.Pipeline {}; 2]
+        let general = states[at].plan.general
+        for pass in [Pass.Main, Pass.Alpha] {
+            if states[at].plan.key_of(pass) is .Some(key) { found[pass.index()] = e.pipeline_for(mut d, key, false, general, pass) }
+        }
+        states[at].depthless = .Some(found)
+    }
+    e.batch_states = move states
+    false
+}
+
+fn Renderer.drop_bindings(mut e: Renderer, mut d: Device) {
+    let empty = e.bound.lookup(0)
+    let ids = e.bound.keys_view()
+    for at in 0..ids.len() {
+        if ids[at] != 0 { d.drop(e.bound.values_view()[at].texture) }
+    }
+    e.bound.clear()
+    if empty is .Some(image) { e.bound.insert(0, image) }
+    for texture in e.bound_replacements.values_view() { d.drop(texture) }
+    e.bound_replacements.clear()
+    e.bound_bytes = 0
+}
+
+priv fn Renderer.release_pipelines(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
+    for pipeline in e.pipelines.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+    for pipeline in e.depthless_pipelines.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+    for module in e.shaders.values_view() { gfx.Gpu.destroy_shader(module) }
+    e.pipelines.clear()
+    e.depthless_pipelines.clear()
+    e.shaders.clear()
+}
+
+pub fn Renderer.flush(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } { e.flush_for(mut d, .Other) }
+
+/// The part of its scissor a draw of a few triangles can touch, from its vertices. Tiled GPUs load
+/// and store every tile of a pass's area, and full-screen effects often draw one quad over a quarter
+/// of the picture.
+priv fn Renderer.bounds(e: Renderer, draw: BatchDraw) -> gfx.Rect {
+    let count = (draw.end - draw.start).to_u64()
+    if count > MAX_BOUNDED_ELEMENTS { return draw.scissor }
+    let stride = e.batch_states[draw.state.to_u64()].plan.layout.stride
+    let start = draw.start.to_u64()
+    let size: [u32; 2] = [e.colour.desc.width, e.colour.desc.height]
+    touched(draw.scissor, size, e.packed.vertices, stride, count) { corner =>
+        if draw.indexed { std.bytes.load_u32_le(e.packed.indices, (start + corner) * 4).to_u64() } else { start + corner }
+    }
+}
+
+/// Starts the EFB pass of the pending draws and fills, over the part of the EFB they can change.
+/// Returns that part.
+priv fn Renderer.begin_pass(mut e: Renderer, depth_buffer: bool) -> gfx.Rect {
+    let area = gfx.Rect { width: 0, height: 0 }
+    let few = e.draws.len() <= MAX_BOUNDED_DRAWS
+    for draw in e.draws { area = area.around(if few { e.bounds(draw) } else { draw.scissor }) }
+    for queued in e.fills { area = area.around(queued.fill.rect) }
+    e.submission.list.pass(gfx.PassDesc { colour: e.colour.id, depth: if depth_buffer { e.depth.id } else { gfx.Texture {} }, area })
+    area
+}
+
+fn Renderer.flush_for(mut e: Renderer, mut d: Device, cause: FlushCause) needs { gfx.Gpu, Workshop } {
+    e.last_state.forget()
+    if e.draws.is_empty() {
+        if e.fills.is_empty() { return }
+        e.stats.flushes.fill_passes += 1
+        let depth_buffer = e.batch_uses_depth(mut d)
+        d.begin_work(mut e.submission)
+        let _ = e.begin_pass(depth_buffer)
+        for queued in e.fills { queued.fill.draw(mut e.submission.list, depth_buffer) }
+        e.fills.clear()
+        e.submission.list.end_pass()
+        d.push_work(mut e.submission)
+        return
+    }
+    e.count_flush(cause)
+    let vertex_bytes = e.packed.vertices.len().to_u32()
+    let index_bytes = e.packed.indices.len().to_u32()
+    let uniform_bytes = e.uniforms.len().to_u32()
+    let depth_buffer = e.batch_uses_depth(mut d)
+    if e.batch_fields {
+        let bytes = vertex_bytes.to_u64() + index_bytes.to_u64() + uniform_bytes.to_u64()
+        if e.submission.queued_bytes + bytes > MAX_DEFERRED_UPLOAD {
+            e.stats.flushes.upload_submits += 1
+            d.finish_batch(mut e.submission)
+        }
+        e.submission.queued_bytes += bytes
+    }
+    d.begin_work(mut e.submission)
+    let vertices = e.submission.list.reserve(.Vertex, vertex_bytes, 4)
+    e.submission.list.write(vertices, 0, e.packed.vertices)
+    let indices: Option<gfx.Span> = .None
+    if index_bytes != 0 {
+        let span = e.submission.list.reserve(.Index, index_bytes, 4)
+        e.submission.list.write(span, 0, e.packed.indices)
+        indices = .Some(span)
+    }
+    let uniforms = e.submission.list.reserve(.Uniform, uniform_bytes, d.uniform_alignment)
+    e.submission.list.write(uniforms, 0, e.uniforms)
+    e.stats.flushes.vertex_bytes += vertex_bytes.to_u64()
+    e.stats.flushes.index_bytes += index_bytes.to_u64()
+    e.stats.flushes.uniform_bytes += uniform_bytes.to_u64()
+    let area = e.begin_pass(depth_buffer)
+    e.submission.list.geometry(vertices, vertex_bytes, indices, index_bytes)
+    e.record_batch(uniforms, depth_buffer, area)
+    e.submission.list.end_pass()
+    d.push_work(mut e.submission)
+    e.draws.clear()
+    e.fills.clear()
+    e.batch_draw_count = 0
+    e.batch_states.clear()
+    e.packed.vertices.clear()
+    e.packed.indices.clear()
+    e.uniforms.clear()
+    e.uniform_blocks.clear()
+    e.trim_caches(mut d)
+}
+
+priv fn Renderer.count_flush(mut e: Renderer, cause: FlushCause) {
+    let records = e.draws.len()
+    e.stats.flushes.causes[cause.index()] += 1
+    e.stats.flushes.draws += e.batch_draw_count
+    e.stats.flushes.records += records
+    e.stats.flushes.states += e.batch_states.len()
+    e.stats.flushes.largest_draws = std.num.max(e.stats.flushes.largest_draws, e.batch_draw_count)
+    e.stats.flushes.largest_records = std.num.max(e.stats.flushes.largest_records, records)
+}
+
+/// Records the batch's draws, with each fill in its place among them, in a pass over `area`.
+priv fn Renderer.record_batch(mut e: Renderer, uniforms: gfx.Span, depth_buffer: bool, area: gfx.Rect) {
+    let scissor: Option<gfx.Rect> = .None
+    let bound_state: Option<u32> = .None
+    let next_fill: u64 = 0
+    for index in 0..e.draws.len() {
+        // A fill sets its own pipeline, bindings and scissor.
+        while next_fill < e.fills.len() && e.fills[next_fill].before == index {
+            e.fills[next_fill].fill.draw(mut e.submission.list, depth_buffer)
+            next_fill += 1
+            scissor = .None
+            bound_state = .None
+        }
+        let draw = e.draws[index]
+        let at = draw.state.to_u64()
+        if scissor != Option.Some(draw.scissor) {
+            // Nothing may draw outside the pass's area, whatever the GPU's rounding.
+            e.submission.list.scissor(draw.scissor.shared(area))
+            scissor = .Some(draw.scissor)
+        }
+        let changed = bound_state != Option.Some(draw.state)
+        if changed {
+            e.stats.flushes.bind_groups += 1
+            let bindings = e.batch_states[at].bindings
+            e.bind_state(bindings, uniforms.chunk)
+            e.submission.list.uniforms(uniforms.offset + e.batch_states[at].uniform_offset)
+            bound_state = .Some(draw.state)
+        }
+        let pipelines = e.batch_states[at].pipelines
+        if !depth_buffer && e.batch_states[at].depthless is .Some(own) { pipelines = [own[0], own[1], gfx.Pipeline {}] }
+        let depths = e.batch_states[at].depths
+        let count = draw.end - draw.start
+        if pipelines[1].is_none() && pipelines[2].is_none() {
+            if changed { e.submission.list.pipeline(pipelines[0], depths[0]) }
+            e.submission.list.draw(draw.start, count, draw.indexed)
+            continue
+        }
+        let passes: [gfx.SplitPass; 3] = [gfx.SplitPass {}; 3]
+        let used: u64 = 0
+        for pass in 0..3u64 {
+            if pipelines[pass].is_none() { continue }
+            passes[used] = gfx.SplitPass { pipeline: pipelines[pass], depth: depths[pass] }
+            used += 1
+        }
+        e.submission.list.draw_split(draw.start, count / 3 * 3, draw.indexed, passes[..used])
+    }
+    for at in next_fill..e.fills.len() { e.fills[at].fill.draw(mut e.submission.list, depth_buffer) }
+}
+
+priv fn Renderer.bind_state(mut e: Renderer, bindings: Bindings, uniform_chunk: u32) {
+    let entries: [gfx.Entry; 33] = [gfx.Entry.params(0); 33]
+    entries[0] = gfx.Entry.uniform(0, uniform_chunk, (if e.general.on { shader.GENERAL_SIZE } else { shader.UNIFORM_SIZE }).to_u32())
+    for map in 0..8u64 {
+        let slot = map.to_u32()
+        let sampling = bindings.samplers[map]
+        entries[1 + map] = gfx.Entry.texture(1 + slot, e.bound_texture(bindings.images[map]), 0, 0)
+        entries[9 + map] = gfx.Entry.sampler(9 + slot, e.samplers.lookup(sampling) ?? gfx.Sampler {})
+        entries[17 + map] = gfx.Entry.sampler(25 + slot, e.samplers.lookup(sampling.minification()) ?? gfx.Sampler {})
+        if !e.replaces { continue }
+        let replacement = e.bound_replacements.lookup(bindings.replacements[map]) ?? e.bound_texture(0)
+        entries[25 + map] = gfx.Entry.texture(17 + slot, replacement, 0, 0)
+    }
+    let used: u64 = if e.replaces { 33 } else { 25 }
+    e.submission.list.bind(entries[..used])
+}
+
+@inline
+priv fn Renderer.bound_texture(e: Renderer, image: u64) -> gfx.Texture {
+    if e.bound.lookup(image) is .Some(bound) { bound.texture } else { gfx.Texture {} }
+}
+
+/// Drops what has grown too large. Image ids live long for the EFB copies among them; decoded
+/// contents have their own limit and stay when this set expires.
+priv fn Renderer.trim_caches(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if e.bound.len() > MAX_BOUND_IMAGES {
+        e.stats.flushes.binding_drops += 1
+        e.drop_bindings(mut d)
+    } else if e.bound_bytes > BINDING_BYTES {
+        e.stats.flushes.binding_byte_drops += 1
+        e.drop_bindings(mut d)
+    }
+    if e.pipelines.len() + e.depthless_pipelines.len() > MAX_PIPELINES {
+        e.stop_compiling(mut d)
+        e.release_pipelines(mut d)
+    }
+    if e.samplers.len() > MAX_SAMPLERS {
+        let plain = Sampling.new(0, 0)
+        let kept = e.samplers.lookup(plain) ?? gfx.Sampler {}
+        for sampler in e.samplers.values_view() { if sampler != kept { gfx.Gpu.release_sampler(sampler) } }
+        e.samplers.clear()
+        e.samplers.insert(plain, kept)
+    }
+}

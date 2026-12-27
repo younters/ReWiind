@@ -1,0 +1,518 @@
+/// Pipelines compiled while the game goes on (spec 04d).
+///
+/// The first draw with a new state needs its shader: tens of milliseconds each on Metal when the
+/// system's shader cache does not have it, and scenes bring several at once. These are compiled in
+/// the background, the first kind of work first, by the tasks of a `Workshop` when the `Device` has
+/// one. Without it the back end compiles them, a few at a time, and the queue goes on only when the
+/// renderer looks at it:
+///
+/// 1. The variants of the general pipeline, which draw any state meanwhile.
+/// 2. What a draw asked for and is drawn with the general pipeline until it is ready.
+/// 3. The states an earlier run used, and then the rarer variants of the general pipeline. A host
+///    keeps that list (`Renderer.take_pipeline_descriptions`) and hands it back at the next start
+///    (`Renderer.compile_ahead`).
+///
+/// Where the general pipeline is slow, a draw compiles its own at once for a limited time in each field
+/// (`Device.allow_first_visits`), ahead of all of these.
+///
+/// A renderer that has to wait never waits for more than the one pipeline it needs: one still
+/// queued it takes out and compiles itself, and only for one being compiled at that moment does it
+/// wait.
+namespace gpu
+
+/// A specialised pipeline, and whether it is for passes with the depth buffer.
+@derive(Eq)
+struct Job { key: PipelineKey, depth_buffer: bool }
+
+impl std.Hash for Job {
+    fn hash(j: Job) -> u64 { mix(j.key.hash(), if j.depth_buffer { 1 } else { 0 }) }
+}
+
+@derive(Eq)
+enum Work { General(FixedState), Exact(Job) }
+
+struct Running { ticket: u64, work: Work }
+
+@derive(Copy, Eq)
+enum CompilerMode {
+    Off
+    /// Work starts as soon as there is room for it.
+    Eager
+    /// Work starts only in `Renderer.service_pipelines`, between fields (the browser).
+    Serviced
+}
+
+/// Pipelines compiling at once: the browser's, and one that leaves a small machine's other cores to
+/// the game.
+priv const MOST_SERVICED: u64 = 8
+priv const MOST_EAGER: u64 = 3
+/// Jobs of one kind the browser keeps waiting at most.
+priv const MOST_WAITING: u64 = 512
+/// Jobs a call of `Renderer.service_pipelines` starts at most.
+priv const STARTS_PER_SERVICE: u32 = 4
+
+struct Compiler {
+    mode: CompilerMode = .Off
+    general: std.VecDeque<FixedState> = std.VecDeque.new()
+    wanted: std.VecDeque<Job> = std.VecDeque.new()
+    listed: std.VecDeque<Job> = std.VecDeque.new()
+    general_later: std.VecDeque<FixedState> = std.VecDeque.new()
+    running: Vec<Running> = Vec.new()
+    /// Everything queued for a draw, so each is asked for once: with the depth buffer, without it,
+    /// and the variants of the general pipeline.
+    asked: Set<PipelineKey> = Set.new()
+    asked_depthless: Set<PipelineKey> = Set.new()
+    asked_general: Set<FixedState> = Set.new()
+    /// What the renderer could not compile itself.
+    failed: Set<PipelineKey> = Set.new()
+    /// This compiler's number in the `Workshop`, once it has orders there. Then `running` is empty.
+    owner: u64 = 0
+}
+
+/// Takes `job` out of a queue.
+priv fn unqueue(mut queue: std.VecDeque<Job>, job: Job) {
+    let kept: std.VecDeque<Job> = std.VecDeque.new()
+    while queue.pop_front() is .Some(other) {
+        if other != job { kept.push_back(move other) }
+    }
+    queue = move kept
+}
+
+priv fn Compiler.runs(c: Compiler, job: Job) -> bool {
+    for running in c.running {
+        if running.work is .Exact(other) && other == job { return true }
+    }
+    false
+}
+
+/// Queues a pipeline a draw could use now. Returns whether this is the first time.
+fn Compiler.want(mut c: Compiler, key: PipelineKey, depth_buffer: bool) -> bool {
+    let known = if depth_buffer { c.asked.contains(key) } else { c.asked_depthless.contains(key) }
+    if known { return false }
+    if c.mode == .Serviced && (if depth_buffer { c.asked.len() } else { c.asked_depthless.len() }) >= MOST_WAITING { return false }
+    let _ = if depth_buffer { c.asked.insert(key.clone()) } else { c.asked_depthless.insert(key.clone()) }
+    let job = Job { key: key.clone(), depth_buffer }
+    if !c.runs(job) {
+        unqueue(mut c.listed, job)
+        c.wanted.push_back(move job)
+    }
+    true
+}
+
+/// Queues a variant of the general pipeline, once, ahead of everything else.
+fn Compiler.want_general(mut c: Compiler, fixed: FixedState) {
+    let kept: std.VecDeque<FixedState> = std.VecDeque.new()
+    let was_later = false
+    while c.general_later.pop_front() is .Some(later) {
+        if later == fixed { was_later = true } else { kept.push_back(later) }
+    }
+    c.general_later = move kept
+    if c.asked_general.insert(fixed) || was_later { c.general.push_back(fixed) }
+}
+
+/// Queues a variant of the general pipeline, once, behind everything else.
+fn Compiler.want_general_later(mut c: Compiler, fixed: FixedState) {
+    if c.asked_general.insert(fixed) { c.general_later.push_back(fixed) }
+}
+
+priv fn Compiler.next_work(mut c: Compiler) -> Option<Work> {
+    if c.general.pop_front() is .Some(fixed) { return .Some(.General(fixed)) }
+    if c.wanted.pop_front() is .Some(job) { return .Some(.Exact(move job)) }
+    if c.listed.pop_front() is .Some(job) { return .Some(.Exact(move job)) }
+    if c.general_later.pop_front() is .Some(fixed) { return .Some(.General(fixed)) }
+    .None
+}
+
+/// Starts the next piece of work. Returns whether there was one.
+priv fn Renderer.start_work(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu, Workshop } {
+    let .Some(work) = e.compiler.next_work() else { return false }
+    let ticket = d.ticket()
+    match work {
+        .General(fixed) => gfx.Gpu.create_pipeline_async(fixed.desc(e.general.module, e.samples, shader.ALL_INPUTS, false), ticket)
+        .Exact(job) => {
+            let module = e.module_for(mut d, job.key.shader)
+            if e.compiler.mode == .Serviced { e.stats.pipelines += 1 }
+            gfx.Gpu.create_pipeline_async(job.key.desc(module, e.samples, job.depth_buffer, e.replaces), ticket)
+        }
+    }
+    e.compiler.running.push(Running { ticket, work: move work })
+    true
+}
+
+/// Takes every pipeline the back end has finished.
+priv fn Renderer.take_finished(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if Workshop.has_tasks() {
+        if e.compiler.owner == 0 { return }
+        for made in Workshop.collect_made(e.compiler.owner) {
+            if made.work is .General(_) && e.general.module.is_none() { e.general.module = made.module }
+            e.keep_pipeline(made.work, made.pipeline)
+        }
+        return
+    }
+    if e.compiler.running.is_empty() { return }
+    d.collect_settlements()
+    let at: u64 = 0
+    while at < e.compiler.running.len() {
+        let .Some(settled) = d.take_settled(e.compiler.running[at].ticket) else {
+            at += 1
+            continue
+        }
+        if e.compiler.running.try_remove(at) is .Some(done) { e.keep_made(move done.work, settled) }
+    }
+}
+
+priv fn Renderer.keep_made(mut e: Renderer, move work: Work, settled: gfx.Settlement) {
+    // One that failed stays asked for, so it is not tried again and again. The general pipeline
+    // goes on drawing it.
+    if settled.status == .Ok { e.keep_pipeline(work, gfx.Pipeline { bits: settled.value }) }
+}
+
+priv fn Renderer.keep_pipeline(mut e: Renderer, work: Work, pipeline: gfx.Pipeline) {
+    if pipeline.is_none() { return }
+    match work {
+        .General(fixed) => { e.general.variants.insert(fixed, pipeline) }
+        .Exact(job) => {
+            if e.compiler.mode == .Serviced {
+                let _ = if job.depth_buffer { e.compiler.asked.remove(job.key) } else { e.compiler.asked_depthless.remove(job.key) }
+            } else {
+                e.stats.pipelines_ahead += 1
+            }
+            if job.depth_buffer { e.pipelines.insert(job.key.clone(), pipeline) } else { e.depthless_pipelines.insert(job.key.clone(), pipeline) }
+        }
+    }
+}
+
+/// Lets an eager compiler take what is done and go on.
+fn Renderer.pump_compiler(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if e.compiler.mode != .Eager { return }
+    e.take_finished(mut d)
+    if Workshop.has_tasks() {
+        e.hand_over(mut d)
+        return
+    }
+    while e.compiler.running.len() < MOST_EAGER && e.start_work(mut d) {}
+}
+
+/// Gives everything queued to the workshop.
+priv fn Renderer.hand_over(mut e: Renderer, mut d: Device) needs { Workshop } {
+    if e.compiler.owner == 0 { e.compiler.owner = d.ticket() }
+    let owner = e.compiler.owner
+    let (samples, replaces) = (e.samples, e.replaces)
+    let orders: Vec<Order> = Vec.new()
+    while e.compiler.general.pop_front() is .Some(fixed) { orders.push(Order { owner, rank: .General, work: .General(fixed), samples, replaces, module: e.general.module }) }
+    while e.compiler.wanted.pop_front() is .Some(job) { orders.push(Order { owner, rank: .Wanted, work: .Exact(move job), samples, replaces }) }
+    while e.compiler.listed.pop_front() is .Some(job) { orders.push(Order { owner, rank: .Listed, work: .Exact(move job), samples, replaces }) }
+    while e.compiler.general_later.pop_front() is .Some(fixed) { orders.push(Order { owner, rank: .Later, work: .General(fixed), samples, replaces, module: e.general.module }) }
+    Workshop.place_orders(move orders)
+}
+
+/// The shader a task of the workshop has made for this renderer.
+fn Renderer.module_ahead(e: Renderer, d: Device, key: ShaderKey) -> Option<gfx.Shader> needs { Workshop } {
+    if e.compiler.owner == 0 { return .None }
+    if Workshop.has_tasks() { Workshop.module_made(e.compiler.owner, key) } else { .None }
+}
+
+/// A small, bounded amount of submission work between fields. Neither the draw path nor the next
+/// field waits for a compilation.
+pub fn Renderer.service_pipelines(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if e.compiler.mode != .Serviced {
+        e.pump_compiler(mut d)
+        return
+    }
+    e.take_finished(mut d)
+    for _ in 0..STARTS_PER_SERVICE {
+        if e.compiler.running.len() >= MOST_SERVICED || !e.start_work(mut d) { return }
+    }
+}
+
+/// Takes a pipeline a draw must have now off the compiler's hands. Returns it if it was already
+/// being compiled, once it is ready.
+fn Renderer.compiled_ahead(mut e: Renderer, mut d: Device, key: PipelineKey, depth_buffer: bool) -> Option<gfx.Pipeline> needs { gfx.Gpu, Workshop } {
+    if e.compiler.mode != .Eager { return .None }
+    e.take_finished(mut d)
+    let job = Job { key: key.clone(), depth_buffer }
+    if Workshop.has_tasks() && e.compiler.owner != 0 {
+        while !Workshop.take_back(e.compiler.owner, .Exact(job.clone())) {
+            Workshop.await_made()
+            e.take_finished(mut d)
+        }
+    }
+    while e.compiler.runs(job) {
+        gfx.Gpu.poll(false)
+        e.take_finished(mut d)
+    }
+    unqueue(mut e.compiler.wanted, job)
+    unqueue(mut e.compiler.listed, job)
+    if depth_buffer { e.pipelines.lookup(key) } else { e.depthless_pipelines.lookup(key) }
+}
+
+/// Waits for the pipelines being compiled, and forgets the others. The caller may then let go of
+/// their shaders.
+fn Renderer.stop_compiling(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if Workshop.has_tasks() && e.compiler.owner != 0 {
+        while Workshop.cancel_orders(e.compiler.owner) {
+            Workshop.await_made()
+            e.take_finished(mut d)
+        }
+        let (general, modules) = Workshop.take_modules(e.compiler.owner)
+        if general is .Some(module) && e.general.module.is_none() { e.general.module = module }
+        for module in modules { gfx.Gpu.destroy_shader(module) }
+    } else if e.compiler.mode == .Eager {
+        while !e.compiler.running.is_empty() {
+            gfx.Gpu.poll(false)
+            e.take_finished(mut d)
+        }
+    } else {
+        // The browser settles these later. Nobody takes their pipelines then.
+        for running in e.compiler.running { d.abandon(running.ticket) }
+    }
+    e.compiler = Compiler { mode: e.compiler.mode }
+}
+
+/// The general shader, and its pipelines by fixed state.
+struct General {
+    on: bool = false
+    module: gfx.Shader = gfx.Shader {}
+    variants: Map<FixedState, gfx.Pipeline> = Map.new()
+}
+
+priv fn Renderer.start_general(mut e: Renderer, mut d: Device, in_background: bool) needs { gfx.Gpu, Workshop } {
+    assert e.batch_states.is_empty()
+    e.general.on = true
+    // A task of the workshop makes it otherwise.
+    if e.general.module.is_none() && (!Workshop.has_tasks() || !in_background) {
+        e.general.module = general_shader(e.samples > 1)
+        e.stats.shaders += 1
+    }
+    e.uniform_stride = uniform_step(d.uniform_alignment, shader.GENERAL_SIZE)
+}
+
+/// Draws every standard draw with the general pipeline, for reference comparisons. Call before the
+/// first draw.
+pub fn Renderer.force_general_pipelines(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if !WEB {
+        e.each_window_image(mut d) { mut image, mut device =>
+            if !image.replaces && image.anisotropy == 1 { image.force_general_pipelines(mut device) }
+        }
+    }
+    assert !e.replaces && e.anisotropy == 1
+    e.start_general(mut d, false)
+}
+
+/// How the browser picks pipelines, for its replays and live rendering.
+@derive(Copy, Eq)
+pub enum PipelineMode { Background, General, Specialized }
+
+/// Makes what the browser would otherwise compile while a game runs: only fixed-function variants,
+/// independently of what the game draws.
+pub fn Renderer.prepare_pipelines(mut e: Renderer, mut d: Device, format: gfx.Format, mode: PipelineMode) needs { gfx.Gpu, Workshop } {
+    match mode {
+        .Background => {
+            assert !e.replaces && e.anisotropy == 1
+            e.start_general(mut d, false)
+            e.compiler.mode = .Serviced
+            for fixed in startup_variants() { let _ = e.general_variant(mut d, fixed) }
+        }
+        .General => e.force_general_pipelines(mut d)
+        .Specialized => {}
+    }
+    e.blit.prepare_pipelines(mut d, e.samples, format)
+}
+
+/// Draws a state with the general pipeline until its own is compiled in the background, instead of
+/// waiting for it. The pictures are the same; the general pipeline takes more GPU time. When a
+/// variant of it is missing too, the state waits for its own as before. Call once the renderer is
+/// configured, before the first draw. Texture replacements and anisotropic filtering have no
+/// general pipeline: a renderer with either keeps waiting.
+pub fn Renderer.draw_while_compiling(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    assert e.batch_states.is_empty()
+    e.each_window_image(mut d) { mut image, mut device => image.draw_while_compiling(mut device) }
+    if e.replaces || e.anisotropy != 1 || e.general.on { return }
+    e.start_general(mut d, true)
+    e.compiler.mode = .Eager
+    for fixed in startup_variants() { e.compiler.want_general(fixed) }
+    for fixed in rarer_variants() { e.compiler.want_general_later(fixed) }
+    e.pump_compiler(mut d)
+}
+
+/// Compiles the pipelines of these states in the background, in this order. Call once the renderer
+/// is configured; descriptions of another version are left out.
+pub fn Renderer.compile_ahead(mut e: Renderer, mut d: Device, descriptions: Vec<Vec<u32>>) needs { gfx.Gpu, Workshop } {
+    e.each_window_image(mut d) { mut image, mut device => image.compile_ahead(mut device, descriptions) }
+    let seen: Set<Job> = Set.new()
+    for index in 0..std.num.min(descriptions.len(), MAX_DESCRIPTIONS) {
+        let .Some(plan) = Plan.from_description(descriptions[index], e.anisotropy, e.exact_logic) else { continue }
+        let depthless = plan.ignores_depth()
+        for pass in PASSES {
+            let .Some(key) = plan.key_of(pass) else { continue }
+            for depth_buffer in [true, false] {
+                if !depth_buffer && !depthless { continue }
+                let job = Job { key: key.to_owned(), depth_buffer }
+                if seen.insert(job.clone()) { e.compiler.listed.push_back(move job) }
+            }
+        }
+    }
+    if e.compiler.listed.is_empty() { return }
+    e.compiler.mode = .Eager
+    e.pump_compiler(mut d)
+}
+
+/// Compiles a state from an earlier run now, or asks for it where the general pipeline can draw it.
+pub fn Renderer.warm_pipeline(mut e: Renderer, mut d: Device, words: [u32]) needs { gfx.Gpu, Workshop } {
+    if e.anisotropy != 1 || e.pipelines.len() + e.depthless_pipelines.len() > 1024 { return }
+    let .Some(plan) = Plan.from_description(words, 1, e.exact_logic) else { return }
+    if e.general.on {
+        if e.compiler.mode == .Serviced { let _ = e.request(plan) }
+        return
+    }
+    let depthless = plan.ignores_depth()
+    for pass in PASSES {
+        let .Some(key) = plan.key_of(pass) else { continue }
+        let _ = e.compile(mut d, key, true)
+        if depthless { let _ = e.compile(mut d, key, false) }
+    }
+}
+
+/// Asks for the plan's pipelines that are missing. Returns whether none is, and whether any was
+/// asked for the first time.
+priv fn Renderer.request(mut e: Renderer, plan: Plan) -> (bool, bool) {
+    let (ready, added) = (true, false)
+    for pass in PASSES {
+        let .Some(key) = plan.key_of(pass) else { continue }
+        if e.pipelines.contains(key) { continue }
+        ready = false
+        if e.compiler.want(key, true) { added = true }
+    }
+    (ready, added)
+}
+
+/// The general pipeline for a fixed state, made at once if it is missing.
+fn Renderer.general_variant(mut e: Renderer, mut d: Device, fixed: FixedState) -> gfx.Pipeline needs { gfx.Gpu } {
+    if e.general.variants.lookup(fixed) is .Some(made) { return made }
+    e.stats.pipelines += 1
+    let made = gfx.Gpu.create_pipeline(fixed.desc(e.general.module, e.samples, shader.ALL_INPUTS, false))
+    e.general.variants.insert(fixed, made)
+    made
+}
+
+/// The general pipeline for a fixed state, if it is there or quick to make.
+priv fn Renderer.ready_variant(mut e: Renderer, mut d: Device, fixed: FixedState) -> Option<gfx.Pipeline> needs { gfx.Gpu } {
+    if e.general.variants.lookup(fixed) is .Some(ready) { return .Some(ready) }
+    // The driver has the compiled code of a variant that differs only in the depth test.
+    if !e.general.module.is_none() && e.general.variants.keys_view().any({ made => made.same_code(fixed) }) {
+        let made = gfx.Gpu.create_pipeline(fixed.desc(e.general.module, e.samples, shader.ALL_INPUTS, false))
+        e.general.variants.insert(fixed, made)
+        return .Some(made)
+    }
+    e.compiler.want_general(fixed)
+    .None
+}
+
+/// Notes the plan's own pipelines that are compiled. Returns whether all are.
+priv fn Renderer.look_up(e: Renderer, mut plan: Plan) -> bool {
+    let ready = true
+    for pass in PASSES {
+        let found: Option<gfx.Pipeline> = .None
+        if plan.key_of(pass) is .Some(key) {
+            found = e.pipelines.lookup(key)
+            if found is .None { ready = false }
+        }
+        plan.compiled[pass.index()] = found
+    }
+    ready
+}
+
+/// Whether to draw this state with the general pipeline. If not, `plan` has its own pipelines or
+/// waits for them.
+priv fn Renderer.select_in_background(mut e: Renderer, mut d: Device, mut plan: Plan, draw: render.Draw, maps: DrawMaps) -> bool needs { gfx.Gpu, Workshop } {
+    if e.look_up(mut plan) { return false }
+    e.take_finished(mut d)
+    if e.look_up(mut plan) { return false }
+    let (_, added) = e.request(plan)
+    if added { e.describe(draw, maps, plan.repacks()) }
+    if e.compile_in_time(mut d, plan) && e.look_up(mut plan) { return false }
+    let compiled: [Option<gfx.Pipeline>; 3] = [.None; 3]
+    let ready = true
+    for pass in PASSES {
+        let .Some(key) = plan.key_of(pass) else { continue }
+        let found = e.ready_variant(mut d, key.fixed(pass, true))
+        compiled[pass.index()] = found
+        if found is .None { ready = false }
+    }
+    if ready { plan.compiled = compiled } else { e.stats.general_misses += 1 }
+    e.pump_compiler(mut d)
+    ready
+}
+
+/// Compiles the plan's missing pipelines at once if the field has time left for that. The one that uses up the time is
+/// finished. Returns whether it did anything.
+priv fn Renderer.compile_in_time(mut e: Renderer, mut d: Device, plan: Plan) -> bool needs { gfx.Gpu, Workshop } {
+    if d.first_visits_left == 0 || !Workshop.has_tasks() { return false }
+    let start = Workshop.now()
+    for pass in PASSES {
+        let .Some(key) = plan.key_of(pass) else { continue }
+        // One that fails is left to the general pipeline.
+        if e.compiler.failed.contains(key) || !e.compile(mut d, key, true).is_none() { continue }
+        let _ = e.pipelines.remove(key)
+        e.compiler.failed.insert(key.to_owned())
+    }
+    d.first_visits_left = d.first_visits_left.saturating_sub(Workshop.now() - start)
+    true
+}
+
+/// How long the draws of the next field may compile their own pipelines, in ns, before the rest is drawn with the general
+/// one. 0 leaves them all to the background.
+pub fn Device.allow_first_visits(mut d: Device, ns: u64) { d.first_visits_left = ns }
+
+/// Chooses the pipeline before the vertices are packed. A batch keeps that choice even if a
+/// specialised one is finished before the batch is drawn.
+fn Renderer.select_pipeline(mut e: Renderer, mut d: Device, mut plan: Plan, draw: render.Draw, maps: DrawMaps) needs { gfx.Gpu, Workshop } {
+    // The general shader neither repacks nor applies a logic operation.
+    if !e.general.on || plan.bitwise_logic { return }
+    match e.compiler.mode {
+        .Serviced => {
+            let (ready, added) = e.request(plan)
+            if added { e.describe(draw, maps, plan.repacks()) }
+            if ready { return }
+        }
+        .Eager => if !e.select_in_background(mut d, mut plan, draw, maps) { return }
+        .Off => {}
+    }
+    plan.general = true
+    plan.layout = Layout.new(shader.ALL_INPUTS)
+}
+
+/// Whether the batch can be drawn without the depth buffer right now. While a pipeline for that is
+/// being compiled, those with the depth buffer draw the same: every test always passes and nothing
+/// writes depth.
+fn Renderer.depthless_ready(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu, Workshop } {
+    if !e.general.on || e.compiler.mode == .Off { return true }
+    if !e.wants_depthless(mut d) { return true }
+    if e.compiler.mode == .Serviced { return false }
+    e.pump_compiler(mut d)
+    !e.wants_depthless(mut d)
+}
+
+/// Whether a pipeline for a pass without the depth buffer is missing; asks for it if so.
+priv fn Renderer.wants_depthless(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu } {
+    let missing = false
+    let states = std.mem.take(mut e.batch_states)
+    for state in states {
+        for pass in [Pass.Main, Pass.Alpha] {
+            let .Some(key) = state.plan.key_of(pass) else { continue }
+            if e.compiler.mode == .Serviced {
+                if !e.depthless_pipelines.contains(key) {
+                    let _ = e.compiler.want(key, false)
+                    if !state.plan.general { missing = true }
+                }
+            } else if state.plan.general {
+                if e.ready_variant(mut d, key.fixed(pass, false)) is .None { missing = true }
+            } else if !e.depthless_pipelines.contains(key) {
+                let _ = e.compiler.want(key, false)
+                missing = true
+            }
+        }
+    }
+    e.batch_states = move states
+    missing
+}

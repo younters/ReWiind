@@ -1,0 +1,280 @@
+/// Accesses that the record answers alone.
+///
+/// Compiled code and blocks call the runtime for what they do not do in place. Most of these calls are
+/// for plain memory after all: a page of the page table, a pair, many registers. Taking the machine out for them
+/// costs far more than the access. These functions use only the record and the buffers it points to. They
+/// give up, with everything as it was, when anything else could notice the access.
+namespace machine
+
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+// These run for each such access, so they are spliced where they are called, and no path leads to a trap.
+
+/// What is `at` bytes from `base`. `other` if that is no address.
+@inline(always)
+fn read_near<T: std.Copy>(base: u64, at: u64, other: T) -> T needs { std.Unsafe } {
+    let from = base.wrapping_add(at)
+    if from == 0 { other } else { std.ffi.Ptr.from_raw<T>(from).read() }
+}
+
+@inline(always)
+fn write_near<T: std.Copy>(base: u64, at: u64, move value: T) needs { std.Unsafe } {
+    let to = base.wrapping_add(at)
+    if to != 0 { std.ffi.MutPtr.from_raw<T>(to).write(move value) }
+}
+
+/// Where a guest address is, counted from the start of MEM1: through the standard mapping or without one, in the locked
+/// cache while `play.locked_stores` is armed, or in a page that accesses may use at once. A place past MEM1 is
+/// in the locked cache, which neither copies nor watches concern.
+///
+/// This is what keeps every access inside its buffer: all `size` bytes from the place given are in MEM1, in the locked cache,
+/// or in a page that `Tlb.set_direct` was given, which gets whole pages of MEM1 only. `read` and `write` touch no more than that.
+/// `size` comes from `bounded`.
+@inline(always)
+priv fn Record.place(record: Record, address: u32, size: u64, mapped: u8) -> u64 needs { std.Unsafe } {
+    if record.fast_mem_mask & mapped == 0 {
+        // Handlers of exceptions save registers at physical addresses.
+        let plain = record.own.mask & UNTRANSLATED != 0 && address.to_u64() <= MEM1_BYTES.wrapping_sub(size)
+        return if plain { address.to_u64() } else { NOWHERE }
+    }
+    let offset = (address & 0xbfff_ffff).wrapping_sub(0x8000_0000).to_u64()
+    if offset <= MEM1_BYTES.wrapping_sub(size) { return offset }
+    let locked = address.wrapping_sub(LOCKED_BASE).to_u64()
+    if locked <= LOCKED_BYTES.wrapping_sub(size) {
+        if record.play.locked_stores == 0 { return NOWHERE }
+        return record.play.locked_stores.wrapping_add(locked).wrapping_sub(record.pointers.mem1)
+    }
+    let slot = direct_slot(address).wrapping_mul(16)
+    let tag = read_near<u32>(record.own.tables, if mapped == WRITE1 { slot.wrapping_add(4) } else { slot }, 0)
+    let within = (address & 0xfff).to_u64()
+    if tag != (address >> 12).wrapping_add(1) || within.wrapping_add(size) > 0x1000 { return NOWHERE }
+    read_near<u32>(record.own.tables, slot.wrapping_add(8), 0).to_u64().wrapping_add(within)
+}
+
+/// Compiled code gives the size. From 1 to 256, no sum or difference here wraps.
+@inline(always)
+priv fn bounded(size: u64) -> u64 { (size.wrapping_sub(1) & 255).wrapping_add(1) }
+
+/// The place of a load, unless a copy that is not stored yet may have the bytes.
+@inline(always)
+priv fn Record.load_place(record: Record, address: u32, size: u64) -> u64 needs { std.Unsafe } {
+    let size = bounded(size)
+    let at = record.place(address, size, CHECKED_READ1)
+    if at >= MEM1_BYTES || record.fast_mem_mask & READ1 != 0 { return at }
+    let lines = record.pointers.copy_lines
+    let last = at.wrapping_add(size).wrapping_sub(1)
+    if read_near<u8>(lines, at / hw_graphics.COPY_LINE, 1) | read_near<u8>(lines, last / hw_graphics.COPY_LINE, 1) != 0 { return NOWHERE }
+    at
+}
+
+/// Whether the DSP or the renderer watches the block of MEM1.
+@inline(always)
+fn Record.watches(record: Record, block: u64) -> bool needs { std.Unsafe } {
+    read_near<u64>(record.pointers.watched1, (block / 64).wrapping_mul(8), NOWHERE) & (1u64 << (block % 64)) != 0
+}
+
+/// The place of a store, unless the DSP's or the renderer's watch may see it.
+@inline(always)
+priv fn Record.store_place(record: Record, address: u32, size: u64) -> u64 needs { std.Unsafe } {
+    if record.pointers.changed_pages != 0 { return NOWHERE }
+    let size = bounded(size)
+    let at = record.place(address, size, WRITE1)
+    if at >= MEM1_BYTES { return at }
+    let (first, last) = (at / WATCH_BLOCK, at.wrapping_add(size).wrapping_sub(1) / WATCH_BLOCK)
+    let block = first
+    while block <= last {
+        if record.watches(block) { return NOWHERE }
+        block = block.wrapping_add(1)
+    }
+    at
+}
+
+@inline(always)
+priv fn Record.read(record: Record, at: u64, size: u64) -> u64 needs { std.Unsafe } {
+    let mem1 = record.pointers.mem1
+    match size {
+        1 => read_near<u8>(mem1, at, 0).to_u64()
+        2 => read_near<u16>(mem1, at, 0).swap_bytes().to_u64()
+        4 => read_near<u32>(mem1, at, 0).swap_bytes().to_u64()
+        8 => read_near<u64>(mem1, at, 0).swap_bytes()
+        _ => 0
+    }
+}
+
+@inline(always)
+priv fn Record.write(record: Record, at: u64, size: u64, value: u64) needs { std.Unsafe } {
+    let mem1 = record.pointers.mem1
+    match size {
+        1 => write_near<u8>(mem1, at, (value & 0xff).to_u8())
+        2 => write_near<u16>(mem1, at, (value & 0xffff).to_u16().swap_bytes())
+        4 => write_near<u32>(mem1, at, (value & 0xffff_ffff).to_u32().swap_bytes())
+        8 => write_near<u64>(mem1, at, value.swap_bytes())
+        _ => {}
+    }
+}
+
+/// Loads 1, 2, 4 or 8 bytes.
+@inline(always)
+pub fn Record.direct_load(record: Record, address: u32, size: u64) -> Option<u64> needs { std.Unsafe } {
+    let at = record.load_place(address, size)
+    if at == NOWHERE { .None } else { .Some(record.read(at, size)) }
+}
+
+/// Stores 1, 2, 4 or 8 bytes. False if the machine must do it.
+@inline(always)
+pub fn Record.direct_store(record: Record, address: u32, size: u64, value: u64) -> bool needs { std.Unsafe } {
+    let at = record.store_place(address, size)
+    if at == NOWHERE { return false }
+    record.write(at, size, value)
+    true
+}
+
+/// `Machine.load_pair`.
+@inline
+pub fn Record.direct_load_pair(mut record: Record, address: u32, register: u32, quantizer: u32, single: bool) -> bool needs { std.Unsafe } {
+    let .Some(form) = Quantized.of(record.cpu.spr[912 + (quantizer & 7).to_u64()], false) else { return false }
+    if form.kind == 0 && address & 3 != 0 { return false }
+    let size = if single { form.width } else { form.width * 2 }
+    let .Some(raw) = record.direct_load(address, size) else { return false }
+    let bits = form.width * 8
+    record.cpu.fpr[(register & 31).to_u64()] = if single { [form.widen(raw), ONE] } else {
+        [form.widen(raw >> bits), form.widen(raw & ((1u64 << bits) - 1))]
+    }
+    true
+}
+
+/// `Machine.store_pair`.
+@inline
+pub fn Record.direct_store_pair(record: Record, address: u32, register: u32, quantizer: u32, single: bool) -> bool needs { std.Unsafe } {
+    let .Some(form) = Quantized.of(record.cpu.spr[912 + (quantizer & 7).to_u64()], true) else { return false }
+    if form.kind == 0 && address & 3 != 0 { return false }
+    let size = if single { form.width } else { form.width * 2 }
+    let at = record.store_place(address, size)
+    if at == NOWHERE { return false }
+    let lanes = record.cpu.fpr[(register & 31).to_u64()]
+    let first = form.narrow(lanes[0])
+    record.write(at, size, if single { first } else { (first << (form.width * 8)) | form.narrow(lanes[1]) })
+    true
+}
+
+/// `Machine.load_multiple` and `store_multiple` in the standard mapping. They refuse pages, so this does too.
+pub fn Record.direct_multiple(mut record: Record, address: u32, first: u32, write: bool) -> bool needs { std.Unsafe } {
+    let from = (first & 31).to_u64()
+    let bytes = (32 - from) * 4
+    if address & 3 != 0 || record.cpu.msr & 1 != 0 || (address & 0xbfff_ffff).wrapping_sub(0x8000_0000).to_u64() > MEM1_BYTES - bytes {
+        return false
+    }
+    let at = if write { record.store_place(address, bytes) } else { record.load_place(address, bytes) }
+    if at == NOWHERE { return false }
+    let start = record.pointers.mem1.wrapping_add(at)
+    for i in from..32 {
+        let word = (i - from) * 4
+        if write { write_near<u32>(start, word, record.cpu.gpr[i].swap_bytes()) } else { record.cpu.gpr[i] = read_near<u32>(start, word, 0).swap_bytes() }
+    }
+    true
+}
+
+// What blocks call. Each gives `.None`, or false, for the way through the machine.
+
+pub fn Record.block_load(mut record: Record, address: u32, bytes: u32) -> Option<u64> needs { std.Unsafe } {
+    let loaded = record.direct_load(address, bytes.to_u64())
+    if loaded.is_some() { record.own.direct.loads = record.own.direct.loads.wrapping_add(1) }
+    loaded
+}
+
+pub fn Record.block_store(mut record: Record, address: u32, value: u32, how: u32) -> bool needs { std.Unsafe } {
+    let bytes = (how & 0xff).to_u64()
+    let ordered = if how >> 8 == 0 { value } else if bytes == 2 { value.swap_bytes() >> 16 } else { value.swap_bytes() }
+    if !record.direct_store(address, bytes, ordered.to_u64()) { return false }
+    record.own.direct.stores = record.own.direct.stores.wrapping_add(1)
+    true
+}
+
+pub fn Record.block_multiple(mut record: Record, address: u32, first: u32, write: u32) -> bool needs { std.Unsafe } {
+    if !record.direct_multiple(address, first, write != 0) { return false }
+    record.own.direct.multiples = record.own.direct.multiples.wrapping_add(1)
+    true
+}
+
+pub fn Record.block_float_transfer(mut record: Record, address: u32, reg: u32, how: u32) -> bool needs { std.Unsafe } {
+    if record.cpu.msr & ppc.MSR_FP == 0 || address & 3 != 0 { return false }
+    let single = how & 0xff == 4
+    let whole = how >> 16 != 0
+    let register = (reg & 31).to_u64()
+    if whole || how & 0x100 != 0 {
+        let bits = record.cpu.fpr[register][0]
+        let value = if whole || !single { bits } else { ppc.narrow_single(bits).to_u64() }
+        if !record.direct_store(address, if whole || single { 4 } else { 8 }, value) { return false }
+    } else {
+        let .Some(raw) = record.direct_load(address, (how & 0xff).to_u64()) else { return false }
+        if single {
+            let wide = ppc.widen_single(raw.to_u32())
+            record.cpu.fpr[register][0] = wide
+            if record.cpu.paired_instructions_enabled() { record.cpu.fpr[register][1] = wide }
+        } else { record.cpu.fpr[register][0] = raw }
+    }
+    record.own.direct.floats = record.own.direct.floats.wrapping_add(1)
+    true
+}
+
+pub fn Record.block_paired_transfer(mut record: Record, address: u32, reg: u32, how: u32) -> bool needs { std.Unsafe } {
+    if record.cpu.msr & ppc.MSR_FP == 0 || !record.cpu.paired_instructions_enabled() { return false }
+    let (gqr, single) = (how & 7, how & 8 != 0)
+    let ran = if how & 16 != 0 { record.direct_store_pair(address, reg, gqr, single) } else { record.direct_load_pair(address, reg, gqr, single) }
+    if ran { record.own.direct.pairs = record.own.direct.pairs.wrapping_add(1) }
+    ran
+}
+
+/// `Machine.block_float_op`, which needs only the registers.
+pub fn Record.block_float_op(mut record: Record, packed: u64) -> u32 {
+    if jit.run_float(mut record.cpu, packed) {
+        record.own.direct.float_ops = record.own.direct.float_ops.wrapping_add(1)
+        return 1
+    }
+    record.own.direct.float_aborts = record.own.direct.float_aborts.wrapping_add(1)
+    0
+}
+
+/// `Machine.block_write_msr` for a write that at most changes EE, while the shortcuts of compiled code for that
+/// are armed. Nothing here may trap, as compiled code calls it without a guard: `own.enabled_until` and `play.mtmsr_quiet` say what `Machine.change_enable` would find.
+pub fn Record.block_write_msr(mut record: Record, executed: u64, value: u32) -> Option<u64> {
+    let (old, msr) = (record.cpu.msr, value & ppc.MSR_MASK)
+    let cost = record.own.clock.cycles_per_instruction.to_u64()
+    if old & ppc.MSR_PR != 0 || (old ^ msr) & ~ppc.MSR_EE != 0 || cost == 0 { return .None }
+    if msr != old {
+        if record.play.mtmsr_quiet == 0 { return .None }
+        if msr & ppc.MSR_EE != 0 {
+            let due = record.own.enabled_until
+            if record.time.wrapping_add(std.num.min(executed, 0xffff_ffff).wrapping_mul(cost)) >= due { return .None }
+            record.back_limit = std.num.min(record.back_limit, due)
+        }
+        record.cpu.msr = msr
+    }
+    record.own.direct.msr_writes = record.own.direct.msr_writes.wrapping_add(1)
+    .Some(jit.pack_msr_result(jit.instructions_until(record.time, record.back_limit, cost, record.pointers.changed_pages != 0), msr != old))
+}
+
+test "blocks change EE from the record alone only while its shortcuts are armed" {
+    let record = Record.new(Clock.new(486_000_000, 162_000_000, 2))
+    record.time = 1000
+    record.back_limit = 9000
+    // Nothing is armed. A write that changes nothing needs nothing.
+    assert record.block_write_msr(1, ppc.MSR_EE).is_none() && record.cpu.msr == 0
+    assert record.block_write_msr(1, 0) == .Some(jit.pack_msr_result(3999, false))
+    // The write that sets EE brings the limit forward to the decrementer's interrupt, and only before that.
+    record.play.mtmsr_quiet = 1
+    assert record.block_write_msr(1, ppc.MSR_EE).is_none()
+    record.own.enabled_until = 5000
+    assert record.block_write_msr(2000, ppc.MSR_EE).is_none()
+    assert record.cpu.msr == 0 && record.back_limit == 9000
+    assert record.block_write_msr(1999, ppc.MSR_EE) == .Some(jit.pack_msr_result(1999, true))
+    assert record.cpu.msr == ppc.MSR_EE && record.back_limit == 5000
+    // Clearing EE needs only that no event waits.
+    record.own.enabled_until = 0
+    assert record.block_write_msr(1, 0) == .Some(jit.pack_msr_result(1999, true)) && record.cpu.msr == 0
+    // Other bits, and a program that may not write MSR.
+    assert record.block_write_msr(1, ppc.MSR_FP).is_none()
+    record.cpu.msr = ppc.MSR_PR
+    assert record.block_write_msr(1, ppc.MSR_PR).is_none()
+    assert record.own.direct.msr_writes == 3
+}

@@ -1,0 +1,372 @@
+/// A GameCube memory card: its image format and the device that serves it.
+namespace card
+
+pub const SECTOR_SIZE: u64 = 8192
+
+priv const BYTES_PER_MBIT: u64 = 131072
+priv const READ_BLOCK_MASK: u64 = 0x1ff
+priv const PAGE_SIZE: u64 = 128
+priv const PAGE_MASK: u64 = 0x7f
+priv const SYSTEM_BLOCKS: u32 = 5
+
+priv const PROGRAM_US: u64 = 1000
+priv const SECTOR_ERASE_US: u64 = 10000
+priv const WHOLE_ERASE_US: u64 = 100000
+
+priv const STATUS_IDLE: u8 = 0x41
+priv const STATUS_BUSY: u8 = 0xc0
+
+priv const MICROSECOND_CLOCK: u32 = 1000000
+
+@derive(Copy, Eq, Show)
+pub enum Slot { A, B }
+
+/// Usable blocks to megabits.
+pub fn megabits(blocks: u32) -> Option<u32> {
+    match blocks {
+        59 => .Some(4)
+        123 => .Some(8)
+        251 => .Some(16)
+        507 => .Some(32)
+        1019 => .Some(64)
+        2043 => .Some(128)
+        _ => .None
+    }
+}
+
+/// The 12-byte flash identifier of the spec for a slot and size.
+pub fn flash_identifier(slot: Slot, megabits: u32) -> [u8; 12] {
+    let letter: u8 = match slot { .A => 'A', .B => 'B' }
+    let tens = (megabits / 10 % 10).to_u8() + '0'
+    let ones = (megabits % 10).to_u8() + '0'
+    ['P', 'O', 'R', 'P', 'O', 'I', 'S', 'E', '-', letter, tens, ones]
+}
+
+/// The checksum byte that configuration memory holds for an identifier.
+pub fn identifier_checksum(identifier: [u8; 12]) -> u8 {
+    let sum: u8 = 0
+    for i in 0..12u64 { sum = sum.wrapping_add(identifier[i]) }
+    ~sum
+}
+
+/// The identifier that makes an existing image's serial valid, if the image has a supported size
+/// and its header checksum is right.
+pub fn identifier_of(image: [u8]) -> Option<[u8; 12]> {
+    if megabits_of_len(image.len()).is_none() || !checksum_matches(image, 0x1fc, image[..0x1fc]) { return .None }
+    let key = serial_keystream(std.bytes.load_u64_be(image, 0x0c))
+    let id: [u8; 12] = [0; 12]
+    for i in 0..12u64 { id[i] = image[i].wrapping_sub(key[i]) }
+    .Some(id)
+}
+
+/// A freshly formatted image. None for an unsupported size.
+pub fn format(identifier: [u8; 12], megabits: u32) -> Option<Vec<u8>> {
+    if !is_supported_megabits(megabits) { return .None }
+    let image: Vec<u8> = Vec.filled(megabits.to_u64() * BYTES_PER_MBIT, 0xffu8)
+
+    let key = serial_keystream(0)
+    for i in 0..12u64 { image[i] = identifier[i].wrapping_add(key[i]) }
+    for i in 0x0c..0x22u64 { image[i] = 0 }
+    image.put_u16_be(0x22, megabits.to_u16())
+    image.put_u16_be(0x24, 0)
+    write_checksum_pair(mut image, 0x1fc, 0, 0x1fc)
+
+    // Two copies each of the directory and of the allocation table.
+    for copy in 0..2u64 {
+        let base = (1 + copy) * SECTOR_SIZE
+        image.put_u16_be(base + 0x1ffa, copy.to_u16())
+        write_checksum_pair(mut image, base + 0x1ffc, base, base + 0x1ffc)
+    }
+    let free = (megabits * 16 - SYSTEM_BLOCKS).to_u16()
+    for copy in 0..2u64 {
+        let base = (3 + copy) * SECTOR_SIZE
+        for i in base..base + SECTOR_SIZE { image[i] = 0 }
+        image.put_u16_be(base + 4, copy.to_u16())
+        image.put_u16_be(base + 6, free)
+        image.put_u16_be(base + 8, 4)
+        write_checksum_pair(mut image, base, base + 4, base + SECTOR_SIZE)
+    }
+    .Some(image)
+}
+
+pub struct Card {
+    /// A state keeps it apart from the rest.
+    image: Vec<u8>
+    last_now: u64
+    clock_hz: u32
+    irq_enabled: bool
+    irq_pending: bool
+    irq_raised: bool
+    changed: bool
+    counts: Vec<Count>
+    selection: Option<Selection>
+    pending: Option<Pending>
+}
+
+/// How often the guest sent a command.
+@derive(Copy, Eq, Show)
+pub struct Count { pub command: u8, pub times: u64 }
+
+/// What a selected card has been told so far.
+struct Selection {
+    command: Option<u8> = .None
+    ignored: bool = false
+    step: u32 = 0
+    addr: [u8; 4] = [0; 4]
+    base: u32 = 0
+    offset: u16 = 0
+    page: Vec<u8> = []
+    /// The bytes of `page` that were sent.
+    mask: [u64; 2] = [0; 2]
+}
+
+@derive(std.Json) struct Pending { end: u64, kind: PendingKind }
+
+enum PendingKind {
+    Program { base: u32, page: Vec<u8>, mask: [u64; 2] }
+    EraseSector { base: u32 }
+    EraseCard
+}
+
+pub fn Card.new(move image: Vec<u8>) -> Option<Card> { Card.new_clocked(move image, MICROSECOND_CLOCK) }
+
+/// A card whose timestamps use a guest cycle counter.
+pub fn Card.new_clocked(move image: Vec<u8>, clock_hz: u32) -> Option<Card> {
+    if megabits_of_len(image.len()).is_none() { return .None }
+    .Some(Card {
+        image, last_now: 0, clock_hz, irq_enabled: false, irq_pending: false, irq_raised: false,
+        changed: false, counts: [], selection: .None, pending: .None,
+    })
+}
+
+pub fn Card.select(mut c: Card, now: u64) {
+    let _ = c.poll(now)
+    c.selection = .Some(Selection {})
+}
+
+pub fn Card.deselect(mut c: Card, now: u64) {
+    let start = c.poll(now)
+    let .Some(s) = std.mem.take(mut c.selection) else { return }
+    if s.ignored { return }
+    let Selection { command, step, addr, base, page, mask, .. } = move s
+    match command ?? 0 {
+        0xf2 if mask[0] != 0 || mask[1] != 0 =>
+            c.begin(start, PROGRAM_US, .Program { base, page, mask })
+        0xf1 if step >= 2 =>
+            c.begin(start, SECTOR_ERASE_US, .EraseSector { base: decode_sector(addr, c.image.len()).to_u32() })
+        0xf4 if step >= 2 => c.begin(start, WHOLE_ERASE_US, .EraseCard)
+        _ => {}
+    }
+}
+
+priv fn Card.begin(mut c: Card, start: u64, microseconds: u64, move kind: PendingKind) {
+    let ticks = (microseconds * c.clock_hz.to_u64() + 999999) / 1000000
+    c.pending = .Some(Pending { end: start.saturating_add(ticks), kind })
+}
+
+/// One byte each way while selected. 0xFF and no effect while not selected.
+pub fn Card.exchange(mut c: Card, now: u64, byte: u8) -> u8 {
+    let _ = c.poll(now)
+    let .Some(s) = std.mem.take(mut c.selection) else { return 0xff }
+    let out: u8 = 0xff
+    if s.command is .Some(command) {
+        if !s.ignored {
+            let step = s.step
+            s.step = step.saturating_add(1)
+            out = c.exchange_payload(mut s, command, step, byte)
+        }
+    } else {
+        c.record_command(byte)
+        s.command = .Some(byte)
+        if c.pending.is_some() && byte != 0x00 && byte != 0x83 {
+            s.ignored = true
+        } else if byte == 0x89 {
+            c.irq_pending = false
+            s.ignored = true
+        }
+    }
+    c.selection = .Some(s)
+    out
+}
+
+/// The time the running erase or program ends, if one is running.
+pub fn Card.busy_until(c: Card) -> Option<u64> {
+    if c.pending is .Some(p) { .Some(p.end) } else { .None }
+}
+
+/// Lets a finished operation take effect; returns true if the card raises its interrupt now.
+pub fn Card.advance(mut c: Card, now: u64) -> bool {
+    let _ = c.poll(now)
+    std.mem.replace(mut c.irq_raised, false)
+}
+
+pub fn Card.interrupt_pending(c: Card) -> bool { c.irq_pending }
+
+/// Puts back the image a state kept apart.
+pub fn Card.restore_image(mut c: Card, move image: Vec<u8>) { c.image = image }
+
+pub fn Card.image(c: Card) -> [u8] { c.image.view_of() }
+
+pub fn Card.changed(mut c: Card) -> bool { std.mem.replace(mut c.changed, false) }
+
+pub fn Card.is_changed(c: Card) -> bool { c.changed }
+
+pub fn Card.valid_state(c: Card, hz: u32, time: u64) -> bool {
+    if c.clock_hz != hz || c.last_now > time || megabits_of_len(c.image.len()).is_none() { return false }
+    let .Some(s) = c.selection else { return true }
+    s.offset.to_u64() <= READ_BLOCK_MASK
+        && ((s.command ?? 0) != 0xf2 || s.offset.to_u64() <= PAGE_MASK)
+        && (s.page.is_empty() || s.page.len() == PAGE_SIZE)
+}
+
+pub fn Card.counts(c: Card) -> [Count] { c.counts.view_of() }
+
+priv fn Card.exchange_payload(mut c: Card, mut s: Selection, command: u8, step: u32, byte: u8) -> u8 {
+    match command {
+        0x00 if step >= 1 && step <= 4 => ((c.image.len() / BYTES_PER_MBIT) >> (32 - step * 8)).to_u8()
+        0x83 if step >= 1 => if c.pending.is_some() { STATUS_BUSY } else { STATUS_IDLE }
+        0x85 if step == 1 || step == 2 => 0
+        0x81 if step == 0 => {
+            c.irq_enabled = byte & 1 != 0
+            if !c.irq_enabled { c.irq_pending = false }
+            0xff
+        }
+        0x52 => {
+            if step < 4 {
+                s.take_address(step, byte, READ_BLOCK_MASK, c.image.len())
+            } else if step >= 8 {
+                let at = s.base.to_u64() + s.offset.to_u64()
+                s.offset = (s.offset.wrapping_add(1)) & READ_BLOCK_MASK.to_u16()
+                if at < c.image.len() { return c.image[at] }
+            }
+            0xff
+        }
+        0xf1 => {
+            if step < 2 { s.addr[step.to_u64()] = byte }
+            0xff
+        }
+        0xf2 => {
+            if step < 4 {
+                s.take_address(step, byte, PAGE_MASK, c.image.len())
+            } else if step.to_u64() < 4 + PAGE_SIZE {
+                if s.page.is_empty() { s.page = Vec.zeroed_u8(PAGE_SIZE) }
+                let at = s.offset.to_u64()
+                s.page[at] = byte
+                s.mask[at >> 6] |= 1u64 << (at & 63).to_u32()
+                s.offset = (s.offset + 1) & PAGE_MASK.to_u16()
+            }
+            0xff
+        }
+        _ => 0xff
+    }
+}
+
+/// One of the four address bytes; the last splits the address at `mask`.
+priv fn Selection.take_address(mut s: Selection, step: u32, byte: u8, mask: u64, image_len: u64) {
+    s.addr[step.to_u64()] = byte
+    if step == 3 {
+        let at = decode_addr(s.addr, image_len)
+        s.base = (at & ~mask).to_u32()
+        s.offset = (at & mask).to_u16()
+    }
+}
+
+priv fn Card.poll(mut c: Card, now: u64) -> u64 {
+    if now > c.last_now { c.last_now = now }
+    let done = if c.pending is .Some(p) { c.last_now >= p.end } else { false }
+    if done && std.mem.take(mut c.pending) is .Some(p) {
+        let Pending { kind, .. } = move p
+        c.finish(move kind)
+    }
+    c.last_now
+}
+
+priv fn Card.finish(mut c: Card, move kind: PendingKind) {
+    match move kind {
+        .Program { base, page, mask } => {
+            let at = base.to_u64()
+            for i in 0..std.num.min(page.len(), PAGE_SIZE) {
+                if (mask[i >> 6] >> (i & 63).to_u32()) & 1 != 0 && at + i < c.image.len() {
+                    c.changed = c.changed || c.image[at + i] != page[i]
+                    c.image[at + i] = page[i]
+                }
+            }
+        }
+        .EraseSector { base } => c.erase(base.to_u64(), SECTOR_SIZE)
+        .EraseCard => c.erase(0, c.image.len())
+    }
+    if c.irq_enabled {
+        c.irq_pending = true
+        c.irq_raised = true
+    }
+}
+
+priv fn Card.erase(mut c: Card, from: u64, size: u64) {
+    for i in from..std.num.min(from + size, c.image.len()) {
+        c.changed = c.changed || c.image[i] != 0xff
+        c.image[i] = 0xff
+    }
+}
+
+priv fn Card.record_command(mut c: Card, command: u8) {
+    if c.counts.find_index({ count => count.command == command }) is .Some(i) {
+        c.counts[i].times = c.counts[i].times.saturating_add(1)
+    } else {
+        c.counts.push(Count { command, times: 1 })
+    }
+}
+
+priv fn is_supported_megabits(megabits: u32) -> bool { megabits is 4 | 8 | 16 | 32 | 64 | 128 }
+
+priv fn megabits_of_len(len: u64) -> Option<u32> {
+    if len % BYTES_PER_MBIT != 0 || len / BYTES_PER_MBIT > 128 { return .None }
+    let megabits = (len / BYTES_PER_MBIT).to_u32()
+    if is_supported_megabits(megabits) { .Some(megabits) } else { .None }
+}
+
+/// The sums of the big-endian words and of their complements, where 0xFFFF counts as 0.
+priv fn checksum_pair(data: [u8]) -> (u16, u16) {
+    let sum: u16 = 0
+    let inverse: u16 = 0
+    for i in 0..data.len() / 2 {
+        let word = std.bytes.load_u16_be(data, i * 2)
+        sum = sum.wrapping_add(word)
+        inverse = inverse.wrapping_add(~word)
+    }
+    (if sum == 0xffff { 0u16 } else { sum }, if inverse == 0xffff { 0u16 } else { inverse })
+}
+
+priv fn checksum_matches(bytes: [u8], stored: u64, covered: [u8]) -> bool {
+    let (sum, inverse) = checksum_pair(covered)
+    std.bytes.load_u16_be(bytes, stored) == sum && std.bytes.load_u16_be(bytes, stored + 2) == inverse
+}
+
+priv fn write_checksum_pair(mut image: Vec<u8>, dest: u64, from: u64, to: u64) {
+    let (sum, inverse) = checksum_pair(image.view_range(from, to))
+    image.put_u16_be(dest, sum)
+    image.put_u16_be(dest + 2, inverse)
+}
+
+priv fn serial_keystream(format_time: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let r = format_time
+    for i in 0..12u64 {
+        r = r.wrapping_mul(1103515245).wrapping_add(12345) >> 16
+        out[i] = r.to_u8()
+        r = (r.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0x7fff
+    }
+    out
+}
+
+priv fn decode_addr(bytes: [u8; 4], image_len: u64) -> u64 {
+    if image_len == 0 { return 0 }
+    let at = ((bytes[0] & 0x7f).to_u64() << 17) | (bytes[1].to_u64() << 9)
+        | ((bytes[2] & 3).to_u64() << 7) | (bytes[3] & 0x7f).to_u64()
+    at % image_len
+}
+
+priv fn decode_sector(bytes: [u8; 4], image_len: u64) -> u64 {
+    if image_len == 0 { return 0 }
+    let at = ((bytes[0] & 0x7f).to_u64() << 17) | (bytes[1].to_u64() << 9)
+    (at & ~0x1fffu64) % image_len
+}

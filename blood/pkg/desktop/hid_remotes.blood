@@ -1,0 +1,324 @@
+/// Real Wii Remotes on Linux (spec 09 section 3): those the system has paired are HID nodes, which are
+/// opened here and driven as over the bridge of macOS.
+/// Ported from crates/runtime/src/desktop/hid_remotes.rs and remote_thread.rs, without the library `hidapi`.
+namespace desktop
+
+/// Where Linux lists its HID nodes.
+priv const HID_CLASS: str = "/sys/class/hidraw"
+/// How often the list is looked at for newly paired Remotes.
+priv const SCAN_NS: u64 = 2_000_000_000
+/// Scans to wait at most for the kernel's own driver to finish with a new Remote.
+priv const KERNEL_SETUP_SCANS: u32 = 5
+/// Vendor and products of the Wii Remote (spec 03f section 2), over Bluetooth, as the kernel writes them.
+priv const REMOTE_IDS: [str; 2] = ["0005:0000057E:00000306", "0005:0000057E:00000330"]
+
+/// A node of a Remote.
+@derive(Eq)
+priv struct FoundNode { path: str, name: str, address: str, kind: Option<str> }
+
+priv struct OpenNode { line: u32, path: str, name: str, node: i32, has_written: bool = false, is_gone: bool = false }
+
+/// The search for Remotes among the system's nodes, and the nodes that are open.
+pub struct HidSearch {
+    open: Vec<OpenNode> = []
+    /// Remotes that the last scan found, with the number of scans in a row that did.
+    seen: Vec<(str, u32)> = []
+    /// Nodes whose refusal is in the log already.
+    refused: Vec<str> = []
+    next_scan: u64 = 0
+    /// The system's nodes at the last scan, if every Remote among them is open: until they change there is
+    /// nothing to look for.
+    settled: Option<Vec<str>> = .None
+    last_line: u32 = 0
+    events: std.VecDeque<(i32, u32, Vec<u8>)> = std.VecDeque.new()
+}
+
+/// Whether a Remote that `scans` scans in a row found may be opened. The kernel's driver sets a new Remote up
+/// too, and its replies look like ours, so a Remote is opened once that is over: never in the scan that finds
+/// it first, when that driver may not have started. `kind` is what the driver says the Remote is.
+priv fn kernel_done(scans: u32, kind: Option<str>) -> bool {
+    let is_pending = kind is .Some(own) && own.trim() == "pending"
+    scans > KERNEL_SETUP_SCANS || (scans > 1 && !is_pending)
+}
+
+/// The value of `name` in a node's properties.
+priv fn property_of(text: str, name: str) -> Option<str> {
+    for line in text.lines() { if line.starts_with("$name=") { return .Some(line[name.len() + 1..].clone()) } }
+    .None
+}
+
+/// The names of the system's nodes in order, or None where it lists none.
+priv fn hid_nodes() -> Option<Vec<str>> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    try { for entry in std.sys.Fs.list(HID_CLASS)? { names.push(entry.name.clone()) } } catch { std.sys.IoError { .. } => return .None }
+    names.sort()
+    .Some(names)
+}
+
+/// The node if it is a Remote's.
+priv fn find_remote(name: str) -> Option<FoundNode> needs { std.sys.Fs } {
+    let text = read_system_file("$HID_CLASS/$name/device/uevent")?
+    let id = property_of(text, "HID_ID")?
+    if !REMOTE_IDS.any({ own => own == id }) { return .None }
+    let path = "/dev/$name"
+    let given = property_of(text, "HID_NAME") ?? ""
+    let address = property_of(text, "HID_UNIQ") ?? ""
+    .Some(FoundNode {
+        name: if given.is_empty() { "Nintendo RVL-CNT-01" } else { given }, address: if address.is_empty() { path.clone() } else { address }
+        path, kind: read_system_file("$HID_CLASS/$name/device/devtype")
+    })
+}
+
+priv fn HidSearch.tell(mut s: HidSearch, text: str) { s.events.push_back((LOG, 0, std.bytes.of_str(text))) }
+
+priv fn HidSearch.is_open(s: HidSearch, path: str) -> bool { s.open.any({ own => own.path == path }) }
+
+/// Looks for Remotes, unless nothing can be new.
+priv fn HidSearch.scan(mut s: HidSearch) needs { DeviceNodes, std.sys.Fs } {
+    let nodes = hid_nodes()
+    if nodes.is_some() && nodes == s.settled { return }
+    let found: Vec<FoundNode> = []
+    if nodes is .Some(names) { for name in names { if find_remote(name) is .Some(own) { found.push(own) } } }
+    let seen: Vec<(str, u32)> = []
+    for own in found {
+        let scans = 1u32
+        for (path, count) in s.seen { if path == own.path { scans = count.saturating_add(1) } }
+        seen.push((own.path.clone(), scans))
+    }
+    s.seen = seen.clone()
+    s.refused.retain({ path => seen.any({ own => own.0 == path }) })
+    for i in 0..found.len() { if kernel_done(seen[i].1, found[i].kind) && !s.is_open(found[i].path) { s.open_remote(found[i]) } }
+    let all_open = true
+    for (path, _) in seen { if !s.is_open(path) { all_open = false } }
+    s.settled = if all_open { nodes } else { .None }
+}
+
+priv fn HidSearch.open_remote(mut s: HidSearch, found: FoundNode) needs { DeviceNodes } {
+    let node = try { DeviceNodes.open_node(found.path)? } catch { NodeError { reason } => {
+        if !s.refused.any({ own => own == found.path }) {
+            s.refused.push(found.path.clone())
+            s.tell("real remote ${found.path}: could not open: $reason (if access is denied, install scripts/linux/70-alchemii-wii-remote.rules)")
+        }
+        return
+    } }
+    s.last_line += 1
+    s.open.push(OpenNode { line: s.last_line, path: found.path.clone(), name: found.name.clone(), node })
+    s.events.push_back((CONNECTED, s.last_line, std.bytes.of_str("${found.name}\0${found.address}")))
+}
+
+/// Takes the reports that wait.
+priv fn HidSearch.read_all(mut s: HidSearch) needs { DeviceNodes } {
+    // The longest input report has 23 bytes, its ID included.
+    let buffer: [u8; 32] = [0; 32]
+    for i in 0..s.open.len() {
+        while !s.open[i].is_gone {
+            let count = try { DeviceNodes.read_node(s.open[i].node, mut buffer)? } catch { NodeError { .. } => {
+                s.open[i].is_gone = true
+                s.events.push_back((DISCONNECTED, s.open[i].line, []))
+                break
+            } }
+            if count == 0 { break }
+            s.events.push_back((REPORT, s.open[i].line, buffer[0..count].to_vec()))
+        }
+    }
+}
+
+priv fn HidSearch.next(mut s: HidSearch, now: u64) -> Option<(i32, u32, Vec<u8>)> needs { DeviceNodes, std.sys.Fs } {
+    if s.events.is_empty() {
+        if now >= s.next_scan {
+            s.next_scan = now + SCAN_NS
+            if s.open.len() < real_remote.SLOTS { s.scan() }
+        }
+        s.read_all()
+    }
+    s.events.pop_front()
+}
+
+priv fn HidSearch.send(mut s: HidSearch, line: u32, report: [u8]) -> bool needs { DeviceNodes } {
+    for i in 0..s.open.len() {
+        if s.open[i].line != line { continue }
+        try { DeviceNodes.write_node(s.open[i].node, report)? } catch { NodeError { .. } => return false }
+        if !s.open[i].has_written {
+            s.open[i].has_written = true
+            s.tell("real remote ${s.open[i].name}: output reports through the HID write path")
+        }
+        return true
+    }
+    false
+}
+
+/// Closes a node, so that a scan may find its Remote again.
+priv fn HidSearch.forget(mut s: HidSearch, line: u32) needs { DeviceNodes } {
+    for i in 0..s.open.len() {
+        if s.open[i].line == line {
+            DeviceNodes.close_node(s.open[i].node)
+            let _ = s.open.try_remove(i)
+            s.settled = .None
+            return
+        }
+    }
+}
+
+/// The way to the Remotes among the system's HID nodes.
+pub layer HidBridge(search: std.sync.Shared<std.sync.Mutex<HidSearch>>): RemoteBridge needs { DeviceNodes, std.sys.Clock, std.sys.Fs } {
+    fn start_search() -> u64 { 1 }
+    fn stop_search(handle: u64) {
+        search.with_mutex { mut s =>
+            for own in s.open { DeviceNodes.close_node(own.node) }
+            s.open.clear()
+        }
+    }
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool { search.with_mutex { mut s => s.send(line, packet) } }
+    fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 {
+        let now = std.sys.Clock.now()
+        let next = search.with_mutex { mut s => s.next(now) }
+        let .Some(event) = next else { return 0 }
+        line = event.1
+        length = std.num.min(event.2.len(), buffer.len())
+        for i in 0..length { buffer[i] = event.2[i] }
+        event.0
+    }
+    fn forget_line(handle: u64, line: u32) { search.with_mutex { mut s => s.forget(line) } }
+}
+
+/// Nanoseconds between passes while the game uses a Remote's own accessory, while a Remote is connected, and
+/// while none is.
+priv const PASSES: [u64; 3] = [1_000_000, 2_000_000, 20_000_000]
+
+/// The task of the real Remotes, until `stops` is closed: a Remote's own accessory answers the game at the pace
+/// of the connection, which the window's uneven passes would slow down (spec 03f section 6). It ends the search,
+/// once everything that the session asked for is done.
+pub fn serve_remotes(host: std.sync.Shared<std.sync.Mutex<BluetoothHost>>, board: std.sync.Shared<std.sync.Mutex<RemoteBoard>>, stops: std.sync.Channel<bool>) needs { RemoteBridge, real_remote.Angles, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let ends = false
+    loop {
+        let now_ms = (std.sys.Clock.now() - start) / 1_000_000
+        host.with_mutex { mut h => h.pass(board, now_ms) }
+        if ends { break }
+        let pass = board.with_mutex { mut b => b.pace() }
+        ends = stops.recv_timeout(PASSES[pass]) is .Err(.Closed)
+    }
+    host.with_mutex { mut h => h.stop_search() }
+}
+
+/// Which of `PASSES` the Remotes need now.
+priv fn RemoteBoard.pace(b: RemoteBoard) -> u64 {
+    for link in b.links { if link.is_some() { return 0 } }
+    if b.seen.any({ own => own.is_some() }) { 1 } else { 2 }
+}
+
+/// Nodes that a test keeps.
+priv struct FakeNodes { waiting: Vec<Vec<u8>> = [], sent: Vec<Vec<u8>> = [], denies: bool = false, is_gone: bool = false, open: u64 = 0 }
+
+priv layer ScriptedNodes(nodes: std.sync.Shared<std.sync.Mutex<FakeNodes>>): DeviceNodes {
+    fn open_node(path: str) -> i32 fails { NodeError } {
+        let denies = nodes.with_mutex { mut n =>
+            if !n.denies { n.open += 1 }
+            n.denies
+        }
+        if denies { fail NodeError { reason: "Permission denied" } }
+        7
+    }
+    fn close_node(node: i32) { nodes.with_mutex { mut n => n.open -= 1 } }
+    fn read_node(node: i32, mut into: [u8]) -> u64 fails { NodeError } {
+        let (gone, next) = nodes.with_mutex { mut n => (n.is_gone, n.waiting.try_remove(0)) }
+        if gone { fail NodeError { reason: "No such device" } }
+        let .Some(report) = next else { return 0 }
+        for i in 0..report.len() { into[i] = report[i] }
+        report.len()
+    }
+    fn write_node(node: i32, report: [u8]) fails { NodeError } { nodes.with_mutex { mut n => n.sent.push(report.to_vec()) } }
+}
+
+priv fn write_property(name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$HID_CLASS/hidraw3/device")?
+    std.sys.Fs.write("$HID_CLASS/hidraw3/device/$name", std.bytes.of_str(text))?
+}
+
+test "a new Remote is opened after the kernel's driver is done with it" {
+    assert !kernel_done(1, .None) && kernel_done(2, .None) && !kernel_done(2, .Some("pending\n"))
+    assert kernel_done(3, .Some("gen20\n")) && kernel_done(KERNEL_SETUP_SCANS + 1, .Some("pending\n"))
+}
+
+/// A pass of the task when the next scan is due.
+priv fn look_again(host: std.sync.Shared<std.sync.Mutex<BluetoothHost>>, board: std.sync.Shared<std.sync.Mutex<RemoteBoard>>, mut now_ms: u64) needs { RemoteBridge, real_remote.Angles, std.sys.Clock.TestControl } {
+    now_ms += 2_001
+    std.sys.Clock.Test.advance(std.time.nanos(SCAN_NS + 1_000_000))
+    host.with_mutex { mut h => h.pass(board, now_ms) }
+}
+
+test "a paired Remote connects as an HID node, answers and goes away" {
+    let nodes = std.sync.Shared.new_mutex<FakeNodes>(FakeNodes { denies: true })
+    defer std.sync.Shared.release_mutex(move nodes)
+    provide { std.sys.MemFs, std.sys.Clock.Test, ScriptedNodes(nodes), real_remote.OwnAngles } {
+        let search = std.sync.Shared.new_mutex<HidSearch>(HidSearch {})
+        defer std.sync.Shared.release_mutex(move search)
+        provide { HidBridge(search) } {
+            let host = std.sync.Shared.new_mutex<BluetoothHost>(BluetoothHost.start_framed(true, .Hidapi))
+            defer std.sync.Shared.release_mutex_with(move host) { move h => BluetoothHost.close(move h) }
+            let board = std.sync.Shared.new_mutex<RemoteBoard>(RemoteBoard.new())
+            defer std.sync.Shared.release_mutex_with(move board) { move b => RemoteBoard.release(move b) }
+            provide { ServedRemotes(board) } {
+                let now = 0u64
+                look_again(host, board, mut now)
+                assert board.with_mutex({ mut b => b.pace() }) == 2
+                let written = try write_property("uevent", "DRIVER=wiimote\nHID_ID=0005:0000057E:00000306\nHID_NAME=Nintendo RVL-CNT-01\nHID_UNIQ=aa:bb\n")
+                assert written is .Ok(_)
+                // Found, then refused once.
+                look_again(host, board, mut now)
+                assert RealRemotes.remote_lines().is_empty()
+                look_again(host, board, mut now)
+                look_again(host, board, mut now)
+                let lines = RealRemotes.remote_lines()
+                assert lines.len() == 1 && lines[0].starts_with("real remote /dev/hidraw3: could not open: Permission denied (if")
+                nodes.with_mutex { mut n => n.denies = false }
+                look_again(host, board, mut now)
+                assert RealRemotes.remote_lines()[0] == "real remote 1 connected: Nintendo RVL-CNT-01 (aa:bb)"
+                // Reports go as they are.
+                assert nodes.with_mutex({ mut n => n.sent[0][0] != real_remote.OUTPUT_PREFIX && n.open == 1 })
+                nodes.with_mutex { mut n => n.waiting = [[0x30, 0, 0x08]] }
+                look_again(host, board, mut now)
+                assert RealRemotes.wireless()[0] is .Some(own) && own.input.buttons == wii.remote.A
+                assert board.with_mutex({ mut b => b.pace() }) == 1
+                // Its node is closed when it goes, and it may come back.
+                nodes.with_mutex { mut n => n.is_gone = true }
+                look_again(host, board, mut now)
+                assert RealRemotes.wireless()[0] is .None && nodes.with_mutex({ mut n => n.open }) == 0
+                nodes.with_mutex { mut n => n.is_gone = false }
+                look_again(host, board, mut now)
+                assert nodes.with_mutex({ mut n => n.open }) == 1
+            }
+        }
+    }
+}
+
+test "a slow Remote does not hold up the session" {
+    let looked = std.sync.Channel.new<bool>(1)
+    let begun = std.sync.Channel.new<bool>(1)
+    let stops = std.sync.Channel.new<bool>(1)
+    let slow = std.sync.Shared.new_mutex<SlowSend>(SlowSend {})
+    let board = std.sync.Shared.new_mutex<RemoteBoard>(RemoteBoard.new())
+    provide { std.tasks.PoolTasks, real_remote.OwnAngles, SlowRadio(looked, begun, slow) } {
+        let host = std.sync.Shared.new_mutex<BluetoothHost>(BluetoothHost.start_framed(true, .Hidapi))
+        scope {
+            let serving = fork { provide { std.sys.Clock.Fixed } { serve_remotes(host, board, stops) } }
+            provide { ServedRemotes(board) } {
+                assert begun.recv_timeout(5_000_000_000) is .Ok(_)
+                // The packet is on its way now.
+                let _ = RealRemotes.wireless()
+                RealRemotes.light_wireless(0, 1, true)
+                RealRemotes.lend_accessories([false; 4])
+                let _ = looked.try_send(true)
+            }
+            stops.close()
+            serving.join_ok()
+        }
+        std.sync.Shared.release_mutex_with(move host) { move h => BluetoothHost.forget(move h) }
+    }
+    assert slow.with_mutex({ mut w => w.waited.clone() }) == [true]
+    std.sync.Shared.release_mutex_with(move board) { move b => RemoteBoard.release(move b) }
+    std.sync.Shared.release_mutex(move slow)
+    looked.release()
+    begun.release()
+    stops.release()
+}

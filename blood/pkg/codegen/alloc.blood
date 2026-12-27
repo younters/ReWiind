@@ -1,0 +1,1418 @@
+/// The register allocator.
+///
+/// One walk over the blocks in reverse postorder keeps a table of what each register holds. When
+/// registers run out, the value read again furthest ahead leaves; a way that is rarely taken counts
+/// as far. A block starts with what its most frequent predecessor ended with, and the other ways in
+/// are made to match, so moves and reloads fall on rare edges. A value that ever leaves its
+/// register is stored once, at the cheapest places that cover all its reloads.
+namespace codegen
+
+/// The distance to something that is not there.
+priv const NEVER: u32 = 0xffff_ffff
+
+/// The value whose slot is for breaking cycles of moves.
+const TEMPORARY: u32 = 0xffff_fffe
+
+/// What a rare way adds to the distance of what is read on it.
+priv const FAR: u32 = 1 << 20
+
+const INTS: u64 = 0xffff_ffff
+
+/// Registers that calls leave alone, and those that cost the function a save.
+priv const SAVED: u64 = 0x1ff8_0000
+priv const COSTLY: u64 = 0xff00_1ff8_0000
+
+/// The register each class has for what the allocator does itself.
+fn scratch(class: Class) -> u8 { if class is .Int { 17 } else { 63 } }
+
+fn registers_of(class: Class) -> u64 { if class is .Int { INTS } else { ~INTS } }
+
+/// Where a value is, before slots are given out.
+@derive(Copy, Eq, Ord, Hash)
+enum Where {
+    Register(u8)
+    /// The slot of this value.
+    Slot(u32)
+    /// `Allocation.Field`.
+    Field(u32)
+    /// A constant, made on the way.
+    Int(u64)
+}
+
+/// Order of the edits at one point: what the way in brings, stores, the rest. At a block's last
+/// instruction, what the way out needs.
+priv const WAY: u32 = 0
+priv const STORE: u32 = 1
+priv const LOCAL: u32 = 2
+priv const LEAVE: u32 = 3
+
+@derive(Copy)
+struct Transfer { point: u32, order: u32, from: Where, to: Where }
+
+/// Moves done at once on a way into block `to`. `stay` has values and parameters that both have slots: where these are one, the move to
+/// the second is not needed.
+struct Way { point: u32, order: u32, to: u32, moves: Vec<(Where, Where)>, stay: Vec<(u32, u32)> }
+
+/// What each block does with a value's slot, while finding where to store it.
+@derive(Copy)
+struct Need { known: bool = false, reads: bool = false, below: f32 = 0.0, from: u8 = NOWHERE, covered: bool = false }
+
+struct Allocator {
+    m: Machine
+    usable: u64
+    /// Where most registers have to be saved, those that do not.
+    cheap: u64
+    /// `COSTLY`, or none in a function that saves nothing.
+    costly: u64
+    classes: Vec<Class>
+    order: Vec<u32>
+    /// Position in `order`, or `NONE` for a block nothing reaches.
+    place: Vec<u32>
+    idom: Vec<u32>
+    depth: Vec<u32>
+    /// Whether each value is one of `Machine.known`.
+    known: Vec<bool>
+    /// What lives on entry to each block and how far ahead it is read.
+    live: Vec<Vec<(u32, u32)>>
+    /// Whether a value lives across an ordinary call that is not rare.
+    crosses: Vec<bool>
+    /// The register a value would like: of a fixed reader.
+    wish: Vec<u8>
+    /// Values joined by parameters or copies, and the register their group last had.
+    group: Vec<u32>
+    group_at: Vec<u8>
+    /// The register a value goes to in the end, as the last walk had it, and how often.
+    target: Vec<(u8, f32)>
+    /// Registers in use at the start of the loop around.
+    kept: u64 = 0
+    /// Whether a walk went before, so that `ends` tells what the ways back into a loop bring.
+    again: bool = false
+    /// The distance from each operand to the next reader of its value, and from the start of the
+    /// block to that of each parameter.
+    then: Vec<u32>
+    first_read: Vec<u32>
+    /// The block each value is a parameter of, or `NONE`, and which one.
+    param_of: Vec<u32>
+    param_index: Vec<u32>
+    // The state of the walk: what each register holds, which hold something, where each value is
+    // and how far ahead it is read.
+    holds: [u32; 64]
+    used: u64 = 0
+    at: Vec<u8>
+    next: Vec<u32>
+    // Results.
+    starts: Vec<Vec<(u32, u8)>>
+    ends: Vec<Vec<(u32, u8)>>
+    /// Where each value is defined: block, point, register.
+    defined: Vec<(u32, u32, u8)>
+    /// Parameters that begin in their slot, whether also in a register or not.
+    slotted: Vec<bool>
+    /// Blocks that read a value's slot, and the values that have some.
+    reads: Vec<Vec<u32>>
+    readers: Vec<u32>
+    allocs: Vec<Allocation>
+    /// Operands that name a value's slot, once it has one.
+    slot_operands: Vec<(u64, u32)>
+    transfers: Vec<Transfer>
+    ways: Vec<Way>
+    /// What cold calls must keep.
+    keeps: Map<u32, Keep>
+}
+
+/// The allocation, and what each cold call must leave alone.
+struct Assigned { m: Machine, out: Allocated, keeps: Map<u32, Keep> }
+
+fn allocate(move machine: Machine, pinned: u64) -> Assigned fails { Refused } {
+    let a = Allocator.new(move machine, pinned)
+    a.liveness()
+    a.wishes()
+    a.distances()
+    // The first walks only learn which register each parameter gets: in the next, the values that
+    // go there on some way aim for it. That moves parameters too, so twice.
+    for _ in 0..2 {
+        a.walk()?
+        a.learn()
+        a.again = true
+    }
+    a.walk()?
+    a.leave(false)
+    a.stores()
+    a.leave(true)
+    let out = a.finish()
+    let Allocator { m, keeps, .. } = move a
+    Assigned { m, out, keeps }
+}
+
+/// A distance further ahead, but still somewhere.
+@overflow(wrap)
+priv fn further(distance: u32, by: u32) -> u32 { std.num.min(distance.saturating_add(by), NEVER - 1) }
+
+fn Allocator.new(move m: Machine, pinned: u64) -> Allocator {
+    let (blocks, vregs, operands) = (m.blocks.len(), m.vregs.to_u64(), m.operands.len())
+    let order = m.reverse_postorder()
+    let place = Vec.filled(blocks, NONE)
+    for n in 0..order.len() { place[order[n].to_u64()] = n.to_u32() }
+    let preds = Vec.from_fn(blocks, { b => m.blocks[b].preds.clone() })
+    let idom = dominators(order, place, preds)
+    let depth = Vec.filled(blocks, 0u32)
+    for b in order {
+        if b != 0 { depth[b.to_u64()] = depth[idom[b.to_u64()].to_u64()] + 1 }
+    }
+    let classes: Vec<Class> = Vec.filled(vregs, .Int)
+    for op in m.operands {
+        if op.allocated() { classes[op.vreg.id.to_u64()] = op.vreg.class }
+    }
+    let param_of = Vec.filled(vregs, NONE)
+    let param_index = Vec.filled(vregs, 0u32)
+    for b in 0..blocks {
+        for n in 0..m.blocks[b].params.len() {
+            let v = m.blocks[b].params[n]
+            classes[v.id.to_u64()] = v.class
+            param_of[v.id.to_u64()] = b.to_u32()
+            param_index[v.id.to_u64()] = n.to_u32()
+        }
+    }
+    let known = Vec.filled(vregs, false)
+    for v in m.known.keys_view() { known[v.to_u64()] = true }
+    let ints = 0xffff | (SAVED & ((1u64 << (29 - pinned)) - 1))
+    let cheap = m.free
+    Allocator {
+        costly: if m.own { 0 } else { COSTLY }
+        m: move m
+        cheap
+        usable: ints | 0x7fff_ffff << 32
+        classes: move classes, order: move order, place: move place, idom: move idom, depth: move depth
+        known: move known
+        live: Vec.from_fn(blocks, { _ => [] })
+        crosses: Vec.filled(vregs, false)
+        wish: Vec.filled(vregs, NOWHERE)
+        group: Vec.from_fn(vregs, { v => v.to_u32() })
+        group_at: Vec.filled(vregs, NOWHERE)
+        target: Vec.filled(vregs, (NOWHERE, 0.0f32))
+        then: Vec.filled(operands, NEVER)
+        first_read: Vec.filled(vregs, NEVER)
+        param_of: move param_of, param_index: move param_index
+        holds: [NONE; 64]
+        at: Vec.filled(vregs, NOWHERE)
+        next: Vec.filled(vregs, NEVER)
+        starts: Vec.from_fn(blocks, { _ => [] })
+        ends: Vec.from_fn(blocks, { _ => [] })
+        defined: Vec.filled(vregs, (NONE, 0u32, NOWHERE))
+        slotted: Vec.filled(vregs, false)
+        reads: Vec.from_fn(vregs, { _ => [] })
+        readers: []
+        allocs: Vec.filled(operands, Allocation.Nowhere)
+        slot_operands: [], transfers: [], ways: [], keeps: Map.new()
+    }
+}
+
+/// Sets `next` to the distances from the end of `b`; returns what it set.
+priv fn Allocator.after(mut a: Allocator, b: u64) -> Vec<u32> {
+    let set: Vec<u32> = []
+    for n in 0..a.m.blocks[b].succs.len() {
+        let s = a.m.blocks[b].succs[n].to_u64()
+        let far = if a.m.blocks[s].freq < a.m.blocks[b].freq * 0.1 { FAR } else { 0 }
+        for k in 0..a.live[s].len() {
+            let (v, d) = a.live[s][k]
+            a.sooner(v, further(d, far), mut set)
+        }
+        for k in 0..a.m.blocks[b].args[n].len() {
+            let v = a.m.blocks[b].args[n][k].id
+            if !a.known[v.to_u64()] { a.sooner(v, far, mut set) }
+        }
+    }
+    set
+}
+
+@inline
+priv fn Allocator.sooner(mut a: Allocator, v: u32, distance: u32, mut set: Vec<u32>) {
+    let old = a.next[v.to_u64()]
+    if old == NEVER { set.push(v) }
+    if distance < old { a.next[v.to_u64()] = distance }
+}
+
+/// The same, from the start of `b`'s last `by` instructions.
+priv fn Allocator.after_and(mut a: Allocator, b: u64, by: u32) -> Vec<u32> {
+    let set = a.after(b)
+    for v in set { a.next[v.to_u64()] = further(a.next[v.to_u64()], by) }
+    set
+}
+
+/// Finds what lives where, and how far ahead it is read.
+priv fn Allocator.liveness(mut a: Allocator) {
+    let round: u32 = 0
+    let changed = true
+    while changed {
+        changed = false
+        for back in 0..a.order.len() {
+            let b = a.order[a.order.len() - 1 - back].to_u64()
+            let (start, end) = (a.m.blocks[b].start, a.m.blocks[b].end)
+            let seen = a.after_and(b, end - start)
+            for left in 0..end - start {
+                let i = end - 1 - left
+                let inst = a.m.insts[i.to_u64()]
+                let (first, last) = (inst.first.to_u64(), (inst.first + inst.count).to_u64())
+                for n in first..last {
+                    let op = a.m.operands[n]
+                    if op.allocated() && op.def { a.next[op.vreg.id.to_u64()] = NEVER }
+                }
+                for n in first..last {
+                    let op = a.m.operands[n]
+                    if !op.allocated() || op.def { continue }
+                    a.next[op.vreg.id.to_u64()] = i - start
+                    seen.push(op.vreg.id)
+                }
+            }
+            for p in a.m.blocks[b].params { a.next[p.id.to_u64()] = NEVER }
+            let list: Vec<(u32, u32)> = Vec.with_capacity(seen.len())
+            for v in seen {
+                let d = a.next[v.to_u64()]
+                a.next[v.to_u64()] = NEVER
+                if d != NEVER { list.push((v, d)) }
+            }
+            list.sort_by_key { e => e.0 }
+            if list != a.live[b] {
+                // Later rounds only refine distances; the sets settle first.
+                if round < 4 || list.len() != a.live[b].len() { changed = true }
+                a.live[b] = move list
+            }
+        }
+        round += 1
+    }
+}
+
+priv fn Allocator.find(mut a: Allocator, value: u32) -> u32 {
+    let v = value
+    while a.group[v.to_u64()] != v {
+        let up = a.group[a.group[v.to_u64()].to_u64()]
+        a.group[v.to_u64()] = up
+        v = up
+    }
+    v
+}
+
+priv fn Allocator.join(mut a: Allocator, x: u32, y: u32) {
+    let from = a.find(x)
+    let to = a.find(y)
+    a.group[from.to_u64()] = to
+}
+
+/// Learns which values cross calls and which registers they would like.
+priv fn Allocator.wishes(mut a: Allocator) {
+    // The values that live where the walk is, with some that no longer do.
+    let lives = Vec.filled(a.next.len(), false)
+    for place in 0..a.order.len() {
+        let b = a.order[place].to_u64()
+        for n in 0..a.m.blocks[b].succs.len() {
+            let s = a.m.blocks[b].succs[n].to_u64()
+            for k in 0..a.m.blocks[b].args[n].len() {
+                let (p, v) = (a.m.blocks[s].params[k].id, a.m.blocks[b].args[n][k].id)
+                if !a.known[v.to_u64()] { a.join(p, v) }
+            }
+        }
+        let (start, end) = (a.m.blocks[b].start.to_u64(), a.m.blocks[b].end.to_u64())
+        let calls = false
+        if a.m.blocks[b].freq >= RARELY {
+            for i in start..end { calls = calls || a.m.insts[i].kind is .Call(_) | .CallReg }
+        }
+        let now: Vec<u32> = []
+        if calls {
+            now = a.after(b)
+            for v in now {
+                a.next[v.to_u64()] = NEVER
+                lives[v.to_u64()] = true
+            }
+        }
+        for left in 0..end - start {
+            let inst = a.m.insts[end - 1 - left]
+            let (first, last) = (inst.first.to_u64(), (inst.first + inst.count).to_u64())
+            if inst.may_copy() { a.join_copy(first, last) }
+            for n in first..last {
+                let op = a.m.operands[n]
+                if !op.allocated() { continue }
+                if op.constraint is .Fixed(r) { a.wish[op.vreg.id.to_u64()] = r }
+                if op.def { lives[op.vreg.id.to_u64()] = false }
+            }
+            if !calls { continue }
+            // No register is safe from one that saves nothing.
+            if inst.kind is .Call(_) | .CallReg && !inst.own {
+                now.retain { v => lives[v.to_u64()] }
+                for v in now { a.crosses[v.to_u64()] = true }
+            }
+            for n in first..last {
+                let op = a.m.operands[n]
+                if op.allocated() && !op.def && !lives[op.vreg.id.to_u64()] {
+                    lives[op.vreg.id.to_u64()] = true
+                    now.push(op.vreg.id)
+                }
+            }
+        }
+        for v in now { lives[v.to_u64()] = false }
+    }
+}
+
+/// Joins the two ends of a copy.
+priv fn Allocator.join_copy(mut a: Allocator, first: u64, last: u64) {
+    for n in first..last {
+        if !a.m.operands[n].allocated() { return }
+    }
+    let from = a.m.operands[first + 1].vreg
+    if from == a.m.operands[last - 1].vreg { a.join(a.m.operands[first].vreg.id, from.id) }
+}
+
+/// Finds `then` and `first_read`, which all walks use.
+priv fn Allocator.distances(mut a: Allocator) {
+    for place in 0..a.order.len() {
+        let b = a.order[place].to_u64()
+        let (start, end) = (a.m.blocks[b].start, a.m.blocks[b].end)
+        let touched = a.after_and(b, end - start)
+        for left in 0..end - start {
+            let i = end - 1 - left
+            let inst = a.m.insts[i.to_u64()]
+            let (first, last) = (inst.first.to_u64(), (inst.first + inst.count).to_u64())
+            for n in first..last {
+                let op = a.m.operands[n]
+                if op.allocated() { a.then[n] = a.next[op.vreg.id.to_u64()] }
+            }
+            for n in first..last {
+                let op = a.m.operands[n]
+                if !op.allocated() { continue }
+                touched.push(op.vreg.id)
+                if op.def { a.next[op.vreg.id.to_u64()] = NEVER }
+            }
+            for n in first..last {
+                let op = a.m.operands[n]
+                if op.allocated() && !op.def { a.next[op.vreg.id.to_u64()] = i - start }
+            }
+        }
+        for p in a.m.blocks[b].params { a.first_read[p.id.to_u64()] = a.next[p.id.to_u64()] }
+        for v in touched { a.next[v.to_u64()] = NEVER }
+    }
+}
+
+priv fn Allocator.walk(mut a: Allocator) fails { Refused } {
+    for n in 0..a.order.len() { a.block(a.order[n].to_u64())? }
+}
+
+/// Finds where values end up from where the last walk had them, and forgets the rest. What a
+/// parameter gets on some way in aims for the parameter's own target, or for the register that
+/// begins with; the one that saves the most moves over all the ways decides.
+priv fn Allocator.learn(mut a: Allocator) {
+    let vregs = a.next.len()
+    a.target = Vec.filled(vregs, (NOWHERE, 0.0f32))
+    let sums: Vec<Vec<(u8, f32)>> = Vec.from_fn(vregs, { _ => [] })
+    let start_of = Vec.filled(vregs, NOWHERE)
+    for back in 0..a.order.len() {
+        let n = a.order.len() - 1 - back
+        let b = a.order[n].to_u64()
+        for way in 0..a.m.blocks[b].succs.len() {
+            let s = a.m.blocks[b].succs[way].to_u64()
+            let again = a.place[s] <= n.to_u32()
+            let often = std.num.min(a.m.blocks[b].freq, a.m.blocks[s].freq) + 1.0e-4
+            if a.m.blocks[b].args[way].is_empty() { continue }
+            for (v, r) in a.starts[s] { start_of[v.to_u64()] = r }
+            for k in 0..a.m.blocks[b].args[way].len() {
+                let p = a.m.blocks[s].params[k].id.to_u64()
+                let v = a.m.blocks[b].args[way][k].id.to_u64()
+                let target = a.target[p].0
+                let r = if again || target == NOWHERE { start_of[p] } else { target }
+                if r != NOWHERE { a.aim(v, r, often, mut sums[v]) }
+            }
+            for (v, _) in a.starts[s] { start_of[v.to_u64()] = NOWHERE }
+        }
+    }
+    a.kept = 0
+    a.group_at = Vec.filled(vregs, NOWHERE)
+    a.at = Vec.filled(vregs, NOWHERE)
+    a.holds = [NONE; 64]
+    a.used = 0
+    a.slotted = Vec.filled(vregs, false)
+    for v in a.readers { a.reads[v.to_u64()].clear() }
+    a.readers.clear()
+    a.transfers.clear()
+    a.slot_operands.clear()
+    a.keeps.clear()
+}
+
+/// Counts a way on which `v` had best be in `r`. `sums` stays empty while all ask for one register.
+priv fn Allocator.aim(mut a: Allocator, v: u64, r: u8, often: f32, mut sums: Vec<(u8, f32)>) {
+    let (best, total) = a.target[v]
+    if sums.is_empty() {
+        if best == r || best == NOWHERE {
+            a.target[v] = (r, total + often)
+            return
+        }
+        sums.push((best, total))
+    }
+    let sum = often
+    for n in 0..sums.len() {
+        if sums[n].0 == r {
+            sum = sums[n].1 + often
+            sums[n] = (r, sum)
+            break
+        }
+    } else { sums.push((r, often)) }
+    if best == r || sum > total { a.target[v] = (r, sum) }
+}
+
+@inline
+priv fn Allocator.free(a: Allocator) -> u64 { a.usable & ~a.used }
+
+priv fn Allocator.put(mut a: Allocator, v: u32, r: u8) {
+    a.holds[r.to_u64()] = v
+    a.used |= one(r)
+    a.at[v.to_u64()] = r
+    let g = a.find(v)
+    a.group_at[g.to_u64()] = r
+}
+
+/// Takes a value out of its register.
+priv fn Allocator.evict(mut a: Allocator, v: u32) {
+    let r = a.at[v.to_u64()]
+    if r == NOWHERE { return }
+    a.at[v.to_u64()] = NOWHERE
+    a.holds[r.to_u64()] = NONE
+    a.used &= ~one(r)
+}
+
+/// The best of the free registers for a value, if there are any.
+priv fn Allocator.pick(mut a: Allocator, v: u32, free: u64) -> Option<u8> {
+    if free == 0 { return .None }
+    let crosses = a.crosses[v.to_u64()] && free & INTS != 0
+    let g = a.find(v)
+    for r in [a.wish[v.to_u64()], a.target[v.to_u64()].0, a.group_at[g.to_u64()]] {
+        if r != NOWHERE && free & one(r) != 0 && (!crosses || SAVED & one(r) != 0) { return .Some(r) }
+    }
+    let first = if crosses { free & SAVED } else { free & ~a.costly }
+    let other = free & ~first
+    // Those that cost no save, where the others do.
+    if first & a.cheap != 0 { first &= a.cheap }
+    // Not where a value of the loop goes back to, if there is a choice.
+    if first & ~a.kept != 0 { first &= ~a.kept }
+    // High caller-saved registers first: the low ones are where arguments go.
+    let r = if first == 0 { other.trailing_zeros() }
+        else if crosses { first.trailing_zeros() }
+        else { 63 - first.leading_zeros() }
+    .Some(r.to_u8())
+}
+
+/// The register among `among` whose value is read last, and when.
+priv fn Allocator.furthest(a: Allocator, among: u64) -> Option<(u8, u32)> {
+    let best: Option<(u8, u32)> = .None
+    let left = among & a.used
+    while left != 0 {
+        let r = left.trailing_zeros()
+        left &= left - 1
+        let d = a.next[a.holds[r].to_u64()]
+        if !(best is .Some((_, far)) && far >= d) { best = .Some((r.to_u8(), d)) }
+    }
+    best
+}
+
+/// A register for `v` now, outside `other`: a free one, or that of the value read last.
+priv fn Allocator.take(mut a: Allocator, v: u32, class: Class, other: u64) -> u8 fails { Refused } {
+    let mine = registers_of(class) & a.usable & ~other
+    if a.pick(v, a.free() & mine) is .Some(r) { return r }
+    let .Some((r, _)) = a.furthest(mine) else { fail refuse("no register for an instruction's operands") }
+    a.evict(a.holds[r.to_u64()])
+    r
+}
+
+priv fn Allocator.read_slot(mut a: Allocator, v: u32, b: u64) {
+    let n = v.to_u64()
+    if a.reads[n].contains(b.to_u32()) { return }
+    if a.reads[n].is_empty() { a.readers.push(v) }
+    a.reads[n].push(b.to_u32())
+}
+
+/// Where block `b` reads `v`, which is in no register.
+priv fn Allocator.away(mut a: Allocator, v: u32, b: u64) -> Where {
+    if a.m.fields.lookup(v) is .Some(offset) { return .Field(offset) }
+    a.read_slot(v, b)
+    .Slot(v)
+}
+
+priv fn Allocator.local(mut a: Allocator, point: u32, from: Where, to: Where) {
+    a.transfers.push(Transfer { point, order: LOCAL, from, to })
+}
+
+/// Whether the loop from `b` wants more registers than there are.
+priv fn Allocator.crowded(a: Allocator, b: u64) -> bool {
+    if a.live[b].len() > 20 { return true }
+    for p in a.m.blocks[b].preds {
+        if a.live[p.to_u64()].len() > 20 { return true }
+    }
+    false
+}
+
+/// A value at the start of a block, and the moves each register would save it.
+struct Want {
+    v: u32
+    /// When it is read next.
+    next: u32
+    choices: Vec<(u8, i64)>
+    /// Which of the choices it got, or `NO_CHOICE`.
+    got: u64
+}
+
+priv const NO_CHOICE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Weights of moves as integers, so that equal ones are equal.
+priv const SCALE: f32 = 65536.0
+
+/// What saving moves `often` times is worth. Deep loops run beyond any count, and the sum over all values
+/// must still fit.
+priv fn weight_of(often: f32) -> i64 {
+    // The cast would refuse what does not fit.
+    if often >= MOST_OFTEN { 1i64 << 50 } else { (often * SCALE).to_i64() }
+}
+
+/// `SCALE` times this is 2^50.
+priv const MOST_OFTEN: f32 = 17179869184.0
+
+/// What a move saved later is worth next to one saved now. At 1, values move to where they end up
+/// at frequent joins already, which only the rare ways out of there gain from.
+priv const LATER: f32 = 0.75
+
+/// A way in from a block already walked, and how often it is taken.
+@derive(Copy)
+struct Arrival { weight: f32, from: u64, way: u64 }
+
+/// What the registers hold when `b` starts.
+priv fn Allocator.start(mut a: Allocator, b: u64) {
+    while a.used != 0 { a.evict(a.holds[a.used.trailing_zeros()]) }
+    let from: Vec<Arrival> = []
+    let loops = false
+    let (back, all) = (0.0f32, 0.0f32)
+    for p in a.m.blocks[b].preds {
+        let n = p.to_u64()
+        if a.place[n] == NONE { continue }
+        let weight = std.num.min(a.m.blocks[n].freq, a.m.blocks[b].freq)
+        all += weight
+        if a.place[n] >= a.place[b] {
+            loops = true
+            back += weight
+            continue
+        }
+        let way = 0u64
+        while a.m.blocks[n].succs[way].to_u64() != b { way += 1 }
+        // Between rare ways, the number of moves counts.
+        from.push(Arrival { weight: std.num.min(a.m.blocks[n].freq, a.m.blocks[b].freq) + 1.0e-4, from: n, way })
+    }
+    if from.is_empty() { return }
+    // Rare code comes last in the order, and where it goes on is no loop.
+    if a.m.late && back * 8.0 < all { loops = false }
+    // What most ways have in some register.
+    let inside: Vec<(u32, f32)> = []
+    let wants = a.wanted(b, from, loops, mut inside)
+    settle(mut wants)
+    for want in wants {
+        if want.got != NO_CHOICE { a.put(want.v, want.choices[want.got].0) }
+    }
+    a.place_rest(b, inside, a.m.late && (!loops || a.again))
+    if loops {
+        a.read_soon(b)
+        a.kept = a.used
+    }
+}
+
+/// Each way votes for where it already has a value, or a parameter's argument.
+priv fn Allocator.wanted(
+    mut a: Allocator, b: u64, from: [Arrival], loops: bool, mut inside: Vec<(u32, f32)>
+) -> Vec<Want> {
+    // In a loop that wants more registers than there are, what it does not read goes.
+    let crowded = loops && a.crowded(b)
+    let votes: Vec<(u32, u8, f32)> = []
+    let all: f32 = 0.0
+    for arrival in from { all += arrival.weight }
+    for arrival in from {
+        let (weight, p) = (arrival.weight, arrival.from)
+        for k in 0..a.ends[p].len() {
+            let (v, r) = a.ends[p][k]
+            let d = a.next[v.to_u64()]
+            if d != NEVER && !(crowded && d >= FAR) {
+                votes.push((v, r, weight))
+                inside.push((v, weight))
+            }
+            a.at[v.to_u64()] = r
+        }
+        for k in 0..a.m.blocks[b].params.len() {
+            let param = a.m.blocks[b].params[k].id
+            let r = a.at[a.m.blocks[p].args[arrival.way][k].id.to_u64()]
+            if a.next[param.to_u64()] != NEVER && r != NOWHERE { votes.push((param, r, weight)) }
+        }
+        for k in 0..a.ends[p].len() { a.at[a.ends[p][k].0.to_u64()] = NOWHERE }
+    }
+    if loops {
+        // The ways back aim for where the first walk began.
+        for (v, r) in a.starts[b] {
+            let target = a.target[v.to_u64()].0
+            votes.push((v, if target == NOWHERE { r } else { target }, a.m.blocks[b].freq))
+        }
+    }
+    votes.sort_by_key { e => e.0.to_u64() << 8 | e.1.to_u64() }
+    inside.sort_by_key { e => e.0 }
+    merge_weights(mut inside)
+    inside.retain { e => e.1 * 2.0 > all }
+    let wants: Vec<Want> = []
+    let n: u64 = 0
+    while n < votes.len() {
+        let (v, r, _) = votes[n]
+        let w = votes[n].2
+        n += 1
+        while n < votes.len() && votes[n].0 == v && votes[n].1 == r {
+            w += votes[n].2
+            n += 1
+        }
+        let param = a.param_of[v.to_u64()] == b.to_u32()
+        if param && a.m.late && (!loops || a.again) && a.slot_on_ways(v, b, false) { continue }
+        let suits = !a.crosses[v.to_u64()] || r >= 32 || SAVED & one(r) != 0
+        if !(param && suits) && !holds_value(inside, v) { continue }
+        if wants.is_empty() || wants[wants.len() - 1].v != v {
+            wants.push(Want { v, next: a.next[v.to_u64()], choices: [], got: NO_CHOICE })
+        }
+        wants[wants.len() - 1].choices.push((r, weight_of(w)))
+    }
+    // The ways back into a loop have spoken for the register it goes to already.
+    if !loops {
+        for want in mut wants { a.add_later(b, mut want) }
+    }
+    wants
+}
+
+/// The register a value goes to later counts too: a move not needed there.
+priv fn Allocator.add_later(a: Allocator, b: u64, mut want: Want) {
+    let (r, often) = a.target[want.v.to_u64()]
+    if r == NOWHERE || (a.crosses[want.v.to_u64()] && r < 32 && SAVED & one(r) == 0) { return }
+    let more = weight_of(std.num.min(often, a.m.blocks[b].freq) * LATER)
+    for k in 0..want.choices.len() {
+        if want.choices[k].0 == r {
+            want.choices[k] = (r, want.choices[k].1 + more)
+            return
+        }
+    }
+    want.choices.push((r, more))
+}
+
+/// Adds up the weights of each value, which are next to each other.
+priv fn merge_weights(mut list: Vec<(u32, f32)>) {
+    let kept: u64 = 0
+    for n in 0..list.len() {
+        let (v, w) = list[n]
+        if kept > 0 && list[kept - 1].0 == v {
+            list[kept - 1] = (v, list[kept - 1].1 + w)
+        } else {
+            list[kept] = (v, w)
+            kept += 1
+        }
+    }
+    list.truncate(kept)
+}
+
+priv fn holds_value(list: [(u32, f32)], v: u32) -> bool {
+    let (low, high) = (0u64, list.len)
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle].0 < v { low = middle + 1 } else { high = middle }
+    }
+    low < list.len && list[low].0 == v
+}
+
+/// Places the values most ways have in some register, and parameters, that got none they wanted. If `late`, a parameter that mostly
+/// comes in a slot stays there: a load where it is read costs no more, and there may be a call or a way out before.
+priv fn Allocator.place_rest(mut a: Allocator, b: u64, inside: [(u32, f32)], late: bool) {
+    let waiting: Vec<(u32, u32)> = []
+    for p in a.m.blocks[b].params {
+        if !a.waits(p.id) { continue }
+        if late && a.slot_on_ways(p.id, b, false) { a.slotted[p.id.to_u64()] = true } else { waiting.push((a.next[p.id.to_u64()], p.id)) }
+    }
+    for (v, _) in inside {
+        if a.waits(v) { waiting.push((a.next[v.to_u64()], v)) }
+    }
+    waiting.sort()
+    for (d, v) in waiting {
+        let mine = registers_of(a.classes[v.to_u64()]) & a.usable
+        let r = a.pick(v, a.free() & mine)
+        if r is .None && a.furthest(mine) is .Some((other, last)) && last > d { r = .Some(other) }
+        if r is .Some(to) {
+            let old = a.holds[to.to_u64()]
+            if old != NONE {
+                a.evict(old)
+                if a.param_of[old.to_u64()] == b.to_u32() { a.slotted[old.to_u64()] = true }
+            }
+            a.put(v, to)
+        } else if a.param_of[v.to_u64()] == b.to_u32() {
+            a.slotted[v.to_u64()] = true
+        }
+    }
+}
+
+priv fn Allocator.waits(a: Allocator, v: u32) -> bool { a.at[v.to_u64()] == NOWHERE && a.next[v.to_u64()] != NEVER }
+
+/// What a loop reads soon had better be in registers before it.
+priv fn Allocator.read_soon(mut a: Allocator, b: u64) {
+    let wanted: Vec<(u32, u32)> = []
+    for (v, d) in a.live[b] {
+        if d < FAR && a.at[v.to_u64()] == NOWHERE { wanted.push((d, v)) }
+    }
+    wanted.sort()
+    for (_, v) in wanted {
+        let class = a.classes[v.to_u64()]
+        let free = a.free() & registers_of(class)
+        if a.crosses[v.to_u64()] && class is .Int { free &= SAVED }
+        if free.popcount() > 2 && a.pick(v, free) is .Some(r) { a.put(v, r) }
+    }
+}
+
+priv fn Allocator.block(mut a: Allocator, b: u64) fails { Refused } {
+    for k in 0..a.live[b].len() {
+        let (v, d) = a.live[b][k]
+        a.next[v.to_u64()] = d
+    }
+    for k in 0..a.m.blocks[b].params.len() {
+        let p = a.m.blocks[b].params[k].id.to_u64()
+        a.next[p] = a.first_read[p]
+    }
+    a.start(b)
+    a.starts[b] = a.state()
+    let (start, end) = (a.m.blocks[b].start.to_u64(), a.m.blocks[b].end.to_u64())
+    for k in 0..a.m.blocks[b].params.len() {
+        let p = a.m.blocks[b].params[k].id.to_u64()
+        a.defined[p] = (b.to_u32(), start.to_u32() * 2, a.at[p])
+    }
+    for i in start..end { a.inst(b, i)? }
+    a.ends[b] = a.state()
+    for i in start..end {
+        let inst = a.m.insts[i]
+        for n in inst.first.to_u64()..(inst.first + inst.count).to_u64() {
+            let op = a.m.operands[n]
+            if op.allocated() { a.next[op.vreg.id.to_u64()] = NEVER }
+        }
+    }
+    for k in 0..a.m.blocks[b].params.len() { a.next[a.m.blocks[b].params[k].id.to_u64()] = NEVER }
+    for k in 0..a.live[b].len() { a.next[a.live[b][k].0.to_u64()] = NEVER }
+}
+
+priv fn Allocator.state(a: Allocator) -> Vec<(u32, u8)> {
+    let list: Vec<(u32, u8)> = Vec.with_capacity(a.used.popcount())
+    let left = a.used
+    while left != 0 {
+        let r = left.trailing_zeros()
+        left &= left - 1
+        list.push((a.holds[r], r.to_u8()))
+    }
+    list
+}
+
+/// Whether operand `n` reads a value the allocator places.
+@inline
+priv fn Allocator.reads_value(a: Allocator, n: u64) -> bool { a.m.operands[n].allocated() && !a.m.operands[n].def }
+
+priv fn Allocator.inst(mut a: Allocator, b: u64, i: u64) fails { Refused } {
+    let inst = a.m.insts[i]
+    let (first, last) = (inst.first.to_u64(), (inst.first + inst.count).to_u64())
+    let before = i.to_u32() * 2
+    // Registers that lose what they hold, and those operands must have.
+    let hard = a.m.clobbers(inst)
+    let (fixed_uses, fixed_results) = (0u64, 0u64)
+    // Registers read by this instruction.
+    let held = 0u64
+    for n in first..last {
+        let op = a.m.operands[n]
+        if !op.allocated() { continue }
+        if op.constraint is .Fixed(r) {
+            hard |= one(r)
+            if op.def { fixed_results |= one(r) } else { fixed_uses |= one(r) }
+        }
+        let r = a.at[op.vreg.id.to_u64()]
+        if !op.def && r != NOWHERE { held |= one(r) }
+    }
+    // Bring in what must be in a register.
+    for n in first..last {
+        let op = a.m.operands[n]
+        if !a.reads_value(n) || !(op.constraint is .Register) { continue }
+        let v = op.vreg.id
+        if a.at[v.to_u64()] == NOWHERE {
+            let r = a.take(v, op.vreg.class, held | fixed_uses)?
+            let from = a.away(v, b)
+            a.local(before, from, .Register(r))
+            a.put(v, r)
+            held |= one(r)
+        }
+        a.allocs[n] = .Register(a.at[v.to_u64()])
+    }
+    // Fixed readers: whoever is there moves away first.
+    if fixed_uses != 0 {
+        for n in first..last {
+            if a.reads_value(n) && a.m.operands[n].constraint is .Fixed(r) {
+                a.allocs[n] = .Register(r)
+                a.fix(b, before, first, last, a.m.operands[n].vreg, r, fixed_uses, mut held)?
+            }
+        }
+    }
+    for n in first..last {
+        let op = a.m.operands[n]
+        if !op.allocated() {
+            if op.constraint is .Fixed(r) { a.allocs[n] = .Register(r) }
+            continue
+        }
+        if op.def || !(op.constraint is .Any) { continue }
+        let r = a.at[op.vreg.id.to_u64()]
+        if r == NOWHERE {
+            a.allocs[n] = .Nowhere
+            if a.away(op.vreg.id, b) is .Field(offset) { a.allocs[n] = .Field(offset) } else { a.slot_operands.push((n, op.vreg.id)) }
+        } else {
+            a.allocs[n] = .Register(r)
+        }
+    }
+    // A cold call gives back its arguments, so one already in its place stays there.
+    hard &= ~a.m.returned(inst, a.allocs[first..last])
+    // What this instruction reads last leaves its register.
+    for n in first..last {
+        if !a.reads_value(n) { continue }
+        let v = a.m.operands[n].vreg.id
+        a.next[v.to_u64()] = a.then[n]
+        if a.then[n] == NEVER { a.evict(v) }
+    }
+    // A result that starts as one of the operands.
+    let reused: u64 = 0
+    for n in first..last {
+        if a.m.operands[n].constraint is .Reuse(k) {
+            let r = a.reuse(before, first, last, n, first + k.to_u64(), held | hard)?
+            reused = one(r)
+        }
+    }
+    // Whatever stays must be out of the registers this instruction changes.
+    if hard & a.used != 0 { a.clear(b, before, hard, held | reused) }
+    if inst.kind is .ColdCall(_, _, _) { a.keeps.insert(i.to_u32(), a.in_pairs()) }
+    a.results(b, first, last, before + 1, hard, fixed_results | reused, reused)?
+}
+
+/// Puts `vreg` in `r` for a reader that must have it there.
+priv fn Allocator.fix(
+    mut a: Allocator, b: u64, before: u32, first: u64, last: u64, vreg: VReg, r: u8, fixed_uses: u64, mut held: u64
+) fails { Refused } {
+    let v = vreg.id
+    if a.at[v.to_u64()] == r { return }
+    let other = a.holds[r.to_u64()]
+    if other != NONE {
+        let free = a.free() & registers_of(register_class(r)) & ~fixed_uses & ~held
+        if a.pick(other, free) is .Some(to) {
+            a.local(before, .Register(r), .Register(to))
+            a.evict(other)
+            a.put(other, to)
+            held |= one(to)
+            // Operands already placed read it there.
+            for k in first..last {
+                let op = a.m.operands[k]
+                if op.constraint is .Register && !op.def && op.vreg.id == other { a.allocs[k] = .Register(to) }
+            }
+        } else {
+            for k in first..last {
+                let op = a.m.operands[k]
+                if op.constraint is .Register && op.vreg.id == other {
+                    fail refuse("an operand in the way of a fixed one")
+                }
+            }
+            a.evict(other)
+        }
+    }
+    let at = a.at[v.to_u64()]
+    if at == NOWHERE {
+        let from = a.away(v, b)
+        a.local(before, from, .Register(r))
+    } else {
+        a.local(before, .Register(at), .Register(r))
+    }
+}
+
+/// Gives result `n` the register of operand `k`, or both a new one.
+priv fn Allocator.reuse(
+    mut a: Allocator, before: u32, first: u64, last: u64, n: u64, k: u64, other: u64
+) -> u8 fails { Refused } {
+    let from = a.allocs[k].register() ?? NOWHERE
+    let r = from
+    let shared = from == NOWHERE || a.holds[from.to_u64()] != NONE
+    for j in first..last {
+        shared = shared || (j != k && !a.m.operands[j].def && a.allocs[j].register() is .Some(q) && q == from)
+    }
+    if shared {
+        let vreg = a.m.operands[n].vreg
+        a.next[vreg.id.to_u64()] = a.then[n]
+        r = a.take(vreg.id, vreg.class, other)?
+        a.local(before, .Register(from), .Register(r))
+    }
+    a.allocs[k] = .Register(r)
+    a.allocs[n] = .Register(r)
+    r
+}
+
+/// Moves what is in the registers of `hard` elsewhere, or drops it.
+priv fn Allocator.clear(mut a: Allocator, b: u64, before: u32, hard: u64, other: u64) {
+    let stay: Vec<(u32, u32)> = []
+    let left = hard & a.used
+    while left != 0 {
+        let v = a.holds[left.trailing_zeros()]
+        left &= left - 1
+        stay.push((a.next[v.to_u64()], v))
+    }
+    stay.sort()
+    for (d, v) in stay {
+        let r = a.at[v.to_u64()]
+        let mine = registers_of(a.classes[v.to_u64()]) & a.usable & ~hard & ~other
+        let free = a.free() & mine
+        let to = a.pick(v, free)
+        if to is .None && a.furthest(mine) is .Some((q, last)) && last > d { to = .Some(q) }
+        a.evict(v)
+        // A value read only on rare ways is not worth a move.
+        if d >= FAR && a.m.blocks[b].freq >= RARELY && free == 0 { continue }
+        if to is .Some(q) {
+            if a.holds[q.to_u64()] != NONE { a.evict(a.holds[q.to_u64()]) }
+            a.local(before, .Register(r), .Register(q))
+            a.put(v, q)
+        }
+    }
+}
+
+/// The registers in use, as pairs.
+priv fn Allocator.in_pairs(a: Allocator) -> Keep {
+    let keep = Keep { ints: 0, floats: 0 }
+    for n in 0..8u32 {
+        if a.used >> (2 * n).to_u64() & 3 != 0 { keep.ints |= 1 << n }
+    }
+    for n in 0..16u32 {
+        if a.used >> (32 + 2 * n).to_u64() & 3 != 0 { keep.floats |= 1 << n }
+    }
+    keep
+}
+
+priv fn Allocator.results(
+    mut a: Allocator, b: u64, first: u64, last: u64, after: u32, hard: u64, placed: u64, reused: u64
+) fails { Refused } {
+    let results = placed
+    for n in first..last {
+        let op = a.m.operands[n]
+        if !op.def || !op.allocated() { continue }
+        let v = op.vreg.id
+        a.next[v.to_u64()] = a.then[n]
+        // It is read where the machine has it, once somebody needs it.
+        if a.m.fields.lookup(v).is_some() {
+            a.allocs[n] = .Nowhere
+            continue
+        }
+        let r = match op.constraint {
+            .Fixed(r) => r
+            .Reuse(_) => reused.trailing_zeros().to_u8()
+            _ => a.take(v, op.vreg.class, hard | results)?
+        }
+        results |= one(r)
+        a.allocs[n] = .Register(r)
+        a.put(v, r)
+        a.defined[v.to_u64()] = (b.to_u32(), after, r)
+    }
+    for n in first..last {
+        let op = a.m.operands[n]
+        if op.def && op.allocated() && a.next[op.vreg.id.to_u64()] == NEVER { a.evict(op.vreg.id) }
+    }
+}
+
+/// Makes each way into a block bring what the block starts with. First only to learn which slots
+/// that reads.
+priv fn Allocator.leave(mut a: Allocator, write: bool) {
+    for place in 0..a.order.len() {
+        let b = a.order[place].to_u64()
+        let single = a.m.blocks[b].succs.len() == 1
+        for way in 0..a.m.blocks[b].succs.len() {
+            let to = a.m.blocks[b].succs[way]
+            let s = to.to_u64()
+            let (list, stay): (Vec<(Where, Where)>, Vec<(u32, u32)>) = ([], [])
+            for k in 0..a.starts[s].len() {
+                let (held, r) = a.starts[s][k]
+                let v = held
+                if a.param_of[held.to_u64()] == to {
+                    v = a.m.blocks[b].args[way][a.param_index[held.to_u64()].to_u64()].id
+                }
+                let from = a.source(v, b)
+                list.push((from, .Register(r)))
+            }
+            for k in 0..a.m.blocks[b].args[way].len() {
+                let p = a.m.blocks[s].params[k].id
+                if !a.slotted[p.to_u64()] { continue }
+                let v = a.m.blocks[b].args[way][k].id
+                let from = a.source(v, b)
+                list.push((from, .Slot(p)))
+                if a.m.late && a.slotted[v.to_u64()] { stay.push((v, p)) }
+            }
+            if !write { continue }
+            let at = if single { a.m.blocks[b].end - 1 } else { a.m.blocks[s].start }
+            a.ways.push(Way { point: at * 2, order: if single { LEAVE } else { WAY }, to, moves: move list, stay: move stay })
+        }
+    }
+}
+
+/// Where the way out of `b` finds `v`.
+priv fn Allocator.source(mut a: Allocator, v: u32, b: u64) -> Where {
+    if a.known[v.to_u64()] && a.m.known.lookup(v) is .Some(value) { return .Int(value) }
+    for (held, r) in a.ends[b] {
+        if held == v { return .Register(r) }
+    }
+    a.away(v, b)
+}
+
+/// Whether arguments for parameter `v` of block `b` are mostly in slots. `too` counts those that are also in a register.
+priv fn Allocator.slot_on_ways(a: Allocator, v: u32, b: u64, too: bool) -> bool {
+    if a.param_of[v.to_u64()] != b.to_u32() { return false }
+    let k = a.param_index[v.to_u64()].to_u64()
+    let (slots, all) = (0.0f32, 0.0f32)
+    for p in a.m.blocks[b].preds {
+        let from: view MBlock = a.m.blocks[p.to_u64()]
+        if a.place[p.to_u64()] == NONE { continue }
+        for way in 0..from.succs.len() {
+            if from.succs[way].to_u64() != b { continue }
+            let arg = from.args[way][k].id
+            let weight = std.num.min(from.freq, a.m.blocks[b].freq)
+            all += weight
+            // From a field of the machine it takes one load to a register, and a store more to a slot.
+            let held = a.known[arg.to_u64()] || a.m.fields.contains(arg)
+            for (other, _) in a.ends[p.to_u64()] { held = held || other == arg }
+            if too && a.slotted[arg.to_u64()] { held = false }
+            if !held { slots += weight }
+        }
+    }
+    slots * 2.0 > all
+}
+
+/// Stores each value that has a slot where that costs least: after its definition, or at the start
+/// of blocks it is still in a register in, that together lead to every reload.
+priv fn Allocator.stores(mut a: Allocator) {
+    let all = a.readers.clone()
+    all.sort()
+    let needs: Vec<Need> = Vec.filled(a.m.blocks.len(), Need {})
+    for v in all {
+        if a.slotted[v.to_u64()] { continue }
+        let home = a.defined[v.to_u64()].0
+        // The blocks from the reloads up to the definition, deepest first.
+        let nodes: Vec<u32> = []
+        for reader in a.reads[v.to_u64()] {
+            let b = reader
+            if !needs[b.to_u64()].known { nodes.push(b) }
+            needs[b.to_u64()].known = true
+            needs[b.to_u64()].reads = true
+            while b != home {
+                b = a.idom[b.to_u64()]
+                if needs[b.to_u64()].known { break }
+                needs[b.to_u64()].known = true
+                nodes.push(b)
+            }
+        }
+        nodes.sort_by_key { b => (NONE - a.depth[b.to_u64()]).to_u64() << 32 | b.to_u64() }
+        for b in nodes {
+            let n = b.to_u64()
+            let below = if needs[n].reads { std.f32.INFINITY } else { needs[n].below }
+            let r = if b == home { a.defined[v.to_u64()].2 } else { a.starts_in(n, v) }
+            let cost = if r == NOWHERE && b != home { std.f32.INFINITY } else { a.m.blocks[n].freq }
+            // It is there already.
+            if b == home && a.m.late && a.slot_on_ways(v, n, true) { cost = 0.0 }
+            if (r != NOWHERE || b == home) && cost <= below { needs[n].from = r } else { cost = below }
+            if b != home { needs[a.idom[n].to_u64()].below += cost }
+        }
+        a.place_stores(v, home, nodes, mut needs)
+        for b in nodes { needs[b.to_u64()] = Need {} }
+    }
+}
+
+/// The register `v` is in when block `b` starts, or `NOWHERE`.
+priv fn Allocator.starts_in(a: Allocator, b: u64, v: u32) -> u8 {
+    for (held, r) in a.starts[b] {
+        if held == v { return r }
+    }
+    NOWHERE
+}
+
+/// From the top: a store covers everything below it.
+priv fn Allocator.place_stores(mut a: Allocator, v: u32, home: u32, nodes: [u32], mut needs: Vec<Need>) {
+    let left = nodes.len
+    while left > 0 {
+        left -= 1
+        let b = nodes[left]
+        let n = b.to_u64()
+        if b != home && needs[a.idom[n].to_u64()].covered {
+            needs[n].covered = true
+            continue
+        }
+        if needs[n].from == NOWHERE { continue }
+        needs[n].covered = true
+        // A parameter whose argument is often in a slot already gets its own on the ways in: where
+        // the two share one, that takes nothing.
+        if b == home && a.slot_on_ways(v, home.to_u64(), a.m.late) {
+            a.slotted[v.to_u64()] = true
+            continue
+        }
+        let point = if b == home { a.defined[v.to_u64()].1 } else { a.m.blocks[n].start * 2 }
+        a.transfers.push(Transfer { point, order: STORE, from: .Register(needs[n].from), to: .Slot(v) })
+    }
+}
+
+/// Gives slots to the values that need one; returns each value's slot, or `NONE`, and how many
+/// there are. A parameter shares its argument's where the two never matter in the same block; other
+/// values, where the stretches of blocks they matter in are apart.
+priv fn Allocator.slots(mut a: Allocator) -> (Vec<u32>, u32) {
+    let vregs = a.next.len()
+    let values: Vec<u32> = []
+    for v in 0..vregs {
+        if a.slotted[v] || !a.reads[v].is_empty() { values.push(v.to_u32()) }
+    }
+    let has = Vec.filled(vregs, false)
+    for v in values { has[v.to_u64()] = true }
+    // The blocks in which each value's slot must hold it.
+    let present: Vec<Vec<u32>> = Vec.from_fn(vregs, { _ => [] })
+    for n in 0..a.order.len() {
+        for (v, _) in a.live[a.order[n].to_u64()] {
+            if has[v.to_u64()] { present[v.to_u64()].push(n.to_u32()) }
+        }
+    }
+    for value in values {
+        let v = value.to_u64()
+        present[v].push(a.place[a.defined[v].0.to_u64()])
+        for b in a.reads[v] { present[v].push(a.place[b.to_u64()]) }
+        present[v].sort()
+        present[v].dedup()
+        a.group[v] = value
+    }
+    let pairs: Vec<(f32, u32, u32)> = []
+    for b in a.order {
+        let block: view MBlock = a.m.blocks[b.to_u64()]
+        for way in 0..block.succs.len() {
+            for k in 0..block.args[way].len() {
+                let p = a.m.blocks[block.succs[way].to_u64()].params[k].id
+                let v = block.args[way][k].id
+                if a.slotted[p.to_u64()] && has[v.to_u64()] { pairs.push((block.freq, p, v)) }
+            }
+        }
+    }
+    pairs.sort_by_key { e => (e.1, e.2) }
+    pairs.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } }
+    for (_, x, y) in pairs {
+        let p = a.find(x)
+        let v = a.find(y)
+        if p == v || !separate(present[p.to_u64()], present[v.to_u64()]) { continue }
+        let list: Vec<u32> = []
+        std.mem.swap(mut list, mut present[p.to_u64()])
+        present[v.to_u64()].append_move(move list)
+        present[v.to_u64()].sort()
+        a.group[p.to_u64()] = v
+    }
+    // Stretches, with the blocks that write a parameter's slot on their way out.
+    let spans: Vec<(u32, u32)> = Vec.from_fn(vregs, { v =>
+        if present[v].is_empty() { (NONE, 0) } else { (present[v][0], present[v][present[v].len() - 1]) }
+    })
+    for n in 0..a.order.len() {
+        let b = a.order[n].to_u64()
+        for way in 0..a.m.blocks[b].succs.len() {
+            let s = a.m.blocks[b].succs[way].to_u64()
+            for k in 0..a.m.blocks[s].params.len() {
+                let p = a.m.blocks[s].params[k].id
+                if !a.slotted[p.to_u64()] { continue }
+                let g = a.find(p).to_u64()
+                spans[g] = (std.num.min(spans[g].0, n.to_u32()), std.num.max(spans[g].1, n.to_u32()))
+            }
+        }
+    }
+    let slot = Vec.filled(vregs, NONE)
+    let count = a.share_slots(values, spans, mut slot)
+    for v in values {
+        let g = a.find(v)
+        slot[v.to_u64()] = slot[g.to_u64()]
+    }
+    (slot, if count == 2 { 0 } else { count })
+}
+
+/// Gives each group a slot nothing else needs in its stretch, floats and integers apart.
+priv fn Allocator.share_slots(a: Allocator, values: [u32], spans: [(u32, u32)], mut slot: Vec<u32>) -> u32 {
+    let list: Vec<(u32, u32, u32)> = []
+    for v in values {
+        if a.group[v.to_u64()] == v { list.push((spans[v.to_u64()].0, spans[v.to_u64()].1, v)) }
+    }
+    list.sort()
+    // Until when each slot is taken.
+    let ints: Vec<(u32, u32)> = []
+    let floats: Vec<(u32, u32)> = []
+    // The first two are for breaking cycles.
+    let count: u32 = 2
+    for (first, last, v) in list {
+        if a.classes[v.to_u64()] is .Int {
+            slot[v.to_u64()] = free_slot(mut ints, first, last, 1, mut count)
+        } else {
+            slot[v.to_u64()] = free_slot(mut floats, first, last, 2, mut count)
+        }
+    }
+    count
+}
+
+priv fn free_slot(mut taken: Vec<(u32, u32)>, first: u32, last: u32, size: u32, mut count: u32) -> u32 {
+    for n in 0..taken.len() {
+        if taken[n].0 < first {
+            taken[n] = (last, taken[n].1)
+            return taken[n].1
+        }
+    }
+    let index = (count + size - 1) / size * size
+    taken.push((last, index))
+    count = index + size
+    index
+}
+
+/// Whether two sorted lists have nothing in common.
+priv fn separate(a: [u32], b: [u32]) -> bool {
+    let (i, j) = (0u64, 0u64)
+    while i < a.len && j < b.len {
+        if a[i] == b[j] { return false }
+        if a[i] < b[j] { i += 1 } else { j += 1 }
+    }
+    true
+}
+
+/// The slot of a value once they are given out.
+priv fn slot_in(slot: [u32], v: u32) -> u32 {
+    if v == TEMPORARY || slot[v.to_u64()] == NONE { 0 } else { slot[v.to_u64()] }
+}
+
+/// A place by its slot, not its value: values that share a slot are in the same place.
+priv fn spot(at: Where, slot: [u32]) -> Where { if at is .Slot(v) { .Slot(slot_in(slot, v)) } else { at } }
+
+/// Does the moves of a way as if at once. Later ones stay later if they can.
+priv fn Allocator.together(mut a: Allocator, way: Way, slot: [u32]) {
+    let moves: Vec<(Where, Where)> = []
+    for (from, to) in way.moves {
+        if spot(from, slot) != spot(to, slot) { moves.push((from, to)) }
+    }
+    while !moves.is_empty() {
+        // One whose target nobody still reads.
+        let ready = moves.len()
+        for n in 0..moves.len() {
+            let to = spot(moves[n].1, slot)
+            let still = false
+            for (from, _) in moves { still = still || spot(from, slot) == to }
+            if !still {
+                ready = n
+                break
+            }
+        }
+        if ready < moves.len() {
+            let (from, to) = moves[ready]
+            a.transfers.push(Transfer { point: way.point, order: way.order, from, to })
+            for n in ready + 1..moves.len() { moves[n - 1] = moves[n] }
+            moves.truncate(moves.len() - 1)
+            continue
+        }
+        // Between slots, and from a constant to one, the scratch register is in use.
+        let through = false
+        let first: Option<Where> = .None
+        for (from, to) in moves {
+            through = through || (to is .Slot(_) && !(from is .Register(_)))
+            if first is .None && !(from is .Int(_)) { first = .Some(from) }
+        }
+        let .Some(from) = first else { break }
+        let temporary: Where = if !through && from is .Register(r) { .Register(scratch(register_class(r))) }
+            else { .Slot(TEMPORARY) }
+        a.transfers.push(Transfer { point: way.point, order: way.order, from, to: temporary })
+        for n in 0..moves.len() {
+            if spot(moves[n].0, slot) == spot(from, slot) { moves[n] = (temporary, moves[n].1) }
+        }
+    }
+}
+
+/// The order of moves on the ways into a block: what most ways do comes last, so they can share it.
+priv fn move_order(count: u32, to: Where) -> (u32, Where) { (count, to) }
+
+/// Writes the result down.
+priv fn Allocator.finish(mut a: Allocator) -> Allocated {
+    let (slot, count) = a.slots()
+    let ways: Vec<Way> = []
+    std.mem.swap(mut ways, mut a.ways)
+    let common: Map<(u32, Where, Where), u32> = Map.new()
+    for n in 0..ways.len() {
+        for k in 0..ways[n].stay.len() {
+            let (v, p) = ways[n].stay[k]
+            if slot_in(slot, v) != slot_in(slot, p) { continue }
+            let left: Vec<(Where, Where)> = []
+            for (from, to) in ways[n].moves {
+                if to != Where.Slot(p) { left.push((from, to)) }
+            }
+            ways[n].moves = move left
+        }
+    }
+    for way in ways {
+        for (from, to) in way.moves {
+            let key = (way.to, spot(from, slot), spot(to, slot))
+            common.insert(key, (common.lookup(key) ?? 0) + 1)
+        }
+    }
+    for way in mut ways {
+        let to_block = way.to
+        way.moves.sort_by_key { e =>
+            move_order(common.lookup((to_block, spot(e.0, slot), spot(e.1, slot))) ?? 0, spot(e.1, slot))
+        }
+        a.together(way, slot)
+    }
+    for (n, v) in a.slot_operands { a.allocs[n] = .Stack(slot_in(slot, v)) }
+    // Loads are listed in the order made; a stable sort by point and order keeps that.
+    a.transfers.sort_by_key { e => e.point.to_u64() << 2 | e.order.to_u64() }
+    let edits: Vec<Placed> = Vec.with_capacity(a.transfers.len())
+    for t in a.transfers { a.write_transfer(t, slot, mut edits) }
+    let allocs: Vec<Allocation> = Vec.with_capacity(a.allocs.len())
+    let first: Vec<u32> = Vec.with_capacity(a.m.insts.len())
+    for inst in a.m.insts {
+        first.push(allocs.len().to_u32())
+        for n in inst.first.to_u64()..(inst.first + inst.count).to_u64() { allocs.push(a.allocs[n]) }
+    }
+    Allocated { spill_slots: count, edits, allocs, first }
+}
+
+priv fn Allocator.write_transfer(a: Allocator, t: Transfer, slot: [u32], mut edits: Vec<Placed>) {
+    if t.from is .Int(value) {
+        edits.push(Placed { point: t.point, edit: .Set(value, allocation_of(t.to, slot)) })
+        return
+    }
+    let (from, to) = (allocation_of(t.from, slot), allocation_of(t.to, slot))
+    if t.from is .Field(_) && t.to is .Slot(y) {
+        let through: Allocation = .Register(if y == TEMPORARY { 17 } else { scratch(a.classes[y.to_u64()]) })
+        edits.push(Placed { point: t.point, edit: .Move(from, through) })
+        edits.push(Placed { point: t.point, edit: .Move(through, to) })
+        return
+    }
+    if t.from is .Slot(x) && t.to is .Slot(y) {
+        if slot_id(slot, x) == slot_id(slot, y) { return }
+        let class = a.classes[(if x == TEMPORARY { y } else { x }).to_u64()]
+        let through: Allocation = .Register(scratch(class))
+        edits.push(Placed { point: t.point, edit: .Move(from, through) })
+        edits.push(Placed { point: t.point, edit: .Move(through, to) })
+        return
+    }
+    if from != to { edits.push(Placed { point: t.point, edit: .Move(from, to) }) }
+}
+
+/// Like `slot_in`, but a value without a slot has none.
+priv fn slot_id(slot: [u32], v: u32) -> u32 { if v == TEMPORARY { 0 } else { slot[v.to_u64()] } }
+
+priv fn allocation_of(at: Where, slot: [u32]) -> Allocation {
+    match at {
+        .Register(r) => .Register(r)
+        .Slot(v) => .Stack(slot_in(slot, v))
+        .Field(offset) => .Field(offset)
+        .Int(_) => .Nowhere
+    }
+}
+
+/// Where a function returns whose value lies on the stack on both ways into a block, and is read there only behind a call.
+priv fn returns_at(late: bool) -> u64 fails { Refused } {
+    let own = "preserve_nonecc "
+    let text = "declare ${own}i64 @g(ptr)\ndefine hidden ${own}i64 @f(ptr %m, i64 %a, i64 %b) {\nstart:\n  %r = call ${own}i64 @g(ptr %m)\n  %c = icmp eq i64 %r, 0\n  br i1 %c, label %x, label %z\nx:\n  store i64 %r, ptr %m\n  br label %z\nz:\n  %w = phi i64 [ %a, %start ], [ %b, %x ]\n  %s = call ${own}i64 @g(ptr %m)\n  %t = add i64 %s, %w\n  ret i64 %t\n}\n"
+    let out = compile_ordered(text, .LinuxArm64, Order { late, ..Order.none() })?
+    assert out.rejected.is_empty()
+    let at: u64 = 64
+    while out.object[at..at + 4] != [0xc0u8, 0x03, 0x5f, 0xd6] { at += 4 }
+    at
+}
+
+test "a value on the stack is not loaded to be stored again" { assert returns_at(true)? < returns_at(false)? }

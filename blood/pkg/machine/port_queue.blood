@@ -1,0 +1,187 @@
+/// Blocks for the graphics port that wait in the record.
+///
+/// Taking the machine out for a block of 32 bytes costs far more than decoding it, and most blocks only set
+/// registers. `Record.queue_store` keeps those back, each with its cycle. Whoever takes the machine finds it without
+/// any: `on_loan` has them decoded first, so no event, register, interrupt or saved state can tell the difference.
+/// Guest memory has each block at once. What the guest or a DMA writes there later changes nothing in the
+/// queue, as the hardware decodes the bytes that were stored to the port.
+///
+/// A block that does more than set registers closes the queue as its last one. The store that completed it then takes
+/// the machine out, which decodes them all at once (`Machine.finish_queue`).
+namespace machine
+
+@repr(C)
+pub struct PortQueue {
+    /// How many more blocks may be queued. 0 while the queue is closed.
+    room: u32
+    count: u32
+    /// 1 when the last block waits for `Machine.finish_queue`.
+    closing: u32
+    /// Where in MEM1 the next one goes.
+    address: u32
+    stream: gx.Inert
+    /// All blocks that were ever queued, and how often the queue was emptied, for `--stats`.
+    pub blocks: u64
+    pub runs: u64
+    /// The most blocks that ever waited together.
+    pub longest: u64
+    /// The blocks, one behind the other, and the cycle of each.
+    bytes: [u8; 2048]
+    times: [u64; 64]
+}
+
+fn PortQueue.new() -> PortQueue {
+    PortQueue { room: 0, count: 0, closing: 0, address: 0, stream: gx.Inert {}, blocks: 0, runs: 0, longest: 0, bytes: [0; 2048], times: [0; 64] }
+}
+
+@inline
+priv fn PortQueue.count_run(mut queue: PortQueue, count: u64) {
+    queue.blocks += count
+    queue.runs += 1
+    queue.longest = std.num.max(queue.longest, count)
+}
+
+/// Whether a store starts in the graphics port. Only the machine makes one there that the queue refuses.
+@inline(always)
+pub fn in_port(address: u32) -> bool { address.wrapping_sub(PORT_EFFECTIVE) < 32 }
+
+/// Makes a store to the port that completes no block, or one which only sets registers. Returns false, having done
+/// nothing, when the machine must make the store, or with the queue closed, when it must finish that. `value` has the bytes of the store at its low end.
+@inline
+pub fn Record.queue_store(mut record: Record, address: u32, size: u64, value: u64, time: u64) -> bool needs { std.Unsafe } {
+    if record.own.queue.room == 0 || address.wrapping_sub(PORT_EFFECTIVE).to_u64().wrapping_add(size) > 32 || record.play.gather == 0 { return false }
+    record.queue_block(size, value, time)
+}
+
+/// `queue_store` for the pair that `psq_st` stores.
+@inline
+pub fn Record.queue_pair(mut record: Record, address: u32, register: u32, quantizer: u32, single: bool, time: u64) -> bool needs { std.Unsafe } {
+    if record.own.queue.room == 0 || address.wrapping_sub(PORT_EFFECTIVE) >= 32 { return false }
+    let .Some(form) = Quantized.of(record.cpu.spr[912 + (quantizer & 7).to_u64()], true) else { return false }
+    if form.kind == 0 && address & 3 != 0 { return false }
+    let lanes = record.cpu.fpr[(register & 31).to_u64()]
+    let first = form.narrow(lanes[0])
+    if single { return record.queue_store(address, form.width, first, time) }
+    record.queue_store(address, form.width * 2, (first << (form.width * 8)) | form.narrow(lanes[1]), time)
+}
+
+@inline(never)
+priv fn Record.queue_block(mut record: Record, size: u64, value: u64, time: u64) -> bool needs { std.Unsafe } {
+    let port = record.own.port
+    let length = read_near<u8>(port, GATHER_LENGTH, 0).to_u64()
+    let end = length.wrapping_add(size)
+    if size > 8 || length > 31 { return false }
+    if end < 32 {
+        // Compiled code appends most of these itself, but no pairs. The gather offset may be unaligned.
+        match size {
+            1 => write_near<u8>(port, length, (value & 255).to_u8())
+            2 => {
+                let bytes: [u8; 2] = [0; 2]
+                std.bytes.store_u16_le_slice(mut bytes, 0, (value & 0xffff).to_u16().swap_bytes())
+                write_near<[u8; 2]>(port, length, bytes)
+            }
+            4 => {
+                let bytes: [u8; 4] = [0; 4]
+                std.bytes.store_u32_le_slice(mut bytes, 0, (value & 0xffff_ffff).to_u32().swap_bytes())
+                write_near<[u8; 4]>(port, length, bytes)
+            }
+            8 => {
+                let bytes: [u8; 8] = [0; 8]
+                std.bytes.store_u64_le_slice(mut bytes, 0, value.swap_bytes())
+                write_near<[u8; 8]>(port, length, bytes)
+            }
+            _ => for i in 0..size { write_near<u8>(port, length + i, (value >> (8 * (size - 1 - i)) & 255).to_u8()) }
+        }
+        write_near<u8>(port, GATHER_LENGTH, end.to_u8())
+        write_near<u64>(port, PORT_COUNT, read_near<u64>(port, PORT_COUNT, 0).wrapping_add(size))
+        return true
+    }
+    let block = record.own.queue.address.to_u64() / WATCH_BLOCK
+    if record.watches(block) || record.pointers.mem1 == 0 { return false }
+    // As in `Port.append_across`.
+    let rest = end - 32
+    let own = size - rest
+    let kept = if own == 8 { 0u64 } else { ~0u64 << (8 * own) }
+    let before = read_near<u64>(port, 24, 0).swap_bytes()
+    let last = before & kept | (value >> (8 * rest)) & ~kept
+    write_near<u64>(port, 24, last.swap_bytes())
+    let bytes = read_near<[u8; 32]>(port, 0, [0; 32])
+    let stream = record.own.queue.stream
+    let quiet = stream.pass(bytes)
+    let at = record.own.queue.address.to_u64()
+    write_near<[u8; 32]>(record.pointers.mem1, at, bytes)
+    let index = record.own.queue.count.to_u64() & 63
+    let _ = std.slice.copy_bytes(mut record.own.queue.bytes[index * 32..index * 32 + 32], bytes)
+    record.own.queue.times[index] = time
+    record.own.queue.count += 1
+    record.own.queue.room = if quiet { record.own.queue.room - 1 } else { 0 }
+    record.own.queue.closing = if quiet { 0 } else { 1 }
+    record.own.queue.address += 32
+    record.own.queue.stream = stream
+    if rest != 0 {
+        let room = 64 - 8 * rest
+        let first = (value << room) | std.bytes.load_u64_be(bytes, 0) & ((1u64 << room) - 1)
+        write_near<u64>(port, 0, first.swap_bytes())
+    }
+    write_near<u8>(port, GATHER_LENGTH, rest.to_u8())
+    write_near<u64>(port, PORT_COUNT, read_near<u64>(port, PORT_COUNT, 0).wrapping_add(size))
+    quiet
+}
+
+/// Lets blocks queue after a store to the port that went through the machine, if that store left the port armed.
+@inline
+pub fn Machine.open_queue<S: render.Sink>(machine: Machine<S>, mut record: Record) {
+    if !machine.queues_port || machine.flow.arm & GATHER == 0 { return }
+    let .Some(opening) = machine.devices.queue_opening() else { return }
+    record.own.queue.address = opening.address
+    record.own.queue.stream = opening.stream
+    record.own.queue.room = opening.blocks
+}
+
+/// Closes the queue and has its blocks decoded.
+@inline(never)
+fn Machine.empty_queue<S: render.Sink>(mut machine: Machine<S>, mut record: Record) {
+    record.own.queue.room = 0
+    let count = record.own.queue.count.to_u64()
+    if count == 0 { return }
+    record.own.queue.count = 0
+    record.own.queue.count_run(count)
+    machine.devices.take_queued(record.own.queue.bytes[0..count * 32], record.own.queue.times[0..count])
+}
+
+/// Decodes the blocks of a queue that its last one closed, and does what follows from that one, as
+/// `Machine.gather_store` does for a block of its own.
+@inline(never)
+fn Machine.finish_queue<S: render.Sink>(mut machine: Machine<S>, mut record: Record) -> Stored needs { hw.Host } {
+    let count = record.own.queue.count.to_u64()
+    record.own.queue.closing = 0
+    record.own.queue.count = 0
+    record.own.queue.count_run(count)
+    if count == 0 || count > 64 { return .Refused }
+    let mask = machine.flow.mask
+    machine.cancel(GATHER)
+    let left = machine.devices.take_closed(record.own.queue.bytes[0..count * 32], record.own.queue.times[0..count])
+    machine.after_port(record.cpu, left, mask)
+}
+
+/// A store of compiled code that the record did not make.
+@inline(always)
+pub fn Machine.store_from_code<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, address: u32, size: u64, value: u64, time: u64, pc: u32
+) -> Stored needs { hw.Host } {
+    machine.store_pc = pc
+    let stored = if record.own.queue.closing != 0 { machine.finish_queue(mut record) } else { machine.store_slow(mut record.cpu, address, size, value, time) }
+    machine.open_queue(mut record)
+    stored
+}
+
+/// `store_from_code` for `psq_st`.
+@inline(always)
+pub fn Machine.pair_from_code<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, address: u32, register: u32, quantizer: u32, single: bool, time: u64, pc: u32
+) -> Stored needs { hw.Host } {
+    machine.store_pc = pc
+    let stored = if record.own.queue.closing != 0 { machine.finish_queue(mut record) } else { machine.store_pair(record.cpu, address, register, quantizer, single, time) }
+    machine.open_queue(mut record)
+    stored
+}

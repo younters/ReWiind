@@ -1,0 +1,342 @@
+/// Branch hints for a linked WebAssembly module (spec 05 section 8.1).
+///
+/// V8 lays out code in module order and treats both arms of a branch as equally likely, so panic
+/// calls and slow paths sit between hot instructions and force registers to the stack around them.
+/// The standard `metadata.code.branch_hint` section says which arms are rare. Neither LLVM nor
+/// `wasm-ld` writes it, so this pass derives it from the finished module.
+///
+/// A position is cold when every path from it reaches `unreachable`, a call that never returns, or
+/// a `nop`. LLVM emits no `nop`; our generator puts one at the start of each rare path. A `nop`
+/// right before a `br_if` says that this one branch is rarely taken.
+namespace recompiler.hints
+
+const SECTION: str = "metadata.code.branch_hint"
+
+pub struct Bad { pub why: str }
+
+@derive(Copy)
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.byte(mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.bytes.len { fail Bad { why: "module ends early" } }
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+/// Passes over `count` bytes and says where they start.
+fn Reader.skip(mut r: Reader, count: u64) -> u64 fails { Bad } {
+    let from = r.at
+    if count > 0xffff_ffff_ffff_ffff - from { fail Bad { why: "length overflow" } }
+    if from + count > r.bytes.len { fail Bad { why: "module ends early" } }
+    r.at = from + count
+    from
+}
+
+/// An integer of up to 64 bits. Signed ones are only ever skipped.
+fn Reader.leb(mut r: Reader) -> u64 fails { Bad } {
+    let value: u64 = 0
+    for n in 0..10u64 {
+        let byte = r.byte()?
+        value |= (byte & 0x7f).to_u64() << (7 * n)
+        if byte < 0x80 { return value }
+    }
+    fail Bad { why: "integer is too long" }
+}
+
+fn Reader.memory_argument(mut r: Reader) fails { Bad } {
+    if r.leb()? & 0x40 != 0 { let _ = r.leb()? }
+    let _ = r.leb()?
+}
+
+@derive(Copy)
+enum Step {
+    Block
+    Loop
+    If
+    Else
+    End
+    Branch(u32)
+    BranchIf(u32)
+    Call(u32)
+    /// Control leaves for an unknown place.
+    Leave
+    Cold
+}
+
+@derive(Copy)
+struct Placed { at: u32, step: Step }
+
+/// Passes over the operands of an instruction that does not matter here.
+fn Reader.operands(mut r: Reader, opcode: u8) fails { Bad } {
+    if opcode == 0x1a || opcode == 0x1b || opcode >= 0x45 && opcode <= 0xc4 || opcode == 0xd1 { return }
+    if opcode == 0x1c {
+        for _ in 0..r.leb()? { let _ = r.leb()? }
+        return
+    }
+    if opcode >= 0x20 && opcode <= 0x26 || opcode >= 0x3f && opcode <= 0x42 || opcode == 0xd0 || opcode == 0xd2 {
+        let _ = r.leb()?
+        return
+    }
+    if opcode >= 0x28 && opcode <= 0x3e { return r.memory_argument()? }
+    if opcode == 0x43 || opcode == 0x44 {
+        let _ = r.skip(if opcode == 0x43 { 4 } else { 8 })?
+        return
+    }
+    if opcode == 0xfc {
+        let n = r.leb()?
+        if n > 17 { fail Bad { why: "unknown bulk instruction" } }
+        if n >= 8 { let _ = r.leb()? }
+        if n == 8 || n == 10 || n == 12 || n == 14 { let _ = r.leb()? }
+        return
+    }
+    if opcode == 0xfd {
+        let n = r.leb()?
+        if n <= 11 || n == 92 || n == 93 { return r.memory_argument()? }
+        if n == 12 || n == 13 { let _ = r.skip(16)? }
+        if n >= 84 && n <= 91 { r.memory_argument()? }
+        if n >= 21 && n <= 34 || n >= 84 && n <= 91 { let _ = r.skip(1)? }
+        return
+    }
+    fail Bad { why: "unknown instruction" }
+}
+
+/// The control instructions of one body, each with its offset in that body.
+fn steps(body: [u8], mut out: Vec<Placed>) fails { Bad } {
+    out.clear()
+    let code = Reader { bytes: body, at: 0 }
+    for _ in 0..code.leb()? {
+        let _ = code.leb()?
+        let _ = code.leb()?
+    }
+    while code.at < body.len {
+        let at = code.at.to_u32()
+        let opcode = code.byte()?
+        let step: Step = match opcode {
+            0x00 | 0x01 => .Cold
+            0x02 | 0x03 | 0x04 => {
+                let _ = code.leb()?
+                if opcode == 0x02 { .Block } else if opcode == 0x03 { .Loop } else { .If }
+            }
+            0x05 => .Else
+            0x0b => .End
+            0x0c => .Branch((code.leb()? & 0xffff_ffff).to_u32())
+            0x0d => .BranchIf((code.leb()? & 0xffff_ffff).to_u32())
+            0x0e => {
+                let more = code.leb()?
+                let _ = code.leb()?
+                for _ in 0..more { let _ = code.leb()? }
+                .Leave
+            }
+            0x0f => .Leave
+            0x10 => .Call((code.leb()? & 0xffff_ffff).to_u32())
+            0x11 | 0x12 | 0x13 => {
+                let _ = code.leb()?
+                if opcode != 0x12 { let _ = code.leb()? }
+                if opcode == 0x11 { continue }
+                .Leave
+            }
+            _ => {
+                code.operands(opcode)?
+                continue
+            }
+        }
+        out.push(Placed { at, step })
+    }
+}
+
+@derive(Copy)
+struct Label {
+    /// Whether a branch to this label lands on a cold position.
+    target: bool
+    /// Whether the position after the construct is cold.
+    after: bool
+    otherwise: Option<bool>
+}
+
+@derive(Copy)
+struct Hint { at: u32, likely: bool }
+
+/// Whether a `nop` right before the `br_if` at `index` marks it.
+fn rare_branch(steps: [Placed], index: u64) -> bool {
+    steps[index].step is .BranchIf(_) && index > 0 && steps[index - 1].step is .Cold
+        && steps[index - 1].at + 1 == steps[index].at
+}
+
+fn lands_cold(labels: [Label], depth: u32) -> bool {
+    let depth = depth.to_u64()
+    depth < labels.len && labels[labels.len - 1 - depth].target
+}
+
+/// Walks one body backwards. Returns whether its entry is cold, with its hints in `out`.
+fn hints(steps: [Placed], cold_calls: Set<u32>, mut out: Vec<Hint>) -> bool {
+    out.clear()
+    let labels: Vec<Label> = []
+    // Where each `end` belongs to a loop, its label is the loop's start, which comes later here.
+    let ends_loop: Vec<bool> = Vec.filled(steps.len, false)
+    let open: Vec<bool> = []
+    for index in 0..steps.len {
+        match steps[index].step {
+            .Block | .If => open.push(false)
+            .Loop => open.push(true)
+            .End => {
+                if !open.is_empty() {
+                    ends_loop[index] = open[open.len() - 1]
+                    open.truncate(open.len() - 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    let cold = false
+    let index = steps.len
+    while index > 0 {
+        index -= 1
+        let at = steps[index].at
+        let last = labels.len()
+        match steps[index].step {
+            .End => labels.push(Label { target: cold && !ends_loop[index], after: cold, otherwise: .None })
+            .Else => {
+                if last > 0 {
+                    labels[last - 1].otherwise = .Some(cold)
+                    cold = labels[last - 1].after
+                }
+            }
+            .Block | .Loop => { if last > 0 { labels.truncate(last - 1) } }
+            .If => {
+                if last > 0 {
+                    let otherwise = labels[last - 1].otherwise ?? labels[last - 1].after
+                    labels.truncate(last - 1)
+                    if cold != otherwise { out.push(Hint { at, likely: otherwise }) }
+                    cold = cold && otherwise
+                }
+            }
+            .Branch(depth) => { cold = lands_cold(labels, depth) }
+            .BranchIf(depth) => {
+                let taken = lands_cold(labels, depth)
+                let rare = rare_branch(steps, index)
+                if taken != cold || rare { out.push(Hint { at, likely: cold && !rare }) }
+                cold = cold && taken
+            }
+            .Call(function) => { cold = cold || cold_calls.contains(function) }
+            .Leave => { cold = false }
+            .Cold => { cold = cold || !(index + 1 < steps.len && rare_branch(steps, index + 1)) }
+        }
+    }
+    out.reverse()
+    cold
+}
+
+fn write_leb(mut out: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 0x80 {
+        out.push((left & 0x7f).to_u8() | 0x80)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+struct Small { function: u32, steps: Vec<Placed> }
+
+@derive(Copy)
+struct Body { from: u64, end: u64 }
+
+/// `module` with a branch hint section in front of its code.
+pub fn add(module: [u8]) -> Vec<u8> fails { Bad } {
+    let file = Reader { bytes: module, at: 0 }
+    let _ = file.skip(8)?
+    if std.bytes.load_u64_le(module, 0) != 0x0000_0001_6d73_6100 { fail Bad { why: "not a WebAssembly module" } }
+    let imported: u32 = 0
+    let code_at: u64 = 0
+    let code = file
+    loop {
+        code_at = file.at
+        let id = file.byte()?
+        let length = file.leb()?
+        let from = file.skip(length)?
+        if id == 2 { imported = imported_functions(module[from..from + length])? }
+        if id == 10 {
+            code = Reader { bytes: module[from..from + length], at: 0 }
+            break
+        }
+    }
+    let bodies: Vec<Body> = []
+    for _ in 0..code.leb()? {
+        let length = code.leb()?
+        let from = code.skip(length)?
+        bodies.push(Body { from, end: from + length })
+    }
+    let found: Vec<Hint> = []
+    // Functions that never return. Small ones call each other, so repeat until none is added.
+    let cold_calls: Set<u32> = Set.new()
+    let small: Vec<Small> = []
+    for index in 0..bodies.len() {
+        let body = bodies[index]
+        if body.end - body.from > 512 { continue }
+        let list: Vec<Placed> = []
+        steps(code.bytes[body.from..body.end], mut list)?
+        small.push(Small { function: imported + index.to_u32(), steps: move list })
+    }
+    loop {
+        let before = cold_calls.len()
+        for s in small {
+            if !cold_calls.contains(s.function) && hints(s.steps, cold_calls, mut found) { let _ = cold_calls.insert(s.function) }
+        }
+        if cold_calls.len() == before { break }
+    }
+    let functions: u64 = 0
+    let payload: Vec<u8> = []
+    let list: Vec<Placed> = []
+    for index in 0..bodies.len() {
+        steps(code.bytes[bodies[index].from..bodies[index].end], mut list)?
+        let _ = hints(list, cold_calls, mut found)
+        if found.is_empty() { continue }
+        functions += 1
+        write_leb(mut payload, imported.to_u64() + index)
+        write_leb(mut payload, found.len())
+        for hint in found {
+            write_leb(mut payload, hint.at.to_u64())
+            payload.push(1)
+            payload.push(if hint.likely { 1 } else { 0 })
+        }
+    }
+    let section: Vec<u8> = []
+    write_leb(mut section, SECTION.len())
+    section.push_str(SECTION)
+    write_leb(mut section, functions)
+    let out: Vec<u8> = Vec.with_capacity(module.len + section.len() + payload.len() + 8)
+    out.push_bytes(module[..code_at])
+    out.push(0)
+    write_leb(mut out, section.len() + payload.len())
+    out.push_bytes(section)
+    out.push_bytes(payload)
+    out.push_bytes(module[code_at..])
+    out
+}
+
+fn imported_functions(payload: [u8]) -> u32 fails { Bad } {
+    let imports = Reader { bytes: payload, at: 0 }
+    let functions: u32 = 0
+    for _ in 0..imports.leb()? {
+        for _ in 0..2u64 {
+            let length = imports.leb()?
+            let _ = imports.skip(length)?
+        }
+        let kind = imports.byte()?
+        match kind {
+            0 => {
+                functions += 1
+                let _ = imports.leb()?
+            }
+            1 => { let _ = imports.byte()? }
+            2 => {}
+            3 => { let _ = imports.skip(2)? }
+            _ => fail Bad { why: "unknown import" }
+        }
+        if kind == 1 || kind == 2 {
+            let flags = imports.leb()?
+            let _ = imports.leb()?
+            if flags & 1 != 0 { let _ = imports.leb()? }
+        }
+    }
+    functions
+}

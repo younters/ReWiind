@@ -1,0 +1,335 @@
+/// What a module's machine asks of the program: the disc's files, the graphics task and the session's players
+/// and sound. The module has only a number to call back with, so all of it is behind one `std.hot` handle.
+namespace module_host
+
+/// The imports that the program answers (the library has the clocks), in the order of `answer_import`.
+const IMPORTS: std.ffi.CStr = c"open_file file_size read_file send render_submit render_receive host_controller host_remote host_remote_extension host_picture_settings host_mouse_remote_connection host_remote_output host_rumble host_switches host_audio host_present host_window_aspect host_yield_requested host_log host_wii_storage host_reply input frame audio rumble observed_pixels hid_read hid_write"
+
+priv const RDONLY: i32 = 0
+
+/// The disc as the module reads it.
+struct Source {
+    /// The image, which gives its bytes as a plain dump whatever its format. One, or none for a folder or a channel.
+    image: Vec<disc.Disc> = []
+    /// The folder of an extracted disc.
+    folder: Option<str> = .None
+    /// A channel's file.
+    channel: Option<str> = .None
+}
+
+priv struct Message { kind: u32, bytes: Vec<u8> }
+
+linear struct Host {
+    /// The session's side, from `desktop.Outside.connect`. 0 for a module that only describes itself.
+    outside: u64
+    port: desktop.OutsidePort
+    source: Source
+    /// What the image is read through, if anything.
+    cache: Option<std.sync.Shared<disc.ReadCache>> = .None
+    /// The times of its reads, if they are traced.
+    times: Option<desktop.ReadTimes> = .None
+    /// Opened files by the module's number. 0 stands for the image.
+    files: Vec<i32> = []
+    rom: Vec<u8> = []
+    /// What the Wii's storage holds at the start.
+    storage: Vec<u8> = []
+    /// For `host_reply`, and for `render_receive`.
+    reply: Vec<u8> = []
+    drawn: Vec<u8> = []
+    /// What the session has not taken yet.
+    messages: Vec<Message> = []
+    /// The module finished a field in this slice.
+    shows: bool = false
+}
+
+const HOST: std.hot.BoxKey<Host> = std.hot.box_key<Host>()
+
+@inline(never)
+priv fn host_is_away<T>() -> T {
+    assert false
+    host_is_away()
+}
+
+fn on_host<R>(handle: u64, f: |mut Host| -> R) -> R {
+    match std.hot.try_box_lease(handle, HOST) {
+        .Claimed { value } => {
+            let (lease, own) = value
+            let result = f(mut own)
+            std.hot.box_restore(move lease, move own)
+            result
+        }
+        .Invalid => host_is_away()
+        .Busy => host_is_away()
+    }
+}
+
+fn Host.take_message(mut h: Host, kind: u32) -> Option<Vec<u8>> {
+    for i in 0..h.messages.len() {
+        if h.messages[i].kind == kind {
+            let .Some(own) = h.messages.try_remove(i) else { return .None }
+            return .Some(own.bytes)
+        }
+    }
+    .None
+}
+
+/// The files that the module opened, by their descriptors. `Host` closes them.
+priv layer OwnFiles: disc.Files needs { std.os.Libc, std.os.FdAtSys } {
+    fn open(path: str) -> disc.FileId fails { disc.Error } { fail disc.Error { kind: .NotFound, message: path.clone() } }
+    fn is_directory(path: str) -> bool { false }
+    fn size(file: disc.FileId) -> u64 fails { disc.Error } { fail disc.Error { kind: .Unnamed, message: "no size" } }
+    fn read_at(file: disc.FileId, offset: u64, mut out: [u8]) -> () fails { disc.Error } {
+        if !read_whole(file.number.to_i32(), offset, mut out) { fail disc.Error { kind: .UnexpectedEof, message: "the disc image ends early" } }
+    }
+    fn open_image(file: disc.FileId, as_dump: bool) -> u64 { 0 }
+}
+
+priv layer Kept: disc.ImageOwner { fn keep(image: u64) {} }
+
+priv fn read_whole(file: i32, offset: u64, mut out: [u8]) -> bool needs { std.os.Libc } {
+    let done = 0u64
+    while done < out.len {
+        let end = std.num.min(out.len, done + std.os.IO_MAX)
+        let count = try { std.os.Libc.pread(file, mut out[done..end], (offset + done).to_i64())? } catch { e => if e.code == 4 { continue } else { 0 } }
+        if count <= 0 { return false }
+        done += count.to_u64()
+    }
+    true
+}
+
+priv fn Host.open(mut h: Host, name: str) -> i32 needs { std.os.Libc } {
+    if name.is_empty() && !h.source.image.is_empty() {
+        h.files.push(-1)
+        return h.files.len().to_i32() - 1
+    }
+    let path = if name.is_empty() { h.source.channel ?? "" } else if h.source.folder is .Some(folder) && !name.split("/").contains("..") { "$folder/$name" } else { "" }
+    if path.is_empty() { return -1 }
+    let file = try { std.os.Libc.open(path, RDONLY | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return -1 }
+    h.files.push(file)
+    h.files.len().to_i32() - 1
+}
+
+priv fn Host.size(h: Host, file: i32) -> i64 needs { std.os.FdAtSys } {
+    if file == desktop.ROM_FILE { return if h.rom.is_empty() { -1 } else { h.rom.len().to_i64() } }
+    if file < 0 || file.to_u64() >= h.files.len() { return -1 }
+    if h.files[file.to_u64()] == -1 { return h.source.image[0].image_size().to_i64() }
+    try { std.os.FdAtSys.lseek(h.files[file.to_u64()], 0, 2)? } catch { std.os.Errno { .. } => -1 }
+}
+
+priv fn Host.read(mut h: Host, file: i32, offset: u64, length: u64) -> Option<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys, std.sys.Clock, disc.Nod } {
+    let start = if h.times.is_some() { std.sys.Clock.now() } else { 0 }
+    let bytes = h.read_file(file, offset, length)
+    if h.times is .Some(own) && file != desktop.ROM_FILE { own.note(start, offset, length) }
+    bytes
+}
+
+priv fn Host.read_file(mut h: Host, file: i32, offset: u64, length: u64) -> Option<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys, std.sys.Clock, disc.Nod } {
+    if file == desktop.ROM_FILE { return if offset > h.rom.len() || length > h.rom.len() - offset { .None } else { .Some(h.rom[offset..offset + length].to_vec()) } }
+    if file < 0 || file.to_u64() >= h.files.len() { return .None }
+    let out: Vec<u8> = Vec.zeroed_u8(length)
+    let own = h.files[file.to_u64()]
+    if own != -1 { return if read_whole(own, offset, mut out) { .Some(out) } else { .None } }
+    let whole = provide { OwnFiles, Kept } {
+        read_image(h.cache, mut h.source.image[0], offset, mut out)
+    }
+    if whole { .Some(out) } else { .None }
+}
+
+priv fn read_image(cache: Option<std.sync.Shared<disc.ReadCache>>, mut d: disc.Disc, offset: u64, mut out: [u8]) -> bool needs { disc.Reading, std.sys.Clock } {
+    if cache is .Some(own) {
+        std.sync.Shared.with(own) { all => (try all.read_image(mut d, offset, mut out)).is_ok() }
+    } else { (try d.read_image(offset, mut out)).is_ok() }
+}
+
+/// Tells the cache the console's time for the reads of the next slice.
+fn Host.set_time(h: Host, now: u64) { if h.cache is .Some(own) { std.sync.Shared.with(own) { all => all.set_time(now) } } }
+
+/// A handle for the module to call back with.
+fn Host.place(move h: Host) -> u64 needs { Engine } {
+    match std.hot.try_box_new<Host>(move h) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            Host.close(move back)
+            host_is_away()
+        }
+    }
+}
+
+fn Host.close(move h: Host) needs { Engine } {
+    let Host { files, cache, times, .. } = move h
+    for file in files { if file != -1 { let _ = Engine.close(file) } }
+    if (move cache) is .Some(own) { desktop.release_cache(move own) }
+    if (move times) is .Some(own) { desktop.ReadTimes.release(move own) }
+}
+
+/// Gives the graphics task a packet, and gives the length of its reply. The last field's own time comes from
+/// the packet: the module says no more about it.
+priv fn Host.draw(mut h: Host, kind: u32, mut bytes: Vec<u8>) -> u64 {
+    if kind == desktop.PEEK || kind == desktop.COPY {
+        h.drawn = h.port.ask_renderer(kind, mut bytes) ?? []
+        return h.drawn.len()
+    }
+    let field: Option<render.Frame> = if kind == desktop.FIELD { render.last_present(bytes) } else { .None }
+    h.port.hand_packet(kind, mut bytes)
+    if move field is .Some(own) {
+        h.port.note_field(move own, false)
+        h.shows = true
+    }
+    0
+}
+
+/// The header of a field that the module drew: number, time, cycles, width, height and flags.
+priv const HEADER_BYTES: u64 = 48
+
+priv fn frame_of(header: [u8], move rgb: Vec<u8>) -> render.Frame {
+    let words: [u64; 6] = [0; 6]
+    for i in 0..6u64 { words[i] = std.bytes.load_u64_le(header, i * 8) }
+    render.Frame { number: words[0], time: words[1], field_cycles: words[2], width: words[3], height: words[4], even: words[5] & 1 != 0, interlaced: words[5] & 2 != 0, rgb }
+}
+
+/// The arguments of one import, the module's memory and what the import gives.
+@derive(Copy)
+priv struct Asked { host: u64, words: [u64; 8], memory: u64, size: u64 }
+
+priv fn Asked.bytes(a: Asked, at: u64, length: u64) -> Option<Vec<u8>> needs { Engine } { a.bytes_from(at, a.words[length] & 0xffff_ffff) }
+
+priv fn Asked.bytes_from(a: Asked, at: u64, count: u64) -> Option<Vec<u8>> needs { Engine } {
+    let from = a.words[at]
+    if from > a.size || count > a.size - from { return .None }
+    let bytes: Vec<u8> = Vec.zeroed_u8(count)
+    if count != 0 { let _ = Engine.copy_out(mut bytes, a.memory + from, count) }
+    .Some(bytes)
+}
+
+priv fn Asked.put(a: Asked, at: u64, bytes: [u8]) -> Option<u64> needs { Engine } {
+    let to = a.words[at]
+    if to > a.size || bytes.len() > a.size - to { return .None }
+    if !bytes.is_empty() { let _ = Engine.copy_in(a.memory + to, bytes, bytes.len()) }
+    .Some(0)
+}
+
+priv fn signed(value: i64) -> u64 { value.cast_unsigned() }
+priv fn number(word: u64) -> i32 { (word & 0xffff_ffff).to_u32().cast_signed() }
+
+/// What the import gives, or None when the module has to stop.
+priv fn Asked.answer(a: Asked, import: u32) -> Option<u64> needs { Engine, disc.Nod, std.os.Libc, std.os.FdAtSys, std.sys.Clock } {
+    let w = a.words
+    let host = a.host
+    match import {
+        0 => {
+            let name = std.text.from_utf8_lossy(a.bytes(0, 1)?)
+            .Some(signed(on_host(host) { mut h => h.open(name) }.to_i64()))
+        }
+        1 => .Some(signed(on_host(host) { mut h => h.size(number(w[0])) }))
+        2 => {
+            if w[2] > a.size || w[3] > a.size - w[2] { return .None }
+            let read = on_host(host) { mut h => h.read(number(w[0]), w[1], w[3]) }
+            if read is .Some(bytes) { a.put(2, bytes) } else { .Some(1) }
+        }
+        3 => {
+            let bytes = a.bytes(1, 2)?
+            on_host(host) { mut h => h.messages.push(Message { kind: w[0].to_u32(), bytes: bytes.clone() }) }
+            .Some(0)
+        }
+        4 => {
+            let bytes = a.bytes(1, 2)?
+            .Some(on_host(host) { mut h => h.draw(w[0].to_u32(), mut bytes) })
+        }
+        5 => {
+            let drawn = on_host(host) { mut h => h.drawn.clone() }
+            a.put(0, drawn[..std.num.min(w[1], drawn.len())])
+        }
+        _ => {
+            let outside = on_host(host) { mut h => h.outside }
+            provide { hw.Outlet = desktop.ConsoleOutlet(outside) } { a.answer_players(import) }
+        }
+    }
+}
+
+priv fn Asked.answer_players(a: Asked, import: u32) -> Option<u64> needs { Engine, hw.Outlet } {
+    let w = a.words
+    let host = a.host
+    match import {
+        6 => {
+            let .Some(pad) = hw.Outlet.sample_controller(w[0], w[1], w[2]) else { return .Some(0) }
+            let _ = a.put(3, desktop.pad_bytes(pad))?
+            .Some(1)
+        }
+        7 => {
+            let input = hw.Outlet.sample_remote(w[0], w[1], w[2])
+            let text: Vec<u8> = if input is .Some(own) { std.bytes.of_str(desktop.remote_text(own)) } else { [] }
+            on_host(host) { mut h => h.reply = text.clone() }
+            .Some(text.len())
+        }
+        8 => .Some(if hw.Outlet.wanted_extension(w[0], w[1]) is .Some(kind) { desktop.accessory_number(kind).to_u64() } else { signed(-1) })
+        9 => {
+            if hw.Outlet.needs_picture(w[0]) { hw.Outlet.take_picture(w[0], desktop.view_of(w[1].to_u32())) }
+            .Some(0)
+        }
+        10 => {
+            hw.Outlet.note_mouse_remote(w[0] != 0)
+            .Some(0)
+        }
+        11 => {
+            hw.Outlet.light_remote(w[0], (w[1] & 0xff).to_u8(), w[2] != 0)
+            .Some(0)
+        }
+        12 => {
+            hw.Outlet.drive_rumble(w[0], (w[1] & 0xff).to_u8())
+            .Some(0)
+        }
+        13 => .Some(desktop.switch_bits(hw.Outlet.read_switches()).to_u64())
+        14 => {
+            if w[2] > a.size || a.size - w[2] < 32 { return .None }
+            let given: [i16; 16] = [0; 16]
+            let _ = Engine.samples_out(mut given, a.memory + w[2], 32)
+            let samples: [[i16; 2]; 8] = [[0; 2]; 8]
+            for i in 0..8u64 { samples[i] = [given[i * 2], given[i * 2 + 1]] }
+            hw.Outlet.play_samples(hw_dsp.AudioBlock { time: w[0], rate: w[1].to_u32(), samples })
+            .Some(0)
+        }
+        // A picture that the module drew for itself.
+        15 => {
+            let header = a.bytes_from(0, HEADER_BYTES)?
+            let rgb = a.bytes(1, 2)?
+            on_host(host) { mut h => h.shows = true }
+            hw.Outlet.show_frame(frame_of(header, move rgb))
+            .Some(0)
+        }
+        16 => {
+            hw.Outlet.shape_window(w[0] != 0)
+            .Some(0)
+        }
+        17 => .Some(if on_host(host, { mut h => h.shows }) { 1 } else { 0 })
+        18 => {
+            let line = std.text.from_utf8_lossy(a.bytes(1, 2)?)
+            if w[0] == 1 { hw.Outlet.log_request(line) } else { hw.Outlet.log_line(line) }
+            .Some(0)
+        }
+        19 => .Some(on_host(host) { mut h =>
+            h.reply = std.mem.replace(mut h.storage, [])
+            h.reply.len()
+        })
+        20 => {
+            let reply = on_host(host) { mut h => std.mem.replace(mut h.reply, []) }
+            a.put(0, reply[..std.num.min(w[1], reply.len())])
+        }
+        // What a page does itself.
+        26 => .Some(signed(-1))
+        27 => .Some(1)
+        _ => .Some(0)
+    }
+}
+
+/// Answers an import of the module. 0, or 1 to stop it.
+@c_fn("alchemii_module_answer")
+pub fn answer_import(host: u64, import: u32, arguments: u64, count: u32, memory: u64, size: u64, result: u64) -> i32 {
+    let given: Option<u64> = provide { std.Unsafe } { provide { Engine, disc.Nod, std.os.Libc, std.os.FdAtSys, std.sys.Clock.Live } {
+        let words: [u64; 8] = [0; 8]
+        for i in 0..std.num.min(count.to_u64(), 8) { words[i] = std.ffi.Ptr.from_raw<u64>(arguments + i * 8).read() }
+        (Asked { host, words, memory, size }).answer(import)
+    } }
+    let .Some(value) = given else { return 1 }
+    provide { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(result).write(value) }
+    0
+}

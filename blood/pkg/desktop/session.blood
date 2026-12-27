@@ -1,0 +1,546 @@
+/// A running game: slices of the console at the speed of real time, with its reads answered and its
+/// saves kept. The shell calls `Session.step` between looks at the window.
+namespace desktop
+
+/// Cycles between two looks at the host.
+priv const SLICE: u64 = 200_000
+/// The longest sleep before the console gets another look, in nanoseconds.
+priv const LONGEST_WAIT: u64 = 10_000_000
+/// The session keeps its origin of time until it is this far behind, so that late timers and short
+/// stalls are caught up instead of lost.
+priv const SESSION_REANCHOR: u64 = 100_000_000
+
+/// Bytes of the game's disc. None if the disc has no such bytes, or cannot be read.
+pub service DiscDrive {
+    /// `now` is the console's time.
+    fn read_disc(offset: u64, size: u32, now: u64) -> Option<Vec<u8>>
+    /// What a Wii title asks its system software for.
+    fn read_wii(read: wii.services.DiscRead, now: u64) -> Option<Vec<u8>>
+    /// What the Wii Menu starts with the disc whose code it read.
+    fn started_disc(code: [u8; 4]) -> StartedDisc
+}
+
+/// The disc in the Wii Menu's drive when the menu starts one.
+pub enum StartedDisc {
+    /// The one that the menu read, whose title comes next.
+    Title(u64)
+    /// Another one by now. The text is its code.
+    Other(str)
+}
+
+/// A game's code as a log shows it.
+fn shown_code(code: [u8]) -> str {
+    let out = ""
+    for byte in code {
+        out.push(match byte {
+            '\t' => "\\t"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '"' => "\\\""
+            '\'' => "\\'"
+            '\\' => "\\\\"
+            b if b >= 0x20 && b < 0x7f => std.text.from_scalar(b.to_u32())
+            b => "\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}"
+        })
+    }
+    out
+}
+
+priv fn action_name(action: wii.services.StmAction) -> str {
+    match action {
+        .HotReset => "HotReset"
+        .HotResetForPowerDown => "HotResetForPowerDown"
+        .Shutdown => "Shutdown"
+        .Idle => "Idle"
+        .Wake => "Wake"
+    }
+}
+
+/// What comes after the game asked for a reset or to be switched off, with a line that tools read.
+priv fn after_stm(stop: StmStop) -> Outcome needs { std.sys.Stdio } {
+    let name = action_name(stop.action)
+    tell_tools(["stm action=$name argument=0x${std.text.fmt_hex_u64(stop.argument.to_u64(), 8)}"])
+    if stop.restarts && stop.action == .HotReset { .Restart }
+    else if stop.is_menu { .Launch(if stop.action == .HotReset { HOME_TITLE } else { SWITCHED_OFF }) }
+    else { .Finished("the game asked for $name (0x${std.text.fmt_hex_u64(stop.argument.to_u64(), 1)})") }
+}
+
+/// What comes after the Wii Menu started a disc: that disc, or the menu again.
+priv fn after_disc(code: [u8; 4]) -> u64 needs { DiscDrive, std.sys.Stdio } {
+    match DiscDrive.started_disc(code) {
+        .Title(title) => title
+        .Other(found) => {
+            std.sys.Stdio.eprintln("the Wii Menu started disc ${shown_code(code)}, but the disc in the drive is $found")
+            HOME_TITLE
+        }
+    }
+}
+
+/// An origin of time: the console was at `cycle` when the host was at `at`.
+@derive(Copy)
+pub struct TimeAnchor { pub at: u64, pub cycle: u64 }
+
+priv fn guest_time(cycles: u64, hz: u32) -> u64 {
+    let rate = hz.to_u64()
+    cycles / rate * 1_000_000_000 + cycles % rate * 1_000_000_000 / rate
+}
+
+/// How long the console is ahead of real time, at most until its next field and `LONGEST_WAIT`.
+pub fn TimeAnchor.wait(a: TimeAnchor, now: TimeAnchor, next_field: Option<u64>, hz: u32) -> u64 {
+    let passed = now.at.saturating_sub(a.at)
+    let wait = guest_time(now.cycle.saturating_sub(a.cycle), hz).saturating_sub(passed)
+    if next_field is .Some(field) {
+        let until = guest_time(field.saturating_sub(a.cycle), hz).saturating_sub(passed)
+        if until > 0 { wait = std.num.min(wait, until) }
+    }
+    std.num.min(wait, LONGEST_WAIT)
+}
+
+/// How far real time is past the console's.
+pub fn TimeAnchor.behind(a: TimeAnchor, now: TimeAnchor, hz: u32) -> u64 {
+    now.at.saturating_sub(a.at).saturating_sub(guest_time(now.cycle.saturating_sub(a.cycle), hz))
+}
+
+/// Why a session is over.
+pub enum Outcome {
+    /// The game ended by itself. The text says how.
+    Finished(str)
+    /// Another title is to run. `SWITCHED_OFF` is the home screen's turn.
+    Launch(u64)
+    /// The Wii Menu was to format the console at this path, which does not happen.
+    FormatRefused(str)
+    /// The player asks for a restart.
+    Restart
+    /// The player goes back to the menu that started the game.
+    Home
+    /// It reached the number of fields it was to run.
+    EnoughFields
+}
+
+pub enum Step {
+    /// The console ran. `field` tells that it finished a field, so new input is due.
+    Ran { field: bool }
+    /// The console is ahead: come back after this many nanoseconds, or when something happens.
+    Ahead(u64)
+    Over(Outcome)
+}
+
+/// What ends a session early.
+pub struct SessionFailed { pub reason: str }
+
+pub struct Session {
+    cards: Cards
+    /// One at most, behind a list so that a save works on it in place.
+    area: Vec<StorageArea>
+    hz: u32
+    max_cycles: u64 = u64.MAX
+    max_fields: u64 = u64.MAX
+    anchor: Option<TimeAnchor> = .None
+    /// The console may be ahead of real time.
+    pacing: bool = false
+    next_field: Option<u64> = .None
+    /// `ConsoleLook.idle` after the last slice.
+    idle: Option<u64> = .None
+    fields: u64 = 0
+    /// The console's memory comes from the state of the last session.
+    pub resumed: bool = false
+    /// The title runs its own HOME menu now, or does not, whatever it started with.
+    guest_home: Option<bool> = .None
+    /// Nobody watches: a run without a window.
+    headless: bool = false
+    /// `Arguments.code_map`.
+    code_map: Option<str> = .None
+    /// What the player should read.
+    notices: Vec<str> = Vec.new()
+    /// Where the time goes, for `--stats`.
+    pub stalls: Stalls = Stalls {}
+}
+
+pub fn Session.new(move cards: Cards, move area: Option<StorageArea>, hz: u32, a: Arguments) -> Session {
+    let areas: Vec<StorageArea> = []
+    if move area is .Some(own) { areas.push(move own) }
+    Session { cards: move cards, area: move areas, hz, max_cycles: a.max_cycles ?? u64.MAX, max_fields: a.frames ?? u64.MAX, headless: a.headless, code_map: a.code_map.clone(), stalls: Stalls { on: a.stats && !a.headless } }
+}
+
+/// Puts the cards into the console that was just started. `previous` has those of the console before a
+/// restart, for cards without a file.
+pub fn Session.start(mut s: Session, previous: [Option<Vec<u8>>; 2]) needs { Console, Saves, std.sys.Fs } fails { SessionFailed } {
+    try { s.cards.attach(previous)? } catch {
+        SaveFailed { reason } => fail SessionFailed { reason }
+        ConsoleRefused { reason } => fail SessionFailed { reason }
+    }
+}
+
+/// The next message for the player.
+pub fn Session.take_notice(mut s: Session) -> Option<str> { s.notices.try_remove(0) }
+
+/// Real time goes on without the console: it was paused.
+pub fn Session.pause(mut s: Session) {
+    s.anchor = .None
+    s.next_field = .None
+}
+
+/// Writes what the console saved. `flush` waits until it is on the disk.
+pub fn Session.persist(mut s: Session, flush: bool) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } {
+    s.persist_changed(flush, ConsoleLook { cards: [Console.card_is_changed(0), Console.card_is_changed(1)] })?
+}
+
+/// The same as far as `look` says that there is something.
+priv fn Session.persist_changed(mut s: Session, flush: bool, look: ConsoleLook) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } {
+    let changes: Vec<wii.storage.Change> = if look.stores { Console.take_storage_changes(flush) } else { [] }
+    if s.area.len() != 0 {
+        let failed: Option<str> = try {
+            for change in changes { s.area[0].apply(change)? }
+            .None
+        } catch { SaveFailed { reason } => .Some(reason) }
+        if s.area[0].take_kept() { s.tell(NEWER_KEPT) }
+        if failed is .Some(reason) { fail SaveFailed { reason: reason.clone() } }
+    }
+    s.cards.persist_changed(flush, look.cards)?
+    if s.cards.take_notice() is .Some(text) { s.tell(text) }
+}
+
+/// Who loads a slot wants the older saves, so only a resumed game tells of newer ones.
+priv fn Session.tell(mut s: Session, text: str) { if s.resumed || text != NEWER_KEPT { s.notices.push(text.clone()) } }
+
+/// How long the console is ahead of real time, or 0 when its next slice is due. Whoever asks takes the players' input
+/// only then: what they do during the wait still counts for the coming field.
+pub fn Session.ahead(mut s: Session) -> u64 needs { Console, std.sys.Clock } {
+    let now = TimeAnchor { at: std.sys.Clock.now(), cycle: Console.console_time() }
+    let anchor = s.anchor ?? now
+    let wait = 0u64
+    if s.pacing {
+        wait = anchor.wait(now, s.next_field, s.hz)
+        s.pacing = wait > 0
+        if wait == 0 && anchor.behind(now, s.hz) > SESSION_REANCHOR { anchor = now }
+    }
+    s.anchor = .Some(anchor)
+    wait
+}
+
+/// Runs the console for one slice, unless it is ahead of real time.
+pub fn Session.step(mut s: Session) -> Step needs { Console, DiscDrive, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+    let wait = s.ahead()
+    if wait > 0 { .Ahead(wait) } else { s.run_slice(Console.console_time())? }
+}
+
+/// Runs a slice after an early wake, though the console is ahead.
+pub fn Session.serve(mut s: Session) -> Step needs { Console, DiscDrive, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+    s.run_slice(Console.console_time())?
+}
+
+fn Session.progress(s: Session) -> Progress needs { Console, std.sys.Clock } {
+    let (translated, interpreted) = Console.count_instructions()
+    Progress { at: std.sys.Clock.now(), time: Console.console_time(), fields: s.fields, translated, interpreted }
+}
+
+priv fn Session.run_slice(mut s: Session, time: u64) -> Step needs { Console, DiscDrive, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+    let budget = std.num.min(s.max_cycles.saturating_sub(time), SLICE)
+    if budget == 0 { fail SessionFailed { reason: "guest reached the cycle limit" } }
+    let idle = s.idle ?? Console.look().idle
+    let stopped = Console.run_console(budget)
+    s.stalls.mark("console")
+    let look = Console.look()
+    s.idle = .Some(look.idle)
+    if look.idle != idle { s.pacing = true }
+    // Also when the console cannot go on: its last lines may say why.
+    if look.tells {
+        let log = Console.take_log()
+        log.print()
+        if s.code_map is .Some(path) { append_code_map(path, log.code) }
+    }
+    s.stalls.mark("log")
+    try { s.persist_changed(false, look)? } catch { SaveFailed { reason } => fail SessionFailed { reason } }
+    s.stalls.mark("saves")
+    // The buffer of such a read is not the guest's until it is over, so this can be after the slice.
+    if look.reads {
+        for (id, read) in Console.wii_reads() {
+            try { Console.finish_wii_read(id, DiscDrive.read_wii(read, Console.console_time()))? } catch { ConsoleRefused { reason } => fail SessionFailed { reason } }
+        }
+    }
+    match stopped {
+        .Paused => {}
+        .Read(read) => try { Console.finish_disc_read(read, DiscDrive.read_disc(read.offset, read.size, Console.console_time()))? } catch {
+            ConsoleRefused { reason } => fail SessionFailed { reason }
+        }
+        .Launch(title) => return .Over(.Launch(title))
+        .LaunchDisc(code) => {
+            if s.headless { tell_tools(["launch disc code=${shown_code(code)}"]) }
+            return .Over(.Launch(after_disc(code)))
+        }
+        .Halted(code) => {
+            if s.headless { fail SessionFailed { reason: "guest halted before capture completed ($code)" } }
+            return .Over(.Finished("the game's code halted with 0x${std.text.fmt_hex_u64(code.to_u64(), 1)}"))
+        }
+        .Stm(stop) => {
+            let own = stop
+            own.restarts = s.guest_home ?? own.restarts
+            return .Over(after_stm(own))
+        }
+        .FormatRefused(path) => return .Over(.FormatRefused(path))
+        .Finished(how) => return .Over(.Finished(how))
+        .Fault(reason) => fail SessionFailed { reason }
+    }
+    s.stalls.mark("disc")
+    let field = Console.last_console_field()
+    if field is .Some(own) && own.count > s.fields {
+        s.fields = own.count
+        s.next_field = .Some(own.time.saturating_add(own.cycles))
+        s.pacing = true
+        return if s.fields >= s.max_fields { .Over(.EnoughFields) } else { .Ran { field: true } }
+    }
+    .Ran { field: false }
+}
+
+/// Takes a state of the console. With `resume` the player goes on where the last session ended.
+pub fn Session.load_state(mut s: Session, state: [u8], resume: bool) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed, ConsoleRefused } {
+    if !resume { s.persist(true)? }
+    s.idle = .None
+    Console.restore_console(state, resume)?
+    s.cards.loaded_state()?
+    s.resumed = resume
+    // Without one, the graphics task has forgotten its last field, but counts on.
+    if Console.last_console_field() is .Some(last) { s.fields = last.count }
+    s.pause()
+}
+
+/// Ends the session with everything on the disk.
+pub fn Session.finish(mut s: Session) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } { s.persist(true)? }
+
+/// A console that shows a field for every four slices and reads the disc once, for the tests.
+priv struct ToyConsole { time: u64 = 0, read: Option<Vec<u8>> = .None, asked: bool = false, held: Held = Held {}, wii: Vec<u8> = [], loaded: u64 = 0 }
+
+priv layer Toy(toy: std.sync.Shared<std.sync.Mutex<ToyConsole>>): Console {
+    fn console_time() -> u64 { toy.with_mutex { mut t => t.time } }
+    fn run_console(budget: u64) -> Stopped {
+        toy.with_mutex { mut t =>
+            t.time += budget
+            if t.asked { return .Paused }
+            t.asked = true
+            .Read(DiscRead { offset: 0x40, address: 0x8000_0000, size: 4 })
+        }
+    }
+    fn look() -> ConsoleLook { ConsoleLook { time: toy.with_mutex { mut t => t.time } } }
+    fn last_console_field() -> Option<ConsoleField> {
+        let time = toy.with_mutex { mut t => t.time }
+        if time < 800_000 { .None } else { .Some(ConsoleField { count: time / 800_000, time: time / 800_000 * 800_000, cycles: 800_000 }) }
+    }
+    fn finish_disc_read(read: DiscRead, move bytes: Option<Vec<u8>>) fails { ConsoleRefused } { toy.with_mutex { mut t => t.read = bytes.clone() } }
+    fn look_for_shape(searches: bool) {}
+    fn wii_reads() -> Vec<(u64, wii.services.DiscRead)> {
+        if toy.with_mutex({ mut t => t.wii.is_empty() }) { [(9, wii.services.DiscRead { source: .Partition(2), offset: 0x81, address: 0, size: 2 })] } else { [] }
+    }
+    fn finish_wii_read(id: u64, move bytes: Option<Vec<u8>>) fails { ConsoleRefused } { toy.with_mutex { mut t => t.wii = bytes.clone() ?? [id.to_u8()] } }
+    fn hold_input(held: Held) { toy.with_mutex { mut t => t.held = held.clone() } }
+    fn hold_accessory(player: u64, move link: Option<wii.remote.Accessory>) { let_go(move link) }
+    fn take_log() -> ConsoleLog { ConsoleLog { lines: ["slice"], problems: ["problem"] } }
+    fn count_instructions() -> (u64, u64) { (0, 0) }
+    fn take_feedback() -> Feedback { Feedback { wide: .Some(true) } }
+    fn take_storage_changes(flush: bool) -> Vec<wii.storage.Change> { Vec.new() }
+    fn card_is_changed(slot: u64) -> Option<bool> { .None }
+    fn card_image(slot: u64) -> Option<Vec<u8>> { .None }
+    fn note_card_saved(slot: u64) {}
+    fn insert_card(slot: u64, move image: Vec<u8>) fails { ConsoleRefused } {}
+    fn save_console() -> Vec<u8> fails { ConsoleRefused } { small_state(7) }
+    fn restore_console(state: [u8], resume: bool) fails { ConsoleRefused } { toy.with_mutex { mut t => t.loaded += state[state.len() - 1].to_u64() } }
+}
+
+priv layer CountingDrive: DiscDrive {
+    fn read_disc(offset: u64, size: u32, now: u64) -> Option<Vec<u8>> { .Some(Vec.filled(size.to_u64(), offset.to_u8())) }
+    fn read_wii(read: wii.services.DiscRead, now: u64) -> Option<Vec<u8>> { .Some(Vec.filled(read.size.to_u64(), read.offset.to_u8())) }
+    fn started_disc(code: [u8; 4]) -> StartedDisc { if code[0] == 'R' { .Title(5) } else { .Other("none") } }
+}
+
+test "a session answers reads, waits for real time and stops at its last field" {
+    let toy = std.sync.Shared.new_mutex<ToyConsole>(ToyConsole {})
+    defer std.sync.Shared.release_mutex(move toy)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } { provide { DirectSaves(queue), Toy(toy), CountingDrive } {
+        let s = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 200_000_000, Arguments { frames: .Some(2) })
+        s.start([.None, .None])?
+        let fields = 0u64
+        assert s.progress().fields == 0
+        for _ in 0..4u64 { if s.step()? is .Ran { field } && field { fields += 1 } }
+        assert fields == 1 && toy.with_mutex({ mut t => t.read.clone() }) == .Some([0x40u8; 4].to_vec()) && toy.with_mutex({ mut t => t.wii.clone() }) == [0x81u8; 2].to_vec()
+        assert s.progress().fields == 1
+        // What each slice told is out, each kind at its place.
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "slice\nslice\nslice\nslice\n" && std.sys.Stdio.CaptureControl.stderr_text()? == "problem\nproblem\nproblem\nproblem\n"
+        // 800,000 cycles are 4 ms, and the clock stands still.
+        let ahead = if s.step()? is .Ahead(wait) { wait } else { 0 }
+        assert ahead == 4_000_000
+        // A pause starts the time over.
+        s.pause()
+        assert s.step()? is .Ran { .. }
+        let last = s.serve()?
+        for _ in 0..2u64 { last = s.serve()? }
+        assert last is .Over(.EnoughFields)
+        s.finish()?
+    } }
+}
+
+priv fn at(ms: u64, cycle: u64) -> TimeAnchor { TimeAnchor { at: ms * 1_000_000, cycle } }
+
+test "the Wii Menu starts the disc it read, or itself" {
+    provide { std.sys.Stdio.Null } { provide { CountingDrive } {
+        assert after_disc(['R', 'A', 'B', 'E']) == 5 && after_disc(['G', 'A', 'B', 'E']) == HOME_TITLE
+    } }
+    provide { std.sys.Stdio.Null } {
+        let asked = StmStop { action: .HotReset, argument: 0, restarts: true, is_menu: false }
+        assert after_stm(asked) is .Restart
+        asked.restarts = false
+        assert after_stm(asked) is .Finished(how) && how == "the game asked for HotReset (0x0)"
+        asked.is_menu = true
+        assert after_stm(asked) is .Launch(title) && title == HOME_TITLE
+        asked.action = .Shutdown
+        assert after_stm(asked) is .Launch(end) && end == SWITCHED_OFF
+    }
+    assert shown_code(['R', '"', 0, 0xff]) == "R\\\"\\x00\\xff"
+}
+
+test "waits are bounded by the console's time and its next field" {
+    let anchor = TimeAnchor { at: 0, cycle: 100 }
+    assert anchor.wait(at(0, 130), .None, 1_000) == 10_000_000 && anchor.wait(at(0, 130), .Some(107), 1_000) == 7_000_000
+    assert anchor.wait(at(7, 130), .Some(107), 1_000) == 10_000_000 && anchor.wait(at(0, 104), .None, 1_000) == 4_000_000
+    assert anchor.wait(at(40, 130), .None, 1_000) == 0 && anchor.behind(at(40, 130), 1_000) == 10_000_000 && anchor.behind(at(20, 130), 1_000) == 0
+}
+
+test "a window plays a session until it is closed" {
+    let toy = std.sync.Shared.new_mutex<ToyConsole>(ToyConsole {})
+    defer std.sync.Shared.release_mutex(move toy)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let script = std.sync.Shared.new_mutex<Script>(Script { events: [.KeyDown { code: 6, name: "z", again: false }] })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), Toy(toy), CountingDrive, NoEnding, NoControllers, NoMenu, NoPicture, NoPointerFit, NoRealRemotes, NoSenders, NoTape, NoWorkTime, Silence, ScriptedWindow(script) } {
+        let a = Arguments { frames: .Some(1) }
+        let s = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 200_000_000, a)
+        s.start([.None, .None])?
+        let desk = Desk.new(a, Kept {})?
+        desk.start()
+        assert play(mut s, mut desk, .None)? is .Some(.EnoughFields)
+        let player = toy.with_mutex { mut t => t.held.players[0] }
+        assert desk.wide
+        assert (player.controller ?? GameCubePad {}).buttons == 1 && (player.remote ?? RemoteInput {}).buttons == wii.remote.A
+        script.with_mutex { mut w => w.events.push(.Closed) }
+        assert play(mut s, mut desk, .None)? is .None
+        desk.close()
+        // P holds the console still until it is pressed again. A key that stays down counts once.
+        for (code, name, ended) in [(35u32, "p", "closed"), (96, "f5", "again"), (122, "f1", "home"), (53, "escape", "closed"), (12, "q", "closed")] {
+            let before = toy.with_mutex { mut t => t.time }
+            script.with_mutex { mut w =>
+                w.events = [.KeyDown { code, name: name.clone(), again: false }]
+                w.rested = 0
+                w.closes_after = .Some(50_000_000)
+            }
+            let desk = Desk.new(a, Kept {})?
+            desk.start()
+            let outcome = play(mut s, mut desk, .None)?
+            let shown = if outcome is .Some(.Restart) { "again" } else if outcome is .Some(.Home) { "home" } else if outcome is .None { "closed" } else { "over" }
+            assert shown == ended && desk.paused == (name == "p") && toy.with_mutex({ mut t => t.time }) == before
+            desk.close()
+        }
+    } }
+}
+
+/// A clock that goes on only while the window rests.
+priv layer RestClock(script: std.sync.Shared<std.sync.Mutex<Script>>): std.sys.Clock {
+    fn now() -> u64 { script.with_mutex { mut s => s.rested } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(at: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(time: std.time.Duration) {}
+}
+
+test "a key that comes while the console waits counts for its next field" {
+    let toy = std.sync.Shared.new_mutex<ToyConsole>(ToyConsole {})
+    defer std.sync.Shared.release_mutex(move toy)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let script = std.sync.Shared.new_mutex<Script>(Script { during_rest: [.KeyDown { code: 6, name: "z", again: false }] })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.MemFs, RestClock(script), std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), Toy(toy), CountingDrive, NoEnding, NoControllers, NoMenu, NoPicture, NoPointerFit, NoRealRemotes, NoSenders, NoTape, NoWorkTime, Silence, ScriptedWindow(script) } {
+        let a = Arguments { frames: .Some(2) }
+        let s = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 200_000_000, a)
+        s.start([.None, .None])?
+        let desk = Desk.new(a, Kept {})?
+        desk.start()
+        // The first field has no key and the console waits after it.
+        assert play(mut s, mut desk, .None)? is .Some(.EnoughFields)
+        desk.close()
+    } }
+    assert script.with_mutex({ mut w => w.rested }) == 4_000_000
+    let player = toy.with_mutex { mut t => t.held.players[0] }
+    assert (player.controller ?? GameCubePad {}).buttons == 1
+}
+
+test "the menu holds the game still, saves and loads slots, and leaves" {
+    let toy = std.sync.Shared.new_mutex<ToyConsole>(ToyConsole {})
+    defer std.sync.Shared.release_mutex(move toy)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let script = std.sync.Shared.new_mutex<Script>(Script { events: [.Focused(true)] })
+    defer std.sync.Shared.release_mutex(move script)
+    // Paused, the console still runs to the end of its field for the state, and then stands still.
+    let chosen: Vec<Option<MenuCommand>> = [.Some(.Pause(true)), .Some(.SaveState(2)), .None, .None, .None, .None, .None]
+    for command in [MenuCommand.LoadState(1), .LoadState(2), .GoHome] { chosen.push(.Some(command)) }
+    let menu = std.sync.Shared.new_mutex<MenuScript>(MenuScript { commands: chosen })
+    defer std.sync.Shared.release_mutex(move menu)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), Toy(toy), CountingDrive, NoEnding, NoControllers, NoPicture, NoPointerFit, NoRealRemotes, NoSenders, NoTape, NoWorkTime, Silence, ScriptedMenu(menu), ScriptedWindow(script) } {
+        let a = Arguments {}
+        let s = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 200_000_000, a)
+        s.start([.None, .None])?
+        let desk = Desk.new(a, Kept {})?
+        desk.start()
+        let states = StateStore.new("/u", GameIdentity { identifier: "GABC01", number: 0, revision: 2, dol_hash: "00ff" }, "native")
+        assert play(mut s, mut desk, .Some(states.clone()))? is .Some(.Home)
+        assert toy.with_mutex({ mut t => t.time }) == 800_000 && toy.with_mutex({ mut t => t.loaded }) == 7
+        assert menu.with_mutex({ mut m => m.told.clone() }) == ["Saved to slot 2.", "Slot 1 is empty.", "Loaded slot 2."]
+        assert menu.with_mutex({ mut m => m.slots.clone() }) == states.list() && states.list()[1] is .Some(_)
+        // Without states there is only a message.
+        menu.with_mutex { mut m => m.commands = [.Some(.SaveState(1)), .Some(.Quit)] }
+        assert play(mut s, mut desk, .None)? is .None
+        assert menu.with_mutex({ mut m => m.told.clone() })[3] == NO_STATES
+        desk.close()
+    } }
+}
+
+/// A console with an adapter whose Remotes join by SYNC.
+priv layer PressedSync(presses: std.sync.Shared<std.sync.Mutex<u64>>): RealRemotes needs { RealRemotes } {
+    fn poll_remotes(now_ms: u64) { RealRemotes.poll_remotes(now_ms) }
+    fn remote_lines() -> Vec<str> { RealRemotes.remote_lines() }
+    fn wireless() -> Vec<Option<Wireless>> { RealRemotes.wireless() }
+    fn light_wireless(slot: u64, leds: u8, rumble: bool) { RealRemotes.light_wireless(slot, leds, rumble) }
+    fn lend_accessories(slots: [bool; 4]) { RealRemotes.lend_accessories(slots) }
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory> { RealRemotes.wireless_accessory(slot) }
+    fn press_sync() { presses.with_mutex { mut n => n += 1 } }
+    fn has_sync() -> bool { true }
+    fn remotes_failure() -> Option<str> { .None }
+}
+
+test "SYNC lets the console run under the open menu, which keeps the presses" {
+    let toy = std.sync.Shared.new_mutex<ToyConsole>(ToyConsole {})
+    defer std.sync.Shared.release_mutex(move toy)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let script = std.sync.Shared.new_mutex<Script>(Script { events: [.Focused(true), .KeyDown { code: 6, name: "z", again: false }] })
+    defer std.sync.Shared.release_mutex(move script)
+    let menu = std.sync.Shared.new_mutex<MenuScript>(MenuScript { commands: [.Some(.Pause(true)), .None, .Some(.Sync), .None] })
+    defer std.sync.Shared.release_mutex(move menu)
+    let presses = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move presses)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null, NoRealRemotes } { provide { DirectSaves(queue), Toy(toy), CountingDrive, NoEnding, NoControllers, NoPicture, NoPointerFit, PressedSync(presses), NoSenders, NoTape, NoWorkTime, Silence, ScriptedMenu(menu), ScriptedWindow(script) } {
+        let a = Arguments { frames: .Some(1) }
+        let s = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 200_000_000, a)
+        s.start([.None, .None])?
+        let desk = Desk.new(a, Kept {})?
+        desk.start()
+        assert play(mut s, mut desk, .None)? is .Some(.EnoughFields)
+        assert menu.with_mutex({ mut m => m.syncs }) && presses.with_mutex({ mut n => n }) == 1 && desk.syncs_until is .Some(_) && !desk.paused
+        assert toy.with_mutex({ mut t => t.held.players[0].controller }) is .Some(pad) && pad.buttons == 0
+        // Its time is over: the console stands still again.
+        desk.syncs_until = .Some(0)
+        script.with_mutex { mut w => w.closes_after = .Some(50_000_000) }
+        assert play(mut s, mut desk, .None)? is .None && desk.paused && desk.syncs_until is .None
+        desk.close()
+    } }
+}

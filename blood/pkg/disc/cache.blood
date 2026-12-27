@@ -1,0 +1,446 @@
+/// A cache of decoded disc blocks, filled ahead of the reads by another task.
+///
+/// Reads go through `ReadCache.read` in blocks of `CACHE_BLOCK` bytes. A cached block is copied out,
+/// one that the other task is decoding is waited for, and any other is read by the caller and kept.
+/// After each read, `ReadCache.read_ahead`, running in its own task with its own copy of the disc,
+/// decodes the next `READ_AHEAD` bytes. Reads give the same bytes and errors as those of `Disc`: one
+/// that the cache cannot serve goes to the disc.
+///
+/// The least recently used blocks leave when the budget is full. Blocks that a profile of earlier runs
+/// names are decoded in the order of their first use, and leave last.
+namespace disc
+
+/// Bytes decoded ahead of each read.
+pub const READ_AHEAD: u64 = 4 << 20
+/// The most blocks queued. Older ones are dropped first.
+priv const LONGEST_QUEUE: u64 = 256
+
+pub struct CacheOptions {
+    /// The most bytes kept, at least one block. `ReadCache.set_limit` changes it.
+    pub budget: u64
+    /// Decode the whole main space, or the whole image with `image`.
+    pub whole: bool
+    /// The cache is for `ReadCache.read_image`, not `ReadCache.read`. All copies of the disc must be
+    /// opened with `as_dump`.
+    pub image: bool
+    pub profile: Profile
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub hits: u64
+    pub waits: u64
+    pub misses: u64
+    pub prefetched: u64
+    pub evicted: u64
+    pub bytes: u64
+    /// Blocks of the profile decoded ahead.
+    pub warmed: u64
+    /// Nanoseconds that readers spent on blocks that were not cached yet.
+    pub stall_ns: u64
+}
+
+pub struct ReadCache {
+    state: std.sync.Mutex<CacheState>
+    /// Has a permit when there may be work for `read_ahead`.
+    work: std.sync.Semaphore
+    /// Gets a permit for each waiting reader when a block is finished.
+    finished: std.sync.Semaphore
+    limits: CacheLimits
+}
+
+priv struct CacheLimits {
+    spaces: Vec<SpaceSize>
+}
+
+@derive(Copy)
+priv struct SpaceSize { space: Space, size: u64 }
+
+priv struct Kept { bytes: Vec<u8>, last_use: u64 }
+
+@derive(Copy)
+priv struct Touch { first: u64, order: u64, hits: u32 }
+
+priv struct CacheState {
+    /// The most bytes kept.
+    budget: u64
+    blocks: Map<Block, Kept>
+    /// The blocks by last use, those of the profile apart from the others.
+    cold: std.BTreeMap<u64, Block>
+    hot: std.BTreeMap<u64, Block>
+    profiled: Set<Block>
+    uses: u64
+    hot_bytes: u64
+    /// The blocks of the profile, of which the first `warm_done` had their turn.
+    warm: Vec<Block>
+    warm_done: u64
+    touched: Map<Block, Touch>
+    /// Guest time of the reads in progress.
+    now: u64
+    in_flight: Set<Block>
+    queue: Vec<Block>
+    queued: Set<Block>
+    whole_next: Option<Block>
+    waiting: u64
+    is_stopped: bool
+    stats: CacheStats
+}
+
+/// What a reader finds in place of a block.
+priv enum Found {
+    /// With a copy of the wanted bytes: the lock cannot lend the reader's buffer.
+    Kept(Vec<u8>)
+    /// Someone else is reading it.
+    Awaited
+    /// The reader has to read it.
+    Claimed
+}
+
+@derive(Copy)
+priv enum Job { Stop, Wait, Decode { block: Block, is_warming: bool } }
+
+/// A cache for reads of `d` and other copies of the same disc.
+pub fn ReadCache.new(d: Disc, move options: CacheOptions) -> ReadCache {
+    let spaces: Vec<SpaceSize> = [SpaceSize { space: .Main, size: d.len }]
+    if d.wii_image is .Some(image) {
+        if options.image {
+            spaces = [SpaceSize { space: .Image, size: image.raw_size }]
+        } else {
+            for info in image.partitions {
+                if info.offset != image.game_partition {
+                    spaces.push(SpaceSize { space: .Partition(info.offset), size: info.size })
+                }
+            }
+        }
+    }
+    let limits = CacheLimits { spaces }
+    let warm: Vec<Block> = []
+    let profiled: Set<Block> = Set.new()
+    for entry in options.profile.entries() {
+        if limits.block_size(entry.block) == 0 { continue }
+        warm.push(entry.block)
+        let _ = profiled.insert(entry.block)
+    }
+    let first = Block { space: limits.spaces[0].space, index: 0 }
+    let whole_next: Option<Block> = if options.whole && limits.block_size(first) > 0 { .Some(first) } else { .None }
+    let state = CacheState {
+        budget: std.num.max(options.budget, CACHE_BLOCK),
+        blocks: Map.new(), cold: std.BTreeMap.new(), hot: std.BTreeMap.new(), profiled, uses: 0, hot_bytes: 0, warm,
+        warm_done: 0, touched: Map.new(), now: 0, in_flight: Set.new(), queue: [], queued: Set.new(), whole_next,
+        waiting: 0, is_stopped: false,
+        stats: CacheStats {
+            hits: 0, waits: 0, misses: 0, prefetched: 0, evicted: 0, bytes: 0, warmed: 0, stall_ns: 0,
+        },
+    }
+    ReadCache {
+        state: std.sync.Mutex.new(state), work: std.sync.Semaphore.new(1), finished: std.sync.Semaphore.new(0), limits,
+    }
+}
+
+/// Frees the cache. No reads may be running.
+pub fn ReadCache.close(move c: ReadCache) {
+    let ReadCache { state, work: _, finished: _, limits: _ } = move c
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn CacheLimits.space_size(l: CacheLimits, space: Space) -> Option<u64> {
+    for known in l.spaces { if known.space == space { return .Some(known.size) } }
+    .None
+}
+
+priv fn block_count(size: u64) -> u64 { size / CACHE_BLOCK + (if size % CACHE_BLOCK == 0 { 0u64 } else { 1u64 }) }
+
+/// 0 for a block outside its space. The last block of a space may be short.
+priv fn CacheLimits.block_size(l: CacheLimits, block: Block) -> u64 {
+    let size = l.space_size(block.space) ?? 0
+    if block.index >= block_count(size) { return 0 }
+    std.num.min(size - block.index * CACHE_BLOCK, CACHE_BLOCK)
+}
+
+pub fn ReadCache.stats(c: ReadCache) -> CacheStats { c.state.with({ state => state.stats }) }
+
+/// Keeps at most `budget` bytes from now on, but at least one block. Returns the bytes given up at once.
+pub fn ReadCache.set_limit(c: ReadCache, budget: u64) -> u64 {
+    let given_up = c.state.with({ mut state =>
+        let before = state.stats.bytes
+        state.budget = std.num.max(budget, CACHE_BLOCK)
+        state.evict()
+        before - state.stats.bytes
+    })
+    c.wake()
+    given_up
+}
+
+/// Sets the guest time that the profile records for the reads that follow.
+pub fn ReadCache.set_time(c: ReadCache, now: u64) { c.state.with({ mut state => state.now = now }) }
+
+/// The blocks read so far.
+pub fn ReadCache.profile(c: ReadCache) -> Profile {
+    let entries: Vec<(u64, ProfileEntry)> = c.state.with({ state => state.touched_blocks() })
+    entries.sort_by_key({ entry => entry.0 })
+    Profile.new(Vec.from_fn(entries.len(), { i => entries[i].1 }))
+}
+
+priv fn CacheState.touched_blocks(s: CacheState) -> Vec<(u64, ProfileEntry)> {
+    let out: Vec<(u64, ProfileEntry)> = Vec.with_capacity(s.touched.len())
+    for (block, touch) in s.touched.entries() {
+        out.push((touch.order, ProfileEntry { block, first: touch.first, hits: touch.hits }))
+    }
+    out
+}
+
+// Reads.
+
+/// `Disc.read` through the cache.
+pub fn ReadCache.read(
+    c: ReadCache, mut d: Disc, offset: u64, mut out: [u8],
+) -> () needs { Reading, std.sys.Clock } fails { Error } {
+    c.read_space(mut d, .Main, offset, mut out)?
+}
+
+/// `Disc.read_image` through a cache with `CacheOptions.image`.
+pub fn ReadCache.read_image(
+    c: ReadCache, mut d: Disc, offset: u64, mut out: [u8],
+) -> () needs { Reading, std.sys.Clock } fails { Error } {
+    let space: Space = if d.wii_image.is_some() { .Image } else { .Main }
+    c.read_space(mut d, space, offset, mut out)?
+}
+
+/// `Disc.read_wii_partition` through the cache.
+pub fn ReadCache.read_wii_partition(
+    c: ReadCache, mut d: Disc, partition: u64, offset: u64, mut out: [u8],
+) -> () needs { Reading, std.sys.Clock } fails { Error } {
+    // The only partition of a GameCube disc is 0.
+    let main: u64 = if d.wii_image is .Some(image) { image.game_partition } else { 0 }
+    let space: Space = if partition == main { .Main } else { .Partition(partition) }
+    c.read_space(mut d, space, offset, mut out)?
+}
+
+priv fn Disc.read_space(
+    mut d: Disc, space: Space, offset: u64, mut out: [u8],
+) -> () needs { Reading } fails { Error } {
+    match space {
+        .Main => d.read(offset, mut out)?
+        .Image => d.read_image(offset, mut out)?
+        .Partition(partition) => d.read_wii_partition(partition, offset, mut out)?
+    }
+}
+
+priv fn ReadCache.read_space(
+    c: ReadCache, mut d: Disc, space: Space, offset: u64, mut out: [u8],
+) -> () needs { Reading, std.sys.Clock } fails { Error } {
+    let size = c.limits.space_size(space) ?? 0
+    if out.len == 0 || offset > size || out.len > size - offset { return d.read_space(space, offset, mut out)? }
+    let first = offset / CACHE_BLOCK
+    let last = (offset + out.len - 1) / CACHE_BLOCK
+    c.state.with({ mut state => for index in first..=last { state.touch(Block { space, index }) } })
+    let done: u64 = 0
+    for index in first..=last {
+        let block = Block { space, index }
+        let from = offset + done - index * CACHE_BLOCK
+        let count = std.num.min(c.limits.block_size(block) - from, out.len - done)
+        if !c.copy_block(mut d, block, from, mut out[done..done + count]) {
+            // Read what remains from the disc, for its error.
+            return d.read_space(space, offset + done, mut out[done..])?
+        }
+        done += count
+    }
+    c.queue_after(space, last + 1)
+}
+
+/// Fills `out` from the bytes of the block at `from`. Returns whether the block could be read.
+priv fn ReadCache.copy_block(
+    c: ReadCache, mut d: Disc, block: Block, from: u64, mut out: [u8],
+) -> bool needs { Reading, std.sys.Clock } {
+    let has_waited = false
+    let began: u64 = 0
+    loop {
+        match c.state.with({ mut state => state.find(block, has_waited, from, out.len) }) {
+            .Kept(bytes) => {
+                let _ = std.slice.copy_bytes(mut out, bytes)
+                if has_waited { c.add_stall(began) }
+                return true
+            }
+            .Claimed => break
+            .Awaited => {
+                if !has_waited { began = std.sys.Clock.now() }
+                has_waited = true
+                c.finished.acquire(1)
+            }
+        }
+    }
+    if !has_waited { began = std.sys.Clock.now() }
+    let bytes: Vec<u8> = Vec.zeroed_u8(c.limits.block_size(block))
+    let is_read = try {
+        d.read_space(block.space, block.index * CACHE_BLOCK, mut bytes)?
+        let _ = std.slice.copy_bytes(mut out, bytes.view_range(from, from + out.len))
+        true
+    } catch { Error { .. } => false }
+    if !is_read { bytes = [] }
+    c.finish(block, bytes, false, false)
+    c.add_stall(began)
+    is_read
+}
+
+priv fn ReadCache.add_stall(c: ReadCache, began: u64) needs { std.sys.Clock } {
+    let stall = std.sys.Clock.now().saturating_sub(began)
+    c.state.with({ mut state => state.stats.stall_ns += stall })
+}
+
+/// Ends the claim on a block, which is kept unless it is empty.
+priv fn ReadCache.finish(c: ReadCache, block: Block, move bytes: Vec<u8>, is_ahead: bool, is_warming: bool) {
+    let waiting = c.state.with({ mut state =>
+        let _ = state.in_flight.remove(block)
+        if !bytes.is_empty() {
+            if is_ahead { state.stats.prefetched += 1 }
+            if is_warming { state.stats.warmed += 1 }
+            state.keep(block, bytes)
+        }
+        state.waiting
+    })
+    if waiting > 0 { c.finished.release(waiting) }
+}
+
+/// Queues the blocks from `next` on for `read_ahead`.
+priv fn ReadCache.queue_after(c: ReadCache, space: Space, next: u64) {
+    let blocks = block_count(c.limits.space_size(space) ?? 0)
+    let end = std.num.min(blocks, next + READ_AHEAD / CACHE_BLOCK)
+    let has_work = c.state.with({ mut state => state.queue_blocks(space, next, end) })
+    if has_work { c.wake() }
+}
+
+priv fn ReadCache.wake(c: ReadCache) { if c.work.available_permits() == 0 { c.work.release(1) } }
+
+// The other task.
+
+/// Decodes blocks ahead of the reads until `stop`. `d` is a copy of the disc for this task alone.
+pub fn ReadCache.read_ahead(c: ReadCache, mut d: Disc) needs { Reading } {
+    loop {
+        match c.state.with({ mut state => state.next_job(c.limits) }) {
+            .Stop => return
+            .Wait => c.work.acquire(1)
+            .Decode { block, is_warming } => {
+                let bytes: Vec<u8> = Vec.zeroed_u8(c.limits.block_size(block))
+                try { d.read_space(block.space, block.index * CACHE_BLOCK, mut bytes)? } catch { Error { .. } => bytes = [] }
+                c.finish(block, bytes, true, is_warming)
+            }
+        }
+    }
+}
+
+/// Makes `read_ahead` return. Reads work as before.
+pub fn ReadCache.stop(c: ReadCache) {
+    c.state.with({ mut state => state.is_stopped = true })
+    c.wake()
+}
+
+// The state, which its lock guards.
+
+priv fn CacheState.touch(mut s: CacheState, block: Block) {
+    let touch = s.touched.lookup(block) ?? Touch { first: s.now, order: s.touched.len(), hits: 0 }
+    touch.hits = touch.hits.saturating_add(1)
+    s.touched.insert(block, touch)
+}
+
+priv fn CacheState.find(mut s: CacheState, block: Block, has_waited: bool, from: u64, count: u64) -> Found {
+    if has_waited { s.waiting -= 1 }
+    if s.blocks.index_of_opt(block) is .Some(place) {
+        s.uses += 1
+        let before = s.blocks.values_view()[place].last_use
+        if s.profiled.contains(block) {
+            let _ = s.hot.remove(before)
+            s.hot.insert(s.uses, block)
+        } else {
+            let _ = s.cold.remove(before)
+            s.cold.insert(s.uses, block)
+        }
+        let uses = s.uses
+        s.blocks.with_value_mut(place, { mut kept => kept.last_use = uses })
+        if has_waited { s.stats.waits += 1 } else { s.stats.hits += 1 }
+        return .Kept(s.blocks.values_view()[place].bytes.slice(from, from + count))
+    }
+    if s.in_flight.insert(block) {
+        s.stats.misses += 1
+        return .Claimed
+    }
+    s.waiting += 1
+    .Awaited
+}
+
+priv fn CacheState.keep(mut s: CacheState, block: Block, move bytes: Vec<u8>) {
+    if s.blocks.contains(block) { return }
+    s.uses += 1
+    s.stats.bytes += bytes.len()
+    if s.profiled.contains(block) {
+        s.hot_bytes += bytes.len()
+        s.hot.insert(s.uses, block)
+    } else {
+        s.cold.insert(s.uses, block)
+    }
+    s.blocks.insert(block, Kept { bytes, last_use: s.uses })
+    s.evict()
+}
+
+/// What the blocks of the profile may fill. The rest is for all others.
+priv fn CacheState.warm_limit(s: CacheState) -> u64 {
+    s.budget - std.num.min(std.num.max(s.budget / 8, 2 * READ_AHEAD), s.budget)
+}
+
+priv fn CacheState.evict(mut s: CacheState) {
+    let reserve = s.budget - s.warm_limit()
+    while s.stats.bytes > s.budget && s.blocks.len() > 1 {
+        // Other blocks go first while they hold more than their reserve.
+        let from_cold = s.hot.is_empty() || s.stats.bytes - s.hot_bytes > reserve
+        let is_hot = !from_cold || s.cold.is_empty()
+        let oldest = if is_hot { s.hot.pop_first() } else { s.cold.pop_first() }
+        let .Some((_, name)) = oldest else { return }
+        let .Some(kept) = s.blocks.remove(name) else { return }
+        s.stats.bytes -= kept.bytes.len()
+        if is_hot { s.hot_bytes -= kept.bytes.len() }
+        s.stats.evicted += 1
+    }
+}
+
+/// Returns whether any block was new.
+priv fn CacheState.queue_blocks(mut s: CacheState, space: Space, next: u64, end: u64) -> bool {
+    let has_new = false
+    for index in next..end {
+        let block = Block { space, index }
+        if s.blocks.contains(block) || s.in_flight.contains(block) || !s.queued.insert(block) { continue }
+        s.queue.push(block)
+        has_new = true
+        if s.queue.len() > LONGEST_QUEUE { let _ = s.take_queued() }
+    }
+    has_new
+}
+
+priv fn CacheState.take_queued(mut s: CacheState) -> Block {
+    let block = s.queue[0]
+    s.queue = s.queue.slice(1, s.queue.len())
+    let _ = s.queued.remove(block)
+    block
+}
+
+/// Claims the next block to decode.
+priv fn CacheState.next_job(mut s: CacheState, limits: CacheLimits) -> Job {
+    loop {
+        if s.is_stopped { return .Stop }
+        let is_warming = false
+        let block: Block = if !s.queue.is_empty() {
+            s.take_queued()
+        } else if s.warm_done < s.warm.len() && s.hot_bytes + CACHE_BLOCK <= s.warm_limit() {
+            // Once the profile's share is full, the rest waits for the game or a new limit.
+            is_warming = true
+            s.warm_done += 1
+            s.warm[s.warm_done - 1]
+        } else if s.whole_next is .Some(next) {
+            let following = Block { space: next.space, index: next.index + 1 }
+            s.whole_next = if limits.block_size(following) > 0 { .Some(following) } else { .None }
+            next
+        } else {
+            return .Wait
+        }
+        if s.blocks.contains(block) || !s.in_flight.insert(block) { continue }
+        return .Decode { block, is_warming }
+    }
+}

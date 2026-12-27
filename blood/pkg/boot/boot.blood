@@ -1,0 +1,284 @@
+/// What the system menu leaves in memory and registers for a title (specs 01 section 9 and 03a
+/// section 5).
+namespace boot
+
+@derive(Eq, Show)
+pub struct Refused { pub reason: str }
+
+/// Where the tables of a disc go, at the end of MEM1.
+@derive(Copy)
+priv struct Tables {
+    settings: u32
+    files: u32
+    /// Room for the largest file table of the title's discs.
+    room: u32
+}
+
+priv const MEM1_END: u32 = 0x0180_0000
+/// The disc's settings (BI2) and where they are on it.
+pub const SETTINGS_BYTES: u32 = 0x2000
+pub const SETTINGS_START: u64 = 0x440
+
+/// How the console is set up for a title.
+pub struct Setup {
+    pub hardware: hw.Config = hw.Config {}
+    /// The `--play` options (spec 05 section 9), without the JIT.
+    pub play: bool = false
+    /// Uploads to the DSP are only answered and not run.
+    pub silent_dsp: bool = false
+    pub dsp_roms: hw_dsp.Roms = hw_dsp.Roms {}
+    /// The Wii's region, or that of the title.
+    pub home_region: Option<wii.Region> = .None
+    pub language: Option<u8> = .None
+    pub widescreen: Option<bool> = .None
+    /// The settings say whether the video is progressive, so the console's own switch follows without `play` too.
+    pub sets_progressive: bool = false
+    /// What the host keeps of the Wii's storage area.
+    pub storage: Vec<wii.storage.Change> = []
+    /// The disc's settings, if the host has read them already.
+    pub disc_settings: Option<Vec<u8>> = .None
+}
+
+/// The names of the play options, as saved states list them.
+priv const PLAY_OPTIONS: [str; 6] = ["play-audio", "play-mem", "transform", "loose-copy-loads", "leaf-depth", "quiet-nan-widen"]
+
+/// The size of the disc in the drive. A channel has none.
+pub fn disc_size(d: disc.Disc) -> Option<u64> { if d.channel.is_some() { .None } else { .Some(d.logical_size()) } }
+
+/// Gets a new machine ready to run `d`, whose hardware was made with `setup.hardware` and `disc_size`.
+/// The compiled code is installed after this.
+pub fn boot<S: render.Sink>(mut m: machine.Machine<S>, mut record: machine.Record, mut d: disc.Disc, setup: Setup)
+    needs { disc.Reading } fails { Refused, disc.Error }
+{
+    let is_wii = d.metadata.identity.console == .Wii
+    if is_wii != (m.config.profile == .Wii) { fail Refused { reason: "disc console does not match the runtime processor profile" } }
+    // The program is built with fast floats, as Play v2 libraries need.
+    m.fast_float = true
+    if setup.play {
+        m.fast_options = true
+        m.set_library_shortcuts(mut record, true)
+        m.play_run = .Some(machine.PlayRun { play: true, options: [name.clone() for name in PLAY_OPTIONS] })
+    }
+    load_title(mut m, mut record.cpu, mut d, setup)?
+    if !m.devices.sound.configure(setup.silent_dsp, setup.dsp_roms, mut m.devices.cx) {
+        fail Refused { reason: "DSP images must contain 4096 IROM words and 2048 coefficient words" }
+    }
+    if setup.play { m.devices.sound.request_play_audio() }
+    m.devices_changed()
+    if is_wii {
+        let info = disc_information(d, d.ios_number ?? setup.hardware.ios_number)
+        info.changed = menu_changes(mut d)
+        start_services(mut m, d, info, setup)?
+    }
+}
+
+/// Gives the Wii's system software the title, its storage area and the console's settings.
+priv fn start_services<S: render.Sink>(mut m: machine.Machine<S>, d: disc.Disc, move info: wii.services.DiscInfo, setup: Setup) -> () fails { Refused } {
+    // The Wii Menu's version names its region.
+    let own_region: Option<wii.Region> = if d.is_menu() && d.channel is .Some(wad) { wii.Region.of_menu(wad.version()) } else { .None }
+    let place = own_region ?? setup.home_region ?? wii.Region.from_game_code(d.boot[0..4])
+    let (console, choices) = place.settings(setup.language)
+    choices.progressive = setup.hardware.progressive
+    if setup.widescreen is .Some(wide) { choices.widescreen = wide }
+    let files = try { wii.services.BootFiles.new(info.title(), console, choices)? } catch { e => fail Refused { reason: e.message() } }
+    let sections: Vec<extension.Section> = []
+    for section in d.metadata.dol.sections {
+        let start = section.file_offset.to_u64()
+        sections.push(extension.Section { start, data: d.metadata.dol_bytes[start..start + section.size.to_u64()] })
+    }
+    let program = hw.Executable { title: info.title(), sections, hash: extension.KEY_BLOCK_SHA256 }
+    let _ = m.devices.initialize_services(info)
+    m.devices.services.picture_defaults.widescreen = choices.widescreen
+    try { m.devices.boot_storage(setup.storage.clone(), files, .Some(program))? } catch { e => fail Refused { reason: e.message() } }
+    if setup.play || setup.sets_progressive { m.scan_setting = m.devices.boot_progressive(setup.hardware.progressive) }
+    if d.channel is .Some(wad) {
+        // What the console already has for all titles is not installed again.
+        let contents = [
+            wii.services.Content { id: content.id, bytes: content.bytes, shared: if content.shared { .Some(content.sha1) } else { .None } }
+            for content in wad.contents
+        ]
+        try { m.devices.install_channel(wad.title, wad.metadata, wad.ticket, contents)? } catch { e => fail Refused { reason: e.message() } }
+    }
+}
+
+/// The number of the title on a disc or in a package.
+pub fn title_of(d: disc.Disc) -> u64 { disc_information(d, d.ios_number ?? 58).title() }
+
+/// Puts the disc at `path` in the drive while the Wii Menu runs. One that cannot be read leaves it empty, and gives
+/// the reason.
+pub fn insert_disc(mut menu: disc.Disc, path: str) -> Option<str> needs { disc.Reading } {
+    if !menu.is_menu() || path.is_empty() { return .None }
+    try {
+        menu.insert(disc.Disc.open(path)?)
+        .None
+    } catch { disc.Error { message, .. } => .Some("disc in the drive: $path: $message") }
+}
+
+/// What the Wii Menu sees changed on the disc in its drive.
+priv fn menu_changes(mut menu: disc.Disc) -> Vec<wii.services.Changed> needs { disc.Reading } {
+    if menu.inserted.is_empty() || menu.inserted[0].metadata.identity.console != .Wii { return [] }
+    let raw: Vec<u8> = Vec.zeroed_u8(0x10000)
+    menu.read_wii_unencrypted(0x40000, mut raw)
+    wii.services.disc_for_menu(raw, menu.inserted[0].boot[..4])
+}
+
+/// The disc in the Wii Menu's drive, as the drive shows it.
+priv fn drive_information(d: disc.Disc) -> wii.services.DiscInfo {
+    let info = if d.metadata.identity.console == .Wii { disc_information(d, d.ios_number ?? 58) } else {
+        let identifier: [u8; 32] = [0; 32]
+        for i in 0..32u64 { identifier[i] = d.boot[i] }
+        wii.services.DiscInfo { identifier, raw_size: d.logical_size() }
+    }
+    info.inserted_ms = 1000
+    info
+}
+
+priv fn disc_information(d: disc.Disc, ios: u16) -> wii.services.DiscInfo {
+    if d.channel is .Some(wad) {
+        let info = if d.inserted.is_empty() { wii.services.DiscInfo {} } else { drive_information(d.inserted[0]) }
+        info.installed_title = .Some(wad.title)
+        return info
+    }
+    if d.wii_image is .Some(image) {
+        return wii.services.DiscInfo {
+            identifier: image.identifier
+            raw_size: image.raw_size
+            game_partition: image.game_partition
+            partitions: [wii.services.Partition { offset: p.offset, size: p.size, data_offset: p.data_offset, metadata: p.metadata.clone() } for p in image.partitions]
+            ticket: if image.ticket.is_empty() { .None } else { .Some(wii.services.Ticket { version: image.ticket_version, bytes: image.ticket.clone() }) }
+        }
+    }
+    let identifier: [u8; 32] = [0; 32]
+    for i in 0..32u64 { identifier[i] = d.boot[i] }
+    wii.services.DiscInfo.extracted(identifier, d.logical_size(), ios)
+}
+
+priv fn low_end(console: disc.Console) -> u32 { if console == .Wii { 0x318c } else { 0x100 } }
+
+priv fn place_tables(d: disc.Disc) -> Tables fails { Refused } {
+    let console = d.metadata.identity.console
+    let declared = console.offset(std.bytes.load_u32_be(d.boot, 0x42c))
+    let room = std.num.max(declared, d.metadata.fst.len())
+    if room > MEM1_END.to_u64() { fail Refused { reason: "FST exceeds main memory" } }
+    let files = (MEM1_END - room.to_u32()) & ~31
+    if files < SETTINGS_BYTES + low_end(console) { fail Refused { reason: "BI2 and FST exceed available main memory" } }
+    Tables { settings: files - SETTINGS_BYTES, files, room: room.to_u32() }
+}
+
+/// The highest place for the first frame, and its caller's linkage area, that the executable leaves
+/// free.
+priv fn stack(d: disc.Disc, upper: u32) -> u32 fails { Refused } {
+    let console = d.metadata.identity.console
+    let dol = d.metadata.dol
+    let used: Vec<(u32, u32)> = []
+    for section in dol.sections {
+        if section.address is .Some(address) {
+            if disc.main_address(console, address, section.size) is .Some(start) { used.push((start, start + section.size)) }
+        }
+    }
+    if dol.bss_size != 0 {
+        if disc.main_address(console, dol.bss_address, dol.bss_size) is .Some(start) { used.push((start, start + dol.bss_size)) }
+    }
+    used.sort_unstable()
+    let below = upper.saturating_sub(16) & ~15
+    let top = std.num.min(0x016f_fff0u32, below)
+    let i = used.len()
+    while i > 0 {
+        i -= 1
+        let (start, end) = used[i]
+        if top.saturating_sub(16) < end && start < top + 16 { top = start.saturating_sub(16) & ~15 }
+    }
+    if top < low_end(console) + 16 { fail Refused { reason: "no space for the direct-boot stack" } }
+    0x8000_0000 | top
+}
+
+/// Puts the title of `d` in memory, and the registers at its entry. The machine is new.
+priv fn load_title<S: render.Sink>(
+    mut m: machine.Machine<S>, mut cpu: ppc.Cpu, mut d: disc.Disc, setup: Setup
+) needs { disc.Reading } fails { Refused, disc.Error } {
+    let settings = setup.hardware
+    let console = d.metadata.identity.console
+    let wii = console == .Wii
+    let channel = d.channel.is_some()
+    let tables: Option<Tables> = if channel { .None } else { .Some(place_tables(d)?) }
+    for section in d.metadata.dol.sections {
+        let address = section.address ?? 0
+        let .Some(physical) = disc.main_address(console, address, section.size) else { fail Refused { reason: "DOL outside main memory" } }
+        if tables is .Some(t) {
+            if physical < MEM1_END && physical + section.size > t.settings {
+                fail Refused { reason: "DOL section at ${machine.hex(address)} overlaps direct-boot BI2 or FST" }
+            }
+        }
+        put(mut m, cpu, physical, section.bytes(d.metadata.dol_bytes)?)?
+    }
+    let (high, files, room, information): (u32, u32, u32, u32) = (0x8180_0000, 0, 0, 0)
+    if tables is .Some(t) {
+        if setup.disc_settings is .Some(known) { put(mut m, cpu, t.settings, known)? } else {
+            let bytes: Vec<u8> = std.Vec.filled(SETTINGS_BYTES.to_u64(), 0u8)
+            d.read(SETTINGS_START, mut bytes)?
+            put(mut m, cpu, t.settings, bytes)?
+        }
+        put(mut m, cpu, t.files, d.metadata.fst)?
+        put(mut m, cpu, 0, d.boot[0..0x20])?
+        high = 0x8000_0000 | t.settings
+        files = 0x8000_0000 | t.files
+        room = t.room
+        information = high
+    } else if !d.is_menu() { put(mut m, cpu, 0, d.boot[0..6])? }
+    let video = if !wii && settings.video_mode == 2 { 4u32 } else { (settings.video_mode & 1).to_u32() }
+    let words: [(u32, u32); 13] = [
+        (0x20, 0x0d15_ea5e), (0x24, 1), (0x28, MEM1_END), (0x2c, if wii { 0x23 } else { 1 }), (0x30, 0), (0x34, high)
+        (0x38, files), (0x3c, room), (0xcc, video), (0xf0, MEM1_END), (0xf4, information), (0xf8, m.config.bus_hz)
+        (0xfc, m.config.core_hz)
+    ]
+    for (address, value) in words { put_word(mut m, cpu, address, value)? }
+    if wii { put_wii(mut m, cpu, d, settings, high, channel)? }
+    cpu.spr[22] = 0
+    if d.is_menu() { return m.start_untranslated(mut cpu, d.metadata.dol.entry & 0x3fff_ffff) }
+    machine.map_boot_memory(mut cpu, m.config.profile)
+    cpu.gpr[1] = stack(d, high & 0x3fff_ffff)?
+    cpu.pc = d.metadata.dol.entry
+    cpu.msr = ppc.MSR_FP | ppc.MSR_IR | ppc.MSR_DR | ppc.MSR_RI
+}
+
+/// The Wii's globals (spec 03a section 5). IPC uses the last 128 KiB below the system software.
+priv fn put_wii<S: render.Sink>(
+    mut m: machine.Machine<S>, cpu: ppc.Cpu, d: disc.Disc, settings: hw.Config, high: u32, channel: bool
+) fails { Refused } {
+    let number = d.ios_number ?? settings.ios_number
+    // The menu checks for the revision that its own system software has (spec 03h section 3.4).
+    let revision: u32 = if d.is_menu() && number == 70 { 0x1a1f } else { settings.ios_revision.to_u32() }
+    let ios = (number.to_u32() << 16) | revision
+    let end: u32 = if number == 55 { 0x9360_0000 } else { 0x9340_0000 }
+    let ipc = end - 0x2_0000
+    let words: [(u32, u32); 17] = [
+        (0x3100, MEM1_END), (0x3104, MEM1_END), (0x3108, 0x8180_0000), (0x310c, 0), (0x3110, high), (0x3118, 0x0400_0000)
+        (0x311c, 0x0400_0000), (0x3120, end), (0x3124, 0x9000_0800), (0x3128, ipc), (0x3130, ipc), (0x3134, end), (0x3138, 0x11)
+        (0x3140, ios), (0x3144, 0x0006_2507), (0x3158, 0xff16), (0x3188, ios)
+    ]
+    for (address, value) in words { put_word(mut m, cpu, address, value)? }
+    put(mut m, cpu, 0x315c, [0x80u8])?
+    if !d.is_menu() {
+        put(mut m, cpu, 0x3180, d.boot[0..4])?
+        put(mut m, cpu, 0x3184, [if channel { 0x81u8 } else { 0x80u8 }])?
+    }
+    // A disc with two layers is marked, as games look there before their drive check.
+    if !channel && d.image_size() > 0x1_1824_0000 { put(mut m, cpu, 0x319c, [0x81u8])? }
+}
+
+/// Clears what a Wii title reads of the one that started it: no title passes arguments this way (spec 07 section 2).
+pub fn note_launch<S: render.Sink>(mut m: machine.Machine<S>, cpu: ppc.Cpu) {
+    if m.config.profile != .Wii { return }
+    let _ = m.write_physical(cpu, 0x3186, [0u8])
+    let _ = m.write_physical(cpu, 0x318c, [0u8; 8])
+}
+
+priv fn put_word<S: render.Sink>(mut m: machine.Machine<S>, cpu: ppc.Cpu, address: u32, value: u32) fails { Refused } {
+    let bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut bytes, 0, value)
+    put(mut m, cpu, address, bytes)?
+}
+
+priv fn put<S: render.Sink>(mut m: machine.Machine<S>, cpu: ppc.Cpu, address: u32, bytes: [u8]) fails { Refused } {
+    if !m.write_physical(cpu, address, bytes) { fail Refused { reason: "no memory at ${machine.hex(address)}" } }
+}

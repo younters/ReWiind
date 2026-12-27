@@ -1,0 +1,689 @@
+/// The services of direct Play v2 functions (spec 05 section 10.3).
+///
+/// Such a function counts its cycles down in a register. When the count runs out, or it meets
+/// something it can't do, it either gets a new slice here or returns through all its callers to
+/// dispatch, after leaving a note of what to do then.
+namespace machine
+
+/// What a service returns when the function must unwind.
+pub const UNWIND: i32 = -0x8000_0000
+/// In the flags of `Machine.service_block`: a transfer to another function, not a block.
+pub const SERVICE_EDGE: u32 = 2
+/// Slices are at most a ten-thousandth of a second.
+priv const SLICES_PER_SECOND: u64 = 10_000
+
+/// Why an `rfi` or `isync` went back to dispatch.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum RfiUnwind {
+    /// The deadline or a stop came before it ran, or right after.
+    Stopped
+    /// It raised an exception, or an interrupt came after it.
+    Exception
+    /// It changed another bit of the MSR than EE and RI.
+    Msr
+    /// Something is due.
+    Service
+    /// The functions were entered from an older kind of region.
+    Nested
+    /// The target has no direct function, or entries must be checked.
+    Target
+    /// No slice was left for the target.
+    Slice
+}
+
+/// What a direct function left to do, in `play.pending_abort_kind`.
+priv const NOTHING_LEFT: u32 = 0
+/// Run the rest of a block whose guard failed.
+priv const ABORT: u32 = 1
+/// Finish a device access, and run the rest of its block.
+priv const DEVICE: u32 = 2
+/// Run one instruction on the interpreter.
+priv const INSTRUCTION: u32 = 3
+/// Run a block that did not fit the slice.
+priv const BUDGET: u32 = 4
+/// Go on with the dispatch id in `pending_abort_info`.
+priv const DISPATCH: u32 = 5
+
+// Time.
+
+@inline
+fn Play.time_at(play: Play, countdown: i32) -> u64 { play.slice_end.wrapping_sub(countdown.to_i64().to_u64()) }
+
+/// The instructions since the last service, once `cycles` more are accounted. A call of the host,
+/// a failed guard or a new slice is no service of the guest.
+@inline
+@overflow(wrap)
+fn Play.interval_after(play: Play, countdown: i32, cycles: u64, cost: u64, interval: u16) -> u16 {
+    let elapsed = if play.reset_cd < 0 { interval.to_u64() + cycles / cost } else {
+        ((play.reset_cd.to_i64() - countdown.to_i64()) & 0xffff_ffff).to_u64() / cost
+    }
+    (elapsed & (SERVICE_INTERVAL - 1).to_u64()).to_u16()
+}
+
+/// Accounts the cycles that a function used up to `countdown`.
+@inline
+pub fn Record.leave_slice(mut record: Record, countdown: i32) {
+    let cycles = record.play.time_at(countdown).saturating_sub(record.time)
+    if cycles != 0 {
+        let cost = most(record.own.clock.cycles_per_instruction.to_u64(), 1)
+        record.time = record.time.wrapping_add(cycles)
+        record.pending_cycles = record.pending_cycles.wrapping_add(cycles)
+        record.translated = record.translated.wrapping_add(cycles / cost)
+        record.interval = record.play.interval_after(countdown, cycles, cost, record.interval)
+    }
+    record.play.slice_end = record.time
+}
+
+/// The same for a caller that holds the machine.
+pub fn Machine.leave_slice<S: render.Sink>(mut machine: Machine<S>, mut play: Play, countdown: i32) {
+    let cycles = play.time_at(countdown).saturating_sub(machine.flow.time)
+    if cycles != 0 {
+        let cost = most(machine.cost(), 1)
+        machine.flow.time = machine.flow.time.wrapping_add(cycles)
+        machine.flow.pending_cycles = machine.flow.pending_cycles.wrapping_add(cycles)
+        machine.flow.translated = machine.flow.translated.wrapping_add(cycles / cost)
+        machine.flow.interval = play.interval_after(countdown, cycles, cost, machine.flow.interval)
+    }
+    play.slice_end = machine.flow.time
+}
+
+/// The time base at `offset` cycles into the block that started with `countdown`.
+@inline
+pub fn Record.play_time_base(record: Record, countdown: i32, offset: u32) -> u64 {
+    let now = record.play.time_at(countdown).wrapping_add(offset.to_u64())
+    record.own.clock.time_base_after(record.pending_cycles.saturating_add(now.saturating_sub(record.time)))
+}
+
+/// Notes what stopped a function, for `Machine.after_unwind`. Every caller must first put its
+/// registers back into the record.
+///
+/// `info` has the length of the block in the high half and the instructions that ran in the low
+/// one, or it is the word of a single instruction.
+@overflow(wrap)
+pub fn Record.note_abort(mut record: Record, countdown: i32, block: u32, info: u32, kind: u32) {
+    // The countdown is that of the start of the block. An access that is done is accounted when it
+    // is finished.
+    let before: u32 = match kind {
+        0 => info & 0xffff
+        1 => (info & 0xffff).saturating_sub(1)
+        _ => 0
+    }
+    record.leave_slice(countdown.wrapping_sub((before * record.own.clock.cycles_per_instruction & 0x7fff_ffff).to_i32()))
+    record.play.pending_abort_kind = kind + 1
+    record.play.pending_abort_pc = block.wrapping_add(before * 4)
+    record.play.pending_abort_info = if kind <= 1 { info - (before << 16) - before } else { info }
+}
+
+// Slices.
+
+@inline
+fn Machine.slice_limit<S: render.Sink>(machine: Machine<S>, deadline: u64) -> u64 {
+    least(least(machine.flow.fast_limit, machine.flow.back_limit), deadline)
+}
+
+@inline
+fn Machine.longest_slice<S: render.Sink>(machine: Machine<S>) -> u64 { machine.config.core_hz.to_u64() / SLICES_PER_SECOND }
+
+/// Starts a slice up to the next event. Returns its countdown, or 0 when dispatch must go on
+/// instruction by instruction.
+pub fn Machine.enter_slice<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, deadline: u64) -> i32 {
+    if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+    let limit = machine.slice_limit(deadline)
+    if machine.flow.time >= limit || machine.held_up() { return 0 }
+    machine.start_slice(cpu, mut play, limit)
+}
+
+/// The instruction that reaches the limit is left to dispatch, or an interrupt could come one
+/// instruction late.
+fn Machine.start_slice<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, mut play: Play, limit: u64) -> i32 {
+    let budget = least(limit.saturating_sub(machine.flow.time.saturating_add(1)), machine.longest_slice())
+    play.slice_end = machine.flow.time + budget
+    play.reset_cd = -1
+    machine.arm_enable(cpu, mut play)
+    let clock = machine.flow.clock
+    play.tb_ticks = clock.time_base
+    play.tb_quot = if clock.is_standard() { clock.fraction / clock.bus_hz.to_u64() + 1 } else { 0 }
+    budget.to_i32()
+}
+
+/// Lets a `mtmsr` change EE in place, as far as nothing waits for that.
+fn Machine.arm_enable<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, mut play: Play) {
+    machine.cancel_shortcuts(mut play)
+    let quiet = !machine.resets && machine.events.is_empty()
+    play.mtmsr_quiet = if quiet { 1 } else { 0 }
+    play.mtmsr_due = if quiet { machine.enabled_until(cpu) } else { 0 }
+    machine.flow.due_moved = true
+}
+
+/// `enter_slice` from the record alone, for the usual case: nothing is due or waits, and nothing changed
+/// that decides when an interrupt can come. None if the machine must look. A machine that must return to
+/// the host has a `fast_limit` of 0.
+@inline
+@overflow(wrap)
+pub fn Record.next_slice(mut record: Record, deadline: u64) -> Option<i32> {
+    let limit = least(least(record.fast_limit, record.back_limit), deadline)
+    if record.own.limits_dirty != 0 || record.time >= limit { return .None }
+    // `Machine.arm_enable`: 0 where EE cannot be set in place. Then only the machine knows whether clearing it is quiet.
+    let enabled = if record.own.enabled_until > record.time { record.own.enabled_until } else { 0 }
+    if enabled == 0 && record.play.mtmsr_quiet == 0 { return .None }
+    let clock = record.own.clock
+    let budget = least(limit - record.time - 1, clock.core_hz.to_u64() / SLICES_PER_SECOND)
+    record.play.slice_end = record.time + budget
+    record.play.reset_cd = -1
+    record.play.mtmsr_quiet = 1
+    record.play.mtmsr_due = enabled
+    record.play.tb_ticks = clock.time_base
+    record.play.tb_quot = clock.fraction / most(clock.bus_hz.to_u64(), 1) + 1
+    .Some((budget & 0x7fff_ffff).to_i32())
+}
+
+test "the record starts a slice only while nothing is due and nothing changed" {
+    let record = Record.new(Clock.new(486_000_000, 162_000_000, 1))
+    record.time = 1000
+    record.fast_limit = 1300
+    record.back_limit = 1200
+    record.own.enabled_until = 5000
+    assert record.next_slice(9000).is_none()
+    record.own.limits_dirty = 0
+    assert record.next_slice(9000) == .Some(199)
+    assert record.play.slice_end == 1199 && record.play.reset_cd == -1 && record.play.mtmsr_due == 5000
+    assert record.next_slice(1100) == .Some(99)
+    record.back_limit = 1_000_000
+    record.fast_limit = 1_000_000
+    assert record.next_slice(1_000_000) == .Some(48_600)
+    record.own.enabled_until = 0
+    assert record.next_slice(1_000_000) == .Some(48_600) && record.play.mtmsr_due == 0
+    record.play.mtmsr_quiet = 0
+    assert record.next_slice(1_000_000).is_none()
+    record.own.enabled_until = 5000
+    record.fast_limit = 0
+    assert record.next_slice(9000).is_none()
+}
+
+/// `Machine.service_block` from the record alone, unless a limit must be computed again or the conditions of `next_slice`
+/// do not hold. None leaves the record as it was.
+@inline
+pub fn Record.renew_block(mut record: Record, countdown: i32, deadline: u64, pc: u32, cycles: u32, flags: u32) -> Option<i32> {
+    if record.own.limits_dirty != 0 { return .None }
+    let time = most(record.play.time_at(countdown), record.time)
+    let block = cycles.to_u64()
+    let counter: u64 = if flags & SERVICE_EDGE != 0 { 2 } else { 0 }
+    let stays = record.entry_check_needed == 0 && record.play.stale == 0
+        && block < record.own.clock.core_hz.to_u64() / SLICES_PER_SECOND
+        && time.saturating_add(block) < least(least(record.fast_limit, record.back_limit), deadline)
+    if stays && record.own.enabled_until <= time { return .None }
+    record.leave_slice(countdown)
+    record.cpu.pc = pc
+    if !stays {
+        if counter == 0 {
+            record.play.pending_abort_kind = BUDGET
+            record.play.pending_abort_pc = pc
+            record.play.pending_abort_info = flags & 0xffff_0000
+        }
+        record.own.block_services[counter + 1] = record.own.block_services[counter + 1].wrapping_add(1)
+        return .Some(UNWIND)
+    }
+    if record.pending_cycles != 0 {
+        record.own.clock.advance(mut record.cpu, record.pending_cycles)
+        record.pending_cycles = 0
+    }
+    record.own.block_services[counter] = record.own.block_services[counter].wrapping_add(1)
+    record.next_slice(deadline)
+}
+
+test "the record renews a block as the clock and the limits say" {
+    let record = Record.new(Clock.new(486_000_000, 162_000_000, 1))
+    record.cpu.spr[22] = 1000
+    record.time = 1000
+    record.play.slice_end = 1240
+    record.play.reset_cd = -1
+    record.own.limits_dirty = 0
+    record.entry_check_needed = 0
+    record.fast_limit = 2000
+    record.back_limit = 5000
+    record.own.enabled_until = 1000 + 1001 * 12
+    let other = record.clone()
+    assert other.renew_block(0, 9000, 0x80004000, 760, 0x30000) == .Some(UNWIND)
+    assert other.time == 1240 && other.play.slice_end == 1240 && other.cpu.pc == 0x80004000
+    assert other.pending_cycles == 240 && other.own.block_services[1] == 1
+    assert other.play.pending_abort_kind == BUDGET && other.play.pending_abort_info == 0x30000
+    assert record.renew_block(0, 9000, 0x80004000, 759, SERVICE_EDGE) == .Some(759)
+    assert record.time == 1240 && record.play.slice_end == 1999 && record.cpu.pc == 0x80004000
+    assert record.pending_cycles == 0 && record.own.clock.time_base == 20 && record.cpu.spr[22] == 980
+    assert record.time + record.own.clock.cycles_to_decrementer(record.cpu.spr[22]) == record.own.enabled_until
+    assert record.own.block_services[0] == 0 && record.own.block_services[2] == 1
+    record.play.stale = 1
+    assert record.renew_block(759, 9000, 0x80004000, 4, SERVICE_EDGE) == .Some(UNWIND)
+    assert record.play.pending_abort_kind == 0 && record.own.block_services[3] == 1
+    record.play.stale = 0
+    record.own.enabled_until = 0
+    assert record.renew_block(759, 9000, 0x80004000, 4, 0).is_none()
+    record.own.limits_dirty = 1
+    assert record.renew_block(0, 9000, 0x80008000, 4000, 0).is_none() && record.cpu.pc == 0x80004000 && record.time == 1240
+}
+
+/// Whether direct functions can go on without going through dispatch.
+@inline
+fn Machine.may_stay<S: render.Sink>(machine: Machine<S>) -> bool { !machine.held_up() && !machine.flow.entry_check_needed }
+
+/// Renews an exhausted countdown before a block of `cycles` or, with `SERVICE_EDGE`, a transfer to
+/// `pc`. Returns `UNWIND` when dispatch must go on there.
+pub fn Machine.service_block<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, deadline: u64, pc: u32, cycles: u32, flags: u32
+) -> i32 {
+    let edge = flags & SERVICE_EDGE != 0
+    let counter: u64 = if edge { 2 } else { 0 }
+    machine.leave_slice(mut play, countdown)
+    cpu.pc = pc
+    if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+    machine.cancel_shortcuts(mut play)
+    let limit = machine.slice_limit(deadline)
+    let block = cycles.to_u64()
+    if block < machine.longest_slice() && machine.may_stay() && play.stale == 0
+        && machine.flow.time.saturating_add(block) < limit {
+        machine.sync_clock(mut cpu)
+        machine.counts.block_services[counter] += 1
+        return machine.start_slice(cpu, mut play, limit)
+    }
+    if !edge {
+        play.pending_abort_kind = BUDGET
+        play.pending_abort_pc = pc
+        play.pending_abort_info = flags & 0xffff_0000
+    }
+    machine.counts.block_services[counter + 1] += 1
+    UNWIND
+}
+
+/// Services the branch back of a loop whose countdown ran out. Returns a new one, or -1 to unwind.
+pub fn Machine.service_slice<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, deadline: u64, branch: u32, target: u32
+) -> i32 needs { hw.Host } {
+    machine.leave_slice(mut play, countdown)
+    if !machine.service_loop(mut cpu, deadline, 0, branch, target) { return -1 }
+    let limit = machine.slice_limit(deadline)
+    if machine.flow.time >= limit { return -1 }
+    machine.start_slice(cpu, mut play, limit)
+}
+
+// Back in dispatch.
+
+/// Does what the functions that unwound left to do. Returns the next dispatch id, or 0.
+pub fn Machine.after_unwind<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, deadline: u64, depth: u32) -> u32 needs { hw.Host } {
+    let kind = play.pending_abort_kind
+    play.pending_abort_kind = NOTHING_LEFT
+    let pc = play.pending_abort_pc
+    let info = play.pending_abort_info
+    let interval = machine.flow.interval
+    if kind == ABORT {
+        machine.origin = .BlockAbort
+        machine.abort_unwatched(mut cpu, deadline, interval, pc, info, depth)
+    } else if kind == BUDGET {
+        if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+        let block = (info >> 16).to_u64() * machine.cost()
+        if block < machine.longest_slice() && machine.may_stay()
+            && machine.flow.time.saturating_add(block) < machine.slice_limit(deadline) {
+            machine.sync_clock(mut cpu)
+            cpu.pc = pc
+        } else {
+            machine.origin = .Budget
+            machine.abort_unwatched(mut cpu, deadline, interval, pc, info, depth)
+        }
+    } else if kind == DEVICE {
+        let done = info & 0xffff
+        let before = done.saturating_sub(1)
+        machine.finish_access_block(mut cpu, deadline, before, interval, pc.wrapping_add(before * 4), (info >> 16).saturating_sub(done))
+    } else if kind == INSTRUCTION {
+        cpu.pc = pc
+        machine.slow_instruction(mut cpu, deadline, info)
+    } else if kind == DISPATCH {
+        if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+        return info
+    }
+    if depth != 0 { return 0 }
+    if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+    // A back limit that is due only ends compiled execution. When the interrupt comes is for the
+    // interpreter's rules to say.
+    if !machine.may_run(cpu, deadline) || machine.blocks_wait_at(cpu.pc) { return 0 }
+    machine.flow.slice_follows = true
+    machine.dispatch_id(cpu, cpu.pc)
+}
+
+fn Machine.abort_unwatched<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, interval: u16, block: u32, length_done: u32, depth: u32
+) needs { hw.Host } {
+    let observed = Observed.none()
+    machine.complete_aborted_block(mut cpu, deadline, 0, interval, block, length_done, depth == 0, mut observed)
+    // after_unwind chooses where to go. Keep the slice hint when JIT blocks take over there.
+    if depth == 0 && machine.flow.fast_limit != 0 && machine.blocks_wait_at(cpu.pc) && machine.may_run(cpu, deadline) {
+        machine.flow.slice_follows = true
+    }
+}
+
+/// `after_unwind`, and the slice for the next direct function. The low half is the dispatch id. The
+/// high half is one more than the countdown, or 0 when the driver must return the id.
+pub fn Machine.redispatch<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, deadline: u64, depth: u32) -> u64 needs { hw.Host } {
+    let next = machine.after_unwind(mut cpu, mut play, deadline, depth)
+    if next == 0 && depth == 0 && machine.looks_at_registers { next = machine.pass_instructions(mut cpu, deadline) }
+    if depth != 0 || next >> machine.code.region_bits == 0 || machine.flow.entry_check_needed { return next.to_u64() }
+    let countdown = machine.enter_slice(mut cpu, mut play, deadline)
+    ((most(countdown, 0).to_u64() + 1) << 32) | next.to_u64()
+}
+
+/// Runs instructions without a region up to the next region, as `go_on_to_regions` would after this function returned.
+/// Gives the region's dispatch id, or 0 where the dispatcher must look: at code that is not bound, where a block may
+/// run, and at the end of the run.
+@inline(never)
+priv fn Machine.pass_instructions<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> u32 needs { hw.Host } {
+    loop {
+        if !machine.may_run(cpu, deadline) || machine.blocks_wait_at(cpu.pc) || machine.flow.entry_check_needed { return 0 }
+        let id = machine.place_id(cpu, cpu.pc)
+        if id > BOUNDARY {
+            machine.flow.slice_follows = true
+            return id
+        }
+        if id != RELOCATED && !(id == BOUNDARY && machine.blocks_pass_over(cpu.pc)) { return 0 }
+        if machine.pass_registers(mut cpu, id == RELOCATED) { continue }
+        let _ = machine.boundary_step(mut cpu, deadline, id == RELOCATED)
+        if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+    }
+}
+
+/// `boundary_step` for an instruction that only changes registers of the program, if nothing is due after it: then the
+/// limits stay as they are, and the clock may follow later. False, with everything as it was, for all others.
+@inline
+priv fn Machine.pass_registers<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, unopened: bool) -> bool {
+    let cost = machine.cost()
+    let pc = cpu.pc
+    if machine.flow.interval + 1 >= SERVICE_INTERVAL || machine.flow.time.saturating_add(cost) >= machine.device_due() || machine.report.sampling
+        || !machine.data.valid || !machine.instructions.valid || machine.flow.limits_dirty || machine.handler.is_some()
+        || machine.flow.back_limit != machine.flow.renewed_back || cpu.msr & ppc.MSR_EE != machine.flow.renewed_enable { return false }
+    let .Some(physical) = machine.instructions.address(cpu, pc) else { return false }
+    let .Some(at) = machine.lines.decoded(physical) else { return false }
+    let op = machine.lines.ops[at]
+    match op {
+        .Assign(_) | .Compare { .. } | .Rotate { .. } => {}
+        // One that goes back is a point of service.
+        .Branch(branch) => { if (branch.direct(pc) ?? 0) <= pc { return false } }
+        _ => { return false }
+    }
+    if machine.evaluate_once(mut cpu, op).is_some() { return false }
+    if unopened { machine.count_unopened(machine.lines.words[at]) }
+    if machine.blocks.on { if unopened { machine.blocks.jit[0].count_interpreted(op) } else { machine.blocks.jit[0].note_interpreted(op) } }
+    machine.flow.translated += 1
+    machine.flow.time += cost
+    machine.flow.pending_cycles += cost
+    machine.flow.interval += 1
+    true
+}
+
+/// An instruction of a region without an entry, which only the interpreter runs.
+@repr(C)
+@derive(Copy)
+pub struct KnownPass {
+    pc: u32
+    word: u32
+    /// It holds while `Private.lines` is this and the entry of `pc` is `RELOCATED`.
+    lines: u32
+}
+
+const NO_PASS: KnownPass = KnownPass { pc: 1, word: 0, lines: 0 }
+
+@inline
+fn pass_slot(pc: u32) -> u64 { (pc.wrapping_mul(0x9e37_79b1) >> 22).to_u64() }
+
+/// Lets the record run the instruction at `pc`, which the machine just passed over, if `Record.pass` knows its kind.
+@inline(never)
+fn Machine.share_pass<S: render.Sink>(machine: Machine<S>, mut record: Record, pc: u32) {
+    if machine.report.sampling || machine.coverage.on || machine.stop_pc.is_some() { return }
+    let entry = machine.memo.slots[memo_slot(pc)]
+    if entry.key != entry_key(pc, machine.memo.tag) || entry.id != RELOCATED { return }
+    let .Some(physical) = machine.instructions.address(record.cpu, pc) else { return }
+    let .Some(at) = machine.lines.decoded(physical) else { return }
+    let word = machine.lines.words[at]
+    match word >> 26 {
+        14 | 15 | 32 | 34 | 40 | 42 | 48 | 50 => {}
+        _ => { return }
+    }
+    machine.share_entry(mut record, pc)
+    record.own.passes[pass_slot(pc)] = KnownPass { pc, word, lines: machine.lines.generation }
+}
+
+/// `Machine.boundary_step` for an addition or a load from plain memory at `pc`, a `RELOCATED` place, if nothing is due after
+/// it. Then the limits stay as they are, and the clock may follow later. False, with everything as it was, for all others.
+@inline
+@overflow(wrap)
+fn Record.pass(mut record: Record, pc: u32, limit: u64) -> bool needs { std.Unsafe } {
+    let known = record.own.passes[pass_slot(pc)]
+    if known.pc != pc || known.lines != record.own.lines || record.entry_check_needed != 0 { return false }
+    let cost = most(record.own.clock.cycles_per_instruction.to_u64(), 1)
+    if record.interval >= SERVICE_INTERVAL - 1 || record.time.saturating_add(cost) >= limit
+        || record.back_limit != record.own.renewed_back || record.cpu.msr & ppc.MSR_EE != record.own.renewed_enable { return false }
+    let word = known.word
+    let kind = word >> 26
+    let register = ((word >> 21) & 31).to_u64()
+    let base = ((word >> 16) & 31).to_u64()
+    let low = ((word & 0xffff) ^ 0x8000).wrapping_sub(0x8000)
+    let sum = (if base == 0 { 0u32 } else { record.cpu.gpr[base] }).wrapping_add(if kind == 15 { word << 16 } else { low })
+    match kind {
+        14 | 15 => { record.cpu.gpr[register] = sum }
+        32 | 34 | 40 | 42 => {
+            let .Some(raw) = record.direct_load(sum, if kind == 32 { 4 } else if kind == 34 { 1 } else { 2 }) else { return false }
+            let value = (raw & 0xffff_ffff).to_u32()
+            record.cpu.gpr[register] = if kind == 42 { (value ^ 0x8000).wrapping_sub(0x8000) } else { value }
+        }
+        48 | 50 => {
+            if record.cpu.msr & ppc.MSR_FP == 0 || sum & 3 != 0 { return false }
+            let .Some(raw) = record.direct_load(sum, if kind == 48 { 4 } else { 8 }) else { return false }
+            if kind == 48 {
+                let wide = ppc.widen_single((raw & 0xffff_ffff).to_u32())
+                record.cpu.fpr[register][0] = wide
+                if record.cpu.paired_instructions_enabled() { record.cpu.fpr[register][1] = wide }
+            } else { record.cpu.fpr[register][0] = raw }
+        }
+        _ => { return false }
+    }
+    record.cpu.pc = pc.wrapping_add(4)
+    record.time = record.time.wrapping_add(cost)
+    record.pending_cycles = record.pending_cycles.wrapping_add(cost)
+    record.translated = record.translated.wrapping_add(1)
+    record.interval = record.interval.wrapping_add(1)
+    record.own.known.hits = record.own.known.hits.wrapping_add(1)
+    let slot = (kind & 63).to_u64()
+    record.own.passed[slot] = record.own.passed[slot].wrapping_add(1)
+    true
+}
+
+/// How many instructions `Record.pass` ran.
+fn Record.passed_over(record: Record) -> u64 {
+    let sum = 0u64
+    for count in record.own.passed { sum += count.to_u64() }
+    sum
+}
+
+/// The same for compiled code, which finds what this found in the record from then on.
+pub fn Machine.redispatch_from_code<S: render.Sink>(mut machine: Machine<S>, mut record: Record, deadline: u64, depth: u32) -> u64 needs { hw.Host } {
+    let pc = record.cpu.pc
+    let returned = record.play.pending_abort_kind == NOTHING_LEFT
+    let next = machine.redispatch(mut record.cpu, mut record.play, deadline, depth)
+    if returned && record.cpu.pc != pc { machine.share_pass(mut record, pc) }
+    machine.share_entry(mut record, record.cpu.pc)
+    next
+}
+
+/// `redispatch` from the record alone, where no function left anything to do and the target was found
+/// before. None if the machine must look, from where the record is then.
+@inline
+pub fn Record.redispatch(mut record: Record, deadline: u64, depth: u32) -> Option<u64> needs { std.Unsafe } {
+    if depth != 0 || record.play.pending_abort_kind != NOTHING_LEFT { return .None }
+    match record.start_known(deadline) {
+        .Started(next) => .Some(next)
+        .Passes => record.redispatch_past(deadline)
+        .Unknown => .None
+    }
+}
+
+/// What the record knows of the place it is at.
+priv enum KnownStart { Started(u64), Passes, Unknown }
+
+@inline
+@overflow(wrap)
+priv fn Record.start_known(mut record: Record, deadline: u64) -> KnownStart {
+    let pc = record.cpu.pc
+    // Blocks go on there, so the dispatcher does not look.
+    if record.own.blocks_wait == pc && record.own.limits_dirty == 0 { return .Started(0) }
+    let limit = least(least(record.fast_limit, record.back_limit), deadline)
+    if record.own.limits_dirty != 0 || record.time >= limit { return .Unknown }
+    let .Some(id) = record.known_place(pc) else { return .Unknown }
+    // `Machine.pass_instructions` may run what is there.
+    if id == RELOCATED { return .Passes }
+    if id == BOUNDARY { return .Unknown }
+    if id >> (record.own.region_bits & 31) == 0 || record.entry_check_needed != 0 {
+        record.own.known.starts = record.own.known.starts.wrapping_add(1)
+        return .Started(id.to_u64())
+    }
+    let .Some(countdown) = record.next_slice(deadline) else { return .Unknown }
+    record.own.known.starts = record.own.known.starts.wrapping_add(1)
+    .Started((((countdown & 0x7fff_ffff).to_u64() + 1) << 32) | id.to_u64())
+}
+
+/// `redispatch` at an instruction that the record may run itself.
+@inline(never)
+priv fn Record.redispatch_past(mut record: Record, deadline: u64) -> Option<u64> needs { std.Unsafe } {
+    let limit = least(least(record.fast_limit, record.back_limit), deadline)
+    while record.pass(record.cpu.pc, limit) {
+        match record.start_known(deadline) {
+            .Started(next) => { return .Some(next) }
+            .Passes => {}
+            .Unknown => { return .None }
+        }
+    }
+    .None
+}
+
+/// Goes on at `pc`, where the outermost direct function returned with `countdown`. `redispatch` follows.
+@inline
+pub fn Record.play_return(mut record: Record, countdown: i32, pc: u32) {
+    record.leave_slice(countdown)
+    record.cpu.pc = pc
+}
+
+/// Prepares to run the region `id` at `target`, which has no direct function, for a direct
+/// function. Returns whether it may run now.
+pub fn Machine.begin_region<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, target: u32, id: u32) -> bool needs { hw.Host } {
+    machine.leave_slice(mut play, countdown)
+    cpu.pc = target
+    machine.cancel_shortcuts(mut play)
+    // Only the outermost driver dispatches in place.
+    if play.entry_depth != 0 || play.stale != 0 { return false }
+    machine.after_unwind(mut cpu, mut play, play.deadline, 0) == id && !machine.flow.entry_check_needed
+}
+
+/// After that region returned `next`: the countdown to go on with at `expected`, or `UNWIND`.
+pub fn Machine.end_region<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, expected: u32, next: u32) -> i32 {
+    machine.cancel_shortcuts(mut play)
+    if next >> machine.code.region_bits != 0 && cpu.pc == expected && !machine.flow.entry_check_needed && play.stale == 0 {
+        let countdown = machine.enter_slice(mut cpu, mut play, play.deadline)
+        if countdown > 0 { return countdown }
+    }
+    play.pending_abort_kind = DISPATCH
+    play.pending_abort_info = next
+    UNWIND
+}
+
+// EE and `rfi`.
+
+/// Writes an MSR that differs in EE and RI alone. `countdown` is that after the instruction.
+/// Returns it, lowered if an interrupt can come earlier now, or `UNWIND` when the interpreter must
+/// run the instruction.
+pub fn Machine.play_change_enable<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, msr: u32, deadline: u64) -> i32 {
+    let executed = play.time_at(countdown).saturating_sub(machine.flow.time) / most(machine.cost(), 1)
+    let changed = (msr ^ cpu.msr) & ppc.MSR_EE != 0
+    // RI changes nothing but what an exception saves.
+    let enable_only = (msr & ~ppc.MSR_RI) | (cpu.msr & ppc.MSR_RI)
+    if !machine.change_enable(mut cpu, executed.to_u32(), enable_only) {
+        return machine.renew_slice(mut cpu, mut play, countdown, msr, deadline)
+    }
+    cpu.msr = msr
+    machine.arm_enable(cpu, mut play)
+    let last = machine.flow.back_limit.saturating_sub(1)
+    if last < play.slice_end {
+        let less = play.slice_end - last
+        play.slice_end = last
+        let shorter = most(countdown.to_i64().wrapping_sub(less.to_i64()), UNWIND.to_i64() + 1).to_i32()
+        play.reset_cd = shorter
+        return shorter
+    }
+    if changed { play.reset_cd = countdown }
+    countdown
+}
+
+/// Writes the MSR and starts a new slice, since the deadline of the DSP may have to come forward.
+@inline(never)
+fn Machine.renew_slice<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, msr: u32, deadline: u64) -> i32 {
+    let old = cpu.msr
+    if old & ppc.MSR_PR != 0 || (old ^ msr) & ~(ppc.MSR_EE | ppc.MSR_RI) != 0 || machine.resets || !machine.events.is_empty() {
+        return UNWIND
+    }
+    if msr & ppc.MSR_EE != 0 {
+        machine.sync_clock(mut cpu)
+        if machine.interrupt_waits() || play.time_at(countdown) >= machine.decrementer_deadline(cpu) { return UNWIND }
+    }
+    machine.leave_slice(mut play, countdown)
+    if (old ^ msr) & ppc.MSR_EE != 0 { machine.flow.interval = 0 }
+    cpu.msr = msr
+    if msr & ~old & ppc.MSR_EE != 0 { machine.reclamp_processor(mut cpu) }
+    machine.refresh_limits(mut cpu, deadline)
+    machine.start_slice(cpu, mut play, machine.slice_limit(deadline))
+}
+
+/// Runs the `rfi` or `isync` at the end of a block of a direct function. Returns the dispatch id at
+/// its target when the function may go on there, or 0 to unwind. The machine is then where
+/// dispatch goes on.
+pub fn Machine.play_rfi<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, deadline: u64, pc: u32, word: u32) -> u32 needs { hw.Host } {
+    machine.leave_slice(mut play, countdown)
+    cpu.pc = pc
+    let old = cpu.msr
+    let op = machine.lower(word)
+    let sync = op is .InstructionSync
+    let target = if sync { pc.wrapping_add(4) } else { cpu.spr[26] & ~3 }
+    let ran = machine.may_run(cpu, deadline)
+    if ran { machine.run_compiled(mut cpu, deadline, word, pc.wrapping_add(4), op) }
+    let changed = (old ^ cpu.msr) & ~(ppc.MSR_EE | ppc.MSR_RI)
+    let id: u32 = 0
+    let reason: RfiUnwind = .Target
+    if !ran { reason = .Stopped }
+    else if machine.excepted_now() || cpu.pc != target { reason = .Exception }
+    else if changed != 0 {
+        if sync { machine.counts.isync.msr_bits |= changed } else { machine.counts.rfi.msr_bits |= changed }
+        reason = .Msr
+    } else if play.entry_depth != 0 { reason = .Nested }
+    else {
+        if !sync { machine.note_period_rfi(mut cpu, deadline, pc, target) }
+        if machine.flow.limits_dirty { machine.refresh_limits(mut cpu, deadline) }
+        if machine.flow.time >= deadline || machine.ends_now() || machine.stop_pc == .Some(target) { reason = .Stopped }
+        else if machine.flow.time >= machine.flow.back_limit || machine.flow.time >= machine.flow.fast_limit { reason = .Service }
+        else if !machine.flow.entry_check_needed { id = machine.dispatch_id(cpu, target) }
+    }
+    if id != 0 { return id }
+    if ran { machine.count_unopened(word) }
+    machine.count_unwound(sync, reason)
+    0
+}
+
+fn Machine.count_unwound<S: render.Sink>(mut machine: Machine<S>, sync: bool, reason: RfiUnwind) {
+    let index = std.arena.Ordinal.index(reason)
+    if sync { machine.counts.isync.unwound[index] += 1 } else { machine.counts.rfi.unwound[index] += 1 }
+}
+
+/// Starts a slice for the direct function at the target, if there is one. Returns 0 to unwind.
+pub fn Machine.play_rfi_enter<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, deadline: u64, found: bool, word: u32) -> i32 {
+    let sync = machine.lower(word) is .InstructionSync
+    let countdown = if found { machine.enter_slice(mut cpu, mut play, deadline) } else { 0 }
+    if countdown <= 0 {
+        machine.count_unopened(word)
+        machine.count_unwound(sync, if found { .Slice } else { .Target })
+        return 0
+    }
+    if sync { machine.counts.isync.in_place += 1 } else { machine.counts.rfi.in_place += 1 }
+    countdown
+}

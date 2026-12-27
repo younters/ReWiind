@@ -1,0 +1,352 @@
+/// Synthesises a wide picture from a copy's source rectangle and the draws that defined it.
+namespace gpu
+
+priv const EXPANSION: f64 = 4.0 / 3.0
+
+/// Horizontal mapping of orthographic draws in synthetic 16:9 (04c section 2.3).
+@derive(Copy, Eq)
+pub enum WidescreenHud {
+    /// Keep the original horizontal scale and centre the HUD.
+    Center
+    /// Scale the HUD to the expanded source width.
+    Stretch
+}
+
+/// Run totals for synthetic widescreen. Each live copy is counted on its first selected field.
+@derive(Copy)
+pub struct WidescreenStatistics {
+    /// Live pictures that used synthetic widescreen.
+    pub widened: u64 = 0
+    /// Live pictures that kept the original geometry, by the index of the first reason that applied.
+    pub ineligible: [u64; 14] = [0; 14]
+    /// VI fields without a matching live copy, including frames the CPU wrote.
+    pub fields_without_live_copy: u64 = 0
+}
+
+/// The textures of the machine's own renderer that stand for a draw's images, by texture map. None
+/// where there is none.
+@derive(Copy)
+struct Guest {
+    /// Those that came from EFB copies.
+    retained: [gfx.Texture; 8] = [gfx.Texture {}; 8]
+    /// Those that are uploaded already.
+    uploaded: [gfx.Texture; 8] = [gfx.Texture {}; 8]
+}
+
+/// A texture from a texture pack that stands for a map's image. Its id is 0 where there is none.
+@derive(Copy)
+pub struct Replacement { pub id: u64 = 0, pub texture: gfx.Texture = gfx.Texture {}, pub bytes: u64 = 0 }
+
+/// How a draw differs from one of the machine's own.
+struct Variation {
+    guest: Option<Guest> = .None
+    replacements: Option<[Replacement; 8]> = .None
+    wide: Option<Mapping> = .None
+}
+
+struct ReplayDraw { draw: render.Draw, guest: Guest, replacements: Option<[Replacement; 8]> }
+
+enum ReplayStep { Draw(Box<ReplayDraw>), Clear(render.Clear), TextureCopy }
+
+/// Copy rectangles can change. Older steps stay until they exceed this budget, so a smaller clear
+/// does not become a boundary for a larger copy.
+priv const MAX_REPLAY_BYTES: u64 = 128 << 20
+
+/// The draws and clears to draw again for a wide picture. It holds the textures they name.
+struct ReplayHistory {
+    steps: std.VecDeque<ReplayStep>
+    bytes: u64
+    from_reset: bool
+    /// How many steps use each image.
+    uses: Map<u64, u32>
+}
+
+fn ReplayHistory.new() -> ReplayHistory { ReplayHistory { steps: std.VecDeque.new(), bytes: 0, from_reset: true, uses: Map.new() } }
+
+priv fn ReplayStep.cost(s: ReplayStep) -> u64 {
+    let size = std.mem.size_of<ReplayStep>()
+    // Draws include an allowance for their registers.
+    if s is .Draw(kept) { size + 4096 + std.mem.size_of<ReplayDraw>() + kept.view().draw.vertices.len() * std.mem.size_of<gx.Vertex>() } else { size }
+}
+
+/// Holds or lets go of what a step names.
+priv fn hold_step(mut d: Device, kept: ReplayDraw) {
+    for id in kept.guest.retained { d.hold(id) }
+    if kept.replacements is .Some(all) {
+        for replacement in all { d.hold(replacement.texture) }
+    }
+}
+
+priv fn ReplayHistory.release(mut h: ReplayHistory, mut d: Device, step: ReplayStep) {
+    if step is .Draw(held) {
+        let kept = held.view()
+        for id in kept.guest.retained { d.drop(id) }
+        if kept.replacements is .Some(all) {
+            for replacement in all { d.drop(replacement.texture) }
+        }
+        for id in kept.draw.inputs.images {
+            if id == 0 { continue }
+            let left = (h.uses.lookup(id) ?? 1) - 1
+            if left == 0 { let _ = h.uses.remove(id) } else { h.uses.insert(id, left) }
+        }
+    }
+}
+
+fn ReplayHistory.discard(mut h: ReplayHistory, mut d: Device) {
+    while h.steps.pop_front() is .Some(step) { h.release(mut d, step) }
+    h.bytes = 0
+    h.from_reset = false
+}
+
+fn ReplayHistory.push(mut h: ReplayHistory, mut d: Device, move step: ReplayStep) {
+    let cost = step.cost()
+    while h.bytes + cost > MAX_REPLAY_BYTES {
+        h.from_reset = false
+        let .Some(oldest) = h.steps.pop_front() else { return }
+        h.bytes -= oldest.cost()
+        h.release(mut d, oldest)
+    }
+    h.bytes += cost
+    if step is .Draw(held) {
+        let kept = held.view()
+        hold_step(mut d, kept)
+        for id in kept.draw.inputs.images {
+            if id != 0 { h.uses.insert(id, (h.uses.lookup(id) ?? 0) + 1) }
+        }
+    }
+    h.steps.push_back(move step)
+}
+
+/// Where the steps that define `copy`'s picture start, and whether that is at a reset.
+priv fn ReplayHistory.start_of(h: ReplayHistory, copy: render.Copy) -> Option<(u64, bool)> {
+    for back in 1..=h.steps.len() {
+        let at = h.steps.len() - back
+        if h.steps.get(at) is .Some(step) && step is .Clear(clear) && defines_footprint(clear, copy) { return .Some((at, false)) }
+    }
+    if h.from_reset { .Some((0, true)) } else { .None }
+}
+
+/// The wide picture of a display copy, or why it has none.
+@derive(Copy)
+struct Candidate {
+    range: render.Range
+    refused: Option<Ineligible>
+    perspective: bool = false
+    single_sample: bool = false
+    counted: bool = false
+}
+
+pub struct Widescreen {
+    hud: WidescreenHud
+    /// The renderer of the wide EFB, or nothing where it could not be made.
+    image: Vec<Renderer>
+    /// One without multisampling, made for the first picture that needs it.
+    single_sample: Vec<Renderer>
+    replay: ReplayHistory
+    eligibility: Eligibility
+    copies: Map<u32, Candidate>
+    stats: WidescreenStatistics
+}
+
+fn Widescreen.new(hud: WidescreenHud, move image: Vec<Renderer>) -> Widescreen {
+    Widescreen {
+        hud, image: move image, single_sample: Vec.new(), replay: ReplayHistory.new(), eligibility: Eligibility {}
+        copies: Map.new(), stats: WidescreenStatistics {}
+    }
+}
+
+fn Widescreen.close(mut w: Widescreen, mut d: Device) needs { gfx.Gpu, Workshop } {
+    w.replay.discard(mut d)
+    for image in mut w.image { image.close(mut d) }
+    for image in mut w.single_sample { image.close(mut d) }
+}
+
+fn Widescreen.begin_transition(mut w: Widescreen, mut d: Device) needs { gfx.Gpu } {
+    w.replay.discard(mut d)
+    w.eligibility.begin_transition()
+}
+
+fn Widescreen.reset(mut w: Widescreen, mut d: Device) needs { gfx.Gpu, Workshop } {
+    w.replay.discard(mut d)
+    w.replay.from_reset = true
+    w.eligibility.reset()
+    w.copies.clear()
+    for image in mut w.image { image.reset(mut d) }
+    for image in mut w.single_sample { image.reset(mut d) }
+}
+
+fn Widescreen.poke(mut w: Widescreen, mut d: Device) needs { gfx.Gpu } {
+    w.eligibility.poke()
+    w.replay.discard(mut d)
+}
+
+fn Widescreen.clear(mut w: Widescreen, mut d: Device, clear: render.Clear) needs { gfx.Gpu } {
+    w.eligibility.clear(clear)
+    if w.image.is_empty() { return }
+    if defines_pixels(clear) && covers_efb(clear) { w.replay.discard(mut d) }
+    w.replay.push(mut d, .Clear(clear))
+}
+
+fn Widescreen.draw(mut w: Widescreen, mut d: Device, draw: render.Draw, guest: Guest, replacements: Option<[Replacement; 8]>) needs { gfx.Gpu } {
+    w.eligibility.draw(draw)
+    if w.image.is_empty() || draw.vertices.is_empty() { return }
+    w.replay.push(mut d, .Draw(Box.new(ReplayDraw { draw: draw.clone(), guest: Guest { retained: guest.retained }, replacements })))
+}
+
+/// The wide picture of the field, held once for the caller. `retained` is the live copy the field
+/// shows, `complete` whether that has all of its lines.
+fn Widescreen.field(mut w: Widescreen, mut d: Device, present: render.Present, retained: Option<render.Range>, complete: bool, aspect: render.WindowAspect) -> Option<Image> needs { gfx.Gpu } {
+    let found: Option<Candidate> = .None
+    if complete && retained is .Some(range) && w.copies.lookup(range.address) is .Some(copy) && copy.range == range { found = .Some(copy) }
+    let .Some(copy) = found else {
+        w.stats.fields_without_live_copy += 1
+        return .None
+    }
+    let refused = copy.refused
+    let picture: Option<Image> = .None
+    if aspect == .Anamorphic {
+        refused = .Some(.Anamorphic)
+    } else if (refused is .None) && aspect == .Unknown && copy.perspective {
+        refused = .Some(.AmbiguousAspect)
+    } else if refused is .None {
+        picture = if copy.single_sample { wide_field(mut w.single_sample, mut d, present, copy.range) } else { wide_field(mut w.image, mut d, present, copy.range) }
+        if picture is .None { refused = .Some(if w.image.is_empty() { .RenderArea } else { .UnavailableImage }) }
+    }
+    if !copy.counted {
+        w.copies.insert(copy.range.address, Candidate { counted: true, ..copy })
+        if refused is .Some(why) { w.stats.ineligible[why.index()] += 1 } else { w.stats.widened += 1 }
+    }
+    picture
+}
+
+priv fn wide_field(mut images: Vec<Renderer>, mut d: Device, present: render.Present, range: render.Range) -> Option<Image> needs { gfx.Gpu } {
+    for image in mut images {
+        if image.field_of(mut d, present, .Some(range)) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+fn Renderer.field_of(mut e: Renderer, mut d: Device, present: render.Present, range: Option<render.Range>) -> Option<Image> needs { gfx.Gpu } {
+    if e.blit.field(mut d, mut e.submission, present, range) is .Some(found) { .Some(found.0) } else { .None }
+}
+
+/// The first host pixel whose centre lies on or to the right of the edge.
+priv fn host_edge(x: f64, scale: u32) -> u32 { (x * scale.to_f64() - 0.5).ceil().to_u32_sat() }
+
+/// How the source rectangle of a picture stretches over the wide EFB.
+@derive(Copy)
+struct Mapping { source: render.Rect, hud: WidescreenHud }
+
+priv fn Mapping.shift(m: Mapping) -> f64 { (m.source.x.to_f64() + m.source.width.to_f64() * 0.5) / 3.0 }
+
+/// The columns of the wide EFB that show the source: the first, and one past the last.
+fn Mapping.source_columns(m: Mapping, scale: u32) -> [u32; 2] {
+    [host_edge(m.source.x.to_f64() * EXPANSION, scale), host_edge((m.source.x + m.source.width).to_f64() * EXPANSION, scale)]
+}
+
+fn Mapping.viewport(m: Mapping, state: gx.State) -> transform.HorizontalMapping {
+    let flat = orthographic(state)
+    let stretch = !flat || m.hud == .Stretch
+    transform.HorizontalMapping {
+        clip_scale: if flat { 1.0 } else { 0.75 }
+        viewport_scale: if stretch { EXPANSION.to_f32() } else { 1.0 }
+        viewport_shift: if stretch { 0.0 } else { m.shift().to_f32() }
+    }
+}
+
+priv fn Mapping.column(m: Mapping, x: i32, stretch: bool, scale: u32) -> u32 {
+    host_edge(if stretch { x.to_f64() * EXPANSION } else { x.to_f64() + m.shift() }, scale)
+}
+
+fn Mapping.scissor(m: Mapping, rect: render.Rect, state: gx.State, scale: u32) -> gfx.Rect {
+    let offset = ((state.bp(0x59) & 1023) * 2).to_i32()
+    let left = ((state.bp(0x20) >> 12) & 4095).to_i32() - offset
+    let right = ((state.bp(0x21) >> 12) & 4095).to_i32() - offset + 1
+    let stretch = if orthographic(state) {
+        m.hud == .Stretch
+    } else {
+        left <= m.source.x.to_i32() && right >= (m.source.x + m.source.width).to_i32()
+    }
+    let source = m.source_columns(scale)
+    let x = std.num.max(m.column(left, stretch, scale), source[0])
+    let end = std.num.min(m.column(right, stretch, scale), source[1])
+    gfx.Rect { x, y: rect.y * scale, width: end.saturating_sub(x), height: rect.height * scale }
+}
+
+fn wide_clear(rect: render.Rect, scale: u32) -> gfx.Rect {
+    let x = host_edge(rect.x.to_f64() * EXPANSION, scale)
+    let right = host_edge(std.num.min(rect.x + rect.width, render.WIDTH).to_f64() * EXPANSION, scale)
+    gfx.Rect {
+        x, y: rect.y * scale, width: right.saturating_sub(x)
+        height: std.num.min(rect.height, render.HEIGHT.saturating_sub(rect.y)) * scale
+    }
+}
+
+/// Notes a copy of the machine's EFB, and for one to the display draws its wide picture.
+/// `guest_depth` is the machine's own depth buffer.
+fn Widescreen.copy_efb(mut w: Widescreen, mut d: Device, copy: render.Copy, images: render.Images, guest_depth: gfx.Texture) -> bool needs { gfx.Gpu, Workshop } {
+    if copy.control & (1 << 14) == 0 {
+        w.eligibility.texture_copy(copy)
+        if !w.image.is_empty() { w.replay.push(mut d, .TextureCopy) }
+        return false
+    }
+    let refused: Option<Ineligible> = .None
+    let eligible = Qualified { perspective: false, offscreen_passes: 0 }
+    try { eligible = w.eligibility.display(copy)? } catch { NotEligible { why } => refused = .Some(why) }
+    let .Some(range) = copy.range else { return false }
+    let candidate = Candidate { range, refused, perspective: eligible.perspective }
+    if refused is .None { candidate = w.draw_wide(mut d, copy, images, guest_depth, eligible, candidate) }
+    w.copies.insert(range.address, candidate)
+    candidate.single_sample
+}
+
+priv fn Widescreen.draw_wide(mut w: Widescreen, mut d: Device, copy: render.Copy, images: render.Images, guest_depth: gfx.Texture, eligible: Qualified, wanted: Candidate) -> Candidate needs { gfx.Gpu, Workshop } {
+    if w.image.is_empty() { return Candidate { refused: .Some(.RenderArea), ..wanted } }
+    let .Some((start, from_reset)) = w.replay.start_of(copy) else { return Candidate { refused: .Some(.MissingBoundary), ..wanted } }
+    let mapping = Mapping { source: copy.rect, hud: w.hud }
+    w.image[0].replay_wide(mut d, w.replay, start, from_reset, mapping, eligible.offscreen_passes, images)
+    w.image[0].flush(mut d)
+    if w.image[0].samples == 1 || (w.image[0].msaa_valid && copy.state.bp(0x43) & 7 != 3) {
+        w.image[0].copy_wide(mut d, copy, mapping, guest_depth)
+        return wanted
+    }
+    if w.single_sample.is_empty() {
+        let shape = ImageConfig { anisotropy: w.image[0].anisotropy, samples: 1, width: w.image[0].colour.desc.width, replacements: w.image[0].replaces }
+        try {
+            let made = Renderer.new(mut d, w.image[0].scale, shape)?
+            made.follow(w.image[0])
+            w.single_sample.push(move made)
+        } catch { Refused { .. } => return Candidate { refused: .Some(.RenderArea), ..wanted } }
+    }
+    w.single_sample[0].replay_wide(mut d, w.replay, start, from_reset, mapping, eligible.offscreen_passes, images)
+    w.single_sample[0].flush(mut d)
+    w.single_sample[0].copy_wide(mut d, copy, mapping, guest_depth)
+    Candidate { single_sample: true, ..wanted }
+}
+
+priv fn Renderer.copy_wide(mut e: Renderer, mut d: Device, copy: render.Copy, mapping: Mapping, guest_depth: gfx.Texture) needs { gfx.Gpu } {
+    // The single-sample binding is unused on multisampled colour copies.
+    let target = EfbTarget { colour: e.colour.id, depth: if e.samples > 1 { guest_depth } else { e.depth.id }, scale: e.scale }
+    e.blit.copy_target(mut d, mut e.submission, target, copy, .Some(mapping.source_columns(e.scale)), false)
+}
+
+priv fn Renderer.replay_wide(mut e: Renderer, mut d: Device, history: ReplayHistory, start: u64, from_reset: bool, mapping: Mapping, offscreen: u64, images: render.Images) needs { gfx.Gpu, Workshop } {
+    e.msaa_valid = true
+    if from_reset { clear_attachments(mut d, mut e.submission, e.colour.id, e.depth.id) }
+    let skipped = offscreen
+    for at in start..history.steps.len() {
+        let .Some(step) = history.steps.get(at) else { break }
+        match step {
+            .Draw(held) => if skipped == 0 {
+                let kept = held.view()
+                let how = Variation { guest: .Some(kept.guest), replacements: kept.replacements, wide: .Some(mapping) }
+                let _ = e.draw_shared(mut d, kept.draw, images, [], how)
+            }
+            .TextureCopy => skipped = skipped.saturating_sub(1)
+            .Clear(clear) => {
+                let fill = e.blit.fill(mut d, e.samples, clear, .Always, wide_clear(clear.rect, e.scale))
+                e.queue_fill(mut d, fill)
+            }
+        }
+    }
+}

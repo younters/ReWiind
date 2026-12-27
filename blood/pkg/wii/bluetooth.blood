@@ -1,0 +1,494 @@
+/// The console's Bluetooth controller: commands in, events out.
+namespace wii.bluetooth
+
+pub const DEFAULT_ADDRESS: [u8; 6] = [0x00, 0x1A, 0x7D, 0x50, 0x4F, 0x52]
+
+priv const RESPONSE_DELAY: u64 = 100
+priv const CONNECTION_DELAY: u64 = 5_120_000
+priv const MAX_STORED_LINK_KEYS: u64 = 255
+priv const LOCAL_NAME_SIZE: u64 = 248
+priv const PEERS: u64 = 4
+
+/// An event packet and when the guest may have it.
+struct Event {
+    ready: u64
+    packet: Vec<u8>
+}
+
+@derive(Copy)
+struct StoredKey {
+    address: [u8; 6]
+    key: [u8; 16]
+}
+
+struct Settings {
+    local_name: Vec<u8>
+    class_of_device: [u8; 3] = [0; 3]
+    scan_enable: u8 = 0
+    pin_type: u8 = 0
+    event_mask: [u8; 8] = [0; 8]
+    event_filter: u8 = 0
+    connection_accept_timeout: u16 = 0
+    page_timeout: u16 = 0
+    page_scan_activity: [u8; 4] = [0; 4]
+    inquiry_scan_activity: [u8; 4] = [0; 4]
+    authentication_enable: u8 = 0
+    encryption_mode: u8 = 0
+    voice_setting: [u8; 2] = [0; 2]
+    flow_control: u8 = 0
+    host_buffer_size: [u8; 7] = [0; 7]
+    current_access_codes: u8 = 0
+    inquiry_scan_type: u8 = 0
+    inquiry_mode: u8 = 0
+    page_scan_type: u8 = 0
+    default_link_policy: [u8; 2] = [0; 2]
+}
+
+fn Settings.new() -> Settings {
+    let name: Vec<u8> = []
+    name.resize_u8(LOCAL_NAME_SIZE, 0)
+    Settings { local_name: name }
+}
+
+@derive(Copy, Eq, Show)
+struct OpcodeCount {
+    pub opcode: u16
+    pub count: u64
+}
+
+pub linear struct Adapter {
+    address: [u8; 6]
+    settings: Settings
+    /// By time; equal times in the order they came.
+    events: Vec<Event>
+    stored_keys: Vec<StoredKey>
+    counts: Vec<OpcodeCount>
+    reported_unknown: Vec<u16>
+    reported_bad_length: Vec<u16>
+    /// Four; callers use their `remote`.
+    pub peers: Vec<Peer>
+    bulk: std.VecDeque<Vec<u8>>
+    traffic: Traffic
+}
+
+/// Something about the guest's command worth telling once.
+@derive(Copy, Eq, Show)
+pub enum Notice {
+    UnknownOpcode(u16)
+    BadLength(u16)
+}
+
+pub fn Adapter.new(address: [u8; 6]) -> Adapter {
+    let peers = Vec.new_linear<Peer>()
+    for _ in 0..PEERS { peers.push_linear(Peer.new()) }
+    let keys: Vec<StoredKey> = []
+    for number in 1..5u8 { keys.push(StoredKey { address: remote_address(number), key: [number; 16] }) }
+    Adapter {
+        address: address
+        settings: Settings.new()
+        events: []
+        stored_keys: keys
+        counts: []
+        reported_unknown: []
+        reported_bad_length: []
+        peers: move peers
+        bulk: std.VecDeque.new()
+        traffic: Traffic {}
+    }
+}
+
+pub fn Adapter.close(move a: Adapter) {
+    let Adapter { peers, .. } = move a
+    peers.drain_with() { move peer => Peer.close(move peer) }
+}
+
+pub fn Adapter.remote_connected(a: Adapter, index: u64) -> bool { a.peers[index].connected_now() }
+
+/// Handles one command packet (opcode, length, parameters) sent at `now` (microseconds).
+pub fn Adapter.command(mut a: Adapter, now: u64, packet: [u8]) -> Option<Notice> {
+    a.command_ready(now.saturating_add(RESPONSE_DELAY), 1_000_000, packet)
+}
+
+/// Applies a command at its USB completion cycle using the guest core clock.
+pub fn Adapter.command_ready(mut a: Adapter, ready: u64, hz: u32, packet: [u8]) -> Option<Notice> {
+    if packet.len() < 2 { return .None }
+    let opcode = word(packet, 0)
+    a.count_command(opcode)
+    a.trace(ready, "hci_command", opcode)
+    if packet.len() < 3 || packet[2].to_u64() != packet.len() - 3 { return a.bad_length(ready, opcode) }
+
+    let parameters = packet[3..]
+    let .Some(required) = required_parameters(opcode, parameters) else {
+        a.complete(ready, opcode, 0x01, [])
+        return a.report_unknown(opcode)
+    }
+    if parameters.len() < required { return a.bad_length(ready, opcode) }
+    a.set_time(ready, hz)
+    if !a.link_command(ready, hz, opcode, parameters) { a.dispatch(ready, hz, opcode, parameters) }
+    .None
+}
+
+/// The time of the earliest queued event.
+pub fn Adapter.next_time(a: Adapter) -> Option<u64> {
+    if a.events.is_empty() { .None } else { .Some(a.events[0].ready) }
+}
+
+/// Removes and returns the oldest event ready at `now`, a whole event packet (code, length,
+/// parameters).
+pub fn Adapter.take_event(mut a: Adapter, now: u64) -> Option<Vec<u8>> {
+    if a.next_time()? > now { return .None }
+    let event = a.events.try_remove(0)?
+    a.trace(now, "hci_event", event.packet[0].to_u16())
+    .Some(event.packet)
+}
+
+pub fn Adapter.valid_state(a: Adapter) -> bool {
+    for event in a.events {
+        if event.packet.len() < 2 || event.packet[1].to_u64() != event.packet.len() - 2 { return false }
+    }
+    for i in 0..a.bulk.len() { if a.bulk.get(i) is .Some(packet) { if packet.len() < 8 { return false } } }
+    for i in 0..PEERS { if !a.peers[i].remote.valid_state() { return false } }
+    true
+}
+
+/// Commands received so far, by opcode, in order of first use.
+pub fn Adapter.counts(a: Adapter) -> [OpcodeCount] { a.counts }
+pub fn Adapter.scan_enable(a: Adapter) -> u8 { a.settings.scan_enable }
+pub fn Adapter.class_of_device(a: Adapter) -> [u8; 3] { a.settings.class_of_device }
+pub fn Adapter.local_name(a: Adapter) -> [u8] { a.settings.local_name }
+
+pub fn Adapter.link_key(a: Adapter, address: [u8; 6]) -> Option<[u8; 16]> {
+    .Some(a.stored_keys[a.stored_key(address)?].key)
+}
+
+priv fn Adapter.stored_key(a: Adapter, address: [u8; 6]) -> Option<u64> {
+    a.stored_keys.find_index { stored => stored.address == address }
+}
+
+priv fn Adapter.count_command(mut a: Adapter, opcode: u16) {
+    for each in mut a.counts {
+        if each.opcode == opcode {
+            each.count = each.count.saturating_add(1)
+            return
+        }
+    }
+    a.counts.push(OpcodeCount { opcode: opcode, count: 1 })
+}
+
+priv fn Adapter.report_unknown(mut a: Adapter, opcode: u16) -> Option<Notice> {
+    if a.reported_unknown.contains(opcode) { return .None }
+    a.reported_unknown.push(opcode)
+    .Some(.UnknownOpcode(opcode))
+}
+
+priv fn Adapter.bad_length(mut a: Adapter, ready: u64, opcode: u16) -> Option<Notice> {
+    a.complete(ready, opcode, 0x12, [])
+    if a.reported_bad_length.contains(opcode) { return .None }
+    a.reported_bad_length.push(opcode)
+    .Some(.BadLength(opcode))
+}
+
+fn Adapter.schedule(mut a: Adapter, ready: u64, packet: Vec<u8>) {
+    let position = a.events.find_index { event => event.ready > ready } ?? a.events.len()
+    a.events.insert(position, Event { ready: ready, packet: packet.clone() }) ?? ()
+}
+
+/// The command is done, with `status` and what it returns.
+fn Adapter.complete(mut a: Adapter, ready: u64, opcode: u16, status: u8, returns: [u8]) {
+    let length = (4 + returns.len()).to_u8()
+    let packet: Vec<u8> = [0x0E, length, 0x01, opcode.to_u8(), (opcode >> 8).to_u8(), status]
+    packet.append_copy(returns.to_vec())
+    a.schedule(ready, packet)
+}
+
+/// The command is accepted or refused; what it does comes later.
+fn Adapter.accept(mut a: Adapter, ready: u64, opcode: u16, status: u8) {
+    a.schedule(ready, [0x0F, 0x04, status, 0x01, opcode.to_u8(), (opcode >> 8).to_u8()])
+}
+
+/// A command no emulated Remote answers.
+priv fn Adapter.dispatch(mut a: Adapter, ready: u64, hz: u32, opcode: u16, p: [u8]) {
+    match opcode {
+        0x0401 => {
+            if a.pending_inquiry().is_some() {
+                a.accept(ready, opcode, 0x0C)
+            } else {
+                a.accept(ready, opcode, 0)
+                let units = std.num.max(p[3].to_u64(), 1)
+                a.schedule(after(ready, hz, units * 1_280_000), [0x01, 0x01, 0x00])
+            }
+        }
+        0x0402 => {
+            if a.pending_inquiry() is .Some(position) {
+                let _ = a.events.try_remove(position)
+                a.complete(ready, opcode, 0, [])
+            } else {
+                a.complete(ready, opcode, 0x0C, [])
+            }
+        }
+        0x0405 => {
+            a.accept(ready, opcode, 0)
+            a.schedule(after(ready, hz, CONNECTION_DELAY), connection_complete(0x04, p[..6]))
+        }
+        0x0409 | 0x040A => a.accept(ready, opcode, 0x02)
+        0x0408 => {
+            if a.pending_connection(p[..6]) is .Some(position) {
+                let _ = a.events.try_remove(position)
+                a.complete(ready, opcode, 0, p[..6])
+                a.schedule(after(ready, hz, 100), connection_complete(0x02, p[..6]))
+            } else {
+                a.complete(ready, opcode, 0x02, p[..6])
+            }
+        }
+        0x040B | 0x040C | 0x040D | 0x040E => a.complete(ready, opcode, 0, p[..6])
+        0x0419 => {
+            a.accept(ready, opcode, 0)
+            a.schedule(after(ready, hz, CONNECTION_DELAY), remote_name_complete(0x04, p[..6], []))
+        }
+        0x0C03 => {
+            a.reset()
+            a.complete(ready, opcode, 0, [])
+        }
+        0x0C09 => a.complete(ready, opcode, 0, [a.settings.pin_type])
+        0x0C0D => a.read_stored_link_keys(ready, opcode, p)
+        0x0C11 => a.write_stored_link_keys(ready, opcode, p)
+        0x0C12 => a.delete_stored_link_keys(ready, opcode, p)
+        0x0C14 => a.complete(ready, opcode, 0, a.settings.local_name.clone())
+        0x0C19 => a.complete(ready, opcode, 0, [a.settings.scan_enable])
+        0x0C1A => {
+            a.settings.scan_enable = p[0]
+            a.update_page_scan(ready, hz)
+            a.complete(ready, opcode, 0, [])
+        }
+        0x0C23 => a.complete(ready, opcode, 0, a.settings.class_of_device)
+        // The guest reports free buffers; nothing answers.
+        0x0C35 => {}
+        0x1001 => a.complete(ready, opcode, 0, [0x03, 0x0A, 0x04, 0x03, 0x0F, 0x00, 0x61, 0x20])
+        0x1003 => a.complete(ready, opcode, 0, [0xFF, 0xFF, 0x8D, 0xFE, 0x9B, 0xF9, 0x00, 0x80])
+        0x1005 => a.complete(ready, opcode, 0, [0x53, 0x01, 0x40, 0x0A, 0x00, 0x00, 0x00])
+        0x1009 => a.complete(ready, opcode, 0, reversed(a.address))
+        _ => {
+            a.settings.set(opcode, p)
+            a.complete(ready, opcode, 0, [])
+        }
+    }
+}
+
+/// The commands that only store a value. Vendor commands store nothing.
+priv fn Settings.set(mut s: Settings, opcode: u16, p: [u8]) {
+    match opcode {
+        0x0C01 => copy_to(mut s.event_mask, p)
+        0x0C05 => s.event_filter = p[0]
+        0x0C0A => s.pin_type = p[0]
+        0x0C13 => s.local_name = p[..LOCAL_NAME_SIZE].to_vec()
+        0x0C16 => s.connection_accept_timeout = word(p, 0)
+        0x0C18 => s.page_timeout = word(p, 0)
+        0x0C1C => copy_to(mut s.page_scan_activity, p)
+        0x0C1E => copy_to(mut s.inquiry_scan_activity, p)
+        0x0C20 => s.authentication_enable = p[0]
+        0x0C22 => s.encryption_mode = p[0]
+        0x0C24 => copy_to(mut s.class_of_device, p)
+        0x0C26 => copy_to(mut s.voice_setting, p)
+        0x0C31 => s.flow_control = p[0]
+        0x0C33 => copy_to(mut s.host_buffer_size, p)
+        0x0C3A => s.current_access_codes = p[0]
+        0x0C43 => s.inquiry_scan_type = p[0]
+        0x0C45 => s.inquiry_mode = p[0]
+        0x0C47 => s.page_scan_type = p[0]
+        0x080F => copy_to(mut s.default_link_policy, p)
+        _ => {}
+    }
+}
+
+priv fn copy_to(mut to: [u8], from: [u8]) { for i in 0..to.len() { to[i] = from[i] } }
+
+priv fn Adapter.pending_inquiry(a: Adapter) -> Option<u64> {
+    a.events.find_index { event => !event.packet.is_empty() && event.packet[0] == 0x01 }
+}
+
+/// The failed connection that is still to be told about.
+priv fn Adapter.pending_connection(a: Adapter, address: [u8]) -> Option<u64> {
+    a.events.find_index { event =>
+        let packet = event.packet.view_of()
+        packet.len() >= 11 && packet[0] == 0x03 && packet[2] == 0x04 && packet[5..11] == address
+    }
+}
+
+priv fn Adapter.read_stored_link_keys(mut a: Adapter, ready: u64, opcode: u16, p: [u8]) {
+    let selected: Vec<StoredKey> = []
+    if p[6] == 1 {
+        selected = a.stored_keys.clone()
+    } else if a.stored_key(packet_address(p)) is .Some(index) {
+        selected.push(a.stored_keys[index])
+    }
+    let first: u64 = 0
+    while first < selected.len() {
+        let count = std.num.min(selected.len() - first, 11)
+        let packet: Vec<u8> = [0x15, (1 + count * 22).to_u8(), count.to_u8()]
+        for i in first..first + count {
+            for byte in reversed(selected[i].address) { packet.push(byte) }
+            for byte in selected[i].key { packet.push(byte) }
+        }
+        a.schedule(ready, packet)
+        first += count
+    }
+    let count = selected.len()
+    a.complete(ready, opcode, 0, [0xFF, 0x00, count.to_u8(), (count >> 8).to_u8()])
+}
+
+priv fn Adapter.write_stored_link_keys(mut a: Adapter, ready: u64, opcode: u16, p: [u8]) {
+    let written: u8 = 0
+    for index in 0..p[0].to_u64() {
+        let entry = p[1 + index * 22..]
+        let address = packet_address(entry)
+        let key: [u8; 16] = [0; 16]
+        for i in 0..16u64 { key[i] = entry[6 + i] }
+        if a.stored_key(address) is .Some(known) {
+            a.stored_keys[known].key = key
+        } else if a.stored_keys.len() < MAX_STORED_LINK_KEYS {
+            a.stored_keys.push(StoredKey { address: address, key: key })
+        } else {
+            continue
+        }
+        written += 1
+    }
+    a.complete(ready, opcode, 0, [written])
+}
+
+priv fn Adapter.delete_stored_link_keys(mut a: Adapter, ready: u64, opcode: u16, p: [u8]) {
+    let deleted: u64 = 0
+    if p[6] == 1 {
+        deleted = a.stored_keys.len()
+        a.stored_keys = []
+    } else if a.stored_key(packet_address(p)) is .Some(index) {
+        let _ = a.stored_keys.try_remove(index)
+        deleted = 1
+    }
+    a.complete(ready, opcode, 0, [deleted.to_u8(), (deleted >> 8).to_u8()])
+}
+
+/// The guest's reset: links and settings go, link keys and what was counted stay.
+priv fn Adapter.reset(mut a: Adapter) {
+    for i in 0..PEERS { a.peers[i].reset_link() }
+    a.settings = Settings.new()
+    a.events = []
+    a.bulk.clear()
+}
+
+/// What passed between the guest and its Remotes, for the run report.
+pub struct Traffic {
+    /// By kind, then by code.
+    pub counts: Vec<KindCounts> = []
+    pub first: Vec<TrafficEntry> = []
+    /// By mode.
+    pub report_modes: Vec<CodeCount> = []
+    pub connection_responses: Vec<ConnectionResponse> = []
+    remote_setup: Vec<SetupEntry> = []
+    remote_setup_truncated: bool = false
+}
+
+pub struct KindCounts {
+    pub kind: str
+    pub codes: Vec<CodeCount>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CodeCount {
+    pub code: u16
+    pub count: u64
+}
+
+pub struct TrafficEntry {
+    pub cycle: u64
+    pub kind: str
+    pub code: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConnectionResponse {
+    pub cycle: u64
+    pub from_remote: bool
+    pub handle: u16
+    pub identifier: u8
+    pub destination_cid: u16
+    pub source_cid: u16
+    pub result: u16
+    pub status: u16
+}
+
+pub fn Adapter.traffic(a: Adapter) -> view Traffic from { a } { a.traffic }
+
+/// Counts one more of `code` in a sorted list.
+fn count_code(mut counts: Vec<CodeCount>, code: u16) {
+    let at = counts.find_index { each => each.code >= code } ?? counts.len()
+    if at < counts.len() && counts[at].code == code {
+        counts[at].count += 1
+    } else {
+        counts.insert(at, CodeCount { code: code, count: 1 }) ?? ()
+    }
+}
+
+fn Adapter.trace(mut a: Adapter, cycle: u64, kind: str, code: u16) {
+    let at = a.traffic.counts.find_index { each => each.kind >= kind } ?? a.traffic.counts.len()
+    if at == a.traffic.counts.len() || a.traffic.counts[at].kind != kind {
+        a.traffic.counts.insert(at, KindCounts { kind: kind.clone(), codes: [] }) ?? ()
+    }
+    count_code(mut a.traffic.counts[at].codes, code)
+    if a.traffic.first.len() < 128 {
+        a.traffic.first.push(TrafficEntry { cycle: cycle, kind: kind.clone(), code: code })
+    }
+}
+
+priv fn required_parameters(opcode: u16, p: [u8]) -> Option<u64> {
+    if opcode >= 0xFC00 && opcode <= 0xFCFF { return .Some(0) }
+    .Some(match opcode {
+        0x0402 | 0x0C03 | 0x0C09 | 0x0C14 | 0x0C19 | 0x0C23 | 0x1001 | 0x1003 | 0x1005 | 0x1009 => 0
+        0x0C05 | 0x0C0A | 0x0C1A | 0x0C20 | 0x0C22 | 0x0C31 | 0x0C35 | 0x0C3A | 0x0C43 | 0x0C45 | 0x0C47 => 1
+        0x0411 | 0x041B | 0x041D | 0x041F | 0x0804 | 0x080F | 0x0C16 | 0x0C18 | 0x0C26 => 2
+        0x0406 | 0x0413 | 0x0C24 | 0x0C2D => 3
+        0x040F | 0x080D | 0x0C1C | 0x0C1E | 0x0C28 | 0x0C37 => 4
+        0x0401 => 5
+        0x0408 | 0x040C | 0x040E => 6
+        0x0409 | 0x040A | 0x080B | 0x0C0D | 0x0C12 | 0x0C33 => 7
+        0x0C01 => 8
+        0x0419 | 0x0803 => 10
+        0x0405 => 13
+        0x0807 => 20
+        0x040B => 22
+        0x040D => 23
+        0x0C11 => 1 + 22 * (if p.is_empty() { 0u64 } else { p[0].to_u64() })
+        0x0C13 => LOCAL_NAME_SIZE
+        _ => return .None
+    })
+}
+
+/// `address` is as packets have it, last byte first.
+fn connection_complete(status: u8, address: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = [0x03, 0x0B, status, 0x00, 0x00]
+    packet.append_copy(address.to_vec())
+    packet.push(0x01)
+    packet.push(0x00)
+    packet
+}
+
+fn remote_name_complete(status: u8, address: [u8], name: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = [0x07, 0xFF, status]
+    packet.append_copy(address.to_vec())
+    packet.append_copy(name.to_vec())
+    packet.resize_u8(257, 0)
+    packet
+}
+
+fn reversed(address: [u8; 6]) -> [u8; 6] {
+    [address[5], address[4], address[3], address[2], address[1], address[0]]
+}
+
+priv fn packet_address(p: [u8]) -> [u8; 6] { [p[5], p[4], p[3], p[2], p[1], p[0]] }
+
+/// Two bytes, the low one first.
+fn word(bytes: [u8], offset: u64) -> u16 { bytes[offset].to_u16() | bytes[offset + 1].to_u16() << 8 }
+
+/// `us` microseconds after `now`, on a clock of `hz`.
+fn after(now: u64, hz: u32, us: u64) -> u64 {
+    now.saturating_add(wii.disc_timing.div_ceil(us * hz.to_u64(), 1_000_000))
+}

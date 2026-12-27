@@ -1,0 +1,600 @@
+/// One list of the early AX program, run natively in step with the DSP: each call does one DMA
+/// transfer or publication, and says how long the DSP takes until the next.
+namespace hw_dsp
+
+/// The CPU-visible steps after the main bus is mixed.
+@derive(Copy, Eq)
+priv enum FinalStep { Surround, Stereo(u64), CompletionMail, Interrupt }
+
+/// The slots until the next step, and that step.
+fn FinalStep.next(step: FinalStep) -> Option<(u32, FinalStep)> {
+    match step {
+        .Surround => .Some((216, .Stereo(0)))
+        .Stereo(slice) if slice < 4 => .Some((208, .Stereo(slice + 1)))
+        .Stereo(slice) => if slice == 4 { .Some((24, .CompletionMail)) } else { .None }
+        .CompletionMail => .Some((1, .Interrupt))
+        .Interrupt => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Seed
+    Voice
+    Updates
+    Writeback
+    DelayRead
+    DelayWrite
+    Export(u64)
+    Return { bus: u64, chunk: u64 }
+    ReplaceAuxBHead
+    ReplaceAuxBTail
+    MonoHead
+    MonoTail
+    Final(FinalStep)
+}
+
+/// What the DSP does after a step: work for some slots, send the completion mail or interrupt.
+@derive(Copy)
+priv enum Publication { Next(u32), Mail, Interrupt }
+
+/// A DMA transfer of a step. `local` is the word address in DSP data memory.
+@derive(Copy)
+priv struct Transfer {
+    to_main: bool
+    address: u32
+    local: u64
+    len: u64
+}
+
+@derive(std.Json)
+struct List {
+    /// The command order of Super Smash Bros. Melee's sound library.
+    melee: bool = false
+    aux_effects: bool = false
+    @std.Json(omit_empty) replace_aux_b: Option<bool> = .None
+    /// Voices outside the measured shapes still run natively, clocked by the same estimate.
+    @std.Json(omit_empty) estimated_timing: Option<bool> = .None
+    used_buffers: Vec<u32> = []
+    @std.Json(default) scratch: DelayScratch
+    seed: u32
+    voice_address: u32
+    sends: Vec<u32>
+    returns: Vec<u32>
+    mono: u32
+    surround: u32
+    stereo: u32
+    first_voice: bool
+    visited: Vec<u32> = []
+    voice: Vec<u16>
+    planes: Vec<i32>
+    input: Vec<u8>
+    phase: Phase
+    uncovered: bool
+    delayed_voices: u64
+}
+
+/// Whether the buffers of a loaded list have their sizes.
+fn List.fits(list: List) -> bool {
+    list.sends.len() == 3 && list.returns.len() == 3 && list.voice.len() == 96 && list.planes.len() == PLANES * FRAME
+        && list.input.len() == 1920 && list.scratch.words.len() == SLICE
+}
+
+/// A voice at a steady rate far from its end needs no look ahead: its five slices read at most 250
+/// samples, and even ADPCM headers advance the cursor by fewer than 502 units.
+priv fn covered_steady_voice(voice: [u16], coefficient_words: u64) -> bool {
+    let known_source = (voice[4] == 0 && (voice[0x38] == 0 || voice[0x38] == 0x0a)) || (voice[4] == 1 && voice[0x38] == 0)
+    if voice[7] != 1 || voice[8] != 0 || voice[0x1b] != 0 || !no_updates(voice) || !known_source
+        || !(voice[6] == 0 || voice[6] == 8) || voice[5] > 1
+        || (voice[4] == 0 && coefficient_words < 512 * (voice[5].to_u64() + 1)) { return false }
+    let slice_advance = pair_at(voice, 0x53).to_u64() * SLICE
+    let (cursor, end) = (pair_at(voice, 0x3d), pair_at(voice, 0x3b))
+    slice_advance >= 11 * 65536 && slice_advance <= 50 * 65536 && end.saturating_sub(cursor) > 502
+}
+
+/// Reads the operands of the next command when it is `opcode`, and moves past it.
+priv fn take_command(words: [u16], mut at: u64, opcode: u16) -> Option<[u16]> from { words } {
+    let .Some(command) = command_at(.Early, words, at) else { return .None }
+    if command.opcode != opcode { return .None }
+    at = command.next
+    .Some(words[command.operands..])
+}
+
+priv fn starts_with(words: [u16], at: u64, opcode: u16) -> bool { at < words.len() && words[at] == opcode }
+
+/// Reads a list whose commands come in one of the orders with known timing. `play` allows voices
+/// and commands that only need to sound right.
+fn List.decode(words: [u16], play: bool) -> Option<List> {
+    let at: u64 = 0
+    let .Some(seed) = take_command(words, mut at, 0) else { return .None }
+    let melee = starts_with(words, at, 7)
+    let mono: u32 = 0
+    if melee {
+        let .Some(args) = take_command(words, mut at, 7) else { return .None }
+        mono = pair_at(args, 0)
+    }
+    let voice_address: u32 = 0
+    if starts_with(words, at, 2) {
+        let .Some(args) = take_command(words, mut at, 2) else { return .None }
+        if take_command(words, mut at, 3) is .None { return .None }
+        voice_address = pair_at(args, 0)
+        if voice_address == 0 { return .None }
+    }
+    if melee && voice_address == 0 { return .None }
+    let sends = std.Vec.filled(3, 0u32)
+    let returns = std.Vec.filled(3, 0u32)
+    let aux_effects = !melee || starts_with(words, at, 4)
+    let replace_aux_b = !melee && play
+    if aux_effects {
+        let .Some(first) = take_command(words, mut at, 4) else { return .None }
+        sends[1] = pair_at(first, 0)
+        returns[0] = pair_at(first, 2)
+        replace_aux_b = replace_aux_b && starts_with(words, at, 0x10)
+        let .Some(second) = take_command(words, mut at, if replace_aux_b { 0x10 } else { 5 }) else { return .None }
+        sends[2] = pair_at(second, 0)
+        returns[1] = pair_at(second, 2)
+    }
+    if !melee {
+        let .Some(main) = take_command(words, mut at, 6) else { return .None }
+        let .Some(source) = take_command(words, mut at, 0x11) else { return .None }
+        let .Some(result) = take_command(words, mut at, 9) else { return .None }
+        sends[0] = pair_at(main, 0)
+        mono = pair_at(source, 0)
+        returns[2] = pair_at(result, 0)
+    }
+    let .Some(output) = take_command(words, mut at, 0x0e) else { return .None }
+    if take_command(words, mut at, 0x0f) is .None { return .None }
+    .Some(List {
+        melee,
+        aux_effects,
+        replace_aux_b: flag(replace_aux_b),
+        estimated_timing: flag(play),
+        seed: pair_at(seed, 0),
+        voice_address,
+        scratch: DelayScratch.new(),
+        sends: move sends,
+        returns: move returns,
+        mono,
+        surround: pair_at(output, 0),
+        stereo: pair_at(output, 2),
+        first_voice: true,
+        voice: std.Vec.filled(96, 0u16),
+        planes: std.Vec.filled(PLANES * FRAME, 0i32),
+        input: std.Vec.filled(1920, 0u8),
+        phase: .Seed,
+        uncovered: false,
+        delayed_voices: 0,
+    })
+}
+
+/// Decodes the list that a CPU mail announced with `size` bytes.
+fn List.read(bytes: Option<[u8]>, size: u16, play: bool) -> Result<List, Fallback> {
+    if size == 0 || size % 4 != 0 { return .Err(.ListLength) }
+    let .Some(list) = bytes else { return .Err(.BadPointer) }
+    let words = std.Vec.filled(list.len() / 2, 0u16)
+    load_words(list, mut words)
+    if List.decode(words, play) is .Some(decoded) { return .Ok(decoded.clone()) }
+    .Err(.CommandLayout)
+}
+
+/// Adds a delay buffer. Returns false when it overlaps one of another voice.
+priv fn reserve_buffer(mut used: Vec<u32>, buffer: u32) -> bool {
+    for other in used {
+        if (if other > buffer { other - buffer } else { buffer - other }) <= 63 { return false }
+    }
+    insert_sorted(mut used, buffer)
+}
+
+fn List.send_size(list: List, bus: u64) -> u64 { if bus == 2 && is_set(list.replace_aux_b) { 1280 } else { 1920 } }
+
+/// Reads and decodes a list ahead of its DMA, and checks that all of it can run natively.
+priv fn list_ahead<M: Machine, S: accelerator.Memory>(
+    cx: Context<M>,
+    address: u32,
+    size: u16,
+    samples: S,
+    coefficients: [u16],
+    play: bool,
+    as_rust: bool,
+) -> Option<Fallback> {
+    match List.read(cx.probe(address & cx.address_mask(), size.to_u64()), size, play) {
+        .Err(reason) => .Some(reason)
+        .Ok(list) => list.preflight(cx, samples, coefficients, as_rust)
+    }
+}
+
+priv fn seeds_in_use(seeds: [u8]) -> u32 {
+    let count: u32 = 0
+    for i in 0..9u64 {
+        if std.bytes.load_u32_be(seeds, i * 6) != 0 { count += 1 }
+    }
+    count
+}
+
+/// Looks through the list and its voices before they start. The steps read everything again at
+/// the cycles of the DSP's transfers.
+fn List.preflight<M: Machine, S: accelerator.Memory>(
+    list: List,
+    cx: Context<M>,
+    samples: S,
+    coefficients: [u16],
+    as_rust: bool,
+) -> Option<Fallback> {
+    let mask = cx.address_mask()
+    let .Some(seeds) = cx.probe(list.seed & mask, 64) else { return .Some(.BadPointer) }
+    let in_use = seeds_in_use(seeds)
+    if !list.melee && in_use != 0 && in_use != 2 { return .Some(.SeedCount) }
+    for bus in 0..3u64 {
+        if cx.probe(list.sends[bus] & mask, list.send_size(bus)) is .None { return .Some(.BadPointer) }
+        if cx.probe(list.returns[bus] & mask, list.send_size((bus + 1) % 3)) is .None { return .Some(.BadPointer) }
+    }
+    for address in [list.mono, list.surround, list.stereo] {
+        if cx.probe(address & mask, PLANE_BYTES) is .None { return .Some(.BadPointer) }
+    }
+    let seen: Vec<u32> = []
+    let buffers: Vec<u32> = []
+    let planes: Vec<i32> = []
+    let voice = std.Vec.filled(96, 0u16)
+    let updates: [u16; 64] = [0; 64]
+    let address = list.voice_address
+    while address != 0 {
+        if !insert_sorted(mut seen, address & mask) { return .Some(.CyclicVoiceChain) }
+        let .Some(bytes) = cx.probe(address & mask, 192) else { return .Some(.BadPointer) }
+        load_words(bytes, mut voice)
+        let .Some(records) = cx.probe(pair_at(voice, 0x27) & mask, 128) else { return .Some(.BadPointer) }
+        if list.melee {
+            if !measured_melee_voice(voice, as_rust) { return .Some(.MeleeVoiceOperands) }
+            if voice[0x1b] != 0 {
+                let buffer = pair_at(voice, 0x1c) & mask
+                if cx.probe(buffer, 64) is .None { return .Some(.BadPointer) }
+                if !reserve_buffer(mut buffers, buffer) { return .Some(.AliasedDelayBuffer) }
+            }
+        } else if !covered_steady_voice(voice, coefficients.len()) {
+            if planes.is_empty() { planes = std.Vec.filled(PLANES * FRAME, 0i32) }
+            load_words(records, mut updates)
+            let timing = render_timed_voice(mut planes, mut voice, updates, samples, coefficients, seen.len() == 1)
+            let .Some(stats) = timing else { return .Some(.VoiceOperands) }
+            if stats.delay_seen { return .Some(.DelayBeforeList) }
+            if !stats.covered && !is_set(list.estimated_timing) { return .Some(.VoiceTiming) }
+        }
+        address = pair_at(voice, 0)
+    }
+    .None
+}
+
+/// The DMA that the next step does, if any.
+fn List.transfer(list: List) -> Option<Transfer> {
+    let locals: [u64; 3] = [0, 0x400, 0x7c0]
+    match list.phase {
+        .Seed => .Some(Transfer { to_main: false, address: list.seed, local: 0xe44, len: 64 })
+        .Voice => .Some(Transfer { to_main: false, address: list.voice_address, local: 0xb80, len: 192 })
+        .DelayRead => .Some(Transfer { to_main: false, address: pair_at(list.voice, 0x1c), local: 0xcc0, len: 64 })
+        .DelayWrite => .Some(Transfer { to_main: true, address: pair_at(list.voice, 0x1c), local: list.scratch.address, len: 64 })
+        .Updates => .Some(Transfer { to_main: false, address: pair_at(list.voice, 0x27), local: 0x3c0, len: 128 })
+        .Writeback => .Some(Transfer { to_main: true, address: list.voice_address, local: 0xb80, len: 192 })
+        .Export(bus) => .Some(Transfer { to_main: true, address: list.sends[bus], local: locals[bus], len: list.send_size(bus) })
+        .Return { bus, chunk } => .Some(Transfer {
+            to_main: false,
+            address: list.returns[bus].wrapping_add((chunk * 192).to_u32()),
+            local: (if bus == 0 { 0x400u64 } else { 0x7c0 }) + chunk * 96,
+            len: 192,
+        })
+        .MonoHead => .Some(Transfer { to_main: false, address: list.mono, local: 0xe44, len: 32 })
+        .MonoTail => .Some(Transfer { to_main: false, address: list.mono.wrapping_add(32), local: 0xe54, len: 608 })
+        .ReplaceAuxBHead => .Some(Transfer { to_main: false, address: list.returns[1], local: 0x7c0, len: 32 })
+        .ReplaceAuxBTail =>
+            .Some(Transfer { to_main: false, address: list.returns[1].wrapping_add(32), local: 0x7d0, len: 1248 })
+        .Final(.Surround) => .Some(Transfer { to_main: true, address: list.surround, local: 0x280, len: 640 })
+        .Final(.Stereo(slice)) => .Some(Transfer {
+            to_main: true,
+            address: list.stereo.wrapping_add((128 * slice).to_u32()),
+            local: 0x400 + 64 * slice,
+            len: 128,
+        })
+        .Final(_) => .None
+    }
+}
+
+/// Copies main memory to the input buffer at `at`.
+fn List.fetch<M: Machine>(mut list: List, mut cx: Context<M>, address: u32, at: u64, len: u64) -> bool {
+    cx.prepare_read(address, len)
+    let .Some(bytes) = cx.read(address, len) else { return false }
+    let target = list.input.slice_mut(at, at + len)
+    std.slice.copy_bytes(mut target, bytes)
+    true
+}
+
+/// Does the next step. `.None` means that the list can't go on natively.
+fn List.service<M: Machine, S: accelerator.Memory>(
+    mut list: List,
+    mut cx: Context<M>,
+    samples: S,
+    coefficients: [u16],
+    as_rust: bool,
+) -> Option<Publication> {
+    let mask = cx.address_mask()
+    let step: Option<(u32, Phase)> = match list.phase {
+        .Seed => list.seed_step(mut cx, list.seed & mask)
+        .Voice => list.voice_step(mut cx, mask, as_rust)
+        .Updates => list.updates_step(mut cx, mask, samples, coefficients)
+        .DelayRead => list.delay_read_step(mut cx, mask, samples, coefficients)
+        .DelayWrite => {
+            if list.scratch.is_unknown() { return .None }
+            let address = pair_at(list.voice, 0x1c) & mask
+            if !cx.prepare_write(address, 64) { return .None }
+            let bytes = cx.memory.range_mut(address, 64)
+            if list.scratch.address == 0 {
+                store_samples(list.planes[0..16], mut bytes)
+            } else {
+                for i in 0..SLICE { std.bytes.store_u16_be_slice(mut bytes, i * 2, list.scratch.words[i].to_u16()) }
+            }
+            .Some((14, .Writeback))
+        }
+        .Writeback => {
+            let address = list.voice_address & mask
+            if !cx.prepare_write(address, 192) { return .None }
+            let bytes = cx.memory.range_mut(address, 192)
+            store_words(list.voice, mut bytes)
+            list.voice_address = pair_at(list.voice, 0)
+            list.first_voice = false
+            if list.voice_address != 0 {
+                .Some((15, .Voice))
+            } else if list.melee && !list.aux_effects {
+                .Some((36, .Final(.Surround)))
+            } else {
+                .Some((37, .Export(1)))
+            }
+        }
+        .Export(bus) => {
+            let sent = export_planes(list.planes, bus)
+            if !cx.write(list.sends[bus] & mask, sent[0..list.send_size(bus)]) { return .None }
+            if bus == 0 {
+                .Some((30, .MonoHead))
+            } else if bus == 2 && is_set(list.replace_aux_b) {
+                .Some((15, .ReplaceAuxBHead))
+            } else {
+                .Some((21, .Return { bus: bus - 1, chunk: 0 }))
+            }
+        }
+        .ReplaceAuxBHead => {
+            if !list.fetch(mut cx, list.returns[1] & mask, 0, 32) { return .None }
+            .Some((14, .ReplaceAuxBTail))
+        }
+        .ReplaceAuxBTail => {
+            if !list.fetch(mut cx, (list.returns[1] & mask) + 32, 32, 1248) || !list.replace_aux_b_planes() { return .None }
+            .Some((1472, .Export(0)))
+        }
+        .Return { bus, chunk } => {
+            let offset = 192 * chunk
+            if !list.fetch(mut cx, (list.returns[bus] & mask) + offset.to_u32(), offset, 192) { return .None }
+            if chunk != 9 {
+                .Some((if chunk == 0 { 30 } else { 218 }, .Return { bus, chunk: chunk + 1 }))
+            } else {
+                if !add_return(mut list.planes, list.input) { return .None }
+                if bus == 0 {
+                    .Some((if is_set(list.replace_aux_b) { 426 } else { 428 }, .Export(2)))
+                } else if bus == 1 && !list.melee {
+                    .Some((426, .Export(0)))
+                } else {
+                    .Some((427, .Final(.Surround)))
+                }
+            }
+        }
+        .MonoHead => {
+            if !list.fetch(mut cx, list.mono & mask, 0, 32) { return .None }
+            .Some((15, .MonoTail))
+        }
+        .MonoTail => {
+            if !list.fetch(mut cx, (list.mono & mask) + 32, 32, 608) { return .None }
+            if !load_main(mut list.planes, list.input, !list.melee) { return .None }
+            if list.melee { .Some((1307, .Voice)) } else { .Some((1316, .Return { bus: 2, chunk: 0 })) }
+        }
+        .Final(.CompletionMail) => {
+            list.phase = .Final(.Interrupt)
+            return .Some(.Mail)
+        }
+        .Final(.Interrupt) => { return .Some(.Interrupt) }
+        .Final(step) => {
+            if !list.publish(mut cx, step, mask) { return .None }
+            if step.next() is .Some(next) { .Some((next.0, .Final(next.1))) } else { .None }
+        }
+    }
+    let .Some((slots, next)) = step else { return .None }
+    list.phase = next
+    .Some(.Next(slots))
+}
+
+fn List.seed_step<M: Machine>(mut list: List, mut cx: Context<M>, address: u32) -> Option<(u32, Phase)> {
+    cx.prepare_read(address, 64)
+    let .Some(bytes) = cx.read(address, 64) else { return .None }
+    ramp_planes(bytes, FRAME, mut list.planes)
+    let in_use = seeds_in_use(bytes)
+    if !list.melee && in_use != 0 && in_use != 2 { list.uncovered = true }
+    let extra = 159 * in_use
+    if list.melee { return .Some((2976 + extra, .MonoHead)) }
+    if list.voice_address != 0 { .Some((2974 + extra, .Voice)) } else { .Some((2977 + extra, .Export(1))) }
+}
+
+fn List.voice_step<M: Machine>(mut list: List, mut cx: Context<M>, mask: u32, as_rust: bool) -> Option<(u32, Phase)> {
+    let address = list.voice_address & mask
+    if !insert_sorted(mut list.visited, address) { return .None }
+    cx.prepare_read(address, 192)
+    let .Some(bytes) = cx.read(address, 192) else { return .None }
+    load_words(bytes, mut list.voice)
+    if list.melee {
+        if !measured_melee_voice(list.voice, as_rust) { return .None }
+        if list.voice[0x1b] != 0 {
+            let buffer = pair_at(list.voice, 0x1c) & mask
+            cx.prepare_read(buffer, 64)
+            if cx.read(buffer, 64) is .None || !reserve_buffer(mut list.used_buffers, buffer) { return .None }
+        }
+    }
+    .Some((31, .Updates))
+}
+
+fn List.updates_step<M: Machine, S: accelerator.Memory>(
+    mut list: List,
+    mut cx: Context<M>,
+    mask: u32,
+    samples: S,
+    coefficients: [u16],
+) -> Option<(u32, Phase)> {
+    let address = pair_at(list.voice, 0x27) & mask
+    cx.prepare_read(address, 128)
+    let .Some(bytes) = cx.read(address, 128) else { return .None }
+    let updates: [u16; 64] = [0; 64]
+    load_words(bytes, mut updates)
+    if list.melee && list.voice[0x1b] != 0 { return .Some((46, .DelayRead)) }
+    let rendered = if list.melee {
+        let silence: [i16; 32] = [0; 32]
+        render_melee_voice(mut list.planes, mut list.voice, samples, coefficients, list.first_voice, silence, updates)
+    } else {
+        render_timed_voice(mut list.planes, mut list.voice, updates, samples, coefficients, list.first_voice)
+    }
+    let .Some(timing) = move rendered else { return .None }
+    if !timing.covered && !is_set(list.estimated_timing) { list.uncovered = true }
+    if timing.delay_seen { list.delayed_voices += 1 }
+    let slots = timing.cycles - 31
+    if timing.scratch is .Some(scratch) { list.scratch = scratch.clone() }
+    .Some((slots, .Writeback))
+}
+
+fn List.delay_read_step<M: Machine, S: accelerator.Memory>(
+    mut list: List,
+    mut cx: Context<M>,
+    mask: u32,
+    samples: S,
+    coefficients: [u16],
+) -> Option<(u32, Phase)> {
+    let address = pair_at(list.voice, 0x1c) & mask
+    cx.prepare_read(address, 64)
+    let .Some(bytes) = cx.read(address, 64) else { return .None }
+    let history: [i16; 32] = [0; 32]
+    for i in 0..SLICE { history[i] = std.bytes.load_i16_be(bytes, i * 2) }
+    let none: [u16; 64] = [0; 64]
+    let rendered = render_melee_voice(mut list.planes, mut list.voice, samples, coefficients, list.first_voice, history, none)
+    let .Some(timing) = move rendered else { return .None }
+    let slots = timing.cycles - 31 - 46 - 14
+    if timing.scratch is .Some(scratch) { list.scratch = scratch.clone() }
+    .Some((slots, .DelayWrite))
+}
+
+/// Replaces auxiliary bus B with what the CPU returned, and adds it to the main bus.
+fn List.replace_aux_b_planes(mut list: List) -> bool {
+    for i in 0..2 * FRAME {
+        let value = std.bytes.load_i32_be(list.input, i * 4)
+        list.planes[6 * FRAME + i] = value
+        let main = list.planes[i].to_i64()
+        let sum = if i < FRAME { main + value.to_i64() } else { main - value.to_i64() }
+        if sum != sum.to_i32().to_i64() { return false }
+        list.planes[i] = sum.to_i32()
+    }
+    true
+}
+
+/// Writes the surround plane, or one part of the stereo output.
+fn List.publish<M: Machine>(list: List, mut cx: Context<M>, step: FinalStep, mask: u32) -> bool {
+    if step is .Stereo(slice) {
+        let offset = 128 * slice
+        let stereo = stereo_output(list.planes)
+        return cx.write((list.stereo & mask) + offset.to_u32(), stereo[offset..offset + 128])
+    }
+    let address = list.surround & mask
+    if !cx.prepare_write(address, PLANE_BYTES) { return false }
+    let bytes = cx.memory.range_mut(address, PLANE_BYTES)
+    store_samples(list.planes[2 * FRAME..3 * FRAME], mut bytes)
+    true
+}
+
+fn FinalStep.name(step: FinalStep) -> str {
+    match step {
+        .Surround => "Surround"
+        .Stereo(_) => "Stereo"
+        .CompletionMail => "CompletionMail"
+        .Interrupt => "Interrupt"
+    }
+}
+
+impl std.Json for FinalStep {
+    fn to_json(step: FinalStep, mut out: [u8], mut at: u64) {
+        if step is .Stereo(slice) {
+            put_variant(mut out, mut at, "Stereo", slice)
+        } else {
+            std.Json.to_json(step.name(), mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FinalStep fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FinalStep fails { std.json.Bad } {
+        let start = at
+        let (name, holds) = read_variant(bytes, mut at)?
+        if holds && name == "Stereo" {
+            let slice: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+            expect(bytes, mut at, .Close, "the end of a variant")?
+            return .Stereo(slice)
+        }
+        if !holds {
+            for step in [FinalStep.Surround, .CompletionMail, .Interrupt] {
+                if step.name() == name { return step }
+            }
+        }
+        fail bad(start, "a final publication")
+    }
+
+    fn absent() -> FinalStep fails { std.json.Bad } { fail bad(0, "a final publication") }
+}
+
+@derive(std.Json)
+priv struct ReturnPhase { bus: u64, chunk: u64 }
+
+const PLAIN_PHASES: [(Phase, str); 10] = [
+    (.Seed, "Seed"), (.Voice, "Voice"), (.Updates, "Updates"), (.Writeback, "Writeback"), (.DelayRead, "DelayRead"),
+    (.DelayWrite, "DelayWrite"), (.ReplaceAuxBHead, "ReplaceAuxBHead"), (.ReplaceAuxBTail, "ReplaceAuxBTail"),
+    (.MonoHead, "MonoHead"), (.MonoTail, "MonoTail"),
+]
+
+impl std.Json for Phase {
+    fn to_json(phase: Phase, mut out: [u8], mut at: u64) {
+        match phase {
+            .Export(bus) => put_variant(mut out, mut at, "Export", bus)
+            .Return { bus, chunk } => put_variant(mut out, mut at, "Return", ReturnPhase { bus, chunk })
+            .Final(step) => put_variant(mut out, mut at, "Final", step)
+            _ => {
+                for (plain, name) in PLAIN_PHASES {
+                    if plain == phase { std.Json.to_json(name, mut out, mut at) }
+                }
+            }
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Phase fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Phase fails { std.json.Bad } {
+        let start = at
+        let (name, holds) = read_variant(bytes, mut at)?
+        if !holds {
+            for (plain, plain_name) in PLAIN_PHASES {
+                if plain_name == name { return plain }
+            }
+            fail bad(start, "a list phase")
+        }
+        let phase: Phase = .Seed
+        if name == "Export" {
+            let bus: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+            phase = .Export(bus)
+        } else if name == "Return" {
+            let place: ReturnPhase = std.Json.from_json_at(bytes, mut at, depth + 1)?
+            phase = .Return { bus: place.bus, chunk: place.chunk }
+        } else if name == "Final" {
+            let step: FinalStep = std.Json.from_json_at(bytes, mut at, depth + 1)?
+            phase = .Final(step)
+        } else {
+            fail bad(start, "a list phase")
+        }
+        expect(bytes, mut at, .Close, "the end of a variant")?
+        phase
+    }
+
+    fn absent() -> Phase fails { std.json.Bad } { fail bad(0, "a list phase") }
+}

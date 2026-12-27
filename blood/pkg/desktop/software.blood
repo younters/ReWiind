@@ -1,0 +1,350 @@
+/// The picture without the GPU renderer: the machine draws, and its fields go through the window's back end, or
+/// back to a run without a window. Ported from crates/runtime/src/desktop/screen.rs.
+namespace desktop
+
+/// Whether the GPU renderer draws by these options. In a window it does unless they say otherwise, and without one
+/// only when they ask for it.
+pub fn Arguments.draws_by_gpu(a: Arguments) -> bool {
+    if a.headless { a.gpu == .Some(true) || a.gpu is .None && a.settings.gpu } else { a.gpu != .Some(false) }
+}
+
+/// Refuses what the software renderer of a window does not have. `choose_display` weighed the saved options already, so
+/// only those of the line count. `check_shell` has the rules without a window.
+pub fn Arguments.check_renderer(a: Arguments) fails { Refused } {
+    if !a.draws_by_gpu() && a.wants_gpu() { fail Refused { reason: "The supplied graphics options require the GPU renderer." } }
+}
+
+/// A picture as the window shows it: a progressive field, or two woven ones.
+priv struct SoftwarePicture { rgb: Vec<u8>, size: [u32; 2], wide: bool, time: u64 }
+
+priv struct ShownPicture { image: gpu.DisplayPicture, own: SoftwarePicture }
+
+priv struct SoftwareScreen {
+    d: gpu.Device
+    presenter: gpu.Presenter
+    /// Without a window the fields go back with their pixels.
+    in_window: bool
+    keeps_pixels: bool
+    options: WindowOptions
+    core_hz: u32
+    canvas: [u32; 2]
+    pacer: Pacer<SoftwarePicture>
+    /// The field before, and whether it was wide.
+    before: Option<(render.Frame, bool)> = .None
+    /// The last picture, for a window that changes.
+    last: Option<ShownPicture> = .None
+    /// Other options, prepared for the next field, and whether they hold from there.
+    prepared: Option<WindowOptions> = .None
+    commit: bool = false
+    /// The commands of `--record-render`, one recording at most.
+    reader: render.Reader = render.Reader.for_worker()
+    recordings: Vec<Recording>
+    showing: Showing = Showing {}
+    over: Overlaid = Overlaid {}
+}
+
+priv fn SoftwareScreen.open(setup: GraphicsSetup) -> SoftwareScreen needs { gfx.Gpu, Surface, std.sys.Fs } fails { gpu.Refused } {
+    let recordings: Vec<Recording> = []
+    if setup.record is .Some(path) { recordings.push(Recording.start(path)?) }
+    let d = gpu.Device.new()
+    let presenter = gpu.Presenter.new(mut d)
+    let in_window = setup.pixels == .Shown
+    presenter.set_filter(mut d, setup.options.filter)
+    if in_window {
+        Surface.set_vsync(setup.options.timing.vsync_on())
+        if setup.canvas[0] != 0 && setup.canvas[1] != 0 { Surface.resize(setup.canvas) }
+    }
+    SoftwareScreen {
+        d, presenter, in_window, keeps_pixels: setup.pixels == .Captured, options: setup.options, core_hz: setup.core_hz, canvas: setup.canvas
+        pacer: Pacer.new<SoftwarePicture>(setup.options.timing.pacing, setup.core_hz), recordings
+    }
+}
+
+/// The graphics task of a machine that draws for itself. Runs like `serve_graphics`, which closes the channels.
+fn serve_software(
+    setup: GraphicsSetup, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, frames: std.sync.Channel<Result<render.Frame, str>>
+    ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { gfx.Gpu, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let s = SoftwareScreen.open(setup)?
+        news.with_mutex { mut n => n[0].in_software = true }
+        let _ = ready.send(.Ok(()))
+        try {
+            s.serve(jobs, spares, frames, ready, news)?
+            for own in mut s.recordings { own.save()? }
+        } catch { gpu.Refused { reason } => { let _ = frames.send(.Err(reason)) } }
+        s.close()
+    } catch { gpu.Refused { reason } => { let _ = ready.send(.Err(reason)) } }
+}
+
+/// The graphics task of a run without a window whose machine draws for itself. It needs no GPU.
+pub fn serve_without_gpu(
+    setup: GraphicsSetup, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, replies: std.sync.Sink<Vec<u8>>,
+    frames: std.sync.Channel<Result<render.Frame, str>>, ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let null = std.sync.Shared.new_mutex<gfx.Null>(gfx.Null.for_players())
+    provide { gfx.NullGpu(null), NoSurface, NoLastWrites } { serve_graphics(setup, jobs, spares, replies, frames, ready, news) }
+    let lost = null.with_mutex { mut n => n.lost }
+    if lost != 0 { std.sys.Stdio.eprintln("graphics: commands named $lost textures that were let go before") }
+    std.sync.Shared.release_mutex(move null)
+}
+
+priv fn SoftwareScreen.serve(
+    mut s: SoftwareScreen, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, frames: std.sync.Channel<Result<render.Frame, str>>
+    ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { gfx.Gpu, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    let retry: Option<u64> = .None
+    loop {
+        let wake = retry
+        if wake is .None { wake = s.pacer.next_time() }
+        let next: Option<GraphicsJob> = .None
+        if wake is .Some(time) {
+            next = jobs.recv_timeout(time.saturating_sub(std.sys.Clock.now())).ok()
+            if next is .None && jobs.is_closed() && jobs.len() == 0 { return }
+        } else {
+            next = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => return }
+        }
+        if move next is .Some(job) {
+            match move job {
+                .Field { frame, wide } => { let _ = frames.send(.Ok(s.take_field(move frame, wide))) }
+                .Packet { kind, bytes, images } => {
+                    news.with_mutex { mut n => n[0].taken += 1 }
+                    s.record_packet(kind, bytes, move images)?
+                    let _ = spares.try_send(move bytes)
+                }
+                .Resize(size) => {
+                    s.canvas = size
+                    if size[0] != 0 && size[1] != 0 { Surface.resize(size) }
+                    s.showing.again = true
+                }
+                .Reset => {
+                    s.forget_pictures()
+                    for own in mut s.recordings { own.add(.Reset, s.reader.images())? }
+                }
+                .Reanchor => s.drop_waiting()
+                .PrepareDisplay(options) => {
+                    s.prepare(options)
+                    let _ = ready.send(.Ok(()))
+                }
+                .CommitDisplay => s.commit = true
+                .Presented => {}
+                .KeepPicture(place) => s.keep_picture(place)
+                .Interface => if s.over.hear(news) { s.showing.again = true }
+                // It has none.
+                .TellFigures => { let _ = ready.send(.Ok(())) }
+            }
+        }
+        retry = s.show_due(news)?
+        s.over.settle(news)
+    }
+}
+
+/// The machine reads its own memory, so all that comes is what a recording keeps.
+priv fn SoftwareScreen.record_packet(mut s: SoftwareScreen, kind: u32, bytes: [u8], move images: Vec<render.Image>) needs { std.sys.Fs } fails { gpu.Refused } {
+    match kind {
+        COMMANDS | FIELD | RESET => if s.recordings.is_empty() { return }
+        PEEK | COPY => fail gpu.Refused { reason: "the software renderer has no answer to graphics packet $kind" }
+        _ => return
+    }
+    s.reader.take_images(move images)
+    s.reader.append(bytes)
+    loop {
+        let next = try { s.reader.read()? } catch { broken => fail gpu.Refused { reason: stream_text(broken) } }
+        let .Some(command) = move next else { return }
+        for own in mut s.recordings { own.add(command, s.reader.images())? }
+    }
+}
+
+/// Takes a field in, and gives back what the session gets of it. An interlaced one is shown with the field before; until
+/// there is one, the window keeps its picture.
+priv fn SoftwareScreen.take_field(mut s: SoftwareScreen, move frame: render.Frame, wide: bool) -> render.Frame needs { gfx.Gpu, Surface, std.sys.Clock } {
+    let bare = render.Frame { rgb: Vec.new(), ..frame.clone() }
+    if !s.in_window { return if s.keeps_pixels { frame } else { bare } }
+    if s.commit { s.commit_display() }
+    let picture: Option<SoftwarePicture> = .None
+    let size: [u32; 2] = [frame.width.to_u32(), frame.height.to_u32()]
+    if frame.width == 0 || frame.height == 0 || frame.rgb.len() < frame.width * frame.height * 3 { return bare }
+    if frame.interlaced {
+        let other: Option<render.Frame> = .None
+        if s.before is .Some(before) && before.1 == wide { other = .Some(before.0.clone()) }
+        if whole_frame(frame, other) is .Some(rgb) { picture = .Some(SoftwarePicture { rgb, size: [size[0], size[1] * 2], wide, time: frame.time }) }
+    } else {
+        picture = .Some(SoftwarePicture { rgb: frame.rgb[..frame.width * frame.height * 3].to_vec(), size, wide, time: frame.time })
+    }
+    if move picture is .Some(own) {
+        let dropped: Vec<SoftwarePicture> = []
+        s.pacer.push(std.sys.Clock.now(), FieldTime.of(frame), move own, mut dropped)
+    }
+    s.before = .Some((move frame, wide))
+    bare
+}
+
+/// Shows the newest picture that is due, or the last one again: the window changed or took none. Gives the time to try
+/// again when the window has no room.
+priv fn SoftwareScreen.show_due(mut s: SoftwareScreen, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) -> Option<u64> needs { gfx.Gpu, Surface, std.sys.Clock } fails { gpu.Refused } {
+    let _ = s.showing.settle()?
+    let now = std.sys.Clock.now()
+    let dropped: Vec<SoftwarePicture> = []
+    let due = s.pacer.pick(now, mut dropped)
+    if !due && (!s.showing.again || (s.last is .None)) { return .None }
+    if s.canvas[0] == 0 || s.canvas[1] == 0 { return if due { .Some(s.pacer.refused(now)) } else { .None } }
+    if !s.showing.is_free() { return .Some(s.pacer.refused(now)) }
+    if due && (s.pacer.shown(now) is .Some(own)) {
+        s.forget_shown()
+        s.last = .Some(ShownPicture { image: gpu.DisplayPicture.from_rgb(mut s.d, own.size, own.rgb), own })
+    }
+    s.draw()
+    if due { s.tell_pointer(news) }
+    if s.showing.again { .Some(s.pacer.refused(now)) } else { .None }
+}
+
+/// Draws the last picture and gives it to the window.
+priv fn SoftwareScreen.draw(mut s: SoftwareScreen) needs { gfx.Gpu, Surface } {
+    let shown: Option<(gpu.DisplayPicture, bool)> = .None
+    if s.last is .Some(last) { shown = .Some((last.image, last.own.wide)) }
+    let .Some((image, wide)) = shown else { return }
+    let format = gfx.Gpu.surface_format() ?? .Bgra8
+    let target = gfx.Gpu.acquire_surface()
+    let viewport = image.viewport(s.canvas, wide, s.options.filter.fit)
+    let over = s.over.over(s.canvas, image.top.id)
+    let _ = s.presenter.present_display(mut s.d, image, gpu.Destination { target, format, viewport }, over)
+    let _ = s.showing.give(target)
+    s.d.destroy_retired()
+}
+
+/// Gives the pointer's calibration the picture that was just shown, if it waits for one.
+priv fn SoftwareScreen.tell_pointer(s: SoftwareScreen, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) {
+    let .Some(wish) = news.with_mutex({ mut n => n[0].wish }) else { return }
+    let .Some(last) = s.last else { return }
+    let look = PictureLook { time: last.own.time, size: [last.own.size[0].to_u64(), last.own.size[1].to_u64()] }
+    let wanted = if wish.from is .Some(from) { look.time >= from } else { false }
+    news.with_mutex { mut n =>
+        n[0].add_look(look)
+        if wanted && n[0].seen is .None { n[0].seen = .Some(SeenPicture { time: look.time, size: look.size, rgb: last.own.rgb.clone() }) }
+    }
+}
+
+/// Shows the last picture with what can change at once.
+priv fn SoftwareScreen.prepare(mut s: SoftwareScreen, options: WindowOptions) needs { gfx.Gpu } {
+    s.options.filter = options.filter
+    s.presenter.set_filter(mut s.d, options.filter)
+    if options.aspect == .Off && (std.mem.replace(mut s.last, .None) is .Some(last)) {
+        let own = move last
+        own.own.wide = false
+        s.last = .Some(move own)
+    }
+    s.prepared = .Some(options)
+    s.showing.again = true
+}
+
+priv fn SoftwareScreen.commit_display(mut s: SoftwareScreen) needs { Surface } {
+    s.commit = false
+    let .Some(options) = std.mem.replace(mut s.prepared, .None) else { return }
+    s.options = options
+    s.pacer = Pacer.new<SoftwarePicture>(options.timing.pacing, s.core_hz)
+    Surface.set_vsync(options.timing.vsync_on())
+}
+
+priv fn SoftwareScreen.keep_picture(s: SoftwareScreen, place: SlotPicture) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(last) = s.last else { return }
+    let shape: [u64; 2] = if last.own.wide { [16, 9] } else { [4, 3] }
+    try { place.write(last.own.rgb, [last.own.size[0].to_u64(), last.own.size[1].to_u64()], shape)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("state picture: ${place.path()}: ${os_text(kind)}")
+    }
+}
+
+priv fn SoftwareScreen.drop_waiting(mut s: SoftwareScreen) {
+    let dropped: Vec<SoftwarePicture> = []
+    s.pacer.reset(mut dropped)
+}
+
+priv fn SoftwareScreen.forget_shown(mut s: SoftwareScreen) { if std.mem.replace(mut s.last, .None) is .Some(old) { old.image.close(mut s.d) } }
+
+priv fn SoftwareScreen.forget_pictures(mut s: SoftwareScreen) {
+    s.drop_waiting()
+    s.forget_shown()
+    s.before = .None
+}
+
+priv fn SoftwareScreen.close(mut s: SoftwareScreen) needs { gfx.Gpu } {
+    s.forget_pictures()
+    s.over.close()
+    s.presenter.close(mut s.d)
+    s.d.release_dropped()
+}
+
+priv fn software_field(number: u64, even: bool, interlaced: bool) -> render.Frame {
+    render.Frame { number, time: number * 100, field_cycles: 100, width: 4, height: 2, even, interlaced, rgb: Vec.filled<u8>(24, number.to_u8()) }
+}
+
+priv fn plain_setup(pixels: FieldPixels) -> GraphicsSetup {
+    let image = gpu.WindowImage { scale: 1, anisotropy: 1, msaa: 1, hud: .None }
+    GraphicsSetup { pixels, options: WindowOptions { image, timing: Timing { pacing: .Immediate }, aspect: .Off, filter: render.display.Options {} }, canvas: [320, 240], core_hz: 100, in_software: true }
+}
+
+/// Plays a few fields to the task and gives what came back of them.
+priv fn drive_software(pixels: FieldPixels, sent: [render.Frame], wish: Option<PictureWish>) -> (Vec<render.Frame>, Option<SeenPicture>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let jobs = std.sync.Channel.new<GraphicsJob>(GRAPHICS_QUEUE)
+    let (spares, replies) = (std.sync.Channel.unbounded<Vec<u8>>(), std.sync.Channel.unbounded<Vec<u8>>())
+    let (used, answers) = (spares.sink(), replies.sink())
+    let frames = std.sync.Channel.unbounded<Result<render.Frame, str>>()
+    let ready = std.sync.Channel.unbounded<Result<(), str>>()
+    let news = share_news(GraphicsNews { wish })
+    for frame in sent { let _ = jobs.send(.Field { frame: frame.clone(), wide: false }) }
+    jobs.close()
+    serve_without_gpu(plain_setup(pixels), jobs, used, answers, frames, ready, news)
+    let back: Vec<render.Frame> = []
+    loop {
+        let next: Result<render.Frame, str> = try { frames.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if move next is .Ok(frame) { back.push(move frame) }
+    }
+    let seen = news.with_mutex { mut n => std.mem.replace(mut n[0].seen, .None) }
+    used.release()
+    answers.release()
+    spares.release()
+    replies.release()
+    jobs.release()
+    frames.release()
+    ready.release()
+    std.sync.Shared.release_mutex(move news)
+    (back, seen)
+}
+
+test "a run without a window gets the machine's own fields back" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let sent = [software_field(0, true, false), software_field(1, false, false)]
+        let whole = drive_software(.Captured, sent, .None).0
+        assert whole.len() == 2 && whole[0].rgb == sent[0].rgb && whole[1].rgb == sent[1].rgb
+        let bare = drive_software(.Unread, sent, .None).0
+        assert bare.len() == 2 && bare[1].number == 1 && bare[1].rgb.is_empty()
+    }
+}
+
+test "a window weaves the fields that belong together" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let wish: Option<PictureWish> = .Some(PictureWish { from: .Some(0) })
+        // The first field alone is no picture.
+        let (back, seen) = drive_software(.Shown, [software_field(1, true, true)], wish)
+        assert back.len() == 1 && back[0].rgb.is_empty() && seen is .None
+        let (_, pair) = drive_software(.Shown, [software_field(1, true, true), software_field(2, false, true)], wish)
+        let .Some(picture) = pair else {
+            assert false
+            return
+        }
+        assert picture.size == [4, 4] && picture.time == 200
+        // The odd field is on top.
+        assert picture.rgb[0] == 2 && picture.rgb[12] == 1 && picture.rgb[24] == 2 && picture.rgb[36] == 1
+    }
+}
+
+test "the software renderer is what a run without a window has unless told otherwise" {
+    let headless = Arguments { headless: true }
+    assert !headless.draws_by_gpu() && (Arguments {}).draws_by_gpu()
+    assert (Arguments { gpu: .Some(true), ..headless.clone() }).draws_by_gpu() && !(Arguments { gpu: .Some(false) }).draws_by_gpu()
+    let refused = Arguments { gpu: .Some(false), exact_copies: true }
+    let told = try {
+        refused.check_renderer()?
+        false
+    } catch { Refused { .. } => true }
+    assert told
+}

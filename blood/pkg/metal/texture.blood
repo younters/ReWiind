@@ -1,0 +1,173 @@
+/// Private textures, mip views, the spare pool and samplers.
+namespace metal
+
+/// `MTLTextureType`, `MTLStorageMode` and `MTLTextureUsage` values.
+const TYPE_2D: u64 = 2
+priv const TYPE_2D_MULTISAMPLE: u64 = 4
+const STORAGE_SHARED: u64 = 0
+const STORAGE_PRIVATE: u64 = 2
+const USAGE_READ: u64 = 1
+const USAGE_TARGET: u64 = 4
+
+priv fn valid(d: gfx.TextureDesc) -> bool {
+    if d.width == 0 || d.height == 0 || d.width > MAX_TEXTURE_SIZE || d.height > MAX_TEXTURE_SIZE { return false }
+    let max_levels = 32 - std.num.max(d.width, d.height).leading_zeros()
+    if d.levels == 0 || d.levels > max_levels { return false }
+    let multisampled = (d.samples == 2 || d.samples == 4 || d.samples == 8) && d.levels == 1 && d.roles & gfx.TARGET != 0
+    d.samples == 1 || multisampled
+}
+
+/// Four bytes a sample, with a conservative bound for the mip chain.
+priv fn byte_size(d: gfx.TextureDesc) -> u64 {
+    d.width.to_u64() * d.height.to_u64() * d.samples.to_u64() * (if d.levels > 1 { 8u64 } else { 4 })
+}
+
+@derive(Copy)
+priv struct View { base: u32, count: u32, object: Obj }
+
+/// A texture made as its description says, or, with a nil object, an empty table slot.
+pub struct Texture {
+    pub object: Obj = NIL
+    pub desc: gfx.TextureDesc = gfx.TextureDesc { width: 0, height: 0, roles: 0 }
+    /// Mip levels nothing has written since the texture was handed out, a bit each. They must read
+    /// as zero.
+    pub unwritten: u32 = 0
+    views: Vec<View> = Vec.new()
+}
+
+/// A private texture. Every new texture can be a render target, so it can be cleared.
+pub fn Texture.create(device: Device, desc: gfx.TextureDesc) -> Texture needs { Sys } fails { Error } {
+    if !valid(desc) { fail Error { kind: .Validation, message: "invalid Metal texture descriptor" } }
+    let .Some(object) = new_private(device, desc) else { fail Error { kind: .OutOfMemory, message: "Metal texture allocation failed" } }
+    Texture { object, desc }
+}
+
+/// Marks mip `level` as written as a whole, or about to be, and tells whether it was unwritten.
+pub fn Texture.mark_written(mut t: Texture, level: u32) -> bool {
+    let bit = 1u32 << level
+    let fresh = t.unwritten & bit != 0
+    t.unwritten &= bit ^ 0xffffffff
+    fresh
+}
+
+pub fn Texture.extent(t: Texture, level: u32) -> (u32, u32) {
+    assert level < t.desc.levels && level < 32
+    (std.num.max(t.desc.width >> level, 1), std.num.max(t.desc.height >> level, 1))
+}
+
+/// Traps when `rect` is outside mip `level`.
+pub fn Texture.check(t: Texture, level: u32, rect: gfx.Rect) {
+    let (width, height) = t.extent(level)
+    assert fits(width.to_u64(), rect.x.to_u64(), rect.width.to_u64())
+    assert fits(height.to_u64(), rect.y.to_u64(), rect.height.to_u64())
+}
+
+/// The texture itself for its whole mip chain, else a cached view of `count` mips from `base` (0
+/// for all the rest).
+pub fn Texture.mips(mut t: Texture, device: Device, base: u32, count: u32) -> Obj needs { Sys } {
+    let levels = t.desc.levels
+    assert base < levels && count <= levels - base
+    let count = if count == 0 { levels - base } else { count }
+    if base == 0 && count == levels { return t.object }
+    for view in t.views { if view.base == base && view.count == count { return view.object } }
+    let ty = if t.desc.samples == 1 { TYPE_2D } else { TYPE_2D_MULTISAMPLE }
+    let made = Sys.new_view(t.object, device.selectors.view, pixel_format(t.desc.format), ty, base.to_u64(), count.to_u64(), 0, 1)
+    assert made is .Some(_)
+    let object = made ?? NIL
+    t.views.push(View { base, count, object })
+    object
+}
+
+/// Lets go of the texture and its views once `serial` completes.
+fn Texture.retire(t: Texture, mut queue: Queue, serial: u64) needs { Sys } {
+    for view in t.views { queue.retire(view.object, serial) }
+    queue.retire(t.object, serial)
+}
+
+priv fn new_private(device: Device, d: gfx.TextureDesc) -> Option<Obj> needs { Sys } {
+    let descriptor = Sys.new(Sys.texture_descriptor())
+    defer let_go(descriptor)
+    Sys.set_texture_type(descriptor, if d.samples > 1 { TYPE_2D_MULTISAMPLE } else { TYPE_2D })
+    Sys.set_pixel_format(descriptor, pixel_format(d.format))
+    Sys.set_width(descriptor, d.width.to_u64())
+    Sys.set_height(descriptor, d.height.to_u64())
+    Sys.set_levels(descriptor, d.levels.to_u64())
+    Sys.set_samples(descriptor, d.samples.to_u64())
+    Sys.set_storage(descriptor, STORAGE_PRIVATE)
+    Sys.set_usage(descriptor, if d.roles & gfx.SAMPLED != 0 { USAGE_TARGET | USAGE_READ } else { USAGE_TARGET })
+    Sys.new_texture(device.object, descriptor)
+}
+
+/// A private BGRA8 render target: the presenter's offscreen surface.
+fn new_target(device: Device, width: u32, height: u32) -> Option<Obj> needs { Sys } {
+    new_private(device, gfx.TextureDesc { width, height, format: .Bgra8, roles: gfx.TARGET })
+}
+
+priv struct Spare { texture: Texture, serial: u64 }
+
+/// Destroyed textures kept for reuse by an identical description once their last use completed.
+pub struct Spares { spares: Vec<Spare> = Vec.new(), bytes: u64 = 0 }
+
+priv const SPARE_BUDGET: u64 = 64 << 20
+
+/// A spare made exactly as `desc` whose last use has completed.
+pub fn Spares.take(mut s: Spares, desc: gfx.TextureDesc, done: u64) -> Option<Texture> {
+    for i in 0..s.spares.len() {
+        if s.spares[i].serial > done || s.spares[i].texture.desc != desc { continue }
+        let last = s.spares.len() - 1
+        s.spares.swap(i, last)
+        let texture = std.mem.replace(mut s.spares[last].texture, Texture {})
+        s.spares.truncate(last)
+        s.bytes -= byte_size(desc)
+        return .Some(texture)
+    }
+    .None
+}
+
+/// Keeps `texture`, last used at `serial`, or retires it when the pool is full.
+pub fn Spares.put(mut s: Spares, move texture: Texture, serial: u64, mut queue: Queue) needs { Sys } {
+    let bytes = byte_size(texture.desc)
+    if bytes > SPARE_BUDGET - s.bytes {
+        texture.retire(mut queue, serial)
+        return
+    }
+    s.bytes += bytes
+    s.spares.push(Spare { texture: move texture, serial })
+}
+
+pub fn Spares.clear(mut s: Spares, mut queue: Queue, serial: u64) needs { Sys } {
+    for spare in s.spares { spare.texture.retire(mut queue, serial) }
+    s.spares.clear()
+    s.bytes = 0
+}
+
+/// A sampler, which the caller releases. Anisotropy is done in the shader on Metal, so samplers
+/// never carry it.
+pub fn new_sampler(device: Device, desc: gfx.SamplerDesc) -> Obj needs { Sys } fails { Error } {
+    if desc.max_anisotropy > 1 || !(desc.lod_min >= 0.0 && desc.lod_max >= desc.lod_min) {
+        fail Error { kind: .Validation, message: "unsupported Metal sampler descriptor" }
+    }
+    let descriptor = Sys.new(Sys.sampler_descriptor())
+    defer let_go(descriptor)
+    Sys.set_address_s(descriptor, address_mode(desc.address_u))
+    Sys.set_address_t(descriptor, address_mode(desc.address_v))
+    Sys.set_address_r(descriptor, 0)
+    Sys.set_min_filter(descriptor, desc.min.index())
+    Sys.set_mag_filter(descriptor, desc.mag.index())
+    // Metal's "not mipmapped" comes before nearest and linear.
+    Sys.set_mip_filter(descriptor, desc.mipmap.index() + 1)
+    Sys.set_lod_min(descriptor, desc.lod_min)
+    Sys.set_lod_max(descriptor, desc.lod_max)
+    let made = Sys.new_sampler(device.object, descriptor)
+    let .Some(sampler) = made else { fail Error { kind: .OutOfMemory, message: "Metal sampler allocation failed" } }
+    sampler
+}
+
+/// `MTLSamplerAddressMode`: clamp to edge 0, repeat 2, mirror repeat 3.
+priv fn address_mode(mode: gfx.AddressMode) -> u64 {
+    match mode {
+        .ClampToEdge => 0
+        .Repeat => 2
+        .MirrorRepeat => 3
+    }
+}

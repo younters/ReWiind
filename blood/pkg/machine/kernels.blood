@@ -1,0 +1,462 @@
+/// Recognising loops that fill, copy or compare memory (spec 05b section 2). Each address must
+/// advance by exactly what one iteration touches. The data must be a value that stays the same, or
+/// what the same iteration loaded.
+namespace machine
+
+@derive(Copy, Eq, Show)
+pub enum Operation { Fill, Copy, Compare }
+
+/// Why a call or a loop goes on as guest code.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Reason {
+    Structure
+    CodeChange
+    Inputs
+    Access
+    Alias
+    Region
+    Fault
+    Observation
+    PendingCopy
+    UnseenDomain
+    TooLittleWork
+    Disabled
+}
+
+/// The names in the run's report.
+pub const REASON_NAMES: [str; 12] = [
+    "structural_rejection", "code_change", "unresolved_inputs_or_outputs", "access_or_alignment"
+    "physical_overlap", "region", "fault", "event_or_observation_bound", "pending_copy", "unseen_domain"
+    "below_break_even", "disabled"
+]
+
+/// The value of a register within an iteration, in terms of those at its start.
+@derive(Copy, Eq)
+enum Term {
+    /// A register, or zero, plus a number.
+    Sum { base: Option<u8>, offset: i32 }
+    /// What the load with this number gave.
+    Loaded(u64)
+}
+
+priv fn number(value: u32) -> Term { .Sum { base: .None, offset: value.to_i32() } }
+
+priv fn narrow(value: i64) -> i32 fails { Reason } {
+    if value < -0x8000_0000 || value > 0x7fff_ffff { fail .Structure }
+    value.to_i32()
+}
+
+/// Adds two terms, one of them a number.
+fn Term.plus(a: Term, b: Term) -> Term fails { Reason } {
+    let .Sum { base: left, offset: x } = a else { fail .Structure }
+    let .Sum { base: right, offset: y } = b else { fail .Structure }
+    if left.is_some() && right.is_some() { fail .Structure }
+    .Sum { base: if left.is_some() { left } else { right }, offset: narrow(x.to_i64() + y.to_i64())? }
+}
+
+fn Term.minus(a: Term, amount: i32) -> Term fails { Reason } {
+    let .Sum { base, offset } = a else { fail .Structure }
+    .Sum { base, offset: narrow(offset.to_i64() - amount.to_i64())? }
+}
+
+/// How far the term moves in each iteration.
+fn Term.stride(term: Term, steps: [i32; 32]) -> i32 fails { Reason } {
+    let .Sum { base, .. } = term else { fail .Structure }
+    if base is .Some(register) { steps[register.to_u64()] } else { 0 }
+}
+
+fn Term.value(term: Term, cpu: ppc.Cpu) -> u32 fails { Reason } {
+    let .Sum { base, offset } = term else { fail .Inputs }
+    let start = if base is .Some(register) { cpu.gpr[register.to_u64()] } else { 0u32 }
+    start.wrapping_add(offset.to_u32())
+}
+
+/// The bytes that all iterations touch.
+@derive(Copy)
+struct Walk {
+    first: Term
+    stride: i32
+    width: u32
+}
+
+/// The lowest address and the length of `count` iterations.
+fn Walk.bounds(walk: Walk, cpu: ppc.Cpu, count: u32) -> (u32, u32) fails { Reason } {
+    let first = walk.first.value(cpu)?
+    let last = first.to_i64() + walk.stride.to_i64() * (count - 1).to_i64()
+    let size = walk.width.to_u64() * count.to_u64()
+    if last < 0 || most(first.to_i64(), last) + walk.width.to_i64() > 0xffff_ffff || size > 0xffff_ffff { fail .Access }
+    (least(first, last.to_u32()), size.to_u32())
+}
+
+@derive(Copy)
+struct Test {
+    a: Term
+    b: Term
+    signed: bool
+}
+
+/// What ends the loop.
+@derive(Copy)
+enum Count {
+    Ctr
+    /// It goes on while `bit` of the comparison is `on`.
+    Condition { condition: Test, step_a: i32, step_b: i32, bit: u8, on: bool }
+}
+
+@derive(Copy)
+struct Step {
+    register: u8
+    amount: i32
+}
+
+/// A register that keeps what the last iteration loaded from this place in it.
+@derive(Copy)
+struct ExitLoad {
+    register: u8
+    width: u8
+    offset: u32
+}
+
+/// A store of one iteration, from its lowest byte.
+@derive(Copy)
+pub struct Piece {
+    pub offset: u32
+    pub width: u32
+}
+
+@derive(Copy)
+struct Filling {
+    value: Term
+    /// The bits of it that the widest store uses.
+    mask: u32
+}
+
+pub struct Kernel {
+    pub operation: Operation
+    head: u32
+    latch: u32
+    steps: Vec<Step>
+    /// When every register at the end follows from the count: the loaded ones.
+    direct_exit: Option<Vec<ExitLoad>>
+    count: Count
+    destination: Walk
+    source: Option<Walk>
+    fill: Option<Filling>
+    /// The branch that leaves a comparison at the first difference.
+    unequal: Option<u32>
+    /// Every load and store moves one byte.
+    bytewise: bool
+    /// In program order. They go in the direction of the loop and cover an iteration once.
+    pieces: Vec<Piece>
+}
+
+@derive(Copy)
+struct Moved {
+    address: Term
+    width: u8
+}
+
+@derive(Copy)
+struct Kept {
+    to: Moved
+    value: Term
+}
+
+struct Body {
+    registers: [Term; 32]
+    tests: [Option<Test>; 8]
+    loads: Vec<Moved>
+    stores: Vec<Kept>
+    writes_flags: bool
+}
+
+fn Body.new() -> Body {
+    let registers: [Term; 32] = [number(0); 32]
+    for i in 0..32u64 { registers[i] = .Sum { base: .Some(i.to_u8()), offset: 0 } }
+    Body { registers, tests: [.None; 8], loads: [], stores: [], writes_flags: false }
+}
+
+fn Body.value(body: Body, value: ppc.Value) -> Term fails { Reason } {
+    match value {
+        .Reg(register) => body.registers[register.to_u64()]
+        .Imm(value) => number(value)
+        .Carry | .Moving => fail .Structure
+    }
+}
+
+fn Body.address(body: Body, address: ppc.Address) -> Term fails { Reason } {
+    let base = if address.base is .Some(register) { body.registers[register.to_u64()] } else { number(0) }
+    base.plus(body.value(address.offset)?)?
+}
+
+fn Body.follow(mut body: Body, op: ppc.Op) fails { Reason } {
+    match op {
+        .Assign(assign) => {
+            if assign.carry_in || assign.overflow { fail .Structure }
+            let a = body.value(assign.a)?
+            let b = body.value(assign.b)?
+            let result = match assign.op {
+                .Add => a.plus(b)?
+                // `Sub` computes b - a.
+                .Sub => if a is .Sum { base: .None, offset } { b.minus(offset)? } else { fail .Structure }
+                .Or => if a == b { a } else { fail .Structure }
+                _ => fail .Structure
+            }
+            body.registers[assign.dst.to_u64()] = result
+            if assign.record || assign.carry_out { body.writes_flags = true }
+            if assign.record { body.tests[0] = .Some(Test { a: result, b: number(0), signed: true }) }
+        }
+        .Compare { field, a, b, signed } => {
+            body.writes_flags = true
+            body.tests[field.to_u64()] = .Some(Test { a: body.value(a)?, b: body.value(b)?, signed })
+        }
+        .Memory(transfer) => {
+            let .Unsigned(width) = transfer.kind else { fail .Structure }
+            if width == 8 { fail .Structure }
+            let address = body.address(transfer.address)?
+            let moved = Moved { address, width }
+            let register = transfer.register.to_u64()
+            if transfer.store { body.stores.push(Kept { to: moved, value: body.registers[register] }) } else {
+                body.registers[register] = .Loaded(body.loads.len())
+                body.loads.push(moved)
+            }
+            if transfer.update {
+                let .Some(base) = transfer.address.base else { fail .Structure }
+                body.registers[base.to_u64()] = address
+            }
+        }
+        .Noop { supervisor: false } => {}
+        _ => fail .Structure
+    }
+}
+
+/// How each register moves. Only loaded ones may do anything but add a number to themselves.
+fn Body.steps(body: Body) -> [i32; 32] fails { Reason } {
+    let steps: [i32; 32] = [0; 32]
+    for i in 0..32u64 {
+        let .Sum { base, offset } = body.registers[i] else { continue }
+        if base != .Some(i.to_u8()) { fail .Structure }
+        steps[i] = offset
+    }
+    steps
+}
+
+/// Whether the term does not depend on a loaded register of an earlier iteration.
+fn Body.stable(body: Body, term: Term) -> bool {
+    let .Sum { base, .. } = term else { return false }
+    let .Some(register) = base else { return true }
+    !(body.registers[register.to_u64()] is .Loaded(_))
+}
+
+/// Joins the accesses of an iteration. They must follow each other in the direction of the loop.
+fn Body.walk(body: Body, accesses: Vec<Moved>, steps: [i32; 32]) -> Walk fails { Reason } {
+    if accesses.is_empty() { fail .Structure }
+    let backwards = accesses[0].address.stride(steps)? < 0
+    let first = accesses[0].address
+    if backwards { first = first.plus(number(accesses[0].width.to_u32()))? }
+    let width: i32 = 0
+    for i in 0..accesses.len() {
+        let access = accesses[i]
+        if !body.stable(access.address) || access.address.stride(steps)? == 0 { fail .Structure }
+        let offset = if backwards { -(width + access.width.to_i32()) } else { width }
+        if access.address != first.plus(.Sum { base: .None, offset })? { fail .Structure }
+        width += access.width.to_i32()
+    }
+    if backwards { first = first.minus(width)? }
+    let stride = first.stride(steps)?
+    if stride != (if backwards { -width } else { width }) { fail .Structure }
+    Walk { first, stride, width: width.to_u32() }
+}
+
+/// The loop from `head` to the branch at `latch`, if it is one of the known kinds. `slots` holds the
+/// instructions from `start` on.
+fn Kernel.recognise(slots: Vec<Slot>, start: u32, head: u32, latch: u32) -> Kernel fails { Reason } {
+    let first = ((head - start) / 4).to_u64()
+    let end = ((latch - start) / 4).to_u64()
+    if end >= slots.len() || !slots[end].there { fail .Structure }
+    let .Branch(branch) = slots[end].op else { fail .Structure }
+    if branch.link { fail .Structure }
+    let body = Body.new()
+    let unequal: Option<u32> = .None
+    for i in first..end {
+        if !slots[i].there { fail .Structure }
+        let address = start + i.to_u32() * 4
+        if unequal.is_none() && body.leaves_unequal(slots[i].op, address, latch) { unequal = .Some(address) } else {
+            body.follow(slots[i].op)?
+        }
+    }
+    let steps = body.steps()?
+    let count: Count = .Ctr
+    if branch.options & 22 != 16 {
+        if branch.options & 20 != 4 || branch.condition % 4 == 3 { fail .Structure }
+        let .Some(tested) = body.tests[(branch.condition / 4).to_u64()] else { fail .Structure }
+        if !body.stable(tested.a) || !body.stable(tested.b) { fail .Structure }
+        count = .Condition {
+            condition: tested, step_a: tested.a.stride(steps)?, step_b: tested.b.stride(steps)?, bit: branch.condition % 4
+            on: branch.options & 8 != 0
+        }
+    }
+    body.kernel(steps, count, unequal, head, latch)?
+}
+
+/// Whether an instruction leaves a comparison when the two bytes just loaded differ.
+fn Body.leaves_unequal(body: Body, op: ppc.Op, address: u32, latch: u32) -> bool {
+    let .Branch(branch) = op else { return false }
+    if branch.link || branch.options & 28 != 4 || branch.condition % 4 != 2 || body.loads.len() != 2 { return false }
+    let .Some(target) = branch.direct(address) else { return false }
+    let .Some(tested) = body.tests[(branch.condition / 4).to_u64()] else { return false }
+    target > latch && tested.a is .Loaded(_) && tested.b is .Loaded(_) && tested.a != tested.b
+}
+
+fn Body.kernel(
+    body: Body, steps: [i32; 32], count: Count, unequal: Option<u32>, head: u32, latch: u32
+) -> Kernel fails { Reason } {
+    let moving: Vec<Step> = []
+    for i in 0..32u64 { if steps[i] != 0 { moving.push(Step { register: i.to_u8(), amount: steps[i] }) } }
+    let bytewise = true
+    for i in 0..body.loads.len() { if body.loads[i].width != 1 { bytewise = false } }
+    for i in 0..body.stores.len() { if body.stores[i].to.width != 1 { bytewise = false } }
+    if unequal.is_some() {
+        if !body.stores.is_empty() || body.loads.len() != 2 || !bytewise { fail .Structure }
+        let left = body.walk([body.loads[0]], steps)?
+        let right = body.walk([body.loads[1]], steps)?
+        if left.stride != 1 || right.stride != 1 { fail .Structure }
+        return Kernel {
+            operation: .Compare, head, latch, steps: moving, direct_exit: .None, count, destination: left
+            source: .Some(right), fill: .None, unequal, bytewise, pieces: []
+        }
+    }
+    let targets: Vec<Moved> = []
+    for i in 0..body.stores.len() { targets.push(body.stores[i].to) }
+    let destination = body.walk(targets, steps)?
+    let pieces: Vec<Piece> = []
+    let covered: u32 = 0
+    for i in 0..targets.len() {
+        let width = targets[i].width.to_u32()
+        pieces.push(Piece { offset: if destination.stride < 0 { destination.width - covered - width } else { covered }, width })
+        covered += width
+    }
+    let source: Option<Walk> = .None
+    let fill: Option<Filling> = .None
+    if body.loads.is_empty() {
+        let value = body.stores[0].value
+        if !body.stable(value) || value.stride(steps)? != 0 { fail .Structure }
+        let widest: u8 = 0
+        for i in 0..body.stores.len() {
+            if body.stores[i].value != value { fail .Structure }
+            widest = most(widest, body.stores[i].to.width)
+        }
+        fill = .Some(Filling { value, mask: 0xffff_ffffu32 >> (32 - 8 * widest.to_u32()) })
+    } else {
+        let from = body.walk(body.loads, steps)?
+        if from.stride != destination.stride || body.loads.len() != body.stores.len() { fail .Structure }
+        for i in 0..body.stores.len() {
+            if body.stores[i].value != .Loaded(i) || body.stores[i].to.width != body.loads[i].width { fail .Structure }
+        }
+        source = .Some(from)
+    }
+    let direct_exit: Option<Vec<ExitLoad>> = .None
+    if count is .Ctr && !body.writes_flags { direct_exit = .Some(body.exit_loads(source)?) }
+    Kernel {
+        operation: if fill.is_some() { .Fill } else { .Copy }
+        head, latch, steps: moving, direct_exit, count, destination, source, fill, unequal, bytewise, pieces
+    }
+}
+
+fn Body.exit_loads(body: Body, source: Option<Walk>) -> Vec<ExitLoad> fails { Reason } {
+    let loads: Vec<ExitLoad> = []
+    for i in 0..32u64 {
+        let .Loaded(id) = body.registers[i] else { continue }
+        let .Some(walk) = source else { fail .Structure }
+        let .Sum { offset: first, .. } = walk.first else { fail .Structure }
+        let .Sum { offset, .. } = body.loads[id].address else { fail .Structure }
+        if offset < first { fail .Structure }
+        loads.push(ExitLoad { register: i.to_u8(), width: body.loads[id].width, offset: (offset.to_i64() - first.to_i64()).to_u32() })
+    }
+    loads
+}
+
+@inline
+fn Kernel.body_size(kernel: Kernel) -> u32 { (kernel.latch - kernel.head) / 4 + 1 }
+
+fn Kernel.width(kernel: Kernel) -> u32 { kernel.destination.width }
+
+fn Kernel.descends(kernel: Kernel) -> bool { kernel.destination.stride < 0 }
+
+/// Whether a loop inside any function may run as one: a copy byte by byte or a fill, without an
+/// early exit.
+fn Kernel.runs_alone(kernel: Kernel) -> bool {
+    match kernel.operation {
+        .Fill => !kernel.pieces.is_empty()
+        .Copy => kernel.bytewise
+        .Compare => false
+    }
+}
+
+/// A loop inside a function that moves fewer bytes stays guest code, since an entry costs the
+/// runtime about as much.
+priv const LOOP_MIN_BYTES: u32 = 64
+/// So does a fill that replaces fewer instructions: what an entry saves follows these.
+priv const LOOP_MIN_INSTRUCTIONS: u32 = 192
+
+fn Kernel.least_iterations(kernel: Kernel) -> u32 {
+    let bytes = ceil_div(LOOP_MIN_BYTES.to_u64(), kernel.width().to_u64()).to_u32()
+    if kernel.operation != .Fill { return bytes }
+    most(bytes, ceil_div(LOOP_MIN_INSTRUCTIONS.to_u64(), kernel.body_size().to_u64()).to_u32())
+}
+
+priv fn holds(difference: i64, bit: u8, on: bool) -> bool {
+    let set = match bit { 0 => difference < 0, 1 => difference > 0, _ => difference == 0 }
+    set == on
+}
+
+/// How many iterations the loop runs from these registers on.
+fn Kernel.iterations(kernel: Kernel, cpu: ppc.Cpu) -> u32 fails { Reason } {
+    let .Condition { condition: tested, step_a, step_b, bit, on } = kernel.count else {
+        if cpu.ctr == 0 { fail .Inputs }
+        return cpu.ctr
+    }
+    let a = wide(tested.a.value(cpu)?, tested.signed)
+    let b = wide(tested.b.value(cpu)?, tested.signed)
+    let difference = a - b
+    let step = step_a.to_i64() - step_b.to_i64()
+    if !holds(difference, bit, on) { return 1 }
+    if step == 0 { fail .Inputs }
+    // The outcome can change only at the zero crossing or right after it.
+    let crossing = -difference / step
+    let more: i64 = 0
+    let tries: [i64; 5] = [1, crossing - 1, crossing, crossing + 1, crossing + 2]
+    for i in 0..5u64 {
+        if tries[i] > 0 && (more == 0 || tries[i] < more) && !holds(difference + step * tries[i], bit, on) { more = tries[i] }
+    }
+    if more == 0 { fail .Inputs }
+    let last_a = a.saturating_add(step_a.to_i64().saturating_mul(more))
+    let last_b = b.saturating_add(step_b.to_i64().saturating_mul(more))
+    if !fits(last_a, tested.signed) || !fits(last_b, tested.signed) { fail .Inputs }
+    if more >= 0xffff_ffff { fail .Inputs }
+    (more + 1).to_u32()
+}
+
+@inline
+priv fn wide(value: u32, signed: bool) -> i64 { if signed { value.to_i32().to_i64() } else { value.to_i64() } }
+
+@inline
+priv fn fits(value: i64, signed: bool) -> bool {
+    if signed { value >= -0x8000_0000 && value <= 0x7fff_ffff } else { value >= 0 && value <= 0xffff_ffff }
+}
+
+fn Kernel.advance(kernel: Kernel, mut cpu: ppc.Cpu, count: u32) {
+    for i in 0..kernel.steps.len() {
+        let register = kernel.steps[i].register.to_u64()
+        cpu.gpr[register] = cpu.gpr[register].wrapping_add(kernel.steps[i].amount.to_u32().wrapping_mul(count))
+    }
+}
+
+/// The loop as a kernel, if it is one. Why another loop is none does not matter: it stays as it is.
+fn recognised(slots: Vec<Slot>, start: u32, head: u32, latch: u32) -> Option<Kernel> {
+    try { .Some(Kernel.recognise(slots, start, head, latch)?) } catch {
+        Reason.Structure | Reason.CodeChange | Reason.Inputs | Reason.Access
+        | Reason.Alias | Reason.Region | Reason.Fault | Reason.Observation
+        | Reason.PendingCopy | Reason.UnseenDomain | Reason.TooLittleWork | Reason.Disabled => .None
+    }
+}

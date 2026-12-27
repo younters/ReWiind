@@ -1,0 +1,865 @@
+/// Control-flow facts and clean-up: dominators, block frequencies, loops, promotion of stack
+/// slots to values, and inlining.
+namespace codegen
+
+/// The dominator tree, over the blocks reachable from the entry.
+pub struct Dom {
+    pub rpo: Vec<u32>
+    /// A block's place in `rpo`, `NONE` where unreachable.
+    pub order: Vec<u32>
+    pub idom: Vec<u32>
+    enter: Vec<u32>
+    leave: Vec<u32>
+    pub depth: Vec<u32>
+}
+
+/// The immediate dominator of each block, from its predecessors and the blocks in reverse
+/// postorder with their places in it.
+pub fn dominators(rpo: [u32], order: [u32], preds: [Vec<u32>]) -> Vec<u32> {
+    let idom = Vec.filled(order.len(), NONE)
+    idom[rpo[0].to_u64()] = rpo[0]
+    let changed = true
+    while changed {
+        changed = false
+        for n in 1..rpo.len() {
+            let b = rpo[n].to_u64()
+            let new = NONE
+            for p in preds[b] {
+                if order[p.to_u64()] == NONE || idom[p.to_u64()] == NONE { continue }
+                if new == NONE {
+                    new = p
+                    continue
+                }
+                let x = p
+                while x != new {
+                    while order[x.to_u64()] > order[new.to_u64()] { x = idom[x.to_u64()] }
+                    while order[new.to_u64()] > order[x.to_u64()] { new = idom[new.to_u64()] }
+                }
+            }
+            if idom[b] != new {
+                idom[b] = new
+                changed = true
+            }
+        }
+    }
+    idom
+}
+
+pub fn Dom.new(f: Func, preds: [Vec<u32>]) -> Dom {
+    let rpo = f.rpo()
+    let n = f.blocks.len()
+    let order = Vec.filled(n, NONE)
+    for i in 0..rpo.len() { order[rpo[i].to_u64()] = i.to_u32() }
+    let idom = dominators(rpo, order, preds)
+    let children: Vec<Vec<u32>> = Vec.from_fn(n, { _ => [] })
+    for i in 1..rpo.len() {
+        let b = rpo[rpo.len() - i]
+        children[idom[b.to_u64()].to_u64()].push(b)
+    }
+    let enter = Vec.filled(n, 0u32)
+    let leave = Vec.filled(n, 0u32)
+    let depth = Vec.filled(n, 0u32)
+    let clock: u32 = 0
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let (node, i) = stack[top]
+        if i == 0 {
+            enter[node] = clock
+            clock += 1
+        }
+        if i < children[node].len() {
+            stack[top] = (node, i + 1)
+            let child = children[node][i].to_u64()
+            depth[child] = depth[node] + 1
+            stack.push((child, 0))
+        } else {
+            leave[node] = clock
+            stack.truncate(top)
+        }
+    }
+    Dom { rpo, order, idom, enter, leave, depth }
+}
+
+pub fn Dom.reachable(d: Dom, b: u32) -> bool { d.order[b.to_u64()] != NONE }
+
+pub fn Dom.dominates(d: Dom, a: u32, b: u32) -> bool {
+    let (x, y) = (a.to_u64(), b.to_u64())
+    d.enter[x] <= d.enter[y] && d.leave[y] <= d.leave[x]
+}
+
+/// The deepest block that dominates both.
+pub fn Dom.common(d: Dom, one: u32, other: u32) -> u32 {
+    let (a, b) = (one, other)
+    while a != b {
+        if d.depth[a.to_u64()] < d.depth[b.to_u64()] {
+            b = d.idom[b.to_u64()]
+        } else {
+            a = d.idom[a.to_u64()]
+        }
+    }
+    a
+}
+
+/// A way taken less than this is not one the game's own code takes.
+const UNLIKELY: f32 = 0.015625
+/// The least a block counts that no unlikely way leads to.
+const LEAST: f32 = 0.05
+
+/// Whether the block calls something marked cold.
+priv fn leaves_rarely(f: Func, b: u32) -> bool {
+    for v in f.blocks[b.to_u64()].insts {
+        let i = f.at(v)
+        if i.op is .Call && f.calls[i.imm.to_u64()].cold { return true }
+    }
+    false
+}
+
+/// How often each block runs relative to one entry, from the branch weights. A loop's body
+/// counts ten times its entry.
+pub fn frequencies(f: Func, dom: Dom) -> Vec<f32> {
+    let n = f.blocks.len()
+    let freq = Vec.filled(n, 0.0f32)
+    // Retreating edges close loops, whatever else enters them.
+    let loop_head = Vec.filled(n, false)
+    for b in dom.rpo {
+        for e in f.blocks[b.to_u64()].edges {
+            if dom.order[e.to.to_u64()] <= dom.order[b.to_u64()] { loop_head[e.to.to_u64()] = true }
+        }
+    }
+    freq[0] = 1.0
+    // What no unlikely edge leads to is usual, however many even branches are before it.
+    let usual = Vec.filled(n, false)
+    usual[0] = true
+    for block_index in dom.rpo {
+        let b = block_index.to_u64()
+        if loop_head[b] { freq[b] *= 10.0 }
+        if usual[b] && freq[b] < LEAST { freq[b] = LEAST }
+        let edges: view Vec<Edge> = f.blocks[b].edges
+        let taken: f32 = 1.0
+        if f.blocks[b].term is .If(_, weight) {
+            taken = weight.to_f32() / 4096.0
+            if weight == EVEN {
+                // Leaving through a call marked cold makes the whole block rare.
+                let (yes, no) = (leaves_rarely(f, edges[0].to), leaves_rarely(f, edges[1].to))
+                if yes && !no { taken = 1.0 / 4096.0 }
+                if no && !yes { taken = 4095.0 / 4096.0 }
+            }
+        }
+        for way in 0..edges.len() {
+            let to = edges[way].to.to_u64()
+            let (share, likely) = match f.blocks[b].term {
+                .If(_, _) => {
+                    let share = if way == 0 { taken } else { 1.0 - taken }
+                    (share, share > UNLIKELY)
+                }
+                .Switch(_) => (1.0 / edges.len().to_f32(), true)
+                .Jump | .Ret(_) | .Tail(_) | .Unreachable => (1.0f32, true)
+            }
+            if dom.order[to] > dom.order[b] {
+                freq[to] += freq[b] * share
+                if usual[b] && likely { usual[to] = true }
+            }
+        }
+    }
+    freq
+}
+
+/// Makes every block rare that only unlikely ways lead to. Within loops in loops its number may be high all the same, but such a
+/// way is an event's, however often the loop runs.
+pub fn keep_apart(f: Func, dom: Dom, mut freq: [f32], most: f32) {
+    let usual = Vec.filled(f.blocks.len(), false)
+    usual[0] = true
+    for block_index in dom.rpo {
+        let b = block_index.to_u64()
+        if !usual[b] { continue }
+        let edges: view Vec<Edge> = f.blocks[b].edges
+        for way in 0..edges.len() {
+            let unlikely = if f.blocks[b].term is .If(_, weight) {
+                let taken = weight.to_f32() / 4096.0
+                (if way == 0 { taken } else { 1.0 - taken }) <= UNLIKELY
+            } else { false }
+            if !unlikely { usual[edges[way].to.to_u64()] = true }
+        }
+    }
+    for b in 0..freq.len() { if !usual[b] && freq[b] > most { freq[b] = most } }
+}
+
+/// Which stack slot an address in `v` is of, and which slots only whole loads and stores of one
+/// type touch.
+priv fn whole_slots(f: Func, slot_of: [u32], mut ty: [Ty]) -> Vec<bool> {
+    let whole = Vec.filled(f.slots.len(), true)
+    let lost: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        for v in f.blocks[b].insts {
+            let i = f.at(v)
+            if i.op is .Load | .Store {
+                let s = slot_of[i.args[0].to_u64()].to_u64()
+                if s != NONE.to_u64() {
+                    if ty[s] is .Void { ty[s] = i.ty }
+                    if ty[s] != i.ty { whole[s] = false }
+                }
+                if i.op is .Store { lost.push(slot_of[i.args[1].to_u64()]) }
+            } else {
+                f.for_each_use(v, { a => lost.push(slot_of[a.to_u64()]) })
+            }
+        }
+        f.for_each_term_use(b.to_u32(), { a => lost.push(slot_of[a.to_u64()]) })
+    }
+    for s in lost {
+        if s != NONE { whole[s.to_u64()] = false }
+    }
+    whole
+}
+
+/// Turns the stack slots that only whole loads and stores of one type touch into values.
+pub fn promote(mut f: Func) {
+    let count = f.slots.len()
+    if count == 0 { return }
+    let slot_of = Vec.filled(f.insts.len(), NONE)
+    for block in f.blocks {
+        for v in block.insts {
+            let i = f.at(v)
+            if i.op is .SlotAddr { slot_of[v.to_u64()] = i.imm.to_u32() }
+        }
+    }
+    let ty: Vec<Ty> = Vec.filled(count, .Void)
+    let whole = whole_slots(f, slot_of, mut ty)
+    // The variable each address is of, and the type of each variable.
+    let types: Vec<Ty> = []
+    let var_of = Vec.filled(count, NONE)
+    for s in 0..count {
+        if whole[s] && ty[s] != .Void {
+            var_of[s] = types.len().to_u32()
+            types.push(ty[s])
+        }
+    }
+    for v in 0..slot_of.len() {
+        if slot_of[v] != NONE { slot_of[v] = var_of[slot_of[v].to_u64()] }
+    }
+    let n = f.blocks.len()
+    let words = std.num.max((types.len() + 63) / 64, 1)
+    let preds = f.preds()
+    let dom = Dom.new(f, preds)
+    let defs = Vec.filled(n * words, 0u64)
+    let live = live_variables(f, dom, slot_of, words, mut defs)
+    let params = place_params(mut f, dom, preds, types, defs, live)
+    rename(mut f, dom, slot_of, types, params)
+}
+
+/// The variables each block needs on entry, as `words` words of bits each. Fills in those each
+/// block sets.
+priv fn live_variables(f: Func, dom: Dom, var_of: [u32], words: u64, mut defs: [u64]) -> Vec<u64> {
+    let uses = Vec.filled(defs.len(), 0u64)
+    for b in dom.rpo {
+        for v in f.blocks[b.to_u64()].insts {
+            let i = f.at(v)
+            if !(i.op is .Load | .Store) { continue }
+            let x = var_of[i.args[0].to_u64()]
+            if x == NONE { continue }
+            let w = b.to_u64() * words + x.to_u64() / 64
+            let bit = 1u64 << (x.to_u64() % 64)
+            if i.op is .Store {
+                defs[w] |= bit
+            } else if defs[w] & bit == 0 {
+                uses[w] |= bit
+            }
+        }
+    }
+    let live = uses.clone()
+    let changed = true
+    while changed {
+        changed = false
+        for n in 1..=dom.rpo.len() {
+            let b = dom.rpo[dom.rpo.len() - n].to_u64()
+            for w in 0..words {
+                let out: u64 = 0
+                for e in f.blocks[b].edges { out |= live[e.to.to_u64() * words + w] }
+                let at = b * words + w
+                let new = uses[at] | (out & ~defs[at])
+                if new != live[at] {
+                    live[at] = new
+                    changed = true
+                }
+            }
+        }
+    }
+    live
+}
+
+/// Makes parameters at the iterated dominance frontier of each definition, where something reads
+/// the variable. Returns each block's variables and the parameters for them.
+priv fn place_params(
+    mut f: Func,
+    dom: Dom,
+    preds: [Vec<u32>],
+    types: [Ty],
+    defs: [u64],
+    live: [u64],
+) -> Vec<Vec<(u32, u32)>> {
+    let n = f.blocks.len()
+    let words = defs.len() / n
+    let frontier: Vec<Vec<u32>> = Vec.from_fn(n, { _ => [] })
+    for b in dom.rpo {
+        if preds[b.to_u64()].len() < 2 { continue }
+        for p in preds[b.to_u64()] {
+            if !dom.reachable(p) { continue }
+            let r = p.to_u64()
+            while r != dom.idom[b.to_u64()].to_u64() {
+                let has = frontier[r].len()
+                if has == 0 || frontier[r][has - 1] != b { frontier[r].push(b) }
+                r = dom.idom[r].to_u64()
+            }
+        }
+    }
+    let params: Vec<Vec<(u32, u32)>> = Vec.from_fn(n, { _ => [] })
+    let placed = Vec.filled(n, NONE)
+    let work: Vec<u32> = []
+    for x in 0..types.len() {
+        let (w, bit) = (x / 64, 1u64 << (x % 64))
+        for b in dom.rpo {
+            if defs[b.to_u64() * words + w] & bit != 0 { work.push(b) }
+        }
+        while (try work.pop()).ok() is .Some(b) {
+            for i in 0..frontier[b.to_u64()].len() {
+                let d = frontier[b.to_u64()][i]
+                if placed[d.to_u64()] != x.to_u32() && live[d.to_u64() * words + w] & bit != 0 {
+                    placed[d.to_u64()] = x.to_u32()
+                    let v = f.push(Inst.leaf(.Param, types[x], 0))
+                    params[d.to_u64()].push((x.to_u32(), v))
+                    work.push(d)
+                }
+            }
+        }
+    }
+    params
+}
+
+/// Replaces loads and stores of the variables by values, down the dominator tree.
+priv fn rename(mut f: Func, dom: Dom, var_of: [u32], types: [Ty], params: [Vec<(u32, u32)>]) {
+    let n = f.blocks.len()
+    let children: Vec<Vec<u32>> = Vec.from_fn(n, { _ => [] })
+    for i in 1..dom.rpo.len() {
+        let b = dom.rpo[i]
+        children[dom.idom[b.to_u64()].to_u64()].push(b)
+    }
+    let current: Vec<u32> = Vec.with_capacity(types.len())
+    for ty in types { current.push(f.undef(ty)) }
+    let alias = identity(f)
+    let stack: Vec<(u64, bool)> = [(0, false)]
+    let undo: Vec<(u32, u32)> = []
+    // How much of `undo` there was before each block on the way down.
+    let marks: Vec<u64> = []
+    while (try stack.pop()).ok() is .Some(top) {
+        let (b, done) = top
+        if done {
+            let mark = marks.pop() ?? 0
+            while undo.len() > mark {
+                let (x, old) = undo[undo.len() - 1]
+                current[x.to_u64()] = old
+                undo.truncate(undo.len() - 1)
+            }
+            continue
+        }
+        marks.push(undo.len())
+        for param in params[b] {
+            undo.push((param.0, current[param.0.to_u64()]))
+            current[param.0.to_u64()] = param.1
+        }
+        let insts = std.mem.take(mut f.blocks[b].insts)
+        let kept: Vec<u32> = Vec.with_capacity(insts.len())
+        for v in insts {
+            let i = f.at(v)
+            let x = match i.op {
+                .Load | .Store => var_of[i.args[0].to_u64()]
+                .SlotAddr => if var_of[v.to_u64()] != NONE { continue } else { NONE }
+                _ => NONE
+            }
+            if x == NONE {
+                kept.push(v)
+            } else if i.op is .Load {
+                alias[v.to_u64()] = current[x.to_u64()]
+            } else {
+                undo.push((x, current[x.to_u64()]))
+                current[x.to_u64()] = i.args[1]
+            }
+        }
+        f.blocks[b].insts = kept
+        for edge in mut f.blocks[b].edges {
+            for param in params[edge.to.to_u64()] { edge.args.push(current[param.0.to_u64()]) }
+        }
+        stack.push((b, true))
+        let below = children[b].len()
+        for i in 1..=below { stack.push((children[b][below - i].to_u64(), false)) }
+    }
+    for b in 0..n {
+        for param in params[b] {
+            f.insts[param.1.to_u64()].imm = f.blocks[b].params.len().to_i64()
+            f.blocks[b].params.push(param.1)
+        }
+    }
+    rewrite(mut f, alias, std.u64.MAX)
+}
+
+/// The value each value was replaced by: itself, to begin with.
+pub fn identity(f: Func) -> Vec<u32> { Vec.from_fn(f.insts.len(), { v => v.to_u32() }) }
+
+/// What `v` was replaced by in the end, in at most `hops` steps.
+@inline
+pub fn chase(alias: [u32], v: u32, hops: u64 = std.u64.MAX) -> u32 {
+    let at = v
+    let left = hops
+    while left > 0 && at.to_u64() < alias.len() && alias[at.to_u64()] != at {
+        at = alias[at.to_u64()]
+        left -= 1
+    }
+    at
+}
+
+/// Applies `alias` to every value an instruction or terminator reads.
+pub fn rewrite(mut f: Func, alias: [u32], hops: u64) {
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i].to_u64()
+            if f.insts[v].op is .Call {
+                rewrite_call(mut f.calls[f.insts[v].imm.to_u64()], alias, hops)
+            } else {
+                for n in 0..f.insts[v].arg_count() {
+                    f.insts[v].args[n] = chase(alias, f.insts[v].args[n], hops)
+                }
+            }
+        }
+        rewrite_term(mut f, b, alias, hops)
+    }
+}
+
+pub fn rewrite_call(mut call: CallInfo, alias: [u32], hops: u64) {
+    if call.callee is .Value(v) { call.callee = .Value(chase(alias, v, hops)) }
+    for a in mut call.args { a = chase(alias, a, hops) }
+}
+
+pub fn rewrite_term(mut f: Func, b: u64, alias: [u32], hops: u64) {
+    if f.blocks[b].term is .Tail(call) { rewrite_call(mut f.calls[call.to_u64()], alias, hops) }
+    if f.blocks[b].term.input() is .Some(v) {
+        f.blocks[b].term = f.blocks[b].term.with_input(chase(alias, v, hops))
+    }
+    for edge in mut f.blocks[b].edges {
+        for a in mut edge.args { a = chase(alias, a, hops) }
+    }
+}
+
+/// Copies the callees in `leaves` into `f` in place of their calls, except `f` itself.
+pub fn inline_calls(mut f: Func, leaves: Map<u32, Func>) {
+    let b: u64 = 0
+    // Blocks an earlier step appended are copies or tails; tails are visited in turn.
+    while b < f.blocks.len() {
+        let i: u64 = 0
+        while i < f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i]
+            let inst = f.at(v)
+            if inst.op is .Call && f.calls[inst.imm.to_u64()].callee is .Sym(s) && s != f.sym {
+                if leaves.get_view(s) is .Some(callee) {
+                    let args = std.mem.take(mut f.calls[inst.imm.to_u64()].args)
+                    i += splice(mut f, b, i, v, callee, args)
+                    continue
+                }
+            }
+            i += 1
+        }
+        // A tail call to an inlined leaf returns what the leaf does.
+        if f.blocks[b].term is .Tail(call) && f.calls[call.to_u64()].callee is .Sym(s) && s != f.sym {
+            if leaves.get_view(s) is .Some(callee) {
+                let args = std.mem.take(mut f.calls[call.to_u64()].args)
+                let v = f.push(Inst.leaf(.Call, callee.ret, call.to_i64()))
+                let at = f.blocks[b].insts.len()
+                f.blocks[b].insts.push(v)
+                f.blocks[b].term = .Ret(v)
+                splice(mut f, b, at, v, callee, args)
+            }
+        }
+        b += 1
+    }
+}
+
+priv fn moved(v: u32, base: u32) -> u32 { if v == NONE { NONE } else { v + base } }
+
+priv fn moved_all(list: [u32], base: u32) -> Vec<u32> { Vec.from_fn(list.len(), { n => moved(list[n], base) }) }
+
+/// Replaces the call `v`, instruction `i` of block `b`, with `callee`'s body. Returns how many
+/// instructions of `b` to step over.
+priv fn splice(mut f: Func, b: u64, i: u64, v: u32, callee: Func, args: [u32]) -> u64 {
+    let base = f.insts.len().to_u32()
+    let slots = f.slots.len().to_i64()
+    let calls = f.calls.len().to_u32()
+    let blocks = f.blocks.len().to_u32()
+    for one in callee.insts {
+        let inst = one
+        match inst.op {
+            .SlotAddr => { inst.imm += slots }
+            .Call => { inst.imm += calls.to_i64() }
+            .Const => {}
+            _ => {
+                for n in 0..inst.arg_count() { inst.args[n] = moved(inst.args[n], base) }
+            }
+        }
+        f.insts.push(inst)
+    }
+    f.slots.append_copy(callee.slots)
+    for call in callee.calls {
+        let target = if call.callee is .Value(to) { Callee.Value(moved(to, base)) } else { call.callee }
+        f.calls.push(CallInfo { callee: target, args: moved_all(call.args, base), cold: call.cold, own: call.own, keeps: call.keeps })
+    }
+    // The arguments: each parameter becomes a copy of the value passed.
+    let entry: view Block = callee.blocks[0]
+    for n in 0..std.num.min(entry.params.len(), args.len()) {
+        let p = entry.params[n]
+        f.insts[moved(p, base).to_u64()] = Inst.one(.Bitcast, callee.ty(p), args[n])
+    }
+    let params = moved_all(entry.params, base)
+    let after = f.blocks[b].insts.slice(i + 1, f.blocks[b].insts.len())
+    f.blocks[b].insts.truncate(i)
+    f.blocks[b].insts.append_copy(params)
+    if callee.blocks.len() == 1 && entry.term is .Ret(result) {
+        f.insts[v.to_u64()] = if result != NONE {
+            Inst.one(.Bitcast, callee.ret, moved(result, base))
+        } else {
+            Inst.leaf(.Undef, .I32, 0)
+        }
+        f.blocks[b].insts.append_copy(moved_all(entry.insts, base))
+        f.blocks[b].insts.push(v)
+        f.blocks[b].insts.append_copy(after)
+        return params.len() + entry.insts.len() + 1
+    }
+    let tail = blocks + callee.blocks.len().to_u32()
+    let first: Vec<Edge> = [Edge { to: blocks, args: [] }]
+    let old_term = f.blocks[b].term
+    let old_cases = std.mem.take(mut f.blocks[b].cases)
+    f.blocks[b].term = .Jump
+    let old_edges = std.mem.replace(mut f.blocks[b].edges, move first)
+    for index in 0..callee.blocks.len() {
+        let block: view Block = callee.blocks[index]
+        let edges: Vec<Edge> = []
+        for e in block.edges { edges.push(Edge { to: e.to + blocks, args: moved_all(e.args, base) }) }
+        let term: Term = match block.term {
+            .Ret(result) => {
+                edges.push(Edge { to: tail, args: if result == NONE { [] } else { [moved(result, base)] } })
+                .Jump
+            }
+            .Tail(call) => .Tail(call + calls)
+            .Jump | .If(_, _) | .Switch(_) | .Unreachable => if block.term.input() is .Some(input) {
+                block.term.with_input(moved(input, base))
+            } else {
+                block.term
+            }
+        }
+        let params: Vec<u32> = if index == 0 { [] } else { moved_all(block.params, base) }
+        f.blocks.push(Block { params, insts: moved_all(block.insts, base), term, edges, cases: block.cases.clone() })
+    }
+    let results: Vec<u32> = []
+    if callee.ret != .Void {
+        f.insts[v.to_u64()] = Inst.leaf(.Param, callee.ret, 0)
+        results.push(v)
+    }
+    f.blocks.push(Block { params: results, insts: after, term: old_term, edges: old_edges, cases: old_cases })
+    0
+}
+
+/// The one edge a block's branch always takes, if that is known.
+priv fn decided(f: Func, b: u64) -> Option<u64> {
+    let edges: view Vec<Edge> = f.blocks[b].edges
+    match f.blocks[b].term {
+        .If(v, _) => {
+            if f.as_const(v) is .Some(c) { return .Some(if c & 1 != 0 { 0 } else { 1 }) }
+            if edges[0].to == edges[1].to && std.slice.eq(edges[0].args, edges[1].args) { return .Some(0) }
+            if f.at(v).op is .Undef { .Some(1) } else { .None }
+        }
+        .Switch(v) => {
+            let .Some(c) = f.as_const(v) else { return .None }
+            let cases: view Vec<u64> = f.blocks[b].cases
+            for n in 0..cases.len() {
+                if cases[n] == c { return .Some(n + 1) }
+            }
+            .Some(0)
+        }
+        .Jump | .Ret(_) | .Tail(_) | .Unreachable => .None
+    }
+}
+
+/// Removes empty jumps, joins straight lines, folds decided branches and drops parameters
+/// whose sources agree. Returns whether anything changed.
+pub fn tidy(mut f: Func) -> bool {
+    let any = false
+    for b in 0..f.blocks.len() {
+        if decided(f, b) is .Some(way) {
+            jump(mut f, b, way)
+            any = true
+        }
+    }
+    // A switch with one case is a comparison; with two, a pair of them.
+    let at: u64 = 0
+    let written = f.blocks.len()
+    while at < written {
+        if split_switch(mut f, at) { any = true }
+        at += 1
+    }
+    if skip_jumps(mut f) { any = true }
+    let preds = Vec.filled(f.blocks.len(), 0u32)
+    let rpo = f.rpo()
+    let reachable = Vec.filled(f.blocks.len(), false)
+    for b in rpo {
+        reachable[b.to_u64()] = true
+        for e in f.blocks[b.to_u64()].edges { preds[e.to.to_u64()] += 1 }
+    }
+    for b in 0..reachable.len() {
+        if !reachable[b] { f.blocks[b] = Block.new() }
+    }
+    // Join a block to its only predecessor.
+    let alias = identity(f)
+    let joined = false
+    for block in rpo {
+        let b = block.to_u64()
+        while f.blocks[b].term is .Jump {
+            let to = f.blocks[b].edges[0].to.to_u64()
+            if to == b || to == 0 || preds[to] != 1 { break }
+            let next = std.mem.replace(mut f.blocks[to], Block.new())
+            for n in 0..std.num.min(next.params.len(), f.blocks[b].edges[0].args.len()) {
+                alias[next.params[n].to_u64()] = f.blocks[b].edges[0].args[n]
+                joined = true
+            }
+            f.blocks[b].insts.append_copy(next.insts)
+            f.blocks[b].term = next.term
+            f.blocks[b].edges = next.edges
+            f.blocks[b].cases = next.cases
+            preds[to] = 0
+            any = true
+        }
+    }
+    if joined { rewrite(mut f, alias, std.u64.MAX) }
+    let pruned = prune_params(mut f)
+    any || pruned
+}
+
+/// Ends block `b` with edge `way` alone.
+priv fn jump(mut f: Func, b: u64, way: u64) {
+    let edges = std.mem.take(mut f.blocks[b].edges)
+    edges.swap(0, way)
+    edges.truncate(1)
+    f.blocks[b].term = .Jump
+    f.blocks[b].edges = edges
+}
+
+/// Turns a switch with one or two cases into comparisons of the last case and then the rest.
+priv fn split_switch(mut f: Func, b: u64) -> bool {
+    let .Switch(v) = f.blocks[b].term else { return false }
+    let count = f.blocks[b].cases.len()
+    if count > 2 { return false }
+    if count == 0 {
+        jump(mut f, b, 0)
+        return true
+    }
+    let cases = std.mem.take(mut f.blocks[b].cases)
+    let k = f.iconst(f.ty(v), cases[count - 1])
+    let equal = f.push(Inst.two(.Icmp(.Eq), .I1, v, k))
+    f.blocks[b].insts.push(equal)
+    f.blocks[b].term = .If(equal, EVEN)
+    if count == 1 {
+        f.blocks[b].edges.swap(0, 1)
+        return true
+    }
+    // The rest goes to a block of its own, which stays a switch for the next round.
+    let edges = std.mem.take(mut f.blocks[b].edges)
+    let taken = edges[2].clone()
+    edges.truncate(2)
+    cases.truncate(1)
+    f.blocks[b].edges = [taken, Edge { to: f.blocks.len().to_u32(), args: [] }]
+    f.blocks.push(Block { params: [], insts: [], term: .Switch(v), edges, cases })
+    true
+}
+
+/// Skips blocks that only jump on, where their parameters serve nothing else.
+priv fn skip_jumps(mut f: Func) -> bool {
+    let any = false
+    let hop: Vec<Option<Edge>> = Vec.with_capacity(f.blocks.len())
+    for b in 0..f.blocks.len() {
+        let block: view Block = f.blocks[b]
+        let empty = b != 0 && block.insts.is_empty() && block.params.is_empty()
+        hop.push(if empty && block.term is .Jump && block.edges[0].to.to_u64() != b {
+            .Some(block.edges[0].clone())
+        } else {
+            .None
+        })
+    }
+    for block in mut f.blocks {
+        for edge in mut block.edges {
+            for _ in 0u32..8 {
+                let .Some(next) = hop[edge.to.to_u64()] else { break }
+                edge = next.clone()
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Keeps the items of `list` that `mask` marks.
+priv fn keep_marked(mut list: Vec<u32>, mask: [bool]) {
+    let kept: u64 = 0
+    for n in 0..list.len() {
+        if mask[n] {
+            list[kept] = list[n]
+            kept += 1
+        }
+    }
+    list.truncate(kept)
+}
+
+/// Drops block parameters that always carry one value, and those nothing reads.
+pub fn prune_params(mut f: Func) -> bool {
+    let preds = f.preds()
+    let dom = Dom.new(f, preds)
+    let any = false
+    let home = Vec.filled(f.insts.len(), 0u32)
+    for b in dom.rpo {
+        for v in f.blocks[b.to_u64()].params { home[v.to_u64()] = b }
+        for v in f.blocks[b.to_u64()].insts { home[v.to_u64()] = b }
+    }
+    while true {
+        let source = one_sources(f, dom.rpo)
+        let used = used_values(f, dom.rpo)
+        let alias = identity(f)
+        let replaced: Vec<u32> = []
+        // The parameters to keep in each block, where that is not all of them.
+        let keep: Vec<Vec<bool>> = Vec.from_fn(f.blocks.len(), { _ => [] })
+        let dropped = false
+        for n in 1..dom.rpo.len() {
+            let b = dom.rpo[n]
+            let block: view Block = f.blocks[b.to_u64()]
+            let mask = Vec.filled(block.params.len(), true)
+            let all = true
+            for i in 0..mask.len() {
+                let p = block.params[i]
+                let s = source[b.to_u64()][i]
+                if used[p.to_u64()] {
+                    // An undefined source was passed over, so `s` may not reach here.
+                    let reaches = s == NONE || s.to_u64() >= home.len()
+                        || dom.dominates(home[s.to_u64()], b)
+                    if s == p || !reaches { continue }
+                    alias[p.to_u64()] = s
+                    replaced.push(p)
+                }
+                mask[i] = false
+                all = false
+            }
+            if !all {
+                keep[b.to_u64()] = mask
+                dropped = true
+            }
+        }
+        if !dropped { return any }
+        any = true
+        for p in replaced {
+            if alias[p.to_u64()] == NONE || f.at(alias[p.to_u64()]).op is .Undef {
+                alias[p.to_u64()] = f.undef(f.ty(p))
+            }
+        }
+        for b in 0..f.blocks.len() {
+            for edge in mut f.blocks[b].edges {
+                let to = edge.to.to_u64()
+                if !keep[to].is_empty() { keep_marked(mut edge.args, keep[to]) }
+            }
+            if !keep[b].is_empty() { keep_marked(mut f.blocks[b].params, keep[b]) }
+        }
+        rewrite(mut f, alias, 64)
+    }
+    any
+}
+
+/// The one value each parameter receives: `NONE` for none yet, itself for several.
+priv fn one_sources(f: Func, rpo: [u32]) -> Vec<Vec<u32>> {
+    let source: Vec<Vec<u32>> = Vec.from_fn(f.blocks.len(), { b => Vec.filled(f.blocks[b].params.len(), NONE) })
+    for b in rpo {
+        for e in f.blocks[b.to_u64()].edges {
+            let to = e.to.to_u64()
+            for n in 0..std.num.min(source[to].len(), e.args.len()) {
+                let (a, p, s) = (e.args[n], f.blocks[to].params[n], source[to][n])
+                if a == p || s == p || f.at(a).op is .Undef { continue }
+                if s == NONE {
+                    source[to][n] = a
+                } else if s != a {
+                    source[to][n] = p
+                }
+            }
+        }
+    }
+    source
+}
+
+/// Which values something with an effect needs, through the pure instructions and the
+/// parameters between.
+pub fn used_values(f: Func, rpo: [u32]) -> Vec<bool> {
+    let used = Vec.filled(f.insts.len(), false)
+    let work: Vec<u32> = []
+    // The block of each parameter, and the ways into each block.
+    let home = Vec.filled(f.insts.len(), NONE)
+    let ways: Vec<Vec<(u32, u32)>> = Vec.from_fn(f.blocks.len(), { _ => [] })
+    for b in rpo {
+        let block: view Block = f.blocks[b.to_u64()]
+        for p in block.params { home[p.to_u64()] = b }
+        for n in 0..block.edges.len() { ways[block.edges[n].to.to_u64()].push((b, n.to_u32())) }
+        for v in block.insts {
+            if f.at(v).op is .Store | .Call { mark(v, mut used, mut work) }
+        }
+        if block.term.input() is .Some(v) { mark(v, mut used, mut work) }
+        if block.term is .Tail(call) { f.for_each_call_use(call, { v => mark(v, mut used, mut work) }) }
+    }
+    while (try work.pop()).ok() is .Some(v) {
+        let i = f.at(v)
+        if i.op is .Param {
+            let b = home[v.to_u64()]
+            if b == NONE { continue }
+            let n = i.imm.to_u64()
+            // Parameters dropped before this one leave its number behind.
+            let position = position_of(f.blocks[b.to_u64()].params, v, n)
+            for way in ways[b.to_u64()] {
+                let edge: view Edge = f.blocks[way.0.to_u64()].edges[way.1.to_u64()]
+                if position < edge.args.len() { mark(edge.args[position], mut used, mut work) }
+            }
+        } else {
+            f.for_each_use(v, { a => mark(a, mut used, mut work) })
+        }
+    }
+    used
+}
+
+/// Where `v` is in `params`, which is `guess` unless some were dropped.
+priv fn position_of(params: [u32], v: u32, guess: u64) -> u64 {
+    if guess < params.len() && params[guess] == v { return guess }
+    for n in 0..params.len() {
+        if params[n] == v { return n }
+    }
+    params.len()
+}
+
+@inline
+priv fn mark(v: u32, mut used: Vec<bool>, mut work: Vec<u32>) {
+    if !used[v.to_u64()] {
+        used[v.to_u64()] = true
+        work.push(v)
+    }
+}
+
+/// Drops instructions whose results nothing needs.
+pub fn sweep(mut f: Func) {
+    let rpo = f.rpo()
+    let used = used_values(f, rpo)
+    for block in mut f.blocks {
+        let kept: u64 = 0
+        for n in 0..block.insts.len() {
+            let v = block.insts[n]
+            if !used[v.to_u64()] { continue }
+            block.insts[kept] = v
+            kept += 1
+        }
+        block.insts.truncate(kept)
+    }
+}

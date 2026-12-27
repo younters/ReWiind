@@ -1,0 +1,186 @@
+/// Where the machine code lies: pages that are never writable and executable at once.
+///
+/// Pages may be 4 or 16 KiB. Nothing of the buffer may run while it is written.
+namespace jit
+
+pub shareable extern service System {
+    fn page_bytes() -> u64 = "alchemii_jit_page_bytes";
+    fn map(bytes: u64, reserve: i32) -> u64 = "alchemii_jit_map";
+    fn unmap(start: u64, bytes: u64) = "alchemii_jit_unmap";
+    fn close(start: u64, bytes: u64) -> i32 = "alchemii_jit_close";
+    fn write(pages: u64, page_bytes: u64, at: u64, words: [u32]) -> i32 = "alchemii_jit_write";
+    /// Where a table that blocks read lies.
+    fn of_targets(targets: [Target]) -> u64 = "alchemii_jit_address";
+    /// The same for tables that `Trip` reads.
+    fn of_words(words: [u32]) -> u64 = "alchemii_jit_address";
+}
+
+/// How a write of code ended.
+@derive(Copy, Eq)
+pub enum Written {
+    Done
+    /// The pages are as they were.
+    NotOpened
+    /// The pages may not be executable any more, with the code that was there before.
+    NotClosed
+}
+
+/// The pages of code. Tests put plain memory behind it.
+pub service CodePages {
+    fn page_bytes() -> u64;
+    /// A `reserve`d range takes no memory until it is written.
+    fn map(bytes: u64, reserve: bool) -> Option<u64>;
+    fn unmap(start: u64, bytes: u64);
+    /// Makes new pages executable.
+    fn close(start: u64, bytes: u64) -> bool;
+    /// Writes words at `at`, inside `bytes` of pages from `pages` on, and makes them executable again.
+    fn write(pages: u64, bytes: u64, at: u64, words: [u32]) -> Written;
+}
+
+pub layer SystemPages: CodePages needs { System } {
+    fn page_bytes() -> u64 { System.page_bytes() }
+    fn map(bytes: u64, reserve: bool) -> Option<u64> {
+        let start = System.map(bytes, if reserve { 1 } else { 0 })
+        if start == 0 { .None } else { .Some(start) }
+    }
+    fn unmap(start: u64, bytes: u64) { System.unmap(start, bytes) }
+    fn close(start: u64, bytes: u64) -> bool { System.close(start, bytes) == 0 }
+    fn write(pages: u64, bytes: u64, at: u64, words: [u32]) -> Written {
+        match System.write(pages, bytes, at, words) {
+            0 => .Done
+            1 => .NotOpened
+            _ => .NotClosed
+        }
+    }
+}
+
+const CODE_ALIGN: u64 = 16
+const CHUNK_BYTES: u64 = 0x20_0000
+/// A title that rewrites its own code leaves retired blocks behind, and a full buffer drops all
+/// blocks and warm-up counts, so it must be rare. Ocarina of Time (Virtual Console) fills about 110
+/// MB in 25 seconds and 190 MB in two minutes. The chunks lie side by side, as a direct branch
+/// reaches 128 MiB.
+const MAX_CHUNKS: u64 = 128
+
+@derive(Copy)
+struct Chunk {
+    start: u64
+    used: u64
+    /// Whether it has pages of its own, not in `CodeBuffer.range`.
+    own: bool
+}
+
+/// Why code could not be placed.
+@derive(Copy, Eq, Show)
+pub enum BufferError {
+    Full
+    /// The system refused, and changed nothing.
+    Refused
+    /// Pages with code may not be executable any more.
+    Unprotected
+}
+
+/// A bump allocator of code. `release` gives its pages back.
+pub struct CodeBuffer {
+    chunks: Vec<Chunk>
+    /// Whether the chunks lie in one range, so that blocks can branch to each other.
+    one_range: bool
+    /// Room for `MAX_CHUNKS`. `None` before the first chunk, or if the system refused it.
+    range: Option<u64>
+    /// The most bytes in use before the buffer counts as full.
+    pub limit: Option<u64>
+}
+
+pub fn CodeBuffer.new(one_range: bool) -> CodeBuffer {
+    CodeBuffer { chunks: [], one_range, range: .None, limit: .None }
+}
+
+@inline
+fn align_up(value: u64, align: u64) -> u64 { (value + align - 1) & ~(align - 1) }
+
+fn chunk_bytes() -> u64 needs { CodePages } { align_up(CHUNK_BYTES, CodePages.page_bytes()) }
+
+/// Bytes in use since the last reset, with alignment.
+pub fn CodeBuffer.used(b: CodeBuffer) -> u64 {
+    let used: u64 = 0
+    for chunk in b.chunks { used += chunk.used }
+    used
+}
+
+/// Writes words that lie inside a chunk.
+fn write_code(at: u64, words: [u32]) -> Written needs { CodePages } {
+    let page = CodePages.page_bytes()
+    let start = at & ~(page - 1)
+    CodePages.write(start, align_up(at + words.len() * 4, page) - start, at, words)
+}
+
+/// Puts code into the buffer, and gives its address.
+pub fn CodeBuffer.emit(mut b: CodeBuffer, words: [u32]) -> u64 needs { CodePages } fails { BufferError } {
+    let bytes = words.len() * 4
+    let size = chunk_bytes()
+    if bytes == 0 || bytes > size { fail .Full }
+    if b.limit is .Some(limit) && align_up(b.used(), CODE_ALIGN) + bytes > limit { fail .Full }
+    let room = b.chunks.len() != 0 && align_up(b.chunks[b.chunks.len() - 1].used, CODE_ALIGN) + bytes <= size
+    if !room {
+        if b.chunks.len() >= MAX_CHUNKS { fail .Full }
+        b.add_chunk(size)?
+    }
+    let last = b.chunks.len() - 1
+    let chunk = b.chunks[last]
+    let offset = align_up(chunk.used, CODE_ALIGN)
+    match write_code(chunk.start + offset, words) {
+        .Done => {}
+        .NotOpened => { fail (if chunk.used == 0 { BufferError.Refused } else { BufferError.Unprotected }) }
+        .NotClosed => { fail .Unprotected }
+    }
+    b.chunks[last].used = offset + bytes
+    chunk.start + offset
+}
+
+/// Changes code that `emit` placed.
+pub fn CodeBuffer.patch(b: CodeBuffer, at: u64, words: [u32]) needs { CodePages } fails { BufferError } {
+    let end = at + words.len() * 4
+    let known = false
+    for chunk in b.chunks { if at >= chunk.start && end <= chunk.start + chunk.used { known = true } }
+    if !known { fail .Refused }
+    if write_code(at, words) != .Done { fail .Unprotected }
+}
+
+fn CodeBuffer.add_chunk(mut b: CodeBuffer, size: u64) needs { CodePages } fails { BufferError } {
+    if b.one_range && b.chunks.is_empty() && b.range.is_none() { b.range = CodePages.map(size * MAX_CHUNKS, true) }
+    let own = b.range.is_none()
+    let start: u64 = match b.range {
+        .Some(range) => range + b.chunks.len() * size
+        .None => match CodePages.map(size, false) {
+            .Some(start) => start
+            .None => fail .Refused
+        }
+    }
+    if !CodePages.close(start, size) {
+        if own { CodePages.unmap(start, size) }
+        fail .Refused
+    }
+    b.chunks.push(Chunk { start, used: 0, own })
+}
+
+/// Forgets all code, and keeps the first chunk for the next.
+pub fn CodeBuffer.reset(mut b: CodeBuffer) needs { CodePages } {
+    // Only unmapping gives memory back on macOS, and a range cannot be filled in again there.
+    if b.range.is_some() && b.chunks.len() > 1 { return b.release() }
+    let size = chunk_bytes()
+    while b.chunks.len() > 1 {
+        let last = b.chunks[b.chunks.len() - 1]
+        CodePages.unmap(last.start, size)
+        b.chunks.truncate(b.chunks.len() - 1)
+    }
+    if b.chunks.len() == 1 { b.chunks[0].used = 0 }
+}
+
+/// Forgets all code and gives all pages back, also after a change of protection failed.
+pub fn CodeBuffer.release(mut b: CodeBuffer) needs { CodePages } {
+    let size = chunk_bytes()
+    for chunk in b.chunks { if chunk.own { CodePages.unmap(chunk.start, size) } }
+    if b.range is .Some(range) { CodePages.unmap(range, size * MAX_CHUNKS) }
+    b.chunks.clear()
+    b.range = .None
+}

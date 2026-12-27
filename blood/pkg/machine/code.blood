@@ -1,0 +1,565 @@
+/// Which compiled sections are bound where, and what looking for them has ruled out.
+///
+/// A section binds at the first instruction of it that runs, once its bytes are found in memory
+/// there. It stays until an `icbi` reaches it. A miss is remembered too: it holds until an `icbi` of
+/// a line it read (spec 01 section 7), or until a word that it read from a line not fetched has
+/// changed.
+namespace machine
+
+/// Why an instruction had no compiled code.
+@derive(Copy, Eq, Show)
+pub enum Missing { NotDiscovered, UnboundModule, Invalidated, Forced }
+
+pub fn Missing.name(missing: Missing) -> str {
+    match missing {
+        .NotDiscovered => "not_discovered"
+        .UnboundModule => "unbound_module"
+        .Invalidated => "invalidated"
+        .Forced => "forced"
+    }
+}
+
+/// The instructions that ran on the interpreter, by reason.
+pub struct FallbackCounts {
+    pub not_discovered: u64 = 0
+    pub unbound_module: u64 = 0
+    pub invalidated: u64 = 0
+    pub not_open_coded: u64 = 0
+    pub forced: u64 = 0
+}
+
+pub fn FallbackCounts.count(mut counts: FallbackCounts, missing: Missing) {
+    match missing {
+        .NotDiscovered => { counts.not_discovered += 1 }
+        .UnboundModule => { counts.unbound_module += 1 }
+        .Invalidated => { counts.invalidated += 1 }
+        .Forced => { counts.forced += 1 }
+    }
+}
+
+/// A section bound at a physical address.
+@derive(Copy, Eq, Show)
+pub struct Binding {
+    pub start: u32
+    pub end: u32
+    pub section: u64
+}
+
+/// An instruction that could not bind, by its physical and effective address.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Miss {
+    pub physical: u32
+    pub effective: u32
+}
+
+/// The words that misses read in a line not fetched, with their values then, as doublewords. The bits of
+/// `read` are 1 for those words.
+struct WatchedLine {
+    line: u32
+    values: [u64; 4]
+    read: [u64; 4]
+}
+
+@derive(Copy)
+struct Span {
+    start: u32
+    end: u32
+}
+
+/// The slots of the call table that a section uses.
+struct SectionCalls {
+    slots: Vec<u64>
+    /// Whether another section uses one of them too.
+    shared: bool
+    bound: bool
+}
+
+/// What looking for sections has cost.
+pub struct ProbeCounts {
+    /// Probes without a remembered miss.
+    pub searches: u64 = 0
+    /// Later addresses that those searches answered for as well.
+    pub ahead: u64 = 0
+    /// Entries they looked at, and sections they compared in full.
+    pub entries: u64 = 0
+    pub sections: u64 = 0
+    /// Misses forgotten one by one.
+    pub forgotten: u64 = 0
+}
+
+priv const MEMORY_PAGES: u64 = 22528
+priv const NOTHING: u16 = 0xffff
+/// More than one section, or more bindings than fit.
+priv const SEVERAL: u16 = 0xfffe
+/// Past so many lines with misses, all are forgotten.
+priv const MISS_LINES: u64 = 0x10_0000
+/// How many watched lines each `icbi` compares with memory.
+pub const LINES_CHECKED: u64 = 4
+/// The fewest and most instructions that a search answers for.
+priv const STRETCH_MIN: u32 = 8
+priv const STRETCH_MAX: u32 = 64
+priv const STRETCHES: u64 = 64
+
+pub struct Code {
+    pub version: u32
+    pub sections: Vec<Section>
+    pub index: EntryIndex
+    /// How many low bits of a dispatch id select the block in a region.
+    pub region_bits: u32
+    /// In order of their start.
+    pub bindings: Vec<Binding>
+    /// Advances whenever a bound entry could be looked up with another result.
+    pub generation: u64
+    /// Advances whenever all misses are forgotten.
+    pub probe_epoch: u64
+    pub counts: ProbeCounts
+    /// The physical addresses of the misses that the last `invalidate` forgot.
+    pub forgotten: Vec<u32>
+    /// Whether any code was ever dropped.
+    pub invalidated_any: bool
+
+    priv calls: Vec<SectionCalls>
+    priv entry_check: bool
+    /// For each page of memory, the number of the only binding there, or one of the marks.
+    priv pages: Vec<u16>
+    /// The addresses of the sections that can only run in one place, joined.
+    priv fixed: Vec<Span>
+    priv misses: std.Set<Miss>
+    /// Those of a module that is there but could not bind.
+    priv module_misses: std.Set<Miss>
+    /// The misses that read each line.
+    priv miss_lines: std.Map<u32, Vec<Miss>>
+    priv miss_line_entries: u64
+    priv watched: Vec<WatchedLine>
+    /// Where each line is in it.
+    priv watched_at: std.Map<u32, u64>
+    priv next_watched: u64
+    /// Misses that depend on more than single words, forgotten at every `icbi`.
+    priv volatile_misses: Vec<Miss>
+    /// Where recent searches ended and how many instructions they answered for, by address.
+    priv stretch_ends: [u32; 64]
+    priv stretch_lengths: [u32; 64]
+    /// Sections that were bound once, by start, with their length.
+    priv dropped: Vec<Span>
+}
+
+pub fn Code.empty() -> Code { Code.new(0, []) }
+
+pub fn Code.new(version: u32, move sections: Vec<Section>) -> Code {
+    let bits: u32 = if version == PLAY_INTERFACE_VERSION { 6 } else { 5 }
+    let index = EntryIndex.new(sections)
+    let calls = section_calls(sections, bits)
+    let fixed = fixed_spans(sections)
+    Code {
+        version, sections, index, region_bits: bits, bindings: [], generation: 0, probe_epoch: 0
+        counts: ProbeCounts {}, forgotten: [], invalidated_any: false, calls, entry_check: false
+        pages: std.Vec.filled(MEMORY_PAGES, NOTHING), fixed, misses: std.Set.new(), module_misses: std.Set.new()
+        miss_lines: std.Map.new(), miss_line_entries: 0, watched: [], watched_at: std.Map.new(), next_watched: 0
+        volatile_misses: []
+        stretch_ends: [0; 64], stretch_lengths: [0; 64], dropped: []
+    }
+}
+
+priv fn fixed_spans(sections: Vec<Section>) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for i in 0..sections.len() {
+        let .Some(start) = sections[i].address else { continue }
+        let length = most(sections[i].original.len(), sections[i].entries.len() * 4).to_u32()
+        if length != 0 { spans.push(Span { start, end: start.saturating_add(length) }) }
+    }
+    spans.sort_unstable_by { a, b => a.start.cmp(b.start) }
+    let joined: Vec<Span> = []
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let last = joined.len()
+        if last != 0 && span.start <= joined[last - 1].end { joined[last - 1].end = most(joined[last - 1].end, span.end) }
+        else { joined.push(span) }
+    }
+    joined
+}
+
+priv fn section_calls(sections: Vec<Section>, bits: u32) -> Vec<SectionCalls> {
+    let all: Vec<SectionCalls> = []
+    let owners: std.Map<u64, u64> = std.Map.new()
+    for i in 0..sections.len() {
+        let slots: Vec<u64> = []
+        for j in 0..sections[i].entries.len() {
+            let owner = sections[i].entries[j] >> bits
+            if owner != 0 { slots.push((owner - 1).to_u64()) }
+        }
+        slots.sort_unstable()
+        slots.dedup()
+        let shared = false
+        for j in 0..slots.len() {
+            if owners.get_cloned(slots[j]) is .Some(owner) {
+                all[owner].shared = true
+                shared = true
+            } else { owners.insert(slots[j], i) }
+        }
+        all.push(SectionCalls { slots, shared, bound: false })
+    }
+    all
+}
+
+/// The number of a page of main memory.
+@inline
+priv fn memory_page(physical: u32) -> Option<u64> {
+    if physical < 0x0180_0000 { return .Some((physical >> 12).to_u64()) }
+    if physical >= MEM2_BASE && physical < 0x1400_0000 { return .Some(6144 + ((physical - MEM2_BASE) >> 12).to_u64()) }
+    .None
+}
+
+// Lookups.
+
+/// The number of the binding at or before an address, or `bindings.len()`.
+fn Code.binding_before(code: Code, physical: u32) -> u64 {
+    let after = std.slice.partition_point(code.bindings) { b => b.start <= physical }
+    if after == 0 { code.bindings.len() } else { after - 1 }
+}
+
+/// The binding that covers an address. A later start wins.
+@inline
+pub fn Code.binding_at(code: Code, physical: u32) -> Option<Binding> {
+    let number: u64 = 0
+    if memory_page(physical) is .Some(page) {
+        let mark = code.pages[page]
+        if mark == NOTHING { return .None }
+        number = if mark == SEVERAL { code.binding_before(physical) } else { mark.to_u64() }
+    } else { number = code.binding_before(physical) }
+    if number >= code.bindings.len() { return .None }
+    let binding = code.bindings[number]
+    if physical >= binding.start && physical < binding.end { .Some(binding) } else { .None }
+}
+
+/// The dispatch id of the instruction at a physical address, or 0.
+@inline
+pub fn Code.entry_at(code: Code, physical: u32) -> u32 {
+    let .Some(binding) = code.binding_at(physical) else { return 0 }
+    code.sections[binding.section].entry(physical - binding.start)
+}
+
+/// For a line all inside one bound section, a bit for each instruction with an entry.
+pub fn Code.line_entries(code: Code, line: u32) -> Option<u8> {
+    let .Some(binding) = code.binding_at(line) else { return .None }
+    let offset = line - binding.start
+    if offset.to_u64() + 32 > code.sections[binding.section].original.len() { return .None }
+    let mask: u8 = 0
+    for slot in 0..8u32 {
+        if code.sections[binding.section].entry(offset + slot * 4) != 0 { mask |= 1u8 << slot.to_u8() }
+    }
+    .Some(mask)
+}
+
+/// The instruction that a bound section was compiled from. `.None` where it was relocated.
+pub fn Code.original_word(code: Code, physical: u32) -> Option<u32> {
+    let .Some(binding) = code.binding_at(physical) else { return .None }
+    let offset = physical - binding.start
+    let i = std.slice.partition_point(code.sections[binding.section].relocations) { r => r.offset < offset }
+    if i < code.sections[binding.section].relocations.len()
+        && code.sections[binding.section].relocations[i].offset < offset + 4 { return .None }
+    if offset.to_u64() + 4 > code.sections[binding.section].original.len() { return .None }
+    .Some(std.bytes.load_u32_be(code.sections[binding.section].original, offset.to_u64()))
+}
+
+/// Whether a bound section goes across an address.
+pub fn Code.binding_spans(code: Code, physical: u32) -> bool {
+    for i in 0..code.bindings.len() {
+        if code.bindings[i].start < physical && code.bindings[i].end > physical { return true }
+    }
+    false
+}
+
+@inline
+pub fn Code.requires_entry_check(code: Code) -> bool { code.entry_check }
+
+/// Whether a section that can only run in one place covers an effective address.
+@inline
+pub fn Code.in_fixed(code: Code, effective: u32) -> bool {
+    let after = std.slice.partition_point(code.fixed) { s => s.start <= effective }
+    after != 0 && effective < code.fixed[after - 1].end
+}
+
+@inline
+pub fn Code.missed(code: Code, miss: Miss) -> bool { code.misses.contains(miss) }
+
+pub fn Code.reason(code: Code, miss: Miss) -> Missing {
+    for i in 0..code.dropped.len() {
+        if miss.physical >= code.dropped[i].start && miss.physical < code.dropped[i].end { return .Invalidated }
+    }
+    if code.module_misses.contains(miss) { .UnboundModule } else { .NotDiscovered }
+}
+
+// Binding.
+
+/// Binds a section. The caller has checked its bytes and updates the call table.
+pub fn Code.bind(mut code: Code, section: u64, start: u32) {
+    let end = start + code.sections[section].original.len().to_u32()
+    code.insert_binding(Binding { start, end, section })
+    let kept: Vec<Span> = []
+    for i in 0..code.dropped.len() { if code.dropped[i].start != start { kept.push(code.dropped[i]) } }
+    code.dropped = kept
+    code.map_pages()
+}
+
+fn Code.insert_binding(mut code: Code, binding: Binding) {
+    let at = code.bindings.len()
+    for i in 0..code.bindings.len() {
+        if code.bindings[i].start == binding.start {
+            code.bindings[i] = binding
+            return
+        }
+    }
+    code.bindings.push(binding)
+    while at > 0 && code.bindings[at - 1].start > binding.start {
+        code.bindings.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+fn Code.map_pages(mut code: Code) {
+    code.generation = code.generation.wrapping_add(1)
+    refill(mut code.pages, NOTHING)
+    for i in 0..code.bindings.len() {
+        let binding = code.bindings[i]
+        if binding.end == binding.start { continue }
+        for page in binding.start >> 12..=(binding.end - 1) >> 12 {
+            let .Some(slot) = memory_page(page << 12) else { continue }
+            code.pages[slot] = if code.pages[slot] == NOTHING && i < SEVERAL.to_u64() { i.to_u16() } else { SEVERAL }
+        }
+    }
+}
+
+fn Code.drop_span(mut code: Code, binding: Binding) {
+    code.invalidated_any = true
+    for i in 0..code.dropped.len() {
+        if code.dropped[i].start == binding.start {
+            code.dropped[i].end = most(code.dropped[i].end, binding.end)
+            return
+        }
+    }
+    code.dropped.push(Span { start: binding.start, end: binding.end })
+}
+
+/// Drops all bindings and misses. Returns whether anything was bound.
+pub fn Code.clear(mut code: Code) -> bool {
+    let bound = std.mem.replace(mut code.bindings, [])
+    for i in 0..bound.len() { code.drop_span(bound[i]) }
+    code.map_pages()
+    code.forget_misses()
+    !bound.is_empty()
+}
+
+/// Drops what covers a line, after an `icbi`. Returns whether a section was bound there.
+pub fn Code.invalidate(mut code: Code, line: u32) -> bool {
+    let end = line.saturating_add(32)
+    let removed = false
+    if memory_page(line) is .Some(page) { if code.pages[page] != NOTHING { removed = code.unbind(line, end) } }
+    else { removed = code.unbind(line, end) }
+    code.forgotten.clear()
+    for miss in std.mem.replace(mut code.volatile_misses, []) { code.forget_miss(miss) }
+    code.forget_line_misses(line)
+    removed
+}
+
+fn Code.unbind(mut code: Code, start: u32, end: u32) -> bool {
+    let kept: Vec<Binding> = []
+    let all = std.mem.replace(mut code.bindings, [])
+    for i in 0..all.len() {
+        if all[i].end <= start || all[i].start >= end { kept.push(all[i]) } else { code.drop_span(all[i]) }
+    }
+    let removed = kept.len() != all.len()
+    code.bindings = kept
+    if removed { code.map_pages() }
+    removed
+}
+
+/// Fills the call table: the compiled functions of bound sections, and `stub` for all others. A
+/// slot that sections share works while any of them is bound, and then every entry is checked
+/// against the program counter.
+pub fn Code.fill_calls(mut code: Code, original: Vec<u64>, mut active: Vec<u64>, stub: u64) {
+    refill(mut active, stub)
+    code.entry_check = false
+    for i in 0..code.calls.len() { code.calls[i].bound = false }
+    let end: u32 = 0
+    for i in 0..code.bindings.len() {
+        let binding = code.bindings[i]
+        let twice = code.calls[binding.section].bound
+        code.calls[binding.section].bound = true
+        let moved = if code.sections[binding.section].address is .Some(address) {
+            binding.start != address & 0x1fff_ffff
+        } else { false }
+        if twice || code.calls[binding.section].shared || binding.start < end || moved { code.entry_check = true }
+        end = most(end, binding.end)
+        if twice || binding.end == binding.start { continue }
+        for j in 0..code.calls[binding.section].slots.len() {
+            let slot = code.calls[binding.section].slots[j]
+            if slot < active.len() { active[slot] = original[slot] }
+        }
+    }
+}
+
+// Misses.
+
+/// What a search read, which decides how long its miss holds.
+pub struct ProbeReads {
+    /// The lines it read, fetched or not.
+    pub lines: Vec<u32> = []
+    /// The words it read from lines not fetched.
+    pub unfetched: Vec<TableUpdate> = []
+    /// The word noted last: many sections fail at the same one.
+    pub last: Option<u32> = .None
+    /// Whether it depends on more than single words.
+    pub is_volatile: bool = false
+    /// Whether a module's code is there although the module could not bind.
+    pub in_module: bool = false
+}
+
+pub fn Code.forget_misses(mut code: Code) {
+    code.misses.clear()
+    code.module_misses.clear()
+    code.miss_lines.clear()
+    code.miss_line_entries = 0
+    code.watched.clear()
+    code.watched_at.clear()
+    code.next_watched = 0
+    code.volatile_misses.clear()
+    code.probe_epoch = code.probe_epoch.wrapping_add(1)
+}
+
+pub fn Code.remember_miss(mut code: Code, miss: Miss, move reads: ProbeReads) {
+    if code.miss_line_entries + reads.lines.len() > MISS_LINES { code.forget_misses() }
+    code.misses.insert(miss)
+    if reads.in_module { code.module_misses.insert(miss) }
+    if reads.is_volatile {
+        code.volatile_misses.push(miss)
+        return
+    }
+    reads.lines.sort_unstable()
+    reads.lines.dedup()
+    code.miss_line_entries += reads.lines.len()
+    for line in reads.lines {
+        let there = code.miss_lines.remove(line) ?? []
+        there.push(miss)
+        code.miss_lines.insert(line, there)
+    }
+    for i in 0..reads.unfetched.len() { code.watch_word(reads.unfetched[i].address, reads.unfetched[i].value) }
+}
+
+/// Watches a word. One that changed since an earlier miss read it keeps the earlier value, so that
+/// the next check finds the change.
+fn Code.watch_word(mut code: Code, address: u32, value: u32) {
+    let line = address & ~31
+    let at = code.watched_at.get_cloned(line) ?? code.watched.len()
+    if at == code.watched.len() {
+        code.watched.push(WatchedLine { line, values: [0; 4], read: [0; 4] })
+        code.watched_at.insert(line, at)
+    }
+    let slot = ((address & 31) / 8).to_u64()
+    let shift: u32 = if address & 4 == 0 { 32 } else { 0 }
+    let bits = 0xffff_ffffu64 << shift
+    if code.watched[at].read[slot] & bits == 0 {
+        code.watched[at].read[slot] |= bits
+        code.watched[at].values[slot] |= value.to_u64() << shift
+    }
+}
+
+fn Code.forget_miss(mut code: Code, miss: Miss) {
+    if !code.misses.remove(miss) { return }
+    code.module_misses.remove(miss)
+    code.counts.forgotten += 1
+    code.forgotten.push(miss.physical)
+}
+
+/// Forgets the misses that read a line, and stops watching it.
+fn Code.forget_line_misses(mut code: Code, line: u32) {
+    if code.miss_lines.remove(line) is .Some(misses) {
+        code.miss_line_entries -= misses.len()
+        for miss in misses { code.forget_miss(miss) }
+    }
+    let .Some(at) = code.watched_at.remove(line) else { return }
+    let last = code.watched.len() - 1
+    if at != last {
+        code.watched.swap(at, last)
+        code.watched_at.insert(code.watched[at].line, at)
+    }
+    code.watched.truncate(last)
+}
+
+/// The next watched line to compare with memory. All get their turn.
+pub fn Code.next_watched_line(mut code: Code) -> Option<u32> {
+    if code.watched.is_empty() { return .None }
+    if code.next_watched >= code.watched.len() { code.next_watched = 0 }
+    .Some(code.watched[code.next_watched].line)
+}
+
+/// Whether the line that `next_watched_line` gave still has the words that misses saw there. `bytes` is empty where there
+/// is no memory.
+pub fn Code.watched_line_is(code: Code, bytes: [u8]) -> bool {
+    let line: view WatchedLine = code.watched[code.next_watched]
+    if bytes.is_empty() { return false }
+    let differ: u64 = 0
+    for slot in 0..4u64 { differ |= (std.bytes.load_u64_be(bytes, slot * 8) ^ line.values[slot]) & line.read[slot] }
+    differ == 0
+}
+
+/// Ends the check of that line.
+pub fn Code.finish_watched_line(mut code: Code, same: bool) {
+    if same { code.next_watched += 1 } else { code.forget_line_misses(code.watched[code.next_watched].line) }
+}
+
+/// How many instructions the next search from here answers for. One that goes on where a recent
+/// one ended covers twice as many: a title can run long stretches of code that no section has.
+pub fn Code.stretch_from(code: Code, physical: u32) -> u32 {
+    let slot = (physical / 4).to_u64() % STRETCHES
+    let length = code.stretch_lengths[slot]
+    if length != 0 && code.stretch_ends[slot] == physical { least(most(length * 2, STRETCH_MIN), STRETCH_MAX) } else { STRETCH_MIN }
+}
+
+pub fn Code.end_stretch(mut code: Code, end: u32, length: u32) {
+    let slot = (end / 4).to_u64() % STRETCHES
+    code.stretch_ends[slot] = end
+    code.stretch_lengths[slot] = length
+}
+
+/// The same for two builds with the same sections and entries, so that bindings and misses mean
+/// the same in both (spec 06e section 2).
+pub fn Code.fingerprint(code: Code) -> u64 {
+    let hash = hash_number(FNV_START, code.version.to_u64(), 4)
+    for i in 0..code.sections.len() {
+        hash = hash_number(hash, code.sections[i].module.to_u64(), 4)
+        hash = hash_number(hash, code.sections[i].section.to_u64(), 1)
+        hash = hash_number(hash, if code.sections[i].address is .Some(address) { address.to_u64() } else { NEVER }, 8)
+        hash = hash_number(hash, code.sections[i].original_hash(), 8)
+        for j in 0..code.sections[i].entries.len() {
+            hash = hash_number(hash, code.sections[i].entries[j].swap_bytes().to_u64(), 4)
+        }
+    }
+    hash
+}
+
+/// Goes on with the lowest bytes of a number, the lowest first.
+priv fn hash_number(hash: u64, value: u64, bytes: u64) -> u64 {
+    let hash = hash
+    for i in 0..bytes { hash = (hash ^ ((value >> (8 * i)) & 0xff)).wrapping_mul(0x0100_0000_01b3) }
+    hash
+}
+
+/// All misses in order, for saved states.
+pub fn Code.sorted_misses(code: Code) -> Vec<Miss> {
+    let all = code.misses.items()
+    all.sort_unstable()
+    all
+}
+
+/// Takes the bindings and misses of a saved state. What a miss read is not known, so each goes at
+/// the next `icbi`.
+pub fn Code.restore(mut code: Code, move bindings: Vec<Binding>, move misses: Vec<Miss>, invalidated_any: bool) {
+    code.forget_misses()
+    code.bindings = []
+    for i in 0..bindings.len() { code.insert_binding(bindings[i]) }
+    for i in 0..misses.len() { code.misses.insert(misses[i]) }
+    code.volatile_misses = misses
+    code.dropped = []
+    code.invalidated_any = invalidated_any
+    code.map_pages()
+}

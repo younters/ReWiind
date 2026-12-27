@@ -1,0 +1,218 @@
+/// The embedded frame buffer and texture memory, and what the processor and register writes do to
+/// them. `raster.blood` draws into it and `copies.blood` copies out of it.
+namespace hw_graphics
+
+pub const EFB: u32 = 0x0800_0000
+pub const EFB_END: u32 = 0x087f_ffff
+
+const WIDTH: u64 = 640
+const HEIGHT: u64 = 528
+const TEXTURE_BYTES: u64 = 1048576
+const Z24: u32 = 0xff_ffff
+const COLOUR_MASK: u32 = 8
+const ALPHA_MASK: u32 = 16
+
+@derive(Copy, Eq)
+struct Pixel {
+    /// The colour's 24 bits, as the pixel format that wrote them packs them (`PixelFormat.pack`).
+    colour: u32 = 0
+    z: u32 = 0
+}
+
+@derive(Copy, Eq)
+enum PixelFormat { Rgb8, Rgba6, Rgb565, Depth }
+
+@inline
+fn PixelFormat.read(state: gx.State) -> PixelFormat {
+    match state.bp(0x43) & 7 {
+        1 => .Rgba6
+        2 => .Rgb565
+        3 => .Depth
+        _ => .Rgb8
+    }
+}
+
+@inline(always)
+priv fn five_bits(v: u8) -> u8 { (v & 0xf8) | (v >> 5) }
+@inline(always)
+priv fn six_bits(v: u8) -> u8 { (v & 0xfc) | (v >> 6) }
+
+/// An RGBA colour as the format keeps it.
+@inline(always)
+fn PixelFormat.colour(format: PixelFormat, rgba: [u8; 4]) -> [u8; 4] {
+    match format {
+        .Rgba6 => [six_bits(rgba[0]), six_bits(rgba[1]), six_bits(rgba[2]), six_bits(rgba[3])]
+        .Rgb565 => [five_bits(rgba[0]), six_bits(rgba[1]), five_bits(rgba[2]), 255]
+        _ => [rgba[0], rgba[1], rgba[2], 255]
+    }
+}
+
+/// The 24 bits the frame buffer keeps of a colour (02b-drawing section 8). They do not record their
+/// format, so a draw in the other 24-bit format finds the same bits as other channels.
+@inline
+fn PixelFormat.pack(format: PixelFormat, rgba: [u8; 4]) -> u32 {
+    if format == .Rgba6 {
+        (rgba[0] >> 2).to_u32() << 18 | (rgba[1] >> 2).to_u32() << 12 | (rgba[2] >> 2).to_u32() << 6 | (rgba[3] >> 2).to_u32()
+    } else { rgba[0].to_u32() << 16 | rgba[1].to_u32() << 8 | rgba[2].to_u32() }
+}
+
+@inline
+fn PixelFormat.unpack(format: PixelFormat, bits: u32) -> [u8; 4] {
+    if format == .Rgba6 {
+        [widened(bits >> 18), widened(bits >> 12), widened(bits >> 6), widened(bits)]
+    } else { format.colour([(bits >> 16).to_u8(), (bits >> 8).to_u8(), bits.to_u8(), 255]) }
+}
+
+/// The lowest six bits as a channel of eight.
+@inline
+priv fn widened(bits: u32) -> u8 { six_bits(((bits & 63) << 2).to_u8()) }
+
+/// The bits the colour and alpha masks let a write change.
+@inline
+fn PixelFormat.writable(format: PixelFormat, mask: u32) -> u32 {
+    let (colour, alpha): (u32, u32) = if format == .Rgba6 { (Z24 & ~63, 63) } else { (Z24, 0) }
+    (if mask & COLOUR_MASK != 0 { colour } else { 0 }) | (if mask & ALPHA_MASK != 0 { alpha } else { 0 })
+}
+
+@inline
+fn PixelFormat.depth(format: PixelFormat, value: u32) -> u32 { value & (if format == .Rgb565 { 0xff_ff00 } else { Z24 }) }
+
+/// Whether `z` passes `mode`, which may store it.
+@inline
+fn Pixel.depth_test(mut pixel: Pixel, format: PixelFormat, mode: u32, z: u32) -> bool {
+    if mode & 1 == 0 { return true }
+    let new = format.depth(z)
+    let old = format.depth(pixel.z)
+    let pass = match (mode >> 1) & 7 {
+        0 => false
+        1 => new < old
+        2 => new == old
+        3 => new <= old
+        4 => new > old
+        5 => new != old
+        6 => new >= old
+        _ => true
+    }
+    if pass && mode & 16 != 0 { pixel.z = new }
+    pass
+}
+
+@inline(always)
+fn Pixel.colour(pixel: Pixel, format: PixelFormat) -> [u8; 4] {
+    format.unpack(if format == .Depth { pixel.z } else { pixel.colour })
+}
+
+@inline
+fn Pixel.write_colour(mut pixel: Pixel, format: PixelFormat, rgba: [u8; 4], mask: u32) {
+    let bits = format.pack(format.colour(rgba))
+    let writable = format.writable(mask)
+    if format == .Depth { pixel.z = pixel.z & ~writable | bits & writable } else { pixel.colour = pixel.colour & ~writable | bits & writable }
+}
+
+/// Both memories stay empty until something is written to them.
+struct Renderer {
+    pixels: Vec<Pixel> = []
+    tmem: Vec<u8> = []
+    registers: pixel.Registers = pixel.Registers.new()
+    /// Fog range adjustment is not done, and has been reported.
+    fog_range_reported: bool = false
+}
+
+fn Renderer.is_valid(r: Renderer) -> bool {
+    (r.pixels.is_empty() || r.pixels.len() == WIDTH * HEIGHT) && (r.tmem.is_empty() || r.tmem.len() == TEXTURE_BYTES)
+}
+
+@inline(always)
+fn Renderer.pixel_at(r: Renderer, x: u64, y: u64) -> Pixel {
+    if x < WIDTH && y < HEIGHT && !r.pixels.is_empty() { r.pixels[y * WIDTH + x] } else { Pixel {} }
+}
+
+fn Renderer.allocate_pixels(mut r: Renderer) {
+    if r.pixels.is_empty() { r.pixels = std.Vec.filled(WIDTH * HEIGHT, Pixel {}) }
+}
+
+/// The pixel of an address in the frame buffer's window, and whether it means the depth.
+@derive(Copy)
+priv struct Peek { x: u64, y: u64, depth: bool }
+
+priv fn Peek.at(address: u32) -> Option<Peek> {
+    let peek = Peek { x: ((address >> 2) & 1023).to_u64(), y: ((address >> 12) & 1023).to_u64(), depth: address & (1 << 22) != 0 }
+    if peek.x < WIDTH && peek.y < HEIGHT { .Some(peek) } else { .None }
+}
+
+fn Renderer.read_efb_word(r: Renderer, state: gx.State, pe: [u16; 5], address: u32) -> u32 {
+    let .Some(place) = Peek.at(address) else { return 0 }
+    let found = r.pixel_at(place.x, place.y)
+    let format = PixelFormat.read(state)
+    if place.depth { return format.depth(found.z) }
+    let rgba = found.colour(format)
+    let alpha: u8 = match pe[4] & 3 {
+        1 => 255
+        2 => rgba[3]
+        _ => 0
+    }
+    alpha.to_u32() << 24 | rgba[0].to_u32() << 16 | rgba[1].to_u32() << 8 | rgba[2].to_u32()
+}
+
+fn Renderer.write_efb_word(mut r: Renderer, state: gx.State, pe: [u16; 5], address: u32, value: u32) {
+    let .Some(place) = Peek.at(address) else { return }
+    let format = PixelFormat.read(state)
+    r.allocate_pixels()
+    let at = place.y * WIDTH + place.x
+    let target = r.pixels[at]
+    if place.depth {
+        let _ = target.depth_test(format, pe[0].to_u32(), value)
+    } else {
+        let alpha = if pe[2] & 0x100 != 0 { pe[2].to_u8() } else { (value >> 24).to_u8() }
+        target.write_colour(format, [(value >> 16).to_u8(), (value >> 8).to_u8(), value.to_u8(), alpha], pe[1].to_u32())
+    }
+    r.pixels[at] = target
+}
+
+/// Follows a write of a pixel engine or texture register.
+fn Renderer.write_bp<S: render.Sink>(mut r: Renderer, state: gx.State, register: u8, value: u32, mut out: Output<S>, mut guest: hw_dsp.Memory) {
+    r.registers.write(register, value)
+    match register {
+        0x52 => r.copy_out(state, value, mut out, mut guest)
+        0x63 => r.preload(state, value, mut out, mut guest)
+        0x65 => r.load_tmem(
+            (state.bp(0x64) << 5) & guest.address_mask(), PALETTES + (value & 1023).to_u64() * 512,
+            ((value >> 10) & 2047).to_u64() * 32, mut out, mut guest)
+        _ => {}
+    }
+}
+
+priv fn Renderer.preload<S: render.Sink>(mut r: Renderer, state: gx.State, control: u32, mut out: Output<S>, mut guest: hw_dsp.Memory) {
+    let count = (control & 0x7fff).to_u64()
+    let address = (state.bp(0x60) << 5) & guest.address_mask()
+    let even = (state.bp(0x61) & 0x7fff).to_u64() * 32
+    if (control >> 15) & 3 != 3 {
+        r.load_tmem(address, even, count * 32, mut out, mut guest)
+        return
+    }
+    let odd = (state.bp(0x62) & 0x7fff).to_u64() * 32
+    for line in 0..count {
+        let bank = if line % 2 == 0 { even } else { odd }
+        r.load_tmem(address + (line * 32).to_u32(), bank + line / 2 * 32, 32, mut out, mut guest)
+    }
+}
+
+/// Lines outside RAM load as zeros.
+priv fn Renderer.load_tmem<S: render.Sink>(mut r: Renderer, address: u32, place: u64, bytes: u64, mut out: Output<S>, mut guest: hw_dsp.Memory) {
+    let bytes = std.num.min(bytes, TEXTURE_BYTES.saturating_sub(place))
+    if bytes == 0 { return }
+    if r.tmem.is_empty() { r.tmem = std.Vec.filled(TEXTURE_BYTES, 0u8) }
+    if out.active() { out.generations.load_tmem(address, place, bytes) }
+    out.finish_copies_for_gx(address, bytes, mut guest)
+    if guest.read(address, bytes) is .Some(data) {
+        let target = r.tmem.slice_mut(place, place + bytes)
+        let _ = std.slice.copy_bytes(mut target, data)
+        return
+    }
+    for line in 0..bytes / 32 {
+        let from = address + (line * 32).to_u32()
+        out.finish_copies_for_gx(from, 32, mut guest)
+        let target = r.tmem.slice_mut(place + line * 32, place + line * 32 + 32)
+        if guest.read(from, 32) is .Some(data) { let _ = std.slice.copy_bytes(mut target, data) } else { std.slice.fill(mut target, 0) }
+    }
+}

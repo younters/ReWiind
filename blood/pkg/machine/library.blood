@@ -1,0 +1,921 @@
+/// Running recognised library routines at once: whole functions that fill, copy or compare memory,
+/// and the loops of such kinds inside any function (spec 05b).
+///
+/// The proof of a routine describes its instructions. Before each call a plan is made from the live
+/// registers, which checks every byte the call would touch and changes nothing. The first calls of
+/// each kind, and later one in many, run as guest code and are compared with their plan.
+namespace machine
+
+/// Bits of `Record.library_options`: compiled code may ask for whole functions, and for loops.
+pub const LIBRARY_MEMORY: u8 = 2
+pub const LIBRARY_LOOPS: u8 = 4
+/// Entries of a routine that is only looked at and then runs as it is (`ppc.Cursor`), whoever enters
+/// it: also from dispatch, where no call is known.
+pub const LIBRARY_LOOKS: u8 = 8
+
+priv const MAX_SLOTS: u64 = 128
+priv const MAX_CODE: u32 = 512
+/// The most instructions that a plan covers.
+priv const MAX_PLANNED: u32 = 0x20_0000
+/// One call in so many is compared with its plan.
+priv const COMPARE_EVERY: u64 = 1024
+/// Comparisons that must agree before calls go by their plan alone.
+priv const AGREEMENTS: u64 = 3
+priv const MEMOS: u64 = 4
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum RoutineClass { Fill, DisjointCopy, OverlapSafeCopy, Compare, CopyLoop, FillLoop, Unknown }
+
+pub const CLASS_NAMES: [str; 7] = [
+    "fill", "disjoint_copy", "overlap_safe_copy", "compare", "byte_copy_loop", "fill_loop", "mem_loop"
+]
+
+@derive(Copy, Eq, Show)
+pub struct Work {
+    pub calls: u64 = 0
+    pub bytes: u64 = 0
+    pub examined: u64 = 0
+    /// Those of loops, and the calls that ended before their loop did.
+    pub iterations: u64 = 0
+    pub splits: u64 = 0
+}
+
+fn Work.add(mut work: Work, other: Work) {
+    work.calls += other.calls
+    work.bytes += other.bytes
+    work.examined += other.examined
+    work.iterations += other.iterations
+    work.splits += other.splits
+}
+
+/// What became of the calls of a routine.
+pub struct RoutineReport {
+    pub calls: u64 = 0
+    /// Done by plan, compared at first, compared later, and left to guest code.
+    pub native: Work = Work {}
+    pub first_compared: Work = Work {}
+    pub later_compared: Work = Work {}
+    pub other_guest: Work = Work {}
+    pub agreements: u64 = 0
+    pub mismatches: u64 = 0
+    pub first_mismatch: Option<Mismatch> = .None
+    /// By `Reason`.
+    pub fallbacks: [u64; 12] = [0; 12]
+}
+
+@derive(Eq, Show)
+pub struct Mismatch {
+    pub time: u64
+    pub what: str
+}
+
+pub struct LibraryReport {
+    pub candidates: u64 = 0
+    pub recognised: u64 = 0
+    pub rejected: u64 = 0
+    pub dispatches: u64 = 0
+    pub fallbacks: [u64; 12] = [0; 12]
+    pub remembered: [u64; 12] = [0; 12]
+    /// Routines looked at because of an `icbi`.
+    pub checked: u64 = 0
+}
+
+/// An instruction of a routine.
+struct Slot {
+    op: ppc.Op
+    word: u32 = 0
+    /// Whether the routine can reach it.
+    there: bool = false
+    /// One more than the number of the loop that starts here.
+    kernel: u64 = 0
+}
+
+struct RoutineProof {
+    start: u32
+    slots: Vec<Slot>
+    kernels: Vec<Kernel>
+    operation: Operation
+    class: RoutineClass
+    /// The function has loops that copy in both directions.
+    both_ways: bool
+    /// For fills, whose plan reads no memory.
+    inputs: Option<Inputs>
+}
+
+@inline
+fn RoutineProof.slot(proof: RoutineProof, pc: u32) -> u64 fails { Reason } {
+    let at = (pc.wrapping_sub(proof.start) >> 2).to_u64()
+    if at >= proof.slots.len() || !proof.slots[at].there { fail .Inputs }
+    at
+}
+
+@derive(Copy, Eq)
+struct Reached {
+    address: u32
+    physical: u32
+    word: Option<u32>
+}
+
+@derive(Copy, Eq)
+struct PageAt {
+    page: u32
+    physical: u32
+}
+
+/// Where a proof got its instructions.
+struct Origins {
+    words: Vec<Reached>
+    pages: Vec<PageAt>
+    /// Lines that no one had fetched.
+    missing: Vec<u32>
+    generation: u64
+    mapping: u64
+}
+
+struct Routine {
+    entry: u32
+    /// Of a loop, its last instruction.
+    latch: u32
+    proof: Option<RoutineProof>
+    /// The routine that places a cursor. It runs as compiled and is only looked at.
+    cursor: Option<ppc.Cursor>
+    class: RoutineClass
+    origins: Origins
+    domains: Domains
+    since_compared: u64
+    disabled: bool
+    /// An `icbi` reached its instructions.
+    stale: bool
+    memos: Vec<Memo>
+    report: RoutineReport
+}
+
+pub struct Library {
+    pub routines: Vec<Routine>
+    pub report: LibraryReport
+    /// By `RoutineClass`.
+    pub disabled: [bool; 7]
+    functions: std.Map<u32, u64>
+    loops: std.Map<u32, u64>
+    /// The routine last found for loops with these address bits: one more than its number.
+    recent: [u32; 64]
+    /// The routines that read each line. One may no longer do so.
+    by_line: std.Map<u32, Vec<u64>>
+    plan: Plan
+}
+
+/// Whether a routine is a loop, its first instruction, and its class.
+pub fn Library.routine_numbers(library: Library, index: u64) -> [u64; 3] {
+    let is_loop = library.routines[index].latch != 0
+    let class = library.routines[index].class.index()
+    [if is_loop { 1 } else { 0 }, library.routines[index].entry.to_u64(), class]
+}
+
+pub fn Library.new() -> Library {
+    Library {
+        routines: [], report: LibraryReport {}, disabled: [false; 7], functions: std.Map.new(), loops: std.Map.new()
+        recent: [0; 64], by_line: std.Map.new(), plan: Plan.new()
+    }
+}
+
+/// Turns the shortcuts on or off.
+pub fn Machine.set_library_shortcuts<S: render.Sink>(mut machine: Machine<S>, mut record: Record, on: bool) {
+    record.library_options = if on { LIBRARY_MEMORY | LIBRARY_LOOPS | LIBRARY_LOOKS } else { 0 }
+    record.library_short_calls = 0
+    machine.shortcuts = on
+    machine.library = if on { [Library.new()] } else { [] }
+}
+
+fn Library.mark_stale(mut library: Library, index: u64) {
+    if library.routines[index].stale { return }
+    library.routines[index].stale = true
+    if library.routines[index].proof.is_some() { library.count(.CodeChange) }
+}
+
+pub fn Library.forget_line(mut library: Library, line: u32) {
+    let .Some(owners) = library.by_line.remove(line) else { return }
+    library.report.checked += owners.len()
+    for index in owners {
+        let reads = false
+        for i in 0..library.routines[index].origins.words.len() {
+            if library.routines[index].origins.words[i].physical & ~31 == line { reads = true }
+        }
+        if reads { library.mark_stale(index) }
+    }
+}
+
+pub fn Library.forget_all(mut library: Library) {
+    library.report.checked += library.routines.len()
+    for i in 0..library.routines.len() { library.mark_stale(i) }
+}
+
+fn Library.count(mut library: Library, reason: Reason) { library.report.fallbacks[std.arena.Ordinal.index(reason)] += 1 }
+
+/// Counts a call that goes on as guest code.
+fn Library.leave(mut library: Library, index: u64, reason: Reason, work: Work) {
+    library.routines[index].report.other_guest.add(work)
+    library.routines[index].report.fallbacks[std.arena.Ordinal.index(reason)] += 1
+    library.count(reason)
+}
+
+// Finding the instructions.
+
+fn Machine.instruction_at<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, address: u32) -> Option<u32> {
+    if machine.instructions.valid {
+        if machine.instructions.address(cpu, address) is .Some(physical) { return .Some(physical) }
+    }
+    match machine.translate(cpu, address, .Fetch, false) { .To { physical, .. } => .Some(physical), _ => .None }
+}
+
+/// The instruction at a physical address: that of the bound section, or of the fetched line.
+fn Machine.known_word<S: render.Sink>(machine: Machine<S>, physical: u32) -> Option<u32> {
+    if machine.code.binding_at(physical).is_some() { return machine.code.original_word(physical) }
+    let .Some(raw) = machine.lines.raw.get_view(physical & ~31) else { return .None }
+    .Some(std.bytes.load_u32_be(raw[0..32], (physical & 28).to_u64()))
+}
+
+fn Machine.read_origin<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, address: u32, mut origins: Origins) -> Option<u32> {
+    let .Some(physical) = machine.instruction_at(cpu, address) else { return .None }
+    let word = machine.known_word(physical)
+    origins.words.push(Reached { address, physical, word })
+    let page = PageAt { page: address & ~0xfff, physical: physical & ~0xfff }
+    let there = false
+    for i in 0..origins.pages.len() { if origins.pages[i] == page { there = true } }
+    if !there { origins.pages.push(page) }
+    let line = physical & ~31
+    if machine.code.binding_at(physical).is_none() && !machine.lines.raw.contains(line) { origins.missing.push(line) }
+    word
+}
+
+/// Whether the instructions of a proof are still those that run.
+fn Machine.origins_hold<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, mut origins: Origins) -> bool {
+    let mapping = call_guard(machine.flow.call_epoch, cpu.msr)
+    if origins.generation != machine.code.generation {
+        for i in 0..origins.words.len() {
+            let read = origins.words[i]
+            if machine.instruction_at(cpu, read.address) != .Some(read.physical) || machine.known_word(read.physical) != read.word {
+                return false
+            }
+        }
+    } else if origins.mapping != mapping {
+        for i in 0..origins.pages.len() {
+            if machine.instruction_at(cpu, origins.pages[i].page) != .Some(origins.pages[i].physical) { return false }
+        }
+    }
+    origins.generation = machine.code.generation
+    origins.mapping = mapping
+    for i in 0..origins.missing.len() { if machine.lines.raw.contains(origins.missing[i]) { return false } }
+    true
+}
+
+// Proofs.
+
+/// Instructions that a proved function may run outside its loops.
+priv fn pure(op: ppc.Op) -> bool {
+    match op {
+        .Assign(_) => true
+        .Compare { .. } => true
+        .Rotate { .. } => true
+        .CrBit { .. } => true
+        .CrField { .. } => true
+        .InstructionSync => true
+        .Noop { supervisor } => !supervisor
+        .Special { special, .. } => special == .Spr(9)
+        _ => false
+    }
+}
+
+@inline
+priv fn always(branch: ppc.Branch) -> bool { branch.options & 20 == 20 }
+
+@inline
+priv fn returns(branch: ppc.Branch) -> bool { branch.target == .Link && !branch.link && always(branch) }
+
+/// The addresses that can follow an instruction within its function.
+priv fn followers(op: ppc.Op, at: u32) -> [Option<u32>; 2] {
+    let next: Option<u32> = .Some(at.wrapping_add(4))
+    match op {
+        .Branch(branch) => {
+            if branch.link { return [.None; 2] }
+            if branch.direct(at) is .Some(target) { return [if always(branch) { .None } else { next }, .Some(target)] }
+            [if branch.target == .Link && !always(branch) { next } else { .None }, .None]
+        }
+        .Memory(_) => [next, .None]
+        _ => [if pure(op) { next } else { .None }, .None]
+    }
+}
+
+priv fn empty_slot() -> Slot { Slot { op: .Illegal } }
+
+/// The proof of the function at `entry`, if its loops are known ones.
+fn Machine.prove_function<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, entry: u32, mut origins: Origins) -> Option<RoutineProof> {
+    if entry > 0xffff_ffff - MAX_CODE { return .None }
+    let slots: Vec<Slot> = []
+    for _ in 0..MAX_SLOTS { slots.push(empty_slot()) }
+    let seen: [bool; 128] = [false; 128]
+    let open: Vec<u32> = [entry]
+    while !open.is_empty() {
+        let at = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let slot = (at.wrapping_sub(entry) / 4).to_u64()
+        if at.wrapping_sub(entry) >= MAX_CODE || seen[slot] { continue }
+        seen[slot] = true
+        let .Some(word) = machine.read_origin(cpu, at, mut origins) else { continue }
+        let op = ppc.lower(word)
+        let next = followers(op, at)
+        slots[slot] = Slot { op, word, there: true }
+        for i in 0..2u64 { if next[i] is .Some(address) { open.push(address) } }
+    }
+    let kernels: Vec<Kernel> = []
+    for i in 0..MAX_SLOTS {
+        if !slots[i].there { continue }
+        let .Branch(branch) = slots[i].op else { continue }
+        let latch = entry + i.to_u32() * 4
+        let .Some(head) = branch.direct(latch) else { continue }
+        if head >= latch || head < entry { continue }
+        if recognised(slots, entry, head, latch) is .Some(kernel) {
+            kernels.push(kernel)
+            slots[((head - entry) / 4).to_u64()].kernel = kernels.len()
+        }
+    }
+    if kernels.is_empty() { return .None }
+    let widest: u64 = 0
+    let (up, down) = (false, false)
+    for i in 0..kernels.len() {
+        if kernels[i].width() >= kernels[widest].width() { widest = i }
+        if kernels[i].operation == .Copy { if kernels[i].descends() { down = true } else { up = true } }
+    }
+    let operation = kernels[widest].operation
+    let class: RoutineClass = match operation {
+        .Fill => .Fill
+        .Copy => if up && down { .OverlapSafeCopy } else { .DisjointCopy }
+        .Compare => .Compare
+    }
+    let inputs: Option<Inputs> = if operation == .Fill { .Some(Inputs.of(slots, entry)) } else { .None }
+    .Some(RoutineProof { start: entry, slots, kernels, operation, class, both_ways: up && down, inputs })
+}
+
+/// The proof of the loop from `head` to `latch`.
+fn Machine.prove_loop<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, head: u32, latch: u32, mut origins: Origins) -> Option<RoutineProof> {
+    if latch < head || latch - head >= MAX_CODE { return .None }
+    let slots: Vec<Slot> = []
+    for i in 0..=(latch - head) / 4 {
+        let .Some(word) = machine.read_origin(cpu, head + i * 4, mut origins) else { return .None }
+        slots.push(Slot { op: ppc.lower(word), word, there: true })
+    }
+    let last = slots.len() - 1
+    let back = if slots[last].op is .Branch(branch) { branch.direct(latch) == .Some(head) } else { false }
+    if !back { return .None }
+    let .Some(kernel) = recognised(slots, head, head, latch) else { return .None }
+    if !kernel.runs_alone() { return .None }
+    let operation = kernel.operation
+    let class: RoutineClass = if operation == .Fill { .FillLoop } else { .CopyLoop }
+    .Some(RoutineProof { start: head, slots, kernels: [kernel], operation, class, both_ways: false, inputs: .None })
+}
+
+/// Proves a routine anew.
+fn Machine.prove<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, mut library: Library, index: u64, is_loop: bool) {
+    let origins = Origins {
+        words: [], pages: [], missing: [], generation: machine.code.generation
+        mapping: call_guard(machine.flow.call_epoch, cpu.msr)
+    }
+    let entry = library.routines[index].entry
+    library.routines[index].cursor = if is_loop { .None } else {
+        ppc.Cursor.recognise(entry) { at => machine.read_origin(cpu, at, mut origins).map({ move word => ppc.lower(word) }) }
+    }
+    let proof = if is_loop { machine.prove_loop(cpu, entry, library.routines[index].latch, mut origins) } else {
+        machine.prove_function(cpu, entry, mut origins)
+    }
+    library.report.candidates += 1
+    if proof.is_some() { library.report.recognised += 1 } else { library.report.rejected += 1 }
+    for i in 0..origins.words.len() {
+        let line = origins.words[i].physical & ~31
+        let owners = library.by_line.remove(line) ?? []
+        if !owners.contains(index) { owners.push(index) }
+        library.by_line.insert(line, owners)
+    }
+    // The report of a function that is none any more keeps the class it had.
+    if proof is .Some(found) { library.routines[index].class = found.class }
+    else if is_loop { library.routines[index].class = .Unknown }
+    library.routines[index].proof = proof
+    library.routines[index].origins = origins
+    library.routines[index].domains = Domains.new()
+    library.routines[index].since_compared = 0
+    library.routines[index].disabled = false
+    library.routines[index].stale = false
+    library.routines[index].memos = []
+}
+
+/// The number of the routine at `entry`, with a proof that holds, or a rejection that does.
+fn Machine.routine<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, mut library: Library, entry: u32, latch: Option<u32>) -> u64 {
+    let is_loop = latch.is_some()
+    let last = latch ?? 0
+    let found = if is_loop { library.find_loop(entry) } else { library.functions.get_cloned(entry) }
+    if found is .Some(index) {
+        if library.routines[index].latch == last && !library.routines[index].stale
+            && machine.origins_hold(cpu, mut library.routines[index].origins) { return index }
+        library.mark_stale(index)
+        library.routines[index].latch = last
+        machine.prove(cpu, mut library, index, is_loop)
+        return index
+    }
+    let index = library.routines.len()
+    library.routines.push(Routine {
+        entry, latch: last, proof: .None, cursor: .None, class: .Unknown
+        origins: Origins { words: [], pages: [], missing: [], generation: 0, mapping: 0 }
+        domains: Domains.new(), since_compared: 0, disabled: false, stale: false, memos: [], report: RoutineReport {}
+    })
+    if is_loop {
+        library.loops.insert(entry, index)
+        library.recent[(entry >> 2).to_u64() % 64] = index.to_u32() + 1
+    } else { library.functions.insert(entry, index) }
+    machine.prove(cpu, mut library, index, is_loop)
+    index
+}
+
+@inline
+fn Library.find_loop(mut library: Library, head: u32) -> Option<u64> {
+    let slot = (head >> 2).to_u64() % 64
+    let recent = library.recent[slot].to_u64()
+    if recent != 0 && library.routines[recent - 1].entry == head { return .Some(recent - 1) }
+    let .Some(index) = library.loops.get_cloned(head) else { return .None }
+    library.recent[slot] = index.to_u32() + 1
+    .Some(index)
+}
+
+// Domains.
+
+/// How a span of memory is mapped.
+@derive(Copy, Eq, Hash)
+struct SpanKey {
+    offset: u32
+    mem2: bool
+    attributes: u32
+}
+
+@derive(Copy, Eq, Hash)
+struct PathMark {
+    pc: u32
+    taken: u8
+}
+
+/// What makes calls alike: those with the same context take the same path through the same mapping.
+@derive(Eq, Hash)
+struct Context {
+    mode: u32
+    spans: Vec<SpanKey>
+    path: Vec<PathMark>
+}
+
+/// How the comparisons of one context went.
+@derive(Copy)
+struct Domain {
+    agreements: u64
+    /// Whether they were not all of the same call.
+    distinct: bool
+    first: Option<[u32; 3]>
+}
+
+@inline
+fn Domain.qualified(domain: Domain) -> bool { domain.agreements >= AGREEMENTS && domain.distinct }
+
+struct Domains {
+    contexts: Vec<Context>
+    all: Vec<Domain>
+    index: std.Map<Context, u64>
+    active: u64
+}
+
+fn Domains.new() -> Domains { Domains { contexts: [], all: [], index: std.Map.new(), active: 0 } }
+
+fn Domains.find(mut domains: Domains, context: Context) -> u64 {
+    if domains.active < domains.contexts.len() && domains.contexts[domains.active] == context { return domains.active }
+    if domains.index.get_cloned(context) is .Some(at) { domains.active = at } else {
+        domains.active = domains.all.len()
+        domains.index.insert(context.clone(), domains.active)
+        domains.contexts.push(context.clone())
+        domains.all.push(Domain { agreements: 0, distinct: false, first: .None })
+    }
+    domains.active
+}
+
+fn Domain.agree(mut domain: Domain, args: [u32; 3]) {
+    domain.agreements += 1
+    if domain.first is .Some(first) { if first != args { domain.distinct = true } } else { domain.first = .Some(args) }
+}
+
+/// Whether a planned call runs by its plan.
+@derive(Copy, Eq)
+enum Way { Native, Compare, Guest }
+
+fn Library.choose(mut library: Library, index: u64, args: [u32; 3]) -> Way {
+    let at = library.routines[index].domains.find(library.plan.context)
+    let domain = library.routines[index].domains.all[at]
+    let work = library.plan.work
+    if domain.qualified() && library.routines[index].since_compared < COMPARE_EVERY - 1 {
+        library.routines[index].since_compared += 1
+        library.routines[index].report.native.add(work)
+        return .Native
+    }
+    if domain.qualified() { library.routines[index].report.later_compared.add(work) } else {
+        // Comparing the same call again can't qualify the domain.
+        if domain.agreements >= AGREEMENTS && domain.first == .Some(args) {
+            library.leave(index, .UnseenDomain, work)
+            return .Guest
+        }
+        library.routines[index].report.first_compared.add(work)
+        library.routines[index].report.fallbacks[std.arena.Ordinal.index(Reason.UnseenDomain)] += 1
+        library.count(.UnseenDomain)
+    }
+    library.routines[index].since_compared = 0
+    .Compare
+}
+
+/// Notes how a comparison went. A class is turned off when more than one in a hundred of its
+/// routines had a mismatch.
+fn Library.judge(mut library: Library, index: u64, args: [u32; 3], time: u64, move mismatch: Option<str>) {
+    let .Some(what) = mismatch else {
+        let at = library.routines[index].domains.active
+        library.routines[index].domains.all[at].agree(args)
+        library.routines[index].report.agreements += 1
+        return
+    }
+    library.routines[index].disabled = true
+    library.routines[index].report.mismatches += 1
+    if library.routines[index].report.first_mismatch.is_none() {
+        library.routines[index].report.first_mismatch = .Some(Mismatch { time, what })
+    }
+    let class = library.routines[index].class
+    let (total, wrong) = (0u64, 0u64)
+    for i in 0..library.routines.len() {
+        if library.routines[i].class != class { continue }
+        total += 1
+        if library.routines[i].report.mismatches != 0 { wrong += 1 }
+    }
+    if wrong * 100 > total { library.disabled[std.arena.Ordinal.index(class)] = true }
+}
+
+// Calls of whole functions.
+
+/// After an instruction without compiled code that may have been a call.
+pub fn Machine.library_after_link<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, word: u32, deadline: u64) needs { hw.Host } {
+    if machine.excepted_now() { return }
+    let .Branch(branch) = machine.lower(word) else { return }
+    if branch.link { let _ = machine.library_miss(mut cpu, deadline) }
+}
+
+/// Tries the function at the program counter, which has no compiled code.
+@inline(never)
+pub fn Machine.library_miss<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> bool needs { hw.Host } {
+    if !machine.shortcuts { return false }
+    machine.library_entry(mut cpu, deadline, true)
+}
+
+/// Tries the function at the program counter. Returns whether the whole call is done.
+@inline(never)
+pub fn Machine.library_entry<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, refresh: bool) -> bool needs { hw.Host } {
+    if machine.library.is_empty() { return false }
+    let held = std.mem.replace(mut machine.library, [])
+    let done = machine.library_call(mut cpu, deadline, refresh, mut held[0])
+    machine.library = held
+    done
+}
+
+fn Machine.library_call<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, refresh: bool, mut library: Library) -> bool needs { hw.Host } {
+    library.report.dispatches += 1
+    if machine.instruction_at(cpu, cpu.pc).is_none() { return false }
+    let index = machine.routine(cpu, mut library, cpu.pc, .None)
+    if library.routines[index].cursor is .Some(cursor) {
+        if machine.cursor_call(cpu, cursor) is .Some(call) { machine.devices.cursor_called(call) }
+        return false
+    }
+    let shortest = library.routines[index].least_bytes()
+    if shortest == 0 { return false }
+    if refresh { machine.refresh_limits(mut cpu, deadline) }
+    library.routines[index].report.calls += 1
+    let class = library.routines[index].class
+    let reason: Option<Reason> = .None
+    if library.routines[index].disabled || library.disabled[std.arena.Ordinal.index(class)] { reason = .Some(.Disabled) }
+    else if cpu.gpr[5] < shortest { reason = .Some(.TooLittleWork) }
+    else if machine.recall(cpu, mut library, index) { return false }
+    else {
+        try { machine.plan_function(cpu, deadline, library.routines[index], mut library.plan)? } catch { error => { reason = .Some(error) } }
+        if reason == .Some(.Inputs) { machine.memorize(cpu, mut library.routines[index], .Inputs, Work { calls: 1 }) }
+    }
+    if reason is .Some(why) {
+        library.leave(index, why, Work { calls: 1 })
+        return false
+    }
+    let args: [u32; 3] = [cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]]
+    match library.choose(index, args) {
+        .Guest => {
+            machine.memorize(cpu, mut library.routines[index], .UnseenDomain, library.plan.work)
+            return false
+        }
+        .Native => {
+            for i in 0..library.plan.effects.len() { machine.apply(cpu, library.plan.effects[i]) }
+            copy_registers(mut cpu, library.plan.cpu)
+            machine.flow.interval = library.plan.interval
+            machine.retire(library.plan.instructions)
+        }
+        .Compare => {
+            let time = machine.flow.time
+            let mismatch = machine.compare_function(mut cpu, deadline, library.routines[index], library.plan)
+            library.judge(index, args, time, mismatch)
+            let at = library.routines[index].domains.active
+            if library.routines[index].domains.all[at].qualified() { library.routines[index].forget_unseen() }
+        }
+    }
+    true
+}
+
+/// The same for the routine at `entry`, for tests (`alchemii_machine_cursor`).
+pub fn Machine.cursor_operands<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, entry: u32, mut out: [u32]) -> u32 {
+    for n in 0..machine.library.len() {
+        for r in 0..machine.library[n].routines.len() {
+            if machine.library[n].routines[r].entry != entry || machine.library[n].routines[r].latch != 0 { continue }
+            let .Some(cursor) = machine.library[n].routines[r].cursor else { continue }
+            let .Some(call) = machine.cursor_call(cpu, cursor) else { return 1 }
+            let all: [f32; 5] = [call.position[0], call.position[1], call.ratio, call.size[0], call.size[1]]
+            for i in 0..5 { out[i] = all[i].to_bits() }
+            return 2
+        }
+    }
+    0
+}
+
+/// The operands of the cursor's routine as it is entered. `.None` when it does not have the scale of
+/// the library's.
+fn Machine.cursor_call<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, cursor: ppc.Cursor) -> Option<hw.CursorCall> {
+    for i in 0..2u64 {
+        let scale = cursor.scale[i].number.abs()
+        for f in 0..cursor.scale[i].factors.len() {
+            let value = machine.symbol(cpu, cursor.scale[i].factors[f].symbol)?
+            scale *= if cursor.scale[i].factors[f].below { 1.0 / value } else { value }
+        }
+        if (scale / ppc.CURSOR_SCALE[i] - 1.0).abs() > 1e-4 { return .None }
+    }
+    let position: [f32; 2] = [machine.symbol(cpu, cursor.position[0])?.to_f32(), machine.symbol(cpu, cursor.position[1])?.to_f32()]
+    let ratio = machine.symbol(cpu, cursor.ratio)?.to_f32()
+    let edges: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 { edges[i] = machine.symbol(cpu, cursor.rectangle[i])? }
+    .Some(hw.CursorCall { position, ratio, size: [(edges[2] - edges[0]).abs().to_f32(), (edges[3] - edges[1]).abs().to_f32()] })
+}
+
+fn Machine.symbol<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, symbol: ppc.Symbol) -> Option<f64> {
+    let (address, double) = match symbol {
+        .Memory { base, offset, double } => (cpu.gpr[base.to_u64()].wrapping_add(offset.to_u32()), double)
+        .Fixed { address, double } => (address, double)
+        .Register(register) => return .Some(std.f64.from_bits(cpu.fpr[register.to_u64()][0]))
+    }
+    if double { return .Some(std.f64.from_bits(machine.load_plain(cpu, address, 8)?)) }
+    .Some(std.f32.from_bits(machine.load_plain(cpu, address, 4)?.to_u32()).to_f64())
+}
+
+/// The least that a call must move to earn back its preparation. 0 without a proof.
+fn Routine.least_bytes(routine: Routine) -> u32 {
+    let .Some(proof) = routine.proof else { return 0 }
+    match proof.operation { .Fill => 384, .Copy => 48, .Compare => 256 }
+}
+
+// Remembered fallbacks.
+
+/// The registers that decide the plan of a fill.
+@derive(Copy, Eq)
+struct Live {
+    gpr: u32 = 0
+    cr: u32 = 0
+    xer: u32 = 0
+    ctr: bool = false
+}
+
+struct Inputs {
+    live: Live
+    entry: u32
+}
+
+struct Memo {
+    gpr: [u32; 32]
+    cr: u32
+    xer: u32
+    ctr: u32
+    link: u32
+    mode: u32
+    data: BatKey
+    reason: Reason
+    work: Work
+}
+
+@inline
+priv fn field_mask(field: u8) -> u32 { 15u32 << (28 - 4 * field.to_u32()) }
+
+@inline
+priv fn bit_mask(bit: u8) -> u32 { 1u32 << (31 - bit.to_u32()) }
+
+@inline
+priv fn carry_read(value: ppc.Value) -> u32 { if value is .Carry { ppc.XER_CA } else { 0 } }
+
+/// What an instruction reads, and what it surely writes.
+priv fn effects_of(op: ppc.Op) -> (Live, Live) {
+    let reads = Live { gpr: registers_read(op) }
+    let writes = Live {}
+    let recorded: Option<u8> = .None
+    match op {
+        .Assign(assign) => {
+            reads.xer = carry_read(assign.a) | carry_read(assign.b) | (if assign.carry_in { ppc.XER_CA } else { 0u32 })
+            writes.gpr = 1u32 << assign.dst
+            if assign.carry_out { writes.xer = ppc.XER_CA }
+            if assign.record { recorded = .Some(0) }
+        }
+        .Compare { field, a, b, .. } => {
+            reads.xer = carry_read(a) | carry_read(b)
+            recorded = .Some(field)
+        }
+        .Rotate { dst, record, .. } => {
+            writes.gpr = 1u32 << dst
+            if record { recorded = .Some(0) }
+        }
+        .CrField { dst, src } => {
+            reads.cr = field_mask(src)
+            writes.cr = field_mask(dst)
+        }
+        .CrBit { dst, a, b, .. } => {
+            reads.cr = bit_mask(a) | bit_mask(b)
+            writes.cr = bit_mask(dst)
+        }
+        .Branch(branch) => {
+            reads.ctr = branch.options & 4 == 0
+            if branch.options & 16 == 0 { reads.cr = bit_mask(branch.condition) }
+        }
+        .Memory(transfer) => {
+            if !transfer.store { writes.gpr = 1u32 << transfer.register }
+            if transfer.update { if transfer.address.base is .Some(base) { writes.gpr |= 1u32 << base } }
+        }
+        .Special { reg, special: .Spr(9), write } => {
+            reads.ctr = !write
+            writes.ctr = write
+            if !write { writes.gpr = 1u32 << reg }
+        }
+        _ => {}
+    }
+    if recorded is .Some(field) {
+        reads.xer |= ppc.XER_SO
+        writes.cr |= field_mask(field)
+    }
+    (reads, writes)
+}
+
+fn Live.with(live: Live, other: Live) -> Live {
+    Live { gpr: live.gpr | other.gpr, cr: live.cr | other.cr, xer: live.xer | other.xer, ctr: live.ctr || other.ctr }
+}
+
+fn Live.without(live: Live, other: Live) -> Live {
+    Live { gpr: live.gpr & ~other.gpr, cr: live.cr & ~other.cr, xer: live.xer & ~other.xer, ctr: live.ctr && !other.ctr }
+}
+
+fn Inputs.of(slots: Vec<Slot>, entry: u32) -> Inputs {
+    let live: Vec<Live> = std.Vec.filled(slots.len(), Live {})
+    let changed = true
+    while changed {
+        changed = false
+        for back in 0..slots.len() {
+            let i = slots.len() - 1 - back
+            if !slots[i].there { continue }
+            let (reads, writes) = effects_of(slots[i].op)
+            let after = Live {}
+            let next = followers(slots[i].op, entry + i.to_u32() * 4)
+            for j in 0..2u64 {
+                let .Some(address) = next[j] else { continue }
+                let at = (address.wrapping_sub(entry) / 4).to_u64()
+                if at < live.len() { after = after.with(live[at]) }
+            }
+            let before = reads.with(after.without(writes))
+            if live[i] != before {
+                live[i] = before
+                changed = true
+            }
+        }
+    }
+    let start = live[0]
+    // The arguments are checked again at the return.
+    start.gpr |= 0x38
+    Inputs { live: start, entry }
+}
+
+/// The return address, as far as a branch to it could stay in the function.
+fn Inputs.near_link(inputs: Inputs, cpu: ppc.Cpu) -> u32 {
+    let link = cpu.lr & ~3
+    if link.wrapping_sub(inputs.entry) < MAX_CODE { link } else { 0 }
+}
+
+priv const MODE: u32 = 0x4030
+
+/// Remembers why a fill fell back, by the registers that decided it.
+fn Machine.memorize<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, mut routine: Routine, reason: Reason, work: Work) {
+    let .Some(proof) = routine.proof else { return }
+    let .Some(inputs) = proof.inputs else { return }
+    let memo = Memo {
+        gpr: cpu.gpr, cr: cpu.cr & inputs.live.cr, xer: cpu.xer & inputs.live.xer, ctr: cpu.ctr
+        link: inputs.near_link(cpu), mode: cpu.msr & MODE, data: machine.data.key.clone(), reason, work
+    }
+    if routine.memos.len() == MEMOS {
+        for i in 1..MEMOS { routine.memos.swap(i - 1, i) }
+        routine.memos.truncate(MEMOS - 1)
+    }
+    routine.memos.push(memo)
+}
+
+fn Routine.forget_unseen(mut routine: Routine) {
+    let kept: Vec<Memo> = []
+    for memo in std.mem.replace(mut routine.memos, []) { if memo.reason != .UnseenDomain { kept.push(move memo) } }
+    routine.memos = kept
+}
+
+/// Whether the call is one that fell back before.
+fn Machine.recall<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, mut library: Library, index: u64) -> bool {
+    if library.routines[index].memos.is_empty() || !machine.data.valid { return false }
+    let found: Option<u64> = .None
+    if library.routines[index].proof is .Some(proof) {
+        if proof.inputs is .Some(inputs) {
+            for i in 0..library.routines[index].memos.len() {
+                if library.routines[index].memos[i].matches(cpu, machine.data.key, inputs) { found = .Some(i) }
+            }
+        }
+    }
+    let .Some(at) = found else { return false }
+    let reason = library.routines[index].memos[at].reason
+    library.leave(index, reason, library.routines[index].memos[at].work)
+    library.report.remembered[std.arena.Ordinal.index(reason)] += 1
+    true
+}
+
+fn Memo.matches(memo: Memo, cpu: ppc.Cpu, data: BatKey, inputs: Inputs) -> bool {
+    if memo.mode != cpu.msr & MODE || memo.link != inputs.near_link(cpu) || memo.cr != cpu.cr & inputs.live.cr
+        || memo.xer != cpu.xer & inputs.live.xer || (inputs.live.ctr && memo.ctr != cpu.ctr) || memo.data != data { return false }
+    for i in 0..32u64 { if inputs.live.gpr & (1u32 << i.to_u32()) != 0 && memo.gpr[i] != cpu.gpr[i] { return false } }
+    true
+}
+
+// Loops inside functions.
+
+/// At the head of a loop whose branch back is at `latch`, with `countdown` cycles left in the
+/// slice: runs the iterations that end before it does. Returns the cycles left then, or 0 with
+/// nothing changed when the loop goes on as guest code.
+///
+/// Compiled code would have run these iterations without a service, so every interrupt and event
+/// stays where it was.
+@inline(never)
+pub fn Machine.library_loop<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, head: u32, latch: u32
+) -> i32 needs { hw.Host } {
+    if machine.library.is_empty() { return 0 }
+    let held = std.mem.replace(mut machine.library, [])
+    let left = machine.library_loop_call(mut cpu, mut play, countdown, head, latch, mut held[0])
+    machine.library = held
+    left
+}
+
+fn Machine.library_loop_call<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, mut play: Play, countdown: i32, head: u32, latch: u32, mut library: Library
+) -> i32 needs { hw.Host } {
+    let index = machine.routine(cpu, mut library, head, .Some(latch))
+    library.routines[index].report.calls += 1
+    let class = library.routines[index].class
+    let reason: Option<Reason> = .None
+    if library.routines[index].proof.is_none() { reason = .Some(.Structure) }
+    else if library.routines[index].disabled || library.disabled[std.arena.Ordinal.index(class)] { reason = .Some(.Disabled) }
+    else if machine.is_observed() || countdown <= 0 { reason = .Some(.Observation) }
+    else {
+        try { machine.plan_loop(cpu, library.routines[index], countdown.to_u64(), mut library.plan)? } catch { error => { reason = .Some(error) } }
+    }
+    if reason is .Some(why) {
+        library.leave(index, why, Work { calls: 1 })
+        return 0
+    }
+    let effect = library.plan.effects[0]
+    let second = if effect.copies { effect.source_effective } else { library.plan.first_word() }
+    let iterations = library.plan.work.iterations
+    let args: [u32; 3] = [effect.effective, second, iterations.to_u32()]
+    match library.choose(index, args) {
+        .Guest => return 0
+        .Native => {
+            machine.apply_loop(cpu, library.routines[index], library.plan)
+            copy_registers(mut cpu, library.plan.cpu)
+        }
+        .Compare => {
+            let time = play.slice_end.wrapping_sub(countdown.to_u64())
+            let mismatch = machine.compare_loop(mut cpu, library.routines[index], library.plan)
+            library.judge(index, args, time, mismatch)
+        }
+    }
+    let cycles = library.plan.instructions.to_u64() * machine.cost()
+    let left = countdown - cycles.to_i32()
+    // Each branch back resets the interval. The iteration that falls through counts whole.
+    play.reset_cd = if cpu.pc == head { left } else { left + (cycles / iterations).to_i32() }
+    left
+}
+
+/// Whether something wants to see every instruction.
+fn Machine.is_observed<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.coverage.on || machine.port_coverage || machine.force_fallback || machine.stop_pc.is_some() || machine.handler.is_some()
+}

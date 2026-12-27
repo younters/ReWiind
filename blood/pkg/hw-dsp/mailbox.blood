@@ -1,0 +1,332 @@
+/// The registers that the CPU sees: mailboxes, control, and the two DMA engines'.
+namespace hw_dsp
+
+/// The bits of `value` that `mask` covers, and the rest of `old`.
+@inline
+priv fn update(mut old: u16, mask: u16, bits: u16) { old = (old & ~mask) | bits }
+
+@inline
+priv fn update_high(mut word: u32, mask: u16, bits: u16) { merge(mut word, mask.to_u32() << 16, bits.to_u32() << 16) }
+
+@inline
+priv fn update_low(mut word: u32, mask: u16, bits: u16) { merge(mut word, mask.to_u32(), bits.to_u32()) }
+
+fn Unit.interrupt(u: Unit) -> bool { u.control & (u.control >> 1) & STATUSES != 0 }
+
+/// The CPU's own mail register. While a quantum runs, it shows the mail from its start.
+@inline
+fn Unit.cpu_visible_mail_high(u: Unit) -> u16 {
+    let high = if !u.fast.is_empty() && u.fast[0].end.is_some() { u.fast[0].mail_latch[0] } else { u.to_high }
+    (high & ~PENDING) | (if u.to_dsp.is_some() { PENDING } else { 0u16 })
+}
+
+@inline
+fn Unit.cpu_visible_mail_low(u: Unit) -> u16 {
+    if !u.fast.is_empty() && u.fast[0].end.is_some() { u.fast[0].mail_latch[1] } else { u.to_low }
+}
+
+fn Unit.visible_control(u: Unit) -> u16 {
+    let value = u.control
+    if u.reset_until.is_some() { value |= RESET }
+    if u.aux_until.is_some() { value |= AUX_BUSY }
+    if u.load_until.is_some() { value |= LOADING }
+    value
+}
+
+@inline
+fn Unit.read_half(u: Unit, offset: u64) -> Option<u16> {
+    let value: u16 = match offset {
+        0x00 => u.cpu_visible_mail_high()
+        0x02 => u.cpu_visible_mail_low()
+        0x04 => u.dsp_mail_high()
+        0x06 => if !u.fast.is_empty() && u.from_dsp.is_empty() { 0 } else { u.dsp_mail_low() }
+        0x0a => u.visible_control()
+        0x12 => u.aux_size
+        0x16 => u.aux_mode | 1
+        0x1a => u.aux_refresh
+        0x20 => (u.aux_regs.main >> 16).to_u16()
+        0x22 => u.aux_regs.main.to_u16()
+        0x24 => (u.aux_regs.aux >> 16).to_u16()
+        0x26 => u.aux_regs.aux.to_u16()
+        0x28 => (u.aux_regs.count >> 16).to_u16()
+        0x2a => u.aux_regs.count.to_u16()
+        0x30 => (u.audio.address >> 16).to_u16()
+        0x32 => u.audio.address.to_u16()
+        0x36 => u.audio.control
+        0x3a => u.audio.remaining
+        _ => { return .None }
+    }
+    .Some(value)
+}
+
+/// Reads the mailbox and control registers that a read does not change.
+@inline
+fn Unit.pure_read(u: Unit, offset: u32, width: u8) -> Option<u32> {
+    if offset == 0 && width == 4 {
+        return .Some(u.cpu_visible_mail_high().to_u32() << 16 | u.cpu_visible_mail_low().to_u32())
+    }
+    let half = offset & ~1
+    if half != 0 && half != 2 && half != 4 && half != 0x0a { return .None }
+    let .Some(value) = u.read_half(half.to_u64()) else { return .None }
+    if width == 1 { return .Some(value.to_u32() >> (8 * (1 - (offset & 1))) & 0xff) }
+    if width == 2 && offset == half { .Some(value.to_u32()) } else { .None }
+}
+
+/// The value, and whether the read took a mail of the DSP.
+fn Unit.read(mut u: Unit, offset: u32, width: u8) -> (Option<u32>, bool) {
+    let word: u32 = 0
+    let (claimed, consumed) = (false, false)
+    let (start, end) = (offset, offset + width.to_u32())
+    while start != end {
+        let part = part_at(start, end, 2)
+        start += part.len
+        let value: Option<u16> = if part.index == 3 && part.shift == 0 && !u.from_dsp.is_empty() {
+            consumed = true
+            .Some(u.take_dsp_mail().to_u16())
+        } else {
+            u.read_half(part.index * 2)
+        }
+        claimed = claimed || value.is_some()
+        let mask = u32.MAX >> (32 - 8 * part.len)
+        let field = ((value ?? 0).to_u32() >> part.shift) & mask
+        word = if part.len == 4 { field } else { word << (8 * part.len) | field }
+    }
+    (if claimed { .Some(word) } else { .None }, consumed)
+}
+
+fn Unit.take_dsp_mail(mut u: Unit) -> u32 {
+    let mail = u.from_dsp[0]
+    let _ = u.from_dsp.try_remove(0)
+    u.invalidate_horizon()
+    u.acknowledge_fast_mail()
+    u.last_mail = mail
+    u.execution.dsp_mail_taken += 1
+    u.clear_wait()
+    mail
+}
+
+/// Notes an access of the CPU that the measured timing of a native list may not cover. `value`
+/// is what a write stores.
+fn Unit.observe_access(mut u: Unit, offset: u32, width: u8, value: Option<u32>) {
+    if u.native_list.is_empty() { return }
+    let end = offset + width.to_u32()
+    if width == 2 && (offset == 0x30 || offset == 0x32 || offset == 0x36) { return }
+    if offset >= 0x20 && offset <= 0x2b && end <= 0x2c { return }
+    if offset >= 0x0a && end <= 0x0c {
+        let .Some(data) = value else { return }
+        let shift = (0x0c - end) * 8
+        let mask = (0xffffu32 >> (16 - 8 * width.to_u32())) << shift
+        let bits = ((data << shift) & mask).to_u16()
+        if bits & (RESET | INTERRUPT_DSP | DSP_IRQ) == 0 && (u.control ^ bits) & mask.to_u16() & (HALT | SELECT) == 0 { return }
+    }
+    u.uncovered_access = true
+}
+
+/// Returns false when no register is there.
+fn Unit.write<M: Machine>(mut u: Unit, offset: u32, width: u8, word: u32, mut cx: Context<M>, rate: u32) -> bool {
+    u.settle(mut cx)
+    if offset < 4 && u.inbox is .Some(waiting) { u.watch_mail_order(waiting.0, offset, width, mut cx) }
+    u.observe_access(offset, width, .Some(word))
+    let end = offset + width.to_u32()
+    if !u.history.is_empty() {
+        let control_change = false
+        if offset <= 0x0b && end > 0x0b {
+            let low = (word >> (8 * (end - 0x0c))).to_u16()
+            control_change = low & (INTERRUPT_DSP | RESET) != 0 || (u.control ^ low) & HALT != 0
+        }
+        if control_change || (!u.native_list.is_empty() && offset < 4) {
+            u.catch_up(mut cx, cx.time)
+            u.hand_off(.CpuInterface, cx.time, 0)
+        }
+    }
+    if !u.history.is_empty() { u.history[0].note_write(cx.time, offset, width, word) }
+    let start = offset
+    let claimed = false
+    while start != end {
+        let part = part_at(start, end, 2)
+        start += part.len
+        let mask = (0xffffu32 >> (16 - 8 * part.len)) << part.shift
+        let bits = ((word >> ((end - start) * 8)) << part.shift) & mask
+        let register = part.index * 2
+        if u.defer_write(register, mask.to_u16(), bits.to_u16())
+            || u.write_half(register, mask.to_u16(), bits.to_u16(), mut cx, rate) {
+            u.clear_wait()
+            claimed = true
+        }
+    }
+    claimed
+}
+
+/// The native program's timing holds only for mails that are stored high half first, one at a time.
+fn Unit.watch_mail_order<M: Machine>(mut u: Unit, inbox: Inbox, offset: u32, width: u8, mut cx: Context<M>) {
+    let ordered = if offset == 0 && (width == 2 || width == 4) {
+        !u.mail_high_stored && u.to_dsp is .None
+    } else {
+        offset == 2 && width == 2 && u.mail_high_stored
+    }
+    let held = inbox is .Task && !u.from_dsp.is_empty()
+    let dma_pending = inbox is .Dma { .. }
+    if !ordered || held || dma_pending {
+        let reason: Fallback = if dma_pending { .MailDuringDma } else if held { .UndrainedCompletion } else { .MailHalfOrder }
+        u.catch_up(mut cx, cx.time)
+        u.hand_off(reason, cx.time, 0)
+    }
+    u.mail_high_stored = ordered && !held && !dma_pending && offset == 0 && width == 2
+}
+
+fn Unit.write_half<M: Machine>(mut u: Unit, offset: u64, mask: u16, bits: u16, mut cx: Context<M>, rate: u32) -> bool {
+    match offset {
+        0x00 => {
+            u.invalidate_horizon()
+            update(mut u.to_high, mask, bits)
+        }
+        0x02 => {
+            u.invalidate_horizon()
+            update(mut u.to_low, mask, bits)
+            if mask & 0xff != 0 { u.post_cpu_mail(mut cx) }
+        }
+        0x04 | 0x06 | 0x3a => {}
+        0x0a => u.write_control(mask, bits, cx.time, cx.hz)
+        0x12 => update(mut u.aux_size, mask, bits)
+        0x16 => update(mut u.aux_mode, mask, bits)
+        0x1a => update(mut u.aux_refresh, mask, bits)
+        0x20 => {
+            update_high(mut u.aux_regs.main, mask, bits)
+            u.aux_regs.main &= cx.address_mask()
+        }
+        0x22 => {
+            update_low(mut u.aux_regs.main, mask, bits)
+            u.aux_regs.main &= ~31
+        }
+        0x24 => update_high(mut u.aux_regs.aux, mask, bits)
+        0x26 => {
+            update_low(mut u.aux_regs.aux, mask, bits)
+            u.aux_regs.aux &= ~31
+        }
+        0x28 => update_high(mut u.aux_regs.count, mask, bits)
+        0x2a => {
+            update_low(mut u.aux_regs.count, mask, bits)
+            u.aux_regs.count &= ~31
+            if mask & 0xff != 0 { u.start_aux(mut cx) }
+        }
+        0x30 => {
+            update_high(mut u.audio.address, mask, bits)
+            u.audio.address &= cx.address_mask()
+        }
+        0x32 => {
+            update_low(mut u.audio.address, mask, bits)
+            u.audio.address &= ~31
+        }
+        0x36 => {
+            let old = u.audio.control
+            update(mut u.audio.control, mask, bits)
+            if old & PLAY == 0 && u.audio.control & PLAY != 0 {
+                u.audio.rounding = 0
+                u.reload_audio(mut cx, rate)
+            }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// The CPU completed a mail by storing its low half.
+fn Unit.post_cpu_mail<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    u.execution.cpu_mail_sent += 1
+    let mail = u.to_high.to_u32() << 16 | u.to_low.to_u32()
+    u.to_dsp = .Some(mail)
+    let changes_task = mail >> 16 == 0xcdd1 && mail != 0xcdd1_0003
+    if changes_task && !u.history.is_empty() {
+        u.catch_up(mut cx, cx.time)
+        u.hand_off(.UnsupportedTask, cx.time, 0)
+    } else if u.inbox is .Some(waiting) {
+        u.next_step = .Some(Inbox.take_at(waiting.0, waiting.1, cx.time))
+    }
+    u.warn_of_older_words(mail, mut cx)
+    u.schedule_program(cx.time, cx.hz)
+}
+
+/// The switch to another task is the early AX program's only command that stores its data memory where the
+/// CPU can see it.
+fn Unit.warn_of_older_words<M: Machine>(mut u: Unit, mail: u32, mut cx: Context<M>) {
+    if !u.has_older_words || mail != 0xcdd1_0001 { return }
+    u.has_older_words = false
+    Machine.log_line(mut cx.machine,
+        "the sound program is told to store its data memory for another task: words that it no longer uses may be older than the DSP's")
+}
+
+fn Unit.write_control_bits(mut u: Unit, mask: u16, bits: u16) {
+    if u.control & bits & DSP_IRQ != 0 { u.execution.dsp_interrupts_cleared += 1 }
+    let stored = mask & (HALT | SELECT | MASKS)
+    u.control = ((u.control & ~stored) | (bits & stored)) & ~(bits & STATUSES)
+}
+
+fn Unit.write_control(mut u: Unit, mask: u16, bits: u16, time: u64, hz: u32) {
+    let old = u.control
+    u.write_control_bits(mask, bits)
+    // An acknowledged interrupt or a changed mask leaves what a dry run would do as it was.
+    if bits & (INTERRUPT_DSP | RESET) != 0 || (old ^ u.control) & HALT != 0 { u.invalidate_horizon() }
+    if bits & INTERRUPT_DSP != 0 {
+        u.execution.cpu_interrupts_sent += 1
+        if u.play_program.is_some() {
+            u.execution.cpu_interrupts_taken += 1
+        } else if u.program == .Executing {
+            if !u.core.is_empty() { u.core[0].raise(7) }
+        } else {
+            u.signal_cpu()
+        }
+    }
+    if old & SELECT != 0 && u.control & SELECT == 0 { u.load_until = .Some(time.saturating_add(micros(hz, 10))) }
+    if (old ^ u.control) & SELECT != 0 { u.greeting_at = .None }
+    if old & HALT != 0 && u.control & HALT == 0 {
+        for i in 0..u.replies.len() { u.replies[i].first = std.num.max(u.replies[i].first, time) }
+    }
+    if bits & RESET != 0 { u.reset(time, hz) }
+    if !u.running_program() {
+        u.next_step = .None
+    } else if u.next_step is .None || u.waiting_for_native_mail() {
+        u.next_step = next_cycle(time)
+    }
+    u.schedule_program(time, hz)
+}
+
+fn Unit.reset(mut u: Unit, time: u64, hz: u32) {
+    u.native_allowed = false
+    u.seeks_native = false
+    if u.play_program.is_some() {
+        u.play_program = .None
+        u.with_selection({ selection => selection.end_play(time, "reset") })
+    }
+    u.play_completion_start = .None
+    u.play_switch = .None
+    u.arriving_at_poll = .None
+    u.source_range = .None
+    u.reset_until = .Some(time.saturating_add(micros(hz, 10)))
+    u.to_dsp = .None
+    u.next_step = .None
+    u.registers = Registers.new()
+    if !u.core.is_empty() { u.core[0].start(0) }
+    u.replies.clear()
+    u.expects_value = false
+    u.from_dsp.clear()
+    u.program = .AwaitingGreeting
+    u.loader = Loader {}
+}
+
+priv struct Listener { lines: Vec<str> = [] }
+impl Machine for Listener {
+    fn log_line(mut machine: Listener, line: str) { machine.lines.push(line.clone()) }
+}
+
+test "a task switch after native lists is told of" {
+    let cx = Context { time: 0, hz: 486_000_000, profile: .GameCube, memory: Memory { mem1: Ram.new(0x1000) }, machine: Listener {} }
+    let u = Unit.new()
+    u.program = .Executing
+    for (older, mail, lines) in [(false, 0xcdd1_0001u32, 0u64), (true, 0xcdd1_0003, 0), (true, 0xcdd1_0001, 1), (false, 0xcdd1_0001, 1)] {
+        if older { u.has_older_words = true }
+        u.to_high = (mail >> 16).to_u16()
+        u.to_low = (mail & 0xffff).to_u16()
+        u.post_cpu_mail(mut cx)
+        assert cx.machine.lines.len() == lines
+    }
+}

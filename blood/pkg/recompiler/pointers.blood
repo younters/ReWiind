@@ -1,0 +1,280 @@
+/// Accesses of a block that one address check can cover together.
+namespace recompiler
+
+/// What a backend's checks can cover.
+@derive(Copy)
+pub struct Limits {
+    /// The most bytes from the first to the last access of a root, and to the last store.
+    pub span: i32
+    pub store_span: i32
+    /// Whether to follow addresses through register copies and carrying additions.
+    pub copies: bool
+    /// Whether a multiple-register transfer can join.
+    pub multiples: bool
+}
+
+/// Byte offsets from a root.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Extent {
+    pub start: i32
+    pub end: i32
+}
+
+/// A value from which addresses are built: zero, or what a register had at some point.
+@derive(Copy, Eq, Show, std.Default)
+pub struct Root {
+    /// What the block accesses.
+    pub span: Extent
+    pub stores: Option<Extent>
+    /// The offset modulo 4 of every access that must be aligned.
+    pub aligned: Option<i32>
+    pub loads: bool
+    /// The first quantization register formats to check, in its own layout.
+    pub formats: u32
+    /// How many accesses there are. A multiple transfer is several words, so it counts twice.
+    pub accesses: u64
+    /// The last instruction that accesses through the root.
+    pub last: u64
+    repeats: bool
+}
+
+/// A root and the distance from it. Root 0 is address zero and root `r + 1` is what register
+/// `r` held at the start.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub root: u64
+    pub offset: i32
+}
+
+pub const ENTRY_ROOTS: u64 = 33
+
+/// The roots of one block body and how its accesses and registers relate to them.
+pub struct PointerPlan {
+    pub roots: Vec<Root>
+    /// The address of each instruction's access, where a check of its root's span is worth
+    /// making for it.
+    pub at: Vec<Option<Place>>
+    /// What each register holds before each instruction.
+    pub holds: Vec<[Place; 32]>
+}
+
+/// Consecutive instructions whose accesses share one test of all their roots.
+pub struct Run {
+    /// Indexed as `Place` is. Those without accesses are not part of the run.
+    pub roots: Vec<Root>
+    /// The address of each instruction's access, up to the last access.
+    pub at: Vec<Option<Place>>
+    /// How many instructions could have continued the run, had more accesses followed.
+    pub reach: u64
+}
+
+priv fn cover(span: Extent, more: Extent, limit: i32) -> Option<Extent> {
+    let all = Extent { start: std.num.min(span.start, more.start), end: std.num.max(span.end, more.end) }
+    if all.end.to_i64() - all.start.to_i64() > limit.to_i64() { .None } else { .Some(all) }
+}
+
+/// The width of an access a group can make itself, and whether it must be aligned.
+pub fn group_access(op: ppc.Transfer) -> Option<(u8, bool)> {
+    match op.kind {
+        .Quantized { gqr: 0, single } => .Some((if single { 4 } else { 8 }, true))
+        .Float(width) => .Some((width, true))
+        .Unsigned(width) if width is 1 | 2 | 4 => .Some((width, false))
+        .Reverse(width) if width is 2 | 4 => .Some((width, false))
+        .SignedHalf => .Some((2, false))
+        // Every register from the first to r31, one aligned word each.
+        .Multiple => .Some((4 * (32 - op.register), true))
+        _ => .None
+    }
+}
+
+/// Add an access, unless one check cannot cover it too.
+priv fn Root.include(mut r: Root, index: u64, op: ppc.Transfer, place: i32, limits: Limits) -> bool {
+    let .Some((width, aligned)) = group_access(op) else { return false }
+    let end = place.to_i64() + width.to_i64()
+    if end > 0x7fff_ffff { return false }
+    let new = Extent { start: place, end: end.to_i32() }
+    let .Some(span) = cover(if r.accesses == 0 { new } else { r.span }, new, limits.span) else { return false }
+    let modulo = place & 3
+    if aligned && r.aligned is .Some(known) && known != modulo { return false }
+    if op.store {
+        let .Some(stores) = cover(r.stores ?? new, new, limits.store_span) else { return false }
+        if !op.update && r.stores == .Some(new) { r.repeats = true }
+        r.stores = .Some(stores)
+    } else {
+        r.loads = true
+    }
+    if aligned { r.aligned = .Some(modulo) }
+    if op.kind is .Quantized { .. } { r.formats |= if op.store { 7u32 } else { 7 << 16 } }
+    r.span = span
+    r.accesses += if op.kind == .Multiple { 2u64 } else { 1 }
+    r.last = index
+    true
+}
+
+/// Storing to one address again and again is how code feeds the gather pipe, which has
+/// its own path.
+priv fn Root.feeds_pipe(r: Root) -> bool {
+    r.repeats && !r.loads && r.stores is .Some(s) && s.end - s.start <= 8
+}
+
+/// The roots found so far and what each register holds.
+priv struct Walk {
+    limits: Limits
+    roots: Vec<Root>
+    holds: [Place; 32]
+}
+
+priv fn Walk.new(limits: Limits) -> Walk {
+    let holds: [Place; 32] = [Place { root: 0, offset: 0 }; 32]
+    for r in 0..32u64 { holds[r].root = r + 1 }
+    Walk { limits, roots: Vec.filled(ENTRY_ROOTS, Root.default()), holds }
+}
+
+priv fn Walk.fresh(mut w: Walk) -> Place {
+    w.roots.push(Root.default())
+    Place { root: w.roots.len() - 1, offset: 0 }
+}
+
+/// The address of an access a group can make.
+priv fn Walk.place(w: Walk, op: ppc.Transfer) -> Option<Place> {
+    let .Imm(offset) = op.address.offset else { return .None }
+    if group_access(op) is .None || (op.kind == .Multiple && !w.limits.multiples) { return .None }
+    let from = if op.address.base is .Some(r) { w.holds[r.to_u64()] } else { Place { root: 0, offset: 0 } }
+    .Some(Place { root: from.root, offset: from.offset.wrapping_add(offset.to_i32()) })
+}
+
+/// The register that gets a known place when `ins` accesses `place`, and that place.
+priv fn Walk.moved(w: Walk, ins: Instruction, place: Option<Place>) -> Option<(u8, Place)> {
+    match ins.op {
+        .Assign(assign) => {
+            if assign.op == .Add && !assign.carry_in && assign.b is .Imm(by)
+                && (w.limits.copies || !(assign.carry_out || assign.overflow || assign.record)) {
+                let from = match assign.a {
+                    .Reg(r) => w.holds[r.to_u64()]
+                    .Imm(at) => Place { root: 0, offset: at.to_i32() }
+                    .Carry | .Moving => return .None
+                }
+                return .Some((assign.dst, Place { root: from.root, offset: from.offset.wrapping_add(by.to_i32()) }))
+            }
+            if assign.op == .Or && w.limits.copies && assign.a is .Reg(a) && assign.b == .Reg(a) {
+                return .Some((assign.dst, w.holds[a.to_u64()]))
+            }
+            .None
+        }
+        .Memory(op) if op.update => {
+            if op.address.base is .Some(base) && place is .Some(to) { return .Some((base, to)) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Update what the registers hold after `ins`, which accesses `place`.
+priv fn Walk.step(mut w: Walk, ins: Instruction, place: Option<Place>) {
+    let moved = w.moved(ins, place)
+    let written = int_masks(ins).write
+    for r in 0..32u8 {
+        if written & (1u64 << r.to_u64()) == 0 { continue }
+        if moved is .Some((to, at)) && to == r { w.holds[r.to_u64()] = at } else {
+            let at = w.fresh()
+            w.holds[r.to_u64()] = at
+        }
+    }
+}
+
+/// A special register that has no part in what the checks find.
+priv fn plain(special: ppc.Special) -> bool { special is .Spr(1 | 8 | 9) | .Cr | .CrMask(_) | .XerToCr(_) }
+
+/// Follow the addresses that `ops`, the body of one block, builds from its registers.
+pub fn plan_pointers(ops: [Instruction], limits: Limits) -> PointerPlan {
+    let walk = Walk.new(limits)
+    let places: Vec<Option<Place>> = []
+    let holds: Vec<[Place; 32]> = []
+    for index in 0..ops.len {
+        let place: Option<Place> = .None
+        if ops[index].op is .Memory(op) && walk.place(op) is .Some(to) {
+            place = .Some(to)
+            if !walk.roots[to.root].include(index, op, to.offset, limits) {
+                let next = walk.fresh().root
+                if op.address.base is .Some(base) { walk.holds[base.to_u64()].root = next }
+                let added = walk.roots[next].include(index, op, to.offset, limits)
+                place = if added { .Some(Place { root: next, offset: to.offset }) } else { .None }
+            }
+        }
+        holds.push(walk.holds)
+        places.push(place)
+        walk.step(ops[index], place)
+        if ops[index].op is .Special { write: true, special, .. } && !plain(special) {
+            // A control register may change what the checks found.
+            for r in 0..32u64 {
+                let at = walk.fresh()
+                walk.holds[r] = at
+            }
+        }
+    }
+    // One access is as cheap without a pointer.
+    for i in 0..places.len() {
+        if places[i] is .Some(to) && (walk.roots[to.root].accesses <= 1 || walk.roots[to.root].feeds_pipe()) {
+            places[i] = .None
+        }
+    }
+    PointerPlan { roots: walk.roots.clone(), at: places, holds }
+}
+
+/// The run of accesses that `ops` starts with, through at most `most` roots that are known
+/// before it. `joins` tells of each instruction whether it can join as a float operation.
+pub fn find_run(ops: [Instruction], limits: Limits, most: u64, joins: [bool]) -> Option<Run> {
+    if ops.len == 0 || !(ops[0].op is .Memory(_) | .Assign(_)) { return .None }
+    let walk = Walk.new(limits)
+    let places: Vec<Option<Place>> = []
+    let end: u64 = 0
+    for index in 0..ops.len {
+        let place: Option<Place> = .None
+        match ops[index].op {
+            .Memory(op) => {
+                place = walk.place(op)
+                let .Some(to) = place else { break }
+                if to.root >= ENTRY_ROOTS { break }
+                let used = walk.roots.count({ root => root.accesses > 0 })
+                if walk.roots[to.root].accesses == 0 && used >= most { break }
+                if !walk.roots[to.root].include(index, op, to.offset, limits) { break }
+                end = index + 1
+            }
+            .Float(_) => { if !joins[index] { break } }
+            .Assign(_) | .Rotate { .. } | .Compare { .. } | .CrBit { .. } | .CrField { .. }
+                | .Noop { supervisor: false } | .Cache { .. } => {}
+            .Special { special, .. } if plain(special) => {}
+            _ => break
+        }
+        places.push(place)
+        walk.step(ops[index], place)
+    }
+    let reach = places.len()
+    let roots = std.slice.to_vec(walk.roots.view_of()[..ENTRY_ROOTS])
+    places.truncate(end)
+    let accesses = roots.fold(0u64, { sum, root => sum + root.accesses })
+    if accesses > 1 { .Some(Run { roots, at: places, reach }) } else { .None }
+}
+
+/// Store-only roots at the signed displacement commonly used to address the GX port.
+fn fifo_roots(ops: [Instruction]) -> Vec<bool> {
+    let walk = Walk.new(Limits { span: 4096, store_span: 4096, copies: true, multiples: false })
+    let eligible = Vec.filled(ENTRY_ROOTS, true)
+    let roots: Vec<Option<u64>> = []
+    for ins in ops {
+        let root: Option<u64> = .None
+        let place: Option<Place> = .None
+        if ins.op is .Memory(op) {
+            let base = if op.address.base is .Some(reg) { walk.holds[reg.to_u64()] } else { Place { root: 0, offset: 0 } }
+            place = walk.place(op)
+            while eligible.len() < walk.roots.len() { eligible.push(true) }
+            let candidate = op.store && scalar_width(op.kind).is_some() && !op.update
+                && op.address.offset == .Imm(0xffff_8000) && base.offset == 0
+            if candidate { root = .Some(base.root) }
+            else { eligible[base.root] = false }
+        }
+        roots.push(root)
+        walk.step(ins, place)
+    }
+    [root.is_some() && eligible[must(root)] for root in roots]
+}

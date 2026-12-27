@@ -1,0 +1,184 @@
+/// The driver's side of a real Remote's own accessory (spec 03f section 6): sends the guest's
+/// accesses to the Remote one at a time, as the guest wrote them, and hands the Remote's answers
+/// back whole. Log lines name addresses, sizes, results and times, never data.
+namespace real_remote
+
+/// How long the Remote may take for each answer before the next access goes out.
+priv const ANSWER_MS: u64 = 1_000
+/// How long the guest's accesses may all fail before the player is told.
+priv const SILENT_MS: u64 = 5_000
+/// Lines about accesses in the log of one connection.
+priv const MAX_LINES: u64 = 400
+/// The mode with buttons, acceleration, camera and extension.
+const FULL_MODE: u8 = 0x37
+
+/// Whether an output report writes to the accessory's registers, or an input report may carry
+/// what is in them. Both are written to the log without their data.
+fn carries_accessory_data(report: [u8]) -> bool {
+    if report.is_empty() { return false }
+    report[0] == 0x21 || report[0] == 0x16 && report.len() > 2 && report[1] & 0x0C != 0 && (report[2] & 0xFE == 0xA4 || report[2] & 0xFE == 0xA6)
+}
+
+fn hex(byte: u8) -> str { std.text.to_hex([byte]) }
+
+/// An access the Remote has not fully answered.
+@derive(Copy)
+priv struct Access {
+    id: u64
+    write: bool
+    address: [u8; 3]
+    size: u64
+    /// Bytes of a read already answered.
+    answered: u64 = 0
+    sent_ms: u64
+    since_ms: u64
+}
+
+priv fn Access.name(a: Access) -> str {
+    let kind = if a.write { "write" } else { "read" }
+    "$kind ${a.size} bytes at ${hex(a.address[0])}${hex(a.address[1])}${hex(a.address[2])}"
+}
+
+/// Whether the Remote's answer, with the address it names if it is to a read, belongs to this.
+priv fn Access.expects(a: Access, address: Option<u16>) -> bool {
+    match address {
+        .Some(found) => {
+            let start = a.address[1].to_u64() << 8 | a.address[2].to_u64()
+            !a.write && found.to_u64() == start + a.answered & 0xFFFF
+        }
+        .None => a.write
+    }
+}
+
+linear struct OwnAccessory {
+    link: wii.remote.Accessory
+    /// The reporting mode the real Remote should be in.
+    mode: u8
+    priv outstanding: Option<Access>
+    /// The first access that failed, while none has worked.
+    priv failed_ms: Option<u64>
+    priv worked: bool
+    priv told: bool
+    priv lines: u64
+}
+
+/// What to do next for the guest.
+enum Next {
+    SetMode
+    Send(Vec<u8>)
+}
+
+fn OwnAccessory.new() -> OwnAccessory {
+    OwnAccessory {
+        link: wii.remote.Accessory.new()
+        mode: FULL_MODE
+        outstanding: .None
+        failed_ms: .None
+        worked: false
+        told: false
+        lines: 0
+    }
+}
+
+/// The Remote is gone, or its accessory is no longer the guest's.
+fn OwnAccessory.release(move own: OwnAccessory) {
+    let OwnAccessory { link, .. } = move own
+    link.close()
+    wii.remote.Accessory.release(move link)
+}
+
+priv fn OwnAccessory.log(mut own: OwnAccessory, mut logs: Vec<str>, line: str) {
+    if own.lines < MAX_LINES {
+        own.lines += 1
+        logs.push(line.clone())
+    }
+}
+
+priv fn OwnAccessory.finished(mut own: OwnAccessory, worked: bool, now_ms: u64) {
+    if worked {
+        own.worked = true
+    } else if own.failed_ms.is_none() {
+        own.failed_ms = .Some(now_ms)
+    }
+}
+
+/// Takes the guest's next request once the last access is answered or given up.
+fn OwnAccessory.next(mut own: OwnAccessory, name: str, now_ms: u64, mut logs: Vec<str>) -> Option<Next> {
+    if own.outstanding is .Some(late) && now_ms.saturating_sub(late.sent_ms) >= ANSWER_MS {
+        own.outstanding = .None
+        own.link.unanswered(late.id)
+        own.finished(false, now_ms)
+        own.log(mut logs, "$name: ${late.name()}: no answer")
+    }
+    if !own.worked && !own.told && own.failed_ms is .Some(at) && now_ms.saturating_sub(at) >= SILENT_MS {
+        own.told = true
+        own.link.set_silent()
+    }
+    if own.outstanding.is_some() { return .None }
+    loop {
+        match own.link.take_request() {
+            .Some(.Mode(guest)) => {
+                // Without accessory bytes the guest's reports are made here, from the full mode.
+                let mode = if wii.remote.accessory_bytes(guest).is_some() { guest } else { FULL_MODE }
+                if mode != own.mode {
+                    own.mode = mode
+                    return .Some(.SetMode)
+                }
+            }
+            .Some(.Access { id, report }) => {
+                let write = report[0] == 0x16
+                own.outstanding = .Some(Access {
+                    id: id
+                    write: write
+                    address: [report[2], report[3], report[4]]
+                    size: if write { report[5].to_u64() } else { report[5].to_u64() << 8 | report[6].to_u64() }
+                    sent_ms: now_ms
+                    since_ms: now_ms
+                })
+                return .Some(.Send(report))
+            }
+            .None => return .None
+        }
+    }
+}
+
+/// Hands an answer (0x21 or 0x22) to the guest, if it is the one the guest waits for.
+fn OwnAccessory.answer(mut own: OwnAccessory, name: str, report: [u8], now_ms: u64, mut logs: Vec<str>) {
+    let result: u8 = 0
+    let address: Option<u16> = .None
+    if report.len() >= 5 && report[0] == 0x22 && report[3] == 0x16 {
+        result = report[4]
+    } else if report.len() >= 6 && report[0] == 0x21 {
+        result = report[3] & 0x0F
+        address = .Some(report[4].to_u16() << 8 | report[5].to_u16())
+    } else {
+        return
+    }
+    if own.outstanding is .Some(asked) && asked.expects(address) {
+        let waiting = asked
+        waiting.answered += 16
+        let last = waiting.write || result != 0 || waiting.answered >= waiting.size
+        own.link.answer(waiting.id, report, last)
+        if last {
+            own.outstanding = .None
+            own.finished(result == 0, now_ms)
+            own.log(mut logs, "$name: ${waiting.name()}: result $result, ${now_ms.saturating_sub(waiting.since_ms)} ms")
+        } else {
+            waiting.sent_ms = now_ms
+            own.outstanding = .Some(waiting)
+        }
+        return
+    }
+    // Another program, or the system's own driver, uses this Remote too.
+    own.log(mut logs, match address {
+        .Some(at) => "$name: answer to a read Alchemii did not send, address ${hex((at >> 8).to_u8())}${hex((at & 0xFF).to_u8())}, result $result"
+        .None => "$name: answer to a write Alchemii did not send, result $result"
+    })
+}
+
+/// Hands the guest the accessory's bytes in a data report.
+fn OwnAccessory.data(own: OwnAccessory, report: [u8]) {
+    if wii.remote.accessory_bytes(report[0]) is .Some(place) && place.0 + place.1 <= report.len() {
+        own.link.set_sample(report[0], report[place.0..place.0 + place.1])
+    }
+}

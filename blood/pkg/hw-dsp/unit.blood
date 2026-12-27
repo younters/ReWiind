@@ -1,0 +1,343 @@
+/// The state of the sound hardware's DSP interface: the processor, its mailboxes and memory, the
+/// uploaded programs, and the DMA engines.
+namespace hw_dsp
+
+pub const AUX_SIZE: u64 = 16 << 20
+
+const RESET: u16 = 1 << 0
+const INTERRUPT_DSP: u16 = 1 << 1
+const HALT: u16 = 1 << 2
+const AUDIO_IRQ: u16 = 1 << 3
+const AUX_IRQ: u16 = 1 << 5
+const DSP_IRQ: u16 = 1 << 7
+const STATUSES: u16 = 0xa8
+const MASKS: u16 = 0x150
+const AUX_BUSY: u16 = 1 << 9
+const LOADING: u16 = 1 << 10
+const SELECT: u16 = 1 << 11
+/// Marks a mailbox half whose mail is not taken yet.
+const PENDING: u16 = 0x8000
+/// The audio DMA's start bit.
+const PLAY: u16 = 0x8000
+/// Set in an auxiliary DMA's count when it writes main memory.
+const TO_MAIN: u32 = 0x8000_0000
+
+/// The CPU cycles of one DSP slot.
+const PERIOD: u64 = 6
+
+/// The first slot after `time`.
+priv fn next_cycle(time: u64) -> Option<u64> {
+    let slot = time - time % PERIOD
+    if slot > u64.MAX - PERIOD { .None } else { .Some(slot + PERIOD) }
+}
+
+/// What the DSP runs. The first four are its boot program's phases, which run here directly.
+@derive(Copy, Eq, std.Json)
+priv enum Program { AwaitingGreeting, Startup, Loader, Uploaded, Executing, Stopped }
+
+/// The boot program's upload command in progress.
+@derive(Copy, std.Json)
+priv struct Loader {
+    command: Option<u32> = .None
+    address: u32 = 0
+    length: u32 = 0
+    destination: u32 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct AuxTransfer {
+    main: u32 = 0
+    aux: u32 = 0
+    count: u32 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct AudioDma {
+    address: u32 = 0
+    control: u16 = 0
+    cursor: u32 = 0
+    remaining: u16 = 0
+    boundary: Option<u64> = .None
+    /// How far the rounded cycle boundary is past the exact one, in 1/96000 cycles.
+    rounding: u64 = 0
+}
+
+/// The hardware registers that the DSP itself sees.
+@derive(std.Json)
+struct Registers {
+    accelerator: accelerator.Accelerator
+    dma_control: u16
+    dsp_address: u16
+    main_high: u16
+    main_low: u16
+    out_high: u16
+    stored: Table<u16>
+}
+
+fn Registers.new() -> Registers {
+    Registers {
+        accelerator: accelerator.Accelerator.new(),
+        dma_control: 0,
+        dsp_address: 0,
+        main_high: 0,
+        main_low: 0,
+        out_high: 0,
+        stored: Table.new<u16>(),
+    }
+}
+
+impl std.Default for Registers {
+    fn default() -> Registers { Registers.new() }
+}
+
+fn Registers.stored_value(regs: Registers, address: u16) -> u16 {
+    if regs.stored.find(address.to_u64()) is .Some(seat) { regs.stored.values[seat] } else { 0 }
+}
+
+/// How often the program called a routine of the DSP's ROM, and how it came there first.
+@derive(std.Json)
+struct RomVisit {
+    count: u64
+    first_cycle: u64
+    caller: Option<u16>
+    call_stack: Vec<u16>
+    registers: Vec<u16>
+}
+
+/// Counts of what the DSP did, for reports.
+@derive(std.Json)
+pub struct Execution {
+    pub instructions: u64 = 0
+    pub skipped: u64 = 0
+    pub cpu_mail_sent: u64 = 0
+    pub cpu_mail_taken: u64 = 0
+    pub dsp_mail_sent: u64 = 0
+    pub dsp_mail_taken: u64 = 0
+    pub cpu_interrupts_sent: u64 = 0
+    pub cpu_interrupts_taken: u64 = 0
+    pub dsp_interrupts_sent: u64 = 0
+    pub dsp_interrupts_cleared: u64 = 0
+    pub unmapped_dma: u64 = 0
+    priv unassigned: Table<u16> = Table { keys: [], values: [] }
+    priv stack_range: Vec<u32> = []
+    priv irom: Table<RomVisit> = Table { keys: [], values: [] }
+    @std.Json(omit_empty) priv missing_irom: Option<Table<u64>> = .None
+}
+
+impl std.Default for Execution {
+    fn default() -> Execution { Execution {} }
+}
+
+/// Dry runs since the start: runs, their steps, syncs that stepped, syncs that reached the horizon
+/// of a dry run from their first step, and the steps that those covered.
+@derive(Copy, Eq, Show)
+pub struct DryStatistics {
+    pub runs: u64 = 0
+    pub steps: u64 = 0
+    pub syncs: u64 = 0
+    pub reached: u64 = 0
+    pub covered: u64 = 0
+}
+
+/// The state behind `Dsp`. Lists of at most one item hold parts that change in place.
+struct Unit {
+    control: u16 = 0x804
+    reset_until: Option<u64> = .None
+    load_until: Option<u64> = .None
+    greeting_at: Option<u64> = .None
+    take_mail_at: Option<u64> = .None
+    to_high: u16 = 0
+    to_low: u16 = 0
+    to_dsp: Option<u32> = .None
+    from_dsp: Vec<u32> = []
+    last_mail: u32 = 0
+    program: Program = .AwaitingGreeting
+    /// Uploads are answered but not run.
+    silent: bool = false
+
+    core: Vec<dsp.Core> = []
+    registers: Registers
+    /// The cycle of the DSP's next slot, while its program runs.
+    next_step: Option<u64> = .None
+    /// The length of a transfer that waits for the renderer, while the program stands at it.
+    held_dma: Option<u16> = .None
+    /// The instructions in one round of the wait loop that the program is in.
+    wait_period: Option<u8> = .None
+    wait_counts_as_execution: bool = false
+    execution: Execution = Execution {}
+
+    /// The cycle of the first step whose effects the CPU could see. Known until the DSP reaches it
+    /// or anything that a step reads changes from outside.
+    horizon: Option<u64> = .None
+    /// The step that the dry run behind `horizon` started from.
+    horizon_from: Option<u64> = .None
+    adoptable: Vec<Adoptable> = []
+    dry: DryScratch = DryScratch {}
+    recurrence: Option<Recurrence> = .None
+    /// One step per service, for tests that compare batches with it.
+    stepwise: bool = false
+    lists_as_rust: bool = false
+    statistics: DryStatistics = DryStatistics {}
+
+    loader: Loader = Loader {}
+    uploads: Vec<Upload> = []
+    audio_hle: Option<Playback> = .None
+    play_audio: bool = false
+    play_program: Option<PlayProgram> = .None
+    play_switch: Option<SwitchDescriptor> = .None
+    play_task_images: TaskImages = TaskImages {}
+    play_completion_start: Option<u64> = .None
+    native_list: Vec<List> = []
+    /// How many lists were begun natively with their timing, and how many pieces of work the native programs of play
+    /// mode did, for `--stats`.
+    lists_native: u64 = 0
+    play_requests: u64 = 0
+    native_allowed: bool = false
+    /// Set while the interpreter runs the program only because a list was refused: the next that is not
+    /// refused runs natively again.
+    seeks_native: bool = false
+    delay_scratch: Option<DelayScratch> = .None
+    /// The first and last auxiliary byte that the native voice in progress read.
+    source_range: Option<Pair<u64, u64>> = .None
+    external_rom: bool = false
+    configured_rom: bool = false
+    /// The steps of the native list that are done before their time.
+    ahead: Ahead = Ahead {}
+    hand_offs: HandOffs = HandOffs {}
+    /// What the interpreter needs to catch up with the native list.
+    history: Vec<History> = []
+    /// Set while this unit repeats the past of another one: its transfers come from `journal`.
+    replaying: bool = false
+    journal: Journal = Journal {}
+    sample_watch: Vec<SampleWatch> = []
+    uncovered_access: bool = false
+    /// Set between a native list and the program's next look at its mailbox: the voices with a delay.
+    arriving_at_poll: Option<u64> = .None
+    /// What the native program waits for, and since when.
+    inbox: Option<(Inbox, u64)> = .None
+    /// Set when the processor's data memory may hold older values, from an earlier list, in words that
+    /// the program writes before it reads (`History`).
+    has_older_words: bool = false
+    mail_high_stored: bool = false
+    /// The mixing coefficients of the built-in ROM, once a program without a processor needs them.
+    coefficients: Vec<u16> = []
+
+    unknown_commands: Vec<u32> = []
+    invalid_uploads: u64 = 0
+    invalid_aux_transfers: u64 = 0
+    /// The replies to come, in order of time.
+    replies: Vec<Pair<u64, u32>> = []
+    expects_value: bool = false
+    program_mails: Vec<u32> = []
+
+    aux_size: u16 = 0
+    aux_mode: u16 = 0
+    aux_refresh: u16 = 0
+    aux: Vec<u8> = []
+    aux_regs: AuxTransfer = AuxTransfer {}
+    aux_queue: Vec<AuxTransfer> = []
+    aux_until: Option<u64> = .None
+    audio: AudioDma = AudioDma {}
+    fast: Vec<FastDsp> = []
+}
+
+fn Unit.new() -> Unit { Unit { registers: Registers.new() } }
+
+impl std.Default for Unit {
+    fn default() -> Unit { Unit.new() }
+}
+
+fn Unit.running_program(u: Unit) -> bool {
+    u.program == .Executing && u.reset_until is .None && u.control & HALT == 0
+}
+
+fn Unit.clear_wait(mut u: Unit) {
+    u.wait_period = .None
+    u.wait_counts_as_execution = false
+}
+
+fn Unit.send_mail(mut u: Unit, mail: u32) {
+    u.invalidate_horizon()
+    u.execution.dsp_mail_sent += 1
+    u.from_dsp.push(mail)
+}
+
+fn Unit.signal_cpu(mut u: Unit) {
+    u.control |= DSP_IRQ
+    u.execution.dsp_interrupts_sent += 1
+}
+
+fn Unit.enter_loader(mut u: Unit) {
+    u.program = .Loader
+    u.loader = Loader {}
+    u.send_mail(0x8071_feed)
+}
+
+/// Queues a mail that the DSP sends, with an interrupt, after `delay` microseconds.
+fn Unit.reply(mut u: Unit, delay: u32, mail: u32, time: u64, hz: u32) {
+    let at = time.saturating_add(micros(hz, delay))
+    let index = std.slice.partition_point(u.replies) { reply => reply.first <= at }
+    insert_at(mut u.replies, index, Pair { first: at, second: mail })
+}
+
+/// Changes the record of the last upload's audio program, if it has one.
+fn Unit.with_selection(mut u: Unit, change: (mut Selection) -> ()) {
+    let count = u.uploads.len()
+    if count == 0 { return }
+    let .Some(selection) = std.mem.replace(mut u.uploads[count - 1].audio_hle, .None) else { return }
+    change(mut selection)
+    u.uploads[count - 1].audio_hle = .Some(move selection)
+}
+
+fn Unit.leave_native(mut u: Unit) {
+    u.ahead.span = .None
+    u.ahead.expected.clear()
+    u.native_allowed = false
+    u.seeks_native = false
+    u.native_list.clear()
+    u.inbox = .None
+    u.source_range = .None
+    u.mail_high_stored = false
+}
+
+/// Leaves the program to the interpreter from here on.
+fn Unit.hand_off(mut u: Unit, reason: Fallback, cycle: u64, voices: u64) {
+    u.leave_native()
+    u.seeks_native = reason.ends_with_list() && !u.lists_as_rust
+    if u.seeks_native { u.hand_offs.lists += 1 } else { u.hand_offs.for_good += 1 }
+    u.hand_offs.last = .Some(reason)
+    u.with_selection({ selection => selection.fall_back(reason, cycle, voices) })
+}
+
+/// The CPU's mail as the DSP reads its high half.
+@inline
+fn Unit.cpu_mail_high(u: Unit) -> u16 {
+    if u.to_dsp is .Some(mail) { (mail >> 16).to_u16() | PENDING } else { u.to_high & ~PENDING }
+}
+
+@inline
+fn Unit.dsp_mail_high(u: Unit) -> u16 {
+    if u.from_dsp.is_empty() { (u.last_mail >> 16).to_u16() & ~PENDING } else { (u.from_dsp[0] >> 16).to_u16() | PENDING }
+}
+
+@inline
+fn Unit.dsp_mail_low(u: Unit) -> u16 { (if u.from_dsp.is_empty() { u.last_mail } else { u.from_dsp[0] }).to_u16() }
+
+/// Makes sure that the processor exists.
+fn Unit.need_core(mut u: Unit) { if u.core.is_empty() { u.core.push(dsp.Core.new()) } }
+
+/// Whether a loaded state is one that this device can be in.
+fn Unit.valid(u: Unit) -> bool {
+    let wait_fits = if u.wait_period is .Some(period) {
+        period >= 1 && period <= 32 && u.next_step.is_some()
+    } else {
+        !u.wait_counts_as_execution
+    }
+    let core_fits = u.core.is_empty() || u.core[0].valid_state()
+    let step_fits = if u.next_step is .Some(step) { step % PERIOD == 0 && !u.core.is_empty() && u.running_program() } else { true }
+    let switch_fits = if u.play_switch is .Some(descriptor) { descriptor.valid() } else { true }
+    let ordered = true
+    for i in 1..std.num.max(u.replies.len(), 1) { ordered = ordered && u.replies[i - 1].first <= u.replies[i].first }
+    wait_fits && core_fits && step_fits && switch_fits && ordered && u.aux_until.is_some() == !u.aux_queue.is_empty()
+        && u.audio.rounding < 96_000 && u.program_mails.len() <= 64
+}

@@ -1,0 +1,420 @@
+/// `alchemii serve`: the tasks of `server`, and the discs of the site's titles.
+namespace commands
+
+/// A disc that belongs to a title of the site.
+priv struct Image {
+    key: str
+    identity: server.BuildIdentity
+    disc: disc.Disc
+    /// The file, open as long as the program runs, and what it was at first.
+    watched: i32
+    stamp: std.sys.Stat
+    /// It was found changed or unreadable, or the title is another one now.
+    gone: bool = false
+}
+
+/// An image that the tasks share. One reads it at a time, and nobody waits for the reads of another disc.
+priv linear struct Shelved {
+    key: str
+    identity: server.BuildIdentity
+    size: u64
+    image: std.sync.Shared<std.sync.Mutex<Image>>
+}
+
+/// The images found so far. Their places never change.
+priv linear struct Shelf { images: Vec<Shelved> }
+
+priv fn Shelved.close(move s: Shelved) {
+    let Shelved { image, .. } = move s
+    std.sync.Shared.release_mutex(move image)
+}
+
+priv fn Shelf.close(move s: Shelf) {
+    let Shelf { images } = move s
+    images.drain_with() { move own => Shelved.close(move own) }
+}
+
+priv fn Shelf.add(mut s: Shelf, move found: Vec<Image>) {
+    for image in found {
+        if s.images.any({ own => own.key == image.key }) { continue }
+        s.images.push_linear(Shelved {
+            key: image.key.clone(), identity: image.identity.clone(), size: image.disc.image_size(), image: std.sync.Shared.new_mutex<Image>(image.clone())
+        })
+    }
+}
+
+priv struct ServeOptions {
+    site: str
+    port: u16 = 8000
+    storage: Option<str> = .None
+    discs: Vec<str> = []
+    phone: bool = false
+    phone_port: Option<u16> = .None
+    phone_address: Option<std.sys.IpAddr> = .None
+}
+
+fn run_serve(mut w: Words) needs { System, Serving } fails { home.Failed } {
+    let o = ServeOptions { site: w.value(USAGE)? }
+    while w.next() is .Some(word) {
+        if word == "--phone" {
+            o.phone = true
+            continue
+        }
+        let value = w.value(USAGE)?
+        match word {
+            "--port" => o.port = whole_number(value, 65535)?.to_u16()
+            "--storage" => o.storage = .Some(value)
+            "--disc" => o.discs.push(value)
+            "--phone-port" => {
+                o.phone = true
+                o.phone_port = .Some(whole_number(value, 65535)?.to_u16())
+            }
+            "--phone-address" => {
+                o.phone = true
+                o.phone_address = try { .Some(std.sys.IpAddr.parse(value)?) } catch { std.Malformed { .. } => fail home.Failed { reason: "invalid IP address syntax" } }
+            }
+            _ => fail wrong_usage()
+        }
+    }
+    try { serve(o)? } catch {
+        server.Refused { reason } => fail home.Failed { reason }
+        home.Failed { reason } => fail home.Failed { reason }
+    }
+}
+
+/// What the server uses besides the rest.
+pub bundle Serving = { server.System, server.Tls, std.sys.Net, std.sys.Dns, std.sys.Random }
+
+priv fn serve(o: ServeOptions) needs { System, Serving } fails { home.Failed, server.Refused } {
+    let listener = server.listen_at(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: o.port })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { kind, .. } => fail home.Failed { reason: desktop.os_text(kind) } }
+    let (site, is_link) = server.Site.open(o.site, served_files(), [name.clone() for name in SITE_FILES])?
+    let trusted = std.sync.Shared.new_atomic<bool>(true)
+    defer std.sync.Shared.release_atomic(move trusted)
+    let grounds = server.Grounds { site, trusted }
+    if is_link { grounds.distrust("the site directory is a symbolic link") }
+    let images = find_images(grounds, o)
+
+    let page: Vec<server.PageFile> = []
+    let phones: Option<server.PhoneListener> = .None
+    if o.phone {
+        let folder = web_host()?
+        for name in ["remote.html", "remote.mjs", "phone-link.mjs", "remote-boot.js"] {
+            page.push(server.PageFile { name: name.clone(), bytes: try { std.sys.Fs.read("$folder/files/$name")? } catch {
+                std.sys.IoError { .. } => fail home.Failed { reason: "the page for phones is missing: $folder/files/$name" }
+            } })
+        }
+        let storage = storage_root(o.storage)?
+        phones = .Some(server.PhoneListener.open(o.phone_address, o.phone_port ?? port.saturating_add(1), storage)?)
+    }
+    say("http://localhost:$port/")?
+    if phones is .Some(own) { say("Phone remotes: on, at https://${place_of(own)} for phones on this network. Open a title page and scan its QR code.")? }
+    run_tasks(listener, port, grounds, page, phones, o, move images)
+}
+
+priv fn place_of(p: server.PhoneListener) -> str { if p.ip is .V6(own) { "[${own.text()}]:${p.port}" } else { "${p.ip.text()}:${p.port}" } }
+
+/// The files that a build writes now.
+priv fn served_files() -> Vec<str> {
+    let names: Vec<str> = [name.clone() for name in PAGE_FILES]
+    for name in MADE_FILES { if !name.starts_with("graphics-portable") { names.push(name.clone()) } }
+    names
+}
+
+/// Runs for as long as the program does.
+priv fn run_tasks(
+    listener: std.os.Fd, port: u16, grounds: server.Grounds, page: [server.PageFile], phones: Option<server.PhoneListener>, o: ServeOptions, move images: Vec<Image>
+) needs { System, Serving } {
+    let jobs = std.sync.Channel.new<i32>(server.MAX_CONNECTIONS)
+    let calls = std.sync.Channel.new<i32>(server.MAX_PHONES)
+    let asks = std.sync.Channel.unbounded<server.Ask>()
+    let (active, called) = (std.sync.Shared.new_atomic<u64>(0), std.sync.Shared.new_atomic<u64>(0))
+    let choice = std.sync.Shared.new_mutex<server.Selection>(server.Selection {})
+    let refusals = std.sync.Shared.new_mutex<server.Refusals>(server.Refusals {})
+    let rooms = std.sync.Shared.new_mutex<server.Rooms>(server.Rooms.new())
+    let client = dsu.Client.new(.LocalOnly)
+    let state = client.state.share()
+    let (site, trusted) = (grounds.site, grounds.trusted)
+    let second: Option<i32> = try { Option.Some(std.os.into_raw(server.listen_at(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port })?)) } catch { server.Refused { .. } => .None }
+
+    let server.PhoneListener { socket: raw, ip, port: phone_port, tls } = phones ?? server.PhoneListener { socket: -1, ip: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 0, tls: 0 }
+    let reached: Option<(std.sys.IpAddr, u16)> = if phones.is_some() { .Some((ip, phone_port)) } else { .None }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork {
+            let own = dsu.Client.of(state)
+            own.run()
+            dsu.Client.release(move own)
+        })
+        for _ in 0..server.MAX_CONNECTIONS {
+            tasks.push_linear(fork {
+                let own = dsu.Client.of(state)
+                server.serve_browsers(jobs, active, desk(port, site, trusted, choice, own, reached, rooms, refusals, asks))
+                dsu.Client.release(move own)
+            })
+        }
+        tasks.push_linear(fork {
+            let own = dsu.Client.of(state)
+            server.accept_all(listener, jobs, active, server.MAX_CONNECTIONS, desk(port, site, trusted, choice, own, reached, rooms, refusals, asks))
+            dsu.Client.release(move own)
+        })
+        if second is .Some(number) {
+            tasks.push_linear(fork {
+                let own = dsu.Client.of(state)
+                let socket = std.os.from_raw(number)
+                server.accept_all(socket, jobs, active, server.MAX_CONNECTIONS, desk(port, site, trusted, choice, own, reached, rooms, refusals, asks))
+                std.sys.Net.close_quiet(move socket)
+                dsu.Client.release(move own)
+            })
+        }
+        if phones.is_some() {
+            for _ in 0..server.MAX_PHONES { tasks.push_linear(fork { server.serve_phones(calls, called, tls, server.Phone { ip, port: phone_port, rooms }, page) }) }
+            tasks.push_linear(fork {
+                let own = dsu.Client.of(state)
+                let socket = std.os.from_raw(raw)
+                server.accept_all(socket, calls, called, server.MAX_PHONES, desk(port, site, trusted, choice, own, reached, rooms, refusals, asks))
+                let _ = std.os.into_raw(move socket)
+                dsu.Client.release(move own)
+            })
+        }
+        serve_discs(asks, grounds, o, move images)
+        jobs.close()
+        calls.close()
+        client.stop()
+        Vec.drain_with(move tasks) { move task => std.tasks.Task.join_ok(move task) }
+    }
+    dsu.Client.release(move client)
+    std.sync.Shared.release_mutex_with(move state) { move s => dsu.State.close(move s) }
+    std.sync.Shared.release_mutex_with(move rooms) { move r => server.Rooms.close(move r) }
+    std.sync.Shared.release_mutex(move refusals)
+    std.sync.Shared.release_mutex(move choice)
+    std.sync.Shared.release_atomic(move active)
+    std.sync.Shared.release_atomic(move called)
+    std.sync.Channel.close_drain(move asks) { move ask => server.Ask.answer(move ask, .Nothing) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move calls)
+}
+
+/// A task's own view of what all share, as a task can share the parts but not a value that holds them.
+priv fn desk(
+    port: u16, site: view server.Site, trusted: view std.sync.Shared<std.sync.Atomic<bool>>, choice: view std.sync.Shared<std.sync.Mutex<server.Selection>>
+    client: view dsu.Client, reached: Option<(std.sys.IpAddr, u16)>, rooms: view std.sync.Shared<std.sync.Mutex<server.Rooms>>
+    refusals: view std.sync.Shared<std.sync.Mutex<server.Refusals>>, asks: view std.sync.Channel<server.Ask>
+) -> server.Desk from { site, trusted, choice, client, rooms, refusals, asks } {
+    let phone: Option<server.Phone> = if reached is .Some((ip, own)) { .Some(server.Phone { ip, port: own, rooms }) } else { .None }
+    server.Desk { port, grounds: server.Grounds { site, trusted }, relay: server.Relay { choice, client }, phone, refusals, asks }
+}
+
+/// Answers the questions about discs for as long as the program runs.
+priv fn serve_discs(asks: std.sync.Channel<server.Ask>, grounds: server.Grounds, o: ServeOptions, move images: Vec<Image>) needs { System, server.System } {
+    let first = Shelf { images: Vec.new_linear() }
+    first.add(move images)
+    let shelf = std.sync.Shared.new_mutex<Shelf>(move first)
+    let searches = std.sync.Channel.unbounded<server.Ask>()
+    let (site, trusted) = (grounds.site, grounds.trusted)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        // A connection has one question at a time, so none waits for the answer to another's.
+        for _ in 0..server.MAX_CONNECTIONS { tasks.push_linear(fork { answer_asks(asks, searches, grounds_of(site, trusted), shelf) }) }
+        search_discs(searches, grounds, o, shelf)
+        asks.close()
+        Vec.drain_with(move tasks) { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.close_drain(move searches) { move ask => server.Ask.answer(move ask, .Nothing) }
+    std.sync.Shared.release_mutex_with(move shelf) { move s => Shelf.close(move s) }
+}
+
+priv fn grounds_of(site: view server.Site, trusted: view std.sync.Shared<std.sync.Atomic<bool>>) -> server.Grounds from { site, trusted } {
+    server.Grounds { site, trusted }
+}
+
+/// Reads discs for the connections until `asks` is closed. The questions for titles without a disc go on to `searches`.
+priv fn answer_asks(
+    asks: std.sync.Channel<server.Ask>, searches: std.sync.Channel<server.Ask>, grounds: server.Grounds, shelf: std.sync.Shared<std.sync.Mutex<Shelf>>
+) needs { server.System, disc.Reading, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let answer: server.DiscAnswer = match ask.question {
+            .Find(key) => {
+                if shelf_place(shelf, key) is .Some(at) { find_image(grounds, shelf, key, at) } else {
+                    match searches.send(move ask) {
+                        .Ok(_) => {}
+                        .Err(unsent) => match move unsent { .Full { item } | .Closed { item } => server.Ask.answer(move item, .Nothing) }
+                    }
+                    continue
+                }
+            }
+            .Read { image, offset, size } => {
+                let own = shelf.with_mutex { mut s => s.images[image].image.share() }
+                let bytes = own.with_mutex { mut i => i.read(offset, size) }
+                std.sync.Shared.release_mutex(move own)
+                if bytes is .Some(read) { .Bytes(read) } else { .Nothing }
+            }
+        }
+        server.Ask.answer(move ask, move answer)
+    }
+}
+
+/// Answers for titles that were built after the start, until there are none, which is never. Looking takes a
+/// while, so not every time. Meanwhile the discs known already are read.
+priv fn search_discs(searches: std.sync.Channel<server.Ask>, grounds: server.Grounds, o: ServeOptions, shelf: std.sync.Shared<std.sync.Mutex<Shelf>>)
+    needs { System, server.System }
+{
+    let searched: Option<u64> = .None
+    loop {
+        let ask = try { searches.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let key = if ask.question is .Find(own) { own.clone() } else { "" }
+        let now = std.sys.Clock.now()
+        if shelf_place(shelf, key).is_none() && (searched.is_none() || now.saturating_sub(searched ?? 0) >= 3_000_000_000) {
+            let found = find_images(grounds, o)
+            shelf.with_mutex { mut s => s.add(found) }
+            searched = .Some(std.sys.Clock.now())
+        }
+        let answer: server.DiscAnswer = if shelf_place(shelf, key) is .Some(at) { find_image(grounds, shelf, key, at) } else { .Nothing }
+        server.Ask.answer(move ask, move answer)
+    }
+}
+
+priv fn shelf_place(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, key: str) -> Option<u64> {
+    shelf.with_mutex { mut s => s.images.find_index({ own => own.key == key }) }
+}
+
+/// The image at a place of the shelf, if it may be served now.
+priv fn find_image(grounds: server.Grounds, shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, key: str, at: u64) -> server.DiscAnswer
+    needs { server.System, std.sys.Fs, std.sys.Stdio }
+{
+    let (identity, size, own) = shelf.with_mutex { mut s => (s.images[at].identity.clone(), s.images[at].size, s.images[at].image.share()) }
+    let is_ours = is_title(grounds, key, identity)
+    let is_served = own.with_mutex { mut i =>
+        if is_ours == .Some(false) { i.gone = true }
+        is_ours == .Some(true) && grounds.is_trusted() && i.is_available()
+    }
+    std.sync.Shared.release_mutex(move own)
+    if is_served { .Image { image: at, size } } else { .Nothing }
+}
+
+/// Whether the title is still the one the disc was found for. None if the site is not to be trusted.
+priv fn is_title(grounds: server.Grounds, key: str, identity: server.BuildIdentity) -> Option<bool> needs { server.System, std.sys.Fs, std.sys.Stdio } {
+    if !grounds.audit() { return .None }
+    try {
+        .Some(grounds.titles()?.any({ title => title.key == key }) && grounds.identity(key)? == identity)
+    } catch { server.Refused { .. } => .Some(false) }
+}
+
+priv fn Image.is_available(mut i: Image) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if i.gone { return false }
+    if stamp_of(i.watched) is .Some(now) && is_unchanged(now, i.stamp) { return true }
+    std.sys.Stdio.eprintln("Disc ${server.escaped(i.identity.id)} disabled because the source changed or became unreadable.")
+    i.gone = true
+    false
+}
+
+priv fn stamp_of(watched: i32) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let file = std.os.from_raw(watched)
+    let stamp: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_fd(file)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move file)
+    stamp
+}
+
+priv fn is_unchanged(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.len == b.len && a.modified == b.modified }
+
+priv fn Image.read(mut i: Image, offset: u64, size: u64) -> Option<Vec<u8>> needs { disc.Reading, std.sys.Fs, std.sys.Stdio } {
+    if !i.is_available() { return .None }
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    let whole = try {
+        i.disc.read_image(offset, mut out)?
+        true
+    } catch { disc.Error { .. } => false }
+    if !whole {
+        std.sys.Stdio.eprintln("Disc ${server.escaped(i.identity.id)} disabled because an image read failed.")
+        i.gone = true
+        return .None
+    }
+    if i.is_available() { .Some(out) } else { .None }
+}
+
+/// Opens a disc for serving. It must not change meanwhile.
+priv fn Image.open(path: str) -> Image needs { disc.Reading, std.sys.Fs } fails { home.Failed } {
+    let whole = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail home.Failed { reason: desktop.os_text(kind) } }
+    let watched = try { std.os.into_raw(std.sys.Fs.open(whole, .ReadNonBlock)?) } catch { std.sys.IoError { kind, .. } => fail home.Failed { reason: desktop.os_text(kind) } }
+    try { Image.read_watched(whole, watched)? } catch {
+        home.Failed { reason } => {
+            std.sys.Fs.close_quiet(std.os.from_raw(watched))
+            fail home.Failed { reason }
+        }
+    }
+}
+
+priv fn Image.read_watched(whole: str, watched: i32) -> Image needs { disc.Reading, std.sys.Fs } fails { home.Failed } {
+    let .Some(stamp) = stamp_of(watched) else { fail home.Failed { reason: "not a disc image file" } }
+    if stamp.kind != .File { fail home.Failed { reason: "not a disc image file" } }
+    let opened = try { disc.Disc.open_image(disc.Files.open(whole)?, true)? } catch { disc.Error { message, .. } => fail home.Failed { reason: message } }
+    // The disc opens the file by its name, which must still be that of the watched one.
+    let named: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(whole)?) } catch { std.sys.IoError { .. } => .None }
+    if named is .Some(own) && own.inode == stamp.inode && own.dev == stamp.dev && stamp_of(watched) is .Some(now) && is_unchanged(now, stamp) {
+        let id = opened.metadata.identity.clone()
+        let digest = std.enc.hex_str(std.crypto.sha256(opened.metadata.dol_bytes))
+        let identity = server.BuildIdentity {
+            id: id.identifier.clone(), is_wii: id.console == .Wii, scope: "${id.identifier}-${id.disc_number}-${id.revision}-$digest"
+        }
+        return Image { key: "", identity, disc: opened, watched, stamp }
+    }
+    fail home.Failed { reason: "source changed during verification" }
+}
+
+priv fn reject(path: str, reason: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("Rejected disc override \"$path\". ${server.escaped(reason)}") }
+
+/// Finds the discs of the site's titles: those named on the command line, the
+/// last first, then the library's, the newest build first.
+priv fn find_images(grounds: server.Grounds, o: ServeOptions) -> Vec<Image> needs { System, server.System } {
+    if !grounds.audit() { return [] }
+    let titles = try { grounds.titles()? } catch { server.Refused { reason } => {
+        std.sys.Stdio.eprintln("Disc catalog unavailable. ${server.escaped(reason)}")
+        return []
+    } }
+    let wanted: Vec<(str, server.BuildIdentity)> = []
+    for title in titles {
+        try { wanted.push((title.key.clone(), grounds.identity(title.key)?)) } catch { server.Refused { reason } =>
+            std.sys.Stdio.eprintln("No disc for title ${server.escaped(title.code)}. ${server.escaped(reason)}")
+        }
+    }
+    let found: Vec<Image> = []
+    for path in o.discs {
+        let opened: Result<Image, str> = try { .Ok(Image.open(path)?) } catch { home.Failed { reason } => .Err(reason) }
+        match move opened {
+            .Ok(image) => match wanted.find_index({ own => own.1 == image.identity }) {
+                .Some(at) => {
+                    image.key = wanted[at].0.clone()
+                    found = [own.clone() for own in found if own.key != image.key]
+                    found.push(move image)
+                }
+                .None => reject(path, "image identity does not match a registered build")
+            }
+            .Err(reason) => reject(path, reason)
+        }
+    }
+    if wanted.any({ own => !found.any({ image => image.key == own.0 }) }) {
+        let entries: Vec<home.Entry> = try { home.entries_in(home.read_library(storage_root(o.storage)?)?)? } catch { home.Failed { reason } => {
+            std.sys.Stdio.eprintln("Disc library unavailable. ${server.escaped(reason)}")
+            []
+        } }
+        entries.sort_by_key { own => 0 - own.built }
+        for (key, identity) in wanted {
+            if found.any({ image => image.key == key }) { continue }
+            let is_found = false
+            for entry in entries {
+                if is_found || entry.identifier != identity.id || (entry.platform != .GameCube) != identity.is_wii { continue }
+                let opened: Option<Image> = try { .Some(Image.open(entry.source)?) } catch { home.Failed { .. } => .None }
+                if opened is .Some(image) && image.identity == identity {
+                    let own = image.clone()
+                    own.key = key.clone()
+                    found.push(own)
+                    is_found = true
+                }
+            }
+            if !is_found { std.sys.Stdio.eprintln("No verified source for title ${server.escaped(identity.id)}.") }
+        }
+    }
+    found
+}

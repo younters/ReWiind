@@ -1,0 +1,147 @@
+/// Apple's MetalFX spatial upscaler, the Spatial display filter on Metal. The presenter scales the
+/// picture into a texture of the viewport's pixel size, then draws that 1:1 with the Sharp
+/// bilinear pipeline.
+///
+/// MetalFX exists from macOS 13. The framework is opened at first use rather than linked, so the
+/// program still starts on older systems, where the filter falls back to Sharp bilinear.
+namespace metal
+
+/// The scaler's descriptor class, once MetalFX is loaded.
+priv fn scaler_class() -> Option<Obj> needs { Sys } {
+    let lazy_local: i32 = 5
+    if Sys.dlopen(c"/System/Library/Frameworks/MetalFX.framework/MetalFX", lazy_local) == 0 { return .None }
+    Sys.class(c"MTLFXSpatialScalerDescriptor")
+}
+
+/// Whether this device can run the spatial scaler.
+pub fn metalfx_supported(device: Device) -> bool needs { Sys } {
+    match scaler_class() {
+        .Some(class) => Sys.supports_device(class, device.object)
+        .None => false
+    }
+}
+
+/// Why the presenter drew Sharp bilinear instead.
+@derive(Copy, std.arena.Ordinal)
+priv enum Fallback { Unavailable, NotSmaller, Unsupported }
+
+priv fn Fallback.message(f: Fallback) -> str {
+    match f {
+        .Unavailable => "MetalFX is unavailable on this system (macOS 13 or later and a supported GPU)"
+        .NotSmaller => "the picture is not smaller than the window (render scale at or above it)"
+        .Unsupported => "MetalFX does not accept the picture's texture format"
+    }
+}
+
+/// What a scaler is made for.
+@repr(C)
+@derive(Copy, Eq)
+priv struct ScalerKey { in_width: u32 = 0, in_height: u32 = 0, width: u32 = 0, height: u32 = 0, format: u64 = 0 }
+
+/// The presenter's cached scaler and its output texture, nil until first used.
+@repr(C)
+@derive(Copy)
+pub struct Upscaler {
+    key: ScalerKey = ScalerKey {}
+    scaler: Obj = NIL
+    output: Obj = NIL
+    input_usage: u64 = 0
+    /// The last key MetalFX refused, so it is not asked again every field.
+    refused: ScalerKey = ScalerKey {}
+    asked: bool = false
+    available: bool = false
+    /// The fallbacks already reported, a bit each.
+    reported: u32 = 0
+}
+
+/// Encodes `input` scaled to `width` x `height` into `command`, before any encoder, and gives the
+/// scaled texture. Without one the caller draws `input`; the reason is reported once.
+pub fn Upscaler.encode(mut u: Upscaler, device: Device, command: Obj, input: Obj, width: u32, height: u32) -> Option<Obj> needs { Sys } {
+    let .Some(reason) = u.prepare(device, input, width, height) else {
+        Sys.set_colour_texture(u.scaler, input)
+        Sys.set_output_texture(u.scaler, u.output)
+        Sys.set_content_width(u.scaler, u.key.in_width.to_u64())
+        Sys.set_content_height(u.scaler, u.key.in_height.to_u64())
+        Sys.encode_scaler(u.scaler, command)
+        // Command buffers hold unretained references, and a resize drops the cached scaler.
+        release_on_completion(device, command, Sys.retain(u.scaler))
+        release_on_completion(device, command, Sys.retain(u.output))
+        return .Some(u.output)
+    }
+    let bit = 1u32 << reason.index().to_u32()
+    if u.reported & bit == 0 {
+        u.reported |= bit
+        let message = reason.message()
+        report_line("MetalFX Spatial: drawing Sharp bilinear instead: $message")
+    }
+    .None
+}
+
+/// Makes the cached scaler fit, or tells why there is none.
+priv fn Upscaler.prepare(mut u: Upscaler, device: Device, input: Obj, width: u32, height: u32) -> Option<Fallback> needs { Sys } {
+    if !u.asked {
+        u.available = metalfx_supported(device)
+        u.asked = true
+    }
+    if !u.available { return .Some(.Unavailable) }
+    let key = ScalerKey { in_width: Sys.width(input).to_u32(), in_height: Sys.height(input).to_u32(), width, height, format: Sys.pixel_format(input) }
+    let same_size = key.in_width == width && key.in_height == height
+    if key.in_width > width || key.in_height > height || same_size || width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE {
+        return .Some(.NotSmaller)
+    }
+    if u.scaler.is_nil() || u.key != key {
+        u.close()
+        if u.refused == key { return .Some(.Unsupported) }
+        if !u.make(device, key) {
+            u.refused = key
+            return .Some(.Unsupported)
+        }
+    }
+    if Sys.usage(input) & u.input_usage != u.input_usage { return .Some(.Unsupported) }
+    .None
+}
+
+priv fn Upscaler.make(mut u: Upscaler, device: Device, key: ScalerKey) -> bool needs { Sys } {
+    let .Some(class) = scaler_class() else { return false }
+    let descriptor = Sys.new(class)
+    Sys.set_input_width(descriptor, key.in_width.to_u64())
+    Sys.set_input_height(descriptor, key.in_height.to_u64())
+    Sys.set_output_width(descriptor, key.width.to_u64())
+    Sys.set_output_height(descriptor, key.height.to_u64())
+    Sys.set_colour_format(descriptor, key.format)
+    Sys.set_output_format(descriptor, key.format)
+    // An sRGB view decodes on read, so MetalFX sees linear values (mode 1); a UNORM picture holds
+    // gamma-encoded, perceptual ones (mode 0).
+    Sys.set_processing_mode(descriptor, if key.format == RGBA8_SRGB || key.format == BGRA8_SRGB { 1 } else { 0 })
+    let made = Sys.new_scaler(descriptor, device.object)
+    let_go(descriptor)
+    let .Some(scaler) = made else { return false }
+
+    let target = Sys.new(Sys.texture_descriptor())
+    Sys.set_texture_type(target, TYPE_2D)
+    Sys.set_pixel_format(target, key.format)
+    Sys.set_width(target, key.width.to_u64())
+    Sys.set_height(target, key.height.to_u64())
+    Sys.set_storage(target, STORAGE_PRIVATE)
+    Sys.set_usage(target, Sys.output_usage(scaler) | USAGE_READ)
+    let texture = Sys.new_texture(device.object, target)
+    let_go(target)
+    let .Some(output) = texture else {
+        let_go(scaler)
+        return false
+    }
+    u.key = key
+    u.scaler = scaler
+    u.output = output
+    u.input_usage = Sys.colour_usage(scaler)
+    true
+}
+
+/// Lets go of the cached scaler; command buffers that use it keep their own references.
+fn Upscaler.close(mut u: Upscaler) needs { Sys } {
+    if u.scaler.is_nil() { return }
+    let_go(u.scaler)
+    let_go(u.output)
+    u.scaler = NIL
+    u.output = NIL
+}

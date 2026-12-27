@@ -1,0 +1,254 @@
+/// Finds phones and other DSU senders on the local network (spec 06c section 5).
+///
+/// A scan asks every host of the given subnets, and any extra addresses, one by one; it never
+/// broadcasts. The caller runs `Scan.run` on a thread of its own, which ends by itself after about
+/// two seconds, and lists the computer's network interfaces.
+namespace dsu.scan
+
+/// Requests are repeated at these times: the first datagram to a host is often lost while the
+/// network looks for it.
+priv const PASSES_NS: [u64; 3] = [0, 300_000_000, 800_000_000]
+priv const DURATION_NS: u64 = 2_000_000_000
+/// Hosts asked per turn, so a /22 takes about 0.2 s and no burst fills a queue.
+priv const HOSTS_PER_TURN: u64 = 16
+priv const TURN_MS: i64 = 2
+/// The widest subnet asked, per interface.
+priv const WIDEST_PREFIX: u8 = 22
+
+/// One of this computer's addresses with its subnet.
+@derive(Copy, Eq)
+pub struct Interface { ip: std.sys.Ipv4Addr, prefix: u8 }
+
+/// The hosts to ask: every address of each private subnet, without the network and broadcast
+/// addresses and our own. A subnet wider than /22 is cut to the /22 around our address.
+pub fn subnet_hosts(interfaces: [Interface]) -> Vec<std.sys.Ipv4Addr> {
+    let hosts: Vec<u32> = []
+    for each in interfaces {
+        if !dsu.is_private(each.ip) || each.prefix > 30 { continue }
+        let hosts_mask = 0xFFFF_FFFFu32 >> std.num.max(each.prefix, WIDEST_PREFIX).to_u32()
+        let first = each.ip.bits() & ~hosts_mask
+        for i in 1..hosts_mask { hosts.push(first + i) }
+    }
+    hosts.sort()
+    hosts.dedup()
+    hosts.retain({ host => !interfaces.any({ each => each.ip.bits() == host }) })
+    [std.sys.Ipv4Addr.from_bits(host) for host in hosts]
+}
+
+@derive(Eq)
+pub struct Address { host: str, port: u16 }
+
+/// What to ask.
+@derive(Eq)
+pub struct Plan {
+    /// Asked at every one of `ports`.
+    hosts: Vec<std.sys.Ipv4Addr>
+    ports: Vec<u16>
+    /// Typed or stored addresses, which may be names.
+    addresses: Vec<Address>
+}
+
+/// A sender that answered.
+pub struct Found {
+    host: str
+    port: u16
+    /// The newest live report of each slot.
+    slots: [Option<dsu.PadReport>; 4]
+    /// Slots whose reports held real gyro data.
+    gyro: [bool; 4]
+}
+
+/// The first slot that sends reports.
+pub fn Found.live_slot(f: Found) -> Option<u64> {
+    for i in 0..4 { if f.slots[i].is_some() { return .Some(i) } }
+    .None
+}
+
+pub fn Found.mac(f: Found) -> [u8; 6] {
+    for slot in f.slots { if slot is .Some(report) { return report.meta.mac } }
+    [0; 6]
+}
+
+pub struct Snapshot {
+    /// Senders with a live slot, in the order they answered.
+    found: Vec<Found> = []
+    finished: bool = false
+    /// Nothing could be sent: the system keeps this program off the local network.
+    blocked: bool = false
+    /// Why a typed address couldn't be asked.
+    error: Option<str> = .None
+}
+
+pub struct Progress { priv snapshot: Snapshot = Snapshot {}, priv stop: bool = false }
+
+/// A scan. Each holder has its own handle, from `share`, and releases it. A `fork` captures a share of
+/// `progress` and has `of` make its own.
+pub linear struct Scan { progress: Shared<Mutex<Progress>> }
+
+pub fn Scan.new() -> Scan { Scan { progress: Shared.new_mutex(Progress {}) } }
+pub fn Scan.of(progress: Shared<Mutex<Progress>>) -> Scan { Scan { progress: progress.share() } }
+pub fn Scan.share(s: Scan) -> Scan { Scan { progress: s.progress.share() } }
+
+pub fn Scan.release(move s: Scan) {
+    let Scan { progress } = move s
+    Shared.release_mutex(move progress)
+}
+
+/// Forgets what an earlier `run` found, for the next one.
+pub fn Scan.reset(s: Scan) { Shared.with_mutex(s.progress) { mut p => p.snapshot = Snapshot {} } }
+
+/// Forgets that and an earlier `stop`, too.
+pub fn Scan.restart(s: Scan) { Shared.with_mutex(s.progress) { mut p => p = Progress {} } }
+
+/// Makes `run` end early.
+pub fn Scan.stop(s: Scan) { Shared.with_mutex(s.progress) { mut p => p.stop = true } }
+
+pub fn Scan.snapshot(s: Scan) -> Snapshot { Shared.with_mutex(s.progress) { mut p => p.snapshot.clone() } }
+
+priv fn Scan.is_stopped(s: Scan) -> bool { Shared.with_mutex(s.progress) { mut p => p.stop } }
+
+/// One socket for each kind of address in use, so replies come back to a single place.
+priv linear struct Sockets { v4: Option<std.os.Fd>, v6: Option<std.os.Fd> }
+
+priv fn Sockets.close(move s: Sockets) needs { std.sys.Net } {
+    let Sockets { v4, v6 } = move s
+    dsu.close_socket(move v4)
+    dsu.close_socket(move v6)
+}
+
+priv fn open(mut socket: Option<std.os.Fd>, to: std.sys.SocketAddr) needs { std.sys.Net } {
+    if socket.is_some() { return }
+    let opened: Option<std.os.Fd> = try { .Some(dsu.open_socket(to)?) } catch { dsu.Unreachable { .. } => .None }
+    dsu.close_socket(std.mem.replace(mut socket, move opened))
+}
+
+/// True when anything went out.
+priv fn Sockets.send(mut s: Sockets, to: std.sys.SocketAddr, packets: [Vec<u8>]) -> bool needs { std.sys.Net } {
+    if to.is_v4() {
+        open(mut s.v4, to)
+        send_all(s.v4, to, packets)
+    } else {
+        open(mut s.v6, to)
+        send_all(s.v6, to, packets)
+    }
+}
+
+/// Every packet is tried: a full queue on one says nothing about the next.
+priv fn send_all(socket: Option<std.os.Fd>, to: std.sys.SocketAddr, packets: [Vec<u8>]) -> bool needs { std.sys.Net } {
+    let .Some(fd) = socket else { return false }
+    let sent = false
+    for packet in packets {
+        if try { std.sys.Net.send_to(fd, to, packet)?; true } catch { std.sys.IoError { .. } => false } { sent = true }
+    }
+    sent
+}
+
+/// The next datagram, in `buffer`, and where it came from.
+priv fn Sockets.receive(s: Sockets, mut buffer: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    if receive_one(s.v4, mut buffer) is .Some(from) { .Some(from) } else { receive_one(s.v6, mut buffer) }
+}
+
+priv fn receive_one(socket: Option<std.os.Fd>, mut buffer: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    let .Some(fd) = socket else { return .None }
+    // An error other than "nothing there" tells an earlier datagram's fate, such as a closed port;
+    // the next receive goes on.
+    for _ in 0..64 {
+        buffer.clear()
+        try { return .Some(std.sys.Net.recv_from(fd, mut buffer, dsu.UDP_MAX)?.addr) } catch {
+            std.sys.IoError { kind, .. } => if kind == .WouldBlock { return .None }
+        }
+    }
+    .None
+}
+
+/// Asks everything in `plan` and notes who answers.
+pub fn Scan.run(s: Scan, plan: Plan) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let targets: Vec<std.sys.SocketAddr> = []
+    let asked: std.Set<std.sys.SocketAddr> = std.Set.new()
+    for address in plan.addresses {
+        try {
+            let target = dsu.resolve_endpoint(address.host, address.port, .Any)?
+            if asked.insert(target) { targets.push(target) }
+        } catch { dsu.Unreachable { message } => Shared.with_mutex(s.progress) { mut p => p.snapshot.error = .Some(message.clone()) } }
+    }
+    for port in plan.ports {
+        for host in plan.hosts {
+            let target = std.sys.SocketAddr.v4(host, port)
+            if asked.insert(target) { targets.push(target) }
+        }
+    }
+    let blocked = !targets.is_empty() && !s.ask(targets, asked) && !s.is_stopped()
+    Shared.with_mutex(s.progress) { mut p =>
+        p.snapshot.blocked = blocked
+        p.snapshot.finished = true
+    }
+}
+
+/// True when anything could be sent.
+priv fn Scan.ask(s: Scan, targets: [std.sys.SocketAddr], asked: std.Set<std.sys.SocketAddr>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let id = dsu.new_client_id()
+    // Flag 0 asks for every slot: which one is live isn't known yet.
+    let requests: Vec<Vec<u8>> = [
+        dsu.encode_version_request(id)
+        dsu.encode_port_info_request(id, [0, 1, 2, 3]) ?? []
+        dsu.ask_for_reports(id, .All)
+    ]
+    let sockets = Sockets { v4: .None, v6: .None }
+    let buffer = std.bytes.Bytes.new()
+    let sent = false
+    let pass: u64 = 0
+    let next = targets.len()
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= DURATION_NS || s.is_stopped() { break }
+        if next == targets.len() && pass < PASSES_NS.len() && elapsed >= PASSES_NS[pass] {
+            next = 0
+            pass += 1
+        }
+        let end = std.num.min(next + HOSTS_PER_TURN, targets.len())
+        while next < end {
+            if sockets.send(targets[next], requests) { sent = true }
+            next += 1
+        }
+        while sockets.receive(mut buffer) is .Some(from) {
+            // Only addresses we asked count, whatever else reaches the socket.
+            if !asked.contains(from) { continue }
+            let .Some(packet) = dsu.parse_server_message(dsu.looked_at(buffer)) else { continue }
+            match packet.message {
+                .PadData(report) if report.is_live() => s.record(from, report)
+                // A sender that ignores flag 0 gets a request for the slot it named.
+                .PortInfo(meta) if meta.state == 2 && !s.knows(from) => {
+                    let _ = sockets.send(from, [dsu.ask_for_reports(id, .Slot(meta.slot))])
+                }
+                _ => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(TURN_MS))
+    }
+    Sockets.close(move sockets)
+    sent
+}
+
+priv fn index_of(found: [Found], from: std.sys.SocketAddr) -> Option<u64> {
+    let host = from.ip().text()
+    for i in 0..found.len() { if found[i].port == from.port() && found[i].host == host { return .Some(i) } }
+    .None
+}
+
+priv fn Scan.knows(s: Scan, from: std.sys.SocketAddr) -> bool {
+    Shared.with_mutex(s.progress) { mut p => index_of(p.snapshot.found, from).is_some() }
+}
+
+priv fn Scan.record(s: Scan, from: std.sys.SocketAddr, report: dsu.PadReport) {
+    Shared.with_mutex(s.progress) { mut p =>
+        let index = index_of(p.snapshot.found, from) ?? p.snapshot.found.len()
+        if index == p.snapshot.found.len() {
+            let slots: [Option<dsu.PadReport>; 4] = [.None, .None, .None, .None]
+            p.snapshot.found.push(Found { host: from.ip().text(), port: from.port(), slots: move slots, gyro: [false; 4] })
+        }
+        let slot = report.meta.slot.to_u64()
+        if report.gyro.any({ rate => rate != 0.0 }) { p.snapshot.found[index].gyro[slot] = true }
+        p.snapshot.found[index].slots[slot] = .Some(report.clone())
+    }
+}

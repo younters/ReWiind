@@ -1,0 +1,227 @@
+/// Loads through the view of guest memory (`machine/view.blood`, spec 05 section 5): the code reads first and
+/// tests the value.
+namespace recompiler
+
+/// Added to the width that `pprt_load_slow` gets when the caller read through the view, and so has not tested
+/// whether the address is in RAM.
+const VIEW_LOAD: u32 = 256
+
+/// The smallest stretch between two mapped banks of a view, from the end of MEM1 to MEM2 in the same mirror.
+/// The first and the last access of a span shorter than this are both in RAM only if they are in one bank, with
+/// all that is between.
+const VIEW_GAP: i32 = 0x0e80_0000
+
+/// A load made ahead of a hoisted group to test its value, and what it read.
+struct Probe {
+    root: u64
+    at: i32
+    ty: str
+    raw: str
+}
+
+/// Where a load has its value once its address or value is known to be good.
+enum LoadPath {
+    /// Read already, through the view.
+    Read(str)
+    /// At an offset in a bank.
+    At(str, str)
+}
+
+/// The size and IR type of an access, or of one word of a multiple transfer.
+priv fn view_access(op: ppc.Transfer) -> (i32, str) {
+    match op.kind {
+        .Multiple => (4, "i32")
+        .Quantized { single, .. } => if single { (4, "i32") } else { (8, "<2 x i32>") }
+        _ => {
+            let width = must(scalar_width(op.kind))
+            (width.to_i32(), "i${width.to_u32() * 8}")
+        }
+    }
+}
+
+/// Whether loads read through the view: in programs with two banks of RAM. With one bank the address test it
+/// saves is as cheap.
+fn Func.reads_view(f: Func) -> bool { f.wii && f.direct_play && !f.compact && !f.idle_ram_checks }
+
+fn Func.view_base(mut f: Func) -> str {
+    let view = f.get("i64", "load_view")
+    f.value("inttoptr i64 $view to ptr")
+}
+
+/// The bytes at a guest address, or the pattern where there is no RAM.
+priv fn Func.view_load(mut f: Func, address: str, ty: str) -> str {
+    let view = f.view_base()
+    let pointer = f.guest_pointer(view, address)
+    f.value("load $ty, ptr $pointer, align 1, ${TBAA_GUEST}")
+}
+
+/// The blocks a load of RAM goes on in, or else in `slow`, and where each has its value.
+fn Func.load_paths(mut f: Func, address: str, width: u8, ty: str, slow: str) -> Vec<(str, LoadPath)> {
+    if f.reads_view() {
+        let raw = f.view_load(address, ty)
+        let hit = f.label("ram")
+        f.view_test(raw, ty, hit, slow)
+        return [(hit, LoadPath.Read(raw))]
+    }
+    let all: Vec<(str, LoadPath)> = []
+    for (hit, base, offset, _) in f.ram_paths(address, width, false, slow) { all.push((hit.clone(), .At(base.clone(), offset.clone()))) }
+    all
+}
+
+/// Like `load_paths` for four bytes, but tests the last one alone, which RAM may end before. Data has the pattern there
+/// for one value in 256, which only costs time. What starts before RAM and ends in it is not found, as in other loads.
+fn Func.view_to_last(mut f: Func, address: str, slow: str) -> (str, LoadPath) {
+    let raw = f.view_load(address, "i32")
+    let hit = f.label("ram")
+    let rest = f.value("xor i32 $raw, -505290271")
+    let last = f.value("lshr i32 $rest, 24")
+    let other = f.value("icmp eq i32 $last, 0")
+    f.br_if(other, slow, hit, UNLIKELY)
+    (hit, LoadPath.Read(raw))
+}
+
+/// The value of a load, in the block `load_paths` gave for it.
+fn Func.path_value(mut f: Func, from: LoadPath, ty: str) -> str {
+    match from {
+        .Read(raw) => raw.clone()
+        .At(base, offset) => {
+            let pointer = f.guest_pointer(base, offset)
+            f.value("load $ty, ptr $pointer, align 1, ${TBAA_GUEST}")
+        }
+    }
+}
+
+/// Branches to `slow` if `raw` may come from outside RAM, else to `ram`.
+priv fn Func.view_test(mut f: Func, raw: str, ty: str, ram: str, slow: str) {
+    let (raw, bits, pattern) = match ty {
+        "<2 x i32>" => (f.value("bitcast <2 x i32> $raw to i64"), 64u32, "-2170205185142300191")
+        "i64" => (raw.clone(), 64u32, "-2170205185142300191")
+        "i32" => (raw.clone(), 32u32, "-505290271")
+        "i16" => (raw.clone(), 16u32, "-7711")
+        _ => (raw.clone(), 8u32, "-31")
+    }
+    let other = if bits >= 32 {
+        let rest = f.value("xor i$bits $raw, $pattern")
+        f.value("icmp eq i$bits $rest, 0")
+    } else { f.value("icmp eq i$bits $raw, $pattern") }
+    f.br_if(other, slow, ram, UNLIKELY)
+}
+
+/// Whether stores go through the view as well. Its RAM can be written, but an empty view cannot, so a store by the view
+/// needs both banks' read bits in the memory mask besides its own bit.
+fn Func.stores_by_view(f: Func) -> bool { f.reads_view() && f.play is .Some(play) && play.stores }
+
+fn Func.view_store_bits(f: Func) -> u32 { f.lay.checked_read1 | f.lay.checked_read2 }
+
+/// Whether an offset past the end of MEM1 is that of MEM2 in the maps of both banks, and the offset in its bank.
+fn Func.bank_of_linear(mut f: Func, linear: str) -> (str, str) {
+    let in_mem2 = f.value("icmp uge i32 $linear, ${MEM1_SPAN}")
+    let before = f.value("select i1 $in_mem2, i32 ${MEM1_SPAN}, i32 0")
+    (in_mem2, f.value("sub i32 $linear, $before"))
+}
+
+/// Tests the address of a store of `width` bytes and goes on where it is in RAM, or else in `slow`. Returns where the
+/// store writes and the offset in the maps of both banks.
+fn Func.view_store_path(mut f: Func, address: str, width: u8, aligned: bool, slow: str) -> (str, str) {
+    let folded = f.value("and i32 $address, ${c32(0xbfff_ffff)}")
+    let first = f.bank_offset(folded, 0x8000_0000)
+    let both = f.view_store_bits()
+    // A store that misses RAM is often one to the graphics port, so the first test has no weight.
+    let linear = f.linear_offset(first, width.to_i32(), [both | 2, both | 8], if aligned { width } else { 1 }, "", slow)
+    let view = f.view_base()
+    (f.guest_pointer(view, address), linear)
+}
+
+/// Goes to `done`, by the hooks if the bytes just written are watched or the sound processor may have them. The flags of
+/// the pages come first, as in a hoisted group, and leave the exact test to rare code.
+fn Func.finish_view_store(mut f: Func, linear: str, width: u8, aligned: bool, done: str) {
+    if aligned {
+        let flags = f.play_page_flags(linear, false, f.play_cfg().play_lay)
+        f.branch_watched_store(flags, done)
+        if f.outline_slow_mem() {
+            f.call_watch_cold(flags, linear, width, done)
+        } else {
+            let (in_mem2, offset) = f.bank_of_linear(linear)
+            f.finish_watched_store(flags, offset, width, .Dynamic(in_mem2), done)
+        }
+        return
+    }
+    let page = f.play_page_pair_flag(linear, 0xff, f.play_cfg().play_lay)
+    let dirty = f.get("i1", "play_dsp_dirty")
+    let look = f.value("or i1 $dirty, $page")
+    let exact = f.label("watch")
+    f.br_if(look, exact, done, UNLIKELY)
+    f.at(exact)
+    let (in_mem2, offset) = f.bank_of_linear(linear)
+    f.finish_ram_store(offset, width, .Dynamic(in_mem2), done)
+}
+
+/// Reads the first and the last access of a root that a hoisted group only loads through, and tests them.
+fn Func.probe_root(mut f: Func, index: u64, ops: [Instruction], run: Run, offset: str, fallback: str, mut probes: Vec<Probe>) {
+    let span = run.roots[index].span
+    // By end: where the access is, and its size, or 0 for none yet.
+    let at: [i32; 2] = [0; 2]
+    let length: [i32; 2] = [0; 2]
+    let types: Vec<str> = ["", ""]
+    for i in 0..ops.len {
+        let .Memory(op) = ops[i].op else { continue }
+        let .Some(place) = run.at[i] else { continue }
+        if place.root != index { continue }
+        let (len, ty) = view_access(op)
+        let words: i32 = if op.kind == .Multiple { 32 - op.register.to_i32() } else { 1 }
+        for end in 0..2u64 {
+            let here = if end == 0 { place.offset } else { place.offset + len * (words - 1) }
+            let edge = if end == 0 { here == span.start } else { here + len == span.end }
+            // Prefer the widest: a byte of real data is the pattern more often.
+            if edge && length[end] < len {
+                at[end] = here
+                length[end] = len
+                types[end] = ty.clone()
+            }
+        }
+    }
+    assert length[0] != 0 && length[1] != 0
+    let same = at[0] == at[1] && length[0] == length[1] && types[0] == types[1]
+    for end in 0..(if same { 1u64 } else { 2 }) {
+        let address = add_imm(mut f, offset, at[end] - span.start)
+        let raw = f.view_load(address, types[end])
+        let next = f.label("hg_view")
+        f.view_test(raw, types[end], next, fallback)
+        f.at(next)
+        probes.push(Probe { root: index, at: at[end], ty: types[end].clone(), raw })
+    }
+}
+
+
+/// An aligned scalar store cannot touch the next page, so test its page alone.
+fn Func.finish_page_store(mut f: Func, offset: str, width: u8, bank: Bank, done: str) {
+    let cfg = f.play_cfg().play_lay
+    let linear = match bank {
+        .Fixed(mem2) => if mem2 { f.value("add i32 $offset, ${MEM1_SPAN}") } else { offset.clone() }
+        .Dynamic(mem2) => {
+            let base = f.value("select i1 $mem2, i32 ${MEM1_SPAN}, i32 0")
+            f.value("add i32 $offset, $base")
+        }
+    }
+    let flags = f.play_page_flags(linear, false, cfg)
+    f.branch_watched_store(flags, done)
+    if f.outline_slow_mem() {
+        f.call_watch_cold(flags, linear, width, done)
+    } else {
+        f.finish_watched_store(flags, offset, width, bank, done)
+    }
+}
+
+fn Func.branch_watched_store(mut f: Func, flags: str, done: str) {
+    let watched = f.value("icmp ne i8 $flags, 0")
+    let watch = f.label("watch")
+    f.br_if(watched, watch, done, UNLIKELY)
+    f.at(watch)
+}
+
+fn Func.finish_watched_store(mut f: Func, flags: str, offset: str, width: u8, bank: Bank, done: str) {
+    // Bit 2 is hw_dsp.DSP_WATCH_BIT in the runtime's page table.
+    let bit = f.value("and i8 $flags, 4")
+    let tracking = f.value("icmp ne i8 $bit, 0")
+    f.finish_ram_store_with_tracking(offset, width, bank, done, tracking)
+}

@@ -1,0 +1,577 @@
+/// The saves in the storage folder and on the default memory card: what the menu lists, and the backups
+/// it makes and takes (spec 02b, spec 07 section 3).
+namespace desktop
+
+priv const MIIS: str = "/shared2/menu/FaceLib/RFL_DB.dat"
+priv const LEGACY_BACKUP: str = "Alchemii desktop backup v1\n"
+priv const WHOLE_BACKUP: str = "Alchemii desktop backup v2\n"
+const SINGLE_BACKUP: str = "Alchemii save data v1\n"
+priv const RECOVERY_BACKUP: str = "Alchemii desktop recovery v1\n"
+const BACKUP_LIMIT: u64 = 512 * 1024 * 1024
+const CARD_LIMIT: u64 = 16 * 1024 * 1024
+/// Before the contents of an entry's file.
+const RECORD_HEADER: u64 = 19
+
+/// One save of the list.
+@derive(Copy, Eq)
+pub enum SaveId {
+    /// A Wii title's.
+    Wii(u64)
+    Miis
+    GameCube { code: [u8; 6], file_name: [u8; 32] }
+}
+
+pub struct SavePicture { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+pub struct SaveEntry {
+    pub id: SaveId
+    pub size: u64 = 0
+    /// Seconds since 1970.
+    pub changed: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub picture: Option<SavePicture> = .None
+}
+
+pub struct SaveList {
+    /// Those of the storage folder by title, the Miis, then those of the card.
+    pub entries: Vec<SaveEntry> = []
+    pub free_blocks: Option<u16> = .None
+    /// What is wrong with the card.
+    pub card_notice: Option<str> = .None
+}
+
+/// Why nothing was changed.
+pub struct SaveDataFailed { pub reason: str }
+
+/// The system refused something.
+fn SaveDataFailed.of(kind: std.sys.IoKind) -> SaveDataFailed { SaveDataFailed { reason: os_text(kind) } }
+
+fn damaged_backup() -> SaveDataFailed { SaveDataFailed { reason: "Invalid or incomplete Alchemii backup." } }
+
+fn SaveId.write_to(x: SaveId, mut w: saved.Writer) {
+    match x {
+        .Miis => w.text("Miis")
+        .Wii(title) => {
+            w.open()
+            w.num_field("Wii", title)
+            w.close()
+        }
+        .GameCube { code, file_name } => {
+            w.open()
+            w.key("GameCube")
+            w.open()
+            w.bytes_field("code", code)
+            w.bytes_field("file_name", file_name)
+            w.close()
+            w.close()
+        }
+    }
+}
+
+fn SaveId.read_from(n: std.json.DocNode) -> SaveId fails { saved.Bad } {
+    if n.as_str() is .Some(word) { if word == "Miis" { return .Miis } else { fail saved.Bad {} } }
+    let (name, x) = saved.variant(n)?
+    match name {
+        "Wii" => .Wii(saved.num(x)?)
+        "GameCube" => {
+            let code: [u8; 6] = [0; 6]
+            let file_name: [u8; 32] = [0; 32]
+            saved.fill_bytes(saved.field(x, "code")?, mut code)?
+            saved.fill_bytes(saved.field(x, "file_name")?, mut file_name)?
+            .GameCube { code, file_name }
+        }
+        _ => fail saved.Bad {}
+    }
+}
+
+fn title_word(text: str) -> Option<u64> {
+    if text.len() != 8 { return .None }
+    let value = 0u64
+    for digit in std.bytes.of_str(text) {
+        value = value << 4 | (match digit {
+            d if d >= '0' && d <= '9' => d - '0'
+            d if d >= 'a' && d <= 'f' => d - 'a' + 10
+            d if d >= 'A' && d <= 'F' => d - 'A' + 10
+            _ => return .None
+        }).to_u64()
+    }
+    .Some(value)
+}
+
+/// The save that an entry of the console's storage belongs to.
+fn save_of(path: str) -> Option<SaveId> {
+    if path == MIIS { return .Some(.Miis) }
+    let parts = std.text.split(path, "/")
+    if parts.len() < 5 || !parts[0].is_empty() || parts[1] != "title" || parts[4] != "data" { return .None }
+    .Some(.Wii(title_word(parts[2])? << 32 | title_word(parts[3])?))
+}
+
+/// Whether an entry belongs to an installed title, to the console or to a save (spec 03h section 1). A change that was
+/// interrupted may have any of them.
+fn is_system_path(path: str) -> bool {
+    if save_of(path).is_some() || path.starts_with("/title/") && path.contains("/content/") { return true }
+    ["/ticket/", "/meta/", "/shared1/", "/shared2/menu/"].any({ start => path.starts_with(start) }) || path == "/sys/uid.sys" || path == "/shared2/sys/SYSCONF"
+}
+
+fn changed_path(change: wii.storage.Change) -> str {
+    match change {
+        .File { path, .. } => path.clone()
+        .SparseFile { path, .. } => path.clone()
+        .Directory { path, .. } => path.clone()
+        .Removed { path } => path.clone()
+        .Keep { path } => path.clone()
+    }
+}
+
+/// Where the saves are.
+pub struct SavePlace {
+    /// The storage folder.
+    pub root: str
+    /// The default memory card, which is a file beside the player's own storage and one in any other.
+    pub card: str
+}
+
+/// The storage folder that was asked for, or the player's own.
+pub fn SavePlace.of(storage: Option<str>) -> SavePlace needs { std.sys.Env } fails { NoFolder } {
+    let own = wii_storage()?
+    let root = storage.clone() ?? own.clone()
+    SavePlace { card: std.path.join(if root == own { alchemii_folder()? } else { root.clone() }, "card-a.raw"), root }
+}
+
+/// Reads a regular file of at most `limit` bytes.
+fn read_bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let about = std.sys.Fs.stat(path)?
+    if about.kind != .File || about.len > limit { fail SaveDataFailed { reason: "File is too large or is not a regular file." } }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > limit { fail SaveDataFailed { reason: "File is too large." } }
+    bytes
+}
+
+/// The same, and None if there is no such file.
+fn read_present(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    if std.sys.Fs.exists(path)? { .Some(read_bounded(path, limit)?) } else { .None }
+}
+
+fn check_pending(root: str) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    if std.sys.Fs.exists(committed_folder(root))? { fail SaveDataFailed { reason: "Save data is waiting for an interrupted change to finish." } }
+}
+
+/// The logical size of an entry's file. None for a directory, which is no save by itself, and for a
+/// damaged one.
+priv fn record_size(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < RECORD_HEADER { return .None }
+    match bytes[8] {
+        1 => .Some(bytes.len() - RECORD_HEADER)
+        2 => {
+            if bytes.len() < 27 { return .None }
+            let size = std.bytes.load_u64_be(bytes, 19)
+            if bytes.len() - 27 <= size && size <= 0xffff_ffff { .Some(size) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whole seconds since 1970.
+fn seconds_of(time: std.time.Timestamp) -> Option<u64> { if time.ns < 0 { .None } else { .Some((time.ns / 1_000_000_000).to_u64()) } }
+
+priv fn later(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.max(x, y)) } else { either(a, b) } }
+
+/// The place of an entry in the list: titles by number, then the Miis.
+priv fn SaveId.rank(x: SaveId) -> (u8, u64) {
+    match x {
+        .Wii(title) => (0, title)
+        .Miis => (1, 0)
+        .GameCube { .. } => (2, 0)
+    }
+}
+
+priv fn list_folder(root: str, mut out: SaveList) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { return }
+    for file in std.sys.Fs.list(root)? {
+        let .Some(path) = record_path(file.name) else { continue }
+        let .Some(id) = save_of(path) else { continue }
+        if file.kind != .File { continue }
+        let place = std.path.join(root, file.name)
+        let bytes = std.sys.Fs.read(place)?
+        let .Some(size) = record_size(bytes) else { continue }
+        let at: Option<u64> = .None
+        for i in 0..out.entries.len() { if out.entries[i].id == id { at = .Some(i) } }
+        if at is .None { out.entries.push(SaveEntry { id }) }
+        let i = at ?? out.entries.len() - 1
+        if path.ends_with("/data/banner.bin") && wii_banner(bytes) is .Some(banner) {
+            out.entries[i].name = banner.0.clone()
+            out.entries[i].picture = clone_picture(banner.1)
+        }
+        out.entries[i].size = out.entries[i].size.saturating_add(size)
+        out.entries[i].changed = later(out.entries[i].changed, seconds_of(std.sys.Fs.stat(place)?.modified))
+    }
+    out.entries.sort_by_key { entry => entry.id.rank() }
+}
+
+priv fn clone_picture(picture: Option<SavePicture>) -> Option<SavePicture> {
+    if picture is .Some(own) { .Some(SavePicture { width: own.width, height: own.height, rgba: own.rgba.clone() }) } else { .None }
+}
+
+priv fn list_card(path: str, mut out: SaveList) needs { std.sys.Fs } {
+    let read: Result<Option<Vec<u8>>, str> = try { .Ok(read_present(path, CARD_LIMIT)?) } catch {
+        std.sys.IoError { .. } => .Err("The memory card could not be read.")
+        SaveDataFailed { .. } => .Err("The memory card could not be read.")
+    }
+    match read {
+        .Err(notice) => out.card_notice = .Some(notice.clone())
+        .Ok(.None) => {}
+        .Ok(.Some(image)) => {
+            out.free_blocks = card.free_blocks(image)
+            let .Some(entries) = card.directory(image) else {
+                out.card_notice = .Some("The memory card directory could not be read.")
+                return
+            }
+            let changed: Option<u64> = try { seconds_of(std.sys.Fs.stat(path)?.modified) } catch { std.sys.IoError { .. } => .None }
+            for entry in entries {
+                out.entries.push(SaveEntry { id: card_save(entry), size: entry.size(), changed, name: card_name(entry), picture: card_picture(entry) })
+            }
+        }
+    }
+}
+
+priv fn list_held(place: SavePlace, mut out: SaveList) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    check_pending(place.root)?
+    list_folder(place.root, mut out)?
+    list_card(place.card, mut out)
+}
+
+/// Every save there is. Fails with `IN_USE` while a game runs.
+fn list_saves(place: SavePlace) -> SaveList needs { std.sys.Fs } fails { SaveDataFailed } {
+    let out = SaveList {}
+    try {
+        let lock = std.path.join(place.root, LOCK_FILE)
+        if std.sys.Fs.exists(lock)? {
+            std.sys.Fs.with_lock(lock, .SharedNonBlocking) { list_held(place, mut out)? }?
+        } else {
+            list_held(place, mut out)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed { reason: if kind == .WouldBlock { IN_USE.clone() } else { os_text(kind) } }
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+    out
+}
+
+fn card_save(entry: card.DirectoryEntry) -> SaveId {
+    let code: [u8; 6] = [0; 6]
+    let file_name: [u8; 32] = [0; 32]
+    for i in 0..6u64 { code[i] = entry.code()[i] }
+    for i in 0..32u64 { file_name[i] = entry.file_name()[i] }
+    .GameCube { code, file_name }
+}
+
+/// A name without white space around it, unless it is empty or has control characters.
+priv fn clean_name(text: str) -> Option<str> {
+    let name = gui.text.trim(text)
+    if name.is_empty() { return .None }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        // The controls from U+0080 to U+009F are 0xC2 and one more byte.
+        if bytes[i] < 0x20 || bytes[i] == 0x7f || bytes[i] == 0xc2 && bytes[i + 1] < 0xa0 { return .None }
+    }
+    .Some(name.to_owned())
+}
+
+/// The title and the first icon of a Wii save, from the file of its `banner.bin`.
+priv fn wii_banner(record: [u8]) -> Option<(Option<str>, Option<SavePicture>)> {
+    let first_icon = RECORD_HEADER + 0x60a0
+    let icon_bytes = 48 * 48 * 2
+    if record.len() < RECORD_HEADER + 0xa0 || !is_wii_banner(record[RECORD_HEADER..]) { return .None }
+    let icon: Option<SavePicture> = .None
+    if record.len() >= first_icon + icon_bytes { icon = picture_of(.Rgb5a3, 48, 48, record[first_icon..first_icon + icon_bytes], .None) }
+    .Some((wii_name(record[RECORD_HEADER..]), icon))
+}
+
+priv fn is_wii_banner(banner: [u8]) -> bool { banner.len() >= 0x60 && banner[..4] == ['W', 'I', 'B', 'N'] }
+
+/// The title in a `banner.bin`.
+fn wii_name(banner: [u8]) -> Option<str> {
+    if !is_wii_banner(banner) { return .None }
+    let units: Vec<u16> = []
+    for i in 0..32u64 {
+        let unit = std.bytes.load_u16_be(banner, 0x20 + 2 * i)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    try { clean_name(std.utf16.utf16_to_utf8_strict(units)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn picture_of(format: texture.Format, width: u32, height: u32, data: [u8], palette: Option<texture.Palette>) -> Option<SavePicture> {
+    try { .Some(SavePicture { width, height, rgba: texture.decode(format, width, height, data, palette)? }) } catch {
+        texture.Error.ZeroSize | texture.Error.TooLarge | texture.Error.ShortInput | texture.Error.MissingPalette => .None
+    }
+}
+
+priv fn card_name(entry: card.DirectoryEntry) -> Option<str> {
+    let bytes = entry.read(std.bytes.load_u32_be(entry.header, 0x3c).to_u64(), 32)?
+    let text: Vec<u8> = []
+    for byte in bytes {
+        if byte == 0 { break }
+        if byte >= 0x80 { return .None }
+        text.push(byte)
+    }
+    try { clean_name(std.text.from_utf8(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The banner of a GameCube save, or its icon when that has colours of its own.
+priv fn card_picture(entry: card.DirectoryEntry) -> Option<SavePicture> {
+    let banner_bytes = 96 * 32 * 2
+    let header = entry.header
+    if header[7] & 3 != 2 { return .None }
+    let banner = std.bytes.load_u32_be(header, 0x2c).to_u64()
+    if header[0x30] == 0 && header[0x31] == 1 {
+        let data = entry.read(banner + banner_bytes, 32 * 32 + 256 * 2)?
+        picture_of(.C8, 32, 32, data[..1024], .Some(texture.Palette { format: .Rgb5a3, bytes: data[1024..] }))
+    } else {
+        picture_of(.Rgb5a3, 96, 32, entry.read(banner, banner_bytes)?, .None)
+    }
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    parts[parts.len() - 1].clone()
+}
+
+/// A backup must not be where a restore could replace it.
+priv fn check_destination(place: SavePlace, file: str) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let parent = std.sys.Fs.resolve(folder_above(file))?
+    let own = std.sys.Fs.resolve(place.root)?
+    let name = last_part(file)
+    if name.is_empty() { fail SaveDataFailed { reason: "Choose a backup file." } }
+    if parent == own || parent.starts_with("$own/") || std.path.join(parent, name) == place.card { fail SaveDataFailed { reason: "Choose a backup file outside the storage folder." } }
+}
+
+/// Writes a backup: the header, a line of JSON, the card's bytes, and SHA-256 of it all.
+fn write_backup(file: str, header: str, json: [u8], data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    if header.len() + json.len() + data.len() + 33 > BACKUP_LIMIT { fail SaveDataFailed { reason: "Backup exceeds 512 MiB." } }
+    let bytes: Vec<u8> = std.bytes.of_str(header)
+    bytes.push_bytes(json)
+    bytes.push('\n')
+    bytes.push_bytes(data)
+    let digest = std.crypto.sha256(bytes)
+    bytes.push_bytes(digest)
+    write_whole(file, bytes)?
+}
+
+/// The bytes before the hash, if they are whole.
+fn verified_body(bytes: [u8]) -> [u8] from { bytes } fails { SaveDataFailed } {
+    if bytes.len() < 32 { fail damaged_backup() }
+    let body = bytes[..bytes.len() - 32]
+    if std.crypto.sha256(body)[..] != bytes[bytes.len() - 32..] { fail damaged_backup() }
+    body
+}
+
+fn after_header(body: [u8], header: str) -> Option<[u8]> from { body } {
+    let own = std.bytes.of_str(header)
+    if body.len() >= own.len() && body[..own.len()] == own { .Some(body[own.len()..]) } else { .None }
+}
+
+/// The JSON and the data after its line.
+fn backup_parts(body: [u8]) -> ([u8], [u8]) from { body } fails { SaveDataFailed } {
+    for i in 0..body.len() { if body[i] == '\n' { return (body[..i], body[i + 1..]) } }
+    fail damaged_backup()
+}
+
+/// The saves among the console's storage, and only those of `one` if it is given.
+priv fn saves_among(records: Vec<wii.storage.Change>, one: Option<SaveId>) -> Vec<wii.storage.Change> {
+    let out: Vec<wii.storage.Change> = []
+    for record in records {
+        let id = save_of(changed_path(record))
+        if id.is_some() && (one is .None || id == one) { out.push(record.clone()) }
+    }
+    out
+}
+
+fn load_records(root: str) -> (StorageArea, Vec<wii.storage.Change>) needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    try { StorageArea.load(root)? } catch { SaveFailed { reason } => fail SaveDataFailed { reason } }
+}
+
+/// Keeps games and other programs away from the storage. With `finish`, a change that was interrupted is
+/// finished first.
+fn hold_saves(place: SavePlace, finish: bool) -> StorageLock needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    try { if finish { lock_storage(place)? } else { lock_area(place.root)? } } catch { SaveFailed { reason } => fail SaveDataFailed { reason } }
+}
+
+/// Writes one save to a backup file.
+fn export_save(place: SavePlace, id: SaveId, file: str) needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    let lock = hold_saves(place, false)?
+    defer lock.unlock()
+    try { export_held(place, id, file)? } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}
+
+priv fn export_held(place: SavePlace, id: SaveId, file: str) needs { std.sys.Fs, Saves } fails { std.sys.IoError, SaveDataFailed } {
+    check_pending(place.root)?
+    check_destination(place, file)?
+    let copy = SaveCopy { id }
+    if id is .GameCube { .. } {
+        copy = SaveCopy.from_card(read_bounded(place.card, CARD_LIMIT)?, id)?
+    } else {
+        let (_, records) = load_records(place.root)?
+        copy.saves = saves_among(records, .Some(id))
+    }
+    if copy.is_empty() { fail SaveDataFailed { reason: "That save is no longer present." } }
+    write_backup(file, SINGLE_BACKUP, copy.info(), copy.data)?
+}
+
+/// The whole library: the menu's configuration, the player's settings and every save of the storage
+/// folder.
+struct Library { config: gui.json.Value, settings: gui.json.Value, saves: Vec<wii.storage.Change> }
+
+priv fn Library.encode(l: Library) -> Vec<u8> {
+    let w = saved.Writer.new()
+    w.open()
+    w.key("config")
+    w.digits(l.config.encode())
+    w.key("settings")
+    w.digits(l.settings.encode())
+    w.key("saves")
+    w.list(l.saves) { mut w, record => record.write_to(mut w) }
+    w.close()
+    saved.Writer.into_vec(move w)
+}
+
+priv fn Library.read(json: [u8]) -> Library fails { SaveDataFailed } {
+    let saves = try { saved.list(saved.field(saved.parse(json)?.root(), "saves")?) { v => wii.storage.Change.read_from(v)? }? } catch { saved.Bad { .. } => fail damaged_backup() }
+    let .Some(all) = gui.json.Value.parse(json) else { fail damaged_backup() }
+    let (config, settings) = (all.get("config"), all.get("settings"))
+    if config is .Some(a) && settings is .Some(b) && a.is_object() && b.is_object() { return Library { config: a.to_owned(), settings: b.to_owned(), saves } }
+    fail damaged_backup()
+}
+
+/// Writes everything to a backup file.
+fn export_library(place: SavePlace, config: gui.json.Value, settings: gui.json.Value, file: str) needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    let lock = hold_saves(place, false)?
+    defer lock.unlock()
+    try { export_all(place, config, settings, file)? } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}
+
+priv fn export_all(place: SavePlace, config: gui.json.Value, settings: gui.json.Value, file: str) needs { std.sys.Fs, Saves } fails { std.sys.IoError, SaveDataFailed } {
+    check_pending(place.root)?
+    check_destination(place, file)?
+    let (_, records) = load_records(place.root)?
+    let image: Vec<u8> = read_present(place.card, CARD_LIMIT)? ?? []
+    if !image.is_empty() && card.free_blocks(image).is_none() { fail SaveDataFailed { reason: "The memory card could not be read." } }
+    let all = Library { config: config.clone(), settings: settings.clone(), saves: saves_among(records, .None) }
+    write_backup(file, WHOLE_BACKUP, all.encode(), image)?
+}
+
+/// Where the configuration of the menu and the player's settings are kept.
+pub service LibrarySettings {
+    /// Both as they are now.
+    fn library_settings() -> (gui.json.Value, gui.json.Value) fails { SaveDataFailed }
+    fn keep_library_settings(config: gui.json.Value, settings: gui.json.Value) fails { SaveDataFailed }
+}
+
+/// Takes a backup of the whole library, over the present `config` and `settings`. What it replaces stays
+/// as a recovery copy, and taking such a copy brings back exactly what was there.
+fn import_library(place: SavePlace, file: str, config: gui.json.Value, settings: gui.json.Value) needs { LibrarySettings, std.sys.Fs, Saves } fails { SaveDataFailed } {
+    let lock = hold_saves(place, true)?
+    defer lock.unlock()
+    try { import_all(place, file, Library { config: config.clone(), settings: settings.clone(), saves: [] })? } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}
+
+priv fn import_all(place: SavePlace, file: str, move now: Library) needs { LibrarySettings, std.sys.Fs, Saves } fails { std.sys.IoError, SaveDataFailed } {
+    let bytes = read_bounded(file, BACKUP_LIMIT)?
+    let body = verified_body(bytes)?
+    let recovery = after_header(body, RECOVERY_BACKUP)
+    let exact = recovery.is_some() || file == std.path.join(place.root, LEGACY_COPY)
+    let .Some(archive) = either_part(recovery, either_part(after_header(body, WHOLE_BACKUP), after_header(body, LEGACY_BACKUP))) else { fail damaged_backup() }
+    let (json, image) = backup_parts(archive)?
+    let incoming = Library.read(json)?
+    if !image.is_empty() && card.free_blocks(image).is_none() { fail SaveDataFailed { reason: "The backup contains a damaged memory card." } }
+    let (area, existing) = load_records(place.root)?
+    let check = wii.storage.Storage.new()
+    for record in existing { if is_console_file(record) && (!exact || save_of(changed_path(record)).is_none()) { take_record(mut check, record)? } }
+    let changes = SaveChanges { write: stage_records(area, mut check, incoming.saves, .None)? }
+    if exact {
+        for record in existing {
+            let path = changed_path(record)
+            if save_of(path).is_some() && !changes.writes(path) { changes.remove.push(path) }
+        }
+    }
+    changes.card = if !image.is_empty() { .Replace(image.to_vec()) } else if exact { .Remove } else { .Keep }
+    let copy = next_copy(place.root, .None)?
+    let before = move now
+    before.saves = saves_among(existing, .None)
+    let current: Vec<u8> = read_present(place.card, CARD_LIMIT)? ?? []
+    stage_changes(place.root, changes)?
+    let failed: Option<(str, bool)> = try {
+        write_backup(copy, RECOVERY_BACKUP, before.encode(), current)?
+        sync_copy(copy)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some((os_text(kind), false))
+        SaveDataFailed { reason } => .Some((reason, false))
+    }
+    if failed is .None {
+        failed = try {
+            LibrarySettings.keep_library_settings(incoming.config, incoming.settings)?
+            commit_changes(place.root)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some((os_text(kind), true))
+            SaveDataFailed { reason } => .Some((reason, true))
+        }
+    }
+    if failed is .Some(why) {
+        discard_stage(place.root)
+        // The preferences may have changed already.
+        if why.1 {
+            try { LibrarySettings.keep_library_settings(before.config, before.settings)? } catch {
+                SaveDataFailed { reason } => fail SaveDataFailed { reason: "${why.0}. Could not restore the previous settings: $reason" }
+            }
+            remove_copy(copy)
+        }
+        fail SaveDataFailed { reason: why.0.clone() }
+    }
+    finish_changes(place)?
+    trim_copies(place.root, .None)
+}
+
+priv fn either_part(a: Option<[u8]>, b: Option<[u8]>) -> Option<[u8]> from { a, b } { if a.is_some() { a } else { b } }
+
+/// Whether the console has this file. The storage also holds what Alchemii remembers beside them, under names that are
+/// no paths, such as where a game has its key for extensions.
+fn is_console_file(record: wii.storage.Change) -> bool { changed_path(record).starts_with("/") }
+
+fn take_record(mut check: wii.storage.Storage, record: wii.storage.Change) fails { SaveDataFailed } {
+    try { check.import(record.clone())? } catch { e => fail SaveDataFailed { reason: e.message() } }
+}
+
+/// The files of `records`, tried on `check` first. Each must belong to a save, or to `one`.
+fn stage_records(area: StorageArea, mut check: wii.storage.Storage, records: Vec<wii.storage.Change>, one: Option<SaveId>) -> Vec<StagedRecord> fails { SaveDataFailed } {
+    let next = area.next_order()
+    let out: Vec<StagedRecord> = []
+    for record in records {
+        let path = changed_path(record)
+        let .Some(id) = save_of(path) else { fail damaged_backup() }
+        if one is .Some(target) && target != id || out.any({ staged => staged.path == path }) || id == .Miis && record is .Directory { .. } { fail damaged_backup() }
+        if record is .Removed { .. } | .Keep { .. } { fail damaged_backup() }
+        take_record(mut check, record)?
+        let order = area.record_order(path) ?? next
+        if area.record_order(path).is_none() { next += 1 }
+        let bytes = match record {
+            .Directory { attributes, .. } => record_bytes(order, attributes, .None, .None)
+            .File { attributes, contents, .. } => record_bytes(order, attributes, .Some(contents.clone()), .None)
+            .SparseFile { attributes, prefix, length, .. } => record_bytes(order, attributes, .Some(prefix.clone()), .Some(length))
+            _ => fail damaged_backup()
+        }
+        out.push(StagedRecord { path, bytes })
+    }
+    out.sort_by_key { staged => staged.path.clone() }
+    out
+}

@@ -1,0 +1,409 @@
+/// Quantized pairs of integers in direct functions, converted in place (`recompiler/quantized.blood` for the web).
+///
+/// Only the machine knows what a quantizer names, so the ways for floats come first, in line. What they refuse goes to
+/// the functions here, which all shards share. A floating-point run has a second way with them: its arithmetic
+/// stays the same, and each load of the run asks `play_compact_pair_image` for the pair.
+namespace wasm_emit
+
+/// `play_compact_pair_image(machine, address, form)`: a pair as singles, twice over. A NaN stands for a load that has to
+/// go another way, which every run refuses anyway.
+const PAIR_IMAGE: [ValType; 3] = [.I32; 3]
+/// In `form`, above the number of the quantizer: a load of one lane, and an `lfs`, which asks no quantizer.
+const FORM_SINGLE: i32 = 8
+const FORM_PLAIN: i32 = 16
+
+const LOCKED_BASE: i32 = -0x2000_0000
+const LOCKED_BYTES: i32 = 0x4000
+const ONE_BITS: i32 = 0x3f80_0000
+
+/// Whether an operation of a run asks a quantizer.
+fn asks_quantizer(ops: [recompiler.Instruction]) -> bool {
+    for ins in ops {
+        if ins.op is .Memory(op) && op.kind is .Quantized { .. } { return true }
+    }
+    false
+}
+
+/// Pushes the place in host memory of `width` bytes at `tmp_i32_a` in the locked cache; leaves for `other` if they
+/// are not all in it, or code may not use it now.
+priv fn Lowerer.push_locked(mut l: Lowerer, width: u8, other: u32) {
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(LOCKED_BASE)
+    l.f.i32_sub()
+    l.f.local_tee(l.loc.tmp_i32_b)
+    l.f.i32_const(LOCKED_BYTES - width.to_i32())
+    l.f.i32_gt_u()
+    l.f.br_if_to(other)
+    l.mload_ptr(l.env.play_lay.locked_stores)
+    l.f.local_tee(l.loc.tmp_i32_c)
+    l.f.i32_eqz()
+    l.f.br_if_to(other)
+    l.f.args([l.loc.tmp_i32_c, l.loc.tmp_i32_b])
+    l.f.i32_add()
+}
+
+/// Loads `width` bytes, 4 or 8, into `tmp_i64_a` and goes to `loaded`, or to `other`.
+priv fn Lowerer.load_near(mut l: Lowerer, width: u8, loaded: u32, other: u32) {
+    l.ram_load(width, loaded)
+    l.push_locked(width, other)
+    if width == 4 {
+        l.f.i32_load(0, 0)
+        l.f.invoke(l.env.helpers.bswap32)
+        l.f.i64_extend_i32_u()
+    } else {
+        l.f.i64_load(0, 0)
+        l.f.invoke(l.env.helpers.bswap64)
+    }
+    l.f.local_set(l.loc.tmp_i64_a)
+    l.f.br_to(loaded)
+}
+
+/// Leaves for `refused` if a screen copy is on its way to one of the four bytes at `tmp_i32_a`.
+priv fn Lowerer.refuse_copied(mut l: Lowerer, refused: u32) {
+    let banks: [(u32, u32, bool)] = if l.env.wii { [(0x8000_0000, 0x0180_0000, false), (0x9000_0000, l.env.lay.mem2_fast_len, true)] } else { [(0x8000_0000, 0x0180_0000, false)] }
+    for (base, size, mem2) in banks {
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_const(FOLD)
+        l.f.i32_and()
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c)
+        l.f.i32_const((size - 4).to_i32())
+        l.f.i32_le_u()
+        let _ = l.f.if_(.Empty)
+        l.push_pending_copy(l.loc.tmp_i32_c, mem2)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_const(3)
+        l.f.i32_add()
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.push_pending_copy(l.loc.tmp_i32_c, mem2)
+        l.f.i32_or()
+        l.f.br_if_to(refused)
+        l.f.end()
+    }
+}
+
+/// Pushes the six bits of `control` from bit 8 as a number with its sign.
+priv fn Lowerer.push_scale(mut l: Lowerer, control: u32) {
+    l.f.local_get(control)
+    l.f.i32_const(18)
+    l.f.i32_shl()
+    l.f.i32_const(26)
+    l.f.i32_shr_s()
+}
+
+/// A load of a run whose second way this is. A pair that is not there goes to `fallback`, with nothing done yet.
+fn Lowerer.load_image(mut l: Lowerer, op: ppc.Transfer, dst: u32, fallback: u32) {
+    let form = match op.kind {
+        .Quantized { gqr, single } => gqr.to_i32() | (if single { FORM_SINGLE } else { 0 })
+        _ => FORM_PLAIN
+    }
+    l.f.local_get(P_M)
+    l.push_address(op.address)
+    l.f.i32_const(form)
+    l.f.invoke(l.env.fns.pair_image)
+    l.f.local_tee(dst)
+    l.f.local_get(dst)
+    l.f.f32x4_ne()
+    l.f.v128_any_true()
+    l.f.br_if_to(fallback)
+}
+
+fn pair_image_body(move env: Env) -> (FuncBody, Env) {
+    let l = Lowerer.new(3, move env, true, false, recompiler.RegionLocals.default(), [])
+    let form: u32 = 2
+    l.loc.tmp_i32_a = 1
+    let control = l.f.alloc_local(.I32)
+    let word = l.f.alloc_local(.I32)
+    let lanes = l.f.alloc_local(.V128)
+    let refused = l.f.block(.Empty)
+    // Without the quantizer's half for loads, `lfs` has the format of floats.
+    l.f.local_get(form)
+    l.f.i32_const(FORM_PLAIN)
+    l.f.i32_and()
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.f.args([P_M, form])
+    l.f.i32_const(7)
+    l.f.i32_and()
+    l.f.i32_const(2)
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.i32_load(2, l.env.lay.spr + 4 * 912)
+    l.f.i32_const(16)
+    l.f.i32_shr_u()
+    l.f.local_set(control)
+    l.f.end()
+    l.mload_i8(l.env.lay.fast_mem_mask)
+    l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+    l.f.i32_and()
+    l.f.local_tee(l.loc.mem_mask)
+    l.f.i32_const(l.env.lay.checked_read1.to_i32())
+    l.f.i32_and()
+    l.f.i32_eqz()
+    l.f.br_if_to(refused)
+
+    let floats = l.f.block(.Empty)
+    l.f.local_get(control)
+    l.f.i32_const(4)
+    l.f.i32_and()
+    l.f.i32_eqz()
+    l.f.br_if_to(floats)
+    // Unlike floats, integers wait for screen copies: `READ1` is off while one is on its way anywhere.
+    l.f.local_get(l.loc.mem_mask)
+    l.f.i32_const(1)
+    l.f.i32_and()
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.refuse_copied(refused)
+    l.f.end()
+    let loaded = l.f.block(.Empty)
+    // Less than four bytes are read as four too: what ends closer to an edge than that goes the other way.
+    l.load_near(4, loaded, refused)
+    l.f.end()
+    // Each lane at the top of a word, then down with its sign or without.
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i32_wrap_i64()
+    l.f.local_tee(word)
+    l.f.i32x4_splat()
+    l.f.local_get(word)
+    l.f.i32_const(8)
+    l.f.local_get(control)
+    l.f.i32_const(1)
+    l.f.i32_and()
+    l.f.i32_shl()
+    l.f.local_tee(word)
+    l.f.i32_shl()
+    l.f.i32x4_replace_lane(1)
+    l.f.local_set(lanes)
+    l.f.i32_const(32)
+    l.f.local_get(word)
+    l.f.i32_sub()
+    l.f.local_set(word)
+    l.f.local_get(control)
+    l.f.i32_const(2)
+    l.f.i32_and()
+    let _ = l.f.if_(.V128)
+    l.f.args([lanes, word])
+    l.f.i32x4_shr_s()
+    l.f.else_()
+    l.f.args([lanes, word])
+    l.f.i32x4_shr_u()
+    l.f.end()
+    l.f.f32x4_convert_i32x4_s()
+    l.f.i32_const(ONE_BITS)
+    l.push_scale(control)
+    l.f.i32_const(23)
+    l.f.i32_shl()
+    l.f.i32_sub()
+    l.f.i32x4_splat()
+    l.f.f32x4_mul()
+    l.f.local_set(lanes)
+    l.f.local_get(form)
+    l.f.i32_const(FORM_SINGLE)
+    l.f.i32_and()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(lanes)
+    l.f.i32_const(ONE_BITS)
+    l.f.i32x4_replace_lane(1)
+    l.f.local_set(lanes)
+    l.f.end()
+    l.f.args([lanes, lanes])
+    l.f.i8x16_shuffle(REPEAT_TWO)
+    l.f.return_()
+    l.f.end() // floats
+
+    l.f.local_get(control)
+    l.f.i32_const(7)
+    l.f.i32_and()
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(3)
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.br_if_to(refused)
+    l.f.local_get(form)
+    l.f.i32_const(FORM_SINGLE | FORM_PLAIN)
+    l.f.i32_and()
+    let _ = l.f.if_(.Empty)
+    loaded = l.f.block(.Empty)
+    l.load_near(4, loaded, refused)
+    l.f.end()
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i32_wrap_i64()
+    l.f.i32x4_splat()
+    l.f.local_tee(lanes)
+    l.f.i32_const(ONE_BITS)
+    l.f.i32x4_replace_lane(1)
+    l.f.i32_const(ONE_BITS)
+    l.f.i32x4_replace_lane(3)
+    l.f.local_get(lanes)
+    l.f.local_get(form)
+    l.f.i32_const(FORM_SINGLE)
+    l.f.i32_and()
+    l.f.select()
+    l.f.return_()
+    l.f.end()
+    loaded = l.f.block(.Empty)
+    l.load_near(8, loaded, refused)
+    l.f.end()
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i64_const(32)
+    l.f.i64_rotl()
+    l.f.i64x2_splat()
+    l.f.return_()
+    l.f.end() // refused
+    l.f.cold()
+    l.f.i32_const(-1)
+    l.f.i32x4_splat()
+    (move l.f, move l.env)
+}
+
+/// In `play_compact_psq_load`, for what is not a float in RAM: returns if `play_compact_pair_image` has the pair.
+fn Lowerer.image_to_register(mut l: Lowerer) {
+    let lanes = l.f.alloc_local(.V128)
+    let _ = l.f.block(.Empty)
+    l.f.args([P_M, PAIR_EA, PAIR_GQR, PAIR_SINGLE])
+    l.f.i32_const(3)
+    l.f.i32_shl()
+    l.f.i32_or()
+    l.f.invoke(l.env.fns.pair_image)
+    l.f.local_tee(lanes)
+    l.f.local_get(lanes)
+    l.f.f32x4_ne()
+    l.f.v128_any_true()
+    l.f.br_if(0)
+    l.push_pair_register()
+    l.f.local_get(lanes)
+    l.f.f64x2_promote_low_f32x4()
+    l.f.v128_store(3, l.env.lay.fpr)
+    l.ret_const(1)
+    l.f.end()
+}
+
+/// In `play_compact_psq_store`, for what is not a float in RAM: returns if the quantizer names integers and code may
+/// store there. The integers are those of `quantized_integer` in the native code.
+fn Lowerer.store_integers(mut l: Lowerer) {
+    let control = l.f.alloc_local(.I32)
+    let bits = l.f.alloc_local(.I32)
+    let high = l.f.alloc_local(.I32)
+    let lanes = l.f.alloc_local(.V128)
+    let other = l.f.block(.Empty)
+    l.f.args([P_M, PAIR_GQR])
+    l.f.i32_const(2)
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.i32_load(2, l.env.lay.spr + 4 * 912)
+    l.f.local_tee(control)
+    l.f.i32_const(4)
+    l.f.i32_and()
+    l.f.i32_eqz()
+    l.f.br_if_to(other)
+    l.mload_i8(l.env.lay.fast_mem_mask)
+    l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+    l.f.i32_and()
+    l.f.local_set(l.loc.mem_mask)
+
+    // A NaN goes to the limit on its sign's side, as an infinity does.
+    l.push_pair_register()
+    l.f.v128_load(3, l.env.lay.fpr)
+    l.f.local_tee(lanes)
+    l.f.i64_const(0x8000_0000_0000_0000u64.to_i64())
+    l.f.i64x2_splat()
+    l.f.v128_and()
+    l.f.i64_const(0x7ff0_0000_0000_0000)
+    l.f.i64x2_splat()
+    l.f.v128_or()
+    l.f.args([lanes, lanes, lanes])
+    l.f.f64x2_ne()
+    l.f.v128_bitselect()
+    l.push_scale(control)
+    l.f.i32_const(1023)
+    l.f.i32_add()
+    l.f.i64_extend_i32_u()
+    l.f.i64_const(52)
+    l.f.i64_shl()
+    l.f.i64x2_splat()
+    l.f.f64x2_mul()
+    l.f.i32x4_trunc_sat_f64x2_s_zero()
+
+    // 8 or 16 bits, one less of them for the value if it has a sign.
+    l.f.i32_const(8)
+    l.f.local_get(control)
+    l.f.i32_const(1)
+    l.f.i32_and()
+    l.f.i32_shl()
+    l.f.local_set(bits)
+    l.f.local_get(control)
+    l.f.i32_const(1)
+    l.f.i32_shr_u()
+    l.f.i32_const(1)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b)
+    l.f.i32_const(1)
+    l.f.args([bits, l.loc.tmp_i32_b])
+    l.f.i32_sub()
+    l.f.i32_shl()
+    l.f.i32_const(1)
+    l.f.i32_sub()
+    l.f.local_tee(high)
+    l.f.i32x4_splat()
+    l.f.i32x4_min_s()
+    // The lowest is 0, or all bits but those of the highest.
+    l.f.i32_const(-1)
+    l.f.local_get(high)
+    l.f.i32_sub()
+    l.f.i32_const(0)
+    l.f.local_get(l.loc.tmp_i32_b)
+    l.f.select()
+    l.f.i32x4_splat()
+    l.f.i32x4_max_s()
+    l.f.i32_const(1)
+    l.f.local_get(bits)
+    l.f.i32_shl()
+    l.f.i32_const(1)
+    l.f.i32_sub()
+    l.f.i32x4_splat()
+    l.f.v128_and()
+    l.f.local_set(lanes)
+    l.f.local_get(lanes)
+    l.f.i32x4_extract_lane(0)
+    l.f.local_set(high)
+    l.f.local_get(PAIR_SINGLE)
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.f.args([high, bits])
+    l.f.i32_shl()
+    l.f.local_get(lanes)
+    l.f.i32x4_extract_lane(1)
+    l.f.i32_or()
+    l.f.local_set(high)
+    l.f.args([bits, bits])
+    l.f.i32_add()
+    l.f.local_set(bits)
+    l.f.end()
+    l.f.local_get(high)
+    l.f.i64_extend_i32_u()
+    l.f.local_set(l.loc.tmp_i64_a)
+
+    let stored = l.f.block(.Empty)
+    for width in [4u8, 2, 1] {
+        let next = l.f.block(.Empty)
+        if width != 1 {
+            l.f.local_get(bits)
+            l.f.i32_const(8 * width.to_i32())
+            l.f.i32_ne()
+            l.f.br_if_to(next)
+        }
+        let elsewhere = l.f.block(.Empty)
+        l.push_locked(width, elsewhere)
+        l.write_be(width)
+        l.f.br_to(stored)
+        l.f.end()
+        l.ram_store(width, stored)
+        l.f.br_to(other)
+        l.f.end()
+    }
+    l.f.end() // stored
+    l.ret_const(0)
+    l.f.end() // other
+}

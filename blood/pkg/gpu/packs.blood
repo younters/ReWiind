@@ -1,0 +1,324 @@
+/// Local texture packs, whose entries are named by a digest of the original texture's bytes, and
+/// dumps of the textures a game uses. They need the file system, so they stay outside the
+/// renderer: a host with a pack passes its commands through `Packs.push`.
+namespace gpu
+
+const CACHE_ENTRIES: u64 = 256
+const CACHE_BYTES: u64 = 64 << 20
+
+/// Directories resolved in the shell's storage directory.
+pub struct AssetPaths { pub pack: Option<str> = .None, pub dumps: Option<str> = .None }
+
+@derive(Copy, Eq)
+priv struct TextureKey { words: [u64; 4] }
+
+impl std.Hash for TextureKey {
+    fn hash(k: TextureKey) -> u64 { k.words[0] }
+}
+
+priv fn TextureKey.new(digest: [u8; 32]) -> TextureKey {
+    let words: [u64; 4] = [0; 4]
+    for i in 0..4u64 { words[i] = std.bytes.load_u64_le(digest, i * 8) }
+    TextureKey { words }
+}
+
+/// The folder of the key's entry.
+priv fn TextureKey.folder(k: TextureKey, root: str) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    for word in k.words { bytes.push_u64_le(word) }
+    std.path.join(root, std.text.to_hex(bytes))
+}
+
+/// An image and how many of its levels its key covers.
+@derive(Copy, Eq)
+priv struct Snapshot { image: u64, count: u64 }
+
+impl std.Hash for Snapshot {
+    fn hash(s: Snapshot) -> u64 { std.hash.mix64(s.image ^ (s.count << 56)) }
+}
+
+pub struct Packs {
+    priv paths: AssetPaths
+    priv snapshots: Map<Snapshot, Option<TextureKey>>
+    /// What the pack has for a key. Each texture is held.
+    priv loaded: Map<TextureKey, Replacement>
+    priv loaded_bytes: u64
+    /// Textures that left `loaded` while a draw could still name them.
+    priv evicted: Vec<gfx.Texture>
+    priv last_id: u64
+    priv dumped: Set<TextureKey>
+    priv bad_pack: Set<TextureKey>
+    priv bad_dump: Set<TextureKey>
+}
+
+/// Call before configuring presentation or drawing.
+pub fn Packs.new(mut e: Renderer, move paths: AssetPaths) -> Packs {
+    e.inspects_draws = true
+    e.has_pack = paths.pack is .Some(_)
+    Packs {
+        paths, snapshots: Map.new(), loaded: Map.new(), loaded_bytes: 0, evicted: Vec.new(), last_id: 0
+        dumped: Set.new(), bad_pack: Set.new(), bad_dump: Set.new()
+    }
+}
+
+pub fn Packs.close(mut p: Packs, mut d: Device) {
+    p.evict_loaded()
+    p.drop_evicted(mut d)
+}
+
+/// `Renderer.push`, with this pack.
+pub fn Packs.push(mut p: Packs, mut e: Renderer, mut d: Device, move command: render.Command, images: render.Images, field: render.WindowField) -> Option<Picture> needs { gfx.Gpu, Workshop, std.sys.Fs } {
+    match command.decoded() {
+        .Draw(draw) => {
+            let replacements = p.observe(e, mut d, draw.view(), images)
+            e.draw(mut d, draw.view(), images, .Some(replacements))
+            .None
+        }
+        .Reset => {
+            p.forget_images()
+            e.push(mut d, .Reset, images, field)
+        }
+        other => e.push(mut d, move other, images, field)
+    }
+}
+
+/// Forgets the images seen so far, whose ids a reset lets the stream use again.
+pub fn Packs.forget_images(mut p: Packs) { p.snapshots.clear() }
+
+/// Dumps the draw's textures and finds what the pack has for them.
+pub fn Packs.observe(mut p: Packs, e: Renderer, mut d: Device, draw: render.Draw, images: render.Images) -> [Replacement; 8] needs { gfx.Gpu, std.sys.Fs } {
+    p.drop_evicted(mut d)
+    let found: [Replacement; 8] = [Replacement {}; 8]
+    let direct = shader.Key.new(draw.state.bp_words(), draw.state.xf(0x103f)).direct_colour_maps()
+    for map in 0..8u64 {
+        if direct & (1u32 << map.to_u32()) == 0 { continue }
+        let .Some(image) = images.get(draw.inputs.images[map]) else { continue }
+        if e.uses_retained_copy(image) { continue }
+        let unit = (map / 4 * 32 + map % 4).to_u8()
+        let .Some(count) = render.keyed_levels(draw.state.bp(0x80 + unit), draw.state.bp(0x84 + unit), image.size) else { continue }
+        let contents = images.contents(image)
+        let .Some(key) = p.key_of(contents, count) else { continue }
+        p.dump(mut d, key, contents, count)
+        found[map] = p.replacement(mut d, key, image.size, count)
+    }
+    found
+}
+
+priv fn Packs.key_of(mut p: Packs, image: render.Image, count: u64) -> Option<TextureKey> {
+    let snapshot = Snapshot { image: image.id, count }
+    if p.snapshots.len() >= CACHE_ENTRIES { p.snapshots.clear() }
+    if p.snapshots.lookup(snapshot) is .Some(known) { return known }
+    let key: Option<TextureKey> = if keyed_format(image, count) is .Some(format) { .Some(texture_key(image, format, count)) } else { .None }
+    p.snapshots.insert(snapshot, key)
+    key
+}
+
+priv fn Packs.dump(mut p: Packs, mut d: Device, key: TextureKey, image: render.Image, count: u64) needs { std.sys.Fs } {
+    let .Some(root) = p.paths.dumps else { return }
+    if p.dumped.contains(key) { return }
+    let .Some(format) = keyed_format(image, count) else { return }
+    let folder = key.folder(root)
+    try {
+        dump_levels(folder, image, format, count)?
+        if p.dumped.len() >= CACHE_ENTRIES { p.dumped.clear() }
+        let _ = p.dumped.insert(key)
+    } catch {
+        AssetError { reason } => { if p.bad_dump.insert(key) { d.messages.push("texture dump $folder: $reason") } }
+    }
+}
+
+priv fn Packs.replacement(mut p: Packs, mut d: Device, key: TextureKey, guest: [u32; 2], count: u64) -> Replacement needs { gfx.Gpu, std.sys.Fs } {
+    let .Some(root) = p.paths.pack else { return Replacement {} }
+    if p.loaded.lookup(key) is .Some(known) { return known }
+    let folder = key.folder(root)
+    let entry = Replacement {}
+    try {
+        if load_entry(mut d, folder, guest, count)? is .Some(loaded) {
+            p.last_id += 1
+            entry = Replacement { id: p.last_id, texture: loaded.texture, bytes: loaded.bytes }
+        }
+    } catch {
+        AssetError { reason } => { if p.bad_pack.insert(key) { d.messages.push("texture pack entry $folder: $reason") } }
+    }
+    if p.loaded.len() >= CACHE_ENTRIES || p.loaded_bytes + entry.bytes > CACHE_BYTES { p.evict_loaded() }
+    p.loaded.insert(key, entry)
+    p.loaded_bytes += entry.bytes
+    entry
+}
+
+priv fn Packs.evict_loaded(mut p: Packs) {
+    for entry in p.loaded.values_view() { p.evicted.push(entry.texture) }
+    p.loaded.clear()
+    p.loaded_bytes = 0
+}
+
+priv fn Packs.drop_evicted(mut p: Packs, mut d: Device) {
+    for texture in p.evicted { d.drop(texture) }
+    p.evicted.clear()
+}
+
+/// The format of an image whose original bytes are all there for `count` levels.
+priv fn keyed_format(image: render.Image, count: u64) -> Option<texture.Format> {
+    if image.key_unavailable { return .None }
+    let .Some(format) = texture.Format.from_code(image.format) else { return .None }
+    if format.uses_palette() {
+        let .Some(palette) = image.palette else { return .None }
+        if texture.PaletteFormat.from_code(palette.format) is .None { return .None }
+    }
+    for level in 0..count {
+        let expected = try {
+            let (width, height) = texture.level_dimensions(image.size[0], image.size[1], level.to_u32())?
+            texture.level_size(format, width, height)?
+        } catch { texture.Error.ZeroSize => return .None, texture.Error.TooLarge => return .None, texture.Error.ShortInput => return .None, texture.Error.MissingPalette => return .None }
+        if level > image.levels.len() || (level == image.levels.len() && image.key_mip is .None) { return .None }
+        if keyed_bytes(image, level).len != expected { return .None }
+    }
+    .Some(format)
+}
+
+/// The original bytes of a level. The one past the image's own is its `key_mip`.
+priv fn keyed_bytes(image: render.Image, level: u64) -> [u8] from { image } {
+    if level < image.levels.len() { return image.levels[level] }
+    if image.key_mip is .Some(bytes) { return bytes }
+    []
+}
+
+/// A digest of the format, the size, the levels' bytes and the palette entries they use.
+priv fn texture_key(image: render.Image, format: texture.Format, count: u64) -> TextureKey {
+    let sha = std.crypto.Sha256.new()
+    let head: Vec<u8> = Vec.new()
+    head.push_str("AlchemiiTexture")
+    head.push_byte(1)
+    head.push_byte((image.format & 255).to_u8())
+    for side in image.size { head.push_u16_be((side & 0xffff).to_u16()) }
+    head.push_byte((count & 255).to_u8())
+    sha.update(head)
+    let indexed = format.uses_palette()
+    let used: Vec<bool> = Vec.filled(match format {
+        .C4 => 16
+        .C8 => 256
+        .C14x2 => 16384
+        _ => 0
+    }, false)
+    for level in 0..count {
+        let bytes = keyed_bytes(image, level)
+        sha.update(bytes)
+        if indexed {
+            let size = level_size_of(image, level)
+            for y in 0u32..size[1] {
+                for x in 0u32..size[0] { used[texture.indexed_texel(format, size[0], bytes, x, y).to_u64()] = true }
+            }
+        }
+    }
+    let tail: Vec<u8> = Vec.new()
+    if indexed && image.palette is .Some(palette) {
+        tail.push_byte((palette.format & 255).to_u8())
+        let entries: u16 = 0
+        for index in used { if index { entries += 1 } }
+        tail.push_u16_be(entries)
+        for index in 0..used.len() {
+            if !used[index] { continue }
+            tail.push_u16_be(index.to_u16())
+            if index * 2 + 2 <= palette.bytes.len() {
+                tail.push_byte(1)
+                tail.push_bytes(palette.bytes[index * 2..index * 2 + 2])
+            } else {
+                tail.push_byte(0)
+            }
+        }
+    } else {
+        tail.push_bytes([255, 0, 0])
+    }
+    sha.update(tail)
+    TextureKey.new(sha.finish())
+}
+
+priv fn level_path(folder: str, level: u64) -> str { std.path.join(folder, "$level.png") }
+
+priv fn io_reason(error: std.sys.IoError) -> AssetError { AssetError { reason: error.kind.message() } }
+
+/// Whether something, a dangling link included, is at `path`.
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } fails { AssetError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch { error => if error.kind is .NotFound { false } else { fail io_reason(error) } }
+}
+
+priv fn dump_levels(folder: str, image: render.Image, format: texture.Format, count: u64) needs { std.sys.Fs } fails { AssetError } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { error => fail io_reason(error) }
+    for level in 0..count {
+        let path = level_path(folder, level)
+        if is_present(path)? { continue }
+        let size = level_size_of(image, level)
+        write_new(folder, path, encode_png(size, decode_level(format, size, keyed_bytes(image, level), image.palette)))?
+    }
+}
+
+priv struct LoadedEntry { texture: gfx.Texture, bytes: u64 }
+
+/// The levels in `folder`, or none when it does not exist.
+priv fn load_entry(mut d: Device, folder: str, guest: [u32; 2], count: u64) -> Option<LoadedEntry> needs { gfx.Gpu, std.sys.Fs } fails { AssetError } {
+    if !is_present(folder)? { return .None }
+    let limit = d.max_texture_size
+    let base = read_level(level_path(folder, 0), { size =>
+        let scale = size[0] / guest[0]
+        scale >= 1 && scale <= 8 && size[0] == guest[0] * scale && size[1] == guest[1] * scale && std.num.max(size[0], size[1]) <= limit
+    })?
+    let made = d.create(gfx.TextureDesc { width: base.size[0], height: base.size[1], levels: count.to_u32(), roles: gfx.COPY_DEST | gfx.SAMPLED })
+    let bytes = base.rgba.len()
+    d.write_level(made.id, 0, base.size, base.rgba)
+    for level in 1..count {
+        let width = std.num.max(base.size[0] >> level.to_u32(), 1)
+        let height = std.num.max(base.size[1] >> level.to_u32(), 1)
+        let next = try { read_level(level_path(folder, level), { size => size[0] == width && size[1] == height })? } catch {
+            AssetError { reason } => {
+                d.drop(made.id)
+                fail AssetError { reason }
+            }
+        }
+        bytes += next.rgba.len()
+        d.write_level(made.id, level.to_u32(), next.size, next.rgba)
+    }
+    .Some(LoadedEntry { texture: made.id, bytes })
+}
+
+priv fn read_level(path: str, accepts: [u32; 2] -> bool) -> Pixels needs { std.sys.Fs } fails { AssetError } {
+    let file = try { std.sys.Fs.read(path)? } catch { error => fail AssetError { reason: "$path: ${error.kind.message()}" } }
+    try { decode_png(file, accepts)? } catch { AssetError { reason } => fail AssetError { reason: "$path: $reason" } }
+}
+
+/// Publishes a finished file at `path` unless one is already there. Another run never sees part of
+/// it, and its own file is never replaced.
+priv fn write_new(folder: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
+    for index in 0..u64.MAX {
+        let pending = std.path.join(folder, ".alchemii-pending-${std.os.current_pid()}-$index")
+        if create_new(pending)? is .Some(file) { return publish(move file, pending, path, bytes)? }
+    }
+}
+
+/// None when a file of this name exists.
+priv fn create_new(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { AssetError } {
+    try { .Some(std.sys.Fs.open(path, .CreateNew)?) } catch { error => if error.kind is .Exists { .None } else { fail io_reason(error) } }
+}
+
+priv fn publish(move fd: std.os.Fd, pending: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
+    let failed: Option<AssetError> = .None
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { error => failed = .Some(io_reason(error)) }
+    try { std.sys.Fs.close(move fd)? } catch { error => failed = .Some(io_reason(error)) }
+    if failed is .None {
+        // Linking is atomic and never replaces a file.
+        try { std.sys.Fs.link_os(std.path.OsPath.from_str(pending), std.path.OsPath.from_str(path))? } catch {
+            error => if !(error.kind is .Exists) { failed = .Some(io_reason(error)) }
+        }
+    }
+    // A pending file left behind only takes space.
+    let _: Option<AssetError> = try {
+        std.sys.Fs.remove(pending)?
+        .None
+    } catch { error => .Some(io_reason(error)) }
+    if move failed is .Some(error) { fail error }
+}

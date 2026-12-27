@@ -1,0 +1,1367 @@
+/// The graphics task. It owns the renderer and the window's surface, plays the machine's packets and
+/// shows each field when it is due.
+namespace desktop
+
+/// The number of submitted fields the guest can leave with the graphics task.
+pub const OUTSTANDING_FIELDS: u64 = 2
+/// Packets and requests that can wait for the graphics task.
+pub const GRAPHICS_QUEUE: u64 = 128
+/// How long a slot's picture may take the GPU, and the time between two looks, in nanoseconds.
+priv const PICTURE_PATIENCE: u64 = 500_000_000
+priv const PICTURE_REST: u64 = 500_000
+
+/// A picture that the GPU reads for a slot.
+priv struct SlotRead { read: gpu.DisplayRead, place: SlotPicture, size: [u64; 2], shape: [u64; 2], end: u64 }
+
+/// What goes into files that no field waits for. Flushing one can take longer than a field.
+enum LateFile {
+    /// Draw states for the game's list of pipelines.
+    States { states: Vec<Vec<u32>> }
+    /// The picture of a slot.
+    Picture { place: SlotPicture, rgb: Vec<u8>, size: [u64; 2], shape: [u64; 2] }
+}
+
+/// The task that writes such files, one after the other, until `files` is closed. `path` is the list of pipelines.
+priv fn serve_late_files(files: std.sync.Channel<LateFile>, path: Option<str>) needs { LastWrites, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    LastWrites.write_here()
+    let lists: Vec<PipelineList> = Vec.new()
+    if path is .Some(own) { lists.push(PipelineList.open(own)) }
+    loop {
+        let rest: Option<u64> = if lists.is_empty() { .None } else { lists[0].rest(std.sys.Clock.now()) }
+        // Whoever holds a list back looks now and then whether another task trapped.
+        let got: Result<LateFile, std.sync.RecvTimeoutError> = if rest is .Some(time) { files.recv_timeout(std.num.min(time, TRAP_LOOK)) } else {
+            try { .Ok(files.recv()?) } catch { std.sync.ChannelClosed { .. } => .Err(.Closed) }
+        }
+        let is_over = got is .Err(.Closed)
+        match move got {
+            .Ok(.States { states }) => {
+                let owed = rest is .Some(_)
+                for list in mut lists { list.add(states, std.sys.Clock.now()) }
+                // The list as a whole counts as one file.
+                if owed || lists.is_empty() || (lists[0].rest(0) is .None) { LastWrites.settle_file() }
+            }
+            .Ok(.Picture { place, rgb, size, shape }) => {
+                try { place.write(rgb, size, shape)? } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("state picture: ${place.path()}: ${os_text(kind)}")
+                }
+                LastWrites.settle_file()
+            }
+            .Err(_) => {}
+        }
+        for list in mut lists { if list.save(std.sys.Clock.now(), is_over || LastWrites.is_trapped()) { LastWrites.settle_file() } }
+        if is_over { return }
+    }
+}
+
+/// What the player can change about the picture while the game runs.
+@derive(Copy)
+pub struct WindowOptions {
+    pub image: gpu.WindowImage
+    pub timing: Timing
+    pub aspect: DisplayWidescreen
+    pub filter: render.display.Options
+}
+
+/// What becomes of a finished field.
+@derive(Copy, Eq)
+pub enum FieldPixels {
+    /// The window shows it.
+    Shown
+    /// Its frame comes back with the pixels.
+    Captured
+    /// Its frame comes back without pixels, once the GPU is through with it.
+    Unread
+}
+
+/// What a draw does when its own pipeline is not compiled yet.
+@derive(Copy, Eq)
+pub enum FirstVisits {
+    /// Waits: runs whose pictures are compared.
+    Wait
+    /// Draws with the general pipeline meanwhile: play in a window.
+    General
+    /// Draws everything with the general pipeline, to compare its pictures.
+    AlwaysGeneral
+}
+
+/// Two fields. Longer saved nothing more on a Raspberry Pi 5, and made the longest field longer.
+priv const FIRST_VISIT_TIME: u64 = 33_000_000
+
+pub struct GraphicsSetup {
+    pub pixels: FieldPixels
+    pub options: WindowOptions
+    pub canvas: [u32; 2] = [0, 0]
+    /// "Loading…" until the game has a picture.
+    pub is_loading: bool = false
+    pub core_hz: u32
+    /// The guest reads a snapshot of the EFB that is up to two fields old.
+    pub fast_depth: bool = false
+    pub fast_transform: bool = false
+    pub first_visits: FirstVisits = .Wait
+    /// How long the draws of a field may compile their own pipelines before `General` draws the rest, in ns. The device
+    /// decides if none.
+    pub first_visit_time: Option<u64> = .None
+    pub assets: gpu.AssetPaths = gpu.AssetPaths {}
+    /// The tasks that compile pipelines: no more than leave a small machine's other cores to the game.
+    pub compilers: u64 = 1
+    /// The game's list of pipelines.
+    pub pipelines: Option<str> = .None
+    /// Where the timing of each field goes: the value of ALCHEMII_FIELD_TIMING.
+    pub trace: Option<str> = .None
+    /// The file for the render commands.
+    pub record: Option<str> = .None
+    /// The machine draws for itself.
+    pub in_software: bool = false
+    /// Why the renderer must not start, for tests.
+    refused: Option<str> = .None
+}
+
+pub enum GraphicsJob {
+    /// `images` are those that the packet hands over, for `render.Reader.take_images`.
+    Packet { kind: u32, bytes: Vec<u8>, images: Vec<render.Image> }
+    /// A field that the machine drew for itself, and whether the window should show it 16:9.
+    Field { frame: render.Frame, wide: bool }
+    Resize([u32; 2])
+    Reset
+    /// The console was paused, so its time no longer matches the clock's.
+    Reanchor
+    /// Makes ready for other options, which the picture gets with `CommitDisplay`. Answers on `ready`.
+    PrepareDisplay(WindowOptions)
+    CommitDisplay
+    /// Writes the last picture beside the state of a slot.
+    KeepPicture(SlotPicture)
+    /// The window is through with a picture.
+    Presented
+    /// The screen over the picture wants something, or has changed (`Interface`).
+    Interface
+    /// Puts the figures for `--stats` in `GraphicsNews.figures`, and answers on `ready`.
+    TellFigures
+}
+
+/// What the machine's side and the graphics task share outside the channels.
+pub struct GraphicsNews {
+    snapshot: SnapshotNews = .Same
+    /// The guest has read the EFB, so a snapshot of each field is worth taking.
+    peeked: bool = false
+    /// The machine must draw for itself. Known once the task is ready.
+    in_software: bool = false
+    submitted: u64 = 0
+    received: u64 = 0
+    /// Packets that the graphics task has taken.
+    taken: u64 = 0
+    /// The last field submitted, with its number as the count.
+    last_field: Option<ConsoleField> = .None
+    /// For the pointer's calibration: when it wants pictures, and what it gets.
+    wish: Option<PictureWish> = .None
+    looks: Vec<PictureLook> = []
+    seen: Option<SeenPicture> = .None
+    /// What `serve_looks` made of one.
+    thought: Option<calibration.Look> = .None
+    /// How often and how long the session waited for a finished field.
+    waits: Waited = Waited {}
+    /// What `TellFigures` asked for.
+    figures: Vec<str> = []
+    /// The pictures of the game that the window has had.
+    pub pictures: u64 = 0
+    /// The size of the last one at the original resolution, and as it was drawn with its place in the window.
+    pub picture: Option<([u32; 2], gui.display.Shown)> = .None
+    /// A screen over the picture.
+    pub interface: Interface = Interface {}
+}
+
+/// The news as the tasks share them: one, behind a list, since a lock moves its whole value out and back.
+pub fn share_news(move news: GraphicsNews) -> std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>> {
+    let place: Vec<GraphicsNews> = []
+    place.push(move news)
+    std.sync.Shared.new_mutex<Vec<GraphicsNews>>(move place)
+}
+
+/// How many fields the machine has shown.
+pub fn GraphicsNews.fields(n: GraphicsNews) -> u64 { if n.last_field is .Some(field) { field.count + 1 } else { 0 } }
+
+/// The session's way to the graphics task and back. The machine has its own: `Outside`. Tasks can share channels but not a value that holds them, so
+/// the caller owns the channels and passes them to `serve_graphics` one by one.
+@derive(Copy)
+pub struct GraphicsLink {
+    pub jobs: view std.sync.Channel<GraphicsJob>
+    pub frames: view std.sync.Channel<Result<render.Frame, str>>
+    pub ready: view std.sync.Channel<Result<(), str>>
+    pub news: view std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>
+}
+
+/// The frames of the fields the graphics task has finished, in order, waiting only while more than
+/// `outstanding` fields have none yet.
+pub fn GraphicsLink.finished_frames(link: GraphicsLink, outstanding: u64) -> Vec<render.Frame> needs { std.sys.Clock } fails { GraphicsStopped } {
+    let done: Vec<render.Frame> = Vec.new()
+    loop {
+        let waiting = link.news.with_mutex { mut n => n[0].submitted - n[0].received }
+        if waiting == 0 { return done }
+        let next: Result<render.Frame, str> = if waiting > outstanding || link.frames.is_closed() {
+            link.wait_for_frame()
+        } else {
+            let got = link.frames.try_recv().ok()
+            if got is .None { return done }
+            move got ?? .Err("")
+        }
+        link.news.with_mutex { mut n => n[0].received += 1 }
+        match move next {
+            .Ok(frame) => done.push(move frame)
+            .Err(reason) => fail GraphicsStopped { reason: reason.clone() }
+        }
+    }
+}
+
+/// The next finished field. Only one that is not there yet counts as a wait.
+priv fn GraphicsLink.wait_for_frame(link: GraphicsLink) -> Result<render.Frame, str> needs { std.sys.Clock } {
+    match link.frames.try_recv() {
+        .Ok(there) => return there
+        .Err(_) => {}
+    }
+    let since = std.sys.Clock.now()
+    let next: Result<render.Frame, str> = try { link.frames.recv()? } catch { std.sync.ChannelClosed { .. } => .Err("GPU worker stopped before presentation") }
+    let took = std.sys.Clock.now() - since
+    link.news.with_mutex { mut n => n[0].waits.add(took) }
+    next
+}
+
+/// The graphics task's figures for `--stats`, once it is through with what it was given.
+pub fn GraphicsLink.figures(link: GraphicsLink) -> Vec<str> {
+    if link.jobs.send(.TellFigures).is_err() { return [] }
+    let told: Result<(), str> = try { link.ready.recv()? } catch { std.sync.ChannelClosed { .. } => .Err("GPU worker stopped") }
+    if told is .Err(_) { return [] }
+    link.news.with_mutex { mut n => std.mem.take(mut n[0].figures) }
+}
+
+pub struct GraphicsStopped { pub reason: str }
+
+/// The last field submitted, with how many there were as the count.
+pub fn GraphicsNews.last_submitted(n: GraphicsNews) -> Option<ConsoleField> {
+    if n.last_field is .Some(own) { .Some(ConsoleField { count: n.submitted, time: own.time, cycles: own.cycles }) } else { .None }
+}
+
+/// The last field submitted, with its number as the count.
+pub fn GraphicsLink.last_field(link: GraphicsLink) -> Option<ConsoleField> { link.news.with_mutex { mut n => n[0].last_field } }
+
+pub fn GraphicsLink.resize(link: GraphicsLink, size: [u32; 2]) { let _ = link.jobs.send(.Resize(size)) }
+
+/// Forgets the picture of the console that was reset, after its fields are through.
+pub fn GraphicsLink.reset(link: GraphicsLink) needs { std.sys.Clock } fails { GraphicsStopped } {
+    let _ = link.finished_frames(0)?
+    link.news.with_mutex { mut n =>
+        n[0].last_field = .None
+        n[0].peeked = false
+        n[0].snapshot = .Cleared
+    }
+    let _ = link.jobs.send(.Reset)
+}
+
+pub fn GraphicsLink.pause(link: GraphicsLink) { let _ = link.jobs.send(.Reanchor) }
+
+/// Prepares other options and shows the last picture with what can change at once. They take hold with
+/// `commit_display`.
+pub fn GraphicsLink.prepare_display(link: GraphicsLink, options: WindowOptions) fails { GraphicsStopped } {
+    let _ = link.jobs.send(.PrepareDisplay(options))
+    let answer: Result<(), str> = try { link.ready.recv()? } catch { std.sync.ChannelClosed { .. } => .Err("GPU worker stopped") }
+    if move answer is .Err(reason) { fail GraphicsStopped { reason } }
+}
+
+pub fn GraphicsLink.commit_display(link: GraphicsLink) { let _ = link.jobs.send(.CommitDisplay) }
+
+/// A picture for the window.
+priv struct WindowPicture {
+    image: gpu.DisplayPicture
+    /// The machine's own picture, where `image` is a scaled or widened one.
+    reference: Option<gpu.DisplayPicture>
+    wide: bool
+    anamorphic: bool
+    cycle: u64
+}
+
+priv fn WindowPicture.close(p: WindowPicture, mut d: gpu.Device) {
+    p.image.close(mut d)
+    if p.reference is .Some(own) { own.close(mut d) }
+}
+
+/// The field before, which an interlaced one is shown with.
+priv struct FieldBefore { picture: gpu.Picture, wide: bool, anamorphic: bool }
+
+priv struct NextDisplay { options: WindowOptions, image: Option<gpu.PreparedImage> }
+
+priv struct Graphics {
+    d: gpu.Device
+    renderer: gpu.Renderer
+    presenter: gpu.Presenter
+    /// The texture packs, if there are any: one at most.
+    packs: Vec<gpu.Packs>
+    reader: render.Reader = render.Reader.for_worker()
+    pixels: FieldPixels
+    core_hz: u32
+    options: WindowOptions
+    prepared: Option<NextDisplay> = .None
+    commit: bool = false
+    field: render.WindowField
+    before: Option<FieldBefore> = .None
+    pacer: Pacer<WindowPicture>
+    last: Option<WindowPicture> = .None
+    showing: Showing = Showing {}
+    over: Overlaid = Overlaid {}
+    /// Until the first picture of the game: one at most.
+    loading: Vec<Loading> = Vec.new()
+    /// How many pictures the window got.
+    pictures_shown: u64 = 0
+    /// Those of them that the game drew: the others show the last one again.
+    pictures: u64 = 0
+    canvas: [u32; 2]
+    /// The EFB as the guest's exact reads see it, until something is drawn.
+    fast_depth: bool
+    /// Something was drawn since the last snapshot was asked for.
+    dirty: bool = false
+    /// The game's list of pipelines and the trace of the fields: one of each at most.
+    /// Whether the states that need pipelines are kept in the game's list.
+    lists: bool
+    traces: Vec<FieldTrace>
+    /// One at most.
+    recordings: Vec<Recording>
+    /// The picture that is read for the pointer's calibration.
+    look: Option<PictureRead> = .None
+    /// The picture that a slot waits for.
+    slot: Option<SlotRead> = .None
+    /// For the task that writes files.
+    late: Vec<LateFile>
+    counts: TaskCounts = TaskCounts {}
+    /// `GraphicsSetup.first_visit_time`, decided.
+    first_visit_time: u64
+}
+
+priv fn configure(mut d: gpu.Device, mut renderer: gpu.Renderer, setup: GraphicsSetup) needs { gfx.Gpu, gpu.Workshop } fails { gpu.Refused } {
+    let image = setup.options.image
+    let options = gpu.PresentationOptions { anisotropy: image.anisotropy, msaa: image.msaa }
+    if setup.pixels == .Shown {
+        if image.hud is .Some(hud) { renderer.configure_widescreen(mut d, hud, options)? } else { renderer.configure_presentation(mut d, options)? }
+    }
+    match setup.first_visits {
+        .Wait => {}
+        .General => renderer.draw_while_compiling(mut d)
+        .AlwaysGeneral => renderer.force_general_pipelines(mut d)
+    }
+}
+
+priv fn Graphics.create(setup: GraphicsSetup) -> Graphics needs { gfx.Gpu, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs } fails { gpu.Refused } {
+    let d = gpu.Device.new()
+    // EFB reads take their own snapshot when they need one (spec 05 section 8.3).
+    let renderer = gpu.Renderer.create(mut d, gpu.Options { scale: setup.options.image.scale, efb_readbacks: false })?
+    if !on_metal() {
+        renderer.set_share_gradient_vertices(mut d)
+        // On Metal the polled wait for each submission is faster.
+        renderer.batch_field_submissions(mut d)
+        if setup.pixels == .Unread { renderer.lag_unread_fields() }
+    }
+    renderer.set_fast_transform(mut d, setup.fast_transform)
+    let packs: Vec<gpu.Packs> = Vec.new()
+    if setup.assets.pack is .Some(_) || setup.assets.dumps is .Some(_) { packs.push(gpu.Packs.new(mut renderer, setup.assets.clone())) }
+    try { configure(mut d, mut renderer, setup)? } catch {
+        gpu.Refused { reason } => {
+            renderer.close(mut d)
+            fail gpu.Refused { reason }
+        }
+    }
+    if setup.pipelines is .Some(path) { renderer.compile_ahead(mut d, PipelineList.open(path).states) }
+    let traces: Vec<FieldTrace> = Vec.new()
+    if setup.trace is .Some(path) { traces.push(FieldTrace.new(path, std.sys.Clock.now())) }
+    let recordings: Vec<Recording> = Vec.new()
+    if setup.record is .Some(path) {
+        try { recordings.push(Recording.start(path)?) } catch {
+            gpu.Refused { reason } => {
+                renderer.close(mut d)
+                fail gpu.Refused { reason }
+            }
+        }
+    }
+    let presenter = gpu.Presenter.new(mut d)
+    presenter.set_filter(mut d, setup.options.filter)
+    if setup.pixels == .Shown {
+        Surface.set_vsync(setup.options.timing.vsync_on())
+        if setup.canvas[0] != 0 && setup.canvas[1] != 0 { Surface.resize(setup.canvas) }
+    }
+    let first_visit_time = setup.first_visit_time ?? if gfx.Gpu.caps().slow_general_draws { FIRST_VISIT_TIME } else { 0 }
+    d.allow_first_visits(first_visit_time)
+    Graphics {
+        d, renderer, presenter, packs, pixels: setup.pixels, core_hz: setup.core_hz, options: setup.options, field: no_field()
+        pacer: Pacer.new<WindowPicture>(setup.options.timing.pacing, setup.core_hz), canvas: setup.canvas, fast_depth: setup.fast_depth
+        lists: setup.pipelines is .Some(_), traces, recordings, late: Vec.new(), first_visit_time
+    }
+}
+
+/// Runs the graphics until `jobs` is closed. Says on `ready` that it can start, or why not. A window goes on in
+/// software when the renderer cannot start (spec 09 section 3). Closes the channels it answers on, so that nobody
+/// waits for it.
+pub fn serve_graphics(
+    setup: GraphicsSetup, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, replies: std.sync.Sink<Vec<u8>>,
+    frames: std.sync.Channel<Result<render.Frame, str>>, ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { gfx.Gpu, LastWrites, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let in_software = setup.in_software
+    if !in_software {
+        let (orders, work, done, workshop) = gpu.open_workshop()
+        let late = std.sync.Channel.unbounded<LateFile>()
+        scope {
+            let writing = fork { serve_late_files(late, setup.pipelines) }
+            let first = fork { gpu.serve_orders(orders, work, done) }
+            let second = fork { if setup.compilers > 1 { gpu.serve_orders(orders, work, done) } }
+            let third = fork { if setup.compilers > 2 { gpu.serve_orders(orders, work, done) } }
+            in_software = provide { gpu.SharedWorkshop(workshop) } { !serve_by_gpu(setup, late, jobs, spares, replies, frames, ready, news) }
+            gpu.close_workshop(orders, work)
+            first.join_ok()
+            second.join_ok()
+            third.join_ok()
+            late.close()
+            writing.join_ok()
+        }
+        late.release()
+        gpu.release_workshop(move orders, move work, move done, workshop)
+    }
+    if in_software { serve_software(setup, jobs, spares, frames, ready, news) }
+    Surface.stop_presenting()
+    jobs.close()
+    replies.close()
+    frames.close()
+    ready.close()
+}
+
+/// False when a window must go on in software.
+priv fn serve_by_gpu(
+    setup: GraphicsSetup, late: std.sync.Channel<LateFile>, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, replies: std.sync.Sink<Vec<u8>>,
+    frames: std.sync.Channel<Result<render.Frame, str>>, ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) -> bool needs { gfx.Gpu, LastWrites, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        if setup.refused is .Some(reason) { fail gpu.Refused { reason: reason.clone() } }
+        let g = Graphics.create(setup)?
+        let _ = ready.send(.Ok(()))
+        if setup.is_loading { g.loading.push(Loading { began: std.sys.Clock.now() }) }
+        try {
+            g.serve(late, jobs, spares, replies, frames, ready, news)?
+            for own in mut g.recordings { own.save()? }
+        } catch { gpu.Refused { reason } => {
+            publish(news, .Cleared)
+            let _ = frames.send(.Err(reason))
+        } }
+        g.close(late)
+        true
+    } catch { gpu.Refused { reason } => {
+        if setup.pixels == .Shown { std.sys.Stdio.eprintln("GPU renderer unavailable ($reason); using the software renderer") } else { let _ = ready.send(.Err(reason)) }
+        setup.pixels != .Shown
+    } }
+}
+
+priv fn Graphics.serve(
+    mut g: Graphics, late: std.sync.Channel<LateFile>, jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, replies: std.sync.Sink<Vec<u8>>,
+    frames: std.sync.Channel<Result<render.Frame, str>>, ready: std.sync.Channel<Result<(), str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { gfx.Gpu, LastWrites, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    let retry = g.show_loading()
+    loop {
+        let wake = retry
+        if wake is .None { wake = g.pacer.next_time() }
+        if g.slot is .Some(_) {
+            let look = std.sys.Clock.now() + PICTURE_REST
+            wake = .Some(if wake is .Some(time) { std.num.min(time, look) } else { look })
+        }
+        let next: Option<GraphicsJob> = .None
+        if wake is .Some(time) {
+            next = jobs.recv_timeout(time.saturating_sub(std.sys.Clock.now())).ok()
+            if next is .None && jobs.is_closed() && jobs.len() == 0 { return }
+        } else {
+            next = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => return }
+        }
+        if move next is .Some(job) {
+            match move job {
+                .Packet { kind, bytes, images } => {
+                    news.with_mutex { mut n => n[0].taken += 1 }
+                    g.reader.take_images(move images)
+                    g.run_packet(kind, mut bytes, replies, frames, news)?
+                    let _ = spares.try_send(move bytes)
+                }
+                .Field { .. } => {}
+                .Resize(size) => {
+                    g.canvas = size
+                    if size[0] != 0 && size[1] != 0 { Surface.resize(size) }
+                    g.showing.again = true
+                }
+                .Reset => g.start_over()?
+                .Reanchor => g.drop_waiting()
+                .PrepareDisplay(options) => {
+                    let _ = ready.send(g.prepare(options))
+                    g.showing.again = true
+                }
+                .CommitDisplay => g.commit = true
+                .Presented => {}
+                .Interface => if g.over.hear(news) { g.showing.again = true }
+                .TellFigures => {
+                    let lines = g.figures()
+                    news.with_mutex { mut n => n[0].figures = move lines }
+                    let _ = ready.send(.Ok(()))
+                }
+                .KeepPicture(place) => if g.last is .Some(last) { g.keep_picture(last, place) }
+            }
+        }
+        g.look_for_slot()
+        g.send_late(late)
+        let shown = g.pictures_shown
+        retry = g.show_due()?
+        if g.pictures_shown != shown { g.look_for_pointer(news) }
+        if !g.loading.is_empty() { retry = g.show_loading() }
+        g.over.settle(news)
+        g.tell()
+    }
+}
+
+priv fn Graphics.figures(g: Graphics) -> Vec<str> needs { std.sys.Fs } {
+    let lines = renderer_lines(g.counts, g.renderer.statistics(g.d), g.renderer.transform_statistics())
+    let layouts = g.reader.layout_statistics()
+    lines.push("gpu_layout_hits=${layouts.hits} gpu_layout_misses=${layouts.misses}")
+    lines.push("images_handed=${g.reader.images_handed} images_named=${g.reader.images_named}")
+    if thread_line() is .Some(line) { lines.push(line) }
+    lines
+}
+
+/// Asks for the picture as the machine made it, in the shape that the window gives it.
+priv fn Graphics.keep_picture(mut g: Graphics, last: WindowPicture, place: SlotPicture) needs { gfx.Gpu, std.sys.Clock, std.sys.Stdio } {
+    g.drop_slot()
+    let shown = last.reference ?? last.image
+    let .Some(read) = shown.observe(mut g.d) else {
+        std.sys.Stdio.eprintln("state picture: the picture cannot be read")
+        return
+    }
+    let size = shown.observed_size()
+    let shape: [u64; 2] = if last.wide { [16, 9] } else { [4, 3] }
+    g.slot = .Some(SlotRead { read, place: place.clone(), size: [size[0].to_u64(), size[1].to_u64()], shape, end: std.sys.Clock.now() + PICTURE_PATIENCE })
+}
+
+/// Gives the slot's picture to the task that writes files, once the GPU is through with it.
+priv fn Graphics.look_for_slot(mut g: Graphics) needs { gfx.Gpu, std.sys.Clock, std.sys.Stdio } {
+    let .Some(own) = g.slot else { return }
+    match own.read.completed(mut g.d) {
+        .Ready(rgb) => g.late.push(.Picture { place: own.place.clone(), rgb, size: own.size, shape: own.shape })
+        .Failed => std.sys.Stdio.eprintln("state picture: the picture could not be read")
+        .Pending => {
+            if std.sys.Clock.now() <= own.end { return }
+            std.sys.Stdio.eprintln("state picture: the GPU is busy")
+        }
+    }
+    g.drop_slot()
+}
+
+priv fn Graphics.send_late(mut g: Graphics, late: std.sync.Channel<LateFile>) needs { LastWrites } {
+    while (try { Option.Some(g.late.pop()?) } catch { std.NotFound { .. } => .None }) is .Some(file) {
+        LastWrites.owe_file()
+        if late.send(move file) is .Err(_) { LastWrites.settle_file() }
+    }
+}
+
+priv fn Graphics.drop_slot(mut g: Graphics) needs { gfx.Gpu } { if std.mem.replace(mut g.slot, .None) is .Some(old) { old.read.close(mut g.d) } }
+
+/// Prints what the renderer has to say.
+priv fn Graphics.tell(mut g: Graphics) needs { std.sys.Stdio } {
+    if g.d.messages.is_empty() { return }
+    for message in std.mem.take(mut g.d.messages) { std.sys.Stdio.eprintln(message) }
+}
+
+priv fn Graphics.drop_waiting(mut g: Graphics) {
+    let dropped: Vec<WindowPicture> = Vec.new()
+    g.pacer.reset(mut dropped)
+    for picture in dropped { picture.close(mut g.d) }
+}
+
+priv fn Graphics.forget_pictures(mut g: Graphics) {
+    g.drop_waiting()
+    if std.mem.replace(mut g.last, .None) is .Some(old) { old.close(mut g.d) }
+    if std.mem.replace(mut g.before, .None) is .Some(old) { old.picture.close(mut g.d) }
+}
+
+priv fn Graphics.start_over(mut g: Graphics) needs { gfx.Gpu, gpu.Workshop, std.sys.Fs } fails { gpu.Refused } {
+    g.forget_pictures()
+    g.dirty = true
+    for own in mut g.recordings { own.add(.Reset, g.reader.images())? }
+    let _ = g.push(.Reset)
+}
+
+priv fn Graphics.push(mut g: Graphics, move command: render.Command) -> Option<gpu.Picture> needs { gfx.Gpu, gpu.Workshop, std.sys.Fs } {
+    if g.packs.is_empty() { return g.renderer.push(mut g.d, move command, g.reader.images(), g.field) }
+    g.packs[0].push(mut g.renderer, mut g.d, move command, g.reader.images(), g.field)
+}
+
+priv fn Graphics.run_packet(
+    mut g: Graphics, kind: u32, mut bytes: Vec<u8>, replies: std.sync.Sink<Vec<u8>>, frames: std.sync.Channel<Result<render.Frame, str>>
+    news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>,
+) needs { gfx.Gpu, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    match kind {
+        COMMANDS | FIELD | RESET => {
+            g.reader.lend(std.mem.take(mut bytes))
+            g.play(frames, news)?
+            bytes = g.reader.take_back()
+        }
+        WINDOW_FIELD => {
+            try { g.field = std.json.decode_bytes(bytes)? } catch {
+                std.json.Bad { .. } => fail gpu.Refused { reason: "the window field is not valid JSON" }
+            }
+        }
+        // The task was set up with these already.
+        CONFIGURE => {}
+        PEEK => { let _ = replies.send(g.peek(bytes, news)?) }
+        COPY => { let _ = replies.send(g.read_copy(bytes)?) }
+        _ => fail gpu.Refused { reason: "unknown graphics packet $kind" }
+    }
+}
+
+/// Lets the machine have `snapshot`, or tells it to forget the one it has.
+priv fn publish(news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>, move snapshot: SnapshotNews) {
+    news.with_mutex { mut n => std.mem.swap(mut n[0].snapshot, mut snapshot) }
+}
+
+/// Answers a read of the EFB, and gives the machine the snapshot for those that follow.
+priv fn Graphics.peek(mut g: Graphics, request: [u8], news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) -> Vec<u8> needs { gfx.Gpu, gpu.Workshop } fails { gpu.Refused } {
+    if request.len() != 18 { fail gpu.Refused { reason: "Bad EFB request size" } }
+    g.counts.efb_reads += 1
+    let .Some(snapshot) = g.renderer.read_efb_wait(mut g.d) else { fail gpu.Refused { reason: "GPU EFB read-back failed" } }
+    let pe: [u16; 5] = [0; 5]
+    for at in 0..5u64 { pe[at] = std.bytes.load_u16_le(request, 8 + at * 2) }
+    let value = snapshot.read_format(std.bytes.load_u32_le(request, 0), pe, std.bytes.load_u32_le(request, 4))
+    let reply = Vec.with_capacity<u8>(4)
+    reply.push_u32_le(value)
+    publish(news, .New(move snapshot))
+    reply
+}
+
+/// The copy's size and pixels, or 0 by 0 when the renderer has it no more.
+priv fn Graphics.read_copy(mut g: Graphics, request: [u8]) -> Vec<u8> needs { gfx.Gpu, std.sys.Clock } fails { gpu.Refused } {
+    let range: render.Range = try { std.json.decode_bytes(request)? } catch {
+        std.json.Bad { .. } => fail gpu.Refused { reason: "the copy's range is not valid JSON" }
+    }
+    let start = std.sys.Clock.now()
+    let read = g.renderer.read_copy_wait(mut g.d, range)
+    g.counts.copy_reads += 1
+    for trace in mut g.traces {
+        trace.copy_reads += 1
+        trace.copy_ns += std.sys.Clock.now() - start
+    }
+    let reply: Vec<u8> = Vec.new()
+    if read is .Some(pixels) {
+        reply.push_u32_le(pixels.size[0].to_u32())
+        reply.push_u32_le(pixels.size[1].to_u32())
+        reply.append_copy(pixels.rgba)
+    } else {
+        reply.push_u32_le(0)
+        reply.push_u32_le(0)
+    }
+    reply
+}
+
+/// Draws what the reader lends.
+priv fn Graphics.draw(mut g: Graphics) needs { gfx.Gpu, gpu.Workshop, std.sys.Fs } {
+    g.dirty = true
+    let replacements: Option<[gpu.Replacement; 8]> = .None
+    for packs in mut g.packs { replacements = .Some(packs.observe(g.renderer, mut g.d, g.reader.draw(), g.reader.images())) }
+    g.renderer.draw(mut g.d, g.reader.draw(), g.reader.images(), replacements)
+}
+
+/// The next part of the packet, or the next command when a recording lists each draw.
+priv fn Graphics.next(mut g: Graphics) -> render.Part fails { render.Error } {
+    if g.recordings.is_empty() { return g.reader.next()? }
+    if g.reader.read()? is .Some(command) { .Command(move command) } else { .End }
+}
+
+/// Runs what the reader was lent.
+priv fn Graphics.play(mut g: Graphics, frames: std.sync.Channel<Result<render.Frame, str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) needs { gfx.Gpu, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    loop {
+        try {
+            match g.next()? {
+                .Draw => g.draw()
+                .Run => g.renderer.play_run(mut g.d, mut g.reader)?
+                .Command(command) => g.play_command(move command, frames, news)?
+                .End => return
+            }
+        } catch {
+            render.Error.Ended => fail gpu.Refused { reason: "the packet ends inside a record" }
+            render.Error.Json => fail gpu.Refused { reason: "a line of the packet is not a record" }
+            render.Error.Invalid(reason) => fail gpu.Refused { reason: reason.clone() }
+            gpu.Refused { reason } => fail gpu.Refused { reason: reason.clone() }
+        }
+    }
+}
+
+priv fn Graphics.play_command(mut g: Graphics, move command: render.Command, frames: std.sync.Channel<Result<render.Frame, str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) needs { gfx.Gpu, gpu.Workshop, Surface, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    for own in mut g.recordings { own.add(command, g.reader.images())? }
+    if command is .Present(_) {
+        if g.fast_depth && g.dirty && news.with_mutex({ mut n => n[0].peeked }) {
+            // Asked again on the next field if the GPU is still reading the preceding snapshot.
+            g.dirty = !g.renderer.request_readback(mut g.d)
+        }
+        if g.commit {
+            g.commit_display()
+            // Snapshots of each field go on as before.
+            if !g.fast_depth { publish(news, .Cleared) }
+        }
+    } else if command is .Reset | .Draw(_) | .Copy(_) | .Clear(_) | .Write { .. } {
+        g.dirty = true
+    }
+    if g.push(move command) is .Some(picture) { g.finish_field(move picture, frames, news)? }
+}
+
+priv fn Graphics.finish_field(mut g: Graphics, move picture: gpu.Picture, frames: std.sync.Channel<Result<render.Frame, str>>, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) needs { gfx.Gpu, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    let start = std.sys.Clock.now()
+    let frame = match g.pixels {
+        .Shown => g.queue_picture(move picture)
+        .Captured => g.renderer.capture(mut g.d, move picture)?
+        .Unread => g.renderer.finish_without_pixels(mut g.d, move picture)
+    }
+    let now = std.sys.Clock.now()
+    g.d.allow_first_visits(g.first_visit_time)
+    g.counts.fields += 1
+    if g.pixels == .Unread { g.counts.field_wait_ns += now - start }
+    if g.fast_depth && (move g.renderer.take_readback(mut g.d) is .Some(snapshot)) { publish(news, .New(move snapshot)) }
+    if g.lists {
+        let states = g.renderer.take_pipeline_descriptions(mut g.d)
+        if !states.is_empty() { g.late.push(.States { states: move states }) }
+    }
+    let number = frame.number
+    let _ = frames.send(.Ok(move frame))
+    let working = true
+    for trace in mut g.traces {
+        if g.pixels != .Shown { trace.wait_ns += now - start }
+        trace.record(number, now, g.renderer.statistics(g.d))
+        working = trace.write(false)
+    }
+    if !working { g.traces.clear() }
+}
+
+/// Queues the field for the window. Its frame has no pixels.
+priv fn Graphics.queue_picture(mut g: Graphics, move picture: gpu.Picture) -> render.Frame needs { gfx.Gpu, std.sys.Clock } {
+    let frame = render.Frame { rgb: Vec.new(), ..picture.frame.clone() }
+    let anamorphic = g.field.aspect == .Anamorphic
+    let wide = anamorphic || picture.is_widened()
+    let image: Option<gpu.DisplayPicture> = .None
+    if g.before is .Some(before) && before.wide == wide { image = picture.for_display(mut g.d, .Some(before.picture)) } else { image = picture.for_display(mut g.d, .None) }
+    if image is .Some(shown) {
+        let reference: Option<gpu.DisplayPicture> = if picture.has_enhanced_image() { g.reference_picture(picture, anamorphic) } else { .None }
+        let dropped: Vec<WindowPicture> = Vec.new()
+        let next = WindowPicture { image: shown, reference, wide, anamorphic, cycle: frame.time }
+        g.pacer.push(std.sys.Clock.now(), FieldTime.of(frame), move next, mut dropped)
+        for old in dropped { old.close(mut g.d) }
+    }
+    g.renderer.submit_field(mut g.d)
+    let last = std.mem.replace(mut g.before, .Some(FieldBefore { picture, wide, anamorphic }))
+    if last is .Some(old) { old.picture.close(mut g.d) }
+    frame
+}
+
+/// The field as the machine drew it, for the time between a change of options and the next field.
+priv fn Graphics.reference_picture(mut g: Graphics, picture: gpu.Picture, anamorphic: bool) -> Option<gpu.DisplayPicture> {
+    let base = picture.share(mut g.d)
+    base.use_reference_image(mut g.d)
+    let shown: Option<gpu.DisplayPicture> = .None
+    if g.before is .Some(before) && before.anamorphic == anamorphic {
+        let other = before.picture.share(mut g.d)
+        other.use_reference_image(mut g.d)
+        shown = base.for_display(mut g.d, .Some(other))
+        other.close(mut g.d)
+    } else {
+        shown = base.for_display(mut g.d, .None)
+    }
+    base.close(mut g.d)
+    shown
+}
+
+/// Shows the newest picture that is due, or the last one again: the window changed, the options did, or it took none.
+/// Gives the time to try again when the window has no room.
+priv fn Graphics.show_due(mut g: Graphics) -> Option<u64> needs { gfx.Gpu, Surface, std.sys.Clock } fails { gpu.Refused } {
+    if g.showing.settle()? { g.pictures_shown += 1 }
+    let now = std.sys.Clock.now()
+    let dropped: Vec<WindowPicture> = Vec.new()
+    let due = g.pacer.pick(now, mut dropped)
+    for old in dropped { old.close(mut g.d) }
+    if !due && (!g.showing.again || (g.last is .None)) { return .None }
+    if g.canvas[0] == 0 || g.canvas[1] == 0 { return if due { .Some(g.pacer.refused(now)) } else { .None } }
+    if !g.showing.is_free() { return .Some(g.pacer.refused(now)) }
+    if due {
+        g.pictures += 1
+        if std.mem.replace(mut g.last, g.pacer.shown(now)) is .Some(old) { old.close(mut g.d) }
+    }
+    let picture: Option<WindowPicture> = .None
+    if g.last is .Some(last) { picture = .Some(last.clone()) }
+    if picture is .Some(shown) && g.show(shown) { g.pictures_shown += 1 }
+    if g.showing.again { .Some(g.pacer.refused(now)) } else { .None }
+}
+
+/// Shows the page until the first picture of the game, when it is due. Gives the time of the next one.
+priv fn Graphics.show_loading(mut g: Graphics) -> Option<u64> needs { gfx.Gpu, Surface, std.sys.Clock } {
+    if g.loading.is_empty() { return .None }
+    if g.last is .Some(_) {
+        g.close_loading()
+        return if g.showing.again { .Some(g.pacer.refused(std.sys.Clock.now())) } else { .None }
+    }
+    let now = std.sys.Clock.now()
+    // A picture that waits goes first.
+    if g.pacer.next_time() is .Some(time) { return .Some(time) }
+    if now < g.loading[0].due { return .Some(g.loading[0].due) }
+    g.loading[0].due = now + LOADING_STEP
+    if g.canvas[0] != 0 && g.canvas[1] != 0 && g.showing.is_free() {
+        let target = g.loading[0].draw(mut g.d, mut g.presenter, g.canvas, now)
+        let _ = g.showing.give(target)
+        g.d.release_unused()
+    }
+    .Some(g.loading[0].due)
+}
+
+priv fn Graphics.close_loading(mut g: Graphics) needs { gfx.Gpu } {
+    for page in mut g.loading { page.close(mut g.d) }
+    g.loading.clear()
+}
+
+/// Tells the pointer's calibration of the picture that was just shown, and reads it if it is wanted. The picture is
+/// the machine's own, unless the game drew a wider one.
+priv fn Graphics.look_for_pointer(mut g: Graphics, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) needs { gfx.Gpu } {
+    // Between attempts this is all that a picture costs.
+    let picture: Option<([u32; 2], gui.display.Shown)> = .None
+    if g.last is .Some(own) {
+        let r = own.image.viewport(g.canvas, own.wide, g.options.filter.fit)
+        picture = .Some(((own.reference ?? own.image).size(), gui.display.Shown { picture: own.image.size(), output: [r[2].round().to_u32(), r[3].round().to_u32()] }))
+    }
+    let wanted = news.with_mutex { mut n =>
+        n[0].pictures = g.pictures
+        n[0].picture = picture
+        n[0].wish
+    }
+    let .Some(wish) = wanted else {
+        g.drop_look()
+        return
+    }
+    let .Some(last) = g.last else { return }
+    let shown = if last.wide && !last.anamorphic { last.image } else { last.reference ?? last.image }
+    let size = shown.observed_size()
+    let look = PictureLook { time: last.cycle, size: [size[0].to_u64(), size[1].to_u64()] }
+    news.with_mutex { mut n => n[0].add_look(look) }
+    if g.look is .Some(own) {
+        match own.read.completed(mut g.d) {
+            .Pending => return
+            .Failed => {}
+            .Ready(rgb) => {
+                let seen = SeenPicture { time: own.look.time, size: own.look.size, rgb }
+                // One waits at most.
+                news.with_mutex { mut n => if n[0].seen is .None { n[0].seen = .Some(seen) } }
+            }
+        }
+        g.drop_look()
+    }
+    if wish.from is .Some(from) && look.time >= from && shown.observe(mut g.d) is .Some(read) { g.look = .Some(PictureRead { look, read }) }
+}
+
+priv fn Graphics.drop_look(mut g: Graphics) needs { gfx.Gpu } { if std.mem.replace(mut g.look, .None) is .Some(old) { old.read.close(mut g.d) } }
+
+/// Draws the picture and gives it to the window. True if that has taken it already.
+priv fn Graphics.show(mut g: Graphics, picture: WindowPicture) -> bool needs { gfx.Gpu, Surface } {
+    let format = gfx.Gpu.surface_format() ?? .Bgra8
+    let target = gfx.Gpu.acquire_surface()
+    let viewport = picture.image.viewport(g.canvas, picture.wide, g.options.filter.fit)
+    let over = g.over.over(g.canvas, picture.image.top.id)
+    let _ = g.presenter.present_display(mut g.d, picture.image, gpu.Destination { target, format, viewport }, over)
+    let taken = g.showing.give(target)
+    // A picture can be due in the middle of a field, whose draws are recorded and not submitted.
+    g.d.release_unused()
+    taken
+}
+
+priv fn Graphics.prepare_image(mut g: Graphics, image: gpu.WindowImage) -> gpu.PreparedImage needs { gfx.Gpu, gpu.Workshop } fails { gpu.Refused } {
+    let preparation = g.renderer.prepare_window_image(g.d, image)?
+    loop {
+        match g.renderer.step_preparation(mut g.d, mut preparation) {
+            .Waiting => gfx.Gpu.poll(true)
+            .Done(made) => return made
+            .Failed(reason) => fail gpu.Refused { reason }
+        }
+    }
+}
+
+fn WindowOptions.is_same(a: WindowOptions, b: WindowOptions) -> bool { a.image == b.image && a.timing == b.timing && a.aspect == b.aspect && same_filter(a.filter, b.filter) }
+
+priv fn same_filter(a: render.display.Options, b: render.display.Options) -> bool {
+    a.filter == b.filter && a.sharpness == b.sharpness && a.fit == b.fit
+}
+
+priv fn Graphics.prepare(mut g: Graphics, options: WindowOptions) -> Result<(), str> needs { gfx.Gpu, gpu.Workshop } {
+    let image: Option<gpu.PreparedImage> = .None
+    if options.image != g.options.image {
+        try { image = .Some(g.prepare_image(options.image)?) } catch { gpu.Refused { reason } => return .Err(reason) }
+    }
+    let reference_only = image is .Some(_) || options.aspect != g.options.aspect
+    g.drop_waiting()
+    if !same_filter(options.filter, g.options.filter) {
+        g.options.filter = options.filter
+        g.presenter.set_filter(mut g.d, options.filter)
+    }
+    if reference_only { g.show_reference(options.aspect) }
+    if std.mem.replace(mut g.prepared, .Some(NextDisplay { options, image })) is .Some(old) { g.close_prepared(move old) }
+    .Ok(())
+}
+
+/// Turns the last picture into the machine's own one.
+priv fn Graphics.show_reference(mut g: Graphics, aspect: DisplayWidescreen) {
+    let .Some(last) = std.mem.replace(mut g.last, .None) else { return }
+    let own = move last
+    if std.mem.replace(mut own.reference, .None) is .Some(reference) {
+        own.image.close(mut g.d)
+        own.image = reference
+    }
+    own.wide = own.anamorphic && aspect != .Off
+    g.last = .Some(move own)
+}
+
+priv fn Graphics.close_prepared(mut g: Graphics, move old: NextDisplay) needs { gfx.Gpu, gpu.Workshop } {
+    let unused = move old
+    if std.mem.replace(mut unused.image, .None) is .Some(image) {
+        let images = move image
+        images.close(mut g.d)
+    }
+}
+
+/// Gives the window the options prepared for it, before the next field is shown.
+priv fn Graphics.commit_display(mut g: Graphics) needs { gfx.Gpu, gpu.Workshop, Surface } {
+    let .Some(next) = std.mem.replace(mut g.prepared, .None) else { return }
+    g.commit = false
+    let options = next.options
+    if move next.image is .Some(image) {
+        g.renderer.apply_window_image(mut g.d, move image, true)
+        if std.mem.replace(mut g.before, .None) is .Some(before) {
+            let plain = move before
+            plain.picture.use_reference_image(mut g.d)
+            g.before = .Some(move plain)
+        }
+    }
+    g.drop_waiting()
+    g.options = options
+    g.pacer = Pacer.new<WindowPicture>(options.timing.pacing, g.core_hz)
+    Surface.set_vsync(options.timing.vsync_on())
+}
+
+priv fn Graphics.close(mut g: Graphics, late: std.sync.Channel<LateFile>) needs { gfx.Gpu, LastWrites, gpu.Workshop, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    g.renderer.finish_unread_fields(mut g.d)
+    for trace in mut g.traces { let _ = trace.write(true) }
+    // A player may save a state and quit at once.
+    while g.slot is .Some(_) {
+        g.look_for_slot()
+        if g.slot is .Some(_) { std.sys.Clock.sleep(std.time.nanos(PICTURE_REST)) }
+    }
+    g.send_late(late)
+    if g.renderer.widescreen_statistics() is .Some(wide) {
+        std.sys.Stdio.eprintln("graphics: synthetic widescreen: ${wide.widened} widened, ${total(wide.ineligible)} ineligible, ${wide.fields_without_live_copy} fields without a live copy")
+    }
+    g.drop_look()
+    g.forget_pictures()
+    g.over.close()
+    g.close_loading()
+    if std.mem.replace(mut g.prepared, .None) is .Some(old) { g.close_prepared(move old) }
+    for packs in mut g.packs { packs.close(mut g.d) }
+    g.presenter.close(mut g.d)
+    g.renderer.close(mut g.d)
+    g.d.release_dropped()
+    g.tell()
+}
+
+/// A field of one colour, with its pixels: `luma` is that of the picture, without colour.
+priv fn plain_field(number: u64, luma: u8) -> render.Command {
+    let frame = render.Frame { number, time: number * 8_000_000, field_cycles: 8_000_000, width: 640, height: 480, even: false, interlaced: false, rgb: Vec.new() }
+    let yuyv: Vec<u8> = Vec.new()
+    for _ in 0u64..640 * 480 {
+        yuyv.push(luma)
+        yuyv.push(128)
+    }
+    .Present(render.Present { frame, range: .None, stride: 1280, yuyv: .Some(move yuyv), bands: Vec.new() })
+}
+
+priv fn drive_fields(link: GraphicsLink, outside: u64) needs { std.sys.Clock, std.test.Asserts } fails { GraphicsStopped } {
+    let stream = CommandStream.new(OutsidePort.new(outside), StreamOptions { copy_dependencies: .Some(true) })
+    stream.begin()
+    let images = render.Images.new()
+    for number in 0u64..5 { stream.submit(plain_field(number, 100), images) }
+    assert link.last_field() == .Some(ConsoleField { count: 4, time: 32_000_000, cycles: 8_000_000 })
+    let done = link.finished_frames(0)?
+    assert done.len() == 5 && done[4].number == 4 && done[0].rgb.is_empty()
+    // Without that copy the guest reads memory.
+    assert stream.read_copy(render.Range { address: 0x100000, bytes: 1024, generation: 3 }) is .None
+    let image = gpu.WindowImage { scale: 2, anisotropy: 1, msaa: 1, hud: .None }
+    link.prepare_display(WindowOptions { image, timing: Timing {}, aspect: .Off, filter: render.display.Options { filter: .Nearest } })?
+    // The task is asked once for reads without a change between them.
+    let asked = outside_packets(outside)
+    for address in 0..4u32 { let _ = stream.read_efb(gx.State.new(), [0; 5], address << 2) }
+    assert outside_packets(outside) == asked + 1
+    link.commit_display()
+    stream.submit(plain_field(5, 50), images)
+    assert link.finished_frames(0)?.len() == 1
+    // Another scale makes that snapshot old, though a field alone does not.
+    let after = outside_packets(outside)
+    for address in 0..4u32 { let _ = stream.read_efb(gx.State.new(), [0; 5], address << 2) }
+    assert outside_packets(outside) == after + 1
+    // The task ends right after this, but the picture is written.
+    let _ = link.jobs.send(.KeepPicture(TEST_PICTURE))
+    link.reset()?
+    assert link.last_field() is .None
+    let _ = stream.read_efb(gx.State.new(), [0; 5], 0)
+    assert outside_packets(outside) == after + 2
+}
+
+/// A picture is due between two packets of a field, whose copies are recorded and not submitted. Each replaced the one
+/// before, which nothing holds any more.
+priv fn drive_between(link: GraphicsLink, outside: u64) needs { std.sys.Clock, std.test.Asserts } fails { GraphicsStopped } {
+    let stream = CommandStream.new(OutsidePort.new(outside), StreamOptions { copy_dependencies: .Some(true), in_program: true })
+    stream.begin()
+    let images = render.Images.new()
+    stream.submit(plain_field(0, 100), images)
+    assert link.finished_frames(0)?.len() == 1
+    let generation: u64 = 1
+    for round in 1u64..4 {
+        // A field whose EFB is read goes to the task in parts of so many commands.
+        let _ = stream.read_efb(gx.State.new(), [0; 5], 0)
+        let before = outside_packets(outside)
+        for _ in 0..BATCH_COMMANDS {
+            generation += 1
+            let range = render.Range { address: 0x100000, bytes: 64 * 64 * 4, generation }
+            let rect = render.Rect { x: 0, y: 0, width: 64, height: 64 }
+            stream.submit(.Copy(Box.new(render.Copy { pending_ram: false, state: gx.State.new(), control: 6 << 4, rect, destination: 0x100000, stride: 1024, range: .Some(range) })), images)
+        }
+        assert outside_packets(outside) == before + 1
+        // The window changed: it shows the last picture again.
+        let _ = link.jobs.send(.Resize([320, 240]))
+        stream.submit(plain_field(round, 100), images)
+        assert link.finished_frames(0)?.len() == 1
+    }
+}
+
+/// How many packets the graphics task was sent.
+priv fn outside_packets(handle: u64) -> u64 { on_outside(handle) { mut o => o.packets().0 } }
+
+priv const TEST_PICTURE: SlotPicture = SlotPicture { folder: "/states", slot: 2, created: 7 }
+
+/// What a test does beside the graphics task.
+priv enum Drive { Fields, Between, Restarts, Compiles, Hidden, Loads, Textures, Stops }
+
+/// A window that takes every picture.
+priv layer CountingSurface(given: std.sync.Shared<std.sync.Mutex<u64>>): Surface {
+    fn resize(size: [u32; 2]) {}
+    fn set_vsync(on: bool) {}
+    fn is_free() -> bool { true }
+    fn present(picture: gfx.Texture) -> Option<bool> {
+        given.with_mutex { mut n => n += 1 }
+        .Some(true)
+    }
+    fn take_outcome() -> Option<bool> fails { gpu.Refused } { .None }
+    fn stop_presenting() {}
+}
+
+/// A window that is hidden: it takes no picture at first, and then keeps one for ever.
+priv layer HiddenSurface(given: std.sync.Shared<std.sync.Mutex<u64>>): Surface {
+    fn resize(size: [u32; 2]) {}
+    fn set_vsync(on: bool) {}
+    fn is_free() -> bool { true }
+    fn present(picture: gfx.Texture) -> Option<bool> {
+        given.with_mutex { mut n => n += 1 }
+        .None
+    }
+    fn take_outcome() -> Option<bool> fails { gpu.Refused } { if given.with_mutex({ mut n => n }) == 1 { .Some(false) } else { .None } }
+    fn stop_presenting() {}
+}
+
+/// Runs it with the task, whose GPU does nothing. Tells whether the task went on to the end.
+priv fn beside_graphics(news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>, drive: Drive) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let jobs = std.sync.Channel.new<GraphicsJob>(GRAPHICS_QUEUE)
+    let spares = std.sync.Channel.unbounded<Vec<u8>>()
+    let replies = std.sync.Channel.unbounded<Vec<u8>>()
+    let frames = std.sync.Channel.unbounded<Result<render.Frame, str>>()
+    let ready = std.sync.Channel.unbounded<Result<(), str>>()
+    let image = gpu.WindowImage { scale: 1, anisotropy: 1, msaa: 1, hud: .None }
+    let options = WindowOptions { image, timing: Timing { pacing: .Immediate }, aspect: .Off, filter: render.display.Options {} }
+    let setup = GraphicsSetup { pixels: .Shown, options, canvas: [320, 240], is_loading: drive is .Loads, core_hz: 486_000_000, first_visits: if drive is .Compiles { .General } else { .Wait } }
+    let null = std.sync.Shared.new_mutex<gfx.Null>(gfx.Null.new())
+    let given = std.sync.Shared.new_mutex<u64>(0)
+    let (used, answers) = (spares.sink(), replies.sink())
+    let sound = std.sync.Shared.new_mutex<SoundQueue>(SoundQueue.new(SoundOptions {}))
+    let (asked, answered, copies) = open_copies()
+    asked.close()
+    let outside = Outside.connect(jobs, move spares, move replies, move copies, news, sound, Front {})
+    let driven = false
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let made = try std.sys.Fs.make_dir_all(TEST_PICTURE.folder)
+        assert made is .Ok(_)
+        scope {
+            let task = fork {
+                if drive is .Hidden {
+                    provide { gfx.NullGpu(null), HiddenSurface(given), NoLastWrites } { serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                } else if drive is .Loads | .Between {
+                    provide { gfx.NullGpu(null), CountingSurface(given), NoLastWrites } { serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                } else {
+                    provide { gfx.NullGpu(null), NoSurface, NoLastWrites } { serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                }
+            }
+            let started: Result<(), str> = try { ready.recv()? } catch { std.sync.ChannelClosed { .. } => .Err("closed") }
+            assert started.is_ok()
+            let link = GraphicsLink { jobs, frames, ready, news }
+            driven = try {
+                match drive {
+                    .Fields => drive_fields(link, outside)?
+                    .Between => drive_between(link, outside)?
+                    .Hidden => {
+                        drive_fields(link, outside)?
+                        // The one that was refused, and one again.
+                        assert given.with_mutex({ mut n => n }) == 2
+                    }
+                    .Loads => {
+                        // The dots turn while the game has no picture, and end with its first one.
+                        let end = std.sys.Clock.now() + 10_000_000_000
+                        while given.with_mutex({ mut n => n }) < 3 && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+                        assert given.with_mutex({ mut n => n }) >= 3
+                        drive_fields(link, outside)?
+                        let after = given.with_mutex { mut n => n }
+                        std.sys.Clock.sleep(std.time.nanos(3 * LOADING_STEP))
+                        assert given.with_mutex({ mut n => n }) <= after + 1
+                    }
+                    .Restarts => drive_restarts(link, outside)?
+                    .Compiles => await_pipelines(null)
+                    .Textures => drive_textures(link, outside)?
+                    .Stops => drive_stop(link, outside)?
+                }
+                true
+            } catch { GraphicsStopped { .. } => false }
+            jobs.close()
+            task.join_ok()
+            // A task that has ended keeps nobody waiting.
+            let late = CommandStream.new(OutsidePort.new(outside), StreamOptions { copy_dependencies: .Some(true) })
+            assert late.read_copy(render.Range { address: 0x100000, bytes: 1024, generation: 4 }) is .None
+        }
+        if drive is .Fields | .Hidden { assert std.sys.Fs.exists(TEST_PICTURE.path()) ?? false }
+    }
+    std.sync.Shared.release_mutex(move null)
+    std.sync.Shared.release_mutex(move given)
+    let _ = disconnect(outside)
+    release_copies(move asked, move answered)
+    used.release()
+    answers.release()
+    std.sync.Shared.release_mutex(move sound)
+    jobs.release()
+    frames.release()
+    ready.release()
+    driven
+}
+
+/// Several consoles one after another over the same graphics task, each with many packets.
+priv fn drive_restarts(link: GraphicsLink, outside: u64) needs { std.sys.Clock, std.test.Asserts } fails { GraphicsStopped } {
+    let images = render.Images.new()
+    for round in 1u64..5 {
+        let stream = machine_sink(outside, StreamOptions { copy_dependencies: .Some(true) })
+        for number in 0u64..6 {
+            for _ in 0..50u64 {
+                PacketPort.hand_packet(mut stream.port, CONFIGURE, mut [])
+                let _ = stream.needs_drain()
+            }
+            stream.submit(plain_field(number, 100), images)
+        }
+        assert link.last_field() == .Some(ConsoleField { count: 5, time: 40_000_000, cycles: 8_000_000 })
+        // So many are still on their way when the player presses the key.
+        for _ in 0..round * 20 { PacketPort.hand_packet(mut stream.port, CONFIGURE, mut []) }
+        link.reset()?
+        start_front_over(outside)
+        let (submitted, received) = link.news.with_mutex { mut n => (n[0].submitted, n[0].received) }
+        assert submitted == round * 6 && received == submitted && link.last_field() is .None
+    }
+}
+
+test "fields go through the graphics task in order" {
+    // The calibration of the pointer waits for pictures.
+    let news = share_news(GraphicsNews { wish: .Some(PictureWish { from: .Some(8_000_000) }) })
+    let driven = provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Fields) }
+    let looks = news.with_mutex { mut n => n[0].looks.clone() }
+    assert driven && !looks.is_empty() && looks[0].size == [640, 480]
+    std.sync.Shared.release_mutex(move news)
+}
+
+test "a picture between two packets of a field frees nothing that the field's commands name" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Between) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+test "a hidden window holds up no field and no end" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Hidden) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+test "a page shows until the first picture of the game" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Loads) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+test "a console that starts anew goes on where the last one left the graphics task" {
+    let news = share_news(GraphicsNews {})
+    let driven = provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Restarts) }
+    assert driven && news.with_mutex({ mut n => n[0].taken }) >= 4 * 6 * 51 + 200
+    std.sync.Shared.release_mutex(move news)
+}
+
+/// The game draws nothing meanwhile.
+priv fn await_pipelines(null: std.sync.Shared<std.sync.Mutex<gfx.Null>>) needs { std.sys.Clock, std.test.Asserts } {
+    let all = gpu.startup_variants().len() + gpu.rarer_variants().len()
+    let made: u64 = 0
+    for _ in 0..1000u64 {
+        made = null.with_mutex { mut n => n.live_pipelines() }
+        if made >= all { return }
+        std.sys.Clock.sleep(std.time.nanos(PICTURE_REST))
+    }
+    assert made >= all
+}
+
+/// The renderer stops while the machine has a snapshot, as it does when the device is lost: from then on reads find nothing.
+priv fn drive_stop(link: GraphicsLink, outside: u64) needs { std.sys.Clock, std.test.Asserts } fails { GraphicsStopped } {
+    let stream = CommandStream.new(OutsidePort.new(outside), StreamOptions {})
+    stream.begin()
+    // As opaque, so that the black that was cleared is not what a stopped renderer gives.
+    let opaque: [u16; 5] = [0, 0, 0, 0, 1]
+    for _ in 0..2u64 { assert stream.read_efb(gx.State.new(), opaque, 0) == 0xff00_0000 }
+    PacketPort.hand_packet(mut stream.port, UNKNOWN_PACKET, mut [])
+    stream.submit(plain_field(0, 100), render.Images.new())
+    let stopped = try {
+        let _ = link.finished_frames(0)?
+        false
+    } catch { GraphicsStopped { .. } => true }
+    assert stopped && stream.read_efb(gx.State.new(), opaque, 0) == 0
+}
+
+priv const UNKNOWN_PACKET: u32 = 99
+
+test "a snapshot of the EFB does not outlive the renderer" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Stops) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+test "the general pipelines are compiled while the game draws nothing" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Compiles) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+/// A texture of 256 by 256 bytes, all `value`: a packet of its own takes four.
+priv fn plain_texture(id: u64, value: u8) -> render.Image {
+    render.Image { id, size: [256, 256], format: 1, source: .Some(render.Range { address: 0x10_0000, bytes: 65536, generation: id }), levels: [Vec.filled<u8>(65536, value)] }
+}
+
+/// A draw of one point with the texture `id`, which goes to the graphics task with it.
+priv fn draw_textured(mut stream: CommandStream<OutsidePort>, id: u64) {
+    let images = render.Images.new()
+    images.insert(render.Sink.take_image(mut stream, plain_texture(id, (id % 251).to_u8())))
+    assert images.get(id) is .Some(own) && own.handed
+    let inputs = render.Inputs {}
+    inputs.images[0] = id
+    let vertices: Vec<gx.Vertex> = [gx.Vertex {}]
+    render.Sink.submit_draw(mut stream, gx.State.new(), .Points, .Decoded(move vertices), inputs, images)
+}
+
+/// Fields that each draw with new textures, of which many wait when the task is told to end.
+priv fn drive_textures(link: GraphicsLink, outside: u64) needs { std.sys.Clock, std.test.Asserts } fails { GraphicsStopped } {
+    let stream = machine_sink(outside, StreamOptions { copy_dependencies: .Some(true) })
+    let images = render.Images.new()
+    let id: u64 = 0
+    for number in 0u64..8 {
+        for _ in 0..20u64 {
+            id += 1
+            draw_textured(mut stream, id)
+        }
+        stream.submit(plain_field(number, 100), images)
+    }
+    assert link.finished_frames(0)?.len() == 8
+    // A state is loaded with textures on their way, and what is drawn next needs its own.
+    draw_textured(mut stream, id + 1)
+    render.Sink.took_state(mut stream)
+    draw_textured(mut stream, id + 2)
+    stream.submit(plain_field(8, 100), images)
+    assert link.finished_frames(0)?.len() == 1
+    for more in 3..200u64 { draw_textured(mut stream, id + more) }
+}
+
+test "textures go to the graphics task without being copied, also when it has to end" {
+    let news = share_news(GraphicsNews {})
+    assert provide { std.sys.Clock.Live, std.tasks.PoolTasks } { beside_graphics(news, .Textures) }
+    std.sync.Shared.release_mutex(move news)
+}
+
+/// Plays the graphics task, but only once the queue is full. Gives the textures that came with their draws, in order.
+priv fn read_full_queue(jobs: std.sync.Channel<GraphicsJob>, spares: std.sync.Sink<Vec<u8>>, stops_at: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while jobs.len() < GRAPHICS_QUEUE && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.nanos(PICTURE_REST)) }
+    let reader = render.Reader.for_worker()
+    let seen: Vec<u64> = Vec.new()
+    if jobs.len() < GRAPHICS_QUEUE { jobs.close() }
+    loop {
+        let job: GraphicsJob = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return seen }
+        if move job is .Packet { kind, bytes, images } {
+            if kind == COMMANDS || kind == RESET {
+                reader.take_images(move images)
+                reader.append(bytes)
+                let read = try {
+                    loop {
+                        match reader.next()? {
+                            .Draw => {
+                                let id = reader.draw().inputs.images[0]
+                                if reader.images().get(id) is .Some(image) && image.levels[0].len() == 65536 && image.levels[0][65535] == (id % 251).to_u8() { seen.push(id) }
+                            }
+                            .End => break
+                            _ => {}
+                        }
+                    }
+                    true
+                } catch { render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => false }
+                if !read { seen.push(0) }
+            }
+            let _ = spares.try_send(move bytes)
+        }
+        // The player ends the game with the rest still in the queue.
+        if seen.len() >= stops_at { jobs.close(); return seen }
+    }
+}
+
+/// Draws `count` textures through a queue that is full at first, and gives those that arrived.
+priv fn draw_past_full_queue(count: u64, stops_at: u64) -> Vec<u64> needs { std.sys.Clock, std.tasks.Tasks } {
+    let news = share_news(GraphicsNews {})
+    let jobs = std.sync.Channel.new<GraphicsJob>(GRAPHICS_QUEUE)
+    let spares = std.sync.Channel.unbounded<Vec<u8>>()
+    let replies = std.sync.Channel.unbounded<Vec<u8>>()
+    let used = spares.sink()
+    let sound = std.sync.Shared.new_mutex<SoundQueue>(SoundQueue.new(SoundOptions {}))
+    let (asked, answered, copies) = open_copies()
+    asked.close()
+    let outside = Outside.connect(jobs, move spares, move replies, move copies, news, sound, Front {})
+    let seen: Vec<u64> = Vec.new()
+    scope {
+        let reading = fork { read_full_queue(jobs, used, stops_at) }
+        let stream = machine_sink(outside, StreamOptions { copy_dependencies: .Some(true) })
+        for id in 1..=count { draw_textured(mut stream, id) }
+        render.Sink.release_copy(mut stream, render.Range { address: 32, bytes: 64, generation: 1 })
+        render.Sink.took_state(mut stream)
+        if stops_at > count { jobs.close() }
+        seen = reading.join_ok()
+    }
+    let _ = disconnect(outside)
+    release_copies(move asked, move answered)
+    used.release()
+    std.sync.Shared.release_mutex(move sound)
+    jobs.release()
+    std.sync.Shared.release_mutex(move news)
+    seen
+}
+
+test "a full queue holds the textures back, in order, and its end drops those that wait" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Four of them make a packet, so this is more than the queue takes.
+        let all = draw_past_full_queue(800, 801)
+        assert all.len() == 800
+        for i in 0..800u64 { assert all[i] == i + 1 }
+        let some = draw_past_full_queue(800, 40)
+        assert some.len() == 40 && some[39] == 40
+    }
+}

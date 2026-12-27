@@ -1,0 +1,243 @@
+/// Runs an uploaded program in private memory, to see from its transfers and mails which audio
+/// library it is. The requests use sounds made up here.
+namespace hw_dsp
+
+const LIST: u32 = 0x1000
+const SEED: u32 = 0x2000
+const VOICE: u32 = 0x3000
+const UPDATES: u32 = 0x4000
+const SURROUND: u32 = 0x5000
+const STEREO: u32 = 0x6000
+const SOURCE: u32 = 0x0100
+
+@derive(Copy, Eq)
+priv enum Operation {
+    Mail(u32)
+    Irq
+    Dma { write: bool, address: u32, bytes: u16 }
+}
+
+priv fn dma(write: bool, address: u32, bytes: u16) -> Operation { .Dma { write, address, bytes } }
+
+priv struct ProbeBus {
+    registers: [u16; 256]
+    ram: Vec<u8>
+    aram: Vec<u8>
+    /// The samples come from main memory, as on the Wii.
+    main_samples: bool
+    accelerator: accelerator.Accelerator
+    pending: Option<u32>
+    last_high: u16
+    last_low: u16
+    out: Option<u32>
+    irq: bool
+    raised: u8
+    trace: Vec<Operation>
+    failed: bool
+}
+
+/// Auxiliary RAM that a program under test may also write.
+priv struct ProbeRam { bytes: Vec<u8> }
+
+impl accelerator.Memory for ProbeRam {
+    fn read_byte(memory: ProbeRam, address: u32) -> u8 {
+        if address.to_u64() < memory.bytes.len() { memory.bytes[address.to_u64()] } else { 0 }
+    }
+
+    fn write_byte(mut memory: ProbeRam, address: u32, value: u8) {
+        if address.to_u64() < memory.bytes.len() { memory.bytes[address.to_u64()] = value }
+    }
+}
+
+impl dsp.Bus for ProbeBus {
+    fn read_register(mut bus: ProbeBus, address: u16) -> u16 {
+        if address == 0xfffb || address == 0xffcb { return 0 }
+        if address == 0xfffc && bus.out is .Some(mail) { return (mail >> 16).to_u16() | 0x8000 }
+        if address == 0xfffd && bus.out is .Some(mail) { return (mail & 0xffff).to_u16() }
+        if address == 0xfffe { return bus.last_high | (if bus.pending is .Some(_) { 0x8000u16 } else { 0 }) }
+        if address == 0xffff {
+            if bus.pending is .Some(mail) {
+                bus.last_low = (mail & 0xffff).to_u16()
+                bus.pending = .None
+            }
+            return bus.last_low
+        }
+        if !accelerator.Accelerator.owns(address) { return bus.registers[(address & 0xff).to_u64()] }
+        let (value, overflow) = if bus.main_samples {
+            bus.accelerator.read(address, AuxSamples { bytes: bus.ram })
+        } else {
+            bus.accelerator.read(address, AuxSamples { bytes: bus.aram })
+        }
+        if overflow is .Some(kind) { bus.raised |= 1u8 << kind.level() }
+        value
+    }
+
+    fn write_register(mut bus: ProbeBus, address: u16, value: u16) {
+        let index = (address & 0xff).to_u64()
+        if address == 0xfffb {
+            if value & 1 != 0 {
+                bus.irq = true
+                bus.trace.push(.Irq)
+            }
+        } else if address == 0xfffd {
+            let mail = bus.registers[0xfc].to_u32() << 16 | value.to_u32() | 0x8000_0000
+            if bus.out is .Some(_) { bus.failed = true }
+            bus.out = .Some(mail)
+            bus.trace.push(.Mail(mail))
+        } else if address == 0xfffc {
+            bus.registers[index] = value & 0x7fff
+        } else if address == 0xffc9 {
+            bus.registers[index] = value & ~4
+        } else if !accelerator.Accelerator.owns(address) {
+            bus.registers[index] = value
+        } else if bus.main_samples && accelerator.Accelerator.touches_memory_on_write(address) {
+            // A Wii upload must only write where its transfers say.
+            bus.failed = true
+        } else {
+            let memory = ProbeRam { bytes: std.mem.take(mut bus.aram) }
+            let overflow = bus.accelerator.write(address, value, mut memory)
+            bus.aram = move memory.bytes
+            if overflow is .Some(kind) { bus.raised |= 1u8 << kind.level() }
+        }
+    }
+
+    fn take_interrupts(mut bus: ProbeBus) -> u8 {
+        let raised = bus.raised
+        bus.raised = 0
+        raised
+    }
+
+    fn dma(mut bus: ProbeBus, length: u16, mut instructions: [u16], mut data: [u16]) {
+        let control = bus.registers[0xc9]
+        let first = bus.registers[0xcd].to_u64()
+        let full = bus.registers[0xce].to_u32() << 16 | bus.registers[0xcf].to_u32()
+        let address = full & (if bus.main_samples { 0x1fff_ffffu32 } else { 0x03ff_ffff })
+        let start = address.to_u64()
+        let bytes = round_up(length.to_u64(), 4)
+        if control & 2 != 0 || start + bytes > bus.ram.len() || first + bytes / 2 > data.len()
+            || (bus.main_samples && bus.trace.len() >= 128) {
+            bus.failed = true
+            return
+        }
+        let write = control & 1 != 0
+        bus.trace.push(.Dma { write, address, bytes: length })
+        let ram = bus.ram.slice_mut(start, start + bytes)
+        for i in 0..bytes / 2 {
+            if write { std.bytes.store_u16_be_slice(mut ram, i * 2, data[first + i]) } else {
+                data[first + i] = std.bytes.load_u16_be(ram, i * 2)
+            }
+        }
+    }
+}
+
+/// What a probe runs for.
+@derive(Copy)
+priv enum Awaited { MailTaken, MailSent, Irq, Operations(u64) }
+
+fn ProbeBus.reached(bus: ProbeBus, awaited: Awaited) -> bool {
+    match awaited {
+        .MailTaken => bus.pending is .None
+        .MailSent => bus.out is .Some(_)
+        .Irq => bus.irq
+        .Operations(count) => bus.trace.len() >= count
+    }
+}
+
+struct Probe {
+    core: dsp.Core
+    bus: ProbeBus
+}
+
+fn Probe.new(bytes: [u8], destination: u32, start: u32) -> Option<Probe> {
+    let core = dsp.Core.new()
+    let words = bytes.len() / 2
+    let instructions = core.instruction_memory_mut()
+    if start > 0xffff || bytes.len() % 2 != 0 || destination.to_u64() + words > instructions.len() { return .None }
+    for i in 0..words { instructions[destination.to_u64() + i] = std.bytes.load_u16_be(bytes, i * 2) }
+    core.start(start.to_u16())
+    .Some(Probe {
+        core: move core,
+        bus: ProbeBus {
+            registers: [0; 256],
+            ram: std.Vec.filled(0x8000, 0u8),
+            aram: std.Vec.filled(0x2000, 0u8),
+            main_samples: false,
+            accelerator: accelerator.Accelerator.new(),
+            pending: .None,
+            last_high: 0,
+            last_low: 0,
+            out: .None,
+            irq: false,
+            raised: 0,
+            trace: [],
+            failed: false,
+        },
+    })
+}
+
+/// Runs at most `limit` steps. Returns false when that is too few or the program does something
+/// that no audio library does.
+fn Probe.until(mut probe: Probe, limit: u64, awaited: Awaited) -> bool {
+    for _ in 0..limit {
+        if probe.bus.failed { return false }
+        if probe.bus.reached(awaited) { return true }
+        match probe.core.step(mut probe.bus) {
+            .None => {}
+            .Rom { address } => {
+                let .Some(routine) = dsp.RomRoutine.at(address) else { return false }
+                if routine is .Loader | .SwitchProgram { return false }
+                probe.core.mix(routine)
+                probe.core.rom_return()
+            }
+            _ => { return false }
+        }
+    }
+    false
+}
+
+/// Sends a mail and waits until the program takes it.
+fn Probe.input(mut probe: Probe, mail: u32) -> bool {
+    probe.bus.last_high = (mail >> 16).to_u16() & 0x7fff
+    if probe.bus.pending is .Some(_) { return false }
+    probe.bus.pending = .Some(mail)
+    probe.until(32_768, .MailTaken)
+}
+
+fn Probe.next_mail(mut probe: Probe) -> Option<u32> {
+    if !probe.until(128_000, .MailSent) { return .None }
+    let mail = probe.bus.out
+    probe.bus.out = .None
+    mail
+}
+
+/// Interrupts the program, then sends a mail.
+fn Probe.signal(mut probe: Probe, mail: u32) -> bool {
+    probe.core.raise(7)
+    probe.input(mail)
+}
+
+/// Waits for an interrupt that comes with this mail.
+fn Probe.output(mut probe: Probe, mail: u32) -> bool {
+    if !probe.until(128_000, .Irq) || probe.bus.failed || probe.bus.out != .Some(mail) { return false }
+    probe.bus.out = .None
+    probe.bus.irq = false
+    true
+}
+
+fn Probe.set_words(mut probe: Probe, address: u32, words: [u16]) {
+    let start = address.to_u64()
+    let bytes = probe.bus.ram.slice_mut(start, start + words.len() * 2)
+    store_words(words, mut bytes)
+}
+
+fn Probe.words(probe: Probe, address: u32, count: u64) -> Vec<u16> {
+    let words = std.Vec.filled(count, 0u16)
+    load_words(probe.bus.ram[address.to_u64()..], mut words)
+    words
+}
+
+/// Whether the signed sample is within two of `expected`.
+priv fn is_near(sample: u16, expected: i64) -> bool {
+    let difference = signed(sample) - expected
+    difference >= -2 && difference <= 2
+}

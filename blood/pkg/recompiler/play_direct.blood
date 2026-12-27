@@ -1,0 +1,1881 @@
+/// Play v2 functions that regions call directly.
+namespace recompiler
+
+const DIRECT_PRELUDE: str = r#"declare hidden ptr @alchemii_play_indirect(ptr, i32)
+declare i32 @pprt_play_enter_slice(ptr, i64) #0
+declare void @pprt_play_sync_exit(ptr, i32) #0
+declare i32 @pprt_play_service(ptr, i32, i64, i32, i32) #1
+declare i32 @pprt_play_block_service(ptr, i32, i64, i32, i32, i32) #1
+declare i32 @pprt_play_copy_loop(ptr, i32, i32, i32) #1
+declare void @pprt_play_abort(ptr, i32, i64, i32, i32, i32) #1
+declare i32 @pprt_play_after_unwind(ptr, i64, i32) #0
+declare i64 @pprt_play_time_base(ptr, i32, i32) #0
+declare i32 @pprt_play_mtmsr_ee(ptr, i32, i32, i64) #0
+declare i32 @pprt_play_rfi(ptr, i32, i64, i32, i32) #0
+declare i32 @pprt_play_rfi_enter(ptr, i64, i32, i32) #0
+declare hidden { ptr, i32 } @alchemii_play_resume(i32, i32)
+declare hidden { ptr, i32 } @alchemii_play_call(i32, i32)
+declare hidden i32 @alchemii_play_drive(ptr, ptr, i32, i32, i64, i32)
+
+define internal i1 @play_check_fpr_mask(ptr noalias noundef nonnull %fpr_base, i32 noundef %mask) cold noinline nounwind {
+entry:
+  %empty = icmp eq i32 %mask, 0
+  br i1 %empty, label %done, label %loop
+loop:
+  %m = phi i32 [ %mask, %entry ], [ %m_next, %loop ]
+  %ok = phi i1 [ true, %entry ], [ %ok_next, %loop ]
+  %r = call i32 @llvm.cttz.i32(i32 %m, i1 true)
+  %r64 = zext i32 %r to i64
+  %ptr = getelementptr inbounds <2 x i64>, ptr %fpr_base, i64 %r64
+  %wide = load <2 x i64>, ptr %ptr, align 8
+  %dbl = bitcast <2 x i64> %wide to <2 x double>
+  %flt = fptrunc <2 x double> %dbl to <2 x float>
+  %back = fpext <2 x float> %flt to <2 x double>
+  %back_bits = bitcast <2 x double> %back to <2 x i64>
+  %eq = icmp eq <2 x i64> %back_bits, %wide
+  %both = call i1 @llvm.vector.reduce.and.v2i1(<2 x i1> %eq)
+  %ok_next = and i1 %ok, %both
+  %m_sub = add i32 %m, -1
+  %m_next = and i32 %m, %m_sub
+  %more = icmp ne i32 %m_next, 0
+  br i1 %more, label %loop, label %done
+done:
+  %res = phi i1 [ true, %entry ], [ %ok_next, %loop ]
+  ret i1 %res
+}
+"#
+
+/// Precise register tracking in native Play v2 direct functions.
+///
+/// A register local is *dirty* where the function may have written it since entry: only
+/// there can it differ from the machine's copy. Elsewhere the machine holds the register's
+/// current value: the function loaded the local from it at entry, and reloads it after every
+/// call or helper that changes the machine's copy. So write-backs store only dirty locals,
+/// and outside loops a read of a clean register loads the machine's copy where it is used.
+/// The entry loads, spills and post-call reloads whose values nothing else reads then die.
+///
+/// `dirty` grows with each write while a block is emitted, so a path that leaves the main
+/// line keeps a superset of what it may have written. Each block starts from the union of
+/// what its predecessors may have written (`dirty_in`, from the region's edges); every
+/// branch to a block checks that its set is covered, and a function where one is not is
+/// emitted again without precise tracking.
+struct Precise {
+    pub on: bool,
+    pub dirty: u64,
+    pub dirty_in: Vec<u64>,
+    pub loops: Vec<bool>,
+    pub in_loop: bool,
+    pub violated: bool,
+    /// Every register local the function writes, as `DIRTY_*` bits.
+    pub written: u64,
+}
+
+fn Precise.off() -> Precise {
+    Precise { on: false, dirty: 0, dirty_in: [], loops: [], in_loop: false, violated: false, written: 0 }
+}
+
+fn bit_if(set: bool, bit: u64) -> u64 { if set { bit } else { 0 } }
+
+/// What one block alone keeps in locals.
+fn block_locals(block: RegionBlock) -> RegionLocals {
+    RegionLocals.analyze(CompiledRegion { blocks: [block.clone()], loops: [], span_bytes: 0 })
+}
+
+/// The registers each block may write, as `DIRTY_*` bits.
+fn block_writes(block: RegionBlock) -> u64 {
+    let locals = block_locals(block)
+    // The block alone counts an `lmw` target as written only if the block also uses it; the
+    // whole function may use it elsewhere and keep it in a local that the `lmw` writes.
+    let loaded: u64 = 0
+    for ins in block.insns {
+        if ins.op is .Memory(op) && op.kind == .Multiple && !op.store {
+            loaded |= 0xffff_ffff >> op.register.to_u64() << op.register.to_u64()
+        }
+    }
+    locals.gpr_written.to_u64()
+        | loaded
+        | bit_if(locals.cr_written, DIRTY_CR)
+        | bit_if(locals.lr_written, DIRTY_LR)
+        | bit_if(locals.ctr_written, DIRTY_CTR)
+        | bit_if(locals.xer_written, DIRTY_XER)
+}
+
+/// The blocks that `precise_plan` takes to follow block `index`.
+fn direct_successors(blocks: [RegionBlock], index: u64) -> Vec<u64> {
+    let block = blocks[index]
+    let next: Vec<u64> = []
+    if block.fallthrough_target is .Some(to) { next.push(to.to_u64()) }
+    if block.branch_target is .Some(to) { next.push(to.to_u64()) }
+    if !block.insns.is_empty() && block.last_op() is .Branch(branch) && branch.target == .Count {
+        // Forward switch cases through CTR (`play_direct_taken`).
+        let last_off = block.offset + 4 * (block.insns.len().to_u32() - 1)
+        let limit = last_off + PLAY_SWITCH_WORDS.to_u32() * 4
+        let case = index + 1
+        while case < blocks.len() && blocks[case].offset <= limit {
+            next.push(case)
+            case += 1
+        }
+    }
+    next
+}
+
+/// What never goes back to the machine early: putting it together takes several instructions.
+const PACKED: u64 = DIRTY_CR | DIRTY_XER
+
+/// Whether every way on from a block goes through a call, which writes all registers but `PACKED` back.
+fn ends_in_call(block: RegionBlock) -> bool {
+    !block.insns.is_empty() && block.last_op() is .Branch(branch) && branch.link && branch.options & 20 == 20
+}
+
+/// For each block, the registers a path from the function's entry may have written when it
+/// reaches the block, and whether the block lies in a loop. With `homes` calls write back, and where a way with a changed
+/// register meets one without outside of loops, the first writes it back too (`Func.precise_leave`): then code that runs on needs no
+/// place for the register, and a way that never changed it does not store it.
+fn precise_plan(unit: CompiledRegion, homes: bool) -> (Vec<u64>, Vec<bool>) {
+    let count = unit.blocks.len()
+    let writes: Vec<u64> = [block_writes(block) for block in unit.blocks]
+    let next: Vec<Vec<u64>> = [direct_successors(unit.blocks, index) for index in 0..count]
+    let dirty_in: Vec<u64> = Vec.filled(count, 0)
+    let changed = true
+    while changed {
+        changed = false
+        for index in 0..count {
+            let out = dirty_in[index] | writes[index]
+            if homes && ends_in_call(unit.blocks[index]) { out &= PACKED }
+            for target in next[index] {
+                if dirty_in[target] | out != dirty_in[target] {
+                    dirty_in[target] |= out
+                    changed = true
+                }
+            }
+        }
+    }
+    let loops: Vec<bool> = Vec.filled(count, false)
+    for (header, tail) in unit.loops {
+        for index in header.to_u64()..tail.to_u64() + 1 { if index < count { loops[index] = true } }
+    }
+    changed = homes
+    while changed {
+        changed = false
+        let some: Vec<u64> = Vec.filled(count, 0)
+        let every: Vec<u64> = Vec.filled(count, 0xffff_ffff_ffff_ffff)
+        for index in 0..count {
+            let out = dirty_in[index] | writes[index]
+            if ends_in_call(unit.blocks[index]) { out &= PACKED }
+            for target in next[index] {
+                some[target] |= out
+                every[target] &= out
+            }
+        }
+        for index in 0..count {
+            let new = if loops[index] { some[index] } else { some[index] & (every[index] | PACKED) }
+            if new & dirty_in[index] != dirty_in[index] {
+                dirty_in[index] &= new
+                changed = true
+            }
+        }
+    }
+    (dirty_in, loops)
+}
+
+/// Whether a read of the register `bit` loads the machine's copy instead of the local.
+fn Func.precise_reads_machine(mut f: Func, bit: u64) -> bool {
+    let machine = f.precise.on && !f.precise.in_loop && f.precise.dirty & bit == 0
+    if machine {
+        f.stats.precise[2] += 1
+    }
+    machine
+}
+
+/// The registers of `mask` a write-back must store here.
+fn Func.precise_mask(mut f: Func, mask: u64) -> u64 {
+    if !f.precise.on {
+        return mask
+    }
+    let kept = mask & f.precise.dirty
+    let skipped = (mask & ~kept & f.precise.written).popcount()
+    f.stats.precise[3] += skipped
+    kept
+}
+
+/// The block that `label` begins, if it is a block's label (`b`, `g` or `h` and its index).
+fn block_of_label(label: str) -> Option<u64> {
+    if label.len() < 2 { return .None }
+    if !(label.byte(0) is 0x62 | 0x67 | 0x68) { return .None }
+    let block: u64 = 0
+    for i in 1..label.len() {
+        if label.byte(i) < 0x30 || label.byte(i) > 0x39 { return .None }
+        block = 10 * block + (label.byte(i) - 0x30).to_u64()
+    }
+    .Some(block)
+}
+
+/// Check a branch to `label` against the target block's entry set.
+fn Func.precise_edge(mut f: Func, label: str) {
+    if !f.precise.on {
+        return
+    }
+    let .Some(block) = block_of_label(label) else { return }
+    if block >= f.precise.dirty_in.len() || f.precise.dirty & ~f.precise.dirty_in[block] & (if f.play_cfg().homes { PACKED } else { 0xffff_ffff_ffff_ffff }) != 0 {
+        f.precise.violated = true
+    }
+}
+
+/// Before an abort: record which locals the shared abort write-back stores, and give the
+/// others no value on this path, so no clean register's entry value lives on to it.
+/// The registers to write back on the way to `label`, for the block there takes them from the machine.
+fn Func.precise_loses(f: Func, label: str) -> u64 {
+    if !f.precise.on || !f.play_cfg().homes { return 0 }
+    let .Some(block) = block_of_label(label) else { return 0 }
+    if block >= f.precise.dirty_in.len() { return 0 }
+    f.precise.dirty & f.precise.written & ~f.precise.dirty_in[block] & ~PACKED
+}
+
+fn Func.precise_leave(mut f: Func, label: str) {
+    let mask = f.precise_loses(label)
+    if mask != 0 { f.flush(mask) }
+}
+
+fn Func.precise_abort(mut f: Func) {
+    if !f.precise.on {
+        return
+    }
+    let dirty = f.precise.dirty & f.precise.written
+    f.set("i64", "abort_dirty", "${dirty}")
+    for (reg, bit, _, written) in f.registers() {
+        if written && dirty & bit == 0 {
+            let (_, name, _) = f.slot(reg)
+            f.set("i32", name, "poison")
+        }
+    }
+}
+
+/// Store the written register locals that the i64 `mask` names, each by selecting the
+/// local or the machine's own copy, so one sequence serves paths with different sets.
+fn Func.precise_flush_selected(mut f: Func, mask: str) {
+    for (reg, bit, _, written) in f.registers() {
+        if !written {
+            continue
+        }
+        let (_, name, offset) = f.slot(reg)
+        let local = f.get("i32", name)
+        let machine = f.mload("i32", offset)
+        let set = f.value("and i64 $mask, $bit")
+        let set = f.value("icmp ne i64 $set, 0")
+        let value = f.value("select i1 $set, i32 $local, i32 $machine")
+        f.mstore("i32", value, offset)
+    }
+}
+
+fn Func.precise_enter_block(mut f: Func, index: u64) {
+    if f.precise.on {
+        f.precise.dirty = f.precise.dirty_in[index]
+        f.precise.in_loop = f.precise.loops[index]
+    }
+}
+
+/// A counted byte-copy or fill loop (spec 05b §2.1, §2.2) that a block ends with its
+/// backward branch: the loop head's block, the block after the loop, the registers its body
+/// may read or write and those it may write, as `DIRTY_*` bits, and the test that tells
+/// translated code an entry has too few iterations left for the runtime to take.
+@derive(Copy)
+struct CopyLoopSite {
+    head: u64,
+    exit: u64,
+    uses: u64,
+    writes: u64,
+    gate: Option<MemLoopGate>,
+}
+
+/// The registers each block may read or write, as `DIRTY_*` bits.
+fn block_uses(block: RegionBlock) -> u64 {
+    let locals = block_locals(block)
+    locals.gpr_used.to_u64()
+        | bit_if(locals.cr_used, DIRTY_CR)
+        | bit_if(locals.lr_used, DIRTY_LR)
+        | bit_if(locals.ctr_used, DIRTY_CTR)
+        | bit_if(locals.xer_used, DIRTY_XER)
+        | block_writes(block)
+}
+
+/// The byte-copy or fill loop that block `index` ends, where the loop runs straight from its
+/// head block to it and leaves to a block of the function.
+fn copy_loop_at(blocks: [RegionBlock], index: u64) -> Option<CopyLoopSite> {
+    let block = blocks[index]
+    if block.insns.is_empty() { return .None }
+    let .Branch(branch) = block.last_op() else { return .None }
+    let .Some(head) = block.branch_target else { return .None }
+    let .Some(exit) = block.fallthrough_target else { return .None }
+    let head = head.to_u64()
+    if branch.link || head > index { return .None }
+    let words: Vec<u32> = []
+    let next = blocks[head].offset
+    let uses: u64 = 0
+    let writes: u64 = 0
+    for at in head..index + 1 {
+        let body = blocks[at]
+        if body.offset != next || body.insns.any({ ins => ins.moving.is_some() }) { return .None }
+        for ins in body.insns { words.push(ins.word) }
+        next = body.offset + 4 * body.insns.len().to_u32()
+    }
+    let .Some(shape) = mem_loop(blocks[head].offset, words) else { return .None }
+    for at in head..index + 1 {
+        uses |= block_uses(blocks[at])
+        writes |= block_writes(blocks[at])
+    }
+    .Some(CopyLoopSite { head, exit: exit.to_u64(), uses, writes, gate: shape.gate })
+}
+
+/// For each block, the loop it ends.
+fn copy_loop_sites(unit: CompiledRegion) -> Vec<Option<CopyLoopSite>> {
+    [copy_loop_at(unit.blocks, index) for index in 0..unit.blocks.len()]
+}
+
+fn Func.copy_loop_site(f: Func, index: u64) -> Option<CopyLoopSite> {
+    if index < f.copy_loops.len() { f.copy_loops[index] } else { .None }
+}
+
+/// Each byte-copy or fill loop's flag: armed while the runtime may be asked at its next
+/// backward branch, which is so on entering the function, after leaving the loop and
+/// after a service, when `play-mem` (`LIBRARY_LOOPS`) is selected.
+fn Func.copy_loop_allocas(mut f: Func) {
+    if f.copy_loops.all({ site => site.is_none() }) {
+        return
+    }
+    let options = f.mload("i8", f.lay.library_options)
+    let memory = f.value("and i8 $options, ${LIBRARY_LOOPS}")
+    f.line("%copy_loops_on = icmp ne i8 $memory, 0")
+    for index in 0..f.copy_loops.len() {
+        if f.copy_loop_site(index).is_some() {
+            f.line("%cl$index = alloca i1")
+            f.copy_loop_rearm(index)
+        }
+    }
+}
+
+fn Func.copy_loop_rearm(mut f: Func, index: u64) {
+    f.set("i1", "cl$index", "%copy_loops_on")
+}
+
+/// Whether the entry state lets `gate` pass: it fails only for entries the runtime
+/// rejects as below break-even.
+fn Func.copy_loop_gate(mut f: Func, gate: MemLoopGate) -> str {
+    match gate {
+        .Ctr { minimum } => {
+            let ctr = f.read_local(.Ctr)
+            f.value("icmp uge i32 $ctr, $minimum")
+        }
+        .Difference {
+            a,
+            b,
+            negate,
+            below,
+        } => {
+            let a = f.offset_from(a)
+            let b = f.offset_from(b)
+            let difference = if negate {
+                f.value("sub i32 $b, $a")
+            } else {
+                f.value("sub i32 $a, $b")
+            }
+            f.value("icmp uge i32 $difference, $below")
+        }
+    }
+}
+
+fn Func.offset_from(mut f: Func, operand: Operand) -> str {
+    let offset = operand.offset
+    let .Some(reg) = operand.base else { return "$offset" }
+    let reg = f.read_local(.Gpr(reg))
+    f.value("add i32 $reg, $offset")
+}
+
+/// At the taken backward branch of the byte-copy or fill loop that block `index` ends,
+/// with the countdown in `%cd` above zero: if armed, disarm and let `pprt_play_copy_loop`
+/// run the iterations that end before the countdown runs out, then go on at the loop head
+/// or after the loop where the runtime left the guest, re-armed for the next entry there.
+/// An entry with too few iterations left for the runtime to take disarms without asking,
+/// since the count only falls until the loop is left. Only the registers the loop uses
+/// are written back for the runtime, which reads no others. Every other path goes to
+/// the head.
+fn Func.play_copy_loop_hook(mut f: Func, index: u64, site: CopyLoopSite, head: u32, latch: u32) {
+    let armed_name = "cl$index"
+    let armed = f.get("i1", armed_name)
+    let (attempt, ran) = (f.label("pcl_try"), f.label("pcl_ran"))
+    let head_label = "b${site.head}"
+    f.br_if(armed, attempt, head_label, UNLIKELY)
+    f.at(attempt)
+    f.set("i1", armed_name, "false")
+    if site.gate is .Some(gate) {
+        let call = f.label("pcl_call")
+        let enough = f.copy_loop_gate(gate)
+        f.br_if(enough, call, head_label, "")
+        f.at(call)
+    }
+    if site.writes & (DIRTY_CR | DIRTY_XER) != 0 { f.settle_fields(ALL_FIELDS) }
+    f.flush(site.uses)
+    let cd = f.get("i32", "cd")
+    let head_pc = f.pc(head)
+    let latch_pc = f.pc(latch)
+    let left = f.value("call i32 @pprt_play_copy_loop(ptr %m, i32 $cd, i32 $head_pc, i32 $latch_pc)")
+    let copied = f.value("icmp sgt i32 $left, 0")
+    f.br_if(copied, ran, head_label, "")
+    f.at(ran)
+    f.set("i32", "cd", left)
+    let writes = site.writes
+    f.play_reload_subset(
+        writes.to_u32(),
+        writes & DIRTY_CR != 0,
+        false,
+        writes & DIRTY_CTR != 0,
+        writes & DIRTY_XER != 0,
+        0,
+    )
+    f.play_reload_mem_mask()
+    let pc = f.mload("i32", f.lay.pc)
+    let at_head = f.value("icmp eq i32 $pc, $head_pc")
+    let done = f.label("pcl_done")
+    f.br_if(at_head, head_label, done, "")
+    f.at(done)
+    // The copy finished the loop: the next entry may copy again.
+    f.copy_loop_rearm(index)
+    f.br("b${site.exit}")
+}
+
+/// Unwind sentinel returned by a direct Play function instead of its remaining budget.
+const PLAY_UNWIND: str = "-2147483648"
+
+fn play_symbol(id: u64) -> str {
+    "@alchemii_play_f$id"
+}
+
+/// The run deadline: a parameter of ordinary regions, read from the machine in direct
+/// functions.
+fn Func.deadline(mut f: Func) -> str {
+    if f.direct_play {
+        f.mload("i64", f.play_cfg().play_lay.deadline)
+    } else {
+        "%deadline"
+    }
+}
+
+/// 1 in a nested direct call, 0 in the outermost one. Only unwind counters use it, so
+/// it is computed on their cold paths.
+fn Func.nested(mut f: Func) -> str {
+    let nested = f.value("icmp ne i32 %host_depth, 0")
+    f.value("zext i1 $nested to i64")
+}
+
+/// Compute guest cycle at intra-block instruction `offset` when running in direct Play mode.
+fn Func.play_direct_access_time(mut f: Func, cx: Cx, offset: u64) -> str {
+    let cfg = f.play_cfg()
+    let slice_end = f.mload("i64", cfg.play_lay.slice_end)
+    let cd64 = f.value("sext i32 ${cx.time} to i64")
+    let base = f.value("sub i64 $slice_end, $cd64")
+    if offset == 0 {
+        base
+    } else {
+        f.value("add i64 $base, ${offset * f.cost}")
+    }
+}
+
+/// Flush only the written GPR/CR/LR/CTR/XER and written FPR locals intersecting the given masks.
+/// `hot` paths that need every written register store them in place (`play_flush_all_hot`).
+fn Func.play_flush_subset(mut f: Func, hot: bool, gpr_mask: u32, cr: bool, lr: bool, ctr: bool, xer: bool, fpr_mask: u32) {
+    let reg_bits = gpr_mask.to_u64()
+    if cr {
+        reg_bits |= DIRTY_CR
+    }
+    if lr {
+        reg_bits |= DIRTY_LR
+    }
+    if ctr {
+        reg_bits |= DIRTY_CTR
+    }
+    if xer {
+        reg_bits |= DIRTY_XER
+    }
+    if f.outline_play_flush()
+        && f.fpr_plan.written & ~fpr_mask == 0
+        && f.registers().all({ entry => !entry.3 || reg_bits & entry.1 != 0 })
+    {
+        if hot {
+            f.play_flush_all_hot()
+        } else {
+            f.play_flush_all()
+        }
+        return
+    }
+    f.flush(reg_bits)
+    for r in 0..32u8 {
+        if fpr_mask & gpr_bit(r) != 0 && f.fpr_plan.is_written(r) {
+            f.play_flush_fpr(r)
+        }
+    }
+}
+
+/// Reload only the used GPR/CR/LR/CTR/XER and used FPR locals intersecting the given masks.
+fn Func.play_reload_subset(mut f: Func, gpr_mask: u32, cr: bool, lr: bool, ctr: bool, xer: bool, fpr_mask: u32) {
+    let reg_bits = gpr_mask.to_u64()
+    if cr {
+        reg_bits |= DIRTY_CR
+    }
+    if lr {
+        reg_bits |= DIRTY_LR
+    }
+    if ctr {
+        reg_bits |= DIRTY_CTR
+    }
+    if xer {
+        reg_bits |= DIRTY_XER
+    }
+    for (reg, bit, used, _) in f.registers() {
+        if used && reg_bits & bit != 0 {
+            let (_, name, offset) = f.slot(reg)
+            let value = f.register_load(offset)
+            f.set("i32", name, value)
+        }
+    }
+    for r in 0..32u8 {
+        if fpr_mask & gpr_bit(r) != 0 && f.fpr_plan.is_used(r) {
+            if f.fpr_plan.kind[r.to_u64()] == .SinglePair {
+                // Any SinglePair FPR written by a callee is guaranteed dead after the call
+                // (live ones stay DoublePair); clear dirty so exit never clobbers callee output.
+                if f.fpr_plan.is_written(r) {
+                    f.set("i1", "dpf$r", "false")
+                }
+            } else {
+                f.play_reload_fpr(r)
+            }
+        }
+    }
+}
+
+fn Func.count_unwind(mut f: Func, cause: PlayUnwind) {
+    let offset = f.play_cfg().play_lay.unwinds + 8 * cause.number()
+    let count = f.mload("i64", offset)
+    let nested = f.nested()
+    let next = f.value("add i64 $count, $nested")
+    f.mstore("i64", next, offset)
+}
+
+fn Func.play_reload_mem_mask(mut f: Func) {
+    f.play_reload_mem_mask_from("")
+}
+
+fn Func.play_reload_mem_mask_from(mut f: Func, mode: str) {
+    if f.locals.has_memory {
+        f.load_mem_mask_from(f.play_cfg().check == 2, mode)
+        if f.reads_view() {
+            let view = f.mload("i64", f.play_cfg().play_lay.load_view)
+            f.set("i64", "load_view", view)
+        }
+        let dirty = f.mload("i64", f.lay.dsp_dirty)
+        let tracked = f.value("icmp ne i64 $dirty, 0")
+        f.set("i1", "play_dsp_dirty", tracked)
+    }
+}
+
+/// `count_unwind(cause)`, then `play_direct_unwind_to_pc`; a compact function calls the
+/// shared helper.
+fn Func.play_unwind_exit(mut f: Func, cause: PlayUnwind, cd: str, target: str) {
+    if f.compact {
+        f.compact_unwind(cause, cd, target)
+        return
+    }
+    f.count_unwind(cause)
+    f.play_direct_unwind_to_pc(cd, target)
+}
+
+fn Func.play_direct_unwind_to_pc(mut f: Func, cd: str, target: str) {
+    f.play_flush_all()
+    f.line("call void @pprt_play_sync_exit(ptr %m, i32 $cd)")
+    f.mstore("i32", target, f.lay.pc)
+
+    f.ret(PLAY_UNWIND)
+}
+
+/// Continue only if the binding needs no entry check and no code binding or visibility
+/// changed since the outermost direct call began (`PlayState::stale`). A change made
+/// before a nested frame was entered also unwinds it, which only returns to dispatch
+/// earlier.
+fn Func.play_check_continuation(mut f: Func, cd: str, pc: str) {
+    let ok = f.play_clean()
+    let (resume, leave) = (f.label("pcontinue"), f.label("pinvalid"))
+    f.br_if(ok, resume, leave, LIKELY)
+    f.at(leave)
+    f.play_unwind_exit(.Invalidation, cd, pc)
+    f.at(resume)
+}
+
+fn Func.play_clean(mut f: Func) -> str {
+    let stale = f.mload("i32", f.play_cfg().play_lay.stale)
+    let check = f.entry_check_bits()
+    let either = f.value("or i32 $stale, $check")
+    f.value("icmp eq i32 $either, 0")
+}
+
+/// A helper completed the instruction and may have invalidated a live caller. Publish the
+/// completed instruction and leave at its successor without interpreting the old block.
+fn Func.play_invalid_completed(mut f: Func, cx: Cx, completed: u64) {
+    if f.compact {
+        let left = f.value("sub i32 ${cx.time}, ${completed * f.cost}")
+        let next = f.pc(cx.off + completed.to_u32() * 4)
+        f.play_unwind_exit(.Invalidation, left, next)
+    } else {
+        f.abort_with_kind(cx, completed, "3")
+    }
+}
+
+fn Func.play_check_completed(mut f: Func, cx: Cx, completed: u64) {
+    if !f.direct_play || !f.play_cfg().elide_call_guards { return }
+    let ok = f.play_clean()
+    let (resume, leave) = (f.label("phelp_ok"), f.label("phelp_invalid"))
+    f.br_if(ok, resume, leave, LIKELY)
+    f.at(leave)
+    let held = f.fields.held
+    f.play_invalid_completed(cx, completed)
+    f.fields.held = held
+    f.at(resume)
+}
+
+/// Whether what a block leaves of the budget comes from the instruction that tests for its end (`codegen`'s `Select.subtracted`).
+/// The budget at the block's start, which mostly rare code reads, is then made from that.
+fn Func.budget_flags(f: Func) -> bool { !f.compact && f.play is .Some(play) && play.budget }
+
+fn Func.check_block_budget(mut f: Func, cx: Cx, cd_start: str, block_cycles: i32) -> str {
+    if f.budget_flags() {
+        let left = f.value("sub i32 $cd_start, $block_cycles")
+        f.set("i32", "cd_next", left)
+    }
+    let fits = f.value("icmp sge i32 $cd_start, $block_cycles")
+
+    let (run, service) = (f.label("pblock"), f.label("pbservice"))
+    f.br_if(fits, run, service, LIKELY)
+    f.at(service)
+    let pc = f.pc(cx.off)
+    let flags = (cx.total.to_u32()) << 16
+    f.play_service_in_place(cd_start, pc, block_cycles, flags, .Service)
+    if f.budget_flags() {
+        let fresh = f.get("i32", "cd")
+        let left = f.value("sub i32 $fresh, $block_cycles")
+        f.set("i32", "cd_next", left)
+    }
+    f.br(run)
+    f.at(run)
+    if f.budget_flags() {
+        let left = f.get("i32", "cd_next")
+        let start = f.value("add i32 $left, $block_cycles")
+        f.set("i32", "cd", start)
+        return start
+    }
+    f.get("i32", "cd")
+}
+
+/// Publish every register and call `pprt_play_block_service` for `pc`. Unwinds (counted
+/// as `cause`) when it refuses, which it also does when the function's code may have
+/// changed (what `play_check_continuation` tests after a back-edge service); otherwise
+/// leaves the fresh countdown in `%cd` and continues the emission there.
+fn Func.play_service_in_place(mut f: Func, cd: str, pc: str, cycles: i32, flags: u32, cause: PlayUnwind) {
+    if f.compact {
+        f.compact_service(cd, pc, cycles, flags, cause)
+        return
+    }
+    f.play_flush_all()
+    let outlined = f.play_cfg().outline_service
+    let fresh = if outlined {
+        assert cause == .Service
+        assert cycles == (if flags == PLAY_SERVICE_EDGE { 1 } else { ((flags >> 16).to_u64() * f.cost).to_i32() })
+        f.value("call i32 @play_service_cold(ptr %m, i32 $cd, i32 %host_depth, i32 $pc, i32 ${c32(flags)})")
+    } else {
+        let deadline = f.deadline()
+        f.value("call i32 @pprt_play_block_service(ptr %m, i32 $cd, i64 $deadline, i32 $pc, i32 $cycles, i32 ${c32(flags)})")
+    }
+    let refused = f.value("icmp eq i32 $fresh, ${PLAY_UNWIND}")
+    let (leave, stay) = (f.label("psvc_stop"), f.label("psvc_stay"))
+    f.br_if(refused, leave, stay, UNLIKELY)
+    // The runtime has left the machine where dispatch goes on.
+    f.at(leave)
+    if !outlined { f.count_unwind(cause) }
+    f.ret(PLAY_UNWIND)
+    f.at(stay)
+    f.play_registers_at_home()
+    f.set("i32", "cd", fresh)
+    f.play_reload_mem_mask()
+}
+
+/// After a call of the runtime that every register was written back for, and that changed none: they can be read from the
+/// machine again (`codegen/homes.blood`).
+fn Func.play_registers_at_home(mut f: Func) {
+    if !f.play_cfg().homes || f.compact { return }
+    for (reg, _, used, _) in f.registers() {
+        if !used { continue }
+        let (_, name, offset) = f.slot(reg)
+        let value = f.register_load(offset)
+        f.set("i32", name, value)
+    }
+}
+
+fn Func.play_direct_block(mut f: Func, mut cx: Cx, blocks: [RegionBlock], link: Links) {
+    let block = blocks[cx.index]
+    let total = cx.total
+    let block_cycles = (total * f.cost).to_i32()
+    let grouped = !f.groups.rest.is_empty()
+    let cd_start = if grouped { f.check_group_budget(cx) } else {
+        let budget = f.get("i32", "cd")
+        f.check_block_budget(cx, budget, block_cycles)
+    }
+    let cd_next = if grouped { f.budget_behind(cx) } else { f.value("sub i32 $cd_start, $block_cycles") }
+    cx.time = cd_start.clone()
+
+    let last = block.insns[total - 1].op
+    let tail_branch: Option<ppc.Branch> = match last {
+        .Branch(branch) => .Some(branch),
+        _ => .None,
+    }
+    let tail_mtmsr: Option<u8> = match last {
+        .Special {
+            reg,
+            special: .Msr,
+            write: true,
+        } => .Some(reg),
+        _ => .None,
+    }
+    let body_len = if tail_branch.is_some() || tail_mtmsr.is_some() {
+        total - 1
+    } else {
+        total
+    }
+    f.play_body(cx, block.insns[..body_len])
+
+    let next_off = cx.off + total.to_u32() * 4
+    let last_off = next_off - 4
+
+    if tail_branch is .Some(branch) {
+        if branch.link && (branch.target is .Relative(4)) {
+            let lr = f.pc(next_off)
+            f.write_local(.Lr, lr)
+            f.set("i32", "cd", cd_next)
+            f.play_direct_fallthrough(cx, block, link, cd_next)
+            return
+        }
+        let target: Option<str> = if branch.link || block.branch_target.is_none() {
+            Option.Some(match branch.target {
+                .Relative(delta) => f.pc(offset_by(last_off, delta)),
+                .Absolute(address) => "${c32(address)}",
+                .Link | .Count => {
+                    let register: ppc.recipe.Reg = if (branch.target is .Link) {
+                        .Lr
+                    } else {
+                        .Ctr
+                    }
+                    let value = f.read_local(register)
+                    f.value("and i32 $value, -4")
+                }
+            })
+        } else {
+            .None
+        }
+        if branch.link {
+            let lr = f.pc(next_off)
+            f.write_local(.Lr, lr)
+        }
+        let condition = f.branch_condition(branch)
+        if condition is .Some(condition) && f.short_ways(cx, blocks, condition) { return }
+        f.settle_for(direct_successors(blocks, cx.index))
+        let (held, dirty) = (f.fields.held, f.precise.dirty)
+        let skip: Option<str> = .None
+        if condition is .Some(condition) {
+            let (taken, next) = (f.label("ptaken"), f.label("pskip"))
+            f.br_if(condition, taken, next, "")
+            f.at(taken)
+            skip = .Some(next)
+        }
+        // Record the service interval only on the taken path. The
+        // countdown already prevents bulk execution across an event.
+        let reset = f.play_cfg().play_lay.reset_cd
+        if block.branch_target is .Some(internal) {
+            if internal.to_u64() <= cx.index {
+                f.mstore("i32", cd_next, reset)
+            }
+        } else if branch.target is .Relative(delta) {
+            // A fixed distance: forward leaves the origin alone.
+            if delta <= 0 { f.mstore("i32", cd_next, reset) }
+        } else {
+            let last = f.pc(last_off)
+            let dest = must(target.clone())
+            let back = f.value("icmp ule i32 $dest, $last")
+            let prior = f.mload("i32", reset)
+            let origin = f.value("select i1 $back, i32 $cd_next, i32 $prior")
+            f.mstore("i32", origin, reset)
+        }
+        if branch.link {
+            let target = must(target.clone())
+            f.play_direct_call(cx, block, branch, link, target, cd_next)
+        } else {
+            f.play_direct_taken(cx, blocks, branch, link, target, cd_next)
+        }
+        if skip is .Some(skip) {
+            f.at(skip)
+            f.fields.held = held
+            f.precise.dirty = dirty
+            if f.copy_loop_site(cx.index).is_some() {
+                // The loop is left: the next entry may copy again.
+                f.copy_loop_rearm(cx.index)
+            }
+            f.set("i32", "cd", cd_next)
+            f.play_direct_fallthrough(cx, block, link, cd_next)
+        }
+    } else if tail_mtmsr is .Some(reg) {
+        let value = f.read_local(.Gpr(reg))
+        let msr = f.value("and i32 $value, ${c32(ppc.MSR_MASK)}")
+        // A write that changes nothing the runtime must service is applied in place;
+        // anything else calls the helper, which then sees the unchanged machine.
+        // The test is `region_abi::play_inline_mtmsr`.
+        let (inline, call, done) = (
+            f.label("pmsr_inline"),
+            f.label("pmsr_call"),
+            f.label("pmsr_done"),
+        )
+        let old = f.mload("i32", f.lay.msr)
+        let changed = f.value("xor i32 $old, $msr")
+        let other = f.value("and i32 $changed, ${c32(~(ppc.MSR_EE | ppc.MSR_RI))}")
+        let user = f.value("and i32 $old, ${ppc.MSR_PR}")
+        let ee_changed = f.value("and i32 $changed, ${ppc.MSR_EE}")
+        let ee_same = f.value("icmp eq i32 $ee_changed, 0")
+        let ee_on = f.value("and i32 $msr, ${ppc.MSR_EE}")
+        let ee_off = f.value("icmp eq i32 $ee_on, 0")
+        let play_lay = f.play_cfg().play_lay
+        let quiet = f.mload("i32", play_lay.mtmsr_quiet)
+        let quiet = f.value("icmp ne i32 $quiet, 0")
+        // Setting EE goes in place where `fast_mtmsr_ee` would neither refuse nor move the
+        // back limit: the instruction ends before the decrementer cycle the runtime
+        // checked everything else for, and the limit does not reach past that cycle.
+        let back_limit = f.mload("i64", f.lay.back_limit)
+        let slice_end = f.mload("i64", play_lay.slice_end)
+        let due = f.mload("i64", play_lay.mtmsr_due)
+        let cd64 = f.value("sext i32 $cd_next to i64")
+        let now = f.value("sub i64 $slice_end, $cd64")
+        let before_due = f.value("icmp ult i64 $now, $due")
+        let limit_due = f.value("icmp ule i64 $back_limit, $due")
+        let set_ok = f.value("and i1 $before_due, $limit_due")
+        let transition_ok = f.value("select i1 $ee_off, i1 $quiet, i1 $set_ok")
+        let ee_ok = f.value("or i1 $ee_same, $transition_ok")
+        let plain = f.value("or i32 $other, $user")
+        let plain = f.value("icmp eq i32 $plain, 0")
+        let ok = f.value("and i1 $plain, $ee_ok")
+        // The slice must not already reach past the limit the helper would shorten it to.
+        let positive = f.value("icmp ne i64 $back_limit, 0")
+        let below = f.value("sub i64 $back_limit, 1")
+        let limit = f.value("select i1 $positive, i64 $below, i64 0")
+        let reaches = f.value("icmp ult i64 $limit, $slice_end")
+        let within = f.value("xor i1 $reaches, true")
+        let ok = f.value("and i1 $ok, $within")
+        f.br_if(ok, inline, call, LIKELY)
+        f.at(inline)
+        let prior = f.mload("i32", play_lay.reset_cd)
+        let origin = f.value("select i1 $ee_same, i32 $prior, i32 $cd_next")
+        f.mstore("i32", origin, play_lay.reset_cd)
+        f.mstore("i32", msr, f.lay.msr)
+        f.set("i32", "cd", cd_next)
+        f.br(done)
+        f.at(call)
+        let deadline = f.deadline()
+        let res = f.value("call i32 @pprt_play_mtmsr_ee(ptr %m, i32 $cd_next, i32 $msr, i64 $deadline)${f.keeps()}")
+        let refused = f.value("icmp eq i32 $res, ${PLAY_UNWIND}")
+        f.abort_if(refused, cx, body_len)
+        if f.play_cfg().elide_call_guards {
+            let next = f.pc(next_off)
+            f.play_check_continuation(res, next)
+        }
+        f.set("i32", "cd", res)
+        f.br(done)
+        f.at(done)
+        let cd_after = f.get("i32", "cd")
+        f.play_refresh_fp_ok()
+        f.play_direct_fallthrough(cx, block, link, cd_after)
+    } else {
+        f.set("i32", "cd", cd_next)
+        f.play_direct_fallthrough(cx, block, link, cd_next)
+    }
+}
+
+fn Func.play_direct_fallthrough(mut f: Func, cx: Cx, block: RegionBlock, link: Links, cd_next: str) {
+    if block.fallthrough_target is .Some(next) {
+        f.go_on(cx, next.to_u64())
+    } else {
+        let next_pc = f.pc(cx.off + cx.total.to_u32() * 4)
+        let cause: PlayUnwind = if block.split_fallthrough {
+            .RegionCapacity
+        } else {
+            .ExternalFallthrough
+        }
+        if !f.play_tail_target(
+            link.fallthrough,
+            link.fallthrough_entry_offset,
+            next_pc,
+            cd_next,
+        ) {
+            f.play_unwind_exit(cause, cd_next, next_pc)
+        }
+    }
+}
+fn Func.play_direct_call(mut f: Func, cx: Cx, block: RegionBlock, branch: ppc.Branch, link: Links, target: str, cd_next: str) {
+    let block_mask = (1u32 << PLAY_REGION_BLOCK_BITS) - 1
+    let callee_idx: Option<u64> = if (branch.target is .Relative(_))
+        && link.branch is .Some(id)
+        && id >= (1u32 << PLAY_REGION_BLOCK_BITS)
+    {
+        let idx = ((id >> PLAY_REGION_BLOCK_BITS) - 1).to_u64()
+        let summary = f.callee(idx)
+        if summary.direct_callable && (id & block_mask == 0 || (summary.any_entry && !f.compact)) { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+
+    // The callee, what it touches, the block it starts at and the PC of its first block.
+    let (sym, callee, entry, base) = if callee_idx is .Some(index) {
+        let entry = (link.branch ?? 0) & block_mask
+        let base = if entry == 0 { target.clone() } else { f.value("sub i32 $target, ${link.branch_entry_offset}") }
+        (play_symbol(index + 1), f.callee(index), "$entry", base)
+    } else if (branch.target is .Count | .Link) || link.branch.is_none() {
+        // Also a call to code the translation has no link to, as in another section.
+        let (function, entry, base) = if f.compact {
+            (f.value("call ptr @alchemii_play_indirect(ptr %m, i32 $target)${f.keeps()}"), "0", target.clone())
+        } else { f.play_lookup(target) }
+        let known = f.value("icmp ne ptr $function, null")
+        let (hit, miss) = (f.label("pindirect"), f.label("pindirect_miss"))
+        f.br_if(known, hit, miss, LIKELY)
+        f.at(miss)
+        f.play_unwind_exit(.IndirectCall, cd_next, target)
+        f.at(hit)
+        let effects = FuncSummary.default()
+        effects.set_conservative()
+        (function, effects, entry, base)
+    } else {
+        f.play_unwind_exit(.IneligibleCallee, cd_next, target)
+        return
+    }
+    let ret_pc = f.pc(cx.off + cx.total.to_u32() * 4)
+    if f.compact {
+        f.set("i32", "cd", cd_next)
+        let new_cd = f.compact_call(sym, cd_next, target, ret_pc)
+        f.set("i32", "cd", new_cd)
+        f.play_reload_call_results(callee)
+        f.play_direct_fallthrough(cx, block, link, new_cd)
+        return
+    }
+    if f.play_cfg().elide_call_guards {
+        f.set("i32", "cd", cd_next)
+    } else {
+        let direct_ok = f.entry_check(true)
+        let (fast_call, guard) = (f.label("pdcall"), f.label("pdc_guard"))
+        f.set("i32", "cd", cd_next)
+        f.br_if(direct_ok, fast_call, guard, LIKELY)
+        f.at(guard)
+        f.play_unwind_exit(.CallGuard, cd_next, target)
+        f.at(fast_call)
+    }
+
+    // Pass only the registers the callee can observe.
+    let cd_next = f.get("i32", "cd")
+    let touch_gpr = callee.gpr_read | callee.gpr_write
+    let touch_fpr = callee.fpr_read | callee.fpr_write
+    let touch_cr = callee.cr_read || callee.cr_write
+    // Always flush caller's LR (`%ret_pc`) before calling so any abort/interpreter
+    // fallback inside the callee sees the exact architectural return address.
+    let touch_lr = true
+    let touch_ctr = callee.ctr_read || callee.ctr_write
+    let touch_xer = callee.xer_read || callee.xer_write
+    if touch_cr || touch_xer { f.settle_fields(ALL_FIELDS) }
+    // With homes the machine has every whole register during the call, and what is read afterwards comes from there.
+    let homes = f.play_cfg().homes
+    let kept_gpr = if homes { 0xffff_ffff } else { touch_gpr }
+    if homes { f.check_clean() }
+    f.play_flush_subset(
+        true, kept_gpr, touch_cr, touch_lr, touch_ctr || homes, touch_xer, touch_fpr,
+    )
+    if homes {
+        f.arrive()
+        f.precise.dirty &= PACKED
+    }
+
+    if callee_idx.is_some() && inline_leaf(callee) {
+        f.stats.inlined[0] += 1
+    }
+    let new_cd = f.value("call ${f.play_cfg().convention()}i32 ${sym}(ptr %m, i32 $entry, i32 $cd_next, i32 $base, i32 $ret_pc, i32 %next_depth)")
+    let unwound = f.value("icmp eq i32 $new_cd, ${PLAY_UNWIND}")
+    let (unwind_lbl, resume_lbl) = (f.label("pdc_unw"), f.label("pdc_ret"))
+    f.br_if(unwound, unwind_lbl, resume_lbl, UNLIKELY)
+
+    // On unwind the callee has already published every register in its effect set.
+    f.at(unwind_lbl)
+    f.play_flush_subset(
+        false, ~kept_gpr, !touch_cr, !touch_lr, !touch_ctr && !homes, !touch_xer, ~touch_fpr,
+    )
+
+    f.ret(PLAY_UNWIND)
+
+    // The remaining locals retain their pre-call values.
+    f.at(resume_lbl)
+    f.set("i32", "cd", new_cd)
+    f.play_reload_call_results(callee)
+    // With elision, helper exits publish the completed instruction and unwind before the
+    // callee can return normally. The unwind path above propagates through every caller.
+    if !f.play_cfg().elide_call_guards { f.play_check_continuation(new_cd, ret_pc) }
+    f.play_direct_fallthrough(cx, block, link, new_cd)
+}
+
+fn Func.play_reload_call_results(mut f: Func, callee: FuncSummary) {
+    let homes = f.play_cfg().homes && !f.compact
+    f.play_reload_subset(
+        if homes { 0xffff_ffff } else { callee.gpr_write },
+        callee.cr_write,
+        callee.lr_write || homes,
+        callee.ctr_write || homes,
+        callee.xer_write,
+        callee.fpr_write,
+    )
+    if callee.writes_fp_ctrl {
+        f.play_refresh_fp_ok()
+    }
+    if callee.writes_gqr != 0 {
+        let needed = (f.fpr_plan.gqr_load | f.fpr_plan.gqr_store) & callee.writes_gqr
+        for g in 0..8u8 {
+            if needed & (1 << g) != 0 {
+                f.play_refresh_gqr(g)
+            }
+        }
+    }
+    if callee.may_change_mem_mask {
+        f.play_reload_mem_mask()
+    }
+}
+
+fn Func.play_direct_taken(mut f: Func, cx: Cx, blocks: [RegionBlock], branch: ppc.Branch, link: Links, target: Option<str>, cd_next: str) {
+    let block = blocks[cx.index]
+    let last_off = cx.off + (cx.total.to_u32() - 1) * 4
+    if block.branch_target.map({ move x => x.to_u64() }) is .Some(internal) {
+        if internal > cx.index {
+            f.set("i32", "cd", cd_next)
+            f.go_on(cx, internal)
+            return
+        }
+        let .Relative(delta) = branch.target else { assert false }
+        f.set("i32", "cd", cd_next)
+        let idle: Option<Idle> = if internal == cx.index {
+            idle_shape(block.insns)
+        } else {
+            .None
+        }
+        let copy_loop: Option<CopyLoopSite> = if idle.is_none() {
+            f.copy_loop_site(cx.index)
+        } else {
+            .None
+        }
+        let held = f.fields.held
+        if idle.is_none() && copy_loop.is_none() { f.go_back(blocks, internal, cd_next) }
+        f.fields.held = held
+        let due = f.value("icmp sle i32 $cd_next, 0")
+        let (service, again) = (f.label("pserv"), f.label("pagain"))
+        f.br_if(due, service, again, UNLIKELY)
+
+        f.at(again)
+        if idle is .Some(idle) {
+            f.play_flush_all()
+            f.line("call void @pprt_play_sync_exit(ptr %m, i32 $cd_next)")
+            let target_pc = f.pc(offset_by(last_off, delta))
+            f.mstore("i32", target_pc, f.lay.pc)
+            f.skip_idle(idle, cx.total)
+            let deadline = f.deadline()
+            let fresh = f.value("call i32 @pprt_play_enter_slice(ptr %m, i64 $deadline)")
+            let stop = f.value("icmp sle i32 $fresh, 0")
+            let (idle_stop, idle_go) = (f.label("pidle_st"), f.label("pidle_go"))
+            f.br_if(stop, idle_stop, idle_go, UNLIKELY)
+            f.at(idle_stop)
+            f.count_unwind(.Service)
+
+            f.ret(PLAY_UNWIND)
+            f.at(idle_go)
+            f.play_registers_at_home()
+            f.play_check_continuation(fresh, target_pc)
+            f.set("i32", "cd", fresh)
+            f.play_reload_mem_mask()
+        }
+        match copy_loop {
+            .Some(site) => {
+                let head = blocks[internal].offset
+                f.play_copy_loop_hook(cx.index, site, head, last_off)
+            }
+            .None => f.br("b$internal"),
+        }
+
+        f.at(service)
+        f.fields.held = held
+        f.play_flush_all()
+        let last_pc = f.pc(last_off)
+        let target_pc = f.pc(offset_by(last_off, delta))
+        let deadline = f.deadline()
+        let fresh = f.value("call i32 @pprt_play_service(ptr %m, i32 $cd_next, i64 $deadline, i32 $last_pc, i32 $target_pc)")
+        let stop = f.value("icmp slt i32 $fresh, 0")
+        let (leave, stay) = (f.label("pstop"), f.label("pstay"))
+        f.br_if(stop, leave, stay, UNLIKELY)
+        f.at(leave)
+        f.count_unwind(.Service)
+        f.ret(PLAY_UNWIND)
+        f.at(stay)
+        f.play_registers_at_home()
+        f.play_check_continuation(fresh, target_pc)
+        f.set("i32", "cd", fresh)
+        f.play_reload_mem_mask()
+        if copy_loop.is_some() {
+            // A copy may go on with the fresh countdown.
+            f.copy_loop_rearm(cx.index)
+            f.br(again)
+        } else {
+            f.br("b$internal")
+        }
+        return
+    }
+
+    if (branch.target is .Link) {
+        f.set("i32", "cd", cd_next)
+        f.play_flush_all_hot()
+
+        let target = must(target.clone())
+        let matched = f.value("icmp eq i32 $target, %expected_lr")
+        let (fast_ret, mismatch) = (f.label("pblr_ok"), f.label("pblr_mis"))
+        f.br_if(matched, fast_ret, mismatch, LIKELY)
+        f.at(fast_ret)
+        f.ret(cd_next)
+        f.at(mismatch)
+        f.count_unwind(.ReturnTarget)
+        f.line("call void @pprt_play_sync_exit(ptr %m, i32 $cd_next)")
+        f.mstore("i32", target, f.lay.pc)
+        f.ret(PLAY_UNWIND)
+        return
+    }
+
+    let target = must(target.clone())
+    if branch.target == .Count {
+        let end = cx.index + 1
+        while end < blocks.len() && blocks[end].offset <= last_off + PLAY_SWITCH_WORDS.to_u32() * 4 { end += 1 }
+        let cases = std.text.join([" i32 ${blocks[at].offset}, label %b$at" for at in cx.index + 1..end], "")
+        if !cases.is_empty() {
+            // CTR is guest data. Only a match on an actual forward block entry can
+            // stay in this verified region. Every other target uses ordinary dispatch.
+            let offset = f.value("sub i32 $target, %base_pc")
+            let miss = f.label("pswitch_miss")
+            f.set("i32", "cd", cd_next)
+            for index in cx.index + 1..end {
+                f.precise_edge("b$index")
+                f.precise_leave("b$index")
+            }
+            let targets: Vec<u64> = [at for at in cx.index + 1..end]
+            f.fields_for_all(targets)
+            for index in cx.index + 1..end { f.ways.ready.push("b$index") }
+            f.line("switch i32 $offset, label %$miss [$cases ]")
+            f.open = false
+            f.at(miss)
+        }
+    }
+    let cause: PlayUnwind = if block.split_branch {
+        .RegionCapacity
+    } else {
+        .ExternalBranch
+    }
+    if !f.play_tail_target(link.branch, link.branch_entry_offset, target, cd_next) {
+        if branch.target is .Count | .Absolute(_) { f.play_tail_lookup(target, cd_next) }
+        f.play_unwind_exit(cause, cd_next, target)
+    }
+}
+
+/// Continue an already resolved static edge with the original caller's return PC.
+/// A later blr checks the actual LR, including when this edge entered a shared tail.
+/// On failure, leave the slow path open for the caller to unwind.
+fn Func.play_tail_target(mut f: Func, id: Option<u32>, offset: u32, target: str, cd: str) -> bool {
+    let .Some(id) = id else { return false }
+    let callee = (id >> PLAY_REGION_BLOCK_BITS).to_u64()
+    if !f.callee(callee - 1).direct_callable {
+        return false
+    }
+    let entry = id & ((1 << PLAY_REGION_BLOCK_BITS) - 1)
+
+    let bound = f.entry_check(true)
+    let positive = f.value("icmp sgt i32 $cd, 0")
+    let safe = f.value("and i1 $positive, $bound")
+    let (tail, slow, service, leave) = (
+        f.label("ptail"),
+        f.label("ptail_slow"),
+        f.label("ptail_svc"),
+        f.label("ptail_exit"),
+    )
+    f.set("i32", "cd", cd)
+    f.br_if(safe, tail, slow, LIKELY)
+    // With the budget exhausted, service in place and transfer with a fresh countdown.
+    f.at(slow)
+    f.br_if(bound, service, leave, LIKELY)
+    f.at(service)
+    let flags = PLAY_SERVICE_EDGE
+    f.play_service_in_place(cd, target, 1, flags, .Service)
+    f.br(tail)
+    f.at(tail)
+    let cd = f.get("i32", "cd")
+    f.play_flush_all_hot()
+    let base = f.value("sub i32 $target, $offset")
+    if inline_leaf(f.callee(callee - 1)) {
+        f.stats.inlined[0] += 1
+    }
+    let sym = play_symbol(callee)
+    let next = f.value("musttail call ${f.play_cfg().convention()}i32 ${sym}(ptr %m, i32 $entry, i32 $cd, i32 $base, i32 %expected_lr, i32 %host_depth)")
+    f.ret(next)
+    f.at(leave)
+    false
+}
+
+/// The direct function that has `target` as an entry, null if none does, the block the
+/// entry is and the PC of the function's first block.
+fn Func.play_lookup(mut f: Func, target: str) -> (str, str, str) {
+    if f.play_cfg().dispatch.is_some() {
+        let found = f.value("call { ptr, i64 } @alchemii_play_lookup(ptr %m, i32 $target)${f.keeps()}")
+        let function = f.value("extractvalue { ptr, i64 } $found, 0")
+        let packed = f.value("extractvalue { ptr, i64 } $found, 1")
+        let base = f.value("trunc i64 $packed to i32")
+        let high = f.value("lshr i64 $packed, 32")
+        let entry = f.value("trunc i64 $high to i32")
+        return (function, entry, base)
+    }
+    let id = f.value("call i32 @pprt_dispatch_next_id(ptr %m, i32 $target)${f.keeps()}")
+    let resume = f.value("call { ptr, i32 } @alchemii_play_call(i32 $id, i32 $target)${f.keeps()}")
+    let function = f.value("extractvalue { ptr, i32 } $resume, 0")
+    let base = f.value("extractvalue { ptr, i32 } $resume, 1")
+    let entry = f.value("and i32 $id, ${(1u32 << PLAY_REGION_BLOCK_BITS) - 1}")
+    (function, entry, base)
+}
+
+/// Continue at a target known only at run time, as `play_tail_target` does at a static
+/// one: through the table of direct functions (`alchemii_play_call`), which enters any
+/// block of a function. Without a direct function there, or with the budget exhausted,
+/// leave the slow path open for the caller to unwind.
+fn Func.play_tail_lookup(mut f: Func, target: str, cd: str) {
+    let bound = f.entry_check(true)
+    let positive = f.value("icmp sgt i32 $cd, 0")
+    let safe = f.value("and i1 $positive, $bound")
+    let (look, tail, leave) = (f.label("plook"), f.label("plook_tail"), f.label("plook_exit"))
+    f.set("i32", "cd", cd)
+    f.br_if(safe, look, leave, LIKELY)
+    f.at(look)
+    let (function, entry, base) = f.play_lookup(target)
+    let found = f.value("icmp ne ptr $function, null")
+    f.br_if(found, tail, leave, LIKELY)
+
+    f.at(tail)
+    f.play_flush_all_hot()
+    let next = f.value("musttail call ${f.play_cfg().convention()}i32 ${function}(ptr %m, i32 $entry, i32 $cd, i32 $base, i32 %expected_lr, i32 %host_depth)")
+    f.ret(next)
+    f.at(leave)
+}
+
+/// A singleton `rfi` or `isync` block: run the instruction in the runtime
+/// (`pprt_play_rfi`), which decides as dispatch would whether translated code may go on at
+/// the target (SRR0, or the next instruction after `isync`), and then transfer there in
+/// this host frame, as a native tail transfer does: through the table of direct functions
+/// (`alchemii_play_resume`), entering any block of the target's function with a fresh
+/// slice. The caller's return check stays with the transfer, so a later `blr` back to it
+/// returns here as usual. Everything else unwinds to dispatch with the machine already
+/// where dispatch goes on.
+fn Func.play_direct_rfi(mut f: Func, cx: Cx, block: RegionBlock) {
+    let word = block.insns[0].word
+    if (block.insns[0].op is .InstructionSync) {
+        f.stats.isync += 1
+    } else {
+        f.stats.rfi += 1
+    }
+    // The runtime and the target read every register from the machine.
+    f.play_flush_all_hot()
+    let cd = f.get("i32", "cd")
+    let pc = f.pc(cx.off)
+    let deadline = f.deadline()
+    let id = f.value("call i32 @pprt_play_rfi(ptr %m, i32 $cd, i64 $deadline, i32 $pc, i32 ${c32(word)})")
+    let refused = f.value("icmp eq i32 $id, 0")
+    let (lookup, tail, unwind) = (
+        f.label("prfi_look"),
+        f.label("prfi_tail"),
+        f.label("prfi_unw"),
+    )
+    f.br_if(refused, unwind, lookup, UNLIKELY)
+
+    f.at(lookup)
+    let target = f.mload("i32", f.lay.pc)
+    let resume = f.value("call { ptr, i32 } @alchemii_play_resume(i32 $id, i32 $target)")
+    let function = f.value("extractvalue { ptr, i32 } $resume, 0")
+    let base = f.value("extractvalue { ptr, i32 } $resume, 1")
+    let found = f.value("icmp ne ptr $function, null")
+    let found = f.value("zext i1 $found to i32")
+    let deadline = f.deadline()
+    let fresh = f.value("call i32 @pprt_play_rfi_enter(ptr %m, i64 $deadline, i32 $found, i32 ${c32(word)})")
+    let entered = f.value("icmp sgt i32 $fresh, 0")
+    f.br_if(entered, tail, unwind, LIKELY)
+
+    f.at(tail)
+    if f.play_cfg().elide_call_guards {
+        let clean = f.play_clean()
+        let (ready, invalid) = (f.label("prfi_ready"), f.label("prfi_invalid"))
+        f.br_if(clean, ready, invalid, LIKELY)
+        f.at(invalid)
+        // The runtime already owns the architectural registers and PC.
+        f.count_unwind(.Invalidation)
+        f.line("call void @pprt_play_sync_exit(ptr %m, i32 $fresh)")
+        f.ret(PLAY_UNWIND)
+        f.at(ready)
+    }
+    let entry = f.value("and i32 $id, ${(1u32 << PLAY_REGION_BLOCK_BITS) - 1}")
+    let next = f.value("musttail call ${f.play_cfg().convention()}i32 ${function}(ptr %m, i32 $entry, i32 $fresh, i32 $base, i32 %expected_lr, i32 %host_depth)")
+    f.ret(next)
+
+    // The runtime has charged the time and left the machine where dispatch goes on.
+    f.at(unwind)
+    f.count_unwind(.SlowInstruction)
+    f.ret(PLAY_UNWIND)
+}
+
+fn Func.play_direct_slow_block(mut f: Func, cx: Cx, block: RegionBlock) {
+    f.count_unwind(.SlowInstruction)
+    let ins = block.insns[0]
+    f.play_flush_all()
+    let cd = f.get("i32", "cd")
+    let pc = f.pc(cx.off)
+    f.line("call void @pprt_play_abort(ptr %m, i32 $cd, i64 0, i32 $pc, i32 ${c32(ins.word)}, i32 2)")
+
+    f.ret(PLAY_UNWIND)
+}
+
+fn Func.play_direct_cache_block(mut f: Func, cx: Cx, block: RegionBlock, link: Links, kind: ppc.Cache, address: ppc.Address) {
+    let (slow, done) = (f.label("pcache_slow"), f.label("pcache_done"))
+    let cd_start = f.get("i32", "cd")
+    let cd_start = f.check_block_budget(cx, cd_start, f.cost.to_i32())
+    let cd_next = f.value("sub i32 $cd_start, ${f.cost.to_i32()}")
+
+    let address = f.address(address)
+    let msr = f.mload("i32", f.lay.msr)
+    let dr = f.value("and i32 $msr, ${ppc.MSR_DR}")
+    let mapped = f.nonzero(dr)
+    let page = f.value("lshr i32 $address, 17")
+    let table = f.mbuffer(f.lay.dbat_cache)
+    let pointer = f.guest_pointer(table, page)
+    let flags = f.value("load i8, ptr $pointer, ${TBAA_MACHINE}")
+    let bit = match kind {
+        .Probe => f.lay.cache_probe,
+        .InvalidateData => f.lay.cache_invalidate,
+        .Zero => f.lay.cache_zero,
+        _ => { assert false }
+    }
+    let allowed = f.value("and i8 $flags, $bit")
+    let allowed = f.value("icmp ne i8 $allowed, 0")
+    let safe = if kind == .InvalidateData {
+        let pr = f.value("and i32 $msr, ${ppc.MSR_PR}")
+        let supervisor = f.value("icmp eq i32 $pr, 0")
+        let real = f.value("xor i1 $mapped, true")
+        let allowed = f.value("or i1 $real, $allowed")
+        f.value("and i1 $supervisor, $allowed")
+    } else {
+        f.value("and i1 $mapped, $allowed")
+    }
+
+    if kind == .Zero {
+        let store = f.label("pcache_store")
+        f.br_if(safe, store, slow, LIKELY)
+        f.at(store)
+        let line = f.value("and i32 $address, -32")
+        for (hit, base, offset, mem2) in f.ram_paths(line, 32, true, slow) {
+            f.at(hit)
+            let pending = f.pending_copy(offset, mem2)
+            let write = f.label("pcache_write")
+            f.br_if(pending, slow, write, UNLIKELY)
+            f.at(write)
+            let pointer = f.guest_pointer(base, offset)
+            f.line("store <32 x i8> zeroinitializer, ptr $pointer, align 1, ${TBAA_GUEST}")
+            f.finish_ram_store(offset, 32, mem2, done)
+        }
+    } else {
+        f.br_if(safe, done, slow, LIKELY)
+    }
+
+    f.at(done)
+    f.set("i32", "cd", cd_next)
+    f.play_direct_fallthrough(cx, block, link, cd_next)
+    f.at(slow)
+    f.play_direct_slow_block(cx, block)
+}
+
+/// Whether the direct function of a region is always inlined into its direct callers: a
+/// native, acyclic leaf of at most `INLINE_LEAF_INSNS` guest instructions. Inlining keeps the
+/// callee's code as it is (entry, depth check, budget, exits); it only removes the host call.
+fn inline_leaf(summary: FuncSummary) -> bool {
+    summary.direct_callable
+        && summary.is_leaf
+        && !summary.in_cycle
+        && summary.insn_count <= INLINE_LEAF_INSNS
+}
+
+/// The largest leaf, in guest instructions, that direct callers inline.
+const INLINE_LEAF_INSNS: u64 = 16
+
+/// Emit a direct-callable Play function `@alchemii_play_f{id}` AND its thin `RegionFn` trampoline.
+/// Native functions use precise register tracking (`Precise`) unless a branch the tracking
+/// did not foresee makes the emitter fall back to the plain form.
+///
+/// With `copy`, emit only the function, as an `available_externally` definition for another
+/// shard to inline (the region's own shard defines the symbol and the trampoline).
+fn write_direct_play_region(mut out: str, shard: u64, id: u64, unit: CompiledRegion, links: [Links], summaries: [FuncSummary], cost: u64, wii: bool, play: PlayConfig, lay: Layout, copy: bool, compact: bool, mut counts: Counts) {
+    if compact {
+        // Guest registers stay in the machine: there is nothing to track.
+        let _ = write_direct_play_function(
+            mut out, shard, id, unit, links, summaries, cost, wii, play, lay, false, copy, true, mut counts,
+        )
+        return
+    }
+
+    let text = ""
+    if write_direct_play_function(
+        mut text, shard, id, unit, links, summaries, cost, wii, play, lay, true, copy, false, mut counts,
+    ) {
+        counts.precise[0] += 1
+        out.push(text)
+        return
+    }
+    counts.precise[1] += 1
+    // The block edges `precise_plan` follows should cover every branch the emitter makes, so
+    // `counts.precise[1]` stays zero.
+
+    let _ = write_direct_play_function(
+        mut out, shard, id, unit, links, summaries, cost, wii, play, lay, false, copy, false, mut counts,
+    )
+}
+
+/// The body of `write_direct_play_region`; false when precise tracking met a branch it
+/// did not cover (the text is then incomplete and must be discarded).
+fn write_direct_play_function(mut out: str, shard: u64, id: u64, unit: CompiledRegion, links: [Links], summaries: [FuncSummary], cost: u64, wii: bool, play: PlayConfig, lay: Layout, precise: bool, copy: bool, compact: bool, mut counts: Counts) -> bool {
+    let summary = summaries[id - 1]
+    let locals = RegionLocals.analyze(unit)
+    if compact {
+        let all = locals
+        locals = RegionLocals.default()
+        locals.needs_reload = all.needs_reload
+        locals.has_direct_call = all.has_direct_call
+        locals.has_blr = all.has_blr
+        locals.has_memory = all.has_memory
+        locals.has_multiple = all.has_multiple
+    }
+    // Multiple-register transfers join memory groups here, which need the memory pointers.
+    locals.has_memory = locals.has_memory || locals.has_multiple
+    let fpr_plan = FprPlan.analyze_direct(unit, links, summaries, play.dead_fpr_lanes)
+    let blocks = unit.blocks.len()
+
+    let single_mask = fpr_plan.single_pair_mask()
+    let entry_check_masks: Vec<u32> = Vec.filled(blocks, 0)
+    let union_reload_sp = 0u32
+    let any_entry_check = false
+    if blocks > 1 {
+        let offsets = ["i32 ${block_word(block, compact)}" for block in unit.blocks]
+        out.push("@f${id}.offsets = private unnamed_addr constant [$blocks x i32] [${std.text.join(offsets, ", ")}]\n")
+        for block in 1..blocks {
+            let reload_sp = fpr_plan.block_live_in[block] & single_mask & ~fpr_plan.live_in
+            let check_dp = fpr_plan.must_single_in[block]
+            let check_ps0 = fpr_plan.entry_ps0_check[block]
+            let mask = reload_sp | check_dp | check_ps0
+            entry_check_masks[block] = mask
+            union_reload_sp |= reload_sp
+            any_entry_check = any_entry_check || mask != 0
+        }
+        if any_entry_check {
+            let masks = ["i32 ${c32(mask)}" for mask in entry_check_masks]
+            out.push("@f${id}.check_masks = private unnamed_addr constant [$blocks x i32] [${std.text.join(masks, ", ")}]\n")
+        }
+    }
+
+    // 1. Direct-call Play function `@alchemii_play_f{id}`.
+    let attr = if compact {
+        "#4"
+    } else if inline_leaf(summary) {
+        // `alwaysinline nounwind`: without it LLVM's cost model keeps most of these calls.
+        "#2"
+    } else if summary.is_leaf && summary.insn_count <= 48 && !summary.in_cycle {
+        "#3"
+    } else {
+        "#0"
+    }
+    let psym = play_symbol(id)
+    let linkage = if copy { "available_externally " } else { "" }
+    out.push("define ${linkage}${play.convention()}i32 ${psym}(ptr noalias noundef nonnull %m, i32 noundef %entry, i32 noundef %cd_in, i32 noundef %base_pc, i32 noundef %expected_lr, i32 noundef %host_depth) $attr {\nstart:\n")
+
+    let f = blank_func(lay, locals, cost, wii, .Some(play.clone()))
+    f.compact = compact
+    f.near = near_summaries(id, links, summaries)
+    f.fpr_plan = move fpr_plan
+    f.id = id
+    f.shard = shard
+    f.polls = [.None for _ in 0..blocks]
+    if play.fifo_groups && !compact && locals.has_memory { f.fifo_sites = fifo_plan(unit.blocks) }
+    f.copy_loops = copy_loop_sites(unit)
+    let moving = moving_plan(unit.blocks, f.copy_loops, play.cache_moving)
+    if play.groups && !compact { f.groups = groups_plan(unit.blocks, f.copy_loops) }
+    if play.groups && !compact && play.ways > 0 { f.selects = selects_plan(unit.blocks, f.groups, f.copy_loops, play.ways, play.fields) }
+
+    for (reg, _, used, _) in f.registers() {
+        if used {
+            let (_, name, _) = f.slot(reg)
+            f.line("%$name = alloca i32")
+        }
+    }
+    if precise {
+        let (dirty_in, loops) = precise_plan(unit, play.homes)
+        let written: u64 = 0
+        for entry in f.registers() { if entry.3 { written |= entry.1 } }
+        f.precise = Precise { on: true, dirty: 0, dirty_in, loops, in_loop: false, violated: false, written }
+        f.line("%abort_dirty = alloca i64")
+        f.set("i64", "abort_dirty", "${written}")
+    }
+    f.play_allocas()
+    if moving.place.is_some() { f.line("%moving_base = alloca i32") }
+    f.copy_loop_allocas()
+    if play.fields && !compact {
+        f.fields = fields_plan(unit)
+        f.fields_allocas()
+    }
+    if compact {
+        for name in ["cd", "mem_mask", "abort_code"] {
+            f.line("%$name = alloca i32")
+        }
+        f.line("%scratch = alloca i64")
+        f.set("i32", "cd", "%cd_in")
+        f.set("i32", "abort_code", "0")
+    } else {
+        for (ty, name) in [
+            ("i32", "cd"),
+            ("i32", "mem_mask"),
+            ("i64", "load_view"),
+            ("i64", "scratch"),
+            ("i32", "abort_pc"),
+            ("i32", "abort_info"),
+            ("i32", "device_exit"),
+        ] {
+            f.line("%$name = alloca $ty")
+        }
+        f.set("i32", "cd", "%cd_in")
+        f.set("i32", "abort_pc", "0")
+        f.set("i32", "abort_info", "0")
+        f.set("i32", "device_exit", "0")
+    }
+
+    // A verified dispatch entry can still require entry checks for other regions.
+    // Allow that entry at depth zero, but refuse its direct calls at the callee's
+    // entry, before that callee can execute guest code or write any registers.
+    let entry_mode = if play.elide_call_guards && f.record_words() {
+        f.mload("i32", f.lay.interval)
+    } else { "" }
+    if play.elide_call_guards {
+        let guarded = if entry_mode.is_empty() { f.entry_check(false) } else {
+            let check = f.value("and i32 $entry_mode, 16711680")
+            f.value("icmp ne i32 $check, 0")
+        }
+        f.br_if(guarded, "call_guard_depth", "call_ready", UNLIKELY)
+        f.at("call_guard_depth")
+        let nested = f.value("icmp ne i32 %host_depth, 0")
+        f.br_if(nested, "call_guard", "call_ready", "")
+        f.at("call_guard")
+        let target = if blocks == 1 { "%base_pc" } else {
+            let index = f.value("zext i32 %entry to i64")
+            let at = f.value("getelementptr inbounds [$blocks x i32], ptr @f${id}.offsets, i64 0, i64 $index")
+            let offset = f.value("load i32, ptr $at")
+            let offset = block_offset(mut f, offset, compact)
+            f.value("add i32 %base_pc, $offset")
+        }
+        let nested_caller = f.value("icmp ugt i32 %host_depth, 1")
+        let nested_caller = f.value("zext i1 $nested_caller to i64")
+        let counter = play.play_lay.unwinds + 8 * PlayUnwind.CallGuard.number()
+        let count = f.mload("i64", counter)
+        let next = f.value("add i64 $count, $nested_caller")
+        f.mstore("i64", next, counter)
+        f.line("call void @pprt_play_sync_exit(ptr %m, i32 %cd_in)")
+        f.mstore("i32", target, f.lay.pc)
+        f.ret(PLAY_UNWIND)
+        f.at("call_ready")
+    }
+    f.line("%next_depth = add i32 %host_depth, 1")
+    // `leaf-depth`: a native leaf calls nothing and transfers nowhere, so it adds one frame
+    // at most to a depth its caller already checked.
+    if !summary.is_leaf {
+        let deep = f.value("icmp uge i32 %host_depth, 64")
+        f.br_if(deep, "depth_bail", "depth_ok", UNLIKELY)
+        f.at("depth_bail")
+
+        if compact {
+            f.compact_bail(blocks)
+        } else {
+            f.count_unwind(.Depth)
+            f.line("call void @pprt_play_sync_exit(ptr %m, i32 %cd_in)")
+            if blocks == 1 {
+                f.mstore("i32", "%base_pc", lay.pc)
+            } else {
+                let idx = f.value("zext i32 %entry to i64")
+                let off_ptr = f.value("getelementptr inbounds [$blocks x i32], ptr @f${id}.offsets, i64 0, i64 $idx")
+                let off_val = f.value("load i32, ptr $off_ptr")
+                let cur_pc = f.value("add i32 %base_pc, $off_val")
+                f.mstore("i32", cur_pc, lay.pc)
+            }
+            f.ret(PLAY_UNWIND)
+        }
+        f.at("depth_ok")
+    }
+
+    if locals.has_memory {
+        let mem1 = f.fixed_pointer(lay.mem1)
+        f.line("%mem1 = inttoptr i64 $mem1 to ptr")
+        let mem2 = f.fixed_pointer(lay.mem2)
+        f.line("%mem2 = inttoptr i64 $mem2 to ptr")
+        f.play_load_pointers()
+        f.play_reload_mem_mask_from(entry_mode)
+    }
+    f.reload()
+    let shared_places = f.moving_shared(moving)
+
+    if blocks == 1 {
+        f.br("b0")
+    } else {
+        let is_zero = f.value("icmp eq i32 %entry, 0")
+        // Coming back to where a call or an event left is as common as a first entry.
+        f.br_if(is_zero, "b0", "entry_switch", "")
+        f.at("entry_switch")
+        if any_entry_check {
+            let valid = f.value("icmp ult i32 %entry, $blocks")
+            f.br_if(valid, "esw_ok", "bad_entry", LIKELY)
+            f.at("esw_ok")
+            let idx = f.value("zext i32 %entry to i64")
+            let mptr = f.value("getelementptr inbounds [$blocks x i32], ptr @f${id}.check_masks, i64 0, i64 $idx")
+            let mask = f.value("load i32, ptr $mptr")
+            let need = f.value("icmp ne i32 $mask, 0")
+            f.br_if(need, "esw_chk", "esw_go", "")
+            f.at("esw_chk")
+            let fpr_base = f.mptr(lay.fpr)
+            let chk = f.value("call i1 @play_check_fpr_mask(ptr $fpr_base, i32 $mask)")
+            let prev = f.get("i1", "play_fpr_ok")
+            let ok = f.value("and i1 $prev, $chk")
+            f.set("i1", "play_fpr_ok", ok)
+            f.play_refresh_fp_ok()
+            let reload = union_reload_sp
+            while reload != 0 {
+                let r = reload.trailing_zeros().to_u8()
+                reload &= reload - 1
+                f.play_reload_single_unchecked(r)
+            }
+            f.br("esw_go")
+            f.at("esw_go")
+        }
+        let within = f.groups.inner.any({ inner => inner })
+        let cases = std.text.join([" i32 $block, label %b$block" for block in 1..blocks if !f.grouped(block) && !(moving.shared && moving_block(unit.blocks[block]).is_some())], "")
+        // Nothing is held yet, and the locals say so (`fields_allocas`).
+        for block in 1..blocks { f.ways.ready.push("b$block") }
+        f.line("switch i32 %entry, label %${if within { "within" } else { "bad_entry" }} [$cases ]")
+        f.open = false
+        if within {
+            // Only an event leaves a function within a group. One more than the blocks, as the test above may have settled the
+            // other number, and with it goes the weight. The switch refuses it.
+            f.at("within")
+            let known = f.value("icmp ult i32 %entry, ${blocks + 1}")
+            f.br_if(known, "within_group", "bad_entry", UNLIKELY)
+            f.at("within_group")
+            let cases = std.text.join([" i32 $block, label %b$block" for block in 1..blocks if f.grouped(block)], "")
+            for block in 1..blocks { f.ways.ready.push("b$block") }
+            f.line("switch i32 %entry, label %bad_entry [$cases ]")
+            f.open = false
+        }
+        f.at("bad_entry")
+
+        f.ret(PLAY_UNWIND)
+    }
+
+    for index in 0..unit.blocks.len() {
+        let block = unit.blocks[index]
+        f.block = index
+        f.at("b$index")
+        f.precise_enter_block(index)
+        f.fields_enter_block(index)
+        let cx = Cx {
+            index,
+            off: block.offset,
+            total: block.insns.len(),
+            time: "",
+        }
+        if block.insns[0].moving is .Some(instruction) {
+            f.moving_head(cx, instruction, shared_places, moving)
+        }
+        if uses_block_body(block) {
+            f.play_direct_block(mut cx, unit.blocks, links[index])
+        } else if inline_cache(block) is .Some((kind, address)) {
+            f.play_direct_cache_block(cx, block, links[index], kind, address)
+        } else if (block.insns[0].op is .ReturnFromInterrupt | .InstructionSync) {
+            f.play_direct_rfi(cx, block)
+        } else {
+            f.play_direct_slow_block(cx, block)
+        }
+        if f.open {
+            let cd_cur = f.get("i32", "cd")
+            f.play_direct_fallthrough(cx, block, links[index], cd_cur)
+        }
+    }
+
+    f.fields.held = 0
+    f.at("abort")
+    f.join_fields()
+    if f.precise.on {
+        f.play_flush_abort()
+    } else {
+        f.play_flush_all()
+    }
+    if compact {
+        f.compact_abort_exit(unit)
+    } else {
+        let cd_now = f.get("i32", "cd")
+        let abort_pc = f.get("i32", "abort_pc")
+        let abort_info = f.get("i32", "abort_info")
+        let device_exit = f.get("i32", "device_exit")
+        if play.elide_call_guards {
+            f.line("call void @play_abort_checked(ptr %m, i32 $cd_now, i32 $abort_pc, i32 $abort_info, i32 $device_exit, i32 %host_depth)")
+        } else {
+            let device = f.value("icmp eq i32 $device_exit, 1")
+            // Only the originating frame counts the unwind, even if many callers propagate it.
+            let kind = f.value("select i1 $device, i64 ${PlayUnwind.Device.number()}, i64 ${PlayUnwind.BlockAbort.number()}")
+            let base = f.mptr(play.play_lay.unwinds)
+            let counter = f.value("getelementptr i64, ptr $base, i64 $kind")
+            let count = f.value("load i64, ptr $counter")
+            let nested = f.nested()
+            let next = f.value("add i64 $count, $nested")
+            f.line("store i64 $next, ptr $counter")
+
+            f.line("call void @pprt_play_abort(ptr %m, i32 $cd_now, i64 0, i32 $abort_pc, i32 $abort_info, i32 $device_exit)")
+
+        }
+        f.ret(PLAY_UNWIND)
+    }
+
+    if f.precise.violated {
+        counts.add(f.stats)
+        return false
+    }
+    out.push(f.text)
+    out.push("}\n\n")
+    if copy {
+        // The owning shard emits the shared write-back (never outlined for an inlined leaf)
+        // and the trampoline.
+        assert !f.outline_play_flush()
+        counts.add(f.stats)
+        return true
+    }
+
+    if f.outline_play_flush() {
+        let slots = f.play_flush_slots()
+        out.push("define internal fastcc void @play_flush_${id}(ptr %m")
+        if f.precise.on {
+            out.push(", i64 %dirty")
+        }
+        for (ty, name) in slots {
+            out.push(", $ty %in_$name")
+        }
+        out.push(") cold noinline nounwind {\nstart:\n")
+        f.text = ""
+        f.open = true
+        for (ty, name) in slots {
+            f.line("%$name = alloca $ty")
+            f.set(ty, name, "%in_$name")
+        }
+        if f.precise.on {
+            // Store the register locals `%dirty` names; the others keep the machine's copy.
+            f.precise_flush_selected("%dirty")
+            for r in 0..32u8 {
+                if f.fpr_plan.is_written(r) {
+                    f.play_flush_fpr(r)
+                }
+            }
+        } else {
+            f.play_inline_flush_all()
+        }
+        out.push(f.text)
+        out.push("  ret void\n}\n\n")
+    }
+
+    counts.add(f.stats)
+
+    // 2. Thin `RegionFn` trampoline for dispatch table entry (`run_regions` / indirect calls).
+    out.push("define internal i32 ${symbol(shard, id)}(ptr noalias noundef nonnull %m, i32 noundef %entry, i64 noundef %deadline, i32 noundef %depth) #0 {\nstart:\n")
+    let t = blank_func(lay, locals, cost, wii, .Some(play.clone()))
+    t.direct_play = false
+    t.id = id
+    t.shard = shard
+
+    let pc = t.mload("i32", lay.pc)
+    if blocks == 1 {
+        t.line("%base_pc = add i32 $pc, 0")
+    } else {
+        let valid = t.value("icmp ult i32 %entry, $blocks")
+        t.br_if(valid, "known", "nothing", LIKELY)
+        t.at("known")
+        let idx = t.value("zext i32 %entry to i64")
+        let off_ptr = t.value("getelementptr inbounds [$blocks x i32], ptr @f${id}.offsets, i64 0, i64 $idx")
+        let off_val = t.value("load i32, ptr $off_ptr")
+        let off_val = block_offset(mut t, off_val, compact)
+        t.line("%base_pc = sub i32 $pc, $off_val")
+    }
+    let check = t.entry_check(false)
+    t.br_if(check, "verify", "enter", UNLIKELY)
+    t.at("verify")
+    let end = t.pc(unit.span_bytes.saturating_sub(4))
+    let valid = t.value("call i32 @pprt_verify_region_entry(ptr %m, i32 %base_pc, i32 $end, i32 $id, i32 %entry)")
+    let valid = t.nonzero(valid)
+    t.br_if(valid, "enter", "refused", LIKELY)
+    t.at("refused")
+    t.line("call void @pprt_boundary_step(ptr %m, i64 %deadline)")
+    t.ret("0")
+
+    t.at("enter")
+    // The shared driver enters the slice, calls the function and dispatches what follows
+    // (`play_drive`).
+    let next = t.value("tail call i32 @alchemii_play_drive(ptr %m, ptr $psym, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth)")
+    t.ret(next)
+    t.at("nothing")
+    t.ret("0")
+
+    out.push(t.text)
+    out.push("}\n\n")
+    true
+}
+
+/// `@alchemii_play_drive`, which every direct Play function's trampoline calls once it has
+/// checked the entry: what each trampoline did before, and the dispatch loop of
+/// `run_regions` for the direct functions that follow.
+///
+/// It enters a slice (`pprt_play_enter_slice`; at zero the boundary path steps, as before),
+/// records the dispatch depth (`PlayState::entry_depth`) and calls the function with its
+/// caller's return address. After a normal return `pprt_play_return`, else
+/// `pprt_play_redispatch`, does what the trampoline then did and returns the next dispatch
+/// id. At dispatch depth zero, with entry checks off, it has also started the slice that
+/// the next region's trampoline would start first (`Machine::play_redispatch`): when that
+/// region has a direct function (`alchemii_play_resume`) the driver goes on with it here,
+/// exactly as `run_regions` would after calling its trampoline, which would have checked
+/// nothing else. Every other id goes back to the caller.
+///
+/// Direct functions read the run deadline (`PlayState::deadline`), which the driver stores
+/// before its first call, and the stale flag (`PlayState::stale`), which it clears before
+/// each call. On the way out it puts the deadline back and leaves the flag set if it was set
+/// before or code bindings changed meanwhile, so direct frames of an enclosing run, if
+/// runtime code under them reached this driver, see both as if it had not run.
+fn play_drive(lay: Layout, play: PlayConfig) -> str {
+    let mask = (1u32 << PLAY_REGION_BLOCK_BITS) - 1
+    let (lr, pc, depth) = (lay.lr, lay.pc, play.play_lay.entry_depth)
+    let (deadline, stale, code_dirty) = (
+        play.play_lay.deadline,
+        play.play_lay.stale,
+        play.play_lay.code_dirty,
+    )
+    "declare i32 @pprt_play_enter_slice(ptr, i64)\ndeclare void @pprt_boundary_step(ptr, i64)\ndeclare i64 @pprt_play_return(ptr, i32, i32, i64, i32)\ndeclare i64 @pprt_play_redispatch(ptr, i64, i32)\ndefine hidden i32 @alchemii_play_drive(ptr noalias noundef nonnull %m, ptr %function, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth) nounwind {\nstart:\n  %deadline_slot = getelementptr inbounds i8, ptr %m, i64 $deadline\n  %saved_deadline = load i64, ptr %deadline_slot\n  store i64 %deadline, ptr %deadline_slot\n  %stale_slot = getelementptr inbounds i8, ptr %m, i64 $stale\n  %saved_stale = load i32, ptr %stale_slot\n  %code_slot = getelementptr inbounds i8, ptr %m, i64 $code_dirty\n  %saved_code = load i32, ptr %code_slot\n  %first = call i32 @pprt_play_enter_slice(ptr %m, i64 %deadline)\n  br label %check\ncheck:\n  %f = phi ptr [ %function, %start ], [ %next_function, %resume ]\n  %e = phi i32 [ %entry, %start ], [ %next_entry, %resume ]\n  %b = phi i32 [ %base_pc, %start ], [ %next_base, %resume ]\n  %cd = phi i32 [ %first, %start ], [ %next_cd, %resume ]\n  %ready = icmp sgt i32 %cd, 0\n  br i1 %ready, label %go, label %refused, !prof !0\nrefused:\n  call void @pprt_boundary_step(ptr %m, i64 %deadline)\n  br label %finish\ngo:\n  %depth_slot = getelementptr inbounds i8, ptr %m, i64 $depth\n  store i32 %depth, ptr %depth_slot\n  store i32 0, ptr %stale_slot\n  %lr_slot = getelementptr inbounds i8, ptr %m, i64 $lr\n  %lr = load i32, ptr %lr_slot\n  %top_lr = and i32 %lr, -4\n  %ret_cd = call ${play.convention()}i32 %f(ptr %m, i32 %e, i32 %cd, i32 %b, i32 %top_lr, i32 0)\n  %normal = icmp ne i32 %ret_cd, ${PLAY_UNWIND}\n  br i1 %normal, label %returned, label %unwound\nreturned:\n  %after_return = call i64 @pprt_play_return(ptr %m, i32 %ret_cd, i32 %top_lr, i64 %deadline, i32 %depth)\n  br label %after\nunwound:\n  %after_unwind = call i64 @pprt_play_redispatch(ptr %m, i64 %deadline, i32 %depth)\n  br label %after\nafter:\n  %packed = phi i64 [ %after_return, %returned ], [ %after_unwind, %unwound ]\n  %next = trunc i64 %packed to i32\n  %high = lshr i64 %packed, 32\n  %started = trunc i64 %high to i32\n  %entered = icmp ne i32 %started, 0\n  br i1 %entered, label %lookup, label %leave, !prof !0\nlookup:\n  %pc_slot = getelementptr inbounds i8, ptr %m, i64 $pc\n  %target = load i32, ptr %pc_slot\n  %found = call { ptr, i32 } @alchemii_play_resume(i32 %next, i32 %target)\n  %next_function = extractvalue { ptr, i32 } %found, 0\n  %direct = icmp ne ptr %next_function, null\n  br i1 %direct, label %resume, label %leave, !prof !0\nresume:\n  %next_base = extractvalue { ptr, i32 } %found, 1\n  %next_entry = and i32 %next, $mask\n  %next_cd = sub i32 %started, 1\n  br label %check\nleave:\n  br label %finish\nfinish:\n  %result = phi i32 [ 0, %refused ], [ %next, %leave ]\n  store i64 %saved_deadline, ptr %deadline_slot\n  %code = load i32, ptr %code_slot\n  %moved = icmp ne i32 %code, %saved_code\n  %moved32 = zext i1 %moved to i32\n  %stale_out = or i32 %saved_stale, %moved32\n  store i32 %stale_out, ptr %stale_slot\n  ret i32 %result\n}\n!0 = !{!\"branch_weights\", i32 4095, i32 1}\n"
+}

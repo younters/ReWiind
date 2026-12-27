@@ -1,0 +1,124 @@
+/// How translated shards become objects: one set of clang flags for every build.
+namespace recompiler
+
+/// `ALCHEMII_CLANG`, else Homebrew's clang, else the one on the search path.
+pub fn clang_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ALCHEMII_CLANG") is .Some(path) { return path.clone() }
+    for path in ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"] {
+        if is_file(path) { return path.clone() }
+    }
+    "clang"
+}
+
+/// The clang triple for a Rust target. Apple targets carry the deployment version Rust links for,
+/// so the linker does not see objects built for a newer system. `version` is the one asked for.
+pub fn clang_triple(target: str, version: Option<str>) -> str {
+    if target == "aarch64-apple-darwin" { return "arm64-apple-macosx${version ?? "11.0"}" }
+    if target == "x86_64-apple-darwin" { return "x86_64-apple-macosx${version ?? "10.12"}" }
+    target.clone()
+}
+
+/// The deployment version the environment asks for.
+fn deployment() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("MACOSX_DEPLOYMENT_TARGET") }
+
+/// Whether `ld.lld` is on the search path, where the C compiler driver looks for it.
+fn lld_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return false }
+    for directory in path.split(":") { if is_file(std.path.join(directory, "ld.lld")) { return true } }
+    false
+}
+
+/// The arguments of clang for one module.
+pub fn clang_arguments(triple: str, target: str, module: str, object: str) -> Vec<str> {
+    let out: Vec<str> = ["--target=$triple", "-c"]
+    if !target.contains("windows") { out.push("-fPIC") }
+    // Order each function's blocks by the ext-TSP model over the emitted branch weights. The default
+    // placement keeps a cold block (a store-hook call, a slow access) between a hot block and its
+    // hot successor inside loops, so the hot path jumps over it and the cold bytes share its cache
+    // lines. Translated code is fetch-bound on the larger games, and the layout changes no result.
+    out.push("-mllvm")
+    out.push("-enable-ext-tsp-block-placement")
+    out.push("-Wno-override-module")
+    // Spec 05 section 6: code no recorded run reached.
+    out.push(if file_stem(file_name(module)).ends_with("-cold") { "-O0" } else { "-O1" })
+    out.push("-o")
+    out.push(object.clone())
+    out.push(module.clone())
+    out
+}
+
+/// "<done> <total>" in the file `ALCHEMII_PROGRESS` names, for the home menu.
+struct Progress { file: Option<str>, total: u64 }
+
+fn Progress.new(total: u64) -> Progress needs { std.sys.Env } {
+    Progress { file: std.sys.Env.var("ALCHEMII_PROGRESS"), total }
+}
+
+/// A file that cannot be written stops no build.
+fn Progress.write(p: Progress, done: u64) needs { std.sys.Fs } {
+    if p.file is .Some(file) {
+        let _ = try std.sys.write_text(file, "$done ${p.total}")
+    }
+}
+
+struct Module { source: str, object: str, function_sections: bool }
+
+/// Compiles LLVM modules into `out`, up to `workers` at a time, and returns the objects in order.
+pub fn compile_modules(clang: str, target: str, modules: [str], out: str, workers: u64, function_sections: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { BuildError }
+{
+    let list = [Module { source: path.clone(), object: std.path.join(out, "${file_stem(file_name(path))}.o"), function_sections } for path in modules]
+    let objects: Vec<str> = [m.object.clone() for m in list]
+    if modules.len == 0 {
+        // Nothing left to compile.
+        Progress.new(1).write(1)
+        return objects
+    }
+    let progress = Progress.new(modules.len)
+    progress.write(0)
+    let triple = clang_triple(target, deployment())
+    // The lock keeps the count in the file from going back.
+    let done = std.sync.Mutex.new(0u64)
+    let next = std.sync.Atomic.new(0u64)
+    let seats: Vec<u64> = [n for n in 0..std.num.max(std.num.min(workers, modules.len), 1)]
+    let work = std.tasks.par_map_dynamic(seats, 1, { _ => compile_next(clang, triple, target, list, progress, next, done) })
+    let _ = std.sync.Mutex.into_inner(move done)
+    for failure in work { if !failure.is_empty() { fail BuildError { message: failure.clone() } } }
+    objects
+}
+
+/// Compiles modules until none is left, or one fails: then its error.
+fn compile_next(
+    clang: str, triple: str, target: str, list: Vec<Module>, progress: Progress, next: std.sync.Atomic<u64>, done: std.sync.Mutex<u64>,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let index = next.fetch_add(1, .Relaxed)
+        if index >= list.len() { return "" }
+        let failure = compile_one(clang, triple, target, list[index])
+        if !failure.is_empty() {
+            // The other workers stop at their next module.
+            next.store(list.len(), .Relaxed)
+            return failure
+        }
+        done.with({ mut n =>
+            n += 1
+            progress.write(n)
+        })
+        continue
+    }
+}
+
+/// Compiles one module and gives the error, which is empty when there is none.
+fn compile_one(clang: str, triple: str, target: str, module: Module) -> str needs { std.sys.Process } {
+    let command = std.sys.command(clang)
+    command.args = clang_arguments(triple, target, module.source, module.object)
+    if module.function_sections { command.args.push("-ffunction-sections") }
+    try {
+        let result = std.sys.Process.run_status(command)?
+        if succeeded(result) { "" } else { "$clang failed on ${module.source}: ${result.stderr}" }
+    } catch {
+        e => "cannot run $clang (${io_failed(e).message}); install clang or set ALCHEMII_CLANG"
+    }
+}
+
+pub fn succeeded(o: std.sys.Output) -> bool { if o.status is .Code { code } { code == 0 } else { false } }

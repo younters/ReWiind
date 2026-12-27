@@ -1,0 +1,394 @@
+/// The C ABI for the tests in crates/runtime: runs a list of recorded operations on a device with a
+/// small machine around it, and writes down what each gives.
+namespace hw_dsp.abi
+
+/// The operations' arguments, and the results so far.
+priv struct Tape {
+    script: [u8]
+    at: u64 = 0
+    out: std.bytes.Bytes
+}
+
+priv fn Tape.u8(mut t: Tape) -> u8 {
+    t.at += 1
+    t.script[t.at - 1]
+}
+
+priv fn Tape.flag(mut t: Tape) -> bool { t.u8() != 0 }
+
+priv fn Tape.u32(mut t: Tape) -> u32 {
+    t.at += 4
+    std.bytes.load_u32_le(t.script, t.at - 4)
+}
+
+priv fn Tape.u64(mut t: Tape) -> u64 {
+    let low = t.u32().to_u64()
+    low | t.u32().to_u64() << 32
+}
+
+priv fn Tape.bytes(mut t: Tape) -> [u8] {
+    let length = t.u64()
+    t.at += length
+    t.script[t.at - length..t.at]
+}
+
+/// `to_vec` copies item by item.
+priv fn copied(bytes: [u8]) -> Vec<u8> {
+    let copy = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+    copy.into_vec()
+}
+
+priv fn Tape.words(mut t: Tape) -> Option<Vec<u16>> {
+    if !t.flag() { return .None }
+    let bytes = t.bytes()
+    .Some([std.bytes.load_u16_be(bytes, i * 2) for i in 0..bytes.len() / 2])
+}
+
+priv fn Tape.put(mut t: Tape, value: u64) { t.out.push_u64_le(value) }
+
+priv fn Tape.put_maybe(mut t: Tape, value: Option<u64>) {
+    t.put(if value.is_some() { 1 } else { 0 })
+    t.put(value ?? 0)
+}
+
+priv fn Tape.put_bytes(mut t: Tape, value: [u8]) {
+    t.put(value.len())
+    t.out.push_bytes(value)
+}
+
+/// Keeps what the device tells its machine.
+priv struct Recorder {
+    lines: Vec<str> = []
+    blocks: Vec<hw_dsp.AudioBlock> = []
+    busy: bool = false
+    /// Frame copies that the renderer still owes: where each goes, and its bytes.
+    owes: Vec<(u32, Vec<u8>)> = []
+}
+
+priv fn overlaps(copy: (u32, Vec<u8>), start: u64, end: u64) -> bool {
+    copy.0.to_u64() < end && start < copy.0.to_u64() + copy.1.len()
+}
+
+impl hw_dsp.Machine for Recorder {
+    fn log_line(mut machine: Recorder, line: str) { machine.lines.push(line.clone()) }
+
+    fn play_audio_block(mut machine: Recorder, block: hw_dsp.AudioBlock) { machine.blocks.push(block.clone()) }
+
+    fn note_dsp_work(mut machine: Recorder, busy: bool) { machine.busy = busy }
+
+    fn any_frame_copy_pending(machine: Recorder) -> bool { !machine.owes.is_empty() }
+
+    /// The copies are of whole lines.
+    fn frame_copy_pending(machine: Recorder, memory: hw_dsp.Memory, address: u32, len: u64, reach: hw_dsp.Reach) -> bool {
+        for copy in machine.owes { if overlaps(copy, address.to_u64(), address.to_u64() + len) { return true } }
+        false
+    }
+
+    fn finish_frame_copies(mut machine: Recorder, mut memory: hw_dsp.Memory, time: u64, range: Option<(u32, u64)>, overwrite: bool) {
+        let (start, end) = if range is .Some(part) { (part.0.to_u64(), part.0.to_u64() + part.1) } else { (0u64, u64.MAX) }
+        let left: Vec<(u32, Vec<u8>)> = []
+        for copy in std.mem.take(mut machine.owes) {
+            if overlaps(copy, start, end) {
+                machine.lines.push("copy to ${copy.0}")
+                memory.write_copy(copy.0, copy.1)
+            } else { left.push(copy.clone()) }
+        }
+        machine.owes = move left
+    }
+}
+
+/// Runs each quantum when it is waited for.
+priv struct Inline { jobs: Vec<hw_dsp.Quantum> = [] }
+
+impl hw_dsp.Executor for Inline {
+    fn submit_quantum(mut executor: Inline, move job: hw_dsp.Quantum) -> Result<(), str> {
+        executor.jobs.push(move job)
+        .Ok(())
+    }
+
+    fn receive_quantum(mut executor: Inline) -> Result<hw_dsp.Quantum, str> {
+        let .Some(job) = executor.jobs.try_pop() else { return .Err("no quantum") }
+        job.run({ => false })
+        .Ok(move job)
+    }
+}
+
+priv struct Bench {
+    device: hw_dsp.Dsp
+    audio: hw_dsp.Audio
+    executor: Inline
+    cx: hw_dsp.Context<Recorder>
+}
+
+priv fn Bench.new(mut t: Tape) -> Bench {
+    let wii = t.flag()
+    let hz = t.u32()
+    let mem1 = hw_dsp.Ram.new(t.u64())
+    let mem2 = hw_dsp.Ram.new(t.u64())
+    let pages = hw_dsp.Dirty.new(mem1.len(), mem2.len(), hw_dsp.AUX_SIZE)
+    Bench {
+        device: hw_dsp.Dsp.new(),
+        audio: hw_dsp.Audio.new(),
+        executor: Inline {},
+        cx: hw_dsp.Context {
+            time: 0,
+            hz,
+            profile: if wii { .Wii } else { .GameCube },
+            memory: hw_dsp.Memory {
+                mem1: move mem1,
+                mem2: move mem2,
+                changes: hw_dsp.Changes { recording: .Pages, pages: move pages },
+            },
+            machine: Recorder {},
+        },
+    }
+}
+
+/// Runs `script`. Each result has its length in front. Returns the length written, or less than zero.
+@export("alchemii_hw_dsp_run")
+pub fn run(script: [u8], mut out: [u8]) -> i64 {
+    let t = Tape { script, out: std.bytes.Bytes.new() }
+    let b = Bench.new(mut t)
+    t.out.reserve(out.len())
+    let starts: Vec<u64> = []
+    while t.at < script.len() {
+        starts.push(t.out.view_of().len())
+        t.put(0)
+        b.step(mut t)
+    }
+    let bytes = t.out.view_of()
+    if bytes.len() > out.len() { return -2 }
+    out.copy_bytes(bytes)
+    let end = bytes.len()
+    for i in 0..starts.len() {
+        let start = starts[starts.len() - 1 - i]
+        std.bytes.store_u32_le_slice(mut out, start, (end - start - 8).to_u32())
+        end = start
+    }
+    bytes.len().to_i64()
+}
+
+priv fn Bench.step(mut b: Bench, mut t: Tape) {
+    match t.u8() {
+        0 => {
+            let address = t.u32()
+            let bytes = t.bytes()
+            b.store(address, bytes)
+        }
+        1 => {
+            // A read as the machine does it.
+            b.cx.time = t.u64()
+            let offset = t.u32()
+            let width = t.u8()
+            b.device.observe_read(offset, width)
+            let (value, consumed) = b.device.read(offset, width)
+            if consumed { b.device.note_mail_taken(b.cx.time) }
+            t.put_maybe(if value is .Some(word) { .Some(word.to_u64()) } else { .None })
+            t.put(if consumed { 1 } else { 0 })
+        }
+        2 => {
+            b.cx.time = t.u64()
+            let offset = t.u32()
+            let width = t.u8()
+            let value = t.u32()
+            let claimed = b.device.write(offset, width, value, mut b.cx, b.audio.dsp_rate())
+            t.put(if claimed { 1 } else { 0 })
+        }
+        3 => {
+            b.cx.time = t.u64()
+            t.put(if b.device.sync(mut b.cx) { 1 } else { 0 })
+        }
+        4 => {
+            let event = t.u8().to_u64()
+            b.cx.time = t.u64()
+            b.device.service(event, mut b.cx, b.audio.dsp_rate())
+        }
+        5 => b.schedule(mut t)
+        6 => {
+            let address = t.u32()
+            let length = t.u64()
+            if b.cx.memory.read(address, length) is .Some(bytes) { t.put_bytes(bytes) } else { t.put(u64.MAX) }
+        }
+        7 => {
+            let start = t.u64()
+            let length = t.u64()
+            t.put_bytes(b.device.auxiliary_ram()[start..start + length])
+        }
+        8 => t.put_bytes(std.json.encode(b.device))
+        9 => {
+            let text = copied(t.bytes())
+            b.load(text, mut t)
+        }
+        10 => {
+            let silent = t.flag()
+            let roms = hw_dsp.Roms { instructions: t.words(), coefficients: t.words() }
+            b.cx.time = t.u64()
+            t.put(if b.device.configure(silent, roms, mut b.cx) { 1 } else { 0 })
+        }
+        11 => b.device.request_audio_hle()
+        12 => b.device.request_play_audio()
+        13 => b.device.set_stepwise(t.flag())
+        24 => {
+            // The port's own save, at the time of the last operation.
+            b.device.rollback_trial()
+            b.device.reify_snapshot(mut b.cx)
+            let text = std.json.encode(b.device)
+            let bytes = std.bytes.of_str(text)
+            b.load(bytes, mut t)
+        }
+        23 => b.device.set_lists_as_rust(t.flag())
+        25 => b.device.set_reads_ahead(t.flag())
+        26 => {
+            let counts = b.device.ahead_counts()
+            for count in [counts.groups, counts.undone, counts.compared, counts.changed] { t.put(count) }
+        }
+        14 => {
+            let cycles = t.u64()
+            let mailbox = t.u64()
+            let last_end = t.u64()
+            b.device.rollback_trial()
+            b.device.start_quanta(cycles, mailbox, last_end)
+        }
+        15 => {
+            let launch = t.flag()
+            b.cx.time = t.u64()
+            let result = b.device.advance_quantum(mut b.cx, mut b.executor, launch, b.audio.dsp_rate())
+            t.put(if result is .Ok(_) { 1 } else { 0 })
+        }
+        16 => t.put_maybe(b.device.stop_quanta())
+        17 => b.drain(mut t)
+        18 => {
+            let counts = b.device.dry_statistics()
+            for count in [counts.runs, counts.steps, counts.syncs, counts.reached, counts.covered] { t.put(count) }
+        }
+        19 => {
+            b.cx.time = t.u64()
+            b.device.rollback_trial()
+            b.device.reify_snapshot(mut b.cx)
+        }
+        20 => {
+            let start = t.u64()
+            let bytes = t.bytes()
+            let aux = copied(b.device.auxiliary_ram())
+            aux.copy_from_slice(start, bytes, 0, bytes.len())
+            b.device.restore_auxiliary_ram(move aux)
+            b.cx.memory.changes.mark(.Aux, start, bytes.len())
+        }
+        21 => b.use_audio(mut t)
+        27 => {
+            let address = t.u32()
+            let bytes = copied(t.bytes())
+            b.cx.machine.owes.push((address, move bytes))
+        }
+        28 => b.cx.resolve_all_copies()
+        _ => assert false
+    }
+}
+
+/// Replaces the device by a saved one. The new one gets the same auxiliary RAM.
+priv fn Bench.load(mut b: Bench, text: [u8], mut t: Tape) {
+    let aux = copied(b.device.auxiliary_ram())
+    try {
+        let device: hw_dsp.Dsp = std.json.decode_bytes(text)?
+        device.restore_auxiliary_ram(move aux)
+        let changed = device.restore_run_options(b.device, mut b.cx)
+        b.device = move device
+        t.put(1)
+        t.put(match changed {
+            .Ok(reschedule) => if reschedule { 1u64 } else { 0 }
+            .Err(_) => 2
+        })
+        t.put(if b.device.valid_state() { 1 } else { 0 })
+    } catch {
+        std.json.Bad { .. } => t.put(0)
+    }
+}
+
+/// A store by the CPU.
+priv fn Bench.store(mut b: Bench, address: u32, bytes: [u8]) {
+    let bank: hw_dsp.Bank = if address >= 0x1000_0000 { .Mem2 } else { .Mem1 }
+    let start = (address & 0x0fff_ffff).to_u64()
+    if bank == .Mem2 {
+        let _ = std.slice.copy_bytes(mut b.cx.memory.mem2.slice_mut(start, start + bytes.len()), bytes)
+    } else {
+        let _ = std.slice.copy_bytes(mut b.cx.memory.mem1.slice_mut(start, start + bytes.len()), bytes)
+    }
+    b.cx.memory.changes.mark(bank, start, bytes.len())
+}
+
+/// Everything that decides when the device runs next.
+priv fn Bench.schedule(mut b: Bench, mut t: Tape) {
+    let enabled = t.flag()
+    let time = t.u64()
+    let other = t.u64()
+    let deadlines = b.device.deadlines()
+    let event = other
+    for deadline in deadlines {
+        t.put(deadline)
+        event = std.num.min(event, deadline)
+    }
+    let wii = b.cx.profile == .Wii
+    t.put_maybe(b.device.processor_deadline(enabled, wii, event))
+    t.put_maybe(b.device.next_step())
+    t.put_maybe(b.device.next_cpu_slot(time))
+    t.put_maybe(b.device.poll_change())
+    for answer in [
+        b.device.interrupt(),
+        b.device.stepped_with_cpu(enabled),
+        b.device.poll_needs_sync(time, enabled),
+        b.device.quantum_ready(),
+        b.cx.machine.busy,
+    ] { t.put(if answer { 1 } else { 0 }) }
+    t.put(b.device.cpu_mail_high().to_u64())
+    t.put(b.device.dsp_mail_high().to_u64())
+    for access in [(0u32, 4u8), (0, 2), (2, 2), (4, 2), (5, 1), (10, 2), (11, 1), (6, 2)] {
+        let value = b.device.pure_read(access.0, access.1)
+        t.put_maybe(if value is .Some(word) { .Some(word.to_u64()) } else { .None })
+    }
+}
+
+/// Hands over the log lines and the audio blocks since the last time.
+priv fn Bench.drain(mut b: Bench, mut t: Tape) {
+    t.put(b.cx.machine.lines.len())
+    for line in b.cx.machine.lines { t.put_bytes(line) }
+    b.cx.machine.lines.clear()
+    t.put(b.cx.machine.blocks.len())
+    for block in b.cx.machine.blocks {
+        t.put(block.time)
+        t.put(block.rate.to_u64())
+        for pair in block.samples {
+            for sample in pair { t.put(sample.to_u16().to_u64()) }
+        }
+    }
+    b.cx.machine.blocks.clear()
+}
+
+/// The audio interface: 0 reads, 1 writes, 2 serves, 3 saves and loads.
+priv fn Bench.use_audio(mut b: Bench, mut t: Tape) {
+    let kind = t.u8()
+    let time = t.u64()
+    match kind {
+        0 => {
+            let offset = t.u32()
+            let value = b.audio.read(offset, t.u8(), time, b.cx.hz)
+            t.put_maybe(if value is .Some(word) { .Some(word.to_u64()) } else { .None })
+        }
+        1 => {
+            let offset = t.u32()
+            let width = t.u8()
+            t.put(if b.audio.write(offset, width, t.u32(), time, b.cx.hz) { 1 } else { 0 })
+        }
+        2 => b.audio.service(time, b.cx.hz)
+        _ => {
+            let text = std.json.encode(b.audio)
+            t.put_bytes(text)
+            let back: Result<hw_dsp.Audio, std.json.Bad> = try { .Ok(std.json.decode(text)?) } catch { std.json.Bad { .. } => { return } }
+            if move back is .Ok(audio) { b.audio = audio.clone() }
+        }
+    }
+    t.put(b.audio.deadline(b.cx.hz))
+    t.put(if b.audio.interrupt() { 1 } else { 0 })
+    t.put(b.audio.dsp_rate().to_u64())
+    t.put(if b.audio.valid_state(time) { 1 } else { 0 })
+}

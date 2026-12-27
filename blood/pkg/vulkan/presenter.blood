@@ -1,0 +1,322 @@
+/// The swapchain: acquire and present.
+///
+/// The window's owner owns the window; the presenter owns the surface and the swapchain. Two
+/// presentations may be pending. Acquire semaphores follow the submitting slot; present semaphores
+/// follow the swapchain image until it is acquired again. The finished picture is copied into the
+/// swapchain image (BGRA8, transfer destination) in a small command buffer that signals the device
+/// timeline, so the picture's owner can tell when it may be reused.
+namespace vulkan
+
+@derive(Copy)
+priv struct Slot { acquired: u64 = 0, command: u64 = 0, serial: u64 = 0 }
+
+/// The longest a waiting `acquire` blocks for a swapchain image.
+pub const ACQUIRE_TIMEOUT_NS: u64 = 250000000
+
+pub struct Presenter {
+    device: Device
+    scratch: Scratch
+    window: Window
+    surface: u64 = 0
+    chain: u64 = 0
+    images: Vec<u64> = Vec.new()
+    rendered: Vec<u64> = Vec.new()
+    pool: u64
+    slots: [Slot; 2] = [Slot {}; 2]
+    next: u64 = 0
+    size: Extent2D = Extent2D {}
+    /// The number of the chain's last picture, if its display is waited for, or 0.
+    last_id: u64 = 0
+    index: u32 = 0
+    stale: bool = false
+    vsync: bool = true
+    /// Block in `acquire` for a free slot and image instead of skipping the field.
+    waits: bool = false
+}
+
+/// Attaches to a window that outlives the presenter. The device must have been made with its
+/// `instance_extensions`.
+pub fn Presenter.new(device: Device, window: Window) -> Presenter needs { Vk, std.Unsafe } fails { Error } {
+    let scratch = Scratch.new()
+    errdefer scratch.close()
+    let p = Presenter { device, scratch, window, pool: device.create_command_pool(scratch, false)? }
+    errdefer device.destroy(device.procs.destroy_command_pool, p.pool)
+    p.connect()?
+    p
+}
+
+pub fn Presenter.close(mut p: Presenter) needs { Vk, std.Unsafe } {
+    p.detach()
+    p.device.wait_idle()
+    p.device.destroy(p.device.procs.destroy_command_pool, p.pool)
+    p.scratch.close()
+}
+
+/// With `on`, `acquire` waits for the older slot's copy and for a swapchain image (up to
+/// `ACQUIRE_TIMEOUT_NS`) instead of returning false at once: the desktop window paces on the
+/// display, the replay tools never block.
+pub fn Presenter.set_wait(mut p: Presenter, on: bool) { p.waits = on }
+
+pub fn Presenter.set_vsync(mut p: Presenter, on: bool) {
+    if on != p.vsync { p.stale = true }
+    p.vsync = on
+}
+
+priv fn Presenter.connect(mut p: Presenter) needs { Vk, std.Unsafe } fails { Error } {
+    let surface = create_surface(p.device, p.window)?
+    errdefer destroy_surface(p.device, surface)
+    check_surface(p.device, surface)?
+    p.surface = surface
+}
+
+/// The items a surface query gives, each `size` bytes.
+priv fn surface_listing(d: Device, function: u64, surface: u64, size: u64) -> Listing needs { Vk, std.Unsafe } fails { Error } {
+    try { listing(size, { mut count, into => Vk.enumerate_of(function, d.physical, surface, mut count, into) })? } catch {
+        // Remembers device loss.
+        Error { kind, what, code } => {
+            if kind == .DeviceLost { fail d.failure(DEVICE_LOST) }
+            fail Error { kind, what, code }
+        }
+    }
+}
+
+priv fn check_surface(d: Device, surface: u64) needs { Vk, std.Unsafe } fails { Error } {
+    let supported: u32 = 0
+    d.check(Vk.surface_support(d.procs.surface_support, d.physical, d.queue_family, surface, mut supported))?
+    if supported == 0 { fail unsupported("presentation from the graphics queue") }
+    let formats = surface_listing(d, d.procs.surface_formats, surface, 8)?
+    let usable = false
+    for i in 0..formats.count {
+        let (format, colour_space) = (load<u32>(formats.base + i * 8), load<u32>(formats.base + i * 8 + 4))
+        // Any format may be used when the first is undefined; colour space 0 is nonlinear sRGB.
+        if (format == BGRA8 || format == 0) && colour_space == 0 { usable = true }
+    }
+    Vk.free(formats.base)
+    if !usable { fail unsupported("a BGRA8 surface format") }
+}
+
+/// Frees a slot's command buffer, whose serial has completed.
+priv fn Presenter.release_slot(mut p: Presenter, which: u64) needs { Vk } {
+    let command = p.slots[which].command
+    if command != 0 { Vk.free_commands(p.device.procs.free_commands, p.device.handle, p.pool, 1, [command]) }
+    p.slots[which].command = 0
+}
+
+priv fn Presenter.reset(mut p: Presenter) needs { Vk } {
+    if p.chain == 0 { return }
+    p.device.wait_idle()
+    for which in 0..2 {
+        p.release_slot(which)
+        if p.slots[which].acquired != 0 { p.device.destroy(p.device.procs.destroy_semaphore, p.slots[which].acquired) }
+        p.slots[which] = Slot {}
+    }
+    for semaphore in p.rendered { p.device.destroy(p.device.procs.destroy_semaphore, semaphore) }
+    p.rendered.clear()
+    p.images.clear()
+    p.device.destroy(p.device.procs.destroy_swapchain, p.chain)
+    p.chain = 0
+    p.last_id = 0
+    p.stale = false
+}
+
+priv fn Presenter.detach(mut p: Presenter) needs { Vk } {
+    p.reset()
+    if p.surface != 0 { destroy_surface(p.device, p.surface) }
+    p.surface = 0
+}
+
+priv fn Presenter.semaphore(p: Presenter) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    p.scratch.clear()
+    p.device.make(p.device.procs.create_semaphore, p.scratch.put(SemaphoreCreateInfo {}))?
+}
+
+/// Whether the driver may wait for the display inside `vkQueuePresentKHR`, for as long as the window is hidden. No
+/// other thread can submit meanwhile, because the queue is taken. Mesa does this for Wayland's FIFO.
+priv fn Presenter.present_blocks(p: Presenter) -> bool { p.waits && p.vsync && (p.window is .Wayland { .. }) }
+
+/// `VkPresentModeKHR`: FIFO, or without vsync the first offered of immediate and mailbox. Where FIFO blocks,
+/// mailbox stands in: a Wayland compositor shows whole pictures either way. To wait for the last picture beforehand does not
+/// keep FIFO from blocking: for a hidden window Mesa ends `vkWaitForPresentKHR` with success after 200 ms, though the picture
+/// was never shown. With mailbox that wait still sets the pace.
+priv fn Presenter.mode(p: Presenter) -> u32 needs { Vk, std.Unsafe } fails { Error } {
+    let (immediate, mailbox, fifo) = (0u32, 1u32, 2u32)
+    let stands_in = p.present_blocks()
+    if p.vsync && !stands_in { return fifo }
+    let modes = surface_listing(p.device, p.device.procs.surface_modes, p.surface, 4)?
+    let best = fifo
+    for i in 0..modes.count {
+        let mode = load<u32>(modes.base + i * 4)
+        if (mode == immediate && !p.vsync) || (mode == mailbox && best == fifo) { best = mode }
+    }
+    Vk.free(modes.base)
+    best
+}
+
+priv fn Presenter.configure(mut p: Presenter, wanted: Extent2D) -> bool needs { Vk, std.Unsafe } fails { Error } {
+    p.reset()
+    if p.surface == 0 { p.connect()? }
+    let d = p.device
+    p.scratch.clear()
+    let block = p.scratch.space(std.mem.size_of<SurfaceCapabilities>())
+    let code = Vk.surface_capabilities(d.procs.surface_capabilities, d.physical, p.surface, block)
+    if code == SURFACE_LOST {
+        p.detach()
+        return false
+    }
+    d.check(code)?
+    let caps = load<SurfaceCapabilities>(block)
+    if caps.usage & IMAGE_COPY_DEST == 0 || caps.alphas == 0 { fail unsupported("a transfer-destination swapchain") }
+    let (width, height) = (wanted.width, wanted.height)
+    if caps.current.width != 0xffffffff && (caps.current.width != width || caps.current.height != height) { return false }
+    if width < caps.min_extent.width || width > caps.max_extent.width || height < caps.min_extent.height || height > caps.max_extent.height {
+        return false
+    }
+    let count = if caps.min_images == 0xffffffff { caps.min_images } else { caps.min_images + 1 }
+    if caps.max_images != 0 { count = std.num.min(count, caps.max_images) }
+    let mode = p.mode()?
+    let info = SwapchainCreateInfo {
+        surface: p.surface, min_images: count, format: BGRA8, extent: wanted, usage: IMAGE_COPY_DEST, transform: caps.transform
+        // The lowest bit that is set.
+        alpha: 1u32 << caps.alphas.trailing_zeros(), mode
+    }
+    code = Vk.create(d.procs.create_swapchain, d.handle, p.scratch.put(info), 0, mut p.chain)
+    if code != SUCCESS { p.chain = 0 }
+    if code == OUT_OF_DATE { return false }
+    if code == SURFACE_LOST {
+        p.detach()
+        return false
+    }
+    d.check(code)?
+    try { p.list_images()? } catch {
+        Error { kind, what, code: why } => {
+            p.reset()
+            fail Error { kind, what, code: why }
+        }
+    }
+    p.size = wanted
+    true
+}
+
+/// The new chain's images and the semaphores that go with them.
+priv fn Presenter.list_images(mut p: Presenter) needs { Vk, std.Unsafe } fails { Error } {
+    let d = p.device
+    let chain = p.chain
+    let images = listing(8, { mut count, into => Vk.enumerate_of(d.procs.swapchain_images, d.handle, chain, mut count, into) })?
+    for i in 0..images.count { p.images.push(load<u64>(images.base + i * 8)) }
+    Vk.free(images.base)
+    for _ in 0..p.images.len() {
+        let semaphore = p.semaphore()?
+        p.rendered.push(semaphore)
+    }
+    for which in 0..2 { p.slots[which].acquired = p.semaphore()? }
+}
+
+/// Acquires the next swapchain image for a picture of the size. False means "skip this field": the
+/// surface is resizing, out of date, or the slot is still busy.
+pub fn Presenter.acquire(mut p: Presenter, width: u32, height: u32) -> bool needs { Vk, std.Unsafe } fails { Error } {
+    if p.chain == 0 || p.stale || p.size.width != width || p.size.height != height {
+        if !p.configure(Extent2D { width, height })? { return false }
+    }
+    let slot = p.slots[p.next]
+    if p.waits { p.device.wait(slot.serial)? }
+    if slot.serial > p.device.completed()? { return false }
+    // Once the display has the last picture, the next present does not block.
+    if p.last_id != 0 {
+        match Vk.wait_present(p.device.procs.wait_present, p.device.handle, p.chain, p.last_id, ACQUIRE_TIMEOUT_NS) {
+            SUCCESS => {}
+            TIMEOUT => return false
+            SUBOPTIMAL | OUT_OF_DATE => {
+                p.stale = true
+                return false
+            }
+            SURFACE_LOST => {
+                p.detach()
+                return false
+            }
+            code => fail p.device.failure(code)
+        }
+    }
+    let which = p.next
+    p.release_slot(which)
+    let timeout = if p.waits { ACQUIRE_TIMEOUT_NS } else { 0 }
+    let code = Vk.acquire(p.device.procs.acquire, p.device.handle, p.chain, timeout, slot.acquired, 0, mut p.index)
+    match code {
+        SUCCESS => {}
+        SUBOPTIMAL => { p.stale = true }
+        NOT_READY | TIMEOUT => return false
+        OUT_OF_DATE => {
+            p.stale = true
+            return false
+        }
+        SURFACE_LOST => {
+            p.detach()
+            return false
+        }
+        _ => fail p.device.failure(code)
+    }
+    if p.index.to_u64() >= p.rendered.len() { fail invalid("swapchain image index") }
+    true
+}
+
+/// Copies `source` (BGRA8, the acquired size, single-sampled) into the acquired image, which `Presenter.show` then
+/// presents. Returns the serial after which `source` may be written or destroyed.
+fn Presenter.fill(mut p: Presenter, mut source: Image) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    errdefer { p.stale = true }
+    if source.format != BGRA8 || source.samples != 1 || source.width != p.size.width || source.height != p.size.height || source.roles & gfx.COPY_SOURCE == 0 {
+        fail invalid("presented picture must be a BGRA8 copy source of the surface size")
+    }
+    let command = p.device.begin_from_pool(p.scratch, p.pool)?
+    let which = p.next
+    let rendered = p.rendered[p.index.to_u64()]
+    p.record_copy(command, mut source)
+    let serial = try {
+        p.device.end(command)?
+        // The acquire semaphore is waited at the transfer stage: the layout change starts there,
+        // so it runs after the presentation engine's read.
+        p.device.submit(
+            p.scratch, command, .Some(Gate { semaphore: p.slots[which].acquired, stages: ALL_TRANSFER })
+            .Some(Gate { semaphore: rendered, stages: ALL_COMMANDS })
+        )?
+    } catch {
+        Error { kind, what, code } => {
+            Vk.free_commands(p.device.procs.free_commands, p.device.handle, p.pool, 1, [command])
+            fail Error { kind, what, code }
+        }
+    }
+    p.slots[which].command = command
+    p.slots[which].serial = serial
+    p.next = (which + 1) % 2
+    serial
+}
+
+/// Presents the image that `Presenter.fill` filled. The queue is taken meanwhile, so nothing may block in here: see
+/// `Presenter.present_blocks`.
+fn Presenter.show(mut p: Presenter) needs { Vk, std.Unsafe } fails { Error } {
+    errdefer { p.stale = true }
+    let rendered = p.rendered[p.index.to_u64()]
+    p.scratch.clear()
+    let id: u64 = 0
+    if p.present_blocks() && p.device.features.present_wait {
+        p.last_id += 1
+        id = p.scratch.put(PresentIdInfo { ids: p.scratch.put(p.last_id) })
+    }
+    let info = PresentInfo { next: id, waits: p.scratch.put(rendered), chains: p.scratch.put(p.chain), indices: p.scratch.put(p.index) }
+    let code = p.device.queue_present(p.scratch.put(info))
+    match code {
+        SUCCESS => {}
+        SUBOPTIMAL | OUT_OF_DATE => { p.stale = true }
+        SURFACE_LOST => p.detach()
+        _ => fail p.device.failure(code)
+    }
+}
+
+priv fn Presenter.record_copy(p: Presenter, command: u64, mut source: Image) needs { Vk, std.Unsafe } {
+    let dest = Mips { image: p.images[p.index.to_u64()], aspect: ASPECT_COLOUR }
+    source.move_mips(p.device, p.scratch, command, 0, 1, .TransferSource)
+    swapchain_acquired(p.device, p.scratch, command, dest, ALL_TRANSFER)
+    let layers = SubresourceLayers { aspect: ASPECT_COLOUR, mip: 0 }
+    Vk.cmd_copy(p.device.procs.copy_image, command, source.handle, LAYOUT_COPY_SOURCE, dest.image, LAYOUT_COPY_DEST, 1, ImageCopy {
+        from: layers, to: layers, extent: Extent3D { width: p.size.width, height: p.size.height }
+    })
+    transition(p.device, p.scratch, command, dest, .TransferDest, .Present)
+}

@@ -1,0 +1,276 @@
+/// `/dev/di`: the disc drive.
+namespace wii.services
+
+priv const SECURITY: i32 = 0x20
+priv const BAD_ARGUMENT: i32 = 0x80
+priv const SUCCESS: i32 = 1
+priv const DRIVE_ERROR: i32 = 2
+priv const SINGLE_LAYER: u64 = 0x1_1824_0000
+priv const DUAL_LAYER: u64 = 0x1_FB4E_0000
+priv const OUT_OF_RANGE: u32 = 0x0005_2100
+priv const NEEDS_RESET: u32 = 0x0206_2800
+priv const HASH_TABLE: u32 = 0x18000
+
+/// The Wii Menu tells an open cover from a drive without a disc (spec 03h section 4.5).
+priv fn no_disc(cx: RequestContext) -> u32 { if cx.environment.disc.is_menu() { 0x0102_3A00 } else { 0x0302_3A00 } }
+
+/// Where the last transfer or seek ended.
+@derive(Copy, Eq)
+struct Head {
+    source: DiscSource
+    offset: u64
+}
+
+@derive(Copy)
+struct Drive {
+    partition: Option<u64>
+    identifier_read: bool
+    reset: bool = false
+    last_read_end: Option<Head> = .None
+    transferred: u32 = 0
+    error: u32 = 0
+}
+
+fn Drive.new(partition: Option<u64>) -> Drive {
+    Drive { partition: partition, identifier_read: partition.is_some() }
+}
+
+fn Drive.finish_transfer(mut d: Drive, read: DiscRead, ok: bool) {
+    if ok {
+        d.transferred = read.size
+        d.last_read_end = .Some(Head { source: read.source, offset: read.offset + read.size.to_u64() })
+    } else {
+        d.transferred = 0
+        d.error = OUT_OF_RANGE
+    }
+}
+
+fn Drive.control(mut d: Drive, call: Control, cx: RequestContext) -> Response {
+    let response = d.command(call, cx)
+    // Spec 03b §5 uses drive timing only for commands that operate the drive.
+    match response.effect {
+        .Read(read) => {
+            response.delay = d.read_delay(read.source, read.offset, read.size, cx)
+            return response
+        }
+        .DriveError(_) => if call.number == 0x71 || call.number == 0x8D { return response }
+        _ => {}
+    }
+    match call.number {
+        0xAB => {}
+        0x12 | 0x70 | 0x71 | 0x8A | 0x8B | 0x8D | 0x90 | 0x92 | 0x94 | 0xD2 | 0xDD | 0xE3 => response.delay = cx.micros(1_000)
+        _ => response.delay = 0
+    }
+    response
+}
+
+priv fn Drive.read_delay(d: Drive, source: DiscSource, offset: u64, size: u32, cx: RequestContext) -> u64 {
+    let rate = std.num.max(cx.environment.bytes_per_second, 1).to_u64()
+    let transfer = wii.disc_timing.div_ceil(size.to_u64() * cx.hz.to_u64(), rate)
+    transfer.saturating_add(d.positioning(source, offset, cx))
+}
+
+priv fn Drive.positioning(d: Drive, source: DiscSource, offset: u64, cx: RequestContext) -> u64 {
+    let position: Option<u64> = .None
+    if d.last_read_end is .Some(last) { if last.source == source { position = .Some(last.offset) } }
+    cx.micros(wii.disc_timing.positioning_us(
+        position,
+        offset,
+        cx.environment.seek_us,
+        cx.environment.bytes_per_second,
+    ))
+}
+
+/// How many bytes a command answers with; none for an unknown command.
+priv fn answer_size(number: u32) -> Option<u32> {
+    match number {
+        0x12 | 0x70 => .Some(0x20)
+        0x7A | 0x83 | 0x84 | 0x88 | 0x95 | 0x96 | 0xDB | 0xDC | 0xE0 | 0xE1 | 0xE2 | 0xE4 => .Some(4)
+        0x8B => .Some(0x49E4)
+        0xDA => .Some(0x40)
+        0x71 | 0x79 | 0x7E | 0x85 | 0x86 | 0x87 | 0x89 | 0x8A | 0x8C | 0x8D | 0xA4 | 0xAB | 0xD2 | 0xDD | 0xE3 => .Some(0)
+        _ => .None
+    }
+}
+
+priv fn refuse(number: u32, result: i32) -> Response {
+    if number == 0x71 || number == 0x8D { with_effect(result, .TransferFailed) } else { reply(result) }
+}
+
+priv fn drive_error(error: u32) -> Response { with_effect(DRIVE_ERROR, .DriveError(error)) }
+
+priv fn Drive.command(mut d: Drive, call: Control, cx: RequestContext) -> Response {
+    let number = call.number
+    let menu = cx.environment.disc.is_menu()
+    if menu && (number == 0x90 || number == 0x92 || number == 0x94) { return d.loading(call, cx) }
+    let .Some(output_size) = answer_size(number) else { return unsupported(BAD_ARGUMENT) }
+    let shaped = if number == 0x8B {
+        call.vectored && call.inputs.len() >= 1 && call.inputs.len() <= 3 && call.outputs.len() == 2
+    } else {
+        !call.vectored && call.shape(1, 1)
+    }
+    if !shaped { return refuse(number, BAD_ARGUMENT) }
+    let input = call.inputs[0]
+    let output = call.outputs[0]
+    if input.length < 0x20 { return refuse(number, BAD_ARGUMENT) }
+    if !cx.valid(input) { return refuse(number, -4) }
+    let .Some(command) = cx.read(input.address, 0x20) else { return refuse(number, -4) }
+    let size = word(command, 4)
+    let offset = word(command, 8).to_u64() * 4
+    if number == 0x8D && (size % 32 != 0 || output.address % 32 != 0) { return refuse(number, BAD_ARGUMENT) }
+    let required = if number == 0x71 || number == 0x8D { size } else { output_size }
+    if output.length < required || call.vectored && call.outputs[1].length < 0x20 { return refuse(number, SECURITY) }
+    if !cx.all_valid(call) { return refuse(number, -4) }
+
+    if menu {
+        let uses_disc = number == 0x8B || number == 0xAB
+        // A disc that went in must be made ready with a reset (spec 03h section 4.5).
+        if (uses_disc || number == 0x70 || number == 0x8D) && cx.disc_present && !d.reset && !d.identifier_read {
+            return drive_error(NEEDS_RESET)
+        }
+        if uses_disc && !cx.disc_present { return drive_error(no_disc(cx)) }
+    }
+    match number {
+        0x12 => {
+            let inquiry = zeros(32)
+            inquiry.put_u32_be(4, 0x2002_0402)
+            with_data(SUCCESS, output, inquiry)
+        }
+        0x70 => {
+            if !cx.disc_present { return drive_error(no_disc(cx)) }
+            d.identifier_read = true
+            d.reset = false
+            with_data(SUCCESS, output, cx.environment.disc.identifier)
+        }
+        0x71 => d.read_partition(offset, size, output, cx)
+        0x79 => if cx.disc_present { reply(4) } else { with_effect(4, .WaitCover) }
+        0x7A => with_data(SUCCESS, output, words([if cx.disc_present { 0 } else { 1 }]))
+        0x7E | 0x8A | 0x8C => {
+            d.partition = .None
+            d.last_read_end = .None
+            if number == 0x8A {
+                d.identifier_read = false
+                d.reset = true
+            }
+            reply(SUCCESS)
+        }
+        0x83 => with_data(SUCCESS, output, words([d.transferred]))
+        0x88 => with_data(SUCCESS, output, words([if d.reset { 0 } else if cx.disc_present { 2 } else { 1 }]))
+        // Here the offset is where the size is in a read.
+        0x8B => d.open_partition(size.to_u64() * 4, call, cx)
+        0x8D => d.read_raw(offset, size, output, cx)
+        0xA4 => drive_error(0x0005_2000)
+        0xAB => d.seek(size.to_u64() * 4, cx)
+        0xE0 => with_data(SUCCESS, output, words([d.error]))
+        _ => if output_size != 0 { with_data(SUCCESS, output, zeros(output_size.to_u64())) } else { reply(SUCCESS) }
+    }
+}
+
+/// The requests with which the Wii Menu loads a game (spec 03h section 4.3). They answer from the
+/// disc's own data; what is opened need not be checked again.
+priv fn Drive.loading(mut d: Drive, call: Control, cx: RequestContext) -> Response {
+    let inputs: u64 = match call.number {
+        0x90 => 3
+        0x92 => 1
+        _ => 4
+    }
+    let outputs: Vec<u32> = match call.number {
+        0x90 => [0x2A4, 4, 0, 4, 0, 4, HASH_TABLE]
+        0x92 => [4, 4]
+        _ => [0x20]
+    }
+    if !call.vectored || !call.shape(inputs, outputs.len()) || call.inputs[0].length < 0x20 { return reply(BAD_ARGUMENT) }
+    if !cx.all_valid(call) { return reply(-4) }
+    let .Some(command) = cx.read(call.inputs[0].address, 0x20) else { return reply(-4) }
+    if !cx.disc_present { return drive_error(0x0102_3A00) }
+    let offset = word(command, 4).to_u64() * 4
+    let .Some(index) = cx.environment.disc.partition(offset) else { return reply(SECURITY) }
+    for i in 0..outputs.len() { if call.outputs[i].length < outputs[i] { return reply(SECURITY) } }
+    let metadata: [u8] = cx.environment.disc.partitions[index].metadata
+    let response = reply(SUCCESS)
+    if call.number == 0x90 {
+        if metadata.len() > call.outputs[2].length.to_u64() { return reply(SECURITY) }
+        // The source has neither the certificates nor the hash table.
+        let ticket = zeros(TICKET_SIZE)
+        if offset == cx.environment.disc.game_partition {
+            if disc_ticket(cx) is .Some(own) { ticket = own.bytes.clone() }
+        }
+        response.put(call.outputs[0], ticket)
+        response.put(call.outputs[1], words([metadata.len().to_u32()]))
+        response.put(call.outputs[2], metadata)
+        response.put(call.outputs[3], [0, 0, 0, 0])
+        response.put(call.outputs[5], words([(cx.environment.disc.partitions[index].data_offset / 4).to_u32()]))
+        response.put(call.outputs[6], zeros(HASH_TABLE.to_u64()))
+    } else if call.number == 0x92 {
+        response.put(call.outputs[0], words([metadata.len().to_u32()]))
+        response.put(call.outputs[1], [0, 0, 0, 0])
+    } else {
+        if !d.identifier_read || d.partition.is_some() { return reply(BAD_ARGUMENT) }
+        d.partition = .Some(offset)
+        response.put(call.outputs[0], [0, 0, 0, 0])
+    }
+    response
+}
+
+priv fn read_disc(source: DiscSource, offset: u64, output: Buffer, size: u32) -> Response {
+    with_effect(SUCCESS, .Read(DiscRead { source: source, offset: offset, address: output.address, size: size }))
+}
+
+/// An error the drive finds only once it got there.
+priv fn Drive.late_error(d: Drive, error: u32, source: DiscSource, offset: u64, size: u32, cx: RequestContext) -> Response {
+    let response = drive_error(error)
+    response.delay = d.read_delay(source, offset, size, cx)
+    response
+}
+
+priv fn Drive.read_partition(d: Drive, offset: u64, size: u32, output: Buffer, cx: RequestContext) -> Response {
+    let .Some(partition) = d.partition else { return refuse(0x71, SECURITY) }
+    let source: DiscSource = .Partition(partition)
+    if !cx.disc_present { return d.late_error(no_disc(cx), source, offset, size, cx) }
+    let fits = match cx.environment.disc.partition(partition) {
+        .Some(index) => offset + size.to_u64() <= cx.environment.disc.partitions[index].size
+        .None => false
+    }
+    if fits { read_disc(source, offset, output, size) } else { d.late_error(OUT_OF_RANGE, source, offset, size, cx) }
+}
+
+priv fn Drive.open_partition(mut d: Drive, offset: u64, call: Control, cx: RequestContext) -> Response {
+    if !d.identifier_read || d.partition.is_some() { return reply(BAD_ARGUMENT) }
+    let .Some(index) = cx.environment.disc.partition(offset) else { return reply(SECURITY) }
+    let metadata = cx.environment.disc.partitions[index].metadata.clone()
+    if metadata.len() > 0x49E4 { return reply(SECURITY) }
+    metadata.resize_u8(0x49E4, 0)
+    d.partition = .Some(offset)
+    let response = with_data(SUCCESS, call.outputs[0], metadata)
+    response.put(call.outputs[1], [0, 0, 0, 0])
+    response
+}
+
+priv fn Drive.read_raw(d: Drive, offset: u64, size: u32, output: Buffer, cx: RequestContext) -> Response {
+    if cx.environment.disc.installed_title.is_some() && !cx.disc_present { return drive_error(no_disc(cx)) }
+    let end = offset + size.to_u64()
+    let allowed = end <= 0x50000
+        || offset >= 0x1_1828_0000 && end <= 0x1_1828_0020
+        || offset >= 0x1_FB50_0000 && end <= 0x1_FB50_0020
+    if !allowed { return refuse(0x8D, SECURITY) }
+    let capacity = if cx.environment.disc.raw_size > SINGLE_LAYER { DUAL_LAYER } else { SINGLE_LAYER }
+    if end > capacity { d.late_error(OUT_OF_RANGE, .Raw, offset, size, cx) } else { read_disc(.Raw, offset, output, size) }
+}
+
+priv fn Drive.seek(mut d: Drive, offset: u64, cx: RequestContext) -> Response {
+    let source: DiscSource = .Raw
+    if d.partition is .Some(partition) {
+        source = .Partition(partition)
+        if cx.environment.disc.partition(partition) is .Some(index) {
+            if offset >= cx.environment.disc.partitions[index].size {
+                let response = drive_error(OUT_OF_RANGE)
+                response.delay = cx.micros(cx.environment.seek_us)
+                return response
+            }
+        }
+    }
+    let response = reply(SUCCESS)
+    response.delay = d.positioning(source, offset, cx)
+    d.last_read_end = .Some(Head { source: source, offset: offset })
+    response
+}

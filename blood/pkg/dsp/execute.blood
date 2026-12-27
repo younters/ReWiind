@@ -1,0 +1,695 @@
+/// Executes one instruction at a time.
+namespace dsp
+
+/// Executes one instruction or takes a pending DSP exception.
+@inline
+pub fn Core.step<B: Bus>(mut core: Core, mut bus: B) -> Event {
+    if prepare_step(mut core) is .Some(event) { return event }
+    let address = core.pc
+    let .Some(instruction) = decoded_instruction(mut core, address) else { return .Rom { address } }
+    execute_decoded(mut core, mut bus, address, instruction, { => {} })
+}
+
+/// Executes a speculative slot. If the slot can stop a dry run, puts the state before it into `marks`, over an older
+/// one there, and calls `marked` first. The second result indicates a possible IRAM polling jump.
+@inline
+pub fn Core.step_dry<B: Bus>(mut core: Core, mut bus: B, mut marks: Vec<Mark>, marked: (Mark, mut B) -> ()) -> (Event, bool) {
+    let address = core.pc
+    let index = address.to_u64()
+    if index < INSTRUCTION_WORDS && core.imem.decoded.is_empty() { decode_all(mut core.imem) }
+    let flags = if index < INSTRUCTION_WORDS {
+        core.imem.decoded[index].dry_flags
+    } else if within(address, 0x8000, 0x8fff) {
+        DRY_STOP
+    } else {
+        0u8
+    }
+    if flags != 0 && dry_may_stop(core, flags) {
+        if marks.is_empty() { marks.push(core.trial_mark()) } else { core.mark_over(mut marks[0]) }
+        marked(marks[0], mut bus)
+    }
+    if index >= INSTRUCTION_WORDS { return (core.step(mut bus), false) }
+    let instruction = core.imem.decoded[index]
+    // Exceptions only touch core state. If one lands on the polling jump's target, the caller still
+    // checks the edge just as it would after a jump.
+    let event = if prepare_step(mut core) is .Some(taken) {
+        taken
+    } else {
+        execute_decoded(mut core, mut bus, address, instruction, { => {} })
+    }
+    (event, flags & DRY_POLL_BRANCH != 0)
+}
+
+/// The PC, unless the next step takes an exception instead of an instruction.
+pub fn Core.instruction_address(core: Core) -> Option<u16> {
+    if core.defer_exception || enabled_exception(core).is_none() || in_atomic_loop(core) {
+        .Some(core.pc)
+    } else {
+        .None
+    }
+}
+
+/// One test against every condition that currently stops a slot, instead of a branch for each
+/// address register the slot uses.
+@inline(always)
+priv fn dry_may_stop(core: Core, flags: u8) -> bool {
+    let stops = DRY_STOP | DRY_POLL_BRANCH
+    if ifx(core.regs.ar[0]) { stops |= 1 }
+    if ifx(core.regs.ar[1]) { stops |= 2 }
+    if ifx(core.regs.ar[2]) { stops |= 4 }
+    if ifx(core.regs.ar[3]) { stops |= 8 }
+    if core.regs.config == 0xff { stops |= DRY_SHORT_ADDRESS }
+    flags & stops != 0
+}
+
+@inline(always)
+priv fn ifx(address: u16) -> bool { address >= 0xff00 }
+
+/// The event of the exception that this step takes instead of an instruction.
+@inline(always)
+priv fn prepare_step(mut core: Core) -> Option<Event> {
+    core.range_event = .None
+    let deferred = core.defer_exception
+    core.defer_exception = false
+    if core.pending != 0 && !deferred && !in_atomic_loop(core) { return take_exception(mut core) }
+    .None
+}
+
+@inline(always)
+priv fn decoded_instruction(mut core: Core, address: u16) -> Option<Instruction> {
+    let index = address.to_u64()
+    if index < core.imem.decoded.len() { return .Some(core.imem.decoded[index]) }
+    decode_at(mut core, address)
+}
+
+@cold
+priv fn decode_at(mut core: Core, address: u16) -> Option<Instruction> {
+    if address < 0x1000 {
+        decode_all(mut core.imem)
+        return .Some(core.imem.decoded[address.to_u64()])
+    }
+    if !within(address, 0x8000, 0x8fff) { return .Some(decode(0, 0)) }
+    if !core.irom_loaded { return .None }
+    if core.irom.decoded.is_empty() { decode_all(mut core.irom) }
+    .Some(core.irom.decoded[(address - 0x8000).to_u64()])
+}
+
+@inline
+priv fn execute_decoded<B: Bus>(mut core: Core, mut bus: B, address: u16, instruction: Instruction, done: () -> ()) -> Event {
+    core.pc = address.wrapping_add(instruction.length.to_u16())
+    let special = execute_parts(mut core, mut bus, address, instruction.main, instruction.operand,
+        instruction.extension, instruction.input, { => {} })
+    finish_slot(mut core, address, instruction.length)
+    done()
+    if !(special is .None) { special } else { range_result(core) }
+}
+
+@inline(always)
+priv fn range_result(core: Core) -> Event {
+    if core.range_event is .Some(register) { .StackRange { register } } else { .None }
+}
+
+/// The main operation and the extension of an instruction. `done` is for `execute_main`'s reason.
+@inline
+priv fn execute_parts<B: Bus>(
+    mut core: Core,
+    mut bus: B,
+    address: u16,
+    main: MainOp,
+    operand: u16,
+    extension: Extension,
+    parallel: ParallelInput,
+    done: () -> (),
+) -> Event {
+    // Parallel sources see the old register state. Capture only the value the extension needs, then
+    // apply its effects after the main operation.
+    let input: u16 = match parallel {
+        .None => 0
+        .Accumulator(half) => read_accumulator_half(core.regs, half)
+        .SaturationMode => core.regs.sr & SATURATE
+    }
+    let special = execute_main(mut core, mut bus, address, main, operand, { => Event.None })
+    execute_extension(mut core, mut bus, extension, input, { => {} })
+    done()
+    special
+}
+
+/// Ends a slot at the end of the innermost loop: the next repeat, or leaving the loop.
+@inline(always)
+priv fn finish_slot(mut core: Core, address: u16, length: u8) {
+    if core.regs.stacks[LOOP_ENDS].len != 0
+        && core.regs.stacks[LOOP_ENDS].words[0].wrapping_sub(address) < length.to_u16() {
+        end_repeat(mut core)
+    }
+}
+
+@inline
+priv fn end_repeat(mut core: Core) {
+    let count = stack_top(core.regs.stacks[LOOP_COUNTS]).wrapping_sub(1)
+    stack_replace(mut core.regs.stacks[LOOP_COUNTS], count)
+    if count != 0 {
+        core.pc = stack_top(core.regs.stacks[CALLS])
+    } else {
+        pop_stack(mut core, CALLS)
+        pop_stack(mut core, LOOP_ENDS)
+        pop_stack(mut core, LOOP_COUNTS)
+        core.loop_atomic = false
+    }
+}
+
+/// The word at an instruction address; 0 where there is none.
+@inline
+priv fn instruction_word(core: Core, address: u16) -> u16 {
+    if address < 0x1000 { return word_or_zero(core.imem.words, address.to_u64()) }
+    if within(address, 0x8000, 0x8fff) { return word_or_zero(core.irom.words, (address - 0x8000).to_u64()) }
+    0
+}
+
+@inline(always)
+priv fn read_data<B: Bus>(mut core: Core, mut bus: B, address: u16) -> u16 {
+    if address < 0x1000 { return word_or_zero(core.dmem, address.to_u64()) }
+    if address < 0x1800 { return word_or_zero(core.coef, (address & 0x7ff).to_u64()) }
+    if !ifx(address) { return 0 }
+    let value = Bus.read_register(mut bus, address)
+    core.pending |= Bus.take_interrupts(mut bus) & EXCEPTIONS
+    value
+}
+
+@inline(always)
+priv fn write_data<B: Bus>(mut core: Core, mut bus: B, address: u16, value: u16) {
+    if address < 0x1000 {
+        write_dmem(mut core, address, value)
+    } else if address == 0xffcb {
+        run_dma(mut core, mut bus, value)
+    } else if ifx(address) {
+        Bus.write_register(mut bus, address, value)
+        core.pending |= Bus.take_interrupts(mut bus) & EXCEPTIONS
+    }
+}
+
+/// The transfer that a store of its length starts. A bus that had to put it off asks for it again.
+@cold
+pub fn run_dma<B: Bus>(mut core: Core, mut bus: B, length: u16) {
+    if Bus.dma_changes_instruction_memory(bus) { forget_decoded(mut core.imem) }
+    Bus.dma(mut bus, length, mut core.imem.words.view_of_mut(), mut core.dmem.view_of_mut())
+}
+
+/// The status bit that enables an exception level.
+@inline(always)
+priv fn enable_bit(level: u8) -> u16 { if level == 7 { 0x800u16 } else { 0x200u16 } }
+
+priv fn enabled_exception(core: Core) -> Option<u8> {
+    for level in 3..8u8 {
+        if core.pending & EXCEPTIONS & 1u8 << level != 0 && core.regs.sr & enable_bit(level) != 0 { return .Some(level) }
+    }
+    .None
+}
+
+/// Whether the core repeats a loop of one instruction, which exceptions do not interrupt.
+@inline
+priv fn in_atomic_loop(core: Core) -> bool {
+    core.loop_atomic && core.regs.stacks[CALLS].len != 0 && core.regs.stacks[LOOP_ENDS].len != 0
+        && core.pc == core.regs.stacks[CALLS].words[0] && core.pc == core.regs.stacks[LOOP_ENDS].words[0]
+}
+
+@cold
+priv fn take_exception(mut core: Core) -> Option<Event> {
+    let .Some(level) = enabled_exception(core) else { return .None }
+    core.pending &= ~(1u8 << level)
+    let (pc, sr) = (core.pc, core.regs.sr)
+    push_stack(mut core, CALLS, pc)
+    push_stack(mut core, DATA, sr)
+    core.regs.sr &= ~enable_bit(level)
+    core.pc = level.to_u16() * 2
+    .Some(range_result(core))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_accumulator(mut core: Core, destination: u64, operand: i64, subtract: bool) {
+    let a = core.regs.ac[destination]
+    let result = wrap(if subtract { a - operand } else { a + operand })
+    core.regs.ac[destination] = result
+    arithmetic_flags(mut core.regs, a, operand, result, subtract)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn compare_accumulator(mut core: Core, index: u64, operand: i64) {
+    let a = core.regs.ac[index]
+    arithmetic_flags(mut core.regs, a, operand, wrap(a - operand), true)
+}
+
+/// Sets an accumulator and the flags of its new value.
+@inline(always)
+priv fn set_with_flags(mut core: Core, destination: u8, value: i64) {
+    core.regs.ac[one_of_two(destination)] = wrap(value)
+    plain_flags(mut core.regs, value)
+}
+
+/// A product, doubled unless the status register says otherwise.
+@inline(always)
+@overflow(wrap)
+priv fn multiply(regs: Registers, a: i64, b: i64) -> i64 {
+    wrap(a * b * (2 - ((regs.sr >> 13) & 1).to_i64()))
+}
+
+@inline(always)
+priv fn ax_product(regs: Registers, source: bool) -> i64 {
+    let index = index_of(source)
+    multiply(regs, regs.ax_l[index].to_i16().to_i64(), regs.ax_h[index].to_i16().to_i64())
+}
+
+/// A low half counts as unsigned in unsigned mode.
+@inline(always)
+priv fn cross_factor(regs: Registers, index: u64, high: bool) -> i64 {
+    if high {
+        regs.ax_h[index].to_i16().to_i64()
+    } else if regs.sr & UNSIGNED != 0 {
+        regs.ax_l[index].to_i64()
+    } else {
+        regs.ax_l[index].to_i16().to_i64()
+    }
+}
+
+@inline(always)
+priv fn cross_product(regs: Registers, s: bool, t: bool) -> i64 {
+    multiply(regs, cross_factor(regs, 0, s), cross_factor(regs, 1, t))
+}
+
+@inline(always)
+priv fn accumulator_product(regs: Registers, s: bool, t: bool) -> i64 {
+    multiply(regs, (regs.ac[index_of(s)] >> 16).to_i16().to_i64(), regs.ax_h[index_of(t)].to_i16().to_i64())
+}
+
+/// Moves or adds the old product to an accumulator and sets the new one.
+@inline(always)
+priv fn multiply_move(mut core: Core, operation: u8, destination: bool, new_product: i64) {
+    let old = product_of(core.regs)
+    let index = index_of(destination)
+    match operation {
+        0 => {}
+        1 => set_with_flags(mut core, index.to_u8(), round_low(old))
+        2 => add_accumulator(mut core, index, old, false)
+        _ => set_with_flags(mut core, index.to_u8(), old)
+    }
+    set_product(mut core.regs, new_product)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accumulate_product(mut core: Core, product: i64, subtract: bool) {
+    let old = product_of(core.regs)
+    set_product(mut core.regs, if subtract { old - product } else { old + product })
+}
+
+priv fn begin_loop(mut core: Core, count: u16, end: u16, single: bool) {
+    let start = core.pc
+    if count == 0 {
+        core.pc = if single {
+            start.wrapping_add(instruction_len(instruction_word(core, start)))
+        } else {
+            end.wrapping_add(1)
+        }
+        return
+    }
+    push_stack(mut core, CALLS, start)
+    push_stack(mut core, LOOP_ENDS, end)
+    push_stack(mut core, LOOP_COUNTS, count)
+    if single { core.loop_atomic = true }
+}
+
+@inline(always)
+priv fn accumulator_logic(mut core: Core, destination: u8, op: Logic, source: u16) {
+    let index = one_of_two(destination)
+    let old = (core.regs.ac[index] >> 16).to_u16()
+    let value = match op {
+        .Xor => old ^ source
+        .And => old & source
+        .Or => old | source
+        .Not => ~old
+    }
+    put_raw(mut core.regs, 30 + (destination & 1), value)
+    let above = above_s32(core.regs.ac[index])
+    half_flags(mut core.regs, value, above)
+}
+
+@inline(always)
+priv fn read_auxiliary_half(regs: Registers, half: AuxiliaryHalf) -> u16 {
+    match half {
+        .Low(index) => regs.ax_l[index_of(index)]
+        .High(index) => regs.ax_h[index_of(index)]
+    }
+}
+
+@inline(always)
+priv fn write_auxiliary_half(mut regs: Registers, half: AuxiliaryHalf, value: u16) {
+    match half {
+        .Low(index) => { regs.ax_l[index_of(index)] = value }
+        .High(index) => { regs.ax_h[index_of(index)] = value }
+    }
+}
+
+@inline(always)
+priv fn read_accumulator_half(regs: Registers, half: AccumulatorHalf) -> u16 {
+    match half {
+        .Low(index) => regs.ac[index_of(index)].to_u16()
+        .Middle(index) => saturating_middle(regs.ac[index_of(index)], regs.sr)
+    }
+}
+
+@inline(always)
+priv fn source_value(regs: Registers, source: AccumulatorSource) -> i64 {
+    match source {
+        .RegisterMiddle(half) => middle(read_auxiliary_half(regs, half))
+        .Auxiliary(index) => middle(regs.ax_h[index_of(index)]) | regs.ax_l[index_of(index)].to_i64()
+        .Accumulator(index) => regs.ac[index_of(index)]
+        .Product => product_of(regs)
+    }
+}
+
+@inline(always)
+priv fn step_address_register(mut core: Core, address: u8, step: AddressStep) {
+    let n = one_of_four(address)
+    match step {
+        .Stay => {}
+        .Decrement => update_address(mut core, n, -1)
+        .Increment => update_address(mut core, n, 1)
+        .Indexed => {
+            let index = core.regs.ix[n].to_i16().to_i32()
+            update_address(mut core, n, index)
+        }
+    }
+}
+
+@inline(always)
+priv fn index_step(regs: Registers, register: u64, indexed: bool) -> i32 {
+    if indexed { regs.ix[register].to_i16().to_i32() } else { 1i32 }
+}
+
+@inline(always)
+priv fn step_indexed(mut core: Core, register: u64, indexed: bool) {
+    let step = index_step(core.regs, register, indexed)
+    update_address(mut core, register, step)
+}
+
+/// Returns the event that the operation itself raises. `nothing` gives `.None`: only a function with a
+/// closure is copied into its callers whatever its size, and the handlers of straight slots each need
+/// a copy that holds the code of their own kind alone.
+@inline
+priv fn execute_main<B: Bus>(mut core: Core, mut bus: B, address: u16, main: MainOp, operand: u16, nothing: () -> Event) -> Event {
+    match main {
+        .Unassigned(word) => { return .Unassigned { address, word } }
+        .Halt => { return .Halted }
+        .Nop => {}
+        .Jump(code) => { if condition(core.regs.sr, code) { core.pc = operand } }
+        .AddressIndex { address: register, source, subtract } => {
+            let step = core.regs.ix[one_of_four(source)].to_i16().to_i32()
+            update_address(mut core, one_of_four(register), if subtract { 0i32.wrapping_sub(step) } else { step })
+        }
+        .LoopImmediate { count, single } => {
+            let end = if single { core.pc } else { operand }
+            begin_loop(mut core, count.to_u16(), end, single)
+        }
+        .LoopRegister { register, single } => {
+            let count = read_saturating(mut core, register)
+            let end = if single { core.pc } else { operand }
+            begin_loop(mut core, count, end, single)
+        }
+        .If(code) => {
+            if condition(core.regs.sr, code) {
+                core.defer_exception = true
+            } else {
+                core.pc = core.pc.wrapping_add(instruction_len(instruction_word(core, core.pc)))
+            }
+        }
+        .Call(code) => {
+            if condition(core.regs.sr, code) {
+                push_call(mut core, address)
+                core.pc = operand
+            }
+        }
+        .Return { condition: code, interrupt } => {
+            if condition(core.regs.sr, code) {
+                if interrupt { core.regs.sr = pop_stack(mut core, DATA) & ~RESERVED }
+                core.pc = pop_stack(mut core, CALLS)
+            }
+        }
+        .JumpRegister { condition: code, source, call } => {
+            if condition(core.regs.sr, code) {
+                let target = raw(core.regs, source)
+                if call { push_call(mut core, address) }
+                core.pc = target
+            }
+        }
+        .Indirect { address: register, register: other, store, step } => {
+            let pointer = core.regs.ar[one_of_four(register)]
+            if store {
+                let value = read_saturating(mut core, other)
+                write_data(mut core, mut bus, pointer, value)
+            } else {
+                let value = read_data(mut core, mut bus, pointer)
+                write_register(mut core, other, value)
+            }
+            step_address_register(mut core, register, step)
+        }
+        .LoadInstruction { address: register, destination, step } => {
+            let value = instruction_word(core, core.regs.ar[one_of_four(register)])
+            write_register(mut core, destination, value)
+            step_address_register(mut core, register, step)
+        }
+        .LoadSignedImmediate { register, value } => write_register(mut core, register, value.to_u16())
+        .ArithmeticImmediate { destination, compare, short } => {
+            let immediate = if short is .Some(byte) { byte.to_i64() } else { operand.to_i16().to_i64() }
+            let index = one_of_two(destination)
+            if compare {
+                compare_accumulator(mut core, index, immediate << 16)
+            } else {
+                add_accumulator(mut core, index, immediate << 16, false)
+            }
+        }
+        .LogicImmediate { destination, op } => accumulator_logic(mut core, destination, op, operand)
+        .TestImmediate { destination, all } => {
+            let value = (core.regs.ac[one_of_two(destination)] >> 16).to_u16() & operand
+            set_flag(mut core.regs, 0x40, value == (if all { operand } else { 0u16 }))
+        }
+        .MultiplyAx { source, destination, operation } => {
+            let product = ax_product(core.regs, source)
+            multiply_move(mut core, operation, destination, product)
+        }
+        .MultiplyX { s, t, destination, operation } => {
+            let product = cross_product(core.regs, s, t)
+            multiply_move(mut core, operation, destination, product)
+        }
+        .MultiplyC { s, t, destination, operation } => {
+            let product = accumulator_product(core.regs, s, t)
+            multiply_move(mut core, operation, destination, product)
+        }
+        .Address { address: register, step } => step_address_register(mut core, register, step)
+        .MoveRegister { source, destination } => {
+            let value = read_saturating(mut core, source)
+            write_register(mut core, destination, value)
+        }
+        .LoadImmediate(destination) => write_register(mut core, destination, operand)
+        .LoadAbsolute(destination) => {
+            let value = read_data(mut core, mut bus, operand)
+            write_register(mut core, destination, value)
+        }
+        .StoreAbsolute(source) => {
+            let value = read_saturating(mut core, source)
+            write_data(mut core, mut bus, operand, value)
+        }
+        .StoreImmediate(target) => write_data(mut core, mut bus, target, operand)
+        .LoadShort { register, offset } => {
+            let source = core.regs.config.to_u16() << 8 | offset.to_u16()
+            let value = read_data(mut core, mut bus, source)
+            write_register(mut core, register, value)
+        }
+        .StoreShort { register, offset } => {
+            let target = core.regs.config.to_u16() << 8 | offset.to_u16()
+            let value = read_saturating(mut core, register)
+            write_data(mut core, mut bus, target, value)
+        }
+        .Logic { op, destination, source } => {
+            let value = raw(core.regs, source)
+            accumulator_logic(mut core, destination, op, value)
+        }
+        .ShiftRegister { destination, source, logical } => {
+            let amount = dynamic_amount(raw(core.regs, source))
+            let value = shift(core.regs.ac[one_of_two(destination)], amount, logical)
+            set_with_flags(mut core, destination, value)
+        }
+        .Shift { destination, amount, logical } => {
+            let value = shift(core.regs.ac[one_of_two(destination)], amount.to_i32(), logical)
+            set_with_flags(mut core, destination, value)
+        }
+        .Add { destination, source, subtract } => {
+            let value = source_value(core.regs, source)
+            add_accumulator(mut core, one_of_two(destination), value, subtract)
+        }
+        .Move { destination, source } => {
+            let value = source_value(core.regs, source)
+            set_with_flags(mut core, destination, value)
+        }
+        .AddLow { destination, source } => {
+            let value = core.regs.ax_l[one_of_two(source)].to_i64()
+            add_accumulator(mut core, one_of_two(destination), value, false)
+        }
+        .AdjustAccumulator { destination, middle: by_middle, subtract } => {
+            add_accumulator(mut core, one_of_two(destination), if by_middle { 0x10000 } else { 1 }, subtract)
+        }
+        .Negate(destination) => {
+            let old = core.regs.ac[one_of_two(destination)]
+            let result = wrap(0i64.wrapping_sub(old))
+            core.regs.ac[one_of_two(destination)] = result
+            let flags = value_flags(result, above_s32(result)) | flag(old == SIGN, 0x82) | flag(old == 0, 1)
+            core.regs.sr = (core.regs.sr & 0xffc0) | flags
+        }
+        .NegateProduct(destination) => {
+            let value = wrap(0i64.wrapping_sub(product_of(core.regs)))
+            set_with_flags(mut core, destination, value)
+        }
+        .Clear(destination) => {
+            core.regs.ac[one_of_two(destination)] = 0
+            core.regs.sr = (core.regs.sr & 0xffc0) | 0x24
+        }
+        .Compare => {
+            let other = core.regs.ac[1]
+            compare_accumulator(mut core, 0, other)
+        }
+        .Square => {
+            let high = core.regs.ax_h[0].to_i16().to_i64()
+            let product = multiply(core.regs, high, high)
+            set_product(mut core.regs, product)
+        }
+        .ClearProduct => {
+            core.regs.prod_l = 0
+            core.regs.prod_m1 = 0xfff0
+            core.regs.prod_h = 0xff
+            core.regs.prod_m2 = 0x0010
+        }
+        .TestProduct => {
+            let product = product_of(core.regs)
+            core.regs.sr = (core.regs.sr & 0xffc0) | value_flags(product, false)
+        }
+        .TestHigh(source) => {
+            let value = core.regs.ax_h[one_of_two(source)]
+            half_flags(mut core.regs, value, false)
+        }
+        .Status { bit, set } => set_flag(mut core.regs, bit, set)
+        .TestAccumulator { destination, absolute } => {
+            let old = core.regs.ac[one_of_two(destination)]
+            set_with_flags(mut core, destination, wrap(if absolute && old & SIGN != 0 { 0i64.wrapping_sub(old) } else { old }))
+        }
+        .CompareHigh { destination, source } => {
+            let value = middle(core.regs.ax_h[one_of_two(source)])
+            compare_accumulator(mut core, one_of_two(destination), value)
+        }
+        .AddAxProduct { source, subtract } => {
+            let product = ax_product(core.regs, source)
+            accumulate_product(mut core, product, subtract)
+        }
+        .AddCrossProduct { s, t, subtract } => {
+            let product = cross_product(core.regs, s, t)
+            accumulate_product(mut core, product, subtract)
+        }
+        .AddAccumulatorProduct { s, t, subtract } => {
+            let product = accumulator_product(core.regs, s, t)
+            accumulate_product(mut core, product, subtract)
+        }
+        .RoundAdd { destination, source } => {
+            let product = round_low(product_of(core.regs))
+            let addend = middle(core.regs.ax_h[one_of_two(source)])
+            let result = wrap(product.wrapping_add(addend))
+            core.regs.ac[one_of_two(destination)] = result
+            arithmetic_flags(mut core.regs, product, addend, result, false)
+        }
+        .Round { destination, source } => {
+            let value = round_low(source_value(core.regs, source))
+            set_with_flags(mut core, destination, value)
+        }
+    }
+    nothing()
+}
+
+/// `done` does nothing, and is there for the reason that `execute_main` has one.
+@inline
+priv fn execute_extension<B: Bus>(mut core: Core, mut bus: B, extension: Extension, input: u16, done: () -> ()) {
+    match extension {
+        .None => {}
+        .Address { address, step } => step_address_register(mut core, address, step)
+        .Move(target) => write_auxiliary_half(mut core.regs, target, input)
+        .Store { address, indexed } => {
+            let n = one_of_four(address)
+            let pointer = core.regs.ar[n]
+            write_data(mut core, mut bus, pointer, input)
+            step_indexed(mut core, n, indexed)
+        }
+        .Load { address, target, indexed } => {
+            let n = one_of_four(address)
+            let pointer = core.regs.ar[n]
+            let value = read_data(mut core, mut bus, pointer)
+            write_auxiliary_half(mut core.regs, target, value)
+            step_indexed(mut core, n, indexed)
+        }
+        .LoadAccumulator { address, target, indexed, overlap } => {
+            let n = one_of_four(address)
+            let pointer = core.regs.ar[n]
+            let value = read_data(mut core, mut bus, pointer)
+            load_accumulator(mut core.regs, target, overlap, value, input != 0)
+            step_indexed(mut core, n, indexed)
+        }
+        .LoadStore { first, target, index0, index3 } => {
+            let (load, store): (u64, u64) = if first { (3, 0) } else { (0, 3) }
+            let source = core.regs.ar[load]
+            let value = read_data(mut core, mut bus, source)
+            write_auxiliary_half(mut core.regs, target, value)
+            let pointer = core.regs.ar[store]
+            write_data(mut core, mut bus, pointer, input)
+            step_indexed(mut core, 0, index0)
+            step_indexed(mut core, 3, index3)
+        }
+        .Pair { address, first_high, second_high, indexed, index3 } => {
+            let (first, second) = read_pair(mut core, mut bus, one_of_four(address))
+            if first_high { core.regs.ax_h[0] = first } else { core.regs.ax_l[0] = first }
+            if second_high { core.regs.ax_h[1] = second } else { core.regs.ax_l[1] = second }
+            step_indexed(mut core, one_of_four(address), indexed)
+            step_indexed(mut core, 3, index3)
+        }
+        .PairAx { address, target, indexed, index3 } => {
+            let (high, low) = read_pair(mut core, mut bus, index_of(address))
+            core.regs.ax_h[index_of(target)] = high
+            core.regs.ax_l[index_of(target)] = low
+            step_indexed(mut core, index_of(address), indexed)
+            step_indexed(mut core, 3, index3)
+        }
+    }
+    done()
+}
+
+/// The words that an address register and address register 3 point at.
+@inline(always)
+priv fn read_pair<B: Bus>(mut core: Core, mut bus: B, register: u64) -> (u16, u16) {
+    let (first, second) = (core.regs.ar[register], core.regs.ar[3])
+    let high = read_data(mut core, mut bus, first)
+    (high, read_data(mut core, mut bus, second))
+}
+
+/// Bits written by both halves of the instruction are ORed.
+@inline(always)
+priv fn load_accumulator(mut regs: Registers, target: AccumulatorHalf, overlap: Overlap, value: u16, saturate: bool) {
+    let written: i64 = match overlap {
+        .None => 0
+        .Middle => 0xffff_0000
+        .Full => MASK
+    }
+    let (index, mask, bits) = match target {
+        .Low(index) => (index_of(index), 0xffffi64, value.to_i64())
+        .Middle(index) => if saturate {
+            (index_of(index), MASK, wrap(middle(value)))
+        } else {
+            (index_of(index), 0xffff_0000i64, value.to_i64() << 16)
+        }
+    }
+    regs.ac[index] = (regs.ac[index] & ~(mask & ~written)) | bits
+}

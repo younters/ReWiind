@@ -1,0 +1,150 @@
+/// The window's Vulkan surface: the picture is drawn into a texture of the window's size, which is then copied
+/// into the swapchain. Ported from crates/runtime/src/desktop/vulkan.rs.
+namespace desktop
+
+/// A window's swapchain, for the task that presents.
+pub struct VulkanCanvas {
+    presenter: vulkan.Presenter
+    /// Pictures shown.
+    shown: u64 = 0
+    /// Whether to print how much of the GPU's memory is taken, each 60 pictures.
+    logs_memory: bool
+}
+
+/// The C functions that Vulkan calls about trouble.
+pub shareable extern service GpuTrouble {
+    @c_symbol("alchemii_desktop_memory_refused") fn refused() -> std.ffi.CFn<fn(u32) -> ()>
+    @c_symbol("alchemii_desktop_gpu_failed") fn failed() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// The driver refused memory for the `times`th time, and is asked again soon. What the home screen that started the
+/// game holds for its window may be enough, so it hears of the first time.
+@c_fn("alchemii_desktop_memory_refused")
+pub fn on_memory_refused(times: u32) {
+    if times != 1 { return }
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        if std.sys.Env.var(TROUBLE_ENV) is .Some(folder) { leave_starved(folder) }
+    }
+}
+
+/// The device is lost or out of memory, and the program ends when this returns.
+@c_fn("alchemii_desktop_gpu_failed")
+pub fn on_gpu_failed(text: u64, size: u64) {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let bytes: Vec<u8> = []
+        for i in 0..size { bytes.push(std.ffi.Ptr.from_raw<u8>(text + i).read()) }
+        let reason = std.text.from_utf8_lossy(bytes)
+        leave_trouble(Cause.of(reason), reason)
+    }
+    provide { TrapCalls } { TrapCalls.finish_files() }
+}
+
+/// Opens the device, for `window` if there is one. Only a window's device tells of trouble.
+fn open_vulkan(window: Option<vulkan.Window>) -> vulkan.Device needs { vulkan.Vk, GpuTrouble, std.Unsafe, std.sys.Env, std.sys.Fs } fails { vulkan.Error } {
+    let options = vulkan.Options.for_build(false)
+    let .Some(own) = window else { return vulkan.Device.open(options)? }
+    options.surface_extensions = vulkan.instance_extensions(own)
+    // One start without memory for the file named here, to check what the player sees then.
+    if std.sys.Env.var("ALCHEMII_REFUSE_START") is .Some(path) {
+        let is_removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if is_removed { fail vulkan.Error { kind: .OutOfMemory } }
+    }
+    let device = vulkan.Device.open(options)?
+    device.listen(vulkan.Listeners { refused: GpuTrouble.refused().raw(), fatal: GpuTrouble.failed().raw() })
+    device
+}
+
+/// Attaches to an open window. Only the main thread may, and the window must outlive the canvas.
+fn VulkanCanvas.open(device: vulkan.Device, window: vulkan.Window, scale: f64) -> VulkanCanvas needs { vulkan.Vk, std.Unsafe, std.sys.Env } fails { vulkan.Error } {
+    // On macOS the swapchain's size follows the layer's scale.
+    vulkan.set_backing_scale(window, scale)
+    let presenter = vulkan.Presenter.new(device, window)?
+    // The window waits for the display instead of dropping fields.
+    presenter.set_wait(true)
+    VulkanCanvas { presenter, logs_memory: std.sys.Env.var("ALCHEMII_VULKAN_MEMORY_LOG").is_some() }
+}
+
+fn VulkanCanvas.close(move c: VulkanCanvas, device: vulkan.Device) needs { vulkan.Vk, std.Unsafe, std.sys.Stdio } {
+    let own = move c
+    own.presenter.close()
+    if device.validation {
+        let (messages, _) = device.validation_messages()
+        std.sys.Stdio.eprintln("Vulkan validation warnings and errors: $messages")
+    }
+}
+
+/// What the graphics task and the one that presents tell each other.
+pub struct VulkanNews {
+    size: [u32; 2] = [0, 0]
+    /// A change of the vertical synchronization.
+    vsync: Option<bool> = .None
+    /// A picture is on its way to the window.
+    busy: bool = false
+    outcome: Option<Result<bool, str>> = .None
+}
+
+/// The swapchain of a window behind `VulkanGpu`. Only `serve_window_pictures` touches it: Vulkan waits for the display there,
+/// for as long as the window is hidden with some drivers. `orders` has room for one picture.
+pub layer VulkanSurface(
+    gpu: std.sync.Shared<std.sync.Mutex<Vec<vulkan.Vulkan>>>, canvas: std.sync.Shared<std.sync.Mutex<VulkanCanvas>>, news: std.sync.Shared<std.sync.Mutex<VulkanNews>>, orders: std.sync.Channel<gfx.Texture>,
+): Surface needs { vulkan.Vk, std.Unsafe, std.sys.Stdio } {
+    fn resize(size: [u32; 2]) {
+        let is_new = news.with_mutex { mut n => std.mem.replace(mut n.size, size) != size }
+        if is_new && size[0] != 0 && size[1] != 0 { gpu.with_mutex { mut v => v[0].configure_surface(size[0], size[1]) } }
+    }
+    fn set_vsync(on: bool) { news.with_mutex { mut n => n.vsync = .Some(on) } }
+    fn is_free() -> bool { !news.with_mutex({ mut n => n.busy }) }
+    fn present(picture: gfx.Texture) -> Option<bool> {
+        news.with_mutex { mut n => n.busy = true }
+        if orders.try_send(picture).is_ok() { return .None }
+        news.with_mutex { mut n => n.busy = false }
+        gpu.with_mutex { mut v => v[0].release_surface(picture) }
+        .Some(false)
+    }
+    fn take_outcome() -> Option<bool> fails { gpu.Refused } {
+        match news.with_mutex({ mut n => std.mem.replace(mut n.outcome, .None) }) {
+            .Some(.Ok(taken)) => .Some(taken)
+            .Some(.Err(reason)) => fail gpu.Refused { reason: reason.clone() }
+            .None => .None
+        }
+    }
+    fn stop_presenting() { orders.close() }
+}
+
+/// The task that puts what `VulkanSurface` is given into the window, until the graphics task ends. Puts `Presented` into
+/// `jobs` each time.
+pub fn serve_window_pictures(
+    gpu: std.sync.Shared<std.sync.Mutex<Vec<vulkan.Vulkan>>>, canvas: std.sync.Shared<std.sync.Mutex<VulkanCanvas>>, news: std.sync.Shared<std.sync.Mutex<VulkanNews>>
+    orders: std.sync.Channel<gfx.Texture>, jobs: std.sync.Channel<GraphicsJob>,
+) needs { vulkan.Vk, std.Unsafe, std.sys.Stdio } {
+    loop {
+        let picture = try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let vsync = news.with_mutex { mut n => std.mem.replace(mut n.vsync, .None) }
+        let result = canvas.with_mutex { mut c =>
+            if vsync is .Some(on) { c.presenter.set_vsync(on) }
+            c.show(gpu, picture)
+        }
+        // The release waits for the copy into the swapchain.
+        gpu.with_mutex { mut v => v[0].release_surface(picture) }
+        news.with_mutex { mut n =>
+            n.outcome = .Some(result)
+            n.busy = false
+        }
+        // With no room the graphics task is awake anyway, and looks before it sleeps.
+        let _ = jobs.try_send(.Presented)
+    }
+}
+
+fn VulkanCanvas.show(mut c: VulkanCanvas, gpu: std.sync.Shared<std.sync.Mutex<Vec<vulkan.Vulkan>>>, picture: gfx.Texture) -> Result<bool, str>
+    needs { vulkan.Vk, std.Unsafe, std.sys.Stdio } {
+    let result: Result<bool, str> = try { .Ok(vulkan.present_surface(gpu, mut c.presenter, picture)?) } catch { problem => .Err("Vulkan present: ${problem.text()}") }
+    c.shown += 1
+    if c.logs_memory && c.shown % 60 == 0 {
+        let usage = gpu.with_mutex { mut v => v[0].memory_usage() }
+        std.sys.Stdio.eprintln("vulkan memory: frame ${c.shown} blocks ${usage.blocks} bytes ${usage.bytes} allocations ${usage.allocations}")
+    }
+    result
+}

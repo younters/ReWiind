@@ -1,0 +1,648 @@
+/// When each block of RAM was last written. Compiled stores report only writes to watched blocks,
+/// so a block must be watched before its generation is worth remembering.
+namespace hw_graphics
+
+const PAGE_BLOCKS: u64 = 128
+const BLOCK_SHIFT: u64 = 5
+/// The blocks either side of a disarmed one that a transfer testing the marks of its whole span
+/// may also write: a `stmw` of 128 bytes spans five blocks, and its slow path stamps them all.
+const DISARM_REACH: u64 = 4
+/// How often the watched blocks are rebuilt before the blocks watched for vertices go too.
+const VERTEX_REBUILDS: u32 = 64
+/// Words of a block bitset in a watch page.
+const PAGE_WORDS: u64 = 2
+
+/// Blocks `start..end` of one bank.
+@derive(Copy)
+struct Blocks { mem2: bool, start: u64, end: u64 }
+
+@inline
+fn blocks_of(address: u32, bytes: u64) -> Blocks {
+    let start = bank_offset(address)
+    Blocks { mem2: in_mem2(address), start: start / BLOCK, end: div_ceil(start.saturating_add(bytes), BLOCK) }
+}
+
+@inline
+fn Blocks.is_empty(b: Blocks) -> bool { b.start >= b.end }
+
+@inline
+fn bank_base(mem2: bool) -> u32 { if mem2 { MEM2_BASE } else { 0 } }
+
+/// The bits of `word` in a block bitset that lie in `start..end`, which reaches into it.
+@inline
+priv fn range_mask(word: u64, start: u64, end: u64) -> u64 {
+    let first = word * 64
+    let low = start.saturating_sub(first)
+    let high = std.num.min(end - 1 - first, 63)
+    (u64.MAX << low) & (u64.MAX >> (63 - high))
+}
+
+/// The write stamps of one bank, for each block and for each 4 KiB page the latest.
+priv struct Stamps { blocks: Vec<u64> = [], pages: Vec<u64> = [] }
+
+priv fn Stamps.new(bytes: u64) -> Stamps {
+    Stamps { blocks: std.Vec.filled(div_ceil(bytes, BLOCK), 0u64), pages: std.Vec.filled(div_ceil(bytes, 4096), 0u64) }
+}
+
+@inline
+priv fn Stamps.stamp(mut s: Stamps, start: u64, end: u64, epoch: u64) {
+    let (first, last) = (start / PAGE_BLOCKS, div_ceil(end, PAGE_BLOCKS))
+    if start < end { std.slice.fill(mut s.blocks[start..end], epoch) }
+    if first < last { std.slice.fill(mut s.pages[first..last], epoch) }
+}
+
+/// Stamps the one or two blocks of a store. Stamping one again in the same epoch is harmless and
+/// cheaper than testing for it.
+@inline(always)
+priv fn Stamps.stamp_store(mut s: Stamps, offset: u64, size: u64, epoch: u64) {
+    let first = offset / BLOCK
+    if offset % BLOCK + size > BLOCK {
+        s.stamp(first, first + 2, epoch)
+        return
+    }
+    s.blocks[first] = epoch
+    s.pages[first / PAGE_BLOCKS] = epoch
+}
+
+/// The latest stamp of the blocks, or 0 past the end of the bank.
+priv fn Stamps.latest(s: Stamps, start: u64, end: u64) -> u64 {
+    if start > end || end > s.blocks.len() { return 0 }
+    let (first_page, last_page) = (div_ceil(start, PAGE_BLOCKS), end / PAGE_BLOCKS)
+    if first_page >= last_page { return latest_of(s.blocks[start..end], 0) }
+    // Whole pages need one load each.
+    let head = latest_of(s.blocks[start..first_page * PAGE_BLOCKS], 0)
+    let middle = latest_of(s.pages[first_page..last_page], head)
+    latest_of(s.blocks[last_page * PAGE_BLOCKS..end], middle)
+}
+
+@inline
+priv fn latest_of(stamps: [u64], latest: u64) -> u64 {
+    let latest = latest
+    for stamp in stamps { latest = if stamp > latest { stamp } else { latest } }
+    latest
+}
+
+/// Whether no page that the blocks lie in has a stamp after `stamp`. An unrelated write can
+/// advance the epoch at every draw, so this settles most questions.
+@inline
+priv fn Stamps.pages_up_to(s: Stamps, start: u64, end: u64, stamp: u64) -> bool {
+    let (first, last) = (start / PAGE_BLOCKS, div_ceil(end, PAGE_BLOCKS))
+    first <= last && last <= s.pages.len() && latest_of(s.pages[first..last], 0) <= stamp
+}
+
+@inline
+priv fn Stamps.within(s: Stamps, start: u64, end: u64) -> bool {
+    start <= end && div_ceil(end, PAGE_BLOCKS) <= s.pages.len()
+}
+
+/// Counts for the host's statistics.
+@derive(Copy, Eq, Default)
+pub struct WatchCounts {
+    /// Blocks whose marks were cleared after a store stamped them, and the times such blocks were
+    /// armed again.
+    pub disarms: u64 = 0
+    pub rearms: u64 = 0
+    /// In-order fills whose page was stamped and disarmed ahead of the stores, and its blocks.
+    pub runs: u64 = 0
+    pub run_blocks: u64 = 0
+}
+
+pub struct Generations {
+    /// The stamp of the writes since the last `observe`, which all share one.
+    priv epoch: u64 = 1
+    priv written: bool = false
+    priv mem1: Stamps = Stamps {}
+    priv mem2: Stamps = Stamps {}
+    /// Blocks watched for more than a cached texture: copy destinations and presented fields,
+    /// whose generations the sink compares with those of the copies it keeps.
+    priv sticky1: Vec<u64> = []
+    priv sticky2: Vec<u64> = []
+    /// Blocks watched for vertices that the sink keeps. A stamp from before `vertices_from` says
+    /// nothing, as these were let go then.
+    priv vertices1: Vec<u64> = []
+    priv vertices2: Vec<u64> = []
+    priv vertices_from: u64 = 0
+    priv vertex_rebuilds: u32 = 0
+    /// Watched blocks whose marks are clear until the epoch changes: a store to one would stamp
+    /// the epoch that it already has. MEM1's words come first.
+    priv disarmed: Vec<u64> = []
+    /// The words of `disarmed` that are not zero, each once.
+    priv disarmed_words: Vec<u32> = []
+    /// Followed only for a sink that wants to know the copies a draw depends on.
+    priv follows_copies: bool = false
+    priv provenance: Provenance = Provenance {}
+    counts: WatchCounts = WatchCounts {}
+}
+
+fn Generations.new(mem1: u64, mem2: u64, follows_copies: bool) -> Generations {
+    Generations {
+        mem1: Stamps.new(mem1), mem2: Stamps.new(mem2)
+        sticky1: std.Vec.filled(MEM1_WORDS, 0u64), sticky2: std.Vec.filled(MEM2_WORDS, 0u64)
+        vertices1: std.Vec.filled(MEM1_WORDS, 0u64), vertices2: std.Vec.filled(MEM2_WORDS, 0u64)
+        disarmed: std.Vec.filled(MEM1_WORDS + MEM2_WORDS, 0u64)
+        follows_copies
+    }
+}
+
+/// Ends the current epoch if anything was written in it. Returns the last ended one: every write
+/// so far has a stamp up to it, and later writes have a greater one.
+@inline
+fn Generations.observe(mut g: Generations, mut marks: hw_dsp.Marks) -> u64 {
+    if g.written {
+        g.rearm(mut marks)
+        g.epoch += 1
+        g.written = false
+    }
+    g.epoch - 1
+}
+
+@inline
+priv fn marked(words: [u64], block: u64) -> bool { words[block / 64] & (1u64 << (block % 64)) != 0 }
+
+/// Whether a store of `size` bytes (at most 32) at a bank offset reaches a watched block.
+@inline(always)
+pub fn watched_store(words: [u64], offset: u64, size: u64) -> bool {
+    let first = offset / BLOCK
+    marked(words, first) || (offset % BLOCK + size > BLOCK && marked(words, first + 1))
+}
+
+/// Sets the marks of the disarmed blocks again.
+@inline
+fn Generations.rearm(mut g: Generations, mut marks: hw_dsp.Marks) {
+    if g.disarmed_words.is_empty() { return }
+    g.counts.rearms += 1
+    for i in 0..g.disarmed_words.len() {
+        let word = g.disarmed_words[i].to_u64()
+        let bits = g.disarmed[word]
+        g.disarmed[word] = 0
+        if word >= MEM1_WORDS { marks.mem2[word - MEM1_WORDS] |= bits } else { marks.mem1[word] |= bits }
+    }
+    g.disarmed_words.clear()
+}
+
+/// Drops the disarmed blocks without marking them: the watches are being replaced.
+priv fn Generations.forget_disarmed(mut g: Generations) {
+    for word in g.disarmed_words { g.disarmed[word.to_u64()] = 0 }
+    g.disarmed_words.clear()
+}
+
+@inline
+priv fn Generations.disarm_bits(mut g: Generations, mut marks: hw_dsp.Marks, mem2: bool, word: u64, bits: u64) {
+    let index = if mem2 { MEM1_WORDS + word } else { word }
+    if mem2 { marks.mem2[word] &= ~bits } else { marks.mem1[word] &= ~bits }
+    if g.disarmed[index] == 0 { g.disarmed_words.push(index.to_u32()) }
+    g.disarmed[index] |= bits
+}
+
+/// Clears the mark of a watched block just stamped with this epoch, until the epoch or the watches
+/// change. A transfer that also touches a nearby block stamps that one too, so each block within
+/// reach must be marked, and so take the hooks, or already have this epoch. The caller rules out
+/// provenance and pending copies.
+@inline
+fn Generations.disarm(mut g: Generations, mut marks: hw_dsp.Marks, mem2: bool, block: u64) {
+    let allowed = if mem2 {
+        may_disarm(marks.mem2[..MEM2_WORDS], g.mem2.blocks, block, g.epoch)
+    } else {
+        may_disarm(marks.mem1[..MEM1_WORDS], g.mem1.blocks, block, g.epoch)
+    }
+    if !allowed { return }
+    g.disarm_bits(mut marks, mem2, block / 64, 1u64 << (block % 64))
+    g.counts.disarms += 1
+}
+
+@inline
+priv fn may_disarm(watched: [u64], stamps: [u64], block: u64, epoch: u64) -> bool {
+    if !marked(watched, block) || block >= stamps.len() || stamps[block] != epoch { return false }
+    // Usually every neighbour is watched, and no stamp needs reading.
+    let start = block.saturating_sub(DISARM_REACH)
+    let end = std.num.min(block + DISARM_REACH + 1, stamps.len())
+    let (word, shift) = (start / 64, start % 64)
+    let near = watched[word] >> shift
+    if shift != 0 && word + 1 < watched.len() { near |= watched[word + 1] << (64 - shift) }
+    let unwatched = ~near & ((1u64 << (end - start)) - 1)
+    while unwatched != 0 {
+        if stamps[start + unwatched.trailing_zeros()] != epoch { return false }
+        unwatched &= unwatched - 1
+    }
+    true
+}
+
+/// When `block` and the one before it were disarmed in this epoch, the guest is filling memory in
+/// order: returns the end of the blocks after it, within its page, that `stamp_run` can stamp
+/// ahead of the stores, or `block + 1` if there are none. Sticky blocks end the run, as their
+/// generations are compared exactly.
+@inline
+fn Generations.run_end(g: Generations, marks: hw_dsp.Marks, mem2: bool, block: u64) -> u64 {
+    let start = block + 1
+    let bank = if mem2 { MEM1_WORDS * 64 } else { 0 }
+    if block == 0 || !marked(g.disarmed, bank + block) || !marked(g.disarmed, bank + block - 1) { return start }
+    let page_end = (block / PAGE_BLOCKS + 1) * PAGE_BLOCKS
+    if mem2 {
+        eligible_end(marks.mem2, g.sticky2, start, std.num.min(page_end, std.num.min(g.mem2.blocks.len(), MEM2_WORDS * 64)))
+    } else {
+        eligible_end(marks.mem1, g.sticky1, start, std.num.min(page_end, std.num.min(g.mem1.blocks.len(), MEM1_WORDS * 64)))
+    }
+}
+
+priv fn eligible_end(watched: [u64], sticky: [u64], start: u64, end: u64) -> u64 {
+    let run = start
+    while run < end {
+        let word = run / 64
+        let eligible = watched[word] & ~sticky[word]
+        let ones = (~(eligible >> (run % 64))).trailing_zeros()
+        let next = std.num.min(std.num.min(run + ones, end), (word + 1) * 64)
+        run = next
+        if next != (word + 1) * 64 { break }
+    }
+    run
+}
+
+/// Stamps blocks `start..end`, from `run_end` with no pending copy within reach, and disarms them,
+/// as stores to each of them would. A block stamped before it is written can only look changed too
+/// early, and whoever looks then reads RAM again. The last blocks stay armed when a neighbour
+/// within reach is neither watched nor stamped, as at the end of a texture.
+fn Generations.stamp_run(mut g: Generations, mut marks: hw_dsp.Marks, mem2: bool, start: u64, end: u64) {
+    let epoch = g.epoch
+    let before = start.saturating_sub(DISARM_REACH)
+    let end = end
+    let (ready, whole) = if mem2 {
+        (settled(marks.mem2, g.mem2.blocks, before, start, epoch), settled(marks.mem2, g.mem2.blocks, end, end + DISARM_REACH, epoch))
+    } else {
+        (settled(marks.mem1, g.mem1.blocks, before, start, epoch), settled(marks.mem1, g.mem1.blocks, end, end + DISARM_REACH, epoch))
+    }
+    if !ready { return }
+    if !whole {
+        if end - start <= DISARM_REACH { return }
+        end -= DISARM_REACH
+    }
+    if mem2 { g.mem2.stamp(start, end, epoch) } else { g.mem1.stamp(start, end, epoch) }
+    for word in start / 64..=(end - 1) / 64 { g.disarm_bits(mut marks, mem2, word, range_mask(word, start, end)) }
+    g.counts.disarms += end - start
+    g.counts.run_blocks += end - start
+    g.counts.runs += 1
+}
+
+/// Whether each block has this epoch, is watched, or lies past the end of the bank.
+priv fn settled(watched: [u64], stamps: [u64], start: u64, end: u64, epoch: u64) -> bool {
+    for block in start..end {
+        if block < stamps.len() && stamps[block] != epoch && !(block / 64 < watched.len() && marked(watched, block)) { return false }
+    }
+    true
+}
+
+/// The first marked block of `first..=last`, or the last one with `descending`.
+fn first_marked(marks: hw_dsp.Marks, mem2: bool, first: u64, last: u64, descending: bool) -> Option<u64> {
+    if mem2 { find_marked(marks.mem2[..MEM2_WORDS], first, last, descending) } else {
+        find_marked(marks.mem1[..MEM1_WORDS], first, last, descending)
+    }
+}
+
+priv fn find_marked(watched: [u64], first: u64, last: u64, descending: bool) -> Option<u64> {
+    if descending {
+        let word = last / 64
+        if word >= watched.len() { return .None }
+        let bits = watched[word] & (u64.MAX >> (63 - last % 64))
+        while bits == 0 {
+            if word <= first / 64 { return .None }
+            word -= 1
+            bits = watched[word]
+        }
+        let block = word * 64 + 63 - bits.leading_zeros()
+        return if block >= first { .Some(block) } else { .None }
+    }
+    let word = first / 64
+    if word >= watched.len() { return .None }
+    let bits = watched[word] & (u64.MAX << (first % 64))
+    while bits == 0 {
+        word += 1
+        if word > last / 64 || word >= watched.len() { return .None }
+        bits = watched[word]
+    }
+    let block = word * 64 + bits.trailing_zeros()
+    if block <= last { .Some(block) } else { .None }
+}
+
+/// The writes of a fill that covers `start..end` of a bank, away from pending copies, while
+/// provenance is followed. Only marked blocks are stamped and lose their copies, as they would
+/// store by store.
+fn Generations.write_marked_runs(mut g: Generations, marks: hw_dsp.Marks, mem2: bool, start: u64, end: u64) {
+    let last = (end - 1) / BLOCK
+    let next = start / BLOCK
+    while next <= last {
+        let .Some(first) = first_marked(marks, mem2, next, last, false) else { break }
+        next = first + 1
+        while next <= last && marked(if mem2 { marks.mem2.view_of() } else { marks.mem1.view_of() }, next) { next += 1 }
+        let from = std.num.max(start, first * BLOCK)
+        let _ = g.write(marks, bank_base(mem2) + from.to_u32(), std.num.min(end, next * BLOCK) - from)
+    }
+}
+
+/// Watches `ranges` (addresses and lengths) that the vertices of a kept run came from. Returns the
+/// stamp for `vertices_unchanged`.
+fn Generations.watch_vertices(mut g: Generations, mut marks: hw_dsp.Marks, ranges: [(u32, u32)]) -> u64 {
+    for range in ranges {
+        let blocks = blocks_of(range.0, range.1.to_u64())
+        if !blocks.is_empty() {
+            watch_blocks(mut marks, blocks)
+            if blocks.mem2 { set_bits(mut g.vertices2, blocks) } else { set_bits(mut g.vertices1, blocks) }
+        }
+    }
+    g.observe(mut marks)
+}
+
+/// Whether nothing wrote to `ranges` since `watch_vertices` gave `stamp` for them.
+@inline(never)
+fn Generations.vertices_unchanged(g: Generations, ranges: [(u32, u32)], stamp: u64) -> bool {
+    if stamp < g.vertices_from { return false }
+    for range in ranges {
+        let blocks = blocks_of(range.0, range.1.to_u64())
+        let same = if blocks.mem2 { g.mem2.written_by(blocks, stamp) } else { g.mem1.written_by(blocks, stamp) }
+        if !same { return false }
+    }
+    true
+}
+
+/// Whether a readable, nonempty display-list chunk (at most 4 KiB) is still unchanged.
+@inline(always)
+fn Generations.list_chunk_unchanged(g: Generations, address: u32, bytes: u64, stamp: u64) -> bool {
+    if stamp < g.vertices_from { return false }
+    let start = bank_offset(address)
+    let last = start.wrapping_add(bytes).wrapping_sub(1)
+    if in_mem2(address) { g.mem2.list_chunk_unchanged(start, last, stamp) }
+    else { g.mem1.list_chunk_unchanged(start, last, stamp) }
+}
+
+@inline(always)
+priv fn Stamps.list_chunk_unchanged(stamps: Stamps, start: u64, last: u64, stamp: u64) -> bool {
+    let first_page = start / WATCH_PAGE
+    let last_page = last / WATCH_PAGE
+    let pages = stamps.pages.view_of()
+    if last_page >= pages.len() { return false }
+    if pages[last_page] <= stamp && (first_page >= last_page || pages[first_page] <= stamp) { return true }
+    stamps.latest(start / BLOCK, last / BLOCK + 1) <= stamp
+}
+
+/// Whether every write to the blocks has a stamp up to `stamp`.
+@inline
+priv fn Stamps.written_by(s: Stamps, blocks: Blocks, stamp: u64) -> bool {
+    s.within(blocks.start, blocks.end)
+        && (s.pages_up_to(blocks.start, blocks.end, stamp) || s.latest(blocks.start, blocks.end) <= stamp)
+}
+
+/// The caller sets `written`, so that a later `observe` gives at least this epoch.
+priv fn Generations.forget_vertices(mut g: Generations) {
+    g.vertex_rebuilds = 0
+    std.slice.fill(mut g.vertices1, 0)
+    std.slice.fill(mut g.vertices2, 0)
+    g.vertices_from = g.epoch
+}
+
+@inline
+priv fn set_bits(mut words: Vec<u64>, blocks: Blocks) {
+    let last = std.num.min((blocks.end - 1) / 64, words.len() - 1)
+    let first = blocks.start / 64
+    words[first] |= range_mask(first, blocks.start, blocks.end)
+    if last <= first { return }
+    // A picture has hundreds of words, all but the outer two full.
+    let between = words.slice_mut(first + 1, last)
+    std.slice.fill(mut between, u64.MAX)
+    words[last] |= range_mask(last, blocks.start, blocks.end)
+}
+
+priv fn watch_blocks(mut marks: hw_dsp.Marks, blocks: Blocks) {
+    if blocks.is_empty() { return }
+    let (words, base_page): (u64, u64) = if blocks.mem2 { (MEM2_WORDS, MEM1_WATCH_PAGES) } else { (MEM1_WORDS, 0) }
+    // The word after the last block stays zero.
+    let within = Blocks { mem2: blocks.mem2, start: blocks.start, end: std.num.min(blocks.end, words * 64) }
+    if !within.is_empty() {
+        if within.mem2 { set_bits(mut marks.mem2, within) } else { set_bits(mut marks.mem1, within) }
+    }
+    let last = std.num.min(base_page + (blocks.end - 1) / PAGE_BLOCKS, WATCH_PAGES - 1)
+    for page in base_page + blocks.start / PAGE_BLOCKS..=last { marks.pages[page] |= 1 }
+}
+
+/// Notes a write. Returns whether any of its blocks is watched, as those of a pending copy are.
+fn Generations.write(mut g: Generations, marks: hw_dsp.Marks, address: u32, bytes: u64) -> bool {
+    if bytes == 0 { return false }
+    if g.follows_copies { g.provenance.write(address, bytes, .None) }
+    let blocks = blocks_of(address, bytes)
+    if blocks.mem2 {
+        if !any_watched(marks.mem2, g.disarmed[MEM1_WORDS..], blocks) || blocks.end > g.mem2.blocks.len() { return false }
+        g.mem2.stamp(blocks.start, blocks.end, g.epoch)
+    } else {
+        if !any_watched(marks.mem1, g.disarmed[..MEM1_WORDS], blocks) || blocks.end > g.mem1.blocks.len() { return false }
+        g.mem1.stamp(blocks.start, blocks.end, g.epoch)
+    }
+    g.written = true
+    true
+}
+
+/// `write` for each block of a range by itself. Returns false, having done nothing, for a range that is not all in the
+/// bank.
+fn Generations.write_each(mut g: Generations, marks: hw_dsp.Marks, blocks: Blocks) -> bool {
+    if blocks.is_empty() { return false }
+    let held = std.num.min(if blocks.mem2 { g.mem2.blocks.len() } else { g.mem1.blocks.len() }, (if blocks.mem2 { MEM2_WORDS } else { MEM1_WORDS }) * 64)
+    if blocks.end > held { return false }
+    if g.follows_copies { g.provenance.write(bank_base(blocks.mem2) + (blocks.start * BLOCK).to_u32(), (blocks.end - blocks.start) * BLOCK, .None) }
+    for word in blocks.start / 64..=(blocks.end - 1) / 64 {
+        let marked = if blocks.mem2 { marks.mem2[word] | g.disarmed[MEM1_WORDS + word] } else { marks.mem1[word] | g.disarmed[word] }
+        let bits = marked & range_mask(word, blocks.start, blocks.end)
+        while bits != 0 {
+            let first = bits.trailing_zeros()
+            let count = (~(bits >> first)).trailing_zeros()
+            let start = word * 64 + first
+            if blocks.mem2 { g.mem2.stamp(start, start + count, g.epoch) } else { g.mem1.stamp(start, start + count, g.epoch) }
+            g.written = true
+            if first + count >= 64 { break }
+            bits &= u64.MAX << (first + count)
+        }
+    }
+    true
+}
+
+/// A disarmed block is still watched: a write of a range stamps every block it covers.
+@inline
+priv fn any_watched(watched: [u64], disarmed: [u64], blocks: Blocks) -> bool {
+    if blocks.is_empty() { return false }
+    let last = std.num.min((blocks.end - 1) / 64, disarmed.len() - 1)
+    if blocks.start / 64 > last { return false }
+    for word in blocks.start / 64..=last {
+        if (watched[word] | disarmed[word]) & range_mask(word, blocks.start, blocks.end) != 0 { return true }
+    }
+    false
+}
+
+/// Notes a store of `size` bytes, at most 32, to a marked block.
+@inline
+fn Generations.stamp_store(mut g: Generations, mem2: bool, offset: u64, size: u64) {
+    if g.follows_copies { g.provenance.write(bank_base(mem2) + offset.to_u32(), size, .None) }
+    if mem2 { g.mem2.stamp_store(offset, size, g.epoch) } else { g.mem1.stamp_store(offset, size, g.epoch) }
+    g.written = true
+}
+
+/// Notes the write of a whole block, and returns whether it is marked.
+@inline(always)
+fn Generations.write_block(mut g: Generations, marks: hw_dsp.Marks, address: u32) -> bool {
+    let (mem2, offset) = (in_mem2(address), bank_offset(address))
+    if !(if mem2 { watched_store(marks.mem2, offset, BLOCK) } else { watched_store(marks.mem1, offset, BLOCK) }) { return false }
+    g.stamp_store(mem2, offset, BLOCK)
+    true
+}
+
+fn Generations.load_tmem(mut g: Generations, address: u32, place: u64, bytes: u64) {
+    if g.follows_copies { g.provenance.load_tmem(address, place, bytes) }
+}
+
+/// Stamps the rows of a copy, `last + 1` of them with `bytes` each, with an epoch of its own.
+fn Generations.mark_copy(mut g: Generations, mut marks: hw_dsp.Marks, address: u32, rows: CopyRows, frame: bool) {
+    let _ = g.observe(mut marks)
+    g.written = true
+    // Rows that meet or overlap make one range.
+    let rows = if rows.stride <= rows.bytes { CopyRows { stride: 0, last: 0, bytes: rows.bytes + rows.last * rows.stride } } else { rows }
+    for row in rows.first()..=rows.last {
+        let start = address + (row * rows.stride).to_u32()
+        if g.follows_copies { g.provenance.write(start, rows.bytes, if frame { .None } else { .Some(g.epoch) }) }
+        let blocks = blocks_of(start, rows.bytes)
+        if !blocks.is_empty() {
+            // The whole copy counts as in the bank where it starts.
+            if in_mem2(address) {
+                if blocks.end <= g.mem2.blocks.len() { g.mem2.stamp(blocks.start, blocks.end, g.epoch) }
+            } else if blocks.end <= g.mem1.blocks.len() { g.mem1.stamp(blocks.start, blocks.end, g.epoch) }
+        }
+    }
+}
+
+/// The latest stamp of the bytes.
+fn Generations.of_range(g: Generations, address: u32, bytes: u64) -> u64 {
+    let blocks = blocks_of(address, bytes)
+    if blocks.mem2 { g.mem2.latest(blocks.start, blocks.end) } else { g.mem1.latest(blocks.start, blocks.end) }
+}
+
+/// Whether the watched bytes have no stamp but `generation`, or none after it.
+fn Generations.unchanged(g: Generations, address: u32, bytes: u64, generation: u64) -> bool {
+    let blocks = blocks_of(address, bytes)
+    if blocks.mem2 {
+        g.mem2.pages_up_to(blocks.start, blocks.end, generation) || g.mem2.latest(blocks.start, blocks.end) == generation
+    } else {
+        g.mem1.pages_up_to(blocks.start, blocks.end, generation) || g.mem1.latest(blocks.start, blocks.end) == generation
+    }
+}
+
+/// The generation of a copy's destination or a presented field. The bytes stay watched.
+fn Generations.watch_range(mut g: Generations, mut marks: hw_dsp.Marks, address: u32, bytes: u64) -> render.Range {
+    let blocks = blocks_of(address, bytes)
+    if bytes != 0 {
+        if blocks.mem2 { set_bits(mut g.sticky2, blocks) } else { set_bits(mut g.sticky1, blocks) }
+    }
+    g.watch_texture(mut marks, address, bytes)
+}
+
+/// The generation of the bytes that a cached texture came from. They stay watched until
+/// `rebuild_watches` leaves them out.
+fn Generations.watch_texture(mut g: Generations, mut marks: hw_dsp.Marks, address: u32, bytes: u64) -> render.Range {
+    if bytes != 0 { watch_blocks(mut marks, blocks_of(address, bytes)) }
+    let _ = g.observe(mut marks)
+    render.Range { address, bytes, generation: g.of_range(address, bytes) }
+}
+
+/// Watches only the sticky blocks, those of vertices, and `ranges` (addresses and lengths).
+fn Generations.rebuild_watches(mut g: Generations, mut marks: hw_dsp.Marks, ranges: [(u32, u64)]) {
+    // Every block still watched is marked below.
+    g.forget_disarmed()
+    g.vertex_rebuilds += 1
+    if g.vertex_rebuilds >= VERTEX_REBUILDS { g.forget_vertices() }
+    for word in 0..MEM1_WORDS { marks.mem1[word] = g.sticky1[word] | g.vertices1[word] }
+    for word in 0..MEM2_WORDS { marks.mem2[word] = g.sticky2[word] | g.vertices2[word] }
+    for range in ranges {
+        if range.1 != 0 { watch_blocks(mut marks, blocks_of(range.0, range.1)) }
+    }
+    for page in 0..WATCH_PAGES {
+        let near = if page < MEM1_WATCH_PAGES {
+            marks.mem1[page * PAGE_WORDS] | marks.mem1[page * PAGE_WORDS + 1]
+        } else {
+            let word = (page - MEM1_WATCH_PAGES) * PAGE_WORDS
+            marks.mem2[word] | marks.mem2[word + 1]
+        }
+        marks.pages[page] = marks.pages[page] & ~1u8 | (if near != 0 { 1u8 } else { 0u8 })
+    }
+    g.written = true
+}
+
+/// The blocks of MEM1 and MEM2 that are watched, disarmed or not.
+fn Generations.watched_blocks(g: Generations, marks: hw_dsp.Marks) -> (u64, u64) {
+    let (mem1, mem2): (u64, u64) = (0, 0)
+    for word in 0..MEM1_WORDS { mem1 += (marks.mem1[word] | g.disarmed[word]).popcount() }
+    for word in 0..MEM2_WORDS { mem2 += (marks.mem2[word] | g.disarmed[MEM1_WORDS + word]).popcount() }
+    (mem1, mem2)
+}
+
+/// Forgets every watch and treats all of RAM as written, as after a state is loaded.
+fn Generations.invalidate(mut g: Generations, mut marks: hw_dsp.Marks) {
+    let _ = g.observe(mut marks)
+    g.written = true
+    g.provenance = Provenance {}
+    g.forget_disarmed()
+    std.slice.fill(mut marks.mem1, 0)
+    std.slice.fill(mut marks.mem2, 0)
+    std.slice.fill(mut g.sticky1, 0)
+    std.slice.fill(mut g.sticky2, 0)
+    g.forget_vertices()
+    for page in 0..marks.pages.len() { marks.pages[page] &= ~1u8 }
+    std.slice.fill(mut g.mem1.blocks, g.epoch)
+    std.slice.fill(mut g.mem1.pages, g.epoch)
+    std.slice.fill(mut g.mem2.blocks, g.epoch)
+    std.slice.fill(mut g.mem2.pages, g.epoch)
+}
+
+test "blocks of a range noted at once are stamped as one by one" {
+    let marks = hw_dsp.Marks { mem1: std.Vec.filled(MEM1_WORDS + 1, 0u64), mem2: std.Vec.filled(MEM2_WORDS + 1, 0u64) }
+    let (at_once, each) = (Generations.new(1 << 20, 1 << 20, true), Generations.new(1 << 20, 1 << 20, true))
+    let words = [0u64, u64.MAX, 1, 1 << 63, 0x8000_0000_0000_0001, 0x00ff_0000_ffff_0f05, u64.MAX - 1, u64.MAX >> 1]
+    for i in 0..64u64 {
+        marks.mem1[i] = words[i % 8]
+        marks.mem2[i] = words[(i * 5 + 3) % 8]
+        for word in [i, MEM1_WORDS + i] {
+            at_once.disarmed[word] = words[(i / 8 + word) % 8]
+            each.disarmed[word] = at_once.disarmed[word]
+        }
+    }
+    let epoch = 1u64
+    for mem2 in [false, true] {
+        for (start, count) in [(0u64, 1u64), (0, 64), (63, 2), (1, 511), (130, 3), (64, 1), (700, 128), (4000, 96), (512, 1024)] {
+            epoch += 1
+            at_once.epoch = epoch
+            each.epoch = epoch
+            at_once.written = false
+            each.written = false
+            let address = bank_base(mem2) + (start * BLOCK).to_u32()
+            // Copies over its start, in the middle and right behind it.
+            for (from, bytes) in [(address.saturating_sub(48), 64u64), (address + (count / 2 * BLOCK).to_u32() + 8, 100), (address + (count * BLOCK).to_u32(), 32)] {
+                at_once.provenance.write(from, bytes, .Some(epoch))
+                each.provenance.write(from, bytes, .Some(epoch))
+            }
+            assert(at_once.write_each(marks, blocks_of(address, count * BLOCK)))
+            for block in 0..count { let _ = each.write(marks, address + (block * BLOCK).to_u32(), BLOCK) }
+            assert(at_once.written == each.written && at_once.provenance.ram.items == each.provenance.ram.items)
+            assert(at_once.mem1.blocks == each.mem1.blocks && at_once.mem1.pages == each.mem1.pages)
+            assert(at_once.mem2.blocks == each.mem2.blocks && at_once.mem2.pages == each.mem2.pages)
+        }
+    }
+    // The bank ends in the range, or nothing is in it.
+    assert(!at_once.write_each(marks, blocks_of(0xf_ffe0, 64)))
+    assert(!at_once.write_each(marks, blocks_of(0, 0)))
+}
+
+test "list chunk watches use block stamps on dirty pages and accept the bank end" {
+    let g = Generations.new(8192, 8192, false)
+    for base in [0u32, MEM2_BASE] {
+        assert(g.list_chunk_unchanged(base + 4096, 4096, 1))
+        assert(g.list_chunk_unchanged(base + 4064, 4096, 1))
+    }
+    g.mem1.stamp(0, 1, 2)
+    g.mem1.stamp(255, 256, 2)
+    assert(g.list_chunk_unchanged(4064, 4096, 1))
+    assert(!g.list_chunk_unchanged(4096, 4096, 1))
+    g.mem1.stamp(128, 129, 2)
+    assert(!g.list_chunk_unchanged(4064, 4096, 1))
+    assert(g.list_chunk_unchanged(MEM2_BASE + 4064, 4096, 1))
+}

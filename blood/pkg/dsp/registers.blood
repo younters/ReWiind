@@ -1,0 +1,363 @@
+/// The processor's registers, its hardware stacks and the arithmetic flags.
+namespace dsp
+
+/// Maximum number of return addresses in the DSP call stack.
+pub const CALL_STACK_DEPTH: u64 = 8
+
+const MASK: i64 = 0xff_ffff_ffff
+const SIGN: i64 = 0x80_0000_0000
+
+/// Bits of the status register.
+const SATURATE: u16 = 0x4000
+const UNSIGNED: u16 = 0x8000
+const RESERVED: u16 = 0x0100
+
+/// A register's own stack, newest first. The space after `len` is zero, so that whole states compare and move as plain
+/// words.
+@derive(Copy)
+priv struct Stack {
+    words: [u16; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    len: u8 = 0
+}
+
+/// A call site is the address with bit 16 set, or 0 for none.
+@inline(always)
+priv fn packed_site(site: Option<u16>) -> u32 { if site is .Some(address) { address.to_u32() | 0x1_0000 } else { 0u32 } }
+
+@inline(always)
+priv fn unpacked_site(site: u32) -> Option<u16> { if site == 0 { .None } else { .Some(site.to_u16()) } }
+
+/// The accumulators differ most often. The rest is gathered before it is tested, so that it is compared
+/// as vectors.
+impl Eq for Registers {
+    @inline
+    fn eq(a: Registers, b: Registers) -> bool {
+        if a.ac[0] != b.ac[0] || a.ac[1] != b.ac[1] { return false }
+        let narrow = (a.sr ^ b.sr) | (a.prod_l ^ b.prod_l) | (a.prod_m1 ^ b.prod_m1) | (a.prod_m2 ^ b.prod_m2)
+            | (a.config ^ b.config).to_u16() | (a.prod_h ^ b.prod_h).to_u16()
+        for i in 0..4 { narrow = narrow | (a.ar[i] ^ b.ar[i]) | (a.ix[i] ^ b.ix[i]) | (a.wr[i] ^ b.wr[i]) }
+        for i in 0..2 { narrow = narrow | (a.ax_l[i] ^ b.ax_l[i]) | (a.ax_h[i] ^ b.ax_h[i]) }
+        if narrow != 0 { return false }
+        let words: u16 = 0
+        let sites: u32 = 0
+        let lengths: u8 = 0
+        for s in 0..4 {
+            lengths = lengths | (a.stacks[s].len ^ b.stacks[s].len)
+            for i in 0..8 { words = words | (a.stacks[s].words[i] ^ b.stacks[s].words[i]) }
+        }
+        for i in 0..8 { sites = sites | (a.call_sites[i] ^ b.call_sites[i]) }
+        lengths == 0 && words == 0 && sites == 0
+    }
+}
+
+priv struct Registers {
+    ar: [u16; 4] = [0, 0, 0, 0]
+    ix: [u16; 4] = [0, 0, 0, 0]
+    wr: [u16; 4] = [0xffff, 0xffff, 0xffff, 0xffff]
+    stacks: [Stack; 4] = [Stack {}, Stack {}, Stack {}, Stack {}]
+    /// Where the calls were that pushed `stacks[CALLS]`, packed. Only that stack has any.
+    call_sites: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    ac: [i64; 2] = [0, 0]
+    config: u8 = 0xff
+    sr: u16 = 0
+    prod_l: u16 = 0
+    prod_m1: u16 = 0
+    prod_h: u8 = 0
+    prod_m2: u16 = 0
+    ax_l: [u16; 2] = [0, 0]
+    ax_h: [u16; 2] = [0, 0]
+}
+
+/// The stacks behind registers 12 to 15.
+const CALLS: u64 = 0
+const DATA: u64 = 1
+const LOOP_ENDS: u64 = 2
+const LOOP_COUNTS: u64 = 3
+
+@inline(always)
+priv fn stack_depth(index: u64) -> u8 { if index == CALLS { 8u8 } else { 4u8 } }
+
+@inline(always)
+priv fn stack_top(stack: Stack) -> u16 { if stack.len == 0 { 0u16 } else { stack.words[0] } }
+
+@inline(always)
+priv fn stack_replace(mut stack: Stack, value: u16) {
+    stack.words[0] = value
+    if stack.len == 0 { stack.len = 1 }
+}
+
+/// Returns whether the stack was full, which loses its oldest entry.
+@inline
+@overflow(wrap)
+priv fn stack_push(mut stack: Stack, depth: u8, value: u16) -> bool {
+    let full = stack.len == depth
+    let count = if full { depth - 1 } else { stack.len }
+    let i = (count & 7).to_u64()
+    while i != 0 {
+        stack.words[i & 7] = stack.words[(i - 1) & 7]
+        i -= 1
+    }
+    stack.words[0] = value
+    stack.len = count + 1
+    full
+}
+
+/// `stack_push` for the call stack, with the address of the call if an instruction made it.
+priv fn call_push(mut regs: Registers, value: u16, call_site: Option<u16>) -> bool {
+    let i: u64 = 7
+    while i != 0 {
+        regs.call_sites[i & 7] = regs.call_sites[(i - 1) & 7]
+        i -= 1
+    }
+    regs.call_sites[0] = packed_site(call_site)
+    stack_push(mut regs.stacks[CALLS], stack_depth(CALLS), value)
+}
+
+/// `stack_pop` for the call stack.
+priv fn call_pop(mut regs: Registers) -> Option<u16> {
+    for i in 0..7u64 { regs.call_sites[i & 7] = regs.call_sites[(i + 1) & 7] }
+    regs.call_sites[7] = 0
+    stack_pop(mut regs.stacks[CALLS])
+}
+
+/// `.None` when the stack was empty.
+@inline
+@overflow(wrap)
+priv fn stack_pop(mut stack: Stack) -> Option<u16> {
+    if stack.len == 0 { return .None }
+    let value = stack.words[0]
+    let last = ((stack.len - 1) & 7).to_u64()
+    let i: u64 = 0
+    while i < last {
+        stack.words[i & 7] = stack.words[(i + 1) & 7]
+        i += 1
+    }
+    stack.len -= 1
+    stack.words[last] = 0
+    .Some(value)
+}
+
+/// The masks keep a register number's index inside its array without a bounds check.
+@inline(always)
+priv fn one_of_two(index: u8) -> u64 { (index & 1).to_u64() }
+@inline(always)
+priv fn one_of_four(index: u8) -> u64 { (index & 3).to_u64() }
+@inline(always)
+priv fn index_of(second: bool) -> u64 { if second { 1u64 } else { 0u64 } }
+
+/// A register as an instruction names it, without a stack's pop.
+@inline(always)
+priv fn raw(regs: Registers, index: u8) -> u16 {
+    match index {
+        0 | 1 | 2 | 3 => regs.ar[one_of_four(index)]
+        4 | 5 | 6 | 7 => regs.ix[one_of_four(index)]
+        8 | 9 | 10 | 11 => regs.wr[one_of_four(index)]
+        12 | 13 | 14 | 15 => stack_top(regs.stacks[one_of_four(index)])
+        16 | 17 => (regs.ac[one_of_two(index)] >> 32).to_i8().to_u16()
+        18 => regs.config.to_u16()
+        19 => regs.sr & ~RESERVED
+        20 => regs.prod_l
+        21 => regs.prod_m1
+        22 => regs.prod_h.to_u16()
+        23 => regs.prod_m2
+        24 | 25 => regs.ax_l[one_of_two(index)]
+        26 | 27 => regs.ax_h[one_of_two(index)]
+        28 | 29 => regs.ac[one_of_two(index)].to_u16()
+        30 | 31 => (regs.ac[one_of_two(index)] >> 16).to_u16()
+        _ => 0
+    }
+}
+
+@inline(always)
+priv fn put_raw(mut regs: Registers, index: u8, value: u16) {
+    match index {
+        0 | 1 | 2 | 3 => { regs.ar[one_of_four(index)] = value }
+        4 | 5 | 6 | 7 => { regs.ix[one_of_four(index)] = value }
+        8 | 9 | 10 | 11 => { regs.wr[one_of_four(index)] = value }
+        12 | 13 | 14 | 15 => {
+            if index == 12 { regs.call_sites[0] = 0 }
+            stack_replace(mut regs.stacks[one_of_four(index)], value)
+        }
+        16 | 17 => {
+            let n = one_of_two(index)
+            regs.ac[n] = (regs.ac[n] & 0xffff_ffff) | (value & 0xff).to_i64() << 32
+        }
+        18 => { regs.config = value.to_u8() }
+        19 => { regs.sr = value & ~RESERVED }
+        20 => { regs.prod_l = value }
+        21 => { regs.prod_m1 = value }
+        22 => { regs.prod_h = value.to_u8() }
+        23 => { regs.prod_m2 = value }
+        24 | 25 => { regs.ax_l[one_of_two(index)] = value }
+        26 | 27 => { regs.ax_h[one_of_two(index)] = value }
+        28 | 29 => {
+            let n = one_of_two(index)
+            regs.ac[n] = (regs.ac[n] & 0xff_ffff_0000) | value.to_i64()
+        }
+        30 | 31 => {
+            let n = one_of_two(index)
+            regs.ac[n] = (regs.ac[n] & 0xff_0000_ffff) | value.to_i64() << 16
+        }
+        _ => {}
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn product_of(regs: Registers) -> i64 {
+    let middle = regs.prod_m1.to_i64() + regs.prod_m2.to_i64()
+    signed((regs.prod_h.to_i64() << 32) + (middle << 16) + regs.prod_l.to_i64())
+}
+
+@inline(always)
+priv fn set_product(mut regs: Registers, value: i64) {
+    regs.prod_l = value.to_u16()
+    regs.prod_m1 = (value >> 16).to_u16()
+    regs.prod_h = (value >> 32).to_u8()
+    regs.prod_m2 = 0
+}
+
+/// Accumulators are stored as 40 bits, zero-extended.
+@inline(always)
+priv fn wrap(value: i64) -> i64 { value & MASK }
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(value: i64) -> i64 { (value << 24) >> 24 }
+
+/// A 16-bit value at the accumulator's middle, sign-extended.
+@inline(always)
+@overflow(wrap)
+priv fn middle(value: u16) -> i64 { value.to_i16().to_i64() << 16 }
+
+@inline(always)
+priv fn above_s32(value: i64) -> bool { signed(value) != value.to_i32().to_i64() }
+
+/// The accumulator's middle as a store sees it: limited to 32 bits in saturation mode.
+@inline(always)
+priv fn saturating_middle(accumulator: i64, status: u16) -> u16 {
+    if status & SATURATE != 0 && above_s32(accumulator) {
+        if accumulator & SIGN != 0 { 0x8000u16 } else { 0x7fffu16 }
+    } else {
+        (accumulator >> 16).to_u16()
+    }
+}
+
+@inline(always)
+priv fn flag(set: bool, bit: u16) -> u16 { if set { bit } else { 0u16 } }
+
+@inline(always)
+priv fn set_flag(mut regs: Registers, bit: u16, set: bool) { regs.sr = (regs.sr & ~bit) | flag(set, bit) }
+
+@inline(always)
+@overflow(wrap)
+priv fn value_flags(value: i64, above: bool) -> u16 {
+    flag((value ^ (value << 1)) & 0x8000_0000 == 0, 0x20) | flag(above, 0x10)
+        | flag(value & SIGN != 0, 8) | flag(wrap(value) == 0, 4)
+}
+
+@inline(always)
+priv fn common_flags(mut regs: Registers, value: i64, above: bool) {
+    regs.sr = (regs.sr & 0xffc3) | value_flags(value, above)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn arithmetic_flags(mut regs: Registers, a: i64, b: i64, result: i64, subtract: bool) {
+    let carry = if subtract { wrap(a) >= wrap(result) } else { wrap(a) + wrap(b) > MASK }
+    let signs = if subtract { a ^ b } else { ~(a ^ b) }
+    let overflow = signs & (a ^ result) & SIGN != 0
+    regs.sr = (regs.sr & 0xffc0) | value_flags(result, above_s32(result)) | flag(overflow, 0x82) | flag(carry, 1)
+}
+
+@inline(always)
+priv fn plain_flags(mut regs: Registers, value: i64) {
+    regs.sr = (regs.sr & 0xffc0) | value_flags(value, above_s32(value))
+}
+
+/// The flags of a 16-bit result.
+@inline(always)
+priv fn half_flags(mut regs: Registers, value: u16, above: bool) {
+    let top = value & 0xc000
+    regs.sr = (regs.sr & 0xffc0) | flag(top == 0 || top == 0xc000, 0x20) | flag(above, 0x10)
+        | flag(value & 0x8000 != 0, 8) | flag(value == 0, 4)
+}
+
+/// Rounds to the accumulator's middle, halves to even.
+@inline(always)
+@overflow(wrap)
+priv fn round_low(value: i64) -> i64 {
+    if value & 0x1_ffff == 0x8000 { wrap(value) & ~0xffff } else { wrap(value + 0x8000) & ~0xffff }
+}
+
+/// Shifts left by a positive amount, right by a negative one.
+@inline(always)
+@overflow(wrap)
+priv fn shift(value: i64, amount: i32, logical: bool) -> i64 {
+    let count = amount.to_i64()
+    if count >= 0 {
+        if count >= 40 { 0i64 } else { wrap(value << count) }
+    } else if count <= -40 {
+        if !logical && value & SIGN != 0 { MASK } else { 0i64 }
+    } else if logical {
+        wrap(value) >> (0 - count)
+    } else {
+        wrap(signed(value) >> (0 - count))
+    }
+}
+
+/// The shift amount in the low seven bits of a register.
+@inline(always)
+@overflow(wrap)
+priv fn dynamic_amount(value: u16) -> i32 {
+    if value & 0x3f == 0 { 0i32 } else { ((value & 0x7f) ^ 0x40).to_i32() - 0x40 }
+}
+
+/// Steps an address inside the ring that its wrapping register describes.
+@inline(always)
+@overflow(wrap)
+priv fn ring_step(address: u16, wrapping: u16, step: i32) -> u16 {
+    let old = address.to_i32()
+    let next = old + step
+    if wrapping == 0xffff { return next.to_u16() }
+    let last = wrapping.to_i32()
+    let bits = if wrapping == 0 { 1i32 } else { (16 - wrapping.leading_zeros()).to_i32() }
+    let size = 1i32 << bits
+    let base = old & (0 - size)
+    let past = if old <= base + last { next > base + last } else { next >= base + size }
+    if next < base {
+        (next + last + 1).to_u16()
+    } else if past {
+        (next - last - 1).to_u16()
+    } else {
+        next.to_u16()
+    }
+}
+
+@inline(always)
+priv fn condition(status: u16, code: u8) -> bool {
+    let carry = status & 1 != 0
+    let zero = status & 4 != 0
+    let less = (status & 2 != 0) != (status & 8 != 0)
+    let above = status & 0x10 != 0
+    let normal = above || status & 0x20 != 0
+    let logic = status & 0x40 != 0
+    match code & 15 {
+        0 => !less
+        1 => less
+        2 => !less && !zero
+        3 => less || zero
+        4 => !zero
+        5 => zero
+        6 => !carry
+        7 => carry
+        8 => !above
+        9 => above
+        10 => normal && !zero
+        11 => !normal || zero
+        12 => !logic
+        13 => logic
+        14 => status & 2 != 0
+        _ => true
+    }
+}

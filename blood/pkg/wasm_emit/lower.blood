@@ -1,0 +1,4271 @@
+/// Compiled regions as structured WebAssembly (spec 05g §4).
+///
+/// The exact form has the signature `(param i32 i32 i64 i32) (result i32)`, `region_abi::Layout`
+/// and the `pprt_*` helpers of `recompiler`'s LLVM modules.
+namespace wasm_emit
+
+// The parameters of an exact region.
+const P_M: u32 = 0
+const P_ENTRY: u32 = 1
+const P_DEADLINE: u32 = 2
+const P_DEPTH: u32 = 3
+
+/// A local that this form of the code does not have.
+const NONE: u32 = 0xffff_ffff
+/// Takes an address to that of the cached mapping.
+const FOLD: i32 = -0x4000_0001
+const NOTHING_KNOWN: [Option<u32>; 32] = [.None; 32]
+
+fn reg_bit(reg: u8) -> u32 { recompiler.gpr_bit(reg) }
+
+fn one_bit(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+fn must<T>(move value: Option<T>) -> T {
+    let .Some(found) = value else { assert false }
+    found
+}
+
+/// A constant with the same 64 bits in both lanes.
+fn splat64(value: u64) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    for i in 0..16 { bytes[i] = (value >> (i % 8 * 8)).to_u8() }
+    bytes
+}
+
+/// The place of a block: its offset in the region and its count of instructions.
+@derive(Copy)
+struct Cx {
+    off: u32
+    total: u64
+}
+
+/// Shared function-level Wasm local slots for a lowered region.
+struct Locals {
+    sp: Option<u32>,
+    base_pc: u32,
+    next_block: u32,
+    time: u32,
+    time0: u32,
+    reset: u32,
+    limit: u32,
+    fast_limit: u32,
+    back_limit: u32,
+    mem_mask: u32,
+    guard: u32,
+    mem1: u32,
+    mem2: u32,
+
+    watched1: u32,
+    watched2: u32,
+    dsp_dirty: Option<u32>,
+    hid2_pse: Option<u32>,
+    exit_branch_pc: u32,
+    exit_target: u32,
+    exit_link: u32,
+    abort_pc: u32,
+    abort_info: u32,
+    device_exit: u32,
+    block_time: u32,
+    next_time: u32,
+    tmp_i32_a: u32,
+    tmp_i32_b: u32,
+    tmp_i32_c: u32,
+    tmp_i32_d: u32,
+    tmp_i32_e: u32,
+    /// Set when a load of the current polling period left ordinary RAM.
+    idle_miss: u32,
+    /// `entry_check_needed` was clear before a call that may return from an idle leaf.
+    idle_direct: u32,
+    /// The back-edge limit before that call.
+    idle_limit: u32,
+    /// The leaf-return limit the current block read from its slot.
+    leaf_now: u32,
+    tmp_i64_a: u32,
+    tmp_i64_b: u32,
+    tmp_v128_a: u32,
+    tmp_v128_b: u32,
+    fpr_v128: [Option<u32>; 32],
+    /// Region-resident `DoublePair` (`[ps0: i64, ps1: i64]`) FPR locals.
+    fpr_dp: [Option<u32>; 32],
+    /// The same pairs as singles in the low two lanes of an `f32x4`.
+    fpr_sp: [Option<u32>; 32],
+    /// Scratch for widening and narrowing, which may happen while other scratch is live.
+    convert: Option<u32>,
+    gpr: [Option<u32>; 32],
+    cr: Option<u32>,
+    lr: Option<u32>,
+    ctr: Option<u32>,
+    xer: Option<u32>,
+}
+
+/// The guest-register locals on the current straight-line path.
+///
+/// A register is *valid* when its local holds the architectural value, and *pending* when
+/// `Machine` does not hold it yet. A register that is not valid is current in `Machine`, so
+/// `pending` is always a subset of `valid`.
+@derive(Copy, Eq, std.Default)
+struct RegState {
+    valid: u64,
+    pending: u64,
+    /// FPRs whose `fpr_dp` local is current.
+    wide: u32,
+    /// FPRs whose `fpr_sp` local holds values arithmetic may use.
+    sp: u32,
+    /// Those whose `fpr_sp` local is the exact image of both lanes. A register not in `wide`
+    /// or `image` is not in a local.
+    image: u32,
+    /// Images without a signalling NaN, which Wasm's promotion widens exactly.
+    quiet: u32,
+    /// FPRs whose two lanes are proven to hold singles (spec 05 §10.3).
+    proven_single: u32,
+}
+
+/// The state where two paths meet. A register one path reloads from `Machine` must not
+/// be pending on the other, so callers make the paths agree on `valid` first.
+fn RegState.join(r: RegState, other: RegState) -> RegState {
+    let joined = RegState {
+        valid: r.valid & other.valid,
+        pending: r.pending | other.pending,
+        wide: r.wide & other.wide,
+        sp: r.sp & other.sp,
+        image: r.image & other.image,
+        quiet: r.quiet & other.quiet,
+        proven_single: r.proven_single & other.proven_single,
+    }
+    joined.check()
+    joined
+}
+
+/// FPRs in a local, in either form.
+fn RegState.fprs(r: RegState) -> u32 {
+    r.wide | r.image
+}
+
+/// Drop `mask` from the FPR locals.
+fn RegState.drop_fprs(mut r: RegState, mask: u32) {
+    r.wide &= ~mask
+    r.sp &= ~mask
+    r.image &= ~mask
+    r.quiet &= ~mask
+}
+
+fn RegState.check(r: RegState) {
+    assert r.pending & ~r.valid == 0
+    assert r.image & ~r.sp | r.quiet & ~r.image == 0
+}
+
+struct Lowerer {
+    env: Env
+    /// Emitting a direct function.
+    play: bool
+    compact: bool,
+    play_requires_pse: bool,
+    has_mem_setup: bool,
+
+    has_watched_setup: bool,
+    /// Whether FPRs live in `fpr_dp` locals (full-tier direct Play).
+    fpr_resident: bool,
+    /// What the guest-register locals hold on the current path.
+    regs: RegState,
+    /// The integer registers that every block of a full-tier region starts with in locals.
+    held: RegState,
+    /// The FPRs each block of a full-tier region takes as proven singles. Empty otherwise.
+    entries: Vec<u32>,
+    /// FPRs that the rest of the block reads as singles before it writes them.
+    later_singles: u32,
+    /// Straight-line compile-time known GPR constants in Play mode.
+    known: [Option<u32>; 32],
+    recipe: Recipe,
+    /// Lazily allocated scratch f64 locals for inline Play FP compare/convert.
+    tmp_f64: [Option<u32>; 2],
+    /// Lazily allocated third scratch v128 local for inline Play fused ops.
+    tmp_v128_c: Option<u32>,
+    f: FuncBody,
+    loc: Locals,
+    reg_locals: recompiler.RegionLocals,
+    /// When true, register writes store straight through to `Machine`.
+    through: bool,
+    /// The block being emitted records in `idle_miss` whether a load left ordinary RAM.
+    idle_reads: bool,
+    /// Per block, the local holding the limit up to which a certified idle leaf may be
+    /// skipped (`Links::idle_period`).
+    leaf_until: Vec<Option<u32>>,
+    /// Inside the slow arm of a floating-point run, which needs no fast paths.
+    cold: bool,
+    /// The checked addresses of the block being emitted.
+    pointers: Pointers,
+    /// The local with the value of `ppc.Value.Moving` in the block being emitted.
+    moving: u32,
+    /// Emitting a leaf's body in its caller.
+    inline_leaf: bool,
+    /// When true, `record_abort` branches to the shared region abort exit block.
+    play_abort_trampoline: bool,
+    /// Structured block depths for shared exits.
+    d_returned: u32,
+    d_exit: u32,
+    d_abort: u32,
+    d_dispatch: u32,
+    /// Forward Play edges branch straight to these still-open block labels.
+    forward: Vec<u32>,
+}
+/// The exact body of a region, and the shard's facts back.
+fn lower_exact(
+    move env: Env, id: u64, region_: recompiler.CompiledRegion, links: [recompiler.Links], offsets: Option<Table>,
+) -> (FuncBody, Env) {
+    let l = Lowerer.new(4, move env, false, false, recompiler.RegionLocals.analyze(region_), links)
+    l.emit_region_body(id, region_, links, offsets)
+    l.f.i32_const(0)
+    (move l.f, move l.env)
+}
+
+/// A local that only the exact form has.
+fn FuncBody.exact_local(mut f: FuncBody, play: bool, ty: ValType) -> u32 { if play { NONE } else { f.alloc_local(ty) } }
+
+fn FuncBody.play_local(mut f: FuncBody, play: bool, ty: ValType) -> u32 { if play { f.alloc_local(ty) } else { NONE } }
+
+fn FuncBody.local_if(mut f: FuncBody, used: bool) -> Option<u32> {
+    if used { .Some(f.alloc_local(.I32)) } else { .None }
+}
+
+fn Lowerer.new(
+    params: u32, move env: Env, play: bool, compact: bool, reg_locals: recompiler.RegionLocals, links: [recompiler.Links],
+) -> Lowerer {
+    let f = FuncBody.new(params)
+    // Direct functions have no clock or delayed exit. Unused locals would cost space in every
+    // frame.
+    let loc = Locals {
+        sp: f.local_if(reg_locals.has_memory && env.sp_global.is_some()),
+        base_pc: if play {
+            BASE
+        } else {
+            f.alloc_local(.I32)
+        },
+        next_block: if play {
+            P_ENTRY
+        } else {
+            f.alloc_local(.I32)
+        },
+        time: f.exact_local(play, .I64),
+        time0: f.exact_local(play, .I64),
+        reset: f.exact_local(play, .I64),
+        limit: f.exact_local(play, .I64),
+        fast_limit: f.exact_local(play, .I64),
+        back_limit: f.exact_local(play, .I64),
+        mem_mask: f.alloc_local(.I32),
+        guard: f.exact_local(play, .I64),
+        mem1: f.alloc_local(.I32),
+        mem2: f.alloc_local(.I32),
+        watched1: f.play_local(play, .I32),
+        watched2: f.play_local(play && env.wii, .I32),
+        dsp_dirty: .None,
+        hid2_pse: .None,
+        exit_branch_pc: f.exact_local(play, .I32),
+        exit_target: f.alloc_local(.I32),
+        exit_link: f.exact_local(play, .I32),
+        abort_pc: f.exact_local(play, .I32),
+        abort_info: f.exact_local(play, .I32),
+        device_exit: f.exact_local(play, .I32),
+        block_time: f.exact_local(play, .I64),
+        next_time: f.exact_local(play, .I64),
+        tmp_i32_a: f.alloc_local(.I32),
+        tmp_i32_b: f.alloc_local(.I32),
+        tmp_i32_c: f.alloc_local(.I32),
+        tmp_i32_d: f.alloc_local(.I32),
+        tmp_i32_e: f.alloc_local(.I32),
+        idle_miss: f.alloc_local(.I32),
+        idle_direct: NONE,
+        idle_limit: NONE,
+        leaf_now: NONE,
+        tmp_i64_a: f.alloc_local(.I64),
+        tmp_i64_b: f.alloc_local(.I64),
+        tmp_v128_a: f.play_local(play, .V128),
+        tmp_v128_b: f.play_local(play, .V128),
+        fpr_v128: [.None; 32],
+        fpr_dp: [.None; 32],
+        fpr_sp: [.None; 32],
+        convert: .None,
+        gpr: [.None; 32],
+        cr: .None,
+        lr: .None,
+        ctr: .None,
+        xer: .None,
+    }
+    for r in 0..32u8 { loc.gpr[r.to_u64()] = f.local_if(reg_locals.gpr_used & reg_bit(r) != 0) }
+    loc.cr = f.local_if(reg_locals.cr_used)
+    loc.lr = f.local_if(reg_locals.lr_used)
+    loc.ctr = f.local_if(reg_locals.ctr_used)
+    loc.xer = f.local_if(reg_locals.xer_used)
+    if links.any({ k => k.idle_call || k.idle_period != 0 }) {
+        loc.idle_direct = f.alloc_local(.I32)
+        loc.idle_limit = f.alloc_local(.I64)
+        loc.leaf_now = f.alloc_local(.I64)
+    }
+    let leaf_until: Vec<Option<u32>> = []
+    for k in links { leaf_until.push(if k.idle_period != 0 { .Some(f.alloc_local(.I64)) } else { .None }) }
+
+    Lowerer {
+        env: move env,
+        play,
+        compact,
+        play_requires_pse: false,
+        has_mem_setup: false,
+
+        has_watched_setup: false,
+        fpr_resident: false,
+        regs: RegState.default(),
+        held: RegState.default(),
+        entries: [],
+        later_singles: 0,
+        known: NOTHING_KNOWN,
+        recipe: Recipe.new(),
+        tmp_f64: [.None; 2],
+        tmp_v128_c: .None,
+        f: move f,
+        loc,
+        reg_locals,
+        through: false,
+        idle_reads: false,
+        leaf_until: move leaf_until,
+        cold: false,
+        pointers: Pointers.none(),
+        moving: NONE,
+        inline_leaf: false,
+        play_abort_trampoline: false,
+
+        d_returned: 0,
+        d_exit: 0,
+        d_abort: 0,
+        d_dispatch: 0,
+        forward: [],
+    }
+}
+fn Lowerer.ret_const(mut l: Lowerer, val: i32) {
+    l.f.i32_const(val)
+    l.f.return_()
+}
+
+fn Lowerer.mload_i8(mut l: Lowerer, offset: u32) {
+    l.f.local_get(P_M)
+    l.f.i32_load8_u(0, offset)
+}
+
+fn Lowerer.mload_i16(mut l: Lowerer, offset: u32) {
+    l.f.local_get(P_M)
+    l.f.i32_load16_u(1, offset)
+}
+
+fn Lowerer.mload_i32(mut l: Lowerer, offset: u32) {
+    l.f.local_get(P_M)
+    l.f.i32_load(2, offset)
+}
+
+fn Lowerer.mload_i64(mut l: Lowerer, offset: u32) {
+    l.f.local_get(P_M)
+    l.f.i64_load(3, offset)
+}
+
+/// Load a 64-bit buffer pointer published in `region_abi::Pointers` as a 32-bit Wasm address.
+fn Lowerer.mload_ptr(mut l: Lowerer, offset: u32) {
+    l.mload_i32(offset)
+}
+
+fn Lowerer.reg_slot(l: Lowerer, reg: ppc.recipe.Reg) -> (Option<u32>, u32) {
+    match reg {
+        .Gpr(r) => (
+            l.loc.gpr[r.to_u64()],
+            l.env.lay.gpr + 4 * r.to_u32(),
+        ),
+        .Cr => (l.loc.cr, l.env.lay.cr),
+        .Lr => (l.loc.lr, l.env.lay.lr),
+        .Ctr => (l.loc.ctr, l.env.lay.ctr),
+        .Xer => (l.loc.xer, l.env.lay.xer),
+    }
+}
+
+fn Lowerer.push_reg(mut l: Lowerer, reg: ppc.recipe.Reg) {
+    if l.play
+        && !l.compact
+        && reg is .Gpr(r)
+        && l.known[r.to_u64()] is .Some(c)
+    {
+        l.f.i32_const(c.to_i32())
+        return
+    }
+    let (local, offset) = l.reg_slot(reg)
+    if local is .Some(idx) {
+        if l.play && l.regs.valid & reg.bit() == 0 {
+            l.mload_i32(offset)
+            l.f.local_tee(idx)
+            l.regs.valid |= reg.bit()
+            return
+        }
+        l.f.local_get(idx)
+    } else {
+        l.mload_i32(offset)
+    }
+}
+
+/// Pop an i32 value from the stack and write it to `reg`.
+fn Lowerer.store_reg_from_stack(mut l: Lowerer, reg: ppc.recipe.Reg) {
+    if reg is .Gpr(r) {
+        l.known[r.to_u64()] = .None
+    }
+    let (local, offset) = l.reg_slot(reg)
+    if local is .Some(idx) {
+        if !l.through && (!l.inline_leaf || l.writes_reg(reg)) {
+            l.f.local_set(idx)
+            l.regs.pending |= reg.bit()
+            l.regs.valid |= reg.bit()
+            return
+        }
+        // The local stays current too. A join with a path that only left the
+        // write pending must not reload the old value from Machine.
+        l.regs.valid |= reg.bit()
+        l.f.local_tee(idx)
+    }
+    l.f.local_set(l.loc.tmp_i32_d)
+    l.f.local_get(P_M)
+    l.f.local_get(l.loc.tmp_i32_d)
+    l.f.i32_store(2, offset)
+}
+
+/// Whether the region's own code writes `reg`, so its exits publish it.
+fn Lowerer.writes_reg(l: Lowerer, reg: ppc.recipe.Reg) -> bool {
+    let locals = l.reg_locals
+    match reg {
+        .Gpr(r) => locals.gpr_written & reg_bit(r) != 0,
+        .Cr => locals.cr_written,
+        .Lr => locals.lr_written,
+        .Ctr => locals.ctr_written,
+        .Xer => locals.xer_written,
+    }
+}
+
+fn Lowerer.store_reg_mask(mut l: Lowerer, mask: u64) {
+    for i in 0..ppc.recipe.REGISTERS {
+        let reg = ppc.recipe.Reg.at(i)
+        let (local, offset) = l.reg_slot(reg)
+        if mask & reg.bit() != 0 && l.writes_reg(reg) && local is .Some(idx) {
+            l.f.local_get(P_M)
+            l.f.local_get(idx)
+            l.f.i32_store(2, offset)
+        }
+    }
+}
+
+/// The local holding `r` as doubles, when this path has it.
+fn Lowerer.fpr_local(l: Lowerer, r: u8) -> Option<u32> {
+    if l.regs.wide & reg_bit(r) != 0 { l.loc.fpr_dp[r.to_u64()] } else { .None }
+}
+
+/// The local holding the exact singles of `r`, when this path has it.
+fn Lowerer.fpr_image(l: Lowerer, r: u8) -> Option<u32> {
+    if l.regs.image & reg_bit(r) != 0 { l.loc.fpr_sp[r.to_u64()] } else { .None }
+}
+
+/// Load every FPR in `mask` that this path does not hold yet, in either form. Callers do
+/// this before they open a conditional arm, so both arms agree on what the locals hold.
+fn Lowerer.hold_fprs(mut l: Lowerer, mask: u32) {
+    if l.fpr_resident {
+        l.reload_fpr_mask(mask & ~l.regs.fprs())
+    }
+}
+
+/// Hold every FPR in `mask` as doubles.
+fn Lowerer.ensure_fprs(mut l: Lowerer, mask: u32) {
+    l.hold_fprs(mask)
+    for r in 0..32u8 {
+        if l.fpr_resident && mask & ~l.regs.wide & reg_bit(r) != 0 {
+            l.push_fpr_v128(r)
+            let idx = l.fpr_dp_local(r)
+            l.f.local_set(idx)
+            l.regs.wide |= reg_bit(r)
+        }
+    }
+}
+
+/// Hold the exact singles of every FPR in `mask`, which are all proven.
+fn Lowerer.ensure_images(mut l: Lowerer, mask: u32) {
+    l.hold_fprs(mask)
+    for r in 0..32u8 {
+        let bit = reg_bit(r)
+        if mask & ~l.regs.image & bit == 0 {
+            continue
+        }
+        let wide = must(l.fpr_local(r))
+        let idx = l.fpr_sp_local(r)
+        l.push_narrow_pair(wide)
+        l.f.local_set(idx)
+        l.regs.sp |= bit
+        l.regs.image |= bit
+        l.regs.quiet &= ~bit
+    }
+}
+
+/// Hold singles that arithmetic may read for every FPR in `mask`, which are all proven.
+/// A signalling NaN may turn quiet, as it does in the operation itself.
+fn Lowerer.ensure_singles(mut l: Lowerer, mask: u32) {
+    l.hold_fprs(mask)
+    for r in 0..32u8 {
+        let bit = reg_bit(r)
+        if mask & ~l.regs.sp & bit != 0 {
+            let idx = l.fpr_sp_local(r)
+            l.push_fpr_v128(r)
+            l.f.f32x4_demote_f64x2_zero()
+            l.f.local_set(idx)
+            l.regs.sp |= bit
+        }
+    }
+}
+
+fn Lowerer.fpr_dp_local(mut l: Lowerer, r: u8) -> u32 {
+    if l.loc.fpr_dp[r.to_u64()] is .Some(local) { return local }
+    let local = l.f.alloc_local(.V128)
+    l.loc.fpr_dp[r.to_u64()] = .Some(local)
+    local
+}
+
+fn Lowerer.fpr_sp_local(mut l: Lowerer, r: u8) -> u32 {
+    if l.loc.fpr_sp[r.to_u64()] is .Some(local) { return local }
+    let local = l.f.alloc_local(.V128)
+    l.loc.fpr_sp[r.to_u64()] = .Some(local)
+    local
+}
+
+/// Set the local of `r` from doubles on the stack and mark it current.
+fn Lowerer.set_fpr_local(mut l: Lowerer, r: u8) {
+    let idx = l.fpr_dp_local(r)
+    l.f.local_set(idx)
+    l.regs.drop_fprs(reg_bit(r))
+    l.regs.wide |= reg_bit(r)
+}
+
+/// Write `r` from exact singles on the stack. `quiet` says none is a signalling NaN.
+fn Lowerer.store_fpr_image_from_stack(mut l: Lowerer, r: u8, quiet: bool) {
+    assert l.fpr_resident && !l.through
+    let idx = l.fpr_sp_local(r)
+    l.f.local_set(idx)
+    let bit = reg_bit(r)
+    l.regs.drop_fprs(bit)
+    l.regs.sp |= bit
+    l.regs.image |= bit
+    l.regs.quiet |= if quiet { bit } else { 0 }
+    l.store_fpr(r)
+}
+
+/// Widen the singles in the low lanes of `image`, keeping every NaN's bits, which Wasm's
+/// promotion does not. The arm for NaNs is marked cold, so that the engine spills no
+/// registers for it, and makes no calls.
+fn Lowerer.push_widen_pair(mut l: Lowerer, image: u32) {
+    l.f.local_get(image)
+    l.f.local_get(image)
+    l.f.f32x4_eq()
+    l.f.i32x4_all_true()
+    let _ = l.f.if_(.V128)
+    l.f.local_get(image)
+    l.f.f64x2_promote_low_f32x4()
+    l.f.else_()
+    l.f.cold()
+    l.push_widen_exact(image)
+    l.f.end()
+}
+
+/// `push_widen_pair` for any values: promotion could change the bits of a NaN.
+fn Lowerer.push_widen_exact(mut l: Lowerer, image: u32) {
+    let bits = l.convert_local()
+    l.f.local_get(image)
+    l.f.i64x2_extend_low_i32x4_u()
+    l.f.local_tee(bits)
+    l.f.i32_const(29)
+    l.f.i64x2_shl()
+    l.f.v128_const(splat64(0x7ff0_0000_0000_0000))
+    l.f.v128_or()
+    l.f.local_get(bits)
+    l.f.i32_const(32)
+    l.f.i64x2_shl()
+    l.f.v128_const(splat64(1 << 63))
+    l.f.v128_and()
+    l.f.v128_or()
+    l.f.local_get(image)
+    l.f.f64x2_promote_low_f32x4()
+    l.f.args([image, image])
+    l.f.f32x4_ne()
+    l.f.i64x2_extend_low_i32x4_s()
+    l.f.v128_bitselect()
+}
+
+/// The low word of each 64-bit lane.
+const PACK: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11]
+
+/// The exact images of two doubles that each hold a single, in the low lanes.
+fn Lowerer.push_narrow_pair(mut l: Lowerer, wide: u32) {
+    let tmp = l.convert_local()
+    // The low word of each 64-bit lane.
+    l.f.local_get(wide)
+    l.f.i32_const(32)
+    l.f.i64x2_shr_u()
+    l.f.v128_const(splat64(0xc000_0000))
+    l.f.v128_and()
+    l.f.local_get(wide)
+    l.f.i32_const(29)
+    l.f.i64x2_shr_u()
+    l.f.v128_const(splat64(0x3fff_ffff))
+    l.f.v128_and()
+    l.f.v128_or()
+    l.f.local_tee(tmp)
+    l.f.local_get(tmp)
+    l.f.i8x16_shuffle(PACK)
+    l.f.local_get(wide)
+    l.f.f32x4_demote_f64x2_zero()
+    l.f.args([wide, wide])
+    l.f.f64x2_ne()
+    l.f.local_tee(tmp)
+    l.f.local_get(tmp)
+    l.f.i8x16_shuffle(PACK)
+    l.f.v128_bitselect()
+}
+
+fn Lowerer.convert_local(mut l: Lowerer) -> u32 {
+    if l.loc.convert is .Some(local) { return local }
+    let local = l.f.alloc_local(.V128)
+    l.loc.convert = .Some(local)
+    local
+}
+
+fn Lowerer.push_fpr_v128(mut l: Lowerer, r: u8) {
+    if l.fpr_local(r) is .Some(idx) {
+        l.f.local_get(idx)
+    } else if l.fpr_image(r) is .Some(idx) {
+        if l.regs.quiet & reg_bit(r) != 0 {
+            l.f.local_get(idx)
+            l.f.f64x2_promote_low_f32x4()
+            return
+        }
+        l.push_widen_pair(idx)
+    } else {
+        l.f.local_get(P_M)
+        l.f.v128_load(3, l.env.lay.fpr + 16 * r.to_u32())
+    }
+}
+
+/// Push both lanes as doubles for arithmetic, which quiets a signalling NaN anyway.
+fn Lowerer.push_fpr_operand(mut l: Lowerer, r: u8) {
+    if l.regs.wide & reg_bit(r) == 0 && l.regs.sp & reg_bit(r) != 0 {
+        let idx = l.fpr_sp_local(r)
+        l.f.local_get(idx)
+        l.f.f64x2_promote_low_f32x4()
+    } else {
+        l.push_fpr_v128(r)
+    }
+}
+
+fn Lowerer.push_fpr_lane_i64(mut l: Lowerer, r: u8, lane: u8) {
+    if l.regs.fprs() & reg_bit(r) != 0 {
+        l.push_fpr_v128(r)
+        l.f.i64x2_extract_lane(lane)
+    } else {
+        l.mload_i64(l.env.lay.fpr + 16 * r.to_u32() + 8 * lane.to_u32())
+    }
+}
+
+/// Push the first half of `r`, which holds a single, for arithmetic.
+fn Lowerer.push_fpr_f32(mut l: Lowerer, r: u8) {
+    if l.regs.sp & reg_bit(r) != 0 {
+        let idx = l.fpr_sp_local(r)
+        l.f.local_get(idx)
+        l.f.f32x4_extract_lane(0)
+    } else {
+        l.push_fpr_lane_f64(r, 0)
+        l.f.f32_demote_f64()
+    }
+}
+
+/// Push one lane for arithmetic or a comparison.
+fn Lowerer.push_fpr_lane_f64(mut l: Lowerer, r: u8, lane: u8) {
+    if l.fpr_local(r) is .Some(idx) {
+        l.f.local_get(idx)
+        l.f.f64x2_extract_lane(lane)
+    } else if l.fpr_image(r) is .Some(idx) {
+        l.f.local_get(idx)
+        l.f.f32x4_extract_lane(lane)
+        l.f.f64_promote_f32()
+    } else {
+        l.mload_i64(l.env.lay.fpr + 16 * r.to_u32() + 8 * lane.to_u32())
+        l.f.f64_reinterpret_i64()
+    }
+}
+
+/// Push the 32 bits `stfs` stores for `r`.
+fn Lowerer.push_fpr_single_bits(mut l: Lowerer, r: u8) {
+    if l.fpr_image(r) is .Some(idx) {
+        l.f.local_get(idx)
+        l.f.i32x4_extract_lane(0)
+    } else {
+        l.push_fpr_lane_i64(r, 0)
+        l.emit_narrow_single_inline()
+    }
+}
+
+fn Lowerer.store_fpr_v128_from_stack(mut l: Lowerer, r: u8) {
+    if l.fpr_resident {
+        l.set_fpr_local(r)
+        l.store_fpr(r)
+    } else {
+        l.f.local_set(l.loc.tmp_v128_a)
+        l.f.local_get(P_M)
+        l.f.local_get(l.loc.tmp_v128_a)
+        l.f.v128_store(3, l.env.lay.fpr + 16 * r.to_u32())
+    }
+}
+
+/// Write ps0 and keep ps1. Without a local for the pair, the half goes straight to
+/// `Machine`, which is cheaper than loading the other half.
+fn Lowerer.store_fpr_ps0_i64_from_stack(mut l: Lowerer, r: u8) {
+    l.f.local_set(l.loc.tmp_i64_a)
+    if l.regs.fprs() & reg_bit(r) != 0 {
+        l.push_fpr_v128(r)
+        l.f.local_get(l.loc.tmp_i64_a)
+        l.f.i64x2_replace_lane(0)
+        l.set_fpr_local(r)
+    }
+    l.f.local_get(P_M)
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i64_store(3, l.env.lay.fpr + 16 * r.to_u32())
+}
+
+fn Lowerer.store_fpr_splat_i64_from_stack(mut l: Lowerer, r: u8) {
+    if l.fpr_resident {
+        l.f.i64x2_splat()
+        l.store_fpr_v128_from_stack(r)
+    } else {
+        l.f.local_set(l.loc.tmp_i64_b)
+        let fpr_off = l.env.lay.fpr + 16 * r.to_u32()
+        l.f.local_get(P_M)
+        l.f.local_get(l.loc.tmp_i64_b)
+        l.f.i64_store(3, fpr_off)
+        if !l.play {
+            l.push_hid2_pse()
+            let _ = l.f.if_(.Empty)
+        }
+        l.f.local_get(P_M)
+        l.f.local_get(l.loc.tmp_i64_b)
+        l.f.i64_store(3, fpr_off + 8)
+        if !l.play {
+            l.f.end()
+        }
+    }
+}
+
+/// Write the local of `r` to `Machine`.
+fn Lowerer.store_fpr(mut l: Lowerer, r: u8) {
+    l.f.local_get(P_M)
+    l.push_fpr_v128(r)
+    l.f.v128_store(3, l.env.lay.fpr + 16 * r.to_u32())
+}
+
+/// Load `mask` from `Machine`, replacing whatever the locals held.
+fn Lowerer.reload_fpr_mask(mut l: Lowerer, mask: u32) {
+    for r in 0..32u8 {
+        if mask & reg_bit(r) != 0 {
+            l.f.local_get(P_M)
+            l.f.v128_load(3, l.env.lay.fpr + 16 * r.to_u32())
+            l.set_fpr_local(r)
+        }
+    }
+}
+
+/// A helper wrote these registers in `Machine`. The next use reloads them.
+fn Lowerer.forget_fprs(mut l: Lowerer, mask: u32) {
+    l.regs.drop_fprs(mask)
+}
+
+/// End a cold arm whose fast twin left `fast`. The cold arm does the extra work, so the
+/// code after the join finds everything the fast arm kept in locals.
+fn Lowerer.meet(mut l: Lowerer, fast: RegState) {
+    let lost = l.regs.pending & ~fast.valid
+    l.store_reg_mask(lost)
+    l.regs.pending &= ~lost
+    l.load_regs(fast.valid & ~l.regs.valid)
+    let images = fast.image & ~l.regs.image & l.regs.proven_single
+    l.ensure_images(images & l.later_singles)
+    l.regs = fast.join(l.regs)
+}
+
+/// Load `mask` from `Machine`, replacing whatever the locals held.
+fn Lowerer.load_regs(mut l: Lowerer, mask: u64) {
+    for i in 0..ppc.recipe.REGISTERS {
+        let r = ppc.recipe.Reg.at(i)
+        let (local, offset) = l.reg_slot(r)
+        if mask & r.bit() != 0 && local is .Some(idx) {
+            l.mload_i32(offset)
+            l.f.local_set(idx)
+            l.regs.valid |= r.bit()
+        }
+    }
+}
+
+fn Lowerer.store_pending(mut l: Lowerer) {
+    l.store_reg_mask(l.regs.pending)
+}
+
+fn Lowerer.commit(mut l: Lowerer) {
+    l.store_pending()
+    l.regs.pending = 0
+}
+
+fn Lowerer.reload_registers(mut l: Lowerer) {
+    for r in 0..32u8 {
+        if l.loc.gpr[r.to_u64()] is .Some(idx) {
+            l.mload_i32(l.env.lay.gpr + 4 * r.to_u32())
+            l.f.local_set(idx)
+        }
+    }
+    for (local, offset) in [
+        (l.loc.cr, l.env.lay.cr),
+        (l.loc.lr, l.env.lay.lr),
+        (l.loc.ctr, l.env.lay.ctr),
+        (l.loc.xer, l.env.lay.xer),
+    ] {
+        if local is .Some(idx) {
+            l.mload_i32(offset)
+            l.f.local_set(idx)
+        }
+    }
+}
+
+fn Lowerer.update_limit(mut l: Lowerer) {
+    // limit = umin(fast_limit, back_limit)
+    l.f.local_get(l.loc.fast_limit)
+    l.f.local_get(l.loc.back_limit)
+    l.f.local_get(l.loc.fast_limit)
+    l.f.local_get(l.loc.back_limit)
+    l.f.i64_lt_u()
+    l.f.select()
+    l.f.local_set(l.loc.limit)
+}
+
+fn Lowerer.load_limits(mut l: Lowerer) {
+    l.mload_i64(l.env.lay.fast_limit)
+    l.f.local_set(l.loc.fast_limit)
+    l.mload_i64(l.env.lay.back_limit)
+    l.f.local_set(l.loc.back_limit)
+    l.update_limit()
+    if l.reg_locals.has_memory {
+        l.mload_i8(l.env.lay.fast_mem_mask)
+        l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+        l.f.i32_and()
+        l.f.local_set(l.loc.mem_mask)
+    }
+}
+
+fn Lowerer.start_clock_from_machine(mut l: Lowerer, clear_interval: bool) {
+    l.mload_i64(l.env.lay.time)
+    l.f.local_tee(l.loc.time)
+    l.f.local_set(l.loc.time0)
+    if clear_interval {
+        l.f.local_get(l.loc.time)
+        l.f.local_set(l.loc.reset)
+    } else {
+        l.f.local_get(l.loc.time)
+        l.mload_i16(l.env.lay.interval)
+        l.f.i64_extend_i32_u()
+        if l.env.cost != 1 {
+            l.f.i64_const(l.env.cost.to_i64())
+            l.f.i64_mul()
+        }
+        l.f.i64_sub()
+        l.f.local_set(l.loc.reset)
+    }
+}
+
+fn Lowerer.reload_clock(mut l: Lowerer) {
+    l.start_clock_from_machine(true)
+    l.mload_i64(l.env.lay.fast_limit)
+    l.f.local_set(l.loc.fast_limit)
+    l.mload_i64(l.env.lay.back_limit)
+    l.f.local_set(l.loc.back_limit)
+    l.update_limit()
+}
+
+fn Lowerer.resume(mut l: Lowerer, registers: bool, clear_interval: bool) {
+    if registers {
+        l.reload_registers()
+    }
+    l.start_clock_from_machine(clear_interval)
+    l.load_limits()
+}
+
+fn Lowerer.push_count(mut l: Lowerer, since_local: u32, time_local: u32) {
+    l.f.local_get(time_local)
+    l.f.local_get(since_local)
+    l.f.i64_sub()
+    if l.env.cost != 1 {
+        l.f.i64_const(l.env.cost.to_i64())
+        l.f.i64_div_u()
+    }
+    l.f.i32_wrap_i64()
+}
+
+fn Lowerer.push_executed_at(mut l: Lowerer, time_local: u32) {
+    l.push_count(l.loc.time0, time_local)
+}
+
+fn Lowerer.push_interval_at(mut l: Lowerer, time_local: u32) {
+    l.push_count(l.loc.reset, time_local)
+    l.f.i32_const(2047)
+    l.f.i32_and()
+}
+
+/// `Machine::sync_region`, inline. `executed_local` holds the executed count, and `interval` the
+/// new interval, or none for 0.
+fn Lowerer.sync_region(mut l: Lowerer, executed_local: u32, interval: Option<u32>) {
+    l.f.local_get(P_M)
+    if interval is .Some(local) { l.f.local_get(local) } else { l.f.i32_const(0) }
+    l.f.i32_store16(1, l.env.lay.interval)
+    l.f.local_get(executed_local)
+    let _ = l.f.if_(.Empty)
+    // count = zext(executed), cycles = count * cost
+    l.f.local_get(executed_local)
+    l.f.i64_extend_i32_u()
+    l.f.local_tee(l.loc.tmp_i64_a)
+    if l.env.cost != 1 {
+        l.f.i64_const(l.env.cost.to_i64())
+        l.f.i64_mul()
+    }
+    l.f.local_set(l.loc.tmp_i64_b)
+    for (offset, amount_local) in [
+        (l.env.lay.time, l.loc.tmp_i64_b),
+        (l.env.lay.pending_clock_cycles, l.loc.tmp_i64_b),
+        (l.env.lay.translated, l.loc.tmp_i64_a),
+    ] {
+        l.f.local_get(P_M)
+        l.mload_i64(offset)
+        l.f.local_get(amount_local)
+        l.f.i64_add()
+        l.f.i64_store(3, offset)
+    }
+    l.f.end()
+}
+
+fn Lowerer.push_pc(mut l: Lowerer, offset: u32) {
+    l.f.local_get(l.loc.base_pc)
+    if offset != 0 {
+        l.f.i32_const(offset.to_i32())
+        l.f.i32_add()
+    }
+}
+
+fn Lowerer.push_access_time(mut l: Lowerer, offset: u64) {
+    if l.play {
+        l.mload_i64(l.env.play_lay.slice_end)
+        l.f.local_get(CD)
+        l.f.i64_extend_i32_s()
+        l.f.i64_sub()
+    } else {
+        l.f.local_get(l.loc.block_time)
+    }
+    let delta = offset * l.env.cost
+    if delta != 0 {
+        l.f.i64_const(delta.to_i64())
+        l.f.i64_add()
+    }
+}
+
+fn Lowerer.emit_abort(mut l: Lowerer, cx: Cx, completed: u64, device: bool) {
+    l.f.cold()
+    if l.play {
+        l.play_abort(cx, completed, one_bit(device))
+        return
+    }
+    l.push_pc(cx.off)
+    l.f.local_set(l.loc.abort_pc)
+    let info = ((cx.total.to_u32()) << 16) | (completed.to_u32())
+    l.f.i32_const(info.to_i32())
+    l.f.local_set(l.loc.abort_info)
+    l.f.i32_const(one_bit(device).to_i32())
+    l.f.local_set(l.loc.device_exit)
+    l.store_pending()
+    l.f.br_to(l.d_abort)
+}
+
+fn Lowerer.emit_abort_if_top(mut l: Lowerer, cx: Cx, completed: u64) {
+    let _ = l.f.if_(.Empty)
+    l.emit_abort(cx, completed, false)
+    l.f.end()
+}
+
+fn Lowerer.emit_exit(mut l: Lowerer, branch_pc_local: u32, target_local: u32, link: u32) {
+    l.f.local_get(branch_pc_local)
+    l.f.local_set(l.loc.exit_branch_pc)
+    l.f.local_get(target_local)
+    l.f.local_set(l.loc.exit_target)
+    l.f.i32_const(link.to_i32())
+    l.f.local_set(l.loc.exit_link)
+    l.store_pending()
+    l.f.br_to(l.d_exit)
+}
+
+fn Lowerer.emit_region_body(
+    mut l: Lowerer,
+    id: u64,
+    region_: recompiler.CompiledRegion,
+    links: [recompiler.Links],
+    offsets: Option<Table>,
+) {
+    let blocks = region_.blocks.len()
+    // Compute base_pc = machine.pc - block_offsets[entry].
+    if blocks == 1 {
+        l.mload_i32(l.env.lay.pc)
+        l.f.local_set(l.loc.base_pc)
+    } else {
+        l.f.local_get(P_ENTRY)
+        l.f.i32_const(blocks.to_i32())
+        l.f.i32_ge_u()
+        let _ = l.f.if_(.Empty)
+        l.f.cold()
+        l.ret_const(0)
+        l.f.end()
+
+        let table = must(offsets)
+        l.mload_i32(l.env.lay.pc)
+        l.f.i32_const_memory_addr(table.sym, table.addend)
+        l.f.local_get(P_ENTRY)
+        l.f.i32_const(2)
+        l.f.i32_shl()
+        l.f.i32_add()
+        l.f.i32_load(2, 0)
+        l.f.i32_sub()
+        l.f.local_set(l.loc.base_pc)
+    }
+
+    // Entry verification when `entry_check_needed` is set.
+    l.mload_i8(l.env.lay.entry_check_needed)
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    l.f.local_get(P_M)
+    l.f.local_get(l.loc.base_pc)
+    l.push_pc(region_.span_bytes.saturating_sub(4))
+    l.f.i32_const(id.to_i32())
+    l.f.local_get(P_ENTRY)
+    l.f.invoke(l.env.imports.verify_region_entry)
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.invoke(l.env.imports.boundary_step)
+    l.ret_const(0)
+    l.f.end()
+    l.f.end()
+
+    // Library shortcut hook (spec 05b).
+    let looks = library_blocks(links, recompiler.LIBRARY_LOOKS)
+    if looks != 0 {
+        // The runtime only reads the arguments, so it is asked however the block is entered.
+        l.mload_i8(l.env.lay.library_options)
+        l.f.i32_const(recompiler.LIBRARY_LOOKS.to_i32())
+        l.f.i32_and()
+        l.library_block_hit(blocks, looks)
+        let _ = l.f.if_(.Empty)
+        l.f.args([P_M, P_DEADLINE])
+        l.f.invoke(l.env.imports.try_library_entry)
+        let _ = l.f.if_(.Empty)
+        l.ret_const(0)
+        l.f.end()
+        l.f.end()
+    }
+    let reserved = library_blocks(links, recompiler.RESERVED_ENTRY)
+    let memory = library_blocks(links, recompiler.LIBRARY_MEMORY)
+    if reserved | memory != 0 {
+        l.f.local_get(P_DEPTH)
+        let _ = l.f.if_(.Empty)
+        l.mload_i8(l.env.lay.library_options)
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.i32_const(0)
+        l.f.local_set(l.loc.tmp_i32_b) // any ready
+        l.f.i32_const(0)
+        l.f.local_set(l.loc.tmp_i32_c) // any worthwhile
+        for (option, mask) in [(recompiler.RESERVED_ENTRY, reserved), (recompiler.LIBRARY_MEMORY, memory)] {
+            if mask == 0 {
+                continue
+            }
+            l.f.local_get(l.loc.tmp_i32_a)
+            l.f.i32_const(option.to_i32())
+            l.f.i32_and()
+            l.library_block_hit(blocks, mask)
+            let _ = l.f.if_(.Empty)
+            l.f.i32_const(1)
+            l.f.local_set(l.loc.tmp_i32_b)
+            let register = if option == recompiler.RESERVED_ENTRY {
+                4
+            } else {
+                5
+            }
+            l.mload_i32(l.env.lay.gpr + 4 * register)
+            l.f.i32_const(recompiler.LIBRARY_MIN_ARGUMENT.to_i32())
+            l.f.i32_ge_u()
+            let _ = l.f.if_(.Empty)
+            l.f.i32_const(1)
+            l.f.local_set(l.loc.tmp_i32_c)
+            l.f.end()
+            l.f.end()
+        }
+        l.f.local_get(l.loc.tmp_i32_b)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.tmp_i32_c)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(P_M)
+        l.f.local_get(P_DEADLINE)
+        l.f.invoke(l.env.imports.try_library_entry)
+        let _ = l.f.if_(.Empty)
+        l.ret_const(0)
+        l.f.end()
+        l.f.else_()
+        l.f.local_get(P_M)
+        l.mload_i64(l.env.lay.library_short_calls)
+            l.f.i64_const(1)
+            l.f.i64_add()
+        l.f.i64_store(3, l.env.lay.library_short_calls)
+        l.f.end()
+        l.f.end()
+        l.f.end()
+    }
+
+    // Initialize clock, limits, call guard, RAM pointers, and guest register locals.
+    l.start_clock_from_machine(false)
+    l.load_limits()
+
+    // guard = call_epoch | ((msr >> 5) & 1) | ((msr >> 13) & 2)
+    l.mload_i64(l.env.lay.call_epoch)
+    l.mload_i32(l.env.lay.msr)
+    l.f.local_tee(l.loc.tmp_i32_a)
+    l.f.i32_const(5)
+    l.f.i32_shr_u()
+    l.f.i32_const(1)
+    l.f.i32_and()
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(13)
+    l.f.i32_shr_u()
+    l.f.i32_const(2)
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.i64_extend_i32_u()
+    l.f.i64_or()
+    l.f.local_set(l.loc.guard)
+
+    l.mload_ptr(l.env.lay.mem1)
+    l.f.local_set(l.loc.mem1)
+    if l.env.wii {
+        l.mload_ptr(l.env.lay.mem2)
+        l.f.local_set(l.loc.mem2)
+    }
+    l.reload_registers()
+
+    l.f.local_get(P_ENTRY)
+    l.f.local_set(l.loc.next_block)
+
+    // Structured outer exits: $returned, $exit, $abort, surrounding the $dispatch loop.
+    l.d_returned = l.f.block(.Empty)
+    l.d_exit = l.f.block(.Empty)
+    l.d_abort = l.f.block(.Empty)
+    l.d_dispatch = l.f.loop_(.Empty)
+
+    if blocks == 1 {
+        l.emit_block(0, region_.blocks[0], links[0])
+    } else {
+        // Open an outer Empty block for out-of-range fallback plus N nested Empty blocks
+        // so every `br_table` target has identical Empty arity.
+        let d_invalid = l.f.block(.Empty)
+        let case_depths: Vec<u32> = []
+        for _ in 0..blocks {
+            case_depths.push(l.f.block(.Empty))
+        }
+        let targets: Vec<u32> = []
+        for index in 0..blocks { targets.push(l.f.rel_depth(case_depths[blocks - 1 - index])) }
+        let default_invalid = l.f.rel_depth(d_invalid)
+        l.f.local_get(l.loc.next_block)
+        l.f.br_table(targets, default_invalid)
+
+        // Close each block header (deepest first = block 0 .. N-1) and emit its body.
+        for index in 0..blocks {
+            l.f.end()
+            l.emit_block(index, region_.blocks[index], links[index])
+        }
+        l.f.end() // end d_invalid
+    }
+
+    // End of $dispatch loop: reaching here means the last block fell off without jumping.
+    l.ret_const(0)
+    l.f.end() // end $dispatch
+
+    // --- Shared $abort handler ---
+    l.f.end() // end $do_abort
+    l.push_executed_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_a) // executed
+    l.push_interval_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_b) // interval
+    l.f.local_get(l.loc.device_exit)
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    // done = abort_info & 65535; before = done - 1; pc = abort_pc + (before << 2)
+    // remaining = (abort_info >> 16) - done
+    l.f.local_get(l.loc.abort_info)
+    l.f.i32_const(65535)
+    l.f.i32_and()
+    l.f.local_tee(l.loc.tmp_i32_c) // done
+    l.f.i32_const(1)
+    l.f.i32_sub()
+    l.f.local_set(l.loc.tmp_i32_d) // before
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.local_get(l.loc.tmp_i32_d)
+    l.f.i32_add()
+    l.f.local_get(l.loc.tmp_i32_b)
+    l.f.local_get(l.loc.tmp_i32_d)
+    l.f.i32_add()
+    l.f.local_get(l.loc.abort_pc)
+    l.f.local_get(l.loc.tmp_i32_d)
+    l.f.i32_const(2)
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.local_get(l.loc.abort_info)
+    l.f.i32_const(16)
+    l.f.i32_shr_u()
+    l.f.local_get(l.loc.tmp_i32_c)
+    l.f.i32_sub()
+    l.f.invoke(l.env.imports.region_device_tail)
+    l.ret_const(0)
+    l.f.end()
+
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.local_get(l.loc.tmp_i32_b)
+    l.f.local_get(l.loc.abort_pc)
+    l.f.local_get(l.loc.abort_info)
+    l.f.local_get(P_DEPTH)
+    l.f.invoke(l.env.imports.region_abort)
+    l.f.return_()
+
+    // --- Shared $exit handler ---
+    l.f.end() // end $do_exit
+    l.push_executed_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_a)
+    l.push_interval_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_b)
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.local_get(l.loc.tmp_i32_b)
+    l.f.local_get(l.loc.exit_branch_pc)
+    l.f.local_get(l.loc.exit_target)
+    l.f.local_get(l.loc.exit_link)
+    l.f.local_get(l.loc.back_limit)
+    l.f.invoke(l.env.imports.region_exit_branch)
+    l.f.return_()
+
+    // --- Shared $returned handler (nested blr) ---
+    l.f.end() // end $do_returned
+    l.push_executed_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_a) // executed
+    l.push_interval_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_b) // interval
+    l.f.local_get(P_M)
+    l.f.local_get(l.loc.exit_target)
+    l.f.i32_store(2, l.env.lay.pc)
+    l.f.local_get(l.loc.exit_target)
+    l.f.local_get(l.loc.exit_branch_pc)
+    l.f.i32_le_u()
+    let _ = l.f.if_(.Empty)
+    // Backward return: reset interval to 0 and service if time >= back_limit.
+    l.sync_region(l.loc.tmp_i32_a, .None)
+    l.f.local_get(l.loc.time)
+    l.f.local_get(l.loc.back_limit)
+    l.f.i64_ge_u()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.invoke(l.env.imports.region_service_return)
+    l.f.end()
+    l.ret_const(0)
+    l.f.else_()
+    // Forward return: keep interval.
+    l.sync_region(l.loc.tmp_i32_a, .Some(l.loc.tmp_i32_b))
+    l.ret_const(0)
+    l.f.end()
+}
+
+fn Lowerer.jump_block(mut l: Lowerer, target: u64) {
+    l.match_targets([target])
+    if target < l.forward.len() && l.forward[target] != 0 {
+        l.f.br_to(l.forward[target])
+        return
+    }
+    assert l.d_dispatch !=  0
+    l.f.i32_const(target.to_i32())
+    l.f.local_set(l.loc.next_block)
+    l.f.br_to(l.d_dispatch)
+}
+
+fn Lowerer.emit_block(mut l: Lowerer, index: u64, block: recompiler.RegionBlock, link: recompiler.Links) {
+    l.regs.pending = 0
+    l.through = false
+    l.idle_reads = stable_poll(index, block) || link.idle_leaf || link.idle_period != 0
+    if l.idle_reads {
+        l.f.i32_const(0)
+        l.f.local_set(l.loc.idle_miss)
+    }
+    let cx = Cx {
+        off: block.offset,
+        total: block.insns.len(),
+    }
+    if block.insns[0].moving.is_some() {
+        // Only direct functions run these. The interpreter goes on here.
+        l.emit_abort(cx, 0, false)
+    } else if recompiler.uses_block_body(block) {
+        l.emit_fast_block(index, cx, block, link)
+    } else if recompiler.inline_cache(block) is .Some(cache) {
+        let (kind, address) = cache
+        l.emit_cache_block(cx, block, link, kind, address)
+    } else {
+        l.emit_slow_block(cx, block)
+    }
+}
+
+fn Lowerer.emit_fast_block(mut l: Lowerer, index: u64, cx: Cx, block: recompiler.RegionBlock, link: recompiler.Links) {
+    let total = cx.total
+    // block_time = time; next_time = time + total * cost
+    l.f.local_get(l.loc.time)
+    l.f.local_tee(l.loc.block_time)
+    l.f.i64_const((total * l.env.cost).to_i64())
+    l.f.i64_add()
+    l.f.local_tee(l.loc.next_time)
+
+    // Stop if next_time >= limit and (next_time >= fast_limit || (next_time >= back_limit && interval + total >= 2048)).
+    l.f.local_get(l.loc.limit)
+    l.f.i64_ge_u()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(l.loc.next_time)
+    l.f.local_get(l.loc.fast_limit)
+    l.f.i64_ge_u()
+    l.f.local_get(l.loc.next_time)
+    l.f.local_get(l.loc.back_limit)
+    l.f.i64_ge_u()
+    l.push_interval_at(l.loc.block_time)
+    l.f.i32_const(total.to_i32())
+    l.f.i32_add()
+    l.f.i32_const(2048)
+    l.f.i32_ge_u()
+    l.f.i32_and()
+    l.f.i32_or()
+    l.emit_abort_if_top(cx, 0)
+    l.f.end()
+    if index < l.leaf_until.len() && l.leaf_until[index] is .Some(slot) {
+        // Spec 05 section 5: a leaf-return proof holds for one pass of this block only.
+        l.f.local_get(slot)
+        l.f.local_set(l.loc.leaf_now)
+        l.f.i64_const(0)
+        l.f.local_set(slot)
+    }
+
+    let last = block.insns[total - 1].op
+    let tail_branch: Option<ppc.Branch> = if last is .Branch(branch) { .Some(branch) } else { .None }
+    let tail_mtmsr: Option<u8> = match last {
+        .Special { reg, special: .Msr, write: true } => .Some(reg)
+        _ => .None
+    }
+    let body_len = if tail_branch.is_some() || tail_mtmsr.is_some() {
+        total - 1
+    } else {
+        total
+    }
+
+    l.emit_body(cx, block.insns[..body_len])
+    l.commit()
+    l.through = true
+
+    let next_off = cx.off + total.to_u32() * 4
+    let last_off = next_off - 4
+    if tail_branch is .Some(branch) {
+        if branch.link && (branch.target is .Relative(4)) {
+            if l.emit_branch_condition(branch) {
+                l.f.drop_()
+            }
+            l.push_pc(next_off)
+            l.store_reg_from_stack(.Lr)
+            l.f.local_get(l.loc.next_time)
+            l.f.local_set(l.loc.time)
+            l.emit_fall_out(cx, block, link)
+            return
+        }
+        let has_target = branch.link || block.branch_target.is_none()
+        if has_target {
+            match branch.target {
+                .Relative(delta) => l.push_pc(recompiler.offset_by(last_off, delta)),
+                .Absolute(address) => l.f.i32_const(address.to_i32()),
+                .Link | .Count => {
+                    l.push_reg(if branch.target is .Link { .Lr } else { .Ctr })
+                    l.f.i32_const(-4)
+                    l.f.i32_and()
+                }
+            }
+            l.f.local_set(l.loc.tmp_i32_a) // branch target
+        }
+        if branch.link {
+            l.push_pc(next_off)
+            l.store_reg_from_stack(.Lr)
+        }
+        let conditional = l.emit_branch_condition(branch)
+        if conditional {
+            let _ = l.f.if_(.Empty)
+        }
+        if branch.link {
+            l.emit_call(cx, block, branch, link, l.loc.tmp_i32_a)
+        } else {
+            if link.idle_leaf {
+                // Tell the caller when this pass started, or -1 if a load left RAM.
+                l.f.local_get(P_M)
+                l.f.local_get(l.loc.block_time)
+                    l.f.i64_const(-1)
+                    l.f.local_get(l.loc.idle_miss)
+                    l.f.i32_eqz()
+                    l.f.select()
+                l.f.i64_store(3, l.env.lay.idle_leaf_start)
+            }
+            l.emit_taken(index, cx, block, branch, link, l.loc.tmp_i32_a)
+        }
+        if conditional {
+            l.f.end()
+            l.f.local_get(l.loc.next_time)
+            l.f.local_set(l.loc.time)
+            l.emit_fall_out(cx, block, link)
+        }
+    } else if tail_mtmsr is .Some(reg) {
+        l.push_reg(.Gpr(reg))
+        l.f.i32_const(ppc.MSR_MASK.to_i32())
+        l.f.i32_and()
+        l.f.local_set(l.loc.tmp_i32_a) // new msr
+        l.mload_i32(l.env.lay.msr)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_ne()
+        l.f.local_set(l.loc.tmp_i32_b) // changed
+        l.f.local_get(P_M)
+        l.push_executed_at(l.loc.next_time)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.invoke(l.env.imports.mtmsr_ee)
+        l.f.i32_eqz()
+        l.emit_abort_if_top(cx, body_len)
+        l.f.local_get(l.loc.next_time)
+        l.f.local_set(l.loc.time)
+        l.f.local_get(l.loc.tmp_i32_b)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.next_time)
+        l.f.local_set(l.loc.reset)
+        l.mload_i64(l.env.lay.back_limit)
+        l.f.local_set(l.loc.back_limit)
+        l.update_limit()
+        l.f.end()
+        l.emit_fall_out(cx, block, link)
+    } else {
+        l.f.local_get(l.loc.next_time)
+        l.f.local_set(l.loc.time)
+        l.emit_fall_out(cx, block, link)
+    }
+}
+
+fn Lowerer.emit_fall_out(mut l: Lowerer, cx: Cx, block: recompiler.RegionBlock, link: recompiler.Links) {
+    if block.fallthrough_target is .Some(next) {
+        l.jump_block(next.to_u64())
+    } else {
+        l.push_pc(cx.off + (cx.total.to_u32() - 1) * 4)
+        l.f.local_set(l.loc.tmp_i32_b)
+        l.push_pc(cx.off + cx.total.to_u32() * 4)
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.emit_exit(l.loc.tmp_i32_b, l.loc.tmp_i32_c, (link.fallthrough ?? 0))
+    }
+}
+
+/// Emit conditional test for `branch`, returning `true` if a condition i32 was pushed.
+fn Lowerer.emit_branch_condition(mut l: Lowerer, branch: ppc.Branch) -> bool {
+    let pushed = false
+    if branch.options & 4 == 0 {
+        l.push_reg(.Ctr)
+        l.f.i32_const(1)
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_b)
+        l.store_reg_from_stack(.Ctr)
+        l.f.local_get(l.loc.tmp_i32_b)
+        if branch.options & 2 == 0 {
+            l.f.i32_const(0)
+            l.f.i32_ne()
+        } else {
+            l.f.i32_eqz()
+        }
+        pushed = true
+    }
+    if branch.options & 16 == 0 {
+        let bit = 1u32 << (31 - branch.condition)
+        let expected = if branch.options & 8 == 0 { 0 } else { bit }
+        l.push_reg(.Cr)
+        l.f.i32_const(bit.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(expected.to_i32())
+        l.f.i32_eq()
+        if pushed {
+            l.f.i32_and()
+        }
+        pushed = true
+    }
+    pushed
+}
+
+fn Lowerer.emit_taken(
+    mut l: Lowerer,
+    index: u64,
+    cx: Cx,
+    block: recompiler.RegionBlock,
+    branch: ppc.Branch,
+    link: recompiler.Links,
+    target_local: u32,
+) {
+    let last_off = cx.off + (cx.total.to_u32() - 1) * 4
+    if block.branch_target is .Some(target) {
+        let internal = target.to_u64()
+        if internal > index {
+            l.f.local_get(l.loc.next_time)
+            l.f.local_set(l.loc.time)
+            l.jump_block(internal)
+            return
+        }
+        let .Relative(delta) = branch.target else {
+            assert false
+        }
+        l.f.local_get(l.loc.next_time)
+        l.f.local_set(l.loc.time)
+        let idle: Option<recompiler.Idle> = if internal == index { recompiler.idle_shape(block.insns) } else { .None }
+        l.f.local_get(l.loc.next_time)
+        l.f.local_get(l.loc.back_limit)
+        l.f.i64_lt_u()
+        let _ = l.f.if_(.Empty)
+        // Early: no service needed yet.
+        if idle is .Some(idle) {
+            l.push_executed_at(l.loc.next_time)
+            l.f.local_set(l.loc.tmp_i32_b)
+            l.sync_region(l.loc.tmp_i32_b, .None)
+            l.f.local_get(P_M)
+            l.push_pc(recompiler.offset_by(last_off, delta))
+            l.f.i32_store(2, l.env.lay.pc)
+            l.emit_skip_idle(idle, cx.total)
+            l.reload_clock()
+        } else if internal == index && stable_poll(index, block) {
+            // As native: a period whose loads all read ordinary RAM repeats unchanged
+            // until the next event, so skip whole periods when one more fits before the
+            // back-edge limit.
+            l.f.local_get(l.loc.idle_miss)
+            l.f.i32_eqz()
+            l.f.local_get(l.loc.next_time)
+            l.f.i64_const((cx.total * l.env.cost).to_i64())
+            l.f.i64_add()
+            l.f.local_get(l.loc.back_limit)
+            l.f.i64_lt_u()
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+            l.push_executed_at(l.loc.next_time)
+            l.f.local_set(l.loc.tmp_i32_b)
+            l.sync_region(l.loc.tmp_i32_b, .None)
+            l.f.local_get(P_M)
+            l.push_pc(recompiler.offset_by(last_off, delta))
+            l.f.i32_store(2, l.env.lay.pc)
+            l.emit_skip_idle(.Spin, cx.total)
+            l.reload_clock()
+            l.f.else_()
+            l.f.local_get(l.loc.next_time)
+            l.f.local_set(l.loc.reset)
+            l.f.end()
+        } else {
+            l.f.local_get(l.loc.next_time)
+            l.f.local_set(l.loc.reset)
+            if link.idle_period != 0 {
+                l.emit_skip_leaf_period(link.idle_period, recompiler.offset_by(last_off, delta))
+            }
+        }
+        l.jump_block(internal)
+        l.f.else_()
+        // Service point reached on backward edge.
+        l.store_pending()
+        l.f.local_get(P_M)
+        l.f.local_get(P_DEADLINE)
+        l.push_executed_at(l.loc.next_time)
+        l.push_pc(last_off)
+        l.push_pc(recompiler.offset_by(last_off, delta))
+        l.f.invoke(l.env.imports.region_service_loop)
+        let _ = l.f.if_(.Empty)
+        if idle is .Some(idle) {
+            l.emit_skip_idle(idle, cx.total)
+        }
+        l.resume(false, true)
+        l.jump_block(internal)
+        l.f.else_()
+        l.ret_const(0)
+        l.f.end()
+        l.f.end()
+        return
+    }
+
+    // Branch exits the region.
+    l.push_pc(last_off)
+    l.f.local_set(l.loc.tmp_i32_b)
+    l.f.local_get(l.loc.next_time)
+    l.f.local_set(l.loc.time)
+    if (branch.target is .Link) {
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.local_set(l.loc.exit_branch_pc)
+        l.f.local_get(target_local)
+        l.f.local_set(l.loc.exit_target)
+        l.f.i32_const(0)
+        l.f.local_set(l.loc.exit_link)
+        l.store_pending()
+        l.f.local_get(P_DEPTH)
+        l.f.br_if_to(l.d_returned)
+        l.f.br_to(l.d_exit)
+    } else {
+        l.emit_exit(l.loc.tmp_i32_b, target_local, (link.branch ?? 0))
+    }
+}
+
+/// As native `skip_leaf_period`: after a leaf call that read only RAM returned at the
+/// time its proof recorded, whole periods of this wait repeat until the proof's limit.
+fn Lowerer.emit_skip_leaf_period(mut l: Lowerer, instructions: u8, target_off: u32) {
+    l.f.local_get(l.loc.next_time)
+    l.f.i64_const((instructions.to_u64() * l.env.cost).to_i64())
+    l.f.i64_add()
+    l.f.local_get(l.loc.leaf_now)
+    l.f.i64_lt_u()
+    l.f.local_get(l.loc.idle_miss)
+    l.f.i32_eqz()
+    l.f.i32_and()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(P_M)
+    l.f.local_get(l.loc.leaf_now)
+    l.push_executed_at(l.loc.next_time)
+    l.f.i32_const(instructions.to_i32())
+    l.push_pc(target_off)
+    l.f.invoke(l.env.imports.skip_idle_leaf)
+    let _ = l.f.if_(.Empty)
+    l.reload_clock()
+    l.f.end()
+    l.f.end()
+}
+
+fn Lowerer.note_idle_miss(mut l: Lowerer) {
+    if l.idle_reads {
+        l.f.i32_const(1)
+        l.f.local_set(l.loc.idle_miss)
+    }
+}
+
+fn Lowerer.emit_skip_idle(mut l: Lowerer, idle: recompiler.Idle, instructions: u64) {
+    match idle {
+        .Spin => {
+            l.f.local_get(P_M)
+            if l.play {
+                l.mload_i64(l.env.play_lay.deadline)
+            } else {
+                l.f.local_get(P_DEADLINE)
+            }
+            l.f.i32_const(instructions.to_i32())
+            l.f.invoke(l.env.imports.skip_idle)
+        }
+        .Poll { load, size } => {
+            l.f.local_get(P_M)
+            if l.play {
+                l.mload_i64(l.env.play_lay.deadline)
+            } else {
+                l.f.local_get(P_DEADLINE)
+            }
+            l.push_address(load.address)
+            l.push_reg(.Gpr(load.register))
+            l.f.i32_const(size.to_i32())
+            l.f.invoke(l.env.imports.skip_ram_poll)
+        }
+    }
+}
+
+fn Lowerer.emit_call(mut l: Lowerer, cx: Cx, block: recompiler.RegionBlock, branch: ppc.Branch, link: recompiler.Links, target_local: u32) {
+    let last_off = cx.off + (cx.total.to_u32() - 1) * 4
+    let expected_off = cx.off + cx.total.to_u32() * 4
+    let taken = (link.branch ?? 0)
+    if link.idle_call {
+        l.mload_i8(l.env.lay.entry_check_needed)
+        l.f.i32_eqz()
+        l.f.local_set(l.loc.idle_direct)
+        l.f.local_get(l.loc.back_limit)
+        l.f.local_set(l.loc.idle_limit)
+    }
+    l.store_pending()
+
+    // Common args: (m, deadline, executed, (depth << 16) | interval, last_pc, target)
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.push_executed_at(l.loc.next_time)
+    l.f.local_get(P_DEPTH)
+    l.f.i32_const(16)
+    l.f.i32_shl()
+    l.push_interval_at(l.loc.next_time)
+    l.f.i32_or()
+    l.push_pc(last_off)
+    l.f.local_get(target_local)
+
+    match branch.target {
+        .Relative(delta) if link.same_shard => {
+            let callee_region = ((taken >> l.env.region_bits) - 1).to_u64()
+            let callee_sym = l.env.region_syms[callee_region - l.env.first]
+            l.f.local_get(l.loc.guard)
+            l.f.i32_const(taken.to_i32())
+            l.f.i32_const(one_bit(delta > 0).to_i32())
+            l.f.i32_const_table_index(callee_sym)
+            l.f.invoke(l.env.imports.call_local)
+        }
+        .Relative(delta) if taken >= 1u32 << l.env.region_bits => {
+            l.f.i32_const(taken.to_i32())
+            l.f.local_get(l.loc.guard)
+            l.f.invoke(if delta > 0 {
+                    l.env.imports.call_direct_forward
+                } else {
+                    l.env.imports.call_direct_backward
+            })
+        }
+        _ => {
+            l.f.i32_const(taken.to_i32())
+            l.f.local_get(l.loc.guard)
+            l.f.invoke(l.env.imports.call_direct)
+        }
+    }
+    l.f.local_tee(l.loc.tmp_i64_a)
+    l.f.i64_const(-1)
+    l.f.i64_ne()
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    // Did not return to our continuation: forward the returned next-region id.
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i32_wrap_i64()
+    l.f.return_()
+    l.f.end()
+
+    // Returned normally to our continuation.
+    let fall = (link.fallthrough ?? 0)
+    if block.fallthrough_target is .Some(next) {
+        if link.idle_call && next.to_u64() < l.leaf_until.len() && l.leaf_until[next.to_u64()] is .Some(slot) {
+            // The leaf certified this return when it started at our return time.
+            l.f.local_get(l.loc.idle_limit)
+            l.f.i64_const(0)
+            l.mload_i64(l.env.lay.idle_leaf_start)
+            l.f.local_get(l.loc.next_time)
+            l.f.i64_eq()
+            l.f.local_get(l.loc.idle_direct)
+            l.f.i32_and()
+            l.f.select()
+            l.f.local_set(slot)
+        }
+        l.resume(true, false)
+        l.jump_block(next.to_u64())
+    } else if fall >= 1u32 << l.env.region_bits {
+        l.f.local_get(P_M)
+        l.push_pc(last_off)
+        l.push_pc(expected_off)
+        l.f.invoke(l.env.imports.can_link)
+        let _ = l.f.if_(.Empty)
+        l.ret_const(fall.to_i32())
+        l.f.end()
+        l.f.local_get(P_M)
+        l.push_pc(expected_off)
+        l.f.invoke(l.env.imports.dispatch_next_id)
+        l.f.return_()
+    } else {
+        l.f.local_get(P_M)
+        l.push_pc(expected_off)
+        l.f.invoke(l.env.imports.dispatch_next_id)
+        l.f.return_()
+    }
+}
+
+fn Lowerer.emit_cache_block(mut l: Lowerer, cx: Cx, block: recompiler.RegionBlock, link: recompiler.Links, kind: ppc.Cache, address: ppc.Address) {
+    let d_slow = l.f.block(.Empty)
+    // Ready check: next_time < limit && interval < 2047.
+    l.f.local_get(l.loc.time)
+    l.f.i64_const(l.env.cost.to_i64())
+    l.f.i64_add()
+    l.f.local_tee(l.loc.next_time)
+    l.f.local_get(l.loc.limit)
+    l.f.i64_ge_u()
+    l.push_interval_at(l.loc.time)
+    l.f.i32_const(2047)
+    l.f.i32_ge_u()
+    l.f.i32_or()
+    l.f.br_if_to(d_slow)
+
+    l.cache_access(kind, address, d_slow)
+    l.f.local_get(l.loc.next_time)
+    l.f.local_set(l.loc.time)
+    l.emit_fall_out(cx, block, link)
+    l.f.end() // end d_slow
+    l.f.cold()
+
+    l.emit_slow_block(cx, block)
+}
+
+fn Lowerer.cache_access(mut l: Lowerer, kind: ppc.Cache, address: ppc.Address, d_slow: u32) {
+    l.push_address(address)
+    l.f.local_set(l.loc.tmp_i32_a) // ea
+    l.mload_i32(l.env.lay.msr)
+    l.f.local_tee(l.loc.tmp_i32_b) // msr
+    l.f.i32_const(ppc.MSR_DR.to_i32())
+    l.f.i32_and()
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    l.f.local_set(l.loc.tmp_i32_c) // mapped
+
+    // flags = dbat_cache[ea >> 17]
+    l.mload_ptr(l.env.lay.dbat_cache)
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(17)
+    l.f.i32_shr_u()
+    l.f.i32_add()
+    l.f.i32_load8_u(0, 0)
+    let bit = match kind {
+        .Probe => l.env.lay.cache_probe
+        .InvalidateData => l.env.lay.cache_invalidate,
+        .Zero => l.env.lay.cache_zero,
+        _ => assert false,
+    }
+    l.f.i32_const(bit.to_i32())
+    l.f.i32_and()
+    l.f.i32_const(0)
+    l.f.i32_ne()
+
+    if kind == .InvalidateData {
+        // safe = (msr & MSR_PR == 0) && (!mapped || allowed)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_eqz()
+        l.f.i32_or()
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(ppc.MSR_PR.to_i32())
+        l.f.i32_and()
+        l.f.i32_eqz()
+        l.f.i32_and()
+    } else {
+        // safe = mapped && allowed
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_and()
+    }
+    l.f.i32_eqz()
+    l.f.br_if_to(d_slow)
+
+    if kind == .Zero {
+        // Zero the 32-byte line in RAM if directly mapped and no pending copy covers it.
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_const(-32)
+        l.f.i32_and()
+        l.f.local_set(l.loc.tmp_i32_a) // aligned line address
+        let d_done = l.f.block(.Empty)
+        let banks: [(u32, u32, u32, u32, bool)] = if l.env.wii {
+            [
+                (0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false),
+                (0x9000_0000, l.env.lay.mem2_fast_len, 8, l.loc.mem2, true),
+            ]
+        } else {
+            [(0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false)]
+        }
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_const(FOLD)
+        l.f.i32_and()
+        l.f.local_set(l.loc.tmp_i32_b) // folded
+        for (base, size, store_bit, mem_loc, mem2) in banks {
+            l.f.local_get(l.loc.tmp_i32_b)
+            l.f.i32_const(base.to_i32())
+            l.f.i32_sub()
+            l.f.local_tee(l.loc.tmp_i32_c) // ram_offset
+            l.f.i32_const((size - 32).to_i32())
+            l.f.i32_le_u()
+            l.f.local_get(l.loc.mem_mask)
+            l.f.i32_const(store_bit.to_i32())
+            l.f.i32_and()
+            l.f.i32_const(0)
+            l.f.i32_ne()
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+            // Reject to slow path if pending copy covers this line.
+            l.push_pending_copy(l.loc.tmp_i32_c, mem2)
+            l.f.br_if_to(d_slow)
+            // Zero 32 bytes as four unaligned i64 stores.
+            l.f.local_get(mem_loc)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_add()
+            l.f.local_set(l.loc.tmp_i32_d)
+            for off in [0u32, 8, 16, 24] {
+                l.f.local_get(l.loc.tmp_i32_d)
+                l.f.i64_const(0)
+                l.f.i64_store(0, off)
+            }
+            l.emit_finish_ram_store(l.loc.tmp_i32_c, 32, mem2)
+            l.f.br_to(d_done)
+            l.f.end()
+        }
+        l.f.br_to(d_slow)
+        l.f.end() // end d_done
+    }
+}
+
+fn Lowerer.emit_slow_block(mut l: Lowerer, cx: Cx, block: recompiler.RegionBlock) {
+    let ins = block.insns[0]
+    l.store_pending()
+    l.push_executed_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_a)
+    l.push_interval_at(l.loc.time)
+    l.f.local_set(l.loc.tmp_i32_b)
+    l.sync_region(l.loc.tmp_i32_a, .Some(l.loc.tmp_i32_b))
+    l.f.local_get(P_M)
+    l.push_pc(cx.off)
+    l.f.i32_store(2, l.env.lay.pc)
+
+    l.f.local_get(P_M)
+    l.f.local_get(P_DEADLINE)
+    l.f.i32_const(ins.word.to_i32())
+    l.f.invoke(l.env.imports.slow_instruction)
+    if recompiler.is_control_exit(ins.op) {
+        l.f.drop_()
+        l.ret_const(0)
+        return
+    }
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.ret_const(0)
+    l.f.end()
+
+    if block.fallthrough_target is .Some(next) {
+        l.f.local_get(P_M)
+        l.f.local_get(P_DEADLINE)
+        l.f.invoke(l.env.imports.refresh_limits)
+        l.resume(true, false)
+        l.jump_block(next.to_u64())
+    } else {
+        l.f.local_get(P_M)
+        l.mload_i32(l.env.lay.pc)
+        l.f.invoke(l.env.imports.dispatch_next_id)
+        l.f.return_()
+    }
+}
+
+fn Lowerer.known_value(l: Lowerer, value: ppc.Value) -> Option<u32> {
+    match value {
+        .Imm(imm) => .Some(imm)
+        .Reg(r) => l.known[r.to_u64()]
+        .Carry | .Moving => .None
+    }
+}
+
+fn Lowerer.const_mem1_offset(l: Lowerer, addr: ppc.Address, width: u8) -> Option<(u32, u32)> {
+    if !l.play || l.compact {
+        return .None
+    }
+    let base: u32 = 0
+    if addr.base is .Some(r) {
+        let .Some(known) = l.known[r.to_u64()] else { return .None }
+        base = known
+    }
+    let .Some(offset) = l.known_value(addr.offset) else { return .None }
+    let ea = base.wrapping_add(offset)
+    let ram_off = (ea & 0xbfff_ffff).wrapping_sub(0x8000_0000)
+    if ram_off <= 0x0180_0000 - width.to_u32() { .Some((ea, ram_off)) } else { .None }
+}
+
+fn Lowerer.emit_body(mut l: Lowerer, cx: Cx, ops: [recompiler.Instruction]) {
+    let fp_checked = false
+    let pse_checked = false
+    let kills = recompiler.fp_flag_kills(ops)
+    if l.play && l.has_mem_setup && !l.compact && !l.through {
+        l.pointers = Pointers.of(ops)
+    }
+    let offset: u64 = 0
+    while offset < ops.len {
+        let ins = ops[offset]
+        l.pointers.now = offset
+        if l.fpr_resident {
+            l.later_singles = recompiler.later_singles(ops[offset + 1..])
+        }
+        match ins.op {
+            .Memory(op) => {
+                if l.play && !l.compact {
+                    if !op.store {
+                        let consumed = l.play_float_run(cx, ops, offset, mut fp_checked, mut pse_checked)
+                        if consumed > 0 {
+                            offset += consumed
+                            continue
+                        }
+                    }
+                    let consumed =
+                        l.play_pointers(cx, ops, offset, mut fp_checked, mut pse_checked)
+                    if consumed > 0 {
+                        offset += consumed
+                        continue
+                    }
+                }
+                // Direct scalar RAM hits and inline Play quantized fast paths
+                // cannot observe integer state. Cold helpers and aborts publish
+                // pending registers on demand.
+                if !l.play {
+                    l.commit()
+                }
+                let quantized = (op.kind is .Quantized { .. })
+                let float = quantized || (op.kind is .Float(_) | .FloatInteger)
+                l.emit_fp_available(cx, offset, float, quantized, mut fp_checked, mut pse_checked)
+                l.emit_memory(cx, op, offset)
+                if !op.store {
+                    match op.kind {
+                        .Float(4) | .Quantized { .. } => {
+                            l.regs.proven_single |= reg_bit(op.register)
+                        }
+                        .Float(_) => {
+                            l.regs.proven_single &= ~reg_bit(op.register)
+                        }
+                        _ => {}
+                    }
+                }
+                offset += 1
+            }
+            .Special { reg, special: .Spr(spr), write: false } if spr == 268 || spr == 269 => {
+                if !l.play {
+                    l.commit()
+                }
+                if l.play {
+                    l.play_time_base(offset)
+                } else {
+                    l.f.local_get(P_M)
+                    l.push_executed_at(l.loc.block_time)
+                    if offset != 0 {
+                        l.f.i32_const(offset.to_i32())
+                        l.f.i32_add()
+                    }
+                    l.f.invoke(l.env.imports.time_base)
+                }
+                if spr == 269 {
+                    l.f.i64_const(32)
+                    l.f.i64_shr_u()
+                }
+                l.f.i32_wrap_i64()
+                l.store_reg_from_stack(.Gpr(reg))
+                offset += 1
+            }
+            .Float(op) => {
+                if l.play && !l.compact {
+                    let consumed =
+                        l.play_float_run(cx, ops, offset, mut fp_checked, mut pse_checked)
+                    if consumed > 0 {
+                        offset += consumed
+                        continue
+                    }
+                }
+                if !l.play {
+                    l.commit()
+                }
+                // FPSCR operations need MSR[FP] alone. The next arithmetic
+                // or transfer must test the possibly changed controls.
+                if l.play
+                    && (op.op is .WriteStatus(_) | .SetStatusBit(_) | .MoveStatusField | .StatusImmediate | .ReadStatus)
+                {
+                    l.push_fp_disabled()
+                    l.emit_abort_if_top(cx, offset)
+                    fp_checked = false
+                } else {
+                    l.emit_fp_available(cx, offset, true, op.precision == .Pair, mut fp_checked, mut pse_checked)
+                }
+                let dead = kills[offset] is .Some(needs_pse) && (pse_checked || !needs_pse)
+                if l.play && !l.compact {
+                    l.play_float(cx, op, ins.word, offset)
+                } else {
+                    l.emit_exact_float(cx, op, ins.word, offset, dead)
+                }
+                l.regs.proven_single = update_proven_single(op, l.regs.proven_single)
+                offset += 1
+            }
+            _ if recompiler.is_plain_special(ins.op) => {
+                if !l.play {
+                    l.commit()
+                }
+                l.mload_i32(l.env.lay.msr)
+                l.f.i32_const(ppc.MSR_PR.to_i32())
+                l.f.i32_and()
+                l.emit_abort_if_top(cx, offset)
+                l.emit_plain_special(ins.op)
+                l.play_reload_controls()
+                offset += 1
+            }
+            _ => {
+                let end = offset + 1
+                while end < ops.len && in_segment(ops[end].op) { end += 1 }
+                let seg = recompiler.segment_ops(ops[offset..end])
+                l.recipe.fold = l.play && !l.compact && !l.through
+                for i in 0..seg.len() {
+                    l.recipe.overwritten = if i + 1 < seg.len() { constant_result(seg[i + 1]) } else { .None }
+                    l.emit_pure(seg[i])
+                }
+                l.recipe.fold = false
+                offset = end
+            }
+        }
+    }
+    l.pointers = Pointers.none()
+}
+
+/// Whether the recipes compute `op` as part of a run of integer instructions.
+fn in_segment(op: ppc.Op) -> bool {
+    match op {
+        .Memory(_) | .Float(_) | .Special { special: .Spr(268 | 269), write: false, .. } => false
+        _ => !recompiler.is_plain_special(op)
+    }
+}
+
+/// The register that `op` overwrites whatever it holds.
+fn constant_result(op: ppc.Op) -> Option<u8> {
+    match op {
+        .Assign(next) => .Some(next.dst)
+        .Rotate { dst, insert: false, .. } => .Some(dst)
+        _ => .None
+    }
+}
+
+fn Lowerer.push_dsp_dirty(mut l: Lowerer) {
+    if l.loc.dsp_dirty is .Some(loc) {
+        l.f.local_get(loc)
+    } else {
+        l.mload_i64(l.env.lay.dsp_dirty)
+        l.f.i64_const(0)
+        l.f.i64_ne()
+    }
+}
+
+fn Lowerer.push_hid2_pse(mut l: Lowerer) {
+    if l.loc.hid2_pse is .Some(loc) {
+        l.f.local_get(loc)
+    } else {
+        l.mload_i32(l.env.lay.spr + 4 * 920)
+        l.f.i32_const(ppc.HID2_PSE.to_i32())
+        l.f.i32_and()
+    }
+}
+
+fn Lowerer.push_fp_disabled(mut l: Lowerer) {
+    l.mload_i32(l.env.lay.msr)
+    l.f.i32_const(ppc.MSR_FP.to_i32())
+    l.f.i32_and()
+    l.f.i32_eqz()
+}
+
+// Match the Play region's entry conditions before the first FP access.
+// A refused load goes through the runtime, which resolves pending copies.
+fn Lowerer.push_play_fp_disabled(mut l: Lowerer) {
+    l.push_fp_disabled()
+    l.mload_i32(l.env.lay.fpscr)
+    l.f.i32_const(0xfb)
+    l.f.i32_and()
+    l.f.i32_or()
+    if l.play_requires_pse {
+        l.push_hid2_pse()
+        l.f.i32_eqz()
+        l.f.i32_or()
+    }
+}
+
+fn Lowerer.emit_fp_available(
+    mut l: Lowerer,
+    cx: Cx,
+    offset: u64,
+    fp: bool,
+    pse: bool,
+    mut fp_checked: bool,
+    mut pse_checked: bool,
+) {
+    if fp && !fp_checked {
+        if l.play {
+            l.push_play_fp_disabled()
+            pse_checked = l.play_requires_pse
+        } else {
+            l.push_fp_disabled()
+        }
+        l.emit_abort_if_top(cx, offset)
+        fp_checked = true
+    }
+    if pse && !pse_checked {
+        l.push_hid2_pse()
+        l.f.i32_eqz()
+        l.emit_abort_if_top(cx, offset)
+        pse_checked = true
+    }
+}
+
+fn Lowerer.push_address(mut l: Lowerer, address: ppc.Address) {
+    match address.base {
+        .Some(base) => {
+            l.push_reg(.Gpr(base))
+            l.push_operand(address.offset)
+            l.f.i32_add()
+        }
+        .None => l.push_operand(address.offset),
+    }
+}
+
+fn Lowerer.emit_plain_special(mut l: Lowerer, op: ppc.Op) {
+    let .Special { reg, special, write } = op else { assert false }
+    match (special, write) {
+        (.Msr, false) => {
+            l.mload_i32(l.env.lay.msr)
+            l.store_reg_from_stack(.Gpr(reg))
+        }
+        (.Spr(spr), false) => {
+            l.mload_i32(l.env.lay.spr + 4 * spr.to_u32())
+            l.store_reg_from_stack(.Gpr(reg))
+        }
+        (.Spr(spr), true) => {
+            let mask = must(recompiler.plain_spr_write_mask(spr))
+            l.f.local_get(P_M)
+            l.push_reg(.Gpr(reg))
+                if mask != NONE {
+                    l.f.i32_const(mask.to_i32())
+                    l.f.i32_and()
+                }
+            l.f.i32_store(2, l.env.lay.spr + 4 * spr.to_u32())
+        }
+        _ => assert false,
+    }
+}
+
+fn Lowerer.emit_update(mut l: Lowerer, op: ppc.Transfer, addr_local: u32) {
+    if op.update && op.address.base is .Some(base) {
+        l.f.local_get(addr_local)
+        l.store_reg_from_stack(.Gpr(base))
+    }
+}
+
+fn Lowerer.emit_float_alignment(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64, addr_local: u32) {
+    if (op.kind is .Float(_) | .FloatInteger) {
+        l.f.local_get(addr_local)
+        l.f.i32_const(3)
+        l.f.i32_and()
+        l.emit_abort_if_top(cx, offset)
+    }
+}
+
+fn Lowerer.emit_bswap16_inline(mut l: Lowerer) {
+    l.f.local_tee(l.loc.tmp_i32_e)
+    l.f.i32_const(0xff)
+    l.f.i32_and()
+    l.f.i32_const(8)
+    l.f.i32_shl()
+    l.f.local_get(l.loc.tmp_i32_e)
+    l.f.i32_const(8)
+    l.f.i32_shr_u()
+    l.f.i32_const(0xff)
+    l.f.i32_and()
+    l.f.i32_or()
+}
+
+/// Called after an arm of a check for the bank an address is in. Games keep the stack (r1)
+/// and the small data areas (r2 and r13) in MEM1, so after its arm the rest is rare.
+fn Lowerer.after_bank(mut l: Lowerer, mem2: bool, base: Option<u8>) {
+    if !mem2 && (base is .Some(1 | 2 | 13)) {
+        l.f.cold()
+    }
+}
+
+/// Masking before rotating leaves the engine two rotates by a constant, which take no
+/// extra instruction on ARM.
+fn Lowerer.emit_bswap32_inline(mut l: Lowerer) {
+    l.f.local_tee(l.loc.tmp_i32_e)
+    l.f.i32_const(0x00ff_00ff)
+    l.f.i32_and()
+    l.f.i32_const(8)
+    l.f.i32_rotr()
+    l.f.local_get(l.loc.tmp_i32_e)
+    l.f.i32_const(-0xff_0100)
+    l.f.i32_and()
+    l.f.i32_const(24)
+    l.f.i32_rotr()
+    l.f.i32_or()
+}
+
+fn Lowerer.emit_bswap64_inline(mut l: Lowerer) {
+    l.f.i64x2_splat()
+    l.f.v128_const([0; 16])
+    l.f.i8x16_shuffle([7, 6, 5, 4, 3, 2, 1, 0, 16, 16, 16, 16, 16, 16, 16, 16])
+    l.f.i64x2_extract_lane(0)
+}
+
+fn Lowerer.push_pending_copy(mut l: Lowerer, ram_offset_local: u32, mem2: bool) {
+    l.mload_ptr(l.env.lay.copy_lines)
+    l.f.local_get(ram_offset_local)
+    l.f.i32_const(l.env.lay.copy_line_shift.to_i32())
+    l.f.i32_shr_u()
+    if mem2 {
+        l.f.i32_const(l.env.lay.mem1_copy_lines.to_i32())
+        l.f.i32_add()
+    }
+    l.f.i32_add()
+    l.f.i32_load8_u(0, 0)
+    l.f.i32_const(0)
+    l.f.i32_ne()
+}
+
+fn Lowerer.emit_finish_ram_store(mut l: Lowerer, ram_offset_local: u32, width: u8, mem2: bool) {
+    // Check dsp_dirty != 0
+    l.push_dsp_dirty()
+    // Check watched bitset
+    if l.has_watched_setup {
+        l.f.local_get(if mem2 {
+                l.loc.watched2
+            } else {
+                l.loc.watched1
+        })
+    } else {
+        let watched_off = if mem2 {
+            l.env.lay.watched2
+        } else {
+            l.env.lay.watched1
+        }
+        l.mload_ptr(watched_off)
+    }
+    if l.play && width <= 8 {
+        // The trailing sentinel word makes the last unaligned pair safe.
+        l.f.local_get(ram_offset_local)
+        l.f.i32_const(8)
+        l.f.i32_shr_u()
+        l.f.i32_add()
+        if width == 1 {
+            l.f.i32_load8_u(0, 0)
+        } else {
+            l.f.i32_load16_u(0, 0)
+        }
+        l.f.local_get(ram_offset_local)
+        l.f.i32_const(5)
+        l.f.i32_shr_u()
+        l.f.i32_const(7)
+        l.f.i32_and()
+        l.f.i32_shr_u()
+        l.f.i32_const(if width == 1 { 1 } else { 3 })
+        l.f.i32_and()
+        l.f.i32_or()
+    } else {
+        l.f.local_get(ram_offset_local)
+        l.f.i32_const(11)
+        l.f.i32_shr_u()
+        l.f.i32_const(3)
+        l.f.i32_shl()
+        l.f.i32_add()
+        l.f.i64_load(3, 0)
+        l.f.local_get(ram_offset_local)
+        l.f.i32_const(5)
+        l.f.i32_shr_u()
+        l.f.i32_const(63)
+        l.f.i32_and()
+        l.f.i64_extend_i32_u()
+        l.f.i64_shr_u()
+        l.f.i32_wrap_i64()
+        l.f.i32_const(1)
+        l.f.i32_and()
+        l.f.i32_or()
+        if width > 1 {
+            l.f.local_get(ram_offset_local)
+            l.f.i32_const(31)
+            l.f.i32_and()
+            l.f.i32_const((32 - width.to_u32()).to_i32())
+            l.f.i32_gt_u()
+            l.f.i32_or()
+        }
+    }
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    if !l.play {
+        l.store_pending()
+    }
+    l.f.local_get(P_M)
+    l.f.local_get(ram_offset_local)
+    l.f.i32_const(width.to_i32())
+    l.f.i32_const(one_bit(mem2).to_i32())
+    l.f.invoke(l.env.imports.store_hooks)
+    l.play_reload_mem_mask()
+    l.f.end()
+}
+
+fn Lowerer.emit_narrow_single_inline(mut l: Lowerer) {
+    l.f.local_tee(l.loc.tmp_i64_b)
+    l.f.i64_const(52)
+    l.f.i64_shr_u()
+    l.f.i64_const(2047)
+    l.f.i64_and()
+    l.f.i64_const(874)
+    l.f.i64_sub()
+    l.f.i64_const(22)
+    l.f.i64_le_u()
+    let _ = l.f.if_(.I32)
+    l.f.cold()
+    l.f.local_get(l.loc.tmp_i64_b)
+    l.f.invoke(l.env.helpers.narrow_single)
+    l.f.else_()
+    l.f.local_get(l.loc.tmp_i64_b)
+    l.f.i64_const(32)
+    l.f.i64_shr_u()
+    l.f.i32_wrap_i64()
+    l.f.i32_const(-0x4000_0000)
+    l.f.i32_and()
+    l.f.local_get(l.loc.tmp_i64_b)
+    l.f.i64_const(29)
+    l.f.i64_shr_u()
+    l.f.i32_wrap_i64()
+    l.f.i32_const(0x3fff_ffff)
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.end()
+}
+
+fn Lowerer.emit_loaded(mut l: Lowerer, op: ppc.Transfer, data_local: u32) {
+    let reg = op.register
+    match op.kind {
+        .Float(4) => {
+            l.f.local_get(data_local)
+            l.f.i32_wrap_i64()
+            if l.fpr_resident {
+                l.f.i32x4_splat()
+                l.store_fpr_image_from_stack(reg, false)
+                return
+            }
+            l.f.invoke(l.env.helpers.widen_single)
+            l.store_fpr_splat_i64_from_stack(reg)
+        }
+        .Float(_) => {
+            l.f.local_get(data_local)
+            l.store_fpr_ps0_i64_from_stack(reg)
+        }
+        kind => {
+            l.f.local_get(data_local)
+            l.f.i32_wrap_i64()
+            match kind {
+                .SignedHalf => l.f.i32_extend16_s(),
+                .Reverse(2) => {
+                    l.f.invoke(l.env.helpers.bswap16)
+                }
+                .Reverse(_) => {
+                    l.f.invoke(l.env.helpers.bswap32)
+                }
+                _ => {}
+            }
+            l.store_reg_from_stack(.Gpr(reg))
+        }
+    }
+}
+
+fn Lowerer.emit_store_result(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64, addr_local: u32, status_local: u32) {
+    l.f.local_get(status_local)
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(status_local)
+    l.f.i32_const(1)
+    l.f.i32_eq()
+    let _ = l.f.if_(.Empty)
+    l.emit_abort(cx, offset, false)
+    l.f.else_()
+    l.emit_update(op, addr_local)
+    l.emit_abort(cx, offset + 1, true)
+    l.f.end()
+    l.f.end()
+}
+
+fn Lowerer.emit_load(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64, width: u8) {
+    if !op.update
+        && width <= 4
+        && !(op.kind is .Float(_) | .FloatInteger)
+        && l.const_mem1_offset(op.address, width) is .Some((ea, ram_off))
+    {
+        let d_join = l.f.block(.Empty)
+        let before = l.regs
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(l.env.lay.checked_read1.to_i32())
+        l.f.i32_and()
+
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.mem1)
+        match op.kind {
+            .Unsigned(1) => l.f.i32_load8_u(0, ram_off),
+            .Unsigned(2) => {
+                l.f.i32_load16_u(0, ram_off)
+                l.emit_bswap16_inline()
+            }
+            .SignedHalf => {
+                l.f.i32_load16_u(0, ram_off)
+                l.emit_bswap16_inline()
+                l.f.i32_extend16_s()
+            }
+            .Reverse(2) => l.f.i32_load16_u(0, ram_off),
+            .Unsigned(4) => {
+                l.f.i32_load(0, ram_off)
+                l.emit_bswap32_inline()
+            }
+            .Reverse(4) => l.f.i32_load(0, ram_off),
+            _ => assert false,
+        }
+        l.store_reg_from_stack(.Gpr(op.register))
+        l.f.br_to(d_join)
+        l.f.end()
+        let fast = l.regs
+        l.regs = before
+        l.f.cold()
+        l.note_idle_miss()
+        // Cold slow load path for constant MEM1 address (e.g. pending copy or MMU disabled).
+        l.f.i32_const(ea.to_i32())
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.args([P_M, l.loc.tmp_i32_a])
+        l.f.i32_const(width.to_i32())
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.invoke(l.env.fns.load_cold)
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.f.local_set(l.loc.tmp_i32_b)
+        l.f.local_get(l.loc.tmp_i32_b)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(1)
+        l.f.i32_eq()
+        let _ = l.f.if_(.Empty)
+        let saved = l.regs
+        l.emit_loaded(op, l.loc.tmp_i64_a)
+        l.emit_abort(cx, offset + 1, true)
+        l.regs = saved
+        l.f.else_()
+        l.emit_abort(cx, offset, false)
+        l.f.end()
+        l.f.end()
+        l.play_reload_mem_mask()
+        l.emit_loaded(op, l.loc.tmp_i64_a)
+        l.meet(fast)
+        l.f.end()
+        return
+    }
+    l.push_address(op.address)
+    l.f.local_set(l.loc.tmp_i32_a) // address
+    l.emit_float_alignment(cx, op, offset, l.loc.tmp_i32_a)
+
+    let d_join = l.f.block(.Empty)
+    if l.play
+        && width <= 4
+        && !(op.kind is .Float(_) | .FloatInteger)
+    {
+        let before = l.regs
+        l.ram_load_i32(width, op, d_join)
+        let fast = l.regs
+        l.regs = before
+        l.f.cold()
+        l.note_idle_miss()
+        // Cold slow load path via shared helper (keeps SP push/pop out of hot regions).
+        l.f.args([P_M, l.loc.tmp_i32_a])
+        l.f.i32_const(width.to_i32())
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.invoke(l.env.fns.load_cold)
+        l.f.local_set(l.loc.tmp_i64_a) // data
+        l.f.local_set(l.loc.tmp_i32_b) // status
+        l.f.local_get(l.loc.tmp_i32_b)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(1)
+        l.f.i32_eq()
+        let _ = l.f.if_(.Empty)
+        let saved = l.regs
+        l.emit_loaded(op, l.loc.tmp_i64_a)
+        l.emit_update(op, l.loc.tmp_i32_a)
+        l.emit_abort(cx, offset + 1, true)
+        l.regs = saved
+        l.f.else_()
+        l.emit_abort(cx, offset, false)
+        l.f.end()
+        l.f.end()
+        l.play_reload_mem_mask()
+        l.emit_loaded(op, l.loc.tmp_i64_a)
+        l.meet(fast)
+        l.f.end() // end d_join
+        l.emit_update(op, l.loc.tmp_i32_a)
+        return
+    }
+    l.ram_load(width, d_join)
+    l.f.cold()
+    l.note_idle_miss()
+    if l.play {
+        l.f.args([P_M, l.loc.tmp_i32_a])
+        l.f.i32_const(width.to_i32())
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.invoke(l.env.fns.load_cold)
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.f.local_set(l.loc.tmp_i32_b)
+    } else {
+        // Slow load path (push/pop 16-byte scratch slot only on cold miss).
+        let stack = must(l.env.sp_global)
+        let sp = must(l.loc.sp)
+        l.store_pending()
+        l.f.global_get(stack)
+        l.f.i32_const(16)
+        l.f.i32_sub()
+        l.f.local_tee(sp)
+        l.f.global_set(stack)
+        l.f.local_get(P_M)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_const(width.to_i32())
+        l.push_access_time(offset)
+        l.f.local_get(sp)
+        l.f.invoke(l.env.imports.load_slow)
+        l.f.local_set(l.loc.tmp_i32_b) // status
+        l.f.local_get(sp)
+        l.f.i64_load(3, 0)
+        l.f.local_set(l.loc.tmp_i64_a) // data
+        l.f.local_get(sp)
+        l.f.i32_const(16)
+        l.f.i32_add()
+        l.f.global_set(stack)
+    }
+    l.f.local_get(l.loc.tmp_i32_b)
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(l.loc.tmp_i32_b)
+    l.f.i32_const(1)
+    l.f.i32_eq()
+    let _ = l.f.if_(.Empty)
+    // A completed device access writes the destination and update
+    // register. A refused one must preserve their pre-access values.
+    let saved = l.regs
+    l.emit_loaded(op, l.loc.tmp_i64_a)
+    l.emit_update(op, l.loc.tmp_i32_a)
+    l.emit_abort(cx, offset + 1, true)
+    l.regs = saved
+    l.f.else_()
+    l.emit_abort(cx, offset, false)
+    l.f.end()
+    l.f.end()
+    l.play_reload_mem_mask()
+
+    l.f.end() // end d_join
+    l.emit_loaded(op, l.loc.tmp_i64_a)
+    l.emit_update(op, l.loc.tmp_i32_a)
+}
+
+fn Lowerer.emit_store(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64, width: u8) {
+    let reg = op.register
+    if !op.update
+        && width <= 4
+        && !(op.kind is .Float(_) | .FloatInteger)
+        && l.const_mem1_offset(op.address, width) is .Some((ea, ram_off))
+    {
+        l.push_reg(.Gpr(reg))
+        l.f.local_set(l.loc.tmp_i32_d)
+        let d_done = l.f.block(.Empty)
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(2)
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(l.loc.mem1)
+        l.f.local_get(l.loc.tmp_i32_d)
+        match op.kind {
+            .Unsigned(1) => l.f.i32_store8(0, ram_off),
+            .Unsigned(2) => {
+                l.emit_bswap16_inline()
+                l.f.i32_store16(0, ram_off)
+            }
+            .Reverse(2) => l.f.i32_store16(0, ram_off),
+            .Unsigned(4) => {
+                l.emit_bswap32_inline()
+                l.f.i32_store(0, ram_off)
+            }
+            .Reverse(4) => l.f.i32_store(0, ram_off),
+            _ => assert false,
+        }
+        // Static-offset watched1 + dsp_dirty check.
+        l.push_dsp_dirty()
+        if l.has_watched_setup {
+            l.f.local_get(l.loc.watched1)
+        } else {
+            l.mload_ptr(l.env.lay.watched1)
+        }
+        let crosses = ((ram_off + width.to_u32() - 1) >> 5) != (ram_off >> 5)
+        let watch_mask = (if crosses { 3u32 } else { 1u32 }) << ((ram_off >> 5) & 7)
+        if watch_mask > 0xff {
+            l.f.i32_load16_u(0, ram_off >> 8)
+        } else {
+            l.f.i32_load8_u(0, ram_off >> 8)
+        }
+        l.f.i32_const(watch_mask.to_i32())
+        l.f.i32_and()
+        l.f.i32_or()
+        let _ = l.f.if_(.Empty)
+        l.f.cold()
+        l.f.local_get(P_M)
+        l.f.i32_const(ram_off.to_i32())
+        l.f.i32_const(width.to_i32())
+        l.f.i32_const(0)
+        l.f.invoke(l.env.imports.store_hooks)
+        l.play_reload_mem_mask()
+        l.f.end()
+        l.f.br_to(d_done)
+        l.f.end()
+        l.f.cold()
+        // Cold slow store path for constant MEM1 address.
+        l.f.i32_const(ea.to_i32())
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.local_get(l.loc.tmp_i32_d)
+        match op.kind {
+            .Reverse(2) => l.emit_bswap16_inline(),
+            .Reverse(_) => l.emit_bswap32_inline(),
+            _ => {}
+        }
+        l.f.i64_extend_i32_u()
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.f.args([P_M, l.loc.tmp_i32_a, l.loc.tmp_i64_a])
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.i32_const(width.to_i32())
+        l.push_pc(cx.off + 4 * offset.to_u32())
+        l.f.invoke(l.env.fns.store_cold)
+        l.f.local_set(l.loc.tmp_i32_b)
+        l.emit_store_result(cx, op, offset, l.loc.tmp_i32_a, l.loc.tmp_i32_b)
+        l.play_reload_mem_and_dsp()
+        l.f.end()
+        return
+    }
+    l.push_address(op.address)
+    l.f.local_set(l.loc.tmp_i32_a) // address
+    l.emit_float_alignment(cx, op, offset, l.loc.tmp_i32_a)
+
+    // Fast 32-bit scalar integer RAM store path in Play mode: avoids i64
+    // extend/wrap round-trips and avoids double-swapping byte-reversed stores.
+    if l.play
+        && width <= 4
+        && !(op.kind is .Float(_) | .FloatInteger)
+    {
+        l.push_reg(.Gpr(reg))
+        l.f.local_set(l.loc.tmp_i32_d)
+        let d_done = l.f.block(.Empty)
+        l.ram_store_i32(width, op.kind, d_done)
+        // Convert to big-endian-logical i64 in tmp_i64_a only on gather/slow miss.
+        l.f.local_get(l.loc.tmp_i32_d)
+        match op.kind {
+            .Reverse(2) => l.emit_bswap16_inline(),
+            .Reverse(_) => l.emit_bswap32_inline(),
+            _ => {}
+        }
+        l.f.i64_extend_i32_u()
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.gather_store(width, d_done)
+        l.f.cold()
+        l.f.args([P_M, l.loc.tmp_i32_a, l.loc.tmp_i64_a])
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.i32_const(width.to_i32())
+        l.push_pc(cx.off + 4 * offset.to_u32())
+        l.f.invoke(l.env.fns.store_cold)
+        l.f.local_set(l.loc.tmp_i32_b)
+        l.emit_store_result(cx, op, offset, l.loc.tmp_i32_a, l.loc.tmp_i32_b)
+        l.play_reload_mem_and_dsp()
+        l.f.end() // end d_done
+        l.emit_update(op, l.loc.tmp_i32_a)
+        return
+    }
+
+    // Compute 64-bit guest value to store into tmp_i64_a.
+    match op.kind {
+        .Float(4) => {
+            if l.play {
+                l.push_fpr_single_bits(reg)
+            } else {
+                l.push_fpr_lane_i64(reg, 0)
+                l.f.invoke(l.env.helpers.narrow_single)
+            }
+            l.f.i64_extend_i32_u()
+        }
+        .Float(_) | .FloatInteger => {
+            l.push_fpr_lane_i64(reg, 0)
+        }
+        .Reverse(2) => {
+            l.push_reg(.Gpr(reg))
+            l.f.invoke(l.env.helpers.bswap16)
+            l.f.i64_extend_i32_u()
+        }
+        .Reverse(_) => {
+            l.push_reg(.Gpr(reg))
+            l.f.invoke(l.env.helpers.bswap32)
+            l.f.i64_extend_i32_u()
+        }
+        _ => {
+            l.push_reg(.Gpr(reg))
+            l.f.i64_extend_i32_u()
+        }
+    }
+    l.f.local_set(l.loc.tmp_i64_a)
+
+    let d_done = l.f.block(.Empty)
+    l.ram_store(width, d_done)
+    // Slow store path.
+    l.f.cold()
+    if l.play {
+        l.f.args([P_M, l.loc.tmp_i32_a, l.loc.tmp_i64_a])
+        l.f.i32_const((offset * l.env.cost).to_i32())
+        l.f.local_get(CD)
+        l.f.i32_const(width.to_i32())
+        l.push_pc(cx.off + 4 * offset.to_u32())
+        l.f.invoke(l.env.fns.store_cold)
+    } else {
+        l.store_pending()
+        l.f.local_get(P_M)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.local_get(l.loc.tmp_i64_a)
+        l.push_access_time(offset)
+        l.f.i32_const(width.to_i32())
+        l.push_pc(cx.off + 4 * offset.to_u32())
+        l.f.invoke(l.env.imports.store_slow)
+    }
+    l.f.local_set(l.loc.tmp_i32_b)
+    l.emit_store_result(cx, op, offset, l.loc.tmp_i32_a, l.loc.tmp_i32_b)
+    l.play_reload_mem_and_dsp()
+
+    l.f.end() // end d_done
+    l.emit_update(op, l.loc.tmp_i32_a)
+}
+
+/// Fast 32-bit scalar integer RAM load path for Play mode: avoids `i64`
+/// extend/wrap round-trips and writes straight to `op.register`.
+fn Lowerer.ram_load_i32(mut l: Lowerer, width: u8, op: ppc.Transfer, d_join: u32) {
+    let banks: [(u32, u32, u32, u32)] = if l.env.wii {
+        [
+            (0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, l.loc.mem1),
+            (0x9000_0000, l.env.lay.mem2_fast_len, l.env.lay.checked_read2, l.loc.mem2),
+        ]
+    } else {
+        [(0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, l.loc.mem1)]
+    }
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(FOLD)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b)
+
+    for (base, size, read_bit, mem_loc) in banks {
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c)
+        l.f.i32_const((size - width.to_u32()).to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(read_bit.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(0)
+        l.f.i32_ne()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+
+        l.f.local_get(mem_loc)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        match op.kind {
+            .Unsigned(1) => l.f.i32_load8_u(0, 0),
+            .Unsigned(2) => {
+                l.f.i32_load16_u(0, 0)
+                l.emit_bswap16_inline()
+            }
+            .SignedHalf => {
+                l.f.i32_load16_u(0, 0)
+                l.emit_bswap16_inline()
+                l.f.i32_extend16_s()
+            }
+            .Reverse(2) => l.f.i32_load16_u(0, 0),
+            .Unsigned(4) => {
+                l.f.i32_load(0, 0)
+                l.emit_bswap32_inline()
+            }
+            .Reverse(4) => l.f.i32_load(0, 0),
+            _ => assert false,
+        }
+        l.store_reg_from_stack(.Gpr(op.register))
+        l.f.br_to(d_join)
+        l.f.end()
+        l.after_bank(base != 0x8000_0000, op.address.base)
+    }
+}
+
+fn Lowerer.ram_load(mut l: Lowerer, width: u8, d_join: u32) {
+    // Inline RAM check for MEM1 (and MEM2 on Wii).
+    let banks: [(u32, u32, u32, u32, bool)] = if l.env.wii {
+        [
+            (0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, l.loc.mem1, false),
+            (0x9000_0000, l.env.lay.mem2_fast_len, l.env.lay.checked_read2, l.loc.mem2, true),
+        ]
+    } else {
+        [(0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, l.loc.mem1, false)]
+    }
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(FOLD)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b) // folded
+
+    for (base, size, read_bit, mem_loc, mem2) in banks {
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c) // ram_offset
+        l.f.i32_const((size - width.to_u32()).to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(read_bit.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(0)
+        l.f.i32_ne()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+
+        // Only Play permits reading pending copy destinations directly.
+        if !l.play {
+            l.push_pending_copy(l.loc.tmp_i32_c, mem2)
+            if width > 1 {
+                let line_mask = (1u32 << l.env.lay.copy_line_shift) - 1
+                l.f.local_get(l.loc.tmp_i32_c)
+                l.f.i32_const(line_mask.to_i32())
+                l.f.i32_and()
+                l.f.i32_const((line_mask + 1 - width.to_u32()).to_i32())
+                l.f.i32_gt_u()
+                l.f.i32_or()
+            }
+            l.f.i32_eqz()
+            let _ = l.f.if_(.Empty)
+        }
+        // Direct RAM load + big-endian swap.
+        if l.play && !l.has_mem_setup {
+            l.mload_ptr(if mem2 { l.env.lay.mem2 } else { l.env.lay.mem1 })
+        } else {
+            l.f.local_get(mem_loc)
+        }
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        match width {
+            1 => {
+                l.f.i32_load8_u(0, 0)
+                l.f.i64_extend_i32_u()
+            }
+            2 => {
+                l.f.i32_load16_u(0, 0)
+                if l.play && !l.compact {
+                    l.emit_bswap16_inline()
+                } else {
+                    l.f.invoke(l.env.helpers.bswap16)
+                }
+                l.f.i64_extend_i32_u()
+            }
+            4 => {
+                l.f.i32_load(0, 0)
+                if l.play && !l.compact {
+                    l.emit_bswap32_inline()
+                } else {
+                    l.f.invoke(l.env.helpers.bswap32)
+                }
+                l.f.i64_extend_i32_u()
+            }
+            _ => {
+                l.f.i64_load(0, 0)
+                if l.play && !l.compact {
+                    l.emit_bswap64_inline()
+                } else {
+                    l.f.invoke(l.env.helpers.bswap64)
+                }
+            }
+        }
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.f.br_to(d_join)
+        if !l.play {
+            l.f.end()
+        }
+        l.f.end()
+    }
+}
+
+fn Lowerer.write_be(mut l: Lowerer, width: u8) {
+    let inline = l.play && !l.compact
+    match width {
+        1 => {
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.i32_wrap_i64()
+            l.f.i32_store8(0, 0)
+        }
+        2 => {
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.i32_wrap_i64()
+            if inline {
+                l.emit_bswap16_inline()
+            } else {
+                l.f.invoke(l.env.helpers.bswap16)
+            }
+            l.f.i32_store16(0, 0)
+        }
+        4 => {
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.i32_wrap_i64()
+            if inline {
+                l.emit_bswap32_inline()
+            } else {
+                l.f.invoke(l.env.helpers.bswap32)
+            }
+            l.f.i32_store(0, 0)
+        }
+        _ => {
+            l.f.local_get(l.loc.tmp_i64_a)
+            if inline {
+                l.emit_bswap64_inline()
+            } else {
+                l.f.invoke(l.env.helpers.bswap64)
+            }
+            l.f.i64_store(0, 0)
+        }
+    }
+}
+
+fn Lowerer.ram_store_i32(mut l: Lowerer, width: u8, kind: ppc.TransferKind, d_done: u32) {
+    let banks: [(u32, u32, u32, u32, bool)] = if l.env.wii {
+        [(0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false), (0x9000_0000, l.env.lay.mem2_fast_len, 8, l.loc.mem2, true)]
+    } else {
+        [(0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false)]
+    }
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(FOLD)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b)
+
+    for (base, size, store_bit, mem_loc, mem2) in banks {
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c)
+        l.f.i32_const((size - width.to_u32()).to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(store_bit.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(0)
+        l.f.i32_ne()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+
+        l.f.local_get(mem_loc)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        l.f.local_get(l.loc.tmp_i32_d)
+        match kind {
+            .Unsigned(1) => l.f.i32_store8(0, 0),
+            .Unsigned(2) => {
+                l.emit_bswap16_inline()
+                l.f.i32_store16(0, 0)
+            }
+            .Reverse(2) => l.f.i32_store16(0, 0),
+            .Unsigned(4) => {
+                l.emit_bswap32_inline()
+                l.f.i32_store(0, 0)
+            }
+            .Reverse(4) => l.f.i32_store(0, 0),
+            _ => assert false,
+        }
+        l.emit_finish_ram_store(l.loc.tmp_i32_c, width, mem2)
+        l.f.br_to(d_done)
+        l.f.end()
+    }
+}
+
+fn Lowerer.ram_store(mut l: Lowerer, width: u8, d_done: u32) {
+    let banks: [(u32, u32, u32, u32, bool)] = if l.env.wii {
+        [(0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false), (0x9000_0000, l.env.lay.mem2_fast_len, 8, l.loc.mem2, true)]
+    } else {
+        [(0x8000_0000, 0x0180_0000, 2, l.loc.mem1, false)]
+    }
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(FOLD)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b) // folded
+
+    for (base, size, store_bit, mem_loc, mem2) in banks {
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c) // ram_offset
+        l.f.i32_const((size - width.to_u32()).to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(store_bit.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(0)
+        l.f.i32_ne()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+
+        if l.play && !l.has_mem_setup {
+            l.mload_ptr(if mem2 { l.env.lay.mem2 } else { l.env.lay.mem1 })
+        } else {
+            l.f.local_get(mem_loc)
+        }
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        l.write_be(width)
+        l.emit_finish_ram_store(l.loc.tmp_i32_c, width, mem2)
+        l.f.br_to(d_done)
+        l.f.end()
+    }
+
+    if l.play {
+        l.gather_store(width, d_done)
+    }
+}
+
+fn Lowerer.emit_memory(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64) {
+    let reg = op.register.to_u32()
+    match op.kind {
+        .Multiple => {
+            if !l.play {
+                l.commit()
+            } else if op.store {
+                // A refused load leaves every register alone, so its cold exit still
+                // has the pending values to publish.
+                let mask = (NONE << reg).to_u64()
+                l.store_reg_mask(l.regs.pending & mask)
+            }
+            l.push_address(op.address)
+            l.f.local_set(l.loc.tmp_i32_a)
+            l.f.local_get(P_M)
+            l.f.local_get(l.loc.tmp_i32_a)
+            l.f.i32_const(reg.to_i32())
+            l.f.invoke(if op.store {
+                    l.env.imports.store_multiple
+                } else {
+                    l.env.imports.load_multiple
+            })
+            l.f.i32_eqz()
+            l.emit_abort_if_top(cx, offset)
+            l.play_reload_mem_mask()
+            let mask = (NONE << reg).to_u64()
+            if op.store {
+                l.regs.pending &= ~mask
+            } else {
+                // The helper wrote `Machine`. The next use reloads each register, so an
+                // epilogue that only restores them loads nothing.
+                l.known = NOTHING_KNOWN
+                l.regs.valid &= ~mask
+                l.regs.pending &= ~mask
+                if !l.play {
+                    // Exact code reads its locals without asking whether they are valid.
+                    l.load_regs(mask)
+                }
+            }
+        }
+        .Quantized { gqr, single } => {
+            l.push_address(op.address)
+            l.f.local_set(l.loc.tmp_i32_a)
+            let inline = l.play && !l.compact && !l.cold
+            if inline && op.store {
+                l.hold_fprs(reg_bit(op.register))
+            }
+            let before = l.regs
+            let fast = before
+            if inline {
+                let done = l.f.block(.Empty)
+                l.play_quantized(op, gqr, single, done)
+                fast = l.regs
+                l.regs = before
+            }
+            if !l.play {
+                l.store_pending()
+            }
+            if op.store {
+                l.f.local_get(P_M)
+                l.f.local_get(l.loc.tmp_i32_a)
+                l.f.i32_const(reg.to_i32())
+                l.f.i32_const(gqr.to_i32())
+                l.f.i32_const(one_bit(single).to_i32())
+                l.push_access_time(offset)
+                l.push_pc(cx.off + 4 * offset.to_u32())
+                l.f.invoke(l.pair_function(true, inline))
+                l.f.local_set(l.loc.tmp_i32_b)
+                l.emit_store_result(cx, op, offset, l.loc.tmp_i32_a, l.loc.tmp_i32_b)
+            } else {
+                l.f.local_get(P_M)
+                l.f.local_get(l.loc.tmp_i32_a)
+                l.f.i32_const(reg.to_i32())
+                l.f.i32_const(gqr.to_i32())
+                l.f.i32_const(one_bit(single).to_i32())
+                l.f.invoke(l.pair_function(false, inline))
+                l.f.i32_eqz()
+                l.emit_abort_if_top(cx, offset)
+                l.forget_fprs(reg_bit(op.register))
+                l.regs.proven_single |= reg_bit(op.register)
+            }
+            l.play_reload_mem_mask()
+            if inline {
+                l.meet(fast)
+                l.f.end()
+            }
+            l.emit_update(op, l.loc.tmp_i32_a)
+        }
+        _ if l.compact => l.compact_access(cx, op, offset),
+        kind => {
+            let width = must(recompiler.scalar_width(kind))
+            if op.store {
+                l.emit_store(cx, op, offset, width)
+            } else {
+                l.emit_load(cx, op, offset, width)
+            }
+        }
+    }
+}
+
+/// The shuffle that gives the 32-bit lanes `first` and `second` of its two operands, twice.
+fn pick(first: u8, second: u8) -> [u8; 16] {
+    let lanes = [0u8; 16]
+    for i in 0..16u8 { lanes[i.to_u64()] = 4 * (if i / 4 % 2 == 0 { first } else { second }) + i % 4 }
+    lanes
+}
+
+const SIGN: i64 = -0x8000_0000_0000_0000
+const SIGNS: [u8; 16] = [0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80]
+const NOT_SIGNS: [u8; 16] = [
+    0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f,
+]
+
+/// Move, change the sign of, or merge lanes that are all held as exact singles.
+fn Lowerer.move_images(mut l: Lowerer, op: ppc.Float) -> bool {
+    let pair = op.precision == .Pair
+    let merge = (op.op is .Merge(_, _))
+    let need = reg_bit(op.b)
+    if merge {
+        need |= reg_bit(op.a)
+    } else if !pair {
+        need |= reg_bit(op.dst)
+    }
+    if op.record || op.op == .Select || l.regs.image & need != need {
+        return false
+    }
+    let source = must(l.fpr_image(op.b))
+    let quiet = l.regs.quiet & need == need
+    if op.op is .Merge(first, second) {
+        let a = must(l.fpr_image(op.a))
+        l.f.args([a, source])
+        l.f.i8x16_shuffle(pick(first, 4 + second))
+    } else {
+        l.f.local_get(source)
+        match op.op {
+            .Neg => {
+                l.f.v128_const(SIGNS)
+                l.f.v128_xor()
+            }
+            .Abs => {
+                l.f.v128_const(NOT_SIGNS)
+                l.f.v128_and()
+            }
+            .Nabs => {
+                l.f.v128_const(SIGNS)
+                l.f.v128_or()
+            }
+            _ => {}
+        }
+        if !pair {
+            let kept = must(l.fpr_image(op.dst))
+            l.f.local_get(kept)
+            l.f.i8x16_shuffle(pick(0, 5))
+        }
+    }
+    l.store_fpr_image_from_stack(op.dst, quiet)
+    true
+}
+
+fn Lowerer.fpr_offset(l: Lowerer, r: u8, lane: u32) -> u32 { l.env.lay.fpr + 16 * r.to_u32() + 8 * lane }
+
+fn Lowerer.emit_float_bits(mut l: Lowerer, op: ppc.Float) -> bool {
+    let pair = op.precision == .Pair
+
+    if pair && !l.play {
+        let results = [0u32; 2]
+        match op.op {
+            .Move => {
+                for lane in 0..2u32 {
+                    let dst_loc = if lane == 0 {
+                        l.loc.tmp_i64_a
+                    } else {
+                        l.loc.tmp_i64_b
+                    }
+                    l.mload_i64(l.fpr_offset(op.b, lane))
+                    l.f.local_set(dst_loc)
+                    results[lane.to_u64()] = dst_loc
+                }
+            }
+            .Neg | .Abs | .Nabs => {
+                for lane in 0..2u32 {
+                    let dst_loc = if lane == 0 {
+                        l.loc.tmp_i64_a
+                    } else {
+                        l.loc.tmp_i64_b
+                    }
+                    l.mload_i64(l.fpr_offset(op.b, lane))
+                    match op.op {
+                        .Neg => {
+                            l.f.i64_const(SIGN)
+                            l.f.i64_xor()
+                        }
+                        .Abs => {
+                            l.f.i64_const(~SIGN)
+                            l.f.i64_and()
+                        }
+                        _ => {
+                            l.f.i64_const(SIGN)
+                            l.f.i64_or()
+                        }
+                    }
+                    l.f.local_set(dst_loc)
+                    results[lane.to_u64()] = dst_loc
+                }
+            }
+            .Merge(first, second) => {
+                l.mload_i64(l.fpr_offset(op.a, first.to_u32()))
+                l.f.local_set(l.loc.tmp_i64_a)
+                l.mload_i64(l.fpr_offset(op.b, second.to_u32()))
+                l.f.local_set(l.loc.tmp_i64_b)
+                results = [l.loc.tmp_i64_a, l.loc.tmp_i64_b]
+            }
+            .Select => {
+                for lane in 0..2u32 {
+                    let dst_loc = if lane == 0 {
+                        l.loc.tmp_i64_a
+                    } else {
+                        l.loc.tmp_i64_b
+                    }
+                    l.mload_i64(l.fpr_offset(op.c, lane))
+                    l.mload_i64(l.fpr_offset(op.b, lane))
+                    l.mload_i64(l.fpr_offset(op.a, lane))
+                    l.f.f64_reinterpret_i64()
+                    l.f.f64_const(0.0)
+                    l.f.f64_ge()
+                    l.f.select()
+                    l.f.local_set(dst_loc)
+                    results[lane.to_u64()] = dst_loc
+                }
+            }
+            _ => return false,
+        }
+        for lane in 0..2 {
+            l.f.local_get(P_M)
+            l.f.local_get(results[lane])
+            l.f.i64_store(3, l.fpr_offset(op.dst, lane.to_u32()))
+        }
+        if op.record {
+            l.mload_i32(l.env.lay.fpscr)
+            l.f.i32_const(28)
+            l.f.i32_shr_u()
+            l.f.local_set(l.loc.tmp_i32_a)
+            ppc.recipe.cr_field(mut l, 1, Val.Local(l.loc.tmp_i32_a))
+        }
+        return true
+    }
+
+    if (op.op is .Move | .Neg | .Abs | .Nabs | .Merge(_, _) | .Select) {
+        if l.move_images(op) {
+            return true
+        }
+        l.ensure_fprs(recompiler.float_read_mask(op))
+    }
+    match op.op {
+        .Move => {
+            if pair {
+                l.push_fpr_v128(op.b)
+                l.store_fpr_v128_from_stack(op.dst)
+            } else {
+                l.push_fpr_lane_i64(op.b, 0)
+                l.store_fpr_ps0_i64_from_stack(op.dst)
+            }
+        }
+        .Neg | .Abs | .Nabs => {
+            if pair {
+                l.push_fpr_v128(op.b)
+                match op.op {
+                    .Neg => {
+                        l.f.v128_const(splat64(SIGN.to_u64()))
+                        l.f.v128_xor()
+                    }
+                    .Abs => {
+                        l.f.v128_const(splat64((~SIGN).to_u64()))
+                        l.f.v128_and()
+                    }
+                    _ => {
+                        l.f.v128_const(splat64(SIGN.to_u64()))
+                        l.f.v128_or()
+                    }
+                }
+                l.store_fpr_v128_from_stack(op.dst)
+            } else {
+                l.push_fpr_lane_i64(op.b, 0)
+                match op.op {
+                    .Neg => {
+                        l.f.i64_const(SIGN)
+                        l.f.i64_xor()
+                    }
+                    .Abs => {
+                        l.f.i64_const(~SIGN)
+                        l.f.i64_and()
+                    }
+                    _ => {
+                        l.f.i64_const(SIGN)
+                        l.f.i64_or()
+                    }
+                }
+                l.store_fpr_ps0_i64_from_stack(op.dst)
+            }
+        }
+        .Merge(first, second) if pair => {
+            let lo = if first == 0 { 0u8 } else { 8u8 }
+            let hi = if second == 0 { 16u8 } else { 24u8 }
+            l.push_fpr_v128(op.a)
+            l.push_fpr_v128(op.b)
+            l.f.i8x16_shuffle([
+                    lo,
+                    lo + 1,
+                    lo + 2,
+                    lo + 3,
+                    lo + 4,
+                    lo + 5,
+                    lo + 6,
+                    lo + 7,
+                    hi,
+                    hi + 1,
+                    hi + 2,
+                    hi + 3,
+                    hi + 4,
+                    hi + 5,
+                    hi + 6,
+                    hi + 7,
+            ])
+            l.store_fpr_v128_from_stack(op.dst)
+        }
+        .Select => {
+            if pair {
+                for lane in 0..2u8 {
+                    let dst_loc = if lane == 0 {
+                        l.loc.tmp_i64_a
+                    } else {
+                        l.loc.tmp_i64_b
+                    }
+                    l.push_fpr_lane_i64(op.c, lane)
+                    l.push_fpr_lane_i64(op.b, lane)
+                    l.push_fpr_lane_f64(op.a, lane)
+                    l.f.f64_const(0.0)
+                    l.f.f64_ge()
+                    l.f.select()
+                    l.f.local_set(dst_loc)
+                }
+                l.f.local_get(l.loc.tmp_i64_a)
+                l.f.i64x2_splat()
+                l.f.local_get(l.loc.tmp_i64_b)
+                l.f.i64x2_replace_lane(1)
+                l.store_fpr_v128_from_stack(op.dst)
+            } else {
+                l.push_fpr_lane_i64(op.c, 0)
+                l.push_fpr_lane_i64(op.b, 0)
+                l.push_fpr_lane_f64(op.a, 0)
+                l.f.f64_const(0.0)
+                l.f.f64_ge()
+                l.f.select()
+                l.store_fpr_ps0_i64_from_stack(op.dst)
+            }
+        }
+        .ReadStatus => {
+            l.mload_i32(l.env.lay.fpscr)
+            l.f.i64_extend_i32_u()
+            l.f.i64_const(-0x8_0000_0000_0000)
+            l.f.i64_or()
+            l.store_fpr_ps0_i64_from_stack(op.dst)
+        }
+        _ => return false,
+    }
+
+    if op.record {
+        l.mload_i32(l.env.lay.fpscr)
+        l.f.i32_const(28)
+        l.f.i32_shr_u()
+        l.f.local_set(l.loc.tmp_i32_a)
+        ppc.recipe.cr_field(mut l, 1, Val.Local(l.loc.tmp_i32_a))
+    }
+    true
+}
+
+fn Lowerer.emit_cr_in(mut l: Lowerer) {
+    if l.loc.cr is .Some(idx) {
+        if l.play {
+            // The helper read and wrote `Machine`. The next use reloads the local.
+            l.regs.valid &= ~recompiler.DIRTY_CR
+            l.regs.pending &= ~recompiler.DIRTY_CR
+            return
+        }
+        l.mload_i32(l.env.lay.cr)
+        l.f.local_set(idx)
+        l.regs.valid |= recompiler.DIRTY_CR
+    }
+}
+
+fn Lowerer.emit_fp_exception_guard(mut l: Lowerer, cx: Cx, offset: u64, enables: u32) {
+    l.mload_i32(l.env.lay.fpscr)
+    l.f.i32_const(enables.to_i32())
+    l.f.i32_and()
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    l.mload_i32(l.env.lay.msr)
+    l.f.i32_const(0x0900)
+    l.f.i32_and()
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    l.f.i32_and()
+    l.emit_abort_if_top(cx, offset)
+}
+
+fn Lowerer.tmp_f64_local(mut l: Lowerer, slot: u64) -> u32 {
+    if l.tmp_f64[slot] is .Some(loc) {
+        return loc
+    }
+    let loc = l.f.alloc_local(.F64)
+    l.tmp_f64[slot] = .Some(loc)
+    loc
+}
+
+fn Lowerer.tmp_v128_c_local(mut l: Lowerer) -> u32 {
+    if l.tmp_v128_c is .Some(loc) {
+        return loc
+    }
+    let loc = l.f.alloc_local(.V128)
+    l.tmp_v128_c = .Some(loc)
+    loc
+}
+
+/// Publishes what a helper that writes CR may see.
+fn Lowerer.store_cr(mut l: Lowerer) {
+    l.store_reg_mask(if l.play { l.regs.pending & recompiler.DIRTY_CR } else { l.regs.pending })
+}
+
+fn Lowerer.emit_exact_float(mut l: Lowerer, cx: Cx, op: ppc.Float, word: u32, offset: u64, dead_flags: bool) {
+    l.emit_exact_float_inner(cx, op, word, offset, dead_flags, false)
+}
+
+fn Lowerer.emit_exact_float_inner(
+    mut l: Lowerer,
+    cx: Cx,
+    op: ppc.Float,
+    word: u32,
+    offset: u64,
+    dead_flags: bool,
+    apply_single_mask: bool,
+) {
+    if l.emit_float_bits(op) {
+        return
+    }
+    let touches_cr =
+        op.record || (op.op is .Compare { .. } | .MoveStatusField)
+    match op.op {
+        .Compare { ordered, lane } => {
+            if l.play && !l.compact && !op.record {
+                let f64_a = l.tmp_f64_local(0)
+                let f64_b = l.tmp_f64_local(1)
+                let before = l.regs
+                let done = l.f.block(.Empty)
+                let _ = l.f.block(.Empty) // fallback label 0
+                // Neither operand is a NaN. The block has checked that no exception is
+                // enabled, and the status bits may keep their old value (spec 05 §9
+                // item 5).
+                l.push_fpr_lane_f64(op.a, lane)
+                l.f.local_tee(f64_a)
+                l.f.local_get(f64_a)
+                l.f.f64_eq()
+                l.push_fpr_lane_f64(op.b, lane)
+                l.f.local_tee(f64_b)
+                l.f.local_get(f64_b)
+                l.f.f64_eq()
+                l.f.i32_and()
+                l.f.i32_eqz()
+                l.f.br_if(0)
+                // Branchless CR condition: lt -> 8, gt -> 4, eq -> 2.
+                l.f.i32_const(8)
+                l.f.i32_const(4)
+                l.f.i32_const(2)
+                l.f.args([f64_a, f64_b])
+                l.f.f64_gt()
+                l.f.select()
+                l.f.args([f64_a, f64_b])
+                l.f.f64_lt()
+                l.f.select()
+                l.f.local_set(l.loc.tmp_i32_b)
+                ppc.recipe.cr_field(mut l, op.dst >> 2, Val.Local(l.loc.tmp_i32_b))
+                l.f.br_to(done)
+                l.f.end() // end fallback
+                l.f.cold()
+                let fast = l.regs
+                l.regs = before
+                l.emit_fp_exception_guard(cx, offset, 0x80)
+                l.store_reg_mask(l.regs.pending & recompiler.DIRTY_CR)
+                let flags = one_bit(ordered)
+                l.f.local_get(P_M)
+                l.f.i32_const((op.dst >> 2).to_i32())
+                l.f.i32_const(op.a.to_i32())
+                l.f.i32_const(op.b.to_i32())
+                l.f.i32_const(lane.to_i32())
+                l.f.i32_const(flags.to_i32())
+                l.f.invoke(l.env.imports.float_compare)
+                l.emit_cr_in()
+                l.meet(fast)
+                l.f.end() // end done
+                return
+            }
+            l.emit_fp_exception_guard(cx, offset, 0x80)
+            l.store_cr()
+            let flags = one_bit(ordered) | (one_bit(op.record) << 1)
+            l.f.local_get(P_M)
+            l.f.i32_const((op.dst >> 2).to_i32())
+            l.f.i32_const(op.a.to_i32())
+            l.f.i32_const(op.b.to_i32())
+            l.f.i32_const(lane.to_i32())
+            l.f.i32_const(flags.to_i32())
+            l.f.invoke(l.env.imports.float_compare)
+            l.emit_cr_in()
+            return
+        }
+        .Convert(zero) => {
+            if zero && l.play && !l.compact && !op.record {
+                let f64_a = l.tmp_f64_local(0)
+                l.ensure_fprs(l.regs.fprs() & reg_bit(op.b))
+                let before = l.regs
+                let done = l.f.block(.Empty)
+                let _ = l.f.block(.Empty) // fallback label 0
+                // `|val| < 2^31`, with the status bits left alone as above.
+                l.push_fpr_lane_i64(op.b, 0)
+                l.f.local_tee(l.loc.tmp_i64_a)
+                l.f.i64_const(1)
+                l.f.i64_shl()
+                l.f.i64_const(-0x7c40_0000_0000_0000)
+                l.f.i64_ge_u()
+                l.f.br_if(0)
+                l.f.local_get(l.loc.tmp_i64_a)
+                l.f.f64_reinterpret_i64()
+                l.f.local_set(f64_a)
+                l.f.local_get(f64_a)
+                l.f.i32_trunc_f64_s()
+                l.f.i64_extend_i32_u()
+                l.f.i64_const(-0x8_0000_0000_0000)
+                l.f.i64_or()
+                l.store_fpr_ps0_i64_from_stack(op.dst)
+                l.f.br_to(done)
+                l.f.end() // end fallback
+                l.f.cold()
+                let fast = l.regs
+                l.regs = before
+                l.emit_fp_exception_guard(cx, offset, 0x88)
+                l.f.local_get(P_M)
+                l.f.i32_const(op.dst.to_i32())
+                l.f.i32_const(op.b.to_i32())
+                l.f.i32_const(1)
+                l.f.invoke(l.env.imports.float_convert)
+                l.forget_fprs(reg_bit(op.dst))
+                l.meet(fast)
+                l.f.end() // end done
+                return
+            }
+            l.emit_fp_exception_guard(cx, offset, 0x88)
+            let mode = one_bit(zero) | (one_bit(op.record) << 1)
+            if touches_cr { l.store_cr() }
+            l.f.local_get(P_M)
+            l.f.i32_const(op.dst.to_i32())
+            l.f.i32_const(op.b.to_i32())
+            l.f.i32_const(mode.to_i32())
+            l.f.invoke(l.env.imports.float_convert)
+            l.forget_fprs(reg_bit(op.dst))
+            if touches_cr {
+                l.emit_cr_in()
+            }
+            return
+        }
+        .WriteStatus(_)
+        | .SetStatusBit(_)
+        | .MoveStatusField
+        | .StatusImmediate => {
+            if touches_cr { l.store_cr() }
+            l.f.local_get(P_M)
+            l.f.i32_const(word.to_i32())
+            l.f.invoke(l.env.imports.float_status)
+            if touches_cr {
+                l.emit_cr_in()
+            }
+            return
+        }
+        _ => {}
+    }
+
+    let fpr_writes = if recompiler.float_writes_fpr(op) {
+        reg_bit(op.dst)
+    } else {
+        0
+    }
+
+    if recompiler.compact_float(op, dead_flags) is .Some(compact) {
+        let (name, operands) = compact
+        l.f.local_get(P_M)
+        if l.env.lay.cpu != 0 {
+            l.f.i32_const(l.env.lay.cpu.to_i32())
+            l.f.i32_add()
+        }
+        l.f.i32_const(op.dst.to_i32())
+        for r in operands {
+            l.f.i32_const(r.to_i32())
+        }
+        l.f.invoke(l.env.imports.compact(name))
+    } else {
+        if touches_cr {
+            l.store_cr()
+        }
+        l.f.local_get(P_M)
+        l.f.i32_const(word.to_i32())
+        l.f.invoke(l.env.imports.float_generic)
+    }
+    l.f.i32_eqz()
+    l.emit_abort_if_top(cx, offset)
+    if fpr_writes != 0 {
+        l.forget_fprs(fpr_writes)
+        if apply_single_mask && recompiler.single_helper_mask(op) is .Some(mask) {
+            let bytes = [0u8; 16]
+            for i in 0..16 { bytes[i] = (mask[i / 8] >> (i % 8 * 8).to_i64()).to_u8() }
+            l.ensure_fprs(fpr_writes)
+            l.push_fpr_v128(op.dst)
+            l.f.v128_const(bytes)
+            l.f.v128_and()
+            l.store_fpr_v128_from_stack(op.dst)
+        }
+    }
+    if touches_cr {
+        l.emit_cr_in()
+    }
+}
+
+/// The helper that `recompiler.compact_float` names.
+fn Imports.compact(i: Imports, name: str) -> Function {
+    let at: u32 = 0
+    for helper in recompiler.COMPACT_FLOAT {
+        if helper.name == name {
+            return Function { sym: i.compact_float.sym + at, index: i.compact_float.index + at }
+        }
+        at += 1
+    }
+    assert false
+    i.compact_float
+}
+
+fn emit_widen_single_body(mut f: FuncBody, p_bits: u32) {
+    // alt = (zext(bits >> 31) << 63) | 0x7ff0_0000_0000_0000 | (zext(bits & 0x7fffff) << 29)
+    f.local_get(p_bits)
+    f.i32_const(31)
+    f.i32_shr_u()
+    f.i64_extend_i32_u()
+    f.i64_const(63)
+    f.i64_shl()
+    f.i64_const(0x7ff0_0000_0000_0000u64.to_i64())
+    f.i64_or()
+    f.local_get(p_bits)
+    f.i32_const(0x007f_ffff)
+    f.i32_and()
+    f.i64_extend_i32_u()
+    f.i64_const(29)
+    f.i64_shl()
+    f.i64_or()
+    // norm = reinterpret_i64(promote_f64(reinterpret_f32(bits)))
+    f.local_get(p_bits)
+    f.f32_reinterpret_i32()
+    f.f64_promote_f32()
+    f.i64_reinterpret_f64()
+    // special = (bits & 0x7f80_0000) == 0x7f80_0000
+    f.local_get(p_bits)
+    f.i32_const(0x7f80_0000)
+    f.i32_and()
+    f.i32_const(0x7f80_0000)
+    f.i32_eq()
+    f.select()
+}
+
+/// Exact PowerPC single-to-double widening (spec 01 §3).
+fn build_widen_single() -> FuncBody {
+    let f = FuncBody.new(1) // param 0: bits: i32
+    emit_widen_single_body(mut f, 0)
+    f
+}
+
+fn emit_narrow_single_body(mut f: FuncBody, p_bits: u32, exp: u32, hi: u32, sign: u32) {
+    // exp = (bits >> 52) & 2047
+    f.local_get(p_bits)
+    f.i64_const(52)
+    f.i64_shr_u()
+    f.i64_const(2047)
+    f.i64_and()
+    f.local_set(exp)
+
+    // hi = wrap(bits >> 32), sign = hi & 0x8000_0000
+    f.local_get(p_bits)
+    f.i64_const(32)
+    f.i64_shr_u()
+    f.i32_wrap_i64()
+    f.local_tee(hi)
+    f.i32_const(STOPPED)
+    f.i32_and()
+    f.local_set(sign)
+
+    // denr = sign | wrap(((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000) >> ((926 - exp) & 63))
+    f.local_get(sign)
+    f.local_get(p_bits)
+    f.i64_const(0x000f_ffff_ffff_ffff)
+    f.i64_and()
+    f.i64_const(0x0010_0000_0000_0000)
+    f.i64_or()
+    f.i64_const(926)
+    f.local_get(exp)
+    f.i64_sub()
+    f.i64_const(63)
+    f.i64_and()
+    f.i64_shr_u()
+    f.i32_wrap_i64()
+    f.i32_or()
+
+    // norm = sign | (hi & 0x4000_0000) | (wrap(bits >> 29) & 0x3fff_ffff)
+    f.local_get(sign)
+    f.local_get(hi)
+    f.i32_const(0x4000_0000)
+    f.i32_and()
+    f.i32_or()
+    f.local_get(p_bits)
+    f.i64_const(29)
+    f.i64_shr_u()
+    f.i32_wrap_i64()
+    f.i32_const(0x3fff_ffff)
+    f.i32_and()
+    f.i32_or()
+
+    // den = (exp - 874) <=_u 22
+    f.local_get(exp)
+    f.i64_const(874)
+    f.i64_sub()
+    f.i64_const(22)
+    f.i64_le_u()
+    f.select()
+}
+
+/// Exact PowerPC double-to-single narrowing for `stfs` (spec 01 §3).
+fn build_narrow_single() -> FuncBody {
+    let f = FuncBody.new(1) // param 0: bits: i64
+    let exp = f.alloc_local(.I64)
+    let hi = f.alloc_local(.I32)
+    let sign = f.alloc_local(.I32)
+    emit_narrow_single_body(mut f, 0, exp, hi, sign)
+    f
+}
+
+/// 16-bit byte swap on the low 16 bits of an i32.
+fn build_bswap16() -> FuncBody {
+    let f = FuncBody.new(1)
+    f.local_get(0)
+    f.i32_const(0xff)
+    f.i32_and()
+    f.i32_const(8)
+    f.i32_shl()
+    f.local_get(0)
+    f.i32_const(8)
+    f.i32_shr_u()
+    f.i32_const(0xff)
+    f.i32_and()
+    f.i32_or()
+    f
+}
+
+/// 32-bit byte swap.
+fn build_bswap32() -> FuncBody {
+    let f = FuncBody.new(1)
+    f.local_get(0)
+    f.i32_const(24)
+    f.i32_shl()
+    f.local_get(0)
+    f.i32_const(0xff00)
+    f.i32_and()
+    f.i32_const(8)
+    f.i32_shl()
+    f.i32_or()
+    f.local_get(0)
+    f.i32_const(8)
+    f.i32_shr_u()
+    f.i32_const(0xff00)
+    f.i32_and()
+    f.i32_or()
+    f.local_get(0)
+    f.i32_const(24)
+    f.i32_shr_u()
+    f.i32_or()
+    f
+}
+
+/// 64-bit byte swap using `bswap32`.
+fn build_bswap64(bswap32: Function) -> FuncBody {
+    let f = FuncBody.new(1)
+    // high = zext(bswap32(wrap(x))) << 32
+    f.local_get(0)
+    f.i32_wrap_i64()
+    f.invoke(bswap32)
+    f.i64_extend_i32_u()
+    f.i64_const(32)
+    f.i64_shl()
+    // low = zext(bswap32(wrap(x >> 32)))
+    f.local_get(0)
+    f.i64_const(32)
+    f.i64_shr_u()
+    f.i32_wrap_i64()
+    f.invoke(bswap32)
+    f.i64_extend_i32_u()
+    f.i64_or()
+    f
+}
+
+// The parameters of a compact access.
+const A_EA: u32 = 1
+const A_CD: u32 = 2
+const A_PC: u32 = 3
+const A_INFO: u32 = 4
+const A_DEPTH: u32 = 5
+const A_REG: u32 = 6
+const A_RA: u32 = 7
+
+/// The blocks whose entry takes library option `option`, one bit each.
+fn library_blocks(links: [recompiler.Links], option: u8) -> u64 {
+    let mask: u64 = 0
+    for slot in 0..links.len { if links[slot].library_options & option != 0 { mask |= 1u64 << slot } }
+    mask
+}
+
+/// An option bit is on the stack: whether it is set and the entry is a block in `mask`.
+fn Lowerer.library_block_hit(mut l: Lowerer, blocks: u64, mask: u64) {
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    if blocks <= 1 { return }
+    if blocks > 32 {
+        l.f.i64_const(1)
+        l.f.local_get(P_ENTRY)
+        l.f.i64_extend_i32_u()
+        l.f.i64_shl()
+        l.f.i64_const(mask.to_i64())
+        l.f.i64_and()
+        l.f.i64_const(0)
+        l.f.i64_ne()
+    } else {
+        l.f.i32_const(1)
+        l.f.local_get(P_ENTRY)
+        l.f.i32_shl()
+        l.f.i32_const(mask.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(0)
+        l.f.i32_ne()
+    }
+    l.f.i32_and()
+}
+
+/// What a paired load or store calls: the runtime where the site itself has tried the float
+/// form, else the module's shared copy of that.
+fn Lowerer.pair_function(l: Lowerer, store: bool, tried: bool) -> Function {
+    if l.play && (!tried || l.env.quantized) { return if store { l.env.fns.compact_pair_store } else { l.env.fns.compact_pair_load } }
+    if store { l.env.imports.psq_store } else { l.env.imports.psq_load }
+}
+
+// The parameters of a shared paired access: m, ea, reg, gqr, single, and for a store: time, pc.
+const PAIR_EA: u32 = 1
+const PAIR_REG: u32 = 2
+const PAIR_GQR: u32 = 3
+const PAIR_SINGLE: u32 = 4
+
+fn Lowerer.push_pair_register(mut l: Lowerer) {
+    l.f.args([P_M, PAIR_REG])
+    l.f.i32_const(4)
+    l.f.i32_shl()
+    l.f.i32_add()
+}
+
+/// A paired load or store of floats in RAM, and a store to the gather pipe, with the
+/// signature of the runtime's function. That gets the rest, with nothing done yet: the
+/// integer formats (without `Form.quantized`), other memory, and NaNs, whose bits a conversion could change.
+fn compact_pair_body(move env: Env, store: bool) -> (FuncBody, Env) {
+    let l = Lowerer.new(if store { 7 } else { 5 }, move env, true, false, recompiler.RegionLocals.default(), [])
+    l.loc.tmp_i32_a = PAIR_EA
+    let data = l.loc.tmp_i64_a
+    let lanes = l.f.alloc_local(.V128)
+    let other = l.f.block(.Empty)
+    l.f.args([P_M, PAIR_GQR])
+    l.f.i32_const(2)
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.i32_load(2, l.env.lay.spr + 4 * 912)
+    l.f.i32_const(if store { 7 } else { 7 << 16 })
+    l.f.i32_and()
+    l.f.local_get(PAIR_EA)
+    l.f.i32_const(3)
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.br_if_to(other)
+    l.mload_i8(l.env.lay.fast_mem_mask)
+    l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+    l.f.i32_and()
+    l.f.local_set(l.loc.mem_mask)
+    if store {
+        l.push_pair_register()
+        l.f.v128_load(3, l.env.lay.fpr)
+        l.f.local_tee(lanes)
+        l.f.local_get(lanes)
+        l.f.f64x2_eq()
+        l.f.i64x2_all_true()
+        l.f.i32_eqz()
+        l.f.br_if_to(other)
+        l.f.local_get(lanes)
+        l.f.f32x4_demote_f64x2_zero()
+        l.f.i64x2_extract_lane(0)
+        l.f.local_set(data)
+    }
+    let done = l.f.block(.Empty)
+    l.f.local_get(PAIR_SINGLE)
+    let _ = l.f.if_(.Empty)
+    if store {
+        l.f.local_get(data)
+        l.f.i64_const(0xffff_ffff)
+        l.f.i64_and()
+        l.f.local_set(data)
+        l.ram_store(4, done)
+    } else {
+        l.ram_load(4, done)
+    }
+    l.f.else_()
+    if store {
+        l.f.local_get(data)
+        l.f.i64_const(32)
+        l.f.i64_rotl()
+        l.f.local_set(data)
+        l.ram_store(8, done)
+    } else {
+        l.ram_load(8, done)
+    }
+    l.f.end()
+    l.f.br(l.f.rel_depth(other))
+    l.f.end() // done
+    if !store {
+        // The first lane was in the upper half. A single load makes the second 1.
+        l.f.local_get(data)
+        l.f.i64_const(0x3f80_0000_0000_0000)
+        l.f.i64_or()
+        l.f.local_get(data)
+        l.f.i64_const(32)
+        l.f.i64_rotl()
+        l.f.local_get(PAIR_SINGLE)
+        l.f.select()
+        l.f.i64x2_splat()
+        l.f.local_tee(lanes)
+        l.f.local_get(lanes)
+        l.f.f32x4_eq()
+        l.f.i32x4_all_true()
+        l.f.i32_eqz()
+        l.f.br_if_to(other)
+        l.push_pair_register()
+        l.f.local_get(lanes)
+        l.f.f64x2_promote_low_f32x4()
+        l.f.v128_store(3, l.env.lay.fpr)
+    }
+    l.ret_const(if store { 0 } else { 1 })
+    l.f.end() // other
+    if l.env.quantized { if store { l.store_integers() } else { l.image_to_register() } }
+    l.f.cold()
+    l.f.args([P_M, PAIR_EA, PAIR_REG, PAIR_GQR, PAIR_SINGLE])
+    if store {
+        l.f.args([5, 6])
+        l.f.invoke(l.env.imports.psq_store)
+    } else {
+        l.f.invoke(l.env.imports.psq_load)
+    }
+    (move l.f, move l.env)
+}
+
+/// Scalar memory helpers for the compact tier. A normal access returns zero.
+/// A fault or completed device access records the same block abort as full
+/// code and returns the unwind sentinel. No stack slot is needed at the site.
+/// The parameters are the machine, the address, the countdown, the address of the block, its
+/// length << 16 | the instructions done, the depth, the register, and the register to update, or -1.
+fn compact_access_body(
+    move env: Env, kind: ppc.TransferKind, store: bool, load_cold: Function, store_cold: Function, abort: Function,
+) -> (FuncBody, Env) {
+    let width = must(recompiler.scalar_width(kind))
+    let float = (kind is .Float(_) | .FloatInteger)
+    let l = Lowerer.new(8, move env, true, false, recompiler.RegionLocals.default(), [])
+    l.loc.tmp_i32_a = A_EA
+    let data = l.loc.tmp_i64_a
+    let status = l.f.alloc_local(.I32)
+    let slot = l.f.alloc_local(.I32)
+    let refused = l.f.block(.Empty)
+    if float {
+        l.f.local_get(A_EA)
+        l.f.i32_const(3)
+        l.f.i32_and()
+        l.f.br_if_to(refused)
+    }
+    // Load only the fast-memory mask up front; `ram_load`, `ram_store`, and
+    // `emit_finish_ram_store` load the matching bank's pointers lazily so a
+    // MEM1 access skips MEM2/watched2 and a gather-pipe store skips all RAM pointers.
+    l.mload_i8(l.env.lay.fast_mem_mask)
+    l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+    l.f.i32_and()
+    l.f.local_set(l.loc.mem_mask)
+    l.f.args([P_M, A_REG])
+    l.f.i32_const(if float { 4 } else { 2 })
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.local_set(slot)
+
+    let done = l.f.block(.Empty)
+    if store {
+        l.f.local_get(slot)
+        if float {
+            l.f.i64_load(3, l.env.lay.fpr)
+            if kind == .Float(4) {
+                let bits = l.f.alloc_local(.I64)
+                let exp = l.f.alloc_local(.I64)
+                let hi = l.f.alloc_local(.I32)
+                let sign = l.f.alloc_local(.I32)
+                l.f.local_set(bits)
+                emit_narrow_single_body(mut l.f, bits, exp, hi, sign)
+                l.f.i64_extend_i32_u()
+            }
+        } else {
+            l.f.i32_load(2, l.env.lay.gpr)
+            match kind {
+                .Reverse(2) => l.emit_bswap16_inline(),
+                .Reverse(4) => l.emit_bswap32_inline(),
+                .SignedHalf => l.f.i32_extend16_s(),
+                _ => {}
+            }
+            l.f.i64_extend_i32_u()
+        }
+        l.f.local_set(data)
+        l.ram_store(width, done)
+    } else {
+        l.ram_load(width, done)
+    }
+
+    // Compute guest time and store A_PC only on a RAM miss.
+    if !store {
+        l.f.cold()
+    }
+    let offset = l.f.alloc_local(.I32)
+    l.f.args([P_M, A_EA])
+    if store {
+        l.f.local_get(data)
+    } else {
+        l.f.i32_const(width.to_i32())
+    }
+    l.f.local_get(A_INFO)
+    l.f.i32_const(0xffff)
+    l.f.i32_and()
+    l.f.local_tee(offset)
+    if l.env.cost != 1 {
+        l.f.i32_const(l.env.cost.to_i32())
+        l.f.i32_mul()
+    }
+    l.f.local_get(A_CD)
+    if store {
+        l.f.i32_const(width.to_i32())
+        l.f.args([A_PC, offset])
+        l.f.i32_const(2)
+        l.f.i32_shl()
+        l.f.i32_add()
+        l.f.invoke(store_cold)
+    } else {
+        l.f.invoke(load_cold)
+        l.f.local_set(data)
+    }
+    // pprt_load_slow refuses with 2, pprt_store_slow with 1. Their
+    // other nonzero status commits the access before leaving the region.
+    l.f.local_tee(status)
+    l.f.i32_const(if store { 1 } else { 2 })
+    l.f.i32_eq()
+    l.f.br_if_to(refused)
+    l.f.end() // done
+    if !store {
+        match kind {
+            .Float(4) => {
+                let bits = l.f.alloc_local(.I32)
+                l.f.local_get(slot)
+                l.f.local_get(data)
+                l.f.i32_wrap_i64()
+                l.f.local_set(bits)
+                emit_widen_single_body(mut l.f, bits)
+                // Compact callers check PSE before entering the helper.
+                l.f.i64x2_splat()
+                l.f.v128_store(3, l.env.lay.fpr)
+            }
+            .Float(8) => {
+                l.f.args([slot, data])
+                l.f.i64_store(3, l.env.lay.fpr)
+            }
+            _ => {
+                l.f.args([slot, data])
+                l.f.i32_wrap_i64()
+                match kind {
+                    .Reverse(2) => l.emit_bswap16_inline(),
+                    .Reverse(4) => l.emit_bswap32_inline(),
+                    .SignedHalf => l.f.i32_extend16_s(),
+                    _ => {}
+                }
+                l.f.i32_store(2, l.env.lay.gpr)
+            }
+        }
+    }
+    l.f.local_get(A_RA)
+    l.f.i32_const(-1)
+    l.f.i32_ne()
+    let _ = l.f.if_(.Empty)
+    l.f.args([P_M, A_RA])
+    l.f.i32_const(2)
+    l.f.i32_shl()
+    l.f.i32_add()
+    l.f.local_get(A_EA)
+    l.f.i32_store(2, l.env.lay.gpr)
+    l.f.end()
+    l.f.local_get(status)
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.ret_const(0)
+    l.f.end()
+    l.f.cold()
+    l.f.args([P_M, A_CD, A_PC, A_INFO])
+    l.f.i32_const(1)
+    l.f.i32_add()
+    l.f.i32_const(1)
+    l.f.local_get(A_DEPTH)
+    l.f.invoke(abort)
+    l.f.return_()
+    l.f.end() // refused
+    l.f.cold()
+    l.f.args([P_M, A_CD, A_PC, A_INFO])
+    l.f.i32_const(0)
+    l.f.local_get(A_DEPTH)
+    l.f.invoke(abort)
+    (move l.f, move l.env)
+}
+
+/// A fast block that branches back to itself as a polling period other than the shapes of
+/// `recompiler.idle_shape`: its outputs repeat while the words it loads stay the same.
+fn stable_poll(index: u64, block: recompiler.RegionBlock) -> bool {
+    block.fast
+        && block.branch_target is .Some(target)
+        && target.to_u64() == index
+        && recompiler.idle_shape(block.insns).is_none()
+        && recompiler.fast_idle_loop(block.insns) is .Some(loads)
+        && !loads.is_empty()
+}

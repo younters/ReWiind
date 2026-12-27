@@ -1,0 +1,576 @@
+/// Streaming GX decoder.
+namespace gx
+
+@derive(Copy, Eq, Default, Show, std.Json)
+pub struct Counts {
+    pub nops: u64 = 0
+    pub cp_loads: u64 = 0
+    pub xf_loads: u64 = 0
+    pub indexed_xf_loads: u64 = 0
+    pub display_lists: u64 = 0
+    pub cache_invalidates: u64 = 0
+    @std.Json(default)
+    pub ignored_44: u64
+    pub bp_loads: u64 = 0
+    pub draws: u64 = 0
+    pub vertices: u64 = 0
+    pub errors: u64 = 0
+}
+
+/// Decodes a command stream given in pieces of any size. `Decoder.snapshot` copies it; equality,
+/// copies and saved states leave out the caches.
+pub struct Decoder {
+    priv state: State
+    priv counts: Counts
+    priv position: u64
+    priv pending: Pending
+    priv layouts: Layouts
+    priv lists: ListCache
+    priv chunk: Vec<u8>
+    priv list_pending: Pending
+    /// The vertices of an indexed draw with their attributes made direct.
+    priv gathered: Vec<u8>
+    priv expanded: DirectLayoutCache
+    priv gather_statistics: GatherStatistics
+    priv trace_commands: bool
+    priv stamps: Stamps
+}
+
+impl std.Eq for Decoder {
+    fn eq(a: Decoder, b: Decoder) -> bool {
+        a.state == b.state && a.counts == b.counts && a.position == b.position && a.pending == b.pending
+    }
+}
+
+pub fn Decoder.new() -> Decoder { Decoder.with(State.new(), Counts.default(), 0, Pending {}) }
+
+fn Decoder.with(move state: State, counts: Counts, position: u64, move pending: Pending) -> Decoder {
+    Decoder {
+        state: move state
+        counts
+        position
+        pending: move pending
+        layouts: Layouts.new()
+        lists: ListCache {}
+        chunk: Vec.new()
+        list_pending: Pending {}
+        gathered: Vec.new()
+        expanded: DirectLayoutCache.new()
+        gather_statistics: GatherStatistics {}
+        trace_commands: false
+        stamps: Stamps.new()
+    }
+}
+
+/// A decoder that goes on from here on its own.
+pub fn Decoder.snapshot(d: Decoder) -> Decoder {
+    let copy = Decoder.with(d.state.clone(), d.counts, d.position, d.pending.clone())
+    copy.trace_commands = d.trace_commands
+    copy
+}
+
+/// Report each command to `Sink.command` before it executes.
+pub fn Decoder.set_trace_commands(mut d: Decoder, trace: bool) { d.trace_commands = trace }
+
+/// Stream offset of the first byte of the next command, counted over all bytes fed. Bytes of an
+/// incomplete command follow it.
+@inline
+pub fn Decoder.position(d: Decoder) -> u64 { d.position }
+
+@inline
+pub fn Decoder.state(d: Decoder) -> view State { d.state }
+
+@inline
+pub fn Decoder.counts(d: Decoder) -> Counts { d.counts }
+
+/// How many bytes of an incomplete command it holds.
+@inline
+pub fn Decoder.pending(d: Decoder) -> u64 { d.pending.bytes.len() }
+
+pub fn Decoder.list_statistics(d: Decoder) -> ListStatistics { d.lists.statistics }
+
+pub fn Decoder.gather_statistics(d: Decoder) -> GatherStatistics { d.gather_statistics }
+
+/// Whether a decoder from a saved state can go on.
+pub fn Decoder.is_valid(d: Decoder) -> bool {
+    if !d.state.is_valid() { return false }
+    if d.pending.is_empty() { return d.pending.expected == 0 }
+    let layouts = Layouts.new()
+    let length = command_len(d.pending.bytes.view_of(), d.state, mut layouts)
+    d.pending.expected == length && d.pending.bytes.len() < length
+}
+
+/// Consumes a contiguous piece of the stream, keeping an incomplete command for the next piece.
+pub fn Decoder.feed<H: Memory + Sink>(mut d: Decoder, bytes: [u8], mut host: H) needs { Answers } {
+    let at: u64 = 0
+    let memo = IndexMemo {}
+    if !d.pending.is_empty() {
+        at = d.pending.fill(bytes, 0, d.state, mut d.layouts)
+        if !d.pending.is_complete() { return }
+        let pending = std.mem.take(mut d.pending)
+        d.execute_next(pending.bytes.view_of(), mut memo, mut host)
+        pending.clear()
+        d.pending = move pending
+    }
+    while at < bytes.len() {
+        let rest = bytes[at..]
+        if rest[0] == 0x61 && rest.len() >= BP_COMMAND && !d.trace_commands {
+            let count = d.load_bps(rest, mut host)
+            d.counts.bp_loads += count
+            d.position = d.position.saturating_add(count * BP_COMMAND)
+            at += count * BP_COMMAND
+            continue
+        }
+        let length = command_len(rest, d.state, mut d.layouts)
+        if length > rest.len() {
+            d.pending.begin(rest, length)
+            return
+        }
+        d.execute_next(rest[..length], mut memo, mut host)
+        at += length
+    }
+}
+
+/// Whether `feed` would only put this many bytes to the command that it is waiting for.
+@inline
+pub fn Decoder.only_gathers(d: Decoder, count: u64) -> bool { d.pending.outlasts(count) }
+
+/// `feed` while `only_gathers` holds for these bytes. It needs no host.
+@inline
+pub fn Decoder.gather(mut d: Decoder, bytes: [u8]) { d.pending.bytes.push_bytes(bytes) }
+
+@inline(always)
+priv fn Decoder.execute_next<H: Memory + Sink>(mut d: Decoder, command: [u8], mut memo: IndexMemo, mut host: H) needs { Answers } {
+    let position = d.position
+    d.position = position.saturating_add(command.len())
+    d.execute(command[0], command, position, .None, mut memo, mut host)
+}
+
+priv fn Decoder.report<H: Sink>(mut d: Decoder, problem: Problem, mut host: H) {
+    d.counts.errors += 1
+    gx.Sink.problem(mut host, problem)
+}
+
+/// Runs one command. In a display list, `number` is the command's number and `memo` holds what is
+/// known of the indices of its draws.
+@inline(always)
+priv fn Decoder.execute<H: Memory + Sink>(mut d: Decoder, opcode: u8, command: [u8], position: u64, number: Option<u32>, mut memo: IndexMemo, mut host: H) needs { Answers } {
+    if d.trace_commands { gx.Sink.command(mut host, command, position, number is .Some(_)) }
+    match opcode {
+        0x00 => d.counts.nops += command.len()
+        0x08 => d.load_cp(command, mut host)
+        0x10 => {
+            d.counts.xf_loads += 1
+            d.state.write_xf(std.bytes.load_u16_be(command, 3), command[5..], d.stamps)
+        }
+        0x61 => {
+            d.counts.bp_loads += 1
+            d.write_bp(std.bytes.load_u32_be(command, 1), mut host)
+        }
+        _ => d.execute_other(opcode, command, position, number, mut memo, mut host)
+    }
+}
+
+/// Sets the BP registers that the commands at the start of `bytes` load, and returns how many there are. The caller
+/// counts them and passes at least one complete BP command.
+@inline(never)
+priv fn Decoder.load_bps<H: Memory + Sink>(mut d: Decoder, bytes: [u8], mut host: H) -> u64 needs { Answers } {
+    let count: u64 = 0
+    let rest = bytes
+    while true {
+        d.write_bp(std.bytes.load_u32_be(rest, 1), mut host)
+        rest = rest[BP_COMMAND..]
+        // Each counted command advances within the original slice.
+        count = count.wrapping_add(1)
+        if rest.len() < BP_COMMAND || rest[0] != 0x61 { return count }
+    }
+    count
+}
+
+/// Every five bytes of this validated span are a complete BP command.
+@inline(never)
+priv fn Decoder.load_bps_exact<H: Memory + Sink>(mut d: Decoder, bytes: [u8], mut host: H) needs { Answers } {
+    let limit = bytes.len() - (BP_COMMAND - 1)
+    let at: u64 = 0
+    while at < limit {
+        d.write_bp(std.bytes.load_u32_be(bytes, at.wrapping_add(1)), mut host)
+        at = at.wrapping_add(BP_COMMAND)
+    }
+}
+
+@inline(never)
+priv fn Decoder.trace_bps<H: Sink>(mut d: Decoder, bytes: [u8], mut host: H) needs { Answers } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let command = bytes[at..at + BP_COMMAND]
+        gx.Sink.command(mut host, command, d.position, true)
+        d.counts.bp_loads += 1
+        d.write_bp(std.bytes.load_u32_be(command, 1), mut host)
+        at += BP_COMMAND
+    }
+}
+
+@inline(always)
+priv fn Decoder.write_bp<H: Sink>(mut d: Decoder, word: u32, mut host: H) needs { Answers } {
+    let register = (word >> 24).to_u8()
+    let value = d.state.write_bp(register, word & 0xff_ffff, d.stamps)
+    while gx.Sink.awaits_load(mut host, d.state, register, value) { Answers.wait() }
+    gx.Sink.bp_write(mut host, d.state, register, value)
+}
+
+@inline
+priv fn Decoder.load_cp<H: Memory>(mut d: Decoder, command: [u8], mut host: H) {
+    d.counts.cp_loads += 1
+    let register = command[1]
+    let value = std.bytes.load_u32_be(command, 2)
+    if register >= 0xa0 && register < 0xb0 { value &= gx.Memory.main_address_mask(host) }
+    if d.state.write_cp(register, value, d.stamps) is .Some(changed) { d.layouts.forget(changed) }
+}
+
+@inline(never)
+priv fn Decoder.execute_other<H: Memory + Sink>(mut d: Decoder, opcode: u8, command: [u8], position: u64, number: Option<u32>, mut memo: IndexMemo, mut host: H) needs { Answers } {
+    if opcode >= 0x80 && opcode < 0xc0 {
+        d.draw(opcode, std.bytes.load_u16_be(command, 1).to_u64(), command[3..], number, mut memo, mut host)
+        return
+    }
+    match opcode {
+        0x20 | 0x28 | 0x30 | 0x38 => d.load_indexed_xf((opcode - 0x20) / 8, command, mut host)
+        0x40 => {
+            let address = std.bytes.load_u32_be(command, 1) & gx.Memory.main_address_mask(host) & ~31u32
+            if number is .Some(_) {
+                d.report(.NestedDisplayList { address }, mut host)
+            } else {
+                let length = std.bytes.load_u32_be(command, 5) & ~31u32
+                d.counts.display_lists += 1
+                gx.Sink.display_list(mut host, address, length)
+                if length != 0 { d.run_list(address, length, mut host) }
+            }
+        }
+        0x44 => d.counts.ignored_44 += 1
+        0x48 => d.counts.cache_invalidates += 1
+        _ => d.report(.UnknownCommand { byte: opcode, position }, mut host)
+    }
+}
+
+priv fn Decoder.load_indexed_xf<H: Memory + Sink>(mut d: Decoder, unit: u8, command: [u8], mut host: H) needs { Answers } {
+    d.counts.indexed_xf_loads += 1
+    let index = std.bytes.load_u16_be(command, 1).to_u32()
+    let info = std.bytes.load_u16_be(command, 3)
+    let length = (((info >> 12) & 15).to_u64() + 1) * 4
+    let array = 12 + unit.to_u64()
+    let address = d.state.array_base(array).wrapping_add(index.wrapping_mul(d.state.array_stride(array)))
+    let words: [u8; 64] = [0; 64]
+    while gx.Memory.awaits_bytes(mut host, address, length) { Answers.wait() }
+    if !gx.Memory.read(mut host, address, mut words[..length]) {
+        words = [0; 64]
+        d.report(.UnreadableMemory { address, length: length.to_u32() }, mut host)
+    }
+    d.state.write_xf(info & 0xfff, words[..length], d.stamps)
+}
+
+/// Runs the display list at `address`. Memory is read a chunk at a time, after the commands before
+/// it, which can write to it.
+@inline(never)
+priv fn Decoder.run_list<H: Memory + Sink>(mut d: Decoder, address: u32, length: u32, mut host: H) needs { Answers } {
+    d.run_list_chunks(address, length.to_u64(), mut host)
+    if !d.list_pending.is_empty() { d.list_pending.clear() }
+    // A long or truncated draw can grow beyond the size of the cache.
+    if d.list_pending.bytes.cap() > MAX_CACHED_LIST_BYTES { d.list_pending = Pending {} }
+}
+
+@inline
+priv fn Decoder.run_list_chunks<H: Memory + Sink>(mut d: Decoder, address: u32, length: u64, mut host: H) needs { Answers } {
+    let key = (address.to_u64() << 32) | length
+    if d.lists.find(key) is .Some(slot) {
+        // A list calls no other, so nothing asks for the lists while one runs.
+        let lists = std.mem.take(mut d.lists.current.lists)
+        let whole = d.run_cached_list(address, length, true, mut lists[slot], mut host)
+        let grew = lists[slot].grew
+        d.lists.current.lists = move lists
+        if !whole { d.lists.forget(key) } else if grew { d.lists.recount(slot) }
+        return
+    }
+    let list = CachedList.new(key)
+    let caches = length <= MAX_CACHED_LIST_BYTES
+    if caches { list.bytes.reserve(length) }
+    if d.run_cached_list(address, length, caches, mut list, mut host) && caches { d.lists.insert(move list) }
+}
+
+/// Runs `list` if memory still holds it, and reads it again from where it does not. It holds nothing at first, and with `caches` off, for
+/// a list too long to keep, nothing after. Returns false when memory ended before the list.
+priv fn Decoder.run_cached_list<H: Memory + Sink>(
+    mut d: Decoder, address: u32, length: u64, caches: bool, mut list: CachedList, mut host: H
+) -> bool needs { Answers } {
+    // Whether the chunks so far were the same as when the list was parsed.
+    let replaying = !list.ends.is_empty() && list.still_fits(d.state)
+    if !replaying && !list.bytes.is_empty() { list.truncate(0, 0) }
+    // Whether the list's stamp is from an earlier call, which found all of it the same.
+    let followed = false
+    if replaying {
+        if list.stamp != NO_STAMP { followed = true } else if list.misses < MAX_MISSES { list.follow(address, length, mut host) }
+    }
+    // The registers before the list, once they are asked for.
+    let formats: Option<Formats> = .None
+    let traces = d.trace_commands
+    let merges = !traces && gx.Sink.borrows_direct_vertices(host)
+    let keeps = merges && gx.Sink.keeps_runs(host)
+    let (offset, parsed): (u64, u64) = (0, 0)
+    let (next_command, next_run): (u64, u64) = (0, 0)
+    let next_merge = if merges { list.next_merge(0) } else { u64.MAX }
+    while offset < length {
+        let size = if length - offset < LIST_CHUNK_BYTES { length - offset } else { LIST_CHUNK_BYTES }
+        let end = offset + size
+        let at = address.wrapping_add(offset.to_u32())
+        while gx.Memory.awaits_bytes(mut host, at, size) { Answers.wait() }
+        if followed && !gx.Memory.still_same(mut host, at, size, list.stamp) {
+            // The chunks before this one were only the same until they ran.
+            followed = false
+            list.stamp = NO_STAMP
+            list.misses += 1
+        }
+        if followed { d.lists.statistics.unwritten += 1 }
+        if !followed && d.chunk.is_empty() { d.chunk.resize_u8(LIST_CHUNK_BYTES, 0) }
+        let changed: Option<bool> = if followed {
+            .Some(false)
+        } else if replaying && end <= list.bytes.len() {
+            gx.Memory.read_changed(mut host, at, mut d.chunk[0..size], list.bytes[offset..end])
+        } else if gx.Memory.read(mut host, at, mut d.chunk[0..size]) {
+            .Some(true)
+        } else {
+            .None
+        }
+        let .Some(changed) = changed else {
+            d.report(.UnreadableMemory { address: at, length: size.to_u32() }, mut host)
+            return false
+        }
+        // A later chunk can turn out changed after this one set registers.
+        if formats is .None && (changed || end < length) { formats = .Some(Formats.current(d.state)) }
+        if !changed {
+            while next_command < list.ends.len() {
+                let entry = list.ends[next_command]
+                let command_end = list_end(entry)
+                if command_end > end { break }
+                let opcode = list_opcode(entry)
+                if opcode == 0x61 {
+                    let bytes = list.bytes[parsed..command_end]
+                    if traces {
+                        d.trace_bps(bytes, mut host)
+                    } else {
+                        d.load_bps_exact(bytes, mut host)
+                        d.counts.bp_loads += bytes.len() / BP_COMMAND
+                    }
+                } else if opcode == 0 && !traces {
+                    d.counts.nops += command_end - parsed
+                } else {
+                    if opcode >= 0x80 && opcode < 0xc0 && next_command >= next_merge {
+                        if next_command >= list.searched.to_u64() { list.find_run(next_command, parsed, end, opcode, keeps) }
+                        if next_run < list.runs.len() && list.runs[next_run].first.to_u64() == next_command {
+                            let commands = list.runs[next_run].commands.to_u64()
+                            next_run += 1
+                            next_merge = list.next_merge(next_run)
+                            while gx.Sink.awaits_draw(mut host, d.state) { Answers.wait() }
+                            if d.draw_run(mut list, next_run - 1, opcode, keeps, mut host) {
+                                next_command += commands
+                                parsed = list_end(list.ends[next_command - 1])
+                                continue
+                            }
+                        } else {
+                            next_merge = list.next_merge(next_run)
+                        }
+                    }
+                    d.execute(opcode, list.bytes[parsed..command_end], d.position, .Some(next_command.to_u32()), mut list.indices, mut host)
+                }
+                parsed = command_end
+                // The index was below the number of entries in the list.
+                next_command = next_command.wrapping_add(1)
+            }
+            offset = end
+            continue
+        }
+        if replaying {
+            // Go on from a command split at the edge of the chunk.
+            if parsed < offset {
+                d.list_pending.begin(list.bytes[parsed..offset], 0)
+                d.list_pending.expected = command_len(d.list_pending.bytes.view_of(), d.state, mut d.layouts)
+            }
+            list.truncate(offset, next_command)
+            if list.misses < MAX_MISSES { list.misses += 1 }
+            replaying = false
+        }
+        if caches { list.bytes.push_bytes(d.chunk[0..size]) }
+        d.parse_list_chunk(mut list, size, offset, caches, mut parsed, mut host)
+        offset = end
+    }
+    if followed { list.misses = 0 }
+    if parsed != length { d.report(.TruncatedDisplayList { address }, mut host) }
+    if !replaying {
+        if formats is .Some(before) { list.note_formats(parsed, before) }
+    }
+    true
+}
+
+@inline(never)
+priv fn Decoder.parse_list_chunk<H: Memory + Sink>(
+    mut d: Decoder, mut list: CachedList, size: u64, offset: u64, caches: bool, mut parsed: u64, mut host: H
+) needs { Answers } {
+    // A nested display list is rejected, so these buffers are only needed here.
+    let buffer = std.mem.take(mut d.chunk)
+    let pending = std.mem.take(mut d.list_pending)
+    let chunk = buffer[0..size]
+    let at: u64 = 0
+    // A write can change the next chunk before it is read. Keep this run within one snapshot.
+    let previous_was_bp = false
+    while at < chunk.len() || !pending.is_empty() {
+        let from = at
+        let whole = pending.is_empty()
+        if whole {
+            let rest = chunk[at..]
+            let command_length = command_len(rest, d.state, mut d.layouts)
+            if command_length > rest.len() {
+                pending.begin(rest, command_length)
+                break
+            }
+            at += command_length
+        } else {
+            at = pending.fill(chunk, at, d.state, mut d.layouts)
+            if !pending.is_complete() { break }
+        }
+        parsed = offset + at
+        let number = list.ends.len().to_u32()
+        let command = if whole { chunk[from..at] } else { pending.bytes.view_of() }
+        let opcode = command[0]
+        if caches {
+            let entry = pack_list_end(opcode, parsed)
+            if previous_was_bp && opcode == 0x61 {
+                list.ends[number.to_u64() - 1] = entry
+            } else {
+                list.ends.push(entry)
+            }
+            previous_was_bp = opcode == 0x61
+        } else {
+            list.indices.clear()
+        }
+        d.execute(opcode, command, d.position, .Some(number), mut list.indices, mut host)
+        pending.clear()
+    }
+    d.chunk = move buffer
+    d.list_pending = move pending
+}
+
+/// Draws run number `index`, of draws with `opcode`, in one step. Returns false, having done
+/// nothing, if its commands have to be drawn one by one. With `keeps`, the sink draws the vertices
+/// it was given before if they cannot have changed.
+priv fn Decoder.draw_run<H: Memory + Sink>(mut d: Decoder, mut list: CachedList, index: u64, opcode: u8, keeps: bool, mut host: H) -> bool {
+    let (commands, vertex_count) = (list.runs[index].commands.to_u64(), list.runs[index].vertices.to_u64())
+    let primitive = Primitive.from_opcode(opcode)
+    let format = opcode & 7
+    d.layouts.prepare(d.state, format)
+    let layout = d.layouts.slots[format.to_u64()]
+    let sent_format = if layout.direct { format } else { format | GATHERED }
+    if list.runs[index].kept {
+        let arrays = list.runs[index].arrays.to_u64()
+        let reads = list.runs[index].reads.view_of()
+        if layout.same_arrays(d.state, reads[..arrays]) && (reads.len() == arrays || gx.Memory.unchanged(mut host, reads[arrays..], list.runs[index].stamp)) {
+            if gx.Sink.draw_kept_run(mut host, d.state, primitive, sent_format, vertex_count, list.runs[index].id) {
+                list.runs[index].misses = 0
+                d.counts.draws += commands
+                d.counts.vertices += vertex_count
+                return true
+            }
+        } else {
+            list.runs[index].misses += 1
+        }
+        list.runs[index].kept = false
+    }
+    list.grew = true
+    let last = index + 1 == list.runs.len()
+    let bytes_end = if last { list.run_bytes.len() } else { list.runs[index + 1].bytes_start.to_u64() }
+    let counts_start = list.runs[index].counts_start.to_u64()
+    let bytes = list.run_bytes[list.runs[index].bytes_start.to_u64()..bytes_end]
+    let counts = list.run_counts[counts_start..counts_start + commands]
+    if !layout.direct {
+        let memo = IndexMemo {}
+        // A vertex that names no position is left out, so its draw has fewer.
+        let gathered = d.gather_lent(format, vertex_count, bytes, .None, mut memo, mut host)
+        if gathered != .Some(vertex_count) { return false }
+    }
+    let followed = keeps && list.runs[index].misses < MAX_MISSES && {
+        list.runs[index].reads.clear()
+        layout.append_arrays(d.state, mut list.runs[index].reads)
+        list.runs[index].arrays = list.runs[index].reads.len().to_u8()
+        layout.append_ranges(d.state, bytes, mut list.runs[index].reads)
+    }
+    let arrays = list.runs[index].arrays.to_u64()
+    if followed && list.runs[index].reads.len() != arrays {
+        match gx.Memory.watch(mut host, list.runs[index].reads[arrays..]) {
+            .Some(stamp) => list.runs[index].stamp = stamp
+            .None => followed = false
+        }
+    }
+    let vertices = if layout.direct { bytes } else { d.gathered[0..vertex_count * layout.direct_size] }
+    if followed {
+        if gx.Sink.draw_new_run(mut host, d.state, primitive, sent_format, counts, vertices) is .Some(id) {
+            list.runs[index].id = id
+            list.runs[index].kept = true
+        }
+    } else {
+        gx.Sink.draw_direct_run(mut host, d.state, primitive, sent_format, counts, vertices)
+    }
+    d.counts.draws += commands
+    d.counts.vertices += vertex_count
+    true
+}
+
+priv fn Decoder.draw<H: Memory + Sink>(mut d: Decoder, opcode: u8, count: u64, bytes: [u8], number: Option<u32>, mut memo: IndexMemo, mut host: H) needs { Answers } {
+    d.counts.draws += 1
+    let primitive = Primitive.from_opcode(opcode)
+    let format = opcode & 7
+    d.layouts.prepare(d.state, format)
+    let direct = d.layouts.slots[format.to_u64()].direct
+    let (sent_format, sent_count) = if direct {
+        (format, count)
+    } else {
+        (format | GATHERED, d.gather_draw(format, count, bytes, number, mut memo, mut host))
+    }
+    d.counts.vertices += sent_count
+    let vertices = if direct { bytes } else { d.gathered[0..sent_count * d.layouts.slots[format.to_u64()].direct_size] }
+    while gx.Sink.awaits_draw(mut host, d.state) { Answers.wait() }
+    if gx.Sink.borrows_direct_vertices(host) {
+        gx.Sink.draw_direct(mut host, d.state, primitive, sent_format, sent_count, vertices)
+    } else if gx.Sink.defer_direct_vertices(host) {
+        let owned = DirectVertices { format: sent_format, count: sent_count, bytes: copy_of(vertices) }
+        gx.Sink.draw_batch(mut host, d.state, primitive, move VertexBatch.Direct(move owned))
+    } else {
+        let decoded: Vec<Vertex> = Vec.new()
+        assert d.expanded.decode_fifo(d.state, sent_format, sent_count, vertices, mut decoded)
+        gx.Sink.draw_batch(mut host, d.state, primitive, move VertexBatch.Decoded(move decoded))
+    }
+}
+
+/// Puts the vertices of an indexed draw into `gathered` and returns how many name a position.
+priv fn Decoder.gather_draw<H: Memory + Sink>(mut d: Decoder, format: u8, count: u64, bytes: [u8], number: Option<u32>, mut memo: IndexMemo, mut host: H) -> u64 needs { Answers } {
+    if d.gather_lent(format, count, bytes, number, mut memo, mut host) is .Some(kept) { return kept }
+    let layout = d.layouts.slots[format.to_u64()]
+    let (kept, failed) = gather_reads(layout, count, bytes, d.state, mut d.gathered, mut host)
+    if failed { d.counts.errors += 1 }
+    kept
+}
+
+/// Like `gather_draw`, from RAM that the host lends. None if it does not, or too little.
+@inline
+priv fn Decoder.gather_lent<H: Memory>(mut d: Decoder, format: u8, count: u64, bytes: [u8], number: Option<u32>, mut memo: IndexMemo, mut host: H) -> Option<u64> {
+    let arrays = VertexArrays { layout: d.layouts.slots[format.to_u64()], state: d.state, bytes, format, command: number }
+    let kept = gather_arrays(arrays, count, mut memo, mut d.gathered, mut host)
+    if kept is .Some(vertices) {
+        d.gather_statistics.planned_draws += 1
+        if arrays.layout.plan.count <= UNROLLED_STEPS { d.gather_statistics.unrolled_draws += 1 }
+        d.gather_statistics.planned_vertices += vertices
+    }
+    kept
+}
+
+@inline
+priv fn gather_arrays<H: Memory>(arrays: VertexArrays, count: u64, mut memo: IndexMemo, mut out: Vec<u8>, mut host: H) -> Option<u64> {
+    let .Some(memory) = gx.Memory.vertex_memory(mut host, arrays, mut memo) else { return .None }
+    gather(arrays.layout, count, arrays.bytes, arrays.state, memory, mut out)
+}

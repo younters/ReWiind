@@ -1,0 +1,256 @@
+/// Buffers, images, views and samplers.
+namespace vulkan
+
+/// What making and using objects takes: the device, memory for the structures of one call, and
+/// the device memory. One thread at a time uses it.
+pub struct Core { pub device: Device, scratch: Scratch, memory: Allocator }
+
+pub fn Core.new(device: Device) -> Core needs { Vk, std.Unsafe } { Core { device, scratch: Scratch.new(), memory: Allocator.new() } }
+
+/// Frees the memory. The device must be idle.
+fn Core.close(mut c: Core) needs { Vk } {
+    c.memory.close(c.device)
+    c.scratch.close()
+}
+
+/// A persistently mapped buffer of at least 4 bytes.
+@derive(Copy)
+pub struct Buffer { pub handle: u64 = 0, pub allocation: Allocation = Allocation {}, pub size: u64 = 0 }
+
+/// What the driver wants of the memory for a new buffer or image.
+priv fn Core.requirements(mut c: Core, function: u64, info_type: u32, object: u64) -> (MemoryRequirements, bool) needs { Vk, std.Unsafe } {
+    c.scratch.clear()
+    let dedicated = c.scratch.put(DedicatedRequirements {})
+    let needed = c.scratch.put(MemoryRequirements { next: dedicated })
+    let of = c.scratch.put(RequirementsOf { s_type: info_type, object })
+    Vk.requirements(function, c.device.handle, of, needed)
+    (load<MemoryRequirements>(needed), load<DedicatedRequirements>(dedicated).required != 0)
+}
+
+/// Memory for a resource, waiting for some when there is none.
+priv fn Core.allocate(mut c: Core, needed: MemoryRequirements, class: Class, own: Dedicated) -> Allocation needs { Vk, std.Unsafe } fails { Error } {
+    let tries: u32 = 0
+    let found: Option<Allocation> = .None
+    while found is .None {
+        try { found = .Some(c.memory.allocate(c.device, c.scratch, needed, class, own)?) } catch {
+            Error { kind, what, code } => {
+                if kind == .OutOfMemory { c.memory.trim(c.device) }
+                if !c.device.retries(kind, mut tries) { fail Error { kind, what, code } }
+            }
+        }
+    }
+    found ?? Allocation {}
+}
+
+/// Creates a buffer in host-visible memory of `class` (`Write` or `Read`). `usage` is not zero.
+pub fn Core.create_buffer(mut c: Core, size: u64, usage: u32, class: Class) -> Buffer needs { Vk, std.Unsafe } fails { Error }
+    requires class != .Image {
+    let d = c.device
+    let whole = std.num.max(size, 4)
+    c.scratch.clear()
+    let handle = d.make(d.procs.create_buffer, c.scratch.put(BufferCreateInfo { size: whole, usage }))?
+    let (needed, required) = c.requirements(d.procs.buffer_requirements, 1000146000, handle)
+    let own = Dedicated { buffer: if required { handle } else { 0 } }
+    let allocation = Allocation {}
+    try {
+        allocation = c.allocate(needed, class, own)?
+        d.check(Vk.bind_memory(d.procs.bind_buffer, d.handle, handle, allocation.memory, allocation.offset))?
+    } catch {
+        Error { kind, what, code } => {
+            d.destroy(d.procs.destroy_buffer, handle)
+            if allocation.memory != 0 { c.memory.release(d, allocation) }
+            fail Error { kind, what, code }
+        }
+    }
+    Buffer { handle, allocation, size: whole }
+}
+
+/// The GPU must have finished every use of the buffer.
+pub fn Core.destroy_buffer(mut c: Core, b: Buffer) needs { Vk } {
+    if b.handle == 0 { return }
+    c.device.destroy(c.device.procs.destroy_buffer, b.handle)
+    c.memory.release(c.device, b.allocation)
+}
+
+/// Writes `bytes` from the buffer's start. The GPU must not be reading them.
+@inline
+fn Buffer.fill(b: Buffer, bytes: [u8]) needs { Vk } {
+    assert bytes.len() <= b.size
+    let _ = Vk.copy_in(b.allocation.mapped, bytes, bytes.len())
+}
+
+/// The buffer's first `size` bytes. The GPU must have finished writing them, and
+/// `Allocation.invalidate` must have run.
+fn Buffer.read_bytes(b: Buffer, size: u64) -> Vec<u8> needs { Vk } {
+    assert size <= b.size
+    let bytes = Vec.with_capacity<u8>(size)
+    bytes.resize_u8(size, 0)
+    let _ = Vk.copy_out(mut bytes, b.allocation.mapped, size)
+    bytes
+}
+
+@derive(Copy)
+priv struct View { mip: u32, count: u32, handle: u64 }
+
+@derive(std.Default)
+pub struct Image {
+    /// 0 for an unused place in a table.
+    pub handle: u64 = 0
+    allocation: Allocation = Allocation {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub levels: u32 = 0
+    pub samples: u32 = 0
+    /// `VkFormat`.
+    pub format: u32 = 0
+    /// `gfx`'s texture roles.
+    pub roles: u32 = 0
+    pub tracker: Tracker = Tracker {}
+    /// Views made so far; they live as long as the image.
+    views: Vec<View> = Vec.new()
+}
+
+pub fn vk_format(format: gfx.Format) -> u32 {
+    match format {
+        .Rgba8 => RGBA8
+        .Bgra8 => BGRA8
+        .Depth32f => DEPTH32F
+        .Rgba8Srgb => RGBA8_SRGB
+    }
+}
+
+/// How many levels an image whose larger side is `size` can have.
+priv fn most_levels(size: u32) -> u32 {
+    let levels: u32 = 0
+    while size >> levels != 0 && levels < 31 { levels += 1 }
+    if size >> 31 != 0 { 32 } else { levels }
+}
+
+pub fn Core.create_image(mut c: Core, desc: gfx.TextureDesc) -> Image needs { Vk, std.Unsafe } fails { Error } {
+    let d = c.device
+    let (width, height, levels, samples) = (desc.width, desc.height, desc.levels, desc.samples)
+    let format = vk_format(desc.format)
+    let largest = std.num.max(width, height)
+    let target = desc.roles & gfx.TARGET != 0
+    if width == 0 || height == 0 || largest > d.limits.max_texture_size || levels == 0 || levels > most_levels(largest)
+        || !(samples == 1 || samples == 2 || samples == 4 || samples == 8) || (samples > 1 && (levels != 1 || !target)) {
+        fail invalid("image description")
+    }
+    // Copy destination always: a mip may be cleared before its first read.
+    let usage = IMAGE_COPY_DEST
+    if desc.roles & gfx.COPY_SOURCE != 0 { usage |= IMAGE_COPY_SOURCE }
+    if desc.roles & gfx.SAMPLED != 0 { usage |= IMAGE_SAMPLED }
+    if target { usage |= if format == DEPTH32F { IMAGE_DEPTH } else { IMAGE_COLOUR } }
+    c.scratch.clear()
+    let found = c.scratch.put(ImageFormatLimits { width: 0, height: 0, depth: 0, levels: 0, layers: 0, samples: 0, bytes: 0 })
+    let code = Vk.image_format(d.procs.image_format, d.physical, format, 1, 0, usage, 0, found)
+    if code == FORMAT_NOT_SUPPORTED { fail unsupported("image format") }
+    d.check(code)?
+    let most = load<ImageFormatLimits>(found)
+    if most.samples & samples == 0 || levels > most.levels || width > most.width || height > most.height {
+        fail unsupported("image size, levels or samples")
+    }
+    let info = c.scratch.put(ImageCreateInfo { format, extent: Extent3D { width, height }, levels, samples, usage })
+    let handle = d.make(d.procs.create_image, info)?
+    let (needed, required) = c.requirements(d.procs.image_requirements, 1000146001, handle)
+    let own = Dedicated { image: if required { handle } else { 0 } }
+    let allocation = Allocation {}
+    try {
+        allocation = c.allocate(needed, .Image, own)?
+        d.check(Vk.bind_memory(d.procs.bind_image, d.handle, handle, allocation.memory, allocation.offset))?
+    } catch {
+        Error { kind, what, code } => {
+            d.destroy(d.procs.destroy_image, handle)
+            if allocation.memory != 0 { c.memory.release(d, allocation) }
+            fail Error { kind, what, code }
+        }
+    }
+    Image { handle, allocation, width, height, levels, samples, format, roles: desc.roles }
+}
+
+/// The GPU must have finished every use of the image and its views.
+pub fn Core.destroy_image(mut c: Core, image: Image) needs { Vk } {
+    if image.handle == 0 { return }
+    for view in image.views { c.device.destroy(c.device.procs.destroy_view, view.handle) }
+    c.device.destroy(c.device.procs.destroy_image, image.handle)
+    c.memory.release(c.device, image.allocation)
+}
+
+@inline
+pub fn Image.aspect(i: Image) -> u32 { if i.format == DEPTH32F { ASPECT_DEPTH } else { ASPECT_COLOUR } }
+
+@inline
+pub fn Image.mip_size(i: Image, mip: u32) -> Extent3D {
+    Extent3D { width: std.num.max(i.width >> mip, 1), height: std.num.max(i.height >> mip, 1) }
+}
+
+@inline
+fn Image.layers_at(i: Image, mip: u32) -> SubresourceLayers { SubresourceLayers { aspect: i.aspect(), mip } }
+
+@inline
+fn Image.mips(i: Image, mip: u32, count: u32) -> Mips { Mips { image: i.handle, aspect: i.aspect(), mip, count } }
+
+/// Whether the rectangle lies inside `mip`.
+pub fn Image.contains(i: Image, mip: u32, r: gfx.Rect) -> bool {
+    if mip >= i.levels || r.width == 0 || r.height == 0 { return false }
+    let size = i.mip_size(mip)
+    r.x.to_u64() + r.width.to_u64() <= size.width.to_u64() && r.y.to_u64() + r.height.to_u64() <= size.height.to_u64()
+}
+
+/// Whether the rectangle is all of `mip`.
+fn Image.is_whole(i: Image, mip: u32, r: gfx.Rect) -> bool {
+    let size = i.mip_size(mip)
+    r.x == 0 && r.y == 0 && r.width == size.width && r.height == size.height
+}
+
+/// Moves mips to `next` with the barriers the tracker needs.
+@inline
+fn Image.move_mips(mut i: Image, device: Device, scratch: Scratch, command: u64, mip: u32, count: u32, next: Use) needs { Vk, std.Unsafe } {
+    let mips = i.mips(mip, count)
+    i.tracker.move_mips(device, scratch, command, mips, next)
+}
+
+/// A view of `count` mips from `mip`, made on first use and kept with the image: making views per
+/// submission costs a driver call each (CPU work on V3DV).
+@inline
+fn Image.view(mut i: Image, device: Device, scratch: Scratch, mip: u32, count: u32) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    for v in i.views { if v.mip == mip && v.count == count { return v.handle } }
+    i.new_view(device, scratch, mip, count)?
+}
+
+priv fn Image.new_view(mut i: Image, device: Device, scratch: Scratch, mip: u32, count: u32) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    if mip >= i.levels || count == 0 || count > i.levels - mip { fail invalid("image view mip range") }
+    scratch.clear()
+    let info = scratch.put(ImageViewCreateInfo { image: i.handle, format: i.format, range: i.mips(mip, count).range() })
+    let handle = device.make(device.procs.create_view, info)?
+    i.views.push(View { mip, count, handle })
+    handle
+}
+
+priv fn address_mode(mode: gfx.AddressMode) -> u32 {
+    match mode {
+        .Repeat => 0
+        .MirrorRepeat => 1
+        .ClampToEdge => 2
+    }
+}
+
+pub fn Core.create_sampler(mut c: Core, desc: gfx.SamplerDesc) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    if desc.max_anisotropy > 1 { fail invalid("sampler anisotropy") }
+    let (low, high) = (desc.lod_min, desc.lod_max)
+    if !std.f32.is_finite(low) || !std.f32.is_finite(high) || low < 0.0 || low > high { fail invalid("sampler LOD range") }
+    c.scratch.clear()
+    c.device.make(c.device.procs.create_sampler, c.scratch.put(SamplerCreateInfo {
+        // Both number nearest 0 and linear 1.
+        mag: desc.mag.index().to_u32(), min: desc.min.index().to_u32(), mipmap: desc.mipmap.index().to_u32()
+        address_u: address_mode(desc.address_u), address_v: address_mode(desc.address_v)
+        lod_min: std.f32.min(low, 1000.0), lod_max: std.f32.min(high, 1000.0)
+    }))?
+}
+
+/// A viewport with WebGPU's top-left origin: negative height, so the emitter's clip space and the
+/// other back ends agree.
+@inline
+pub fn viewport_at(v: [f32; 6]) -> Viewport {
+    Viewport { x: v[0], y: v[1] + v[3], width: v[2], height: -v[3], min_depth: v[4], max_depth: v[5] }
+}

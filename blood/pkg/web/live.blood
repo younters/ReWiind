@@ -1,0 +1,277 @@
+/// The page's side of the console. The input of a field is read once, recorded, and kept for the field
+/// (spec 09 section 4). Compiled code calls the machine back with nothing but its record, so all of it is
+/// behind one `std.hot` handle, which the record keeps in `own.host`.
+namespace web
+
+/// Lines of the transport's log that the report gets.
+priv const LOGGED: u64 = 256
+/// The entry with the page's Reset button.
+priv const SWITCHES: u32 = 4
+
+/// Bytes for the graphics worker.
+struct Packet { kind: u32, bytes: Vec<u8> }
+/// What the worker replied to a question.
+struct Answer { kind: u32, question: Vec<u8>, reply: Vec<u8> }
+
+linear struct Live {
+    /// A program around the module is the console's host, not a page (`hosted.blood`).
+    hosted: bool = false
+    core_hz: u32 = 0
+    calibration: calibration.Calibration = calibration.Calibration.new(.None, .Null)
+    /// What the page knows of it, and the size of the pictures that its worker shows.
+    told_view: Option<calibration.View> = .None
+    picture_size: Option<[u64; 2]> = .None
+    live: bool
+    capture: bool
+    wii: bool
+    script: Option<desktop.InputScript> = .None
+    recorder: desktop.InputRecorder
+    pad_field: Option<u64> = .None
+    remote_field: Option<u64> = .None
+    pads: [Option<desktop.GameCubePad>; 4] = [.None, .None, .None, .None]
+    remotes: [Option<wii.remote.Input>; 4] = [.None, .None, .None, .None]
+    /// The accessory that the page wants on each Remote. It starts with those of the boot.
+    extensions: [Option<extension.Kind>; 4] = [.None, .None, .None, .None]
+    real: Remotes
+    /// Motors that run: the ports, then the Remotes.
+    rumble: u32 = 0
+    sent_rumble: Option<u32> = .None
+    /// A finished field that the run has not looked at.
+    field: Option<render.Frame> = .None
+    wide: bool = false
+    fields: u64 = 0
+    sound: Vec<hw_dsp.AudioBlock> = []
+    log: Vec<str> = []
+    /// For the graphics worker, until `deliver`.
+    packets: Vec<Packet> = []
+    /// How many bytes they are.
+    waiting: u64 = 0
+    answers: Vec<Answer> = []
+    spare: Vec<u8> = []
+}
+
+fn Live.release(move l: Live) {
+    let Live { real, .. } = move l
+    Remotes.release(move real)
+}
+
+/// In a list of one, as a lease moves what is in the box out and in again, and a `Live` has some thousand bytes.
+const LIVE: std.hot.BoxKey<Vec<Live>> = std.hot.box_key<Vec<Live>>()
+
+/// Puts it behind a handle.
+fn Live.share(move l: Live) -> Result<u64, Vec<Live>> { std.hot.try_box_new<Vec<Live>>([move l]) }
+
+fn release_live(move held: Vec<Live>) { held.drain_with() { move l => Live.release(move l) } }
+
+@inline(never)
+priv fn live_is_away<T: ?Discard>() -> T {
+    assert false
+    live_is_away()
+}
+
+/// Calls `f` with the one `Live` behind the handle.
+@inline
+fn on_live<R: ?Discard>(handle: u64, f: |mut Vec<Live>| -> R) -> R {
+    match std.hot.try_box_lease(handle, LIVE) {
+        .Claimed { value } => {
+            let (lease, own) = value
+            let result = f(mut own)
+            std.hot.box_restore(move lease, move own)
+            result
+        }
+        .Invalid => live_is_away()
+        .Busy => live_is_away()
+    }
+}
+
+fn Live.note(mut l: Live, line: str) {
+    if l.log.len() == LOGGED { let _ = l.log.try_remove(0) }
+    l.log.push(line.clone())
+}
+
+fn Live.set_motor(mut l: Live, at: u32, on: bool) { l.rumble = (l.rumble & ~(1u32 << at)) | (if on { 1u32 << at } else { 0u32 }) }
+
+/// The fields that the page's own input still has to be read for.
+priv fn Live.needs_pads(l: Live, field: u64) -> bool { l.script.is_none() && l.live && l.pad_field != .Some(field) }
+priv fn Live.needs_remotes(l: Live, field: u64) -> bool { l.script.is_none() && l.live && l.remote_field != .Some(field) }
+
+fn Live.latch_pads(mut l: Live, field: u64, entries: [Option<Vec<u8>>]) {
+    l.pad_field = .Some(field)
+    for port in 0..4u64 {
+        l.pads[port] = if entries[port] is .Some(own) { .Some(pad_of(own)) } else { .None }
+        l.recorder.controller(port, field, l.pads[port])
+    }
+}
+
+/// A real Remote replaces the page's, and keeps its own accessory (spec 06 section 7.1).
+fn Live.latch_remotes(mut l: Live, field: u64, time: u64, entries: [Option<Vec<u8>>]) {
+    l.remote_field = .Some(field)
+    let real = l.real.manager.inputs()
+    for index in 0..4u64 {
+        l.remotes[index] = real[index].clone()
+        if real[index].is_none() && entries[index] is .Some(own) {
+            let asked = remote_of(own)
+            if asked.accessory is .Some(kind) && l.extensions[index] != .Some(kind) {
+                l.extensions[index] = .Some(kind)
+                l.recorder.extension(index, field, kind)
+            }
+            if index == 0 {
+                let point: Option<[f32; 2]> = if asked.input.pointer is .Some(.Picture(at)) { .Some(at) } else { .None }
+                l.calibration.sample(point, l.guest_seconds(time), mut asked.input)
+            }
+            l.remotes[index] = .Some(asked.input)
+        }
+        l.recorder.remote(index, field, l.remotes[index])
+    }
+}
+
+fn Live.pad(l: Live, port: u64, field: u64) -> Option<hw.Controller> {
+    if port >= 4 { return .None }
+    let pad: Option<desktop.GameCubePad> = if l.script is .Some(script) { script.controller(port, field) } else if l.live { l.pads[port] } else if port == 0 { .Some(desktop.GameCubePad {}) } else { .None }
+    let own = pad?
+    .Some(hw.Controller { buttons: own.buttons, stick: own.stick, c_stick: own.c_stick, triggers: own.triggers, analog_buttons: own.analog_buttons })
+}
+
+fn Live.remote(l: Live, index: u64, field: u64) -> Option<wii.remote.Input> {
+    if index >= 4 { return .None }
+    if l.script is .Some(script) { return script.remote(index, field) }
+    if l.live { l.remotes[index] } else { .None }
+}
+
+fn Live.accessory(l: Live, index: u64, field: u64) -> Option<extension.Kind> {
+    if index >= 4 { return .None }
+    if l.script is .Some(script) { return script.extension(index, field) }
+    if !l.live || l.real.manager.is_connected(index) { return .None }
+    l.extensions[index]
+}
+
+priv fn read_pads(handle: u64, field: u64) needs { Page } {
+    if on_live(handle, { mut l => l[0].needs_pads(field) }) {
+        let entries = [read_entry(port) for port in 0..4u32]
+        on_live(handle) { mut l => l[0].latch_pads(field, entries) }
+    }
+}
+
+priv fn read_remotes(handle: u64, field: u64, time: u64) needs { Page } {
+    if on_live(handle, { mut l => l[0].needs_remotes(field) }) {
+        let entries = [read_entry(index) for index in 4..8u32]
+        on_live(handle) { mut l => l[0].latch_remotes(field, time, entries) }
+    }
+}
+
+/// Whether the program around the module answers instead of the page.
+@inline
+priv fn is_hosted(handle: u64) -> bool { on_live(handle) { mut l => l[0].hosted } }
+
+priv fn hosted_pad(port: u64, field: u64, time: u64) -> Option<hw.Controller> needs { Page } {
+    let bytes: [u8; 10] = [0; 10]
+    if Page.pad(port.to_u32(), field, time, mut bytes) != 0 { .Some(desktop.pad_from(bytes)) } else { .None }
+}
+
+/// What the last call left for `take_reply`.
+fn reply_of(length: u32) -> Vec<u8> needs { Page } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(length.to_u64())
+    if length != 0 { Page.take_reply(mut bytes) }
+    bytes
+}
+
+priv fn hosted_remote(index: u64, field: u64, time: u64) -> Option<wii.remote.Input> needs { Page } {
+    let length = Page.remote(index.to_u32(), field, time)
+    if length == 0 { .None } else { desktop.remote_from(reply_of(length)) }
+}
+
+/// The hardware's host, over the handle in the record.
+layer PageHost(handle: u64): hw.Outlet needs { Page } {
+    fn log_line(line: str) { if is_hosted(handle) { Page.log(0, std.bytes.of_str(line)) } }
+    fn log_request(line: str) { if is_hosted(handle) { Page.log(1, std.bytes.of_str(line)) } else { on_live(handle) { mut l => l[0].note(line) } } }
+    fn play_samples(block: hw_dsp.AudioBlock) {
+        let live = on_live(handle) { mut l =>
+            if l[0].capture { l[0].sound.push(block.clone()) }
+            l[0].live
+        }
+        let hosted = is_hosted(handle)
+        if !live && !hosted { return }
+        let samples: [i16; 16] = [0; 16]
+        for i in 0..8u64 { samples[i * 2] = block.samples[i][0]; samples[i * 2 + 1] = block.samples[i][1] }
+        if hosted { Page.sound(block.time, block.rate, samples) } else { Page.play(block.rate, samples) }
+    }
+    fn note_sound_work(busy: bool) {}
+    fn show_frame(frame: render.Frame) {
+        if is_hosted(handle) {
+            let flags = (if frame.even { 1u64 } else { 0 }) | (if frame.interlaced { 2u64 } else { 0 })
+            Page.present([frame.number, frame.time, frame.field_cycles, frame.width, frame.height, flags], frame.rgb)
+            return
+        }
+        on_live(handle) { mut l =>
+            l[0].field = .Some(frame.clone())
+            l[0].fields += 1
+        }
+    }
+    fn shape_window(wide: bool) { if is_hosted(handle) { Page.shape(if wide { 1 } else { 0 }) } else { on_live(handle) { mut l => l[0].wide = wide } } }
+
+    fn sample_controller(port: u64, field: u64, time: u64) -> Option<hw.Controller> {
+        if is_hosted(handle) { return hosted_pad(port, field, time) }
+        read_pads(handle, field)
+        // On a GameCube nothing asks for the Remotes, but the record has the page's whole input.
+        if on_live(handle, { mut l => !l[0].wii }) { read_remotes(handle, field, time) }
+        on_live(handle) { mut l => l[0].pad(port, field) }
+    }
+    fn drive_rumble(port: u64, mode: u8) { if is_hosted(handle) { Page.drive(port.to_u32(), mode.to_u32()) } else if port < 4 { on_live(handle) { mut l => if l[0].live { l[0].set_motor(port.to_u32(), mode == 1) } } } }
+
+    fn sample_remote(index: u64, field: u64, time: u64) -> Option<wii.remote.Input> {
+        if is_hosted(handle) { return hosted_remote(index, field, time) }
+        read_remotes(handle, field, time)
+        on_live(handle) { mut l => l[0].remote(index, field) }
+    }
+    fn wanted_extension(index: u64, field: u64) -> Option<extension.Kind> {
+        if !is_hosted(handle) { return on_live(handle) { mut l => l[0].accessory(index, field) } }
+        let number = Page.accessory(index.to_u32(), field)
+        if number < 0 { .None } else { .Some(desktop.accessory_of(number.to_u32())) }
+    }
+    fn wanted_motion_plus(index: u64, field: u64) -> Option<bool> { .None }
+    fn light_remote(index: u64, leds: u8, rumble: bool) {
+        if index >= 4 { return }
+        if is_hosted(handle) {
+            Page.light(index.to_u32(), leds.to_u32(), if rumble { 1 } else { 0 })
+            return
+        }
+        on_live(handle) { mut l =>
+            if l[0].live {
+                if l[0].real.manager.is_connected(index) { l[0].real.manager.set_guest_output(index, leds, rumble) } else { l[0].set_motor(4 + index.to_u32(), rumble) }
+            }
+        }
+    }
+    fn read_switches() -> hw.Switches {
+        if is_hosted(handle) { return desktop.switches_of(Page.switches()) }
+        let asks = on_live(handle) { mut l => l[0].live && l[0].script.is_none() }
+        if !asks { return hw.Switches {} }
+        hw.Switches { reset_pressed: if read_entry(SWITCHES) is .Some(own) { remote_of(own).reset } else { false } }
+    }
+    fn read_signals() -> hw.ExternalSignals { hw.ExternalSignals {} }
+    fn interrupts() -> bool { true }
+    fn wants_control() -> bool {
+        let (hosted, shows) = on_live(handle) { mut l => (l[0].hosted, l[0].field.is_some()) }
+        shows || (hosted && Page.wants_control() != 0)
+    }
+
+    // A page has no radio.
+    fn shared_accessory(index: u64) -> Option<wii.remote.Accessory> { .None }
+    fn needs_picture(field: u64) -> bool { on_live(handle) { mut l => l[0].hosted || l[0].points() && l[0].remote_field != .Some(field) } }
+    fn take_picture(field: u64, view_of: wii.remote.PictureView) {
+        if is_hosted(handle) { Page.show_view(field, desktop.view_bits(view_of)) } else {
+            on_live(handle) { mut l =>
+                let is_mouse = l[0].real.manager.inputs()[0].is_none()
+                l[0].calibration.update(view_of, is_mouse)
+            }
+        }
+    }
+    fn note_mouse_remote(connected: bool) { if is_hosted(handle) { Page.tell_mouse(if connected { 1 } else { 0 }) } else { on_live(handle) { mut l => if l[0].points() { l[0].calibration.set_connected(connected) } } } }
+    fn has_radio() -> bool { false }
+    fn send_to_radio(command: bool, bytes: [u8]) -> i32 { 0 }
+    fn receive_from_radio(event: bool) -> Option<Vec<u8>> { .None }
+    fn note_radio_delivery(event: bool, bytes: [u8]) {}
+    fn clear_radio() {}
+    fn keep_save(title: u64, save: [wii.storage.Change]) -> Result<(), str> { .Err("this host keeps no copies") }
+    fn serves_path(path: str) -> bool { false }
+    fn answer_request(path: str, call: hw.Call) -> hw.Answer { .Immediate(-6) }
+}

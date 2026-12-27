@@ -1,0 +1,385 @@
+/// The external interface: the settings memory, the clock, the font and the memory cards (spec 02a
+/// section 11.8).
+namespace hw
+
+priv const EXTERNAL_CAUSES: u32 = 0x80a
+priv const EXTERNAL_LENGTH: u32 = 0x03ff_ffe0
+priv const CARD_PRESENT: u32 = 0x1000
+/// The bits that select a device on a channel.
+priv const SELECT: u32 = 0x380
+priv const SELECT_CARD: u32 = 0x80
+priv const SELECT_ROM: u32 = 0x100
+
+@derive(Copy)
+priv struct Channel {
+    regs: [u32; 5] = [0; 5]
+    command: [u8; 4] = [0; 4]
+    /// How many bytes of the command came.
+    received: u64 = 0
+    /// How far the command's data got.
+    cursor: u64 = 0
+    /// The clock as it was when a read of it began.
+    clock_latch: Option<[u8; 4]> = .None
+    clock_write: [u8; 4] = [0; 4]
+    interrupt_pin: bool = false
+}
+
+pub struct External {
+    priv channels: [Channel; 3] = [Channel {}; 3]
+    /// One card at most in each slot.
+    priv cards: [Vec<card.Card>; 2] = [[], []]
+    /// 64 bytes.
+    priv settings: Vec<u8> = []
+    /// Empty without a dump of the memory: the font is then made here.
+    priv rom: Vec<u8> = []
+    priv clock: u32 = 0
+    priv clock_time: u64 = 0
+    /// Text sent to the serial port so far.
+    priv line: Vec<u8> = []
+    priv fonts: Fonts = Fonts {}
+}
+
+pub fn External.new(config: Config, move rom: Vec<u8>) -> External {
+    let settings = std.Vec.filled(64, 0u8)
+    let bias = bytes_of(config.clock_bias)
+    for i in 0..4u64 { settings[12 + i] = bias[i] }
+    settings[16] = config.display_offset.to_u8()
+    settings[17] = config.boot_flags
+    settings[18] = config.language
+    settings[19] = config.video_mode & 3 | (if config.stereo { 4u8 } else { 0 }) | (if config.progressive { 0x80u8 } else { 0 })
+    let (sum, inverse) = (0u32, 0u32)
+    for i in 6..10u64 {
+        let half = settings[i * 2].to_u32() << 8 | settings[i * 2 + 1].to_u32()
+        sum += half
+        inverse += half ^ 0xffff
+    }
+    let sums = bytes_of((sum & 0xffff) << 16 | inverse & 0xffff)
+    for i in 0..4u64 { settings[i] = sums[i] }
+    External { settings, rom: move rom, clock: config.clock_start }
+}
+
+fn External.is_valid(e: External, time: u64, hz: u32) -> bool {
+    if e.settings.len() != 64 || e.clock_time > time { return false }
+    for slot in 0..2u64 { for inserted in e.cards[slot] { if !inserted.valid_state(hz, time) { return false } } }
+    true
+}
+
+/// Returns false when no card has an image of this size.
+fn External.insert_card(mut e: External, slot: u64, move image: Vec<u8>, hz: u32) -> bool {
+    let identifier = card.identifier_of(image)
+    let .Some(inserted) = card.Card.new_clocked(move image, hz) else { return false }
+    if identifier is .Some(bytes) {
+        for i in 0..12u64 { e.settings[0x14 + slot * 12 + i] = bytes[i] }
+        e.settings[0x3a + slot] = card.identifier_checksum(bytes)
+    }
+    e.cards[slot].clear()
+    e.cards[slot].push(move inserted)
+    e.channels[slot].regs[0] |= CARD_PRESENT
+    true
+}
+
+fn External.restore_card_image(mut e: External, slot: u64, move image: Vec<u8>) {
+    if !e.cards[slot].is_empty() { e.cards[slot][0].restore_image(move image) }
+}
+
+/// The image of the card in a slot, or nothing.
+fn External.card_image(e: External, slot: u64) -> [u8] from { e } {
+    if e.cards[slot].is_empty() { e.line[0..0] } else { e.cards[slot][0].image() }
+}
+
+/// How often the card in a slot got each command. None without a card.
+fn External.card_commands(e: External, slot: u64) -> Option<Vec<(u8, u64)>> {
+    if e.cards[slot].is_empty() { return .None }
+    .Some([(own.command, own.times) for own in e.cards[slot][0].counts()])
+}
+
+/// Whether the card in a slot was written since `note_card_saved`. None without a card.
+fn External.card_is_changed(e: External, slot: u64) -> Option<bool> { if e.cards[slot].is_empty() { .None } else { .Some(e.cards[slot][0].is_changed()) } }
+
+fn External.note_card_saved(mut e: External, slot: u64) { if !e.cards[slot].is_empty() { let _ = e.cards[slot][0].changed() } }
+
+/// When a card is next done with what it does.
+fn External.card_deadline(e: External) -> u64 {
+    let first = u64.MAX
+    for slot in 0..2u64 {
+        for inserted in e.cards[slot] { if inserted.busy_until() is .Some(time) { first = std.num.min(first, time) } }
+    }
+    first
+}
+
+fn External.advance_cards(mut e: External, time: u64) {
+    for slot in 0..2u64 {
+        if !e.cards[slot].is_empty() { if e.cards[slot][0].advance(time) { e.channels[slot].regs[0] |= 2 } }
+    }
+}
+
+fn External.set_signals(mut e: External, signals: ExternalSignals) {
+    for i in 0..3u64 {
+        if signals.interrupt[i] && !e.channels[i].interrupt_pin { e.channels[i].regs[0] |= 2 }
+        e.channels[i].interrupt_pin = signals.interrupt[i]
+    }
+    if signals.expansion_present != (e.channels[2].regs[0] & CARD_PRESENT != 0) {
+        e.channels[2].regs[0] = (e.channels[2].regs[0] ^ CARD_PRESENT) | 0x800
+    }
+}
+
+fn External.interrupt(e: External) -> bool {
+    for channel in e.channels { if channel.regs[0] & (channel.regs[0] << 1) & EXTERNAL_CAUSES != 0 { return true } }
+    false
+}
+
+fn External.read(e: External, offset: u32, width: u8) -> Option<u32> {
+    read_word(offset, width) { index => if index < 15 { .Some(e.channels[index / 5].regs[index % 5]) } else { .None } }
+}
+
+/// Returns false when no register is there.
+fn External.write<M: hw_dsp.Machine>(mut e: External, offset: u32, width: u8, value: u32, mut cx: hw_dsp.Context<M>) -> bool needs { gx.Answers } {
+    let (start, end) = (offset, offset + width.to_u32())
+    let found = false
+    while start != end {
+        let (store, next) = store_at(start, end, value)
+        start = next
+        if store.index < 15 {
+            found = true
+            e.store_register(store, mut cx)
+        }
+    }
+    found
+}
+
+priv fn External.store_register<M: hw_dsp.Machine>(mut e: External, store: Store, mut cx: hw_dsp.Context<M>) needs { gx.Answers } {
+    let (index, mask, bits) = (store.index / 5, store.mask, store.bits)
+    match store.index % 5 {
+        0 => e.write_parameter(index, mask, bits, cx.time)
+        1 => merge(mut e.channels[index].regs[1], mask & cx.address_mask() & ~31, bits)
+        2 => merge(mut e.channels[index].regs[2], mask & EXTERNAL_LENGTH, bits)
+        3 => {
+            merge(mut e.channels[index].regs[3], mask & 0x3e, bits)
+            if bits & 1 != 0 { e.transfer(index, mut cx) }
+        }
+        _ => merge(mut e.channels[index].regs[4], mask, bits)
+    }
+}
+
+priv fn External.write_parameter(mut e: External, index: u64, mask: u32, bits: u32, time: u64) {
+    let old = e.channels[index].regs[0]
+    let new = old & ~(bits & EXTERNAL_CAUSES)
+    merge(mut new, mask & 0x07f5, bits)
+    if index == 0 { new |= bits & 0x2000 }
+    e.channels[index].regs[0] = new
+    if (old ^ new) & SELECT == 0 { return }
+    if index < 2 && !e.cards[index].is_empty() {
+        if old & SELECT == SELECT_CARD { e.cards[index][0].deselect(time) }
+        if new & SELECT == SELECT_CARD { e.cards[index][0].select(time) }
+    }
+    e.channels[index].received = 0
+    e.channels[index].cursor = 0
+    e.channels[index].clock_latch = .None
+}
+
+priv fn External.transfer<M: hw_dsp.Machine>(mut e: External, index: u64, mut cx: hw_dsp.Context<M>) needs { gx.Answers } {
+    let regs = e.channels[index].regs
+    let kind = regs[3] >> 2 & 3
+    let (sends, receives) = (kind == 1 || kind == 2, kind == 0 || kind == 2)
+    let dma = regs[3] & 2 != 0
+    let selected = regs[0] & SELECT
+    if index < 2 && selected == SELECT_CARD && !e.cards[index].is_empty() {
+        if dma { e.move_card_data(index, regs[1], regs[2].to_u64(), sends, receives, mut cx) } else {
+            let bytes = bytes_of(regs[4])
+            for i in 0..=(regs[3] >> 4 & 3).to_u64() {
+                let answer = e.cards[index][0].exchange(cx.time, if sends { bytes[i] } else { 0xff })
+                if receives { bytes[i] = answer }
+            }
+            e.channels[index].regs[4] = word_of(bytes)
+        }
+        e.advance_cards(cx.time)
+    } else {
+        let answers = index == 0 && selected == SELECT_ROM
+        if dma { e.move_data(index, regs[1], regs[2].to_u64(), kind, answers, mut cx) } else {
+            let bytes = bytes_of(regs[4])
+            let length = (regs[3] >> 4 & 3).to_u64() + 1
+            if sends && answers { e.send(index, bytes[..length], mut cx) }
+            if receives {
+                let data = e.receive(index, length, answers, cx.time, cx.hz)
+                for i in 0..length { bytes[i] = data[i] }
+                e.channels[index].regs[4] = word_of(bytes)
+            }
+        }
+    }
+    e.channels[index].regs[0] |= 8
+}
+
+/// A DMA between a card and main memory.
+priv fn External.move_card_data<M: hw_dsp.Machine>(
+    mut e: External,
+    index: u64,
+    address: u32,
+    length: u64,
+    sends: bool,
+    receives: bool,
+    mut cx: hw_dsp.Context<M>,
+) needs { gx.Answers } {
+    if sends && !receives {
+        await_read(mut cx, address, length)
+        if cx.memory.read(address, length) is .Some(bytes) {
+            for byte in bytes { let _ = e.cards[index][0].exchange(cx.time, byte) }
+        }
+    } else if receives && !sends && cx.memory.read(address, length).is_some() {
+        let time = cx.time
+        let data: Vec<u8> = std.Vec.with_capacity(length)
+        for _ in 0..length { data.push(e.cards[index][0].exchange(time, 0xff)) }
+        let _ = cx.write(address, data)
+    }
+}
+
+/// A DMA between another device and main memory. A direction of 2, both at once, does nothing.
+priv fn External.move_data<M: hw_dsp.Machine>(
+    mut e: External,
+    index: u64,
+    address: u32,
+    length: u64,
+    kind: u32,
+    answers: bool,
+    mut cx: hw_dsp.Context<M>,
+) needs { gx.Answers } {
+    if kind == 2 { return }
+    await_read(mut cx, address, length)
+    if cx.memory.read(address, length) is .None { return }
+    if kind == 1 {
+        if !answers { return }
+        let data = (cx.memory.read(address, length) ?? []).to_vec()
+        e.send(index, data, mut cx)
+    } else if kind == 0 {
+        let data = e.receive(index, length, answers, cx.time, cx.hz)
+        let _ = cx.write(address, data)
+    }
+}
+
+/// Takes bytes for the read-only memory's chip: a command of four bytes, then its data.
+priv fn External.send<M: hw_dsp.Machine>(mut e: External, index: u64, bytes: [u8], mut cx: hw_dsp.Context<M>) {
+    for byte in bytes {
+        let received = e.channels[index].received
+        if received < 4 {
+            e.channels[index].command[received] = byte
+            e.channels[index].received += 1
+            continue
+        }
+        let cursor = e.channels[index].cursor
+        match word_of(e.channels[index].command) {
+            0xa000_0100 => if cursor < e.settings.len() { e.settings[cursor] = byte }
+            0xa000_0000 => if cursor < 4 {
+                e.channels[index].clock_write[cursor] = byte
+                if cursor == 3 {
+                    e.clock = word_of(e.channels[index].clock_write)
+                    e.clock_time = cx.time
+                }
+            }
+            0xa001_0000 => {
+                if byte == '\r' {
+                    hw_dsp.Machine.log_line(mut cx.machine, std.text.from_utf8_lossy(e.line))
+                    e.line.clear()
+                } else { e.line.push(byte) }
+            }
+            _ => {}
+        }
+        e.channels[index].cursor = cursor.saturating_add(1)
+    }
+}
+
+/// Gives `length` bytes of the chip's answer.
+priv fn External.receive(mut e: External, index: u64, length: u64, answers: bool, time: u64, hz: u32) -> Vec<u8> {
+    if !answers { return std.Vec.filled(length, 255u8) }
+    let data = std.Vec.filled(length, 0u8)
+    let command = word_of(e.channels[index].command)
+    let cursor = e.channels[index].cursor
+    e.channels[index].cursor = cursor.saturating_add(length)
+    if command < 0x0800_0000 {
+        let offset = (command >> 6).to_u64().saturating_add(cursor)
+        if e.rom.is_empty() { e.fonts.copy_to(offset, mut data) } else {
+            let end = std.num.min(offset.saturating_add(length), std.num.min(ROM_END, e.rom.len()))
+            for at in offset..end { data[at - offset] = e.rom[at] }
+        }
+        return data
+    }
+    if command == 0x2000_0000 && length != 0 {
+        let clock = e.channels[index].clock_latch ?? bytes_of(e.clock.wrapping_add(((time - e.clock_time) / hz.to_u64()).to_u32()))
+        e.channels[index].clock_latch = .Some(clock)
+        for i in 0..length { if cursor.saturating_add(i) < 4 { data[i] = clock[cursor + i] } }
+    } else if command == 0x2000_0100 {
+        for i in 0..length { if cursor.saturating_add(i) < e.settings.len() { data[i] = e.settings[cursor + i] } }
+    }
+    data
+}
+
+// Saved states.
+
+priv fn Channel.write_to(channel: Channel, mut w: saved.Writer) {
+    w.open()
+    write_words(mut w, "regs", channel.regs)
+    w.bytes_field("command", channel.command)
+    w.num_field("received", channel.received)
+    w.num_field("cursor", channel.cursor)
+    w.key("clock_latch")
+    if channel.clock_latch is .Some(latch) { w.bytes(latch) } else { w.null() }
+    w.bytes_field("clock_write", channel.clock_write)
+    w.bool_field("interrupt_pin", channel.interrupt_pin)
+    w.close()
+}
+
+priv fn read_four(n: std.json.DocNode) -> [u8; 4] fails { saved.Bad } {
+    let bytes: [u8; 4] = [0; 4]
+    saved.fill_bytes(n, mut bytes)?
+    bytes
+}
+
+priv fn Channel.read_from(n: std.json.DocNode) -> Channel fails { saved.Bad } {
+    let channel = Channel {
+        command: read_four(saved.field(n, "command")?)?
+        received: saved.num_field(n, "received")?
+        cursor: saved.num_field(n, "cursor")?
+        clock_latch: saved.maybe_field(n, "clock_latch") { v => read_four(v)? }?
+        clock_write: read_four(saved.field(n, "clock_write")?)?
+        interrupt_pin: saved.truth_field(n, "interrupt_pin")?
+    }
+    saved.fill(saved.field(n, "regs")?, mut channel.regs) { v => saved.num32(v)? }?
+    channel
+}
+
+fn External.write_to(e: External, mut w: saved.Writer) {
+    w.open()
+    w.key("channels")
+    w.list(e.channels) { mut w, channel => channel.write_to(mut w) }
+    w.key("cards")
+    w.open_list()
+    for slot in 0..2u64 { if e.cards[slot].is_empty() { w.null() } else { w.digits(std.json.encode(e.cards[slot][0])) } }
+    w.close_list()
+    w.bytes_field("sram", e.settings)
+    w.bytes_field("rom", e.rom)
+    w.num_field("clock", e.clock.to_u64())
+    w.num_field("clock_time", e.clock_time)
+    w.bytes_field("line", e.line)
+    w.close()
+}
+
+/// Older states have no cards.
+fn External.read_from(n: std.json.DocNode) -> External fails { saved.Bad } {
+    let e = External {
+        settings: saved.bytes_field(n, "sram")?
+        rom: saved.bytes_field(n, "rom")?
+        clock: saved.num32_field(n, "clock")?
+        clock_time: saved.num_field(n, "clock_time")?
+        line: saved.bytes_field(n, "line")?
+    }
+    saved.fill(saved.field(n, "channels")?, mut e.channels) { v => Channel.read_from(v)? }?
+    if saved.optional(n, "cards")? is .Some(cards) {
+        for slot in 0..2u64 {
+            let item = item_of(cards, slot, 2)?
+            if !item.is_null() { e.cards[slot].push(read_card(item)?) }
+        }
+    }
+    e
+}
+
+priv fn read_card(n: std.json.DocNode) -> card.Card fails { saved.Bad } {
+    try { std.json.decode_bytes<card.Card>(n.raw_bytes())? } catch { std.json.Bad { .. } => fail saved.Bad {} }
+}

@@ -1,0 +1,643 @@
+/// EFB copies, the fields made from them, and clears and direct writes of the EFB.
+namespace gpu
+
+/// The EFB a copy reads: its colour and depth textures and its scale.
+@derive(Copy)
+pub struct EfbTarget { pub colour: gfx.Texture, pub depth: gfx.Texture, pub scale: u32 }
+
+@derive(Copy, Eq)
+enum CopyLayout {
+    Frame
+    Texture { format: u32, tight: bool }
+}
+
+/// The picture an EFB copy left, for later draws, fields and reads. It holds its texture.
+struct Retained {
+    pending_ram: bool
+    range: render.Range
+    stride: u32
+    game_size: [u32; 2]
+    layout: CopyLayout
+    image: Image
+    wide_scale: Option<u32>
+}
+
+priv fn Retained.bytes(r: Retained) -> u64 { r.image.desc.width.to_u64() * r.image.desc.height.to_u64() * 4 }
+
+/// Copies nobody waits for go once the retained ones take more than this.
+priv const MAX_RETAINED_BYTES: u64 = 64 << 20
+
+/// Copy pipelines kept at most; a new kind of copy beyond them starts the set afresh.
+priv const MAX_COPY_PIPELINES: u64 = 64
+
+/// Lines taken from rows of a texture: every `step`th from `first` on.
+@derive(Copy)
+struct Rows { image: Image, first: u32, step: u32, lines: u32 }
+
+/// A utility pass made when it is first needed.
+@derive(Copy)
+struct UtilityPass { module: gfx.Shader = gfx.Shader {}, pipeline: gfx.Pipeline = gfx.Pipeline {} }
+
+fn UtilityPass.release(p: UtilityPass, mut d: Device) needs { gfx.Gpu } {
+    gfx.Gpu.release_pipeline(p.pipeline)
+    gfx.Gpu.destroy_shader(p.module)
+}
+
+pub struct Blitter {
+    fill_shader: gfx.Shader
+    /// The fill shader without a depth output, for render passes without the depth buffer.
+    colour_fill_shader: gfx.Shader
+    /// By colour mask, depth test and write, samples and whether the pass has the depth buffer.
+    fills: Map<u32, gfx.Pipeline>
+    copy_shader: gfx.Shader
+    multisampled: bool
+    copies: Map<u64, gfx.Pipeline>
+    /// Reads a copy's settings from its parameters (the browser's only copy pipeline).
+    dynamic_copy: gfx.Pipeline
+    wide: bool
+    crop: UtilityPass
+    field_pass: UtilityPass
+    /// Made for the first field that comes in parts.
+    join_pass: UtilityPass
+    pub presenter: Presenter
+    retained: Vec<Retained>
+    retained_bytes: u64
+}
+
+priv fn blit_pass(mut d: Device, kind: shader.Utility, move bindings: Vec<gfx.Binding>) -> UtilityPass needs { gfx.Gpu } {
+    let module = utility_shader(kind)
+    let desc = utility_desc(.Blit, module, move bindings)
+    UtilityPass { module, pipeline: gfx.Gpu.create_pipeline(desc) }
+}
+
+pub fn Blitter.new(mut d: Device, samples: u32, wide: bool) -> Blitter needs { gfx.Gpu } {
+    let field_shader = utility_shader(.Field)
+    let fill_shader = utility_shader(.Fill)
+    let colour_fill_shader = utility_shader(.ColourFill)
+    let copy_shader = utility_shader(if samples > 1 { .CopyMs } else { .Copy })
+    let field_desc = utility_desc(.Blit, field_shader, image_and_params())
+    let field = gfx.Gpu.create_pipeline(field_desc)
+    let presenter = Presenter.new(mut d)
+    Blitter {
+        fill_shader, colour_fill_shader, fills: Map.new(), copy_shader, multisampled: samples > 1, copies: Map.new()
+        dynamic_copy: gfx.Pipeline {}, wide, crop: UtilityPass {}
+        field_pass: UtilityPass { module: field_shader, pipeline: field }, join_pass: UtilityPass {}
+        presenter: move presenter, retained: Vec.new(), retained_bytes: 0
+    }
+}
+
+pub fn Blitter.close(mut b: Blitter, mut d: Device) needs { gfx.Gpu } {
+    b.drop_retained(mut d)
+    for pipeline in b.fills.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+    for pipeline in b.copies.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+    b.fills.clear()
+    b.copies.clear()
+    gfx.Gpu.release_pipeline(b.dynamic_copy)
+    b.crop.release(mut d)
+    b.join_pass.release(mut d)
+    b.field_pass.release(mut d)
+    for module in [b.fill_shader, b.colour_fill_shader, b.copy_shader] { gfx.Gpu.destroy_shader(module) }
+    b.presenter.close(mut d)
+}
+
+priv fn Blitter.drop_retained(mut b: Blitter, mut d: Device) {
+    for copy in b.retained { d.drop(copy.image.id) }
+    b.retained.clear()
+    b.retained_bytes = 0
+}
+
+priv fn Blitter.fill_pipeline(mut b: Blitter, mut d: Device, samples: u32, mask: u32, depth: gfx.DepthState, depth_buffer: bool) -> gfx.Pipeline needs { gfx.Gpu } {
+    let key = depth.word() | (mask << 9) | (samples << 13) | shader.flag(depth_buffer, 20)
+    if b.fills.lookup(key) is .Some(made) { return made }
+    let desc = utility_desc(.Fill, if depth_buffer { b.fill_shader } else { b.colour_fill_shader }, gfx.fill_bindings())
+    desc.write_mask = mask
+    desc.samples = samples
+    if depth_buffer { desc.depth = .Some(depth) }
+    let made = gfx.Gpu.create_pipeline(desc)
+    b.fills.insert(key, made)
+    made
+}
+
+priv fn Blitter.copy_pipeline(b: Blitter, mut d: Device, move constants: Vec<gfx.Constant>) -> gfx.Pipeline needs { gfx.Gpu } {
+    let desc = utility_desc(.Copy, b.copy_shader, gfx.copy_bindings(b.multisampled))
+    desc.constants = move constants
+    gfx.Gpu.create_pipeline(desc)
+}
+
+/// Makes what the browser would otherwise compile while a game runs.
+pub fn Blitter.prepare_pipelines(mut b: Blitter, mut d: Device, samples: u32, format: gfx.Format) needs { gfx.Gpu } {
+    let constants = Vec.with_capacity<gfx.Constant>(2)
+    constants.push(gfx.Constant { name: "dynamic_copy", value: 1.0 })
+    constants.push(gfx.Constant { name: "wide_copy", value: if b.wide { 1.0 } else { 0.0 } })
+    b.dynamic_copy = b.copy_pipeline(mut d, move constants)
+    let write = gfx.DepthState { compare: .Always, write: true }
+    let keep = gfx.DepthState { compare: .Always, write: false }
+    for mask in [0u32, gfx.WRITE_ALL - gfx.WRITE_A, gfx.WRITE_A, gfx.WRITE_ALL] {
+        let _ = b.fill_pipeline(mut d, samples, mask, write, true)
+        if mask != 0 {
+            let _ = b.fill_pipeline(mut d, samples, mask, keep, true)
+            let _ = b.fill_pipeline(mut d, samples, mask, keep, false)
+        }
+    }
+    let _ = b.presenter.present_pipeline(mut d, format)
+    let _ = b.presenter.weave_pipeline(mut d, format)
+}
+
+/// Forgets every copy and clears the EFB.
+pub fn Blitter.reset(mut b: Blitter, mut d: Device, mut s: Submission, target: EfbTarget) needs { gfx.Gpu } {
+    b.drop_retained(mut d)
+    clear_attachments(mut d, mut s, target.colour, target.depth)
+}
+
+pub fn clear_attachments(mut d: Device, mut s: Submission, colour: gfx.Texture, depth: gfx.Texture) needs { gfx.Gpu } {
+    d.begin_work(mut s)
+    s.list.pass(gfx.PassDesc { colour, depth, colour_start: .Clear, depth_start: .Clear, clear_depth: 0.0 })
+    s.list.end_pass()
+    d.push_work(mut s)
+}
+
+/// The weight at `shift` of a copy filter word.
+@inline
+priv fn filter_weight(word: u32, shift: u32) -> u32 { (word >> shift) & 63 }
+
+/// Draws an EFB copy into a texture of its own and keeps it. `horizontal` is the part of a wider
+/// EFB to take instead of the copy's own columns, first and one past the last.
+pub fn Blitter.copy_target(mut b: Blitter, mut d: Device, mut s: Submission, target: EfbTarget, copy: render.Copy, horizontal: Option<[u32; 2]>, pending_ram: bool) needs { gfx.Gpu } {
+    let .Some(range) = copy.range else { return }
+    let control = copy.control
+    let source_format = copy.state.bp(0x43) & 7
+    let frame = control & (1 << 14) != 0
+    let factor: u32 = if control & (1 << 9) != 0 { 2 } else { 1 }
+    let game_size = copy.retained_size()
+    let frame_scale: u32 = 256
+    if frame && control & (1 << 10) != 0 && copy.state.bp(0x4e) & 511 != 0 { frame_scale = copy.state.bp(0x4e) & 511 }
+
+    let layout: CopyLayout = .Frame
+    if copy.texture_view() is .Some(sampled) {
+        let .Some(format) = texture.Format.from_code(sampled.0) else { return }
+        let tile = format.tile()
+        let row = (game_size[0] + tile.width - 1) / tile.width * tile.bytes
+        layout = .Texture { format: sampled.0, tight: row == copy.stride }
+    }
+
+    // Large frame vertical scale factors still use the VI's maximum field height.
+    let limit = d.max_texture_size
+    let size = [std.num.min(game_size[0] * target.scale, limit), std.num.min(game_size[1] * target.scale, limit)]
+    let (wide_start, wide_width): (u32, u32) = (0, 0)
+    if horizontal is .Some(bounds) {
+        wide_start = bounds[0]
+        wide_width = bounds[1] - bounds[0]
+        size[0] = std.num.min((wide_width + factor - 1) / factor, limit)
+    }
+    let image = d.create(gfx.TextureDesc { width: size[0], height: size[1], roles: gfx.TARGET | gfx.SAMPLED | gfx.COPY_SOURCE })
+    let low = copy.state.bp(0x53)
+    let high = copy.state.bp(0x54)
+    let gamma: f32 = match (control >> 7) & 3 {
+        0 => 1.0
+        1 => 1.7
+        _ => 2.2
+    }
+    let above = filter_weight(low, 0) + filter_weight(low, 6)
+    let below = filter_weight(high, 6) + filter_weight(high, 12)
+    let format = if frame { 16 } else { ((control >> 4) & 7) | (control & 8) }
+    let params: [u32; 16] = [
+        copy.rect.x, copy.rect.y, copy.rect.width, copy.rect.height, target.scale, factor, frame_scale, control
+        above, filter_weight(low, 12) + filter_weight(low, 18) + filter_weight(high, 0), below, (1.0 / gamma).to_bits()
+        source_format, format, wide_start, wide_width
+    ]
+    let filters: u32 = if above != 0 || below != 0 { 1 } else { 0 }
+    let pipeline = b.pipeline_for_copy(mut d, [target.scale, factor, frame_scale, source_format, format, control & 0x8183, filters])
+    d.begin_work(mut s)
+    s.list.efb_copy(gfx.EfbCopy { dest: image.id, colour: target.colour, depth: target.depth, pipeline, params })
+    d.push_work(mut s)
+
+    let bytes = size[0].to_u64() * size[1].to_u64() * 4
+    b.forget_address(mut d, range.address)
+    while b.retained_bytes + bytes > MAX_RETAINED_BYTES {
+        let .Some(at) = b.retained.find_index({ kept => !kept.pending_ram }) else { break }
+        b.forget(mut d, at)
+    }
+    b.retained_bytes += bytes
+    b.retained.push(Retained {
+        pending_ram, range, stride: copy.stride, game_size, layout, image
+        wide_scale: if horizontal is .Some(_) { .Some(target.scale) } else { .None }
+    })
+}
+
+/// `values` are those of `COPY_CONSTANTS`, in its order.
+priv fn Blitter.pipeline_for_copy(mut b: Blitter, mut d: Device, values: [u32; 7]) -> gfx.Pipeline needs { gfx.Gpu } {
+    // Scale and step are below 8, the vertical scale and the formats below 512, 8 and 32.
+    let key = (values[0] | (values[1] << 3) | (values[2] << 6) | (values[3] << 15) | (values[4] << 18)).to_u64()
+        | (values[5].to_u64() << 32) | (values[6].to_u64() << 48)
+    let known = b.copies.lookup(key)
+    if b.copies.len() >= MAX_COPY_PIPELINES && (known is .None) {
+        for pipeline in b.copies.values_view() { gfx.Gpu.release_pipeline(pipeline) }
+        b.copies.clear()
+    }
+    if !b.dynamic_copy.is_none() { return b.dynamic_copy }
+    if known is .Some(pipeline) { return pipeline }
+    let constants = Vec.with_capacity<gfx.Constant>(8)
+    for i in 0..7u64 { constants.push(gfx.Constant { name: COPY_CONSTANTS[i].clone(), value: values[i].to_f64() }) }
+    if b.wide { constants.push(gfx.Constant { name: "wide_copy", value: 1.0 }) }
+    let made = b.copy_pipeline(mut d, move constants)
+    b.copies.insert(key, made)
+    made
+}
+
+priv fn Blitter.forget(mut b: Blitter, mut d: Device, at: u64) {
+    if b.retained.try_remove(at) is .Some(gone) {
+        b.retained_bytes -= gone.bytes()
+        d.drop(gone.image.id)
+    }
+}
+
+/// The machine has the copy's pixels, so it need not stay for them.
+pub fn Blitter.release_copy(mut b: Blitter, range: render.Range) {
+    for at in 0..b.retained.len() {
+        if b.retained[at].range == range {
+            b.retained[at].pending_ram = false
+            return
+        }
+    }
+}
+
+pub fn Blitter.forget_address(mut b: Blitter, mut d: Device, address: u32) {
+    let at: u64 = 0
+    while at < b.retained.len() {
+        if b.retained[at].range.address == address && !b.retained[at].pending_ram { b.forget(mut d, at) } else { at += 1 }
+    }
+}
+
+/// Whether `copy` can stand for `image`: the same bytes in the same layout. With `crop_scale` a
+/// copy still waited for, made at that scale, may also be larger.
+priv fn Retained.stands_for(copy: Retained, image: render.Image, range: render.Range, crop_scale: Option<u32>) -> bool {
+    if copy.range != range { return false }
+    let .Texture { format, tight } = copy.layout else { return false }
+    if format != image.format || !tight { return false }
+    if copy.game_size[0] == image.size[0] && copy.game_size[1] == image.size[1] { return true }
+    let .Some(scale) = crop_scale else { return false }
+    let .Some(kind) = texture.Format.from_code(image.format) else { return false }
+    copy.pending_ram && kind.can_crop_copy(copy.game_size, image.size)
+        && copy.image.desc.width == copy.game_size[0] * scale && copy.image.desc.height == copy.game_size[1] * scale
+}
+
+/// The newest copy that can stand for `image`.
+priv fn Blitter.texture_copy(b: Blitter, image: render.Image, crop_scale: Option<u32>) -> Option<u64> {
+    let .Some(range) = image.source else { return .None }
+    if image.levels.len() != 1 { return .None }
+    for back in 1..=b.retained.len() {
+        let at = b.retained.len() - back
+        if b.retained[at].stands_for(image, range, crop_scale) { return .Some(at) }
+    }
+    .None
+}
+
+/// The texture of the copy with all of `image`, not held for the caller.
+pub fn Blitter.retained_texture(b: Blitter, image: render.Image) -> Option<gfx.Texture> {
+    if b.texture_copy(image, .None) is .Some(at) { .Some(b.retained[at].image.id) } else { .None }
+}
+
+pub fn Blitter.samples_copy(b: Blitter, image: render.Image, scale: u32) -> bool { b.texture_copy(image, .Some(scale)) is .Some(_) }
+
+@inline
+priv fn level_side(side: u32, level: u32) -> u32 { std.num.max(side >> level, 1) }
+
+/// The texture to sample for an image that came from EFB copies, held once for the caller. None
+/// when no copy stands for it.
+pub fn Blitter.sample_texture(mut b: Blitter, mut d: Device, mut s: Submission, image: render.Image, scale: u32) -> Option<gfx.Texture> needs { gfx.Gpu } {
+    let roles = gfx.COPY_DEST | gfx.SAMPLED | gfx.TARGET
+    if image.retained_mips is .Some(mips) {
+        let target = d.create(gfx.TextureDesc { width: image.size[0], height: image.size[1], levels: mips.len().to_u32(), roles })
+        for index in 0..mips.len() {
+            // Worker mip levels stay resident until the draw.
+            let found: Option<u64> = .None
+            for at in 0..b.retained.len() {
+                if (found is .None) && b.retained[at].range == mips[index] && b.retained[at].pending_ram { found = .Some(at) }
+            }
+            assert found is .Some(_)
+            let copy = b.retained[found ?? 0]
+            let source = copy.image
+            let level = index.to_u32()
+            let size = [level_side(image.size[0], level), level_side(image.size[1], level)]
+            let copy_scale = source.desc.width / size[0]
+            assert copy.game_size[0] == size[0] && copy.game_size[1] == size[1]
+            assert source.desc.width == size[0] * copy_scale && source.desc.height == size[1] * copy_scale
+            b.copy_guest_level(mut d, mut s, source, target, level, copy_scale)
+        }
+        return .Some(target.id)
+    }
+    let .Some(at) = b.texture_copy(image, .Some(scale)) else { return .None }
+    let source = b.retained[at].image
+    let whole = b.retained[at].game_size
+    if whole[0] == image.size[0] && whole[1] == image.size[1] {
+        d.hold(source.id)
+        return .Some(source.id)
+    }
+    let target = d.create(gfx.TextureDesc { width: image.size[0], height: image.size[1], roles })
+    b.copy_guest_level(mut d, mut s, source, target, 0, scale)
+    .Some(target.id)
+}
+
+/// Copies one level at the guest's resolution from a copy at `scale`.
+priv fn Blitter.copy_guest_level(mut b: Blitter, mut d: Device, mut s: Submission, source: Image, target: Image, level: u32, scale: u32) needs { gfx.Gpu } {
+    d.begin_work(mut s)
+    if scale == 1 {
+        s.list.copy_texture(gfx.TextureCopy {
+            source: source.id, source_mip: 0, dest: target.id, dest_mip: level
+            width: level_side(target.desc.width, level), height: level_side(target.desc.height, level)
+        })
+    } else {
+        // Reproduce the centre samples used by a guest-resolution readback.
+        if b.crop.pipeline.is_none() { b.crop = blit_pass(mut d, .Crop, image_and_params()) }
+        s.list.blit(target.id, level, b.crop.pipeline, .None, [gfx.Entry.texture(0, source.id, 0, 0), gfx.Entry.params(1)], [scale, 0, 0, 0])
+    }
+    d.push_work(mut s)
+}
+
+/// A copy whose pixels the machine still wants.
+@derive(Copy)
+pub struct PendingCopy { pub range: render.Range, pub image: Image, pub game_size: [u32; 2] }
+
+/// Those copies in the order they were made, including frame copies.
+pub fn Blitter.pending_copies(b: Blitter) -> Vec<PendingCopy> {
+    let all: Vec<PendingCopy> = Vec.new()
+    for copy in b.retained {
+        if copy.pending_ram { all.push(PendingCopy { range: copy.range, image: copy.image, game_size: copy.game_size }) }
+    }
+    all
+}
+
+/// The newest copy of exactly this range.
+pub fn Blitter.retained_copy(b: Blitter, range: render.Range, include_frames: bool) -> Option<PendingCopy> {
+    for back in 1..=b.retained.len() {
+        let at = b.retained.len() - back
+        if b.retained[at].range == range && (include_frames || b.retained[at].layout != .Frame) {
+            return .Some(PendingCopy { range, image: b.retained[at].image, game_size: b.retained[at].game_size })
+        }
+    }
+    .None
+}
+
+/// The rows of a retained copy that make a field.
+@derive(Copy)
+struct FieldRows { at: u64, first: u32, step: u32 }
+
+priv fn Blitter.retained_field(b: Blitter, present: render.Present, expected: Option<render.Range>) -> Option<FieldRows> {
+    let .Some(range) = present.range else { return .None }
+    let width = present.frame.width.to_u32()
+    for back in 1..=b.retained.len() {
+        let at = b.retained.len() - back
+        let copy = b.retained[at]
+        if copy.layout != .Frame { continue }
+        let wanted = match expected {
+            .Some(key) => copy.range == key
+            .None => copy.range.generation == range.generation
+        }
+        if !wanted || copy.game_size[0] != width || copy.stride == 0 || range.address < copy.range.address { continue }
+        let offset = range.address - copy.range.address
+        if offset % copy.stride != 0 || present.stride % copy.stride != 0 { continue }
+        let first = offset / copy.stride
+        let step = present.stride / copy.stride
+        let last = first.to_u64() + present.frame.height.saturating_sub(1) * step.to_u64()
+        if step != 0 && last < copy.game_size[1].to_u64() { return .Some(FieldRows { at, first, step }) }
+    }
+    .None
+}
+
+/// Whether a copy has every byte of the field.
+pub fn Blitter.complete_field(b: Blitter, present: render.Present, expected: Option<render.Range>) -> bool {
+    let .Some(rows) = b.retained_field(present, expected) else { return false }
+    let .Some(field) = present.range else { return false }
+    let copy = b.retained[rows.at]
+    let width = present.frame.width * 2
+    let span = present.frame.height.saturating_sub(1) * present.stride.to_u64() + width
+    copy.stride.to_u64() >= width && span <= field.bytes
+        && (field.address - copy.range.address).to_u64() + span <= copy.range.bytes
+}
+
+pub fn Blitter.retained_bytes(b: Blitter) -> u64 { b.retained_bytes }
+
+const FIELD_ROLES: u32 = gfx.TARGET | gfx.SAMPLED | gfx.COPY_SOURCE
+
+/// The field's picture from one retained copy, held once for the caller, and that copy's range.
+pub fn Blitter.field(b: Blitter, mut d: Device, mut s: Submission, present: render.Present, expected: Option<render.Range>) -> Option<(Image, render.Range)> needs { gfx.Gpu } {
+    let .Some(rows) = b.retained_field(present, expected) else { return .None }
+    let source = b.retained[rows.at].image
+    let game_size = b.retained[rows.at].game_size
+    let range = b.retained[rows.at].range
+    let wide_scale = b.retained[rows.at].wide_scale
+    let height = present.frame.height.to_u32()
+    let scale = wide_scale ?? source.desc.width / game_size[0]
+    if rows.first == 0 && rows.step == 1 && height == game_size[1] {
+        d.hold(source.id)
+        return .Some((source, range))
+    }
+    if (rows.first + (height - 1) * rows.step + 1) * scale > source.desc.height { return .None }
+    let width = if wide_scale is .Some(_) { source.desc.width } else { present.frame.width.to_u32() * scale }
+    let image = d.create(gfx.TextureDesc { width, height: height * scale, roles: FIELD_ROLES })
+    d.begin_work(mut s)
+    s.list.blit(image.id, 0, b.field_pass.pipeline, .None, [gfx.Entry.texture(0, source.id, 0, 0), gfx.Entry.params(1)], [rows.first, rows.step, scale, 0])
+    d.push_work(mut s)
+    .Some((image, range))
+}
+
+/// Draws the lines of `upper` and, below them, those of `lower` into `target`.
+priv fn Blitter.join(mut b: Blitter, mut d: Device, mut s: Submission, target: Image, scale: u32, upper: Rows, lower: Rows) needs { gfx.Gpu } {
+    if b.join_pass.pipeline.is_none() {
+        let bindings = image_and_params()
+        bindings.push(gfx.Binding.image(2))
+        b.join_pass = blit_pass(mut d, .Join, move bindings)
+    }
+    d.begin_work(mut s)
+    s.list.blit(target.id, 0, b.join_pass.pipeline, .None
+        [gfx.Entry.texture(0, upper.image.id, 0, 0), gfx.Entry.params(1), gfx.Entry.texture(2, lower.image.id, 0, 0)]
+        [upper.first, upper.step, scale, upper.lines, lower.first, lower.step, 0, 0])
+    d.push_work(mut s)
+}
+
+/// The rows of the copies a field's lines come from, and their scale. Empty when one is gone.
+priv fn Blitter.band_rows(b: Blitter, present: render.Present) -> (Vec<Rows>, u32) {
+    let width = present.frame.width.to_u32()
+    let scale: u32 = 0
+    let parts = Vec.with_capacity<Rows>(present.bands.len())
+    for band in present.bands {
+        let found: Option<u64> = .None
+        for back in 1..=b.retained.len() {
+            let at = b.retained.len() - back
+            if (found is .None) && b.retained[at].range == band.copy && b.retained[at].layout == .Frame
+                && b.retained[at].game_size[0] == width && (b.retained[at].wide_scale is .None) { found = .Some(at) }
+        }
+        let .Some(at) = found else { return (Vec.new(), 0) }
+        let image = b.retained[at].image
+        if scale == 0 { scale = image.desc.width / width }
+        let last = band.first + (band.lines - 1) * band.step
+        if image.desc.width != width * scale || last >= b.retained[at].game_size[1] || (last + 1) * scale > image.desc.height {
+            return (Vec.new(), 0)
+        }
+        parts.push(Rows { image, first: band.first, step: band.step, lines: band.lines })
+    }
+    (parts, scale)
+}
+
+/// The field put together from the copies its lines come from, at their scale, held once for the
+/// caller. None when one is gone.
+pub fn Blitter.joined_field(mut b: Blitter, mut d: Device, mut s: Submission, present: render.Present) -> Option<Image> needs { gfx.Gpu } {
+    let (parts, scale) = b.band_rows(present)
+    if parts.is_empty() { return .None }
+    let joined = parts[0]
+    let next: u64 = 1
+    // The first image is a copy's; the later ones are only parts of the result.
+    let own = false
+    while true {
+        // A lone copy is drawn as if it were its own lower part, which has no line.
+        let lower = joined
+        let lines = joined.lines
+        if next < parts.len() {
+            lower = parts[next]
+            lines += lower.lines
+        }
+        let image = d.create(gfx.TextureDesc { width: present.frame.width.to_u32() * scale, height: lines * scale, roles: FIELD_ROLES })
+        b.join(mut d, mut s, image, scale, joined, lower)
+        if own { d.drop(joined.image.id) }
+        joined = Rows { image, first: 0, step: 1, lines }
+        own = true
+        next += 1
+        if next >= parts.len() { return .Some(joined.image) }
+    }
+    .None
+}
+
+/// The pixels of a field that no copy has, as a texture held once for the caller. The frame gets
+/// its RGB bytes when the field came as YUYV.
+pub fn field_from_ram(mut d: Device, mut present: render.Present) -> Image needs { gfx.Gpu } {
+    if present.yuyv is .Some(yuyv) {
+        let rgb = render.decode_yuyv(yuyv, present.frame.width, present.frame.height, present.stride.to_u64())
+        // A deferred VI field contains its full YUYV span.
+        assert rgb is .Some(_)
+        present.frame.rgb = rgb ?? Vec.new()
+    }
+    let size = [present.frame.width.to_u32(), present.frame.height.to_u32()]
+    let image = d.create(gfx.TextureDesc { width: size[0], height: size[1], roles: gfx.COPY_DEST | gfx.SAMPLED | gfx.COPY_SOURCE })
+    let count = present.frame.width * present.frame.height
+    let texels = Vec.zeroed_u8(count * 4)
+    if present.frame.rgb.is_empty() {
+        // A field only its retained copy has, which is gone: black.
+        let blank = texels.view_of_mut()
+        for i in 0..count { std.bytes.store_u32_le_slice(mut blank, i * 4, 0xff00_0000) }
+    } else {
+        expand_rgb(present.frame.rgb, mut texels)
+    }
+    d.write_level(image.id, 0, size, texels)
+    image
+}
+
+/// Writes packed RGB pixels as opaque RGBA.
+fn expand_rgb(rgb: [u8], mut texels: Vec<u8>) requires rgb.len() / 3 * 4 == texels.len() {
+    let from: u64 = 0
+    let out = texels.view_of_mut()
+    for i in 0..rgb.len() / 3 {
+        std.bytes.store_u32_le_slice(mut out, i * 4, rgb[from].to_u32() | (rgb[from + 1].to_u32() << 8) | (rgb[from + 2].to_u32() << 16) | 0xff00_0000)
+        from += 3
+    }
+}
+
+/// A clear or direct EFB write, drawn into the EFB's render pass in its place among the batch's
+/// draws, so it needs no render pass of its own.
+@derive(Copy)
+pub struct Fill {
+    pipeline: gfx.Pipeline
+    /// The pipeline for a render pass without the depth buffer, when the fill neither tests nor
+    /// writes depth.
+    depthless: Option<gfx.Pipeline>
+    depth: gfx.DepthState
+    writes_colour: bool
+    params: [u32; 8]
+    rect: gfx.Rect
+}
+
+/// The fill that clears `clear.rect` (in guest pixels).
+pub fn Blitter.clear(mut b: Blitter, mut d: Device, samples: u32, scale: u32, clear: render.Clear, compare: gfx.CompareFunction) -> Option<Fill> needs { gfx.Gpu } {
+    let r = clear.rect
+    let width = std.num.min(r.width, render.WIDTH.saturating_sub(r.x))
+    let height = std.num.min(r.height, render.HEIGHT.saturating_sub(r.y))
+    if width == 0 || height == 0 { return .None }
+    b.fill(mut d, samples, clear, compare, gfx.Rect { x: r.x * scale, y: r.y * scale, width: width * scale, height: height * scale })
+}
+
+/// The fill that clears `rect` in EFB pixels: one full-target triangle cut to that rectangle,
+/// writing the clear's colour and depth through the masks it enables. None when it would write
+/// nothing.
+pub fn Blitter.fill(mut b: Blitter, mut d: Device, samples: u32, clear: render.Clear, compare: gfx.CompareFunction, rect: gfx.Rect) -> Option<Fill> needs { gfx.Gpu } {
+    if rect.width == 0 || rect.height == 0 { return .None }
+    let mask: u32 = 0
+    let depth = clear.depth
+    let c = clear.colour
+    if clear.format == 3 {
+        if clear.colour_mask && (depth is .None) { depth = .Some((c[0].to_u32() << 16) | (c[1].to_u32() << 8) | c[2].to_u32()) }
+    } else {
+        if clear.colour_mask { mask |= gfx.WRITE_ALL - gfx.WRITE_A }
+        if clear.alpha_mask { mask |= gfx.WRITE_A }
+    }
+    let writes_depth = depth is .Some(_)
+    if mask == 0 && !writes_depth { return .None }
+    let state = gfx.DepthState { compare, write: writes_depth }
+    let depthless: Option<gfx.Pipeline> = .None
+    if !writes_depth && compare == .Always { depthless = .Some(b.fill_pipeline(mut d, samples, mask, state, false)) }
+    let pipeline = b.fill_pipeline(mut d, samples, mask, state, true)
+    let params: [u32; 8] = [0; 8]
+    for i in 0..4u64 { params[i] = (c[i].to_f32() / 255.0).to_bits() }
+    params[4] = ((depth ?? 0).to_f32() / 16777215.0).to_bits()
+    .Some(Fill { pipeline, depthless, depth: state, writes_colour: mask != 0, params, rect })
+}
+
+/// A direct write to the EFB and the pixel engine registers it goes through.
+@derive(Copy)
+pub struct EfbWrite { pub pe: [u16; 5], pub address: u32, pub value: u32 }
+
+/// The fill for a direct EFB write (a poke) of one pixel.
+pub fn Blitter.poke(mut b: Blitter, mut d: Device, samples: u32, scale: u32, format: u32, write: EfbWrite) -> Option<Fill> needs { gfx.Gpu } {
+    let pe = write.pe
+    let value = write.value
+    let to_depth = write.address & (1 << 22) != 0
+    let alpha = if pe[2] & 0x100 != 0 { (pe[2] & 0xff).to_u8() } else { (value >> 24).to_u8() }
+    let rgba: [u8; 4] = [((value >> 16) & 255).to_u8(), ((value >> 8) & 255).to_u8(), (value & 255).to_u8(), alpha]
+    let depth: Option<u32> = .None
+    if to_depth && pe[0] & 0x11 == 0x11 { depth = .Some(value & (if format == 2 { 0xffff00 } else { 0xffffff })) }
+    let clear = render.Clear {
+        rect: render.Rect { x: (write.address >> 2) & 1023, y: (write.address >> 12) & 1023, width: 1, height: 1 }
+        colour: quantize(rgba, format), colour_mask: !to_depth && pe[1] & 8 != 0, alpha_mask: !to_depth && pe[1] & 16 != 0
+        depth, format
+    }
+    b.clear(mut d, samples, scale, clear, if to_depth { depth_compare(pe[0].to_u32()) } else { .Always })
+}
+
+/// Whether the fill leaves alone what an EFB copy reads: the depth when `depth` is set and the
+/// colour otherwise, within `area` in EFB pixels.
+pub fn Fill.spares(f: Fill, depth: bool, area: gfx.Rect) -> bool {
+    let writes = if depth { f.depth.write } else { f.writes_colour }
+    let r = f.rect
+    !writes || r.x >= area.x + area.width || area.x >= r.x + r.width || r.y >= area.y + area.height || area.y >= r.y + r.height
+}
+
+/// Whether the fill tests or writes depth, so its render pass needs the depth buffer.
+pub fn Fill.uses_depth(f: Fill) -> bool { f.depthless is .None }
+
+/// Draws the fill in a render pass with the depth buffer or, when `depth_buffer` is false (only
+/// for a fill that does not use depth), without it. It leaves its own pipeline, bindings and
+/// scissor set.
+pub fn Fill.draw(f: Fill, mut list: gfx.List, depth_buffer: bool) {
+    let pipeline = if depth_buffer { f.pipeline } else { f.depthless ?? f.pipeline }
+    list.fill(gfx.Fill { rect: f.rect, pipeline, depth: f.depth, params: f.params })
+}
+
+/// A colour as the EFB's pixel format keeps it.
+pub fn quantize(c: [u8; 4], format: u32) -> [u8; 4] {
+    match format {
+        1 => [six(c[0]), six(c[1]), six(c[2]), six(c[3])]
+        2 => [five(c[0]), six(c[1]), five(c[2]), 255]
+        _ => [c[0], c[1], c[2], 255]
+    }
+}
+
+priv fn five(v: u8) -> u8 { (v & 248) | (v >> 5) }
+priv fn six(v: u8) -> u8 { (v & 252) | (v >> 6) }

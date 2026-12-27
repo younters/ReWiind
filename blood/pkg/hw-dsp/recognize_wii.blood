@@ -1,0 +1,317 @@
+/// Recognizes the Wii's AX programs, and finds out how the version at hand lays out its lists
+/// and voices. The errors say what differed.
+namespace hw_dsp
+
+const PLANE: u16 = 384
+const SEND: u16 = 0x8000
+const EXTRA_SEND: u16 = 0x8800
+const RETURN: u16 = 0xa000
+const REMOTE: [u16; 4] = [0xc000, 0xc100, 0xc200, 0xc300]
+const WII_COMPLETION: u32 = 0xdcd1_0002
+const WII_SYNC: u32 = 0xdcd1_0004
+
+@inline
+priv fn require(holds: bool, reason: str) fails { Refused } {
+    if !holds { fail refuse(reason) }
+}
+
+priv fn recognize_wii_ax(bytes: [u8], destination: u32, start: u32) -> Abi fails { Refused } {
+    let reason = "list number or output operands"
+    for numbering in [Numbering.New, .NewFixedVolume, .Old] {
+        let probe = greeted_wii_probe(bytes, destination, start)?
+        let found: Option<Abi> = .None
+        try { found = .Some(discover(move probe, numbering)?) } catch {
+            Refused { reason: mismatch } => {
+                if numbering == .New { reason = mismatch }
+            }
+        }
+        let .Some(abi) = found else { continue }
+        for layout in 0..4u64 {
+            let candidate = layout_of(abi, layout)
+            if !candidate.valid() { continue }
+            let confirmed = try {
+                confirm(greeted_wii_probe(bytes, destination, start)?, candidate)?
+                true
+            } catch {
+                Refused { reason: mismatch } => {
+                    reason = mismatch
+                    false
+                }
+            }
+            if confirmed { return candidate }
+        }
+    }
+    fail refuse(reason)
+}
+
+/// The four possible voice layouts, the likeliest first.
+priv fn layout_of(abi: Abi, layout: u64) -> Abi {
+    Abi { updates: if layout < 2 { abi.updates } else { !abi.updates }, biquad: layout % 2 == 0, ..abi }
+}
+
+priv fn greeted_wii_probe(bytes: [u8], destination: u32, start: u32) -> Probe fails { Refused } {
+    let .Some(probe) = Probe.new(bytes, destination, start) else { fail refuse("instruction range") }
+    probe.bus.main_samples = true
+    probe.bus.ram = std.Vec.filled(0x10000, 0u8)
+    require(probe.output(0xdcd1_0000), "startup mail or interrupt")?
+    require(probe.bus.trace == [Operation.Mail(0xdcd1_0000), .Irq], "startup operations")?
+    probe
+}
+
+/// A list under construction, with the transfers it should cause.
+priv struct ProbeList {
+    numbering: Numbering
+    words: Vec<u16>
+    operations: Vec<Operation>
+    size: u16
+}
+
+fn ProbeList.new(numbering: Numbering) -> ProbeList { ProbeList { numbering, words: [], operations: [], size: 0 } }
+
+/// `opcode` is the number that new versions give the command.
+fn ProbeList.command(mut list: ProbeList, opcode: u16, args: [u16]) {
+    list.words.push(list.numbering.opcode(opcode))
+    for word in args { list.words.push(word) }
+}
+
+fn ProbeList.expect(mut list: ProbeList, write: bool, address: u16, bytes: u16) {
+    list.operations.push(dma(write, address.to_u32(), bytes))
+}
+
+fn ProbeList.voice(mut list: ProbeList, bytes: u16, updates: bool) {
+    let args: [u16; 2] = [0, VOICE.to_u16()]
+    if list.numbering == .Old {
+        // Old versions name the first voice in a command of its own.
+        list.words.push(4)
+        list.words.push(args[0])
+        list.words.push(args[1])
+        list.command(4, [])
+    } else {
+        list.command(4, args)
+    }
+    list.expect(false, VOICE.to_u16(), bytes)
+    if updates { list.expect(false, UPDATES.to_u16(), 128) }
+    list.expect(true, VOICE.to_u16(), bytes)
+}
+
+fn ProbeList.output(mut list: ProbeList, dolby: bool) {
+    let args: [u16; 5] = [0x8000, 0, SURROUND.to_u16(), 0, STEREO.to_u16()]
+    list.command(if dolby { 12 } else { 11 }, args[if list.numbering == .New { 0u64 } else { 1 }..])
+    list.expect(true, SURROUND.to_u16(), PLANE)
+    if dolby { list.expect(true, SURROUND.to_u16() + PLANE, PLANE) }
+    list.expect(true, STEREO.to_u16(), PLANE)
+}
+
+/// Ends the list and has the program run it. Returns whether a sync mail came first.
+fn ProbeList.submit(mut list: ProbeList, mut probe: Probe) -> bool fails { Refused } {
+    list.command(14, [])
+    list.size = round_up(list.words.len() * 2, 32).to_u16()
+    while list.words.len() < list.size.to_u64() / 2 { list.words.push(0) }
+    probe.set_words(LIST, list.words)
+    probe.bus.trace.clear()
+    require(probe.input(0xbabe_0000 | list.size.to_u32()), "list length mail")?
+    require(probe.input(LIST), "list address mail")?
+    require(probe.until(128_000, .Irq), "list reply timeout")?
+    let first = probe.bus.out
+    probe.bus.out = .None
+    probe.bus.irq = false
+    if first == .Some(WII_SYNC) {
+        require(probe.output(WII_COMPLETION), "completion mail after sync")?
+        return true
+    }
+    require(first == .Some(WII_COMPLETION), "list reply mail or interrupt")?
+    false
+}
+
+fn ProbeList.check_trace(list: ProbeList, probe: Probe, sync: bool) fails { Refused } {
+    let expected: Vec<Operation> = [dma(false, LIST, list.size)]
+    for operation in list.operations { expected.push(operation) }
+    if sync {
+        expected.push(.Mail(WII_SYNC))
+        expected.push(.Irq)
+    }
+    expected.push(.Mail(WII_COMPLETION))
+    expected.push(.Irq)
+    require(probe.bus.trace == expected, "list command, transfer or output address")?
+}
+
+/// Finds the command numbers, the count of output operands and the transfer sizes with a voice
+/// that is stopped.
+priv fn discover(move probe: Probe, numbering: Numbering) -> Abi fails { Refused } {
+    let list = ProbeList.new(numbering)
+    list.command(0, [0, SEED.to_u16()])
+    list.voice(0, false)
+    list.output(false)
+    probe.set_words(VOICE, [0, 0, 0, VOICE.to_u16()])
+    let sync = list.submit(mut probe)?
+    let (seed_bytes, voice_bytes) = (0u16, 0u16)
+    let found = false
+    if probe.bus.trace.len() >= 3 && probe.bus.trace[1] is .Dma { write: false, address: SEED, bytes: seeds }
+        && probe.bus.trace[2] is .Dma { write: false, address: VOICE, bytes: voice } {
+        seed_bytes = seeds
+        voice_bytes = voice
+        found = true
+    }
+    require(found, "seed or voice transfer")?
+    let abi = Abi { numbering, voice_bytes, updates: numbering == .Old, biquad: true, seed_bytes, sync }
+    let valid = false
+    for layout in 0..4u64 { valid = valid || layout_of(abi, layout).valid() }
+    require(valid, "unsupported voice or seed transfer length")?
+    list.operations[0] = dma(false, VOICE, voice_bytes)
+    list.operations[1] = dma(true, VOICE, voice_bytes)
+    insert_at(mut list.operations, 0, dma(false, SEED, seed_bytes))
+    list.check_trace(probe, sync)?
+    abi
+}
+
+/// The voice of each request. The second also plays on a Remote speaker, the third ends, and the
+/// last loops and gets a slice update.
+priv fn wii_fixture(abi: Abi, request: u64) -> Vec<u16> {
+    let voice = std.Vec.filled(abi.stored_words(), 0u16)
+    let source = SOURCE.to_u16()
+    let last: u16 = if request == 3 { 1 } else { 0 }
+    voice[3] = VOICE.to_u16()
+    voice[4] = 2
+    voice[7] = 1
+    voice[8] = if request != 0 { 1 } else { 0 }
+    voice[10] = 0x8000
+    let fields: [(u64, u16); 11] = [
+        (58, 0x7fff), (59, last), (60, last), (61, 0x000a), (63, source), (65, source + (if request < 2 { 511u16 } else { 39 })),
+        (67, source), (84, 0x0800), (112, if request == 1 { 1 } else { 0 }), (113, 1), (114, 0x8000),
+    ]
+    for (index, value) in fields { voice[abi.voice_index(index)] = value }
+    if abi.updates && request == 3 {
+        voice[53] = 1
+        voice[57] = UPDATES.to_u16()
+    }
+    voice
+}
+
+/// Runs four requests that together show the operands of every command, both outputs, the mixing,
+/// a voice's end and loop, and the Remote speakers.
+priv fn confirm(move probe: Probe, abi: Abi) fails { Refused } {
+    let samples = std.Vec.filled(512, 4096u16)
+    probe.set_words(SOURCE * 2, samples)
+    probe.set_words(UPDATES, [10, 0x8000])
+    let seeds: [u16; 60] = [0; 60]
+    for i in 0..12u64 { seeds[i * 3 + 1] = (i.to_u16() + 1) * 10 }
+    probe.set_words(SEED, seeds)
+    let returns = std.Vec.filled(WII_FRAME * 8, 0u16)
+    for i in 0..WII_FRAME * 4 { returns[i * 2 + 1] = (i / WII_FRAME + 1).to_u16() * 100 }
+    probe.set_words(RETURN.to_u32(), returns)
+    for request in 0..4u64 {
+        let voice = wii_fixture(abi, request)
+        probe.set_words(VOICE, voice)
+        let list = ProbeList.new(abi.numbering)
+        list.command(0, [0, SEED.to_u16()])
+        list.expect(false, SEED.to_u16(), abi.seed_bytes)
+        if request == 0 {
+            for opcode in 1..4u16 {
+                list.command(opcode, [0, RETURN])
+                list.expect(false, RETURN, if opcode == 3 { 2 * PLANE } else { PLANE })
+            }
+        }
+        list.voice(abi.voice_bytes, abi.updates && request == 3)
+        if request == 0 { list.add_buses() }
+        let remotes: [u16; 8] = [0, REMOTE[0], 0, REMOTE[1], 0, REMOTE[2], 0, REMOTE[3]]
+        list.command(13, remotes)
+        for address in REMOTE { list.expect(true, address, 36) }
+        list.output(request == 0)
+        require(list.submit(mut probe)? == abi.sync, "output sync mail")?
+        list.check_trace(probe, abi.sync)?
+        check_wii_voice(probe, abi, voice, request)?
+        check_wii_output(probe, request)?
+        if request == 0 {
+            let silent: [u16; 60] = [0; 60]
+            probe.set_words(SEED, silent)
+        }
+        probe.bus.trace.clear()
+        if request == 1 {
+            require(probe.input(0xcdd1_0000), "resume request")?
+            require(probe.output(0xdcd1_0001), "resume reply")?
+            require(probe.bus.trace == [Operation.Mail(0xdcd1_0001), .Irq], "resume operations")?
+        } else {
+            require(probe.input(0xcdd1_0003), "continue request")?
+            require(probe.bus.trace.is_empty(), "continue operations")?
+        }
+    }
+}
+
+/// The commands of the auxiliary buses and the compressor.
+fn ProbeList.add_buses(mut list: ProbeList) {
+    for opcode in 5..8u16 {
+        list.command(opcode, [0x8000, 0, SEND, 0, RETURN])
+        list.expect(true, SEND, 3 * PLANE)
+        list.expect(false, RETURN, 3 * PLANE)
+    }
+    for opcode in 8..10u16 {
+        let extra = EXTRA_SEND + (opcode - 8) * PLANE
+        let args: [u16; 13] = [
+            0x8000, 0, SEND, 0, extra, 0, RETURN, 0, RETURN + PLANE, 0, RETURN + 2 * PLANE, 0, RETURN + 3 * PLANE,
+        ]
+        list.command(opcode, args)
+        list.expect(true, SEND, 3 * PLANE)
+        list.expect(true, extra, PLANE)
+        for i in 0..4u16 { list.expect(false, RETURN + i * PLANE, PLANE) }
+    }
+    list.command(10, [32767, 3, 0, RETURN])
+}
+
+priv fn check_wii_voice(probe: Probe, abi: Abi, voice: [u16], request: u64) fails { Refused } {
+    let cursor = SOURCE.to_u16() + match request {
+        0 | 2 => 0u16
+        1 => 96
+        _ => 16
+    }
+    let result = probe.words(VOICE, voice.len())
+    for index in 0..68u64 {
+        if (index > 40 && index < 53) || (!abi.updates && index >= 53 && index < 58) { continue }
+        let at = abi.voice_index(index)
+        let expected = if index == 8 && request == 2 {
+            0u16
+        } else if index == 58 && request == 3 {
+            voice[at] + 96
+        } else if index == 67 {
+            cursor
+        } else {
+            voice[at]
+        }
+        require(result[at] == expected, "voice running state, volume, envelope or cursor")?
+    }
+}
+
+priv fn check_wii_output(probe: Probe, request: u64) fails { Refused } {
+    let stereo = probe.words(STEREO, 2 * WII_FRAME)
+    for i in 0..WII_FRAME {
+        let expected: i64 = if request == 0 {
+            610
+        } else if request == 2 && i >= 40 {
+            0
+        } else if request == 3 {
+            (4096 * (0x7fff + i.to_i64())) >> 15
+        } else {
+            4095
+        }
+        let right: u16 = if request == 0 { 1020 } else { 0 }
+        require(stereo[i * 2] == right && is_near(stereo[i * 2 + 1], expected), "stereo sample layout or source scaling")?
+    }
+    require(holds_samples(probe, SURROUND, if request == 0 { 1530 } else { 0 }), "surround sample layout")?
+    if request == 0 {
+        // Programs reuse DSP memory between sends, so of the Dolby planes only the last one is known.
+        require(holds_samples(probe, SURROUND + PLANE.to_u32(), 900), "Dolby output channel layout")?
+    }
+    for channel in 0..4u64 {
+        for sample in probe.words(REMOTE[channel].to_u32(), 18) {
+            require(is_near(sample, if request == 1 && channel == 0 { 4095 } else { 0 }), "Remote channel layout or output")?
+        }
+    }
+}
+
+/// Whether a plane has this value in every sample.
+priv fn holds_samples(probe: Probe, address: u32, value: u16) -> bool {
+    let words = probe.words(address, WII_FRAME * 2)
+    for i in 0..WII_FRAME {
+        if words[i * 2] != 0 || words[i * 2 + 1] != value { return false }
+    }
+    true
+}

@@ -1,0 +1,257 @@
+/// Timed events: the reset, the boot program's mail protocol, uploads and queued replies.
+namespace hw_dsp
+
+/// The timed events of the DSP interface, in the order of `Dsp.deadlines`.
+pub const EVENTS: u64 = 7
+
+fn Unit.deadlines(u: Unit) -> [u64; 7] {
+    let reply = if u.control & HALT == 0 && !u.replies.is_empty() { u.replies[0].first } else { u64.MAX }
+    [
+        u.reset_until ?? u64.MAX,
+        u.load_until ?? u64.MAX,
+        u.greeting_at ?? u64.MAX,
+        u.take_mail_at ?? u64.MAX,
+        u.aux_until ?? u64.MAX,
+        u.audio.boundary ?? u64.MAX,
+        reply,
+    ]
+}
+
+/// The main memory that an event reads, for a machine that has to wait for the renderer first.
+fn Unit.event_input<M>(u: Unit, event: u64, cx: Context<M>) -> Option<(u32, u64)> {
+    if event == 3 && u.program == .Loader && u.loader.command == .Some(0x80f3_d001) { return .Some((u.loader.address, u.loader.length.to_u64())) }
+    if event == 4 && !u.aux_queue.is_empty() && u.aux_queue[0].count & TO_MAIN == 0 {
+        let main = u.aux_queue[0].main
+        return .Some((main, std.num.min(u.aux_queue[0].count.to_u64(), cx.room(main))))
+    }
+    if event != 5 || u.audio.control & PLAY == 0 { return .None }
+    let from = if u.audio.remaining == 1 { u.audio.address } else { u.audio.cursor }
+    .Some((from, std.num.min(cx.room(from), 32)))
+}
+
+/// The same for a write of a register, which may start the audio DMA.
+fn Unit.write_input<M>(u: Unit, offset: u32, width: u8, value: u32, cx: Context<M>) -> Option<(u32, u64)> {
+    let end = offset + width.to_u32()
+    if offset > 0x36 || end <= 0x36 || u.audio.control & PLAY != 0 { return .None }
+    if value >> (8 * (end - 0x37)) & 0x80 == 0 { return .None }
+    .Some((u.audio.address, std.num.min(cx.room(u.audio.address), 32)))
+}
+
+fn Unit.service<M: Machine>(mut u: Unit, event: u64, mut cx: Context<M>, rate: u32) {
+    // The audio DMA leaves everything alone that a DSP step reads, and a reply invalidates later.
+    if event < 5 { u.invalidate_horizon() }
+    match event {
+        0 => {
+            u.reset_until = .None
+            u.schedule_program(cx.time, cx.hz)
+        }
+        1 => { u.load_until = .None }
+        2 => {
+            u.greeting_at = .None
+            if u.control & SELECT == 0 {
+                u.send_mail(0x8054_4348)
+                u.program = .Startup
+            } else {
+                u.enter_loader()
+            }
+            u.schedule_program(cx.time, cx.hz)
+        }
+        3 => u.take_mail(mut cx)
+        4 => u.finish_aux(mut cx)
+        5 => u.advance_audio(mut cx, rate)
+        6 => {
+            let mail = u.replies[0].second
+            let _ = u.replies.try_remove(0)
+            if u.play_program.is_some() && (mail == 0xdcd1_0002 || mail == 0xdcd1_0005) {
+                u.finish_play_request(cx.time, cx.hz, mail == 0xdcd1_0002)
+            }
+            u.send_mail(mail)
+            u.signal_cpu()
+        }
+        _ => assert false
+    }
+}
+
+/// Plans the greeting or the taking of a mail, whichever the phase waits for.
+fn Unit.schedule_program(mut u: Unit, time: u64, hz: u32) {
+    if u.reset_until.is_some() || u.control & HALT != 0 {
+        u.greeting_at = .None
+        u.take_mail_at = .None
+        return
+    }
+    if u.program == .AwaitingGreeting {
+        if u.greeting_at is .None { u.greeting_at = .Some(time.saturating_add(micros(hz, 20))) }
+    } else if u.program == .Loader || u.program == .Uploaded {
+        let .Some(mail) = u.to_dsp else { return }
+        if u.accepts_play_mail(mail) && u.take_mail_at is .None {
+            u.take_mail_at = .Some(time.saturating_add(micros(hz, 5)))
+        }
+    }
+}
+
+fn Unit.take_mail<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    u.take_mail_at = .None
+    let .Some(mail) = u.to_dsp else { return }
+    u.to_dsp = .None
+    u.invalidate_horizon()
+    u.execution.cpu_mail_taken += 1
+    if u.program == .Loader {
+        u.take_loader_mail(mail, mut cx)
+    } else if u.program == .Uploaded {
+        if u.play_program.is_some() { u.take_play_mail(mail, mut cx) } else { u.take_program_mail(mail, mut cx) }
+    }
+}
+
+/// The boot program takes a command, then its value.
+fn Unit.take_loader_mail<M: Machine>(mut u: Unit, mail: u32, mut cx: Context<M>) {
+    if u.loader.command is .Some(command) {
+        u.loader.command = .None
+        match command {
+            0x80f3_a001 => { u.loader.address = mail & cx.address_mask() }
+            0x80f3_a002 => { u.loader.length = mail }
+            0x80f3_c002 => { u.loader.destination = mail }
+            0x80f3_d001 => u.start_upload(mail, mut cx)
+            _ => {}
+        }
+        return
+    }
+    u.loader.command = .Some(mail)
+    let known = match mail {
+        0x80f3_a001 | 0x80f3_a002 | 0x80f3_b002 | 0x80f3_c002 | 0x80f3_d001 => true
+        _ => false
+    }
+    if !known && insert_sorted(mut u.unknown_commands, mail) {
+        Machine.log_line(mut cx.machine, "DSP unknown loader command ${hex(mail, 8)}")
+    }
+}
+
+/// Answers the mails of a program that is not run.
+fn Unit.take_program_mail<M: Machine>(mut u: Unit, mail: u32, mut cx: Context<M>) {
+    if u.expects_value {
+        u.expects_value = false
+        u.reply(2000, 0xdcd1_0002, cx.time, cx.hz)
+        return
+    }
+    if mail >> 16 == 0xbabe {
+        u.expects_value = true
+    } else if mail == 0xcdd1_0001 {
+        u.reply(50, 0xdcd1_0001, cx.time, cx.hz)
+    } else if mail == 0xcdd1_0002 || mail == 0xcdd1_0003 {
+        u.loader = Loader {}
+        u.replies.clear()
+        if mail == 0xcdd1_0002 {
+            u.enter_loader()
+            return
+        }
+        u.program = .AwaitingGreeting
+        if u.inbox is .Some(waiting) { u.next_step = .Some(Inbox.take_at(waiting.0, waiting.1, cx.time)) }
+        u.schedule_program(cx.time, cx.hz)
+    } else if u.program_mails.len() < 64 && !u.program_mails.contains(mail) {
+        u.program_mails.push(mail)
+        Machine.log_line(mut cx.machine, "DSP unhandled program mail ${hex(mail, 8)}")
+    }
+}
+
+/// Copies the program that the boot program was told of, and starts it.
+fn Unit.start_upload<M: Machine>(mut u: Unit, start: u32, mut cx: Context<M>) {
+    if u.silent {
+        u.program = .Uploaded
+        u.reply(50, 0xdcd1_0000, cx.time, cx.hz)
+    } else {
+        u.program = .Stopped
+    }
+    let Loader { address, length, destination, .. } = u.loader
+    if length != 0 {
+        cx.prepare_read(address, length.to_u64())
+        if cx.read(address, length.to_u64()) is .None {
+            u.invalid_uploads += 1
+            Machine.log_line(mut cx.machine, "DSP upload outside main memory at ${hex(address, 8)}, length $length")
+            return
+        }
+    }
+    let program = cx.bytes(address, length.to_u64()).to_vec()
+    let sha256 = std.enc.hex_str(std.crypto.sha256(program))
+    if !u.silent {
+        u.need_core()
+        let memory = u.core[0].instruction_memory_mut()
+        let first = (destination & 0xffff).to_u64()
+        for i in 0..std.num.min((program.len() + 1) / 2, memory.len().saturating_sub(first)) {
+            let low: u8 = if i * 2 + 1 < program.len() { program[i * 2 + 1] } else { 0 }
+            memory[first + i] = program[i * 2].to_u16() << 8 | low.to_u16()
+        }
+        u.core[0].start(start.to_u16())
+        u.program = .Executing
+        u.next_step = next_cycle(cx.time)
+    }
+    Machine.log_line(mut cx.machine,
+        "DSP upload length=$length sha256=$sha256 destination=${hex_min(destination, 1)} start=${hex_min(start, 1)}")
+    let upload = Upload { length, sha256: move sha256, destination, start, switch: .None, audio_hle: .None }
+    u.record_upload(move upload, address, (0, 0), mut cx)
+}
+
+/// Keeps the record of an upload, and decides whether a native version runs instead. `data` is the
+/// address and length of the data image that came with it.
+fn Unit.record_upload<M: Machine>(mut u: Unit, move upload: Upload, source: u32, data: (u32, u64), mut cx: Context<M>) {
+    let now = cx.time
+    let retained: Option<(AudioProgram, u32)> = .None
+    if u.play_program.is_some() {
+        u.play_program = .None
+        let keeps_code = upload.length == 0 && upload.switch.is_some()
+        u.with_selection({ selection =>
+            if keeps_code { retained = selection.play_identity() }
+            selection.end_play(now, "upload")
+        })
+    }
+    u.play_completion_start = .None
+    let timed_ax = false
+    if u.audio_hle.is_some() {
+        let selection = Selection.at_upload(upload, cx.profile, now)
+        timed_ax = selection.is_early_ax()
+        // The interpreter's timing of this program is known, so its native version keeps it.
+        if timed_ax && u.external_rom { selection.fall_back(.UnsupportedRom, now, 0) }
+        upload.audio_hle = .Some(move selection)
+    }
+    u.seeks_native = false
+    u.has_older_words = false
+    u.native_allowed = timed_ax && !u.external_rom
+    u.inbox = .None
+    u.mail_high_stored = false
+    u.native_list.clear()
+    u.uncovered_access = false
+    u.delay_scratch = .None
+    let play: Option<(PlayProgram, bool)> = .None
+    if u.play_audio && !u.silent && !timed_ax { play = u.recognize_play(mut upload, source, data, retained, cx) }
+    u.uploads.push(move upload)
+    let .Some(found) = move play else { return }
+    let (program, resumed) = move found
+    u.begin_play_program(move program, resumed, cx.time, cx.hz)
+}
+
+fn Unit.recognize_play<M: Machine>(
+    u: Unit,
+    mut upload: Upload,
+    source: u32,
+    data: (u32, u64),
+    retained: Option<(AudioProgram, u32)>,
+    cx: Context<M>,
+) -> Option<(PlayProgram, bool)> {
+    let .Some(selection) = std.mem.replace(mut upload.audio_hle, .None) else { return .None }
+    let bytes = cx.bytes(source & cx.address_mask(), upload.length.to_u64())
+    let image = PlayUpload { has_data: data.1 != 0, retained }
+    let play = selection.enable_play(upload, cx.profile, bytes, image, cx.time)
+    let .Some(found) = move play else {
+        upload.audio_hle = .Some(move selection)
+        return .None
+    }
+    let (program, resumed) = move found
+    if resumed && cx.read(data.0 & cx.address_mask(), data.1) is .Some(saved) {
+        try {
+            let restored = u.play_task_images.restore(saved, program)?
+            if restored is .Some(state) { program = state.clone() }
+        } catch {
+            Refused { reason } => selection.skip_play(reason, cx.time)
+        }
+    }
+    upload.audio_hle = .Some(move selection)
+    .Some((move program, resumed))
+}

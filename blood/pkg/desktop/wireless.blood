@@ -1,0 +1,441 @@
+/// Real Wii Remotes on the desktop (spec 03f, spec 09 section 3): the drivers of `real_remote` over the
+/// Bluetooth bridge of macOS, crates/runtime/src/desktop/macos.m, which the program links, or over the HID
+/// nodes of Linux (`hid_remotes.blood`).
+namespace desktop
+
+/// What a real Remote holds, and what is plugged into it.
+pub struct Wireless { pub input: wii.remote.Input, pub plug: RemotePlug }
+
+/// The real Remotes, by the slot each connected in.
+pub service RealRemotes {
+    /// Takes in connections and reports, and goes on with the set-up of each Remote.
+    fn poll_remotes(now_ms: u64)
+    /// Lines for the log since the last call.
+    fn remote_lines() -> Vec<str>
+    fn wireless() -> Vec<Option<Wireless>>
+    /// Shows the game's player lights and runs the motor.
+    fn light_wireless(slot: u64, leds: u8, rumble: bool)
+    /// The slots whose Remote gives the game its own accessory (spec 03f section 6).
+    fn lend_accessories(slots: [bool; 4])
+    /// The game's connection to the accessory of a slot, if it has that.
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory>
+    /// Presses SYNC on the console, for a Bluetooth adapter of the game's own.
+    fn press_sync()
+    /// Whether there is such an adapter.
+    fn has_sync() -> bool
+    /// Why the game cannot go on without them.
+    fn remotes_failure() -> Option<str>
+}
+
+pub layer NoRealRemotes: RealRemotes {
+    fn poll_remotes(now_ms: u64) {}
+    fn remote_lines() -> Vec<str> { [] }
+    fn wireless() -> Vec<Option<Wireless>> { [.None, .None, .None, .None] }
+    fn light_wireless(slot: u64, leds: u8, rumble: bool) {}
+    fn lend_accessories(slots: [bool; 4]) {}
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory> { .None }
+    fn press_sync() {}
+    fn has_sync() -> bool { false }
+    fn remotes_failure() -> Option<str> { .None }
+}
+
+/// The way to Remotes. A handle is 0 when Bluetooth cannot be used.
+pub service RemoteBridge {
+    fn start_search() -> u64
+    fn stop_search(handle: u64)
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool
+    /// The next event, or 0: its kind, whose it is, and how much of `buffer` it fills.
+    fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32
+    /// The driver let go of the Remote.
+    fn forget_line(handle: u64, line: u32)
+}
+
+pub layer MacBridge: RemoteBridge needs { Bluetooth } {
+    fn start_search() -> u64 { Bluetooth.start() }
+    fn stop_search(handle: u64) { Bluetooth.stop(handle) }
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool { Bluetooth.send(handle, line, packet) }
+    fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 { Bluetooth.poll(handle, mut line, mut buffer, mut length) }
+    // The bridge does that by itself.
+    fn forget_line(handle: u64, line: u32) {}
+}
+
+/// The bridge of macos.m.
+pub extern service Bluetooth {
+    fn start() -> u64 = "alchemii_bt_start"
+    fn stop(handle: u64) = "alchemii_bt_stop"
+    fn send(handle: u64, line: u32, packet: [u8]) -> bool = "alchemii_bt_send"
+    fn poll(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 = "alchemii_bt_poll"
+    /// Keeps the timers of a covered or paused game exact until the end.
+    fn begin_activity() -> u64 = "alchemii_begin_game_activity"
+    fn end_activity(token: u64) = "alchemii_end_game_activity"
+}
+
+/// Events of the bridge.
+const CONNECTED: i32 = 1
+const REPORT: i32 = 2
+const DISCONNECTED: i32 = 3
+const LOG: i32 = 4
+
+/// What waits on one connection, both ways. A transport cannot call the bridge itself, so its packets
+/// go out after the drivers have run.
+priv struct Line { id: u32, incoming: std.VecDeque<real_remote.Event> = std.VecDeque.new(), outgoing: Vec<Vec<u8>> = [], refused: bool = false, closed: bool = false }
+
+priv fn line_at(lines: Vec<Line>, id: u32) -> Option<u64> {
+    for i in 0..lines.len() { if lines[i].id == id && !lines[i].closed { return .Some(i) } }
+    .None
+}
+
+/// A Remote's data channel.
+pub linear struct BluetoothLine { id: u32, lines: std.sync.Shared<std.sync.Mutex<Vec<Line>>> }
+
+impl real_remote.Transport for BluetoothLine {
+    fn send_packet(mut t: BluetoothLine, bytes: [u8]) -> Option<str> {
+        let id = t.id
+        let sent = t.lines.with_mutex { mut own =>
+            if line_at(own, id) is .Some(at) && !own[at].refused {
+                own[at].outgoing.push(bytes.to_vec())
+                true
+            } else { false }
+        }
+        if sent { .None } else { .Some("the connection takes no more") }
+    }
+
+    fn take_packet(mut t: BluetoothLine) -> Option<real_remote.Event> {
+        let id = t.id
+        t.lines.with_mutex { mut own => if line_at(own, id) is .Some(at) { own[at].incoming.pop_front() } else { .None } }
+    }
+
+    fn close_transport(move t: BluetoothLine) {
+        let BluetoothLine { id, lines } = move t
+        lines.with_mutex { mut own => if line_at(own, id) is .Some(at) { own[at].closed = true } }
+        std.sync.Shared.release_mutex(move lines)
+    }
+}
+
+/// The search for Remotes, and the drivers of those that answered.
+pub linear struct BluetoothHost {
+    handle: u64
+    framing: real_remote.Framing
+    manager: real_remote.Manager<real_remote.Framed<BluetoothLine>>
+    lines: std.sync.Shared<std.sync.Mutex<Vec<Line>>>
+    logs: Vec<str>
+}
+
+/// Starts to search, if the player `wants` real Remotes. Without Bluetooth there is a line for the log, and
+/// never a Remote.
+pub fn BluetoothHost.start(wants: bool) -> BluetoothHost needs { RemoteBridge } {
+    BluetoothHost.start_framed(wants, if std.os.target() is .Linux { .Hidapi } else { .Bluetooth })
+}
+
+/// The same for packets of `framing`.
+fn BluetoothHost.start_framed(wants: bool, framing: real_remote.Framing) -> BluetoothHost needs { RemoteBridge } {
+    let handle = if wants { RemoteBridge.start_search() } else { 0 }
+    let logs: Vec<str> = if wants && handle == 0 { ["could not start macOS Bluetooth scanner"] } else { [] }
+    BluetoothHost { handle, framing, manager: real_remote.Manager.new<real_remote.Framed<BluetoothLine>>(), lines: std.sync.Shared.new_mutex<Vec<Line>>(Vec.new()), logs }
+}
+
+pub fn BluetoothHost.close(move h: BluetoothHost) needs { RemoteBridge } {
+    h.stop_search()
+    BluetoothHost.forget(move h)
+}
+
+fn BluetoothHost.stop_search(mut h: BluetoothHost) needs { RemoteBridge } {
+    let handle = std.mem.replace(mut h.handle, 0)
+    if handle != 0 { RemoteBridge.stop_search(handle) }
+}
+
+/// Gives a host back whose search has stopped, as after `serve_remotes`.
+pub fn BluetoothHost.forget(move h: BluetoothHost) {
+    let BluetoothHost { manager, lines, .. } = move h
+    real_remote.Manager.release(move manager)
+    std.sync.Shared.release_mutex(move lines)
+}
+
+/// Takes in one event of the bridge.
+priv fn BluetoothHost.note(mut h: BluetoothHost, kind: i32, id: u32, bytes: [u8]) {
+    match kind {
+        CONNECTED => {
+            // The name, a zero byte and the address.
+            let end = bytes.len()
+            for i in 0..bytes.len() { if bytes[i] == 0 { end = std.num.min(end, i) } }
+            let address = if end < bytes.len() { str.from_utf8_lossy(bytes[end + 1..]) } else { "" }
+            h.lines.with_mutex { mut own => own.push(Line { id }) }
+            let link = real_remote.Framed.new(BluetoothLine { id, lines: h.lines.share() }, h.framing)
+            let _ = h.manager.attach(str.from_utf8_lossy(bytes[0..end]), address, move link)
+        }
+        REPORT => h.hand_over(id, .Received(bytes.to_vec()))
+        DISCONNECTED => h.hand_over(id, .Disconnected)
+        LOG => h.logs.push(str.from_utf8_lossy(bytes))
+        _ => {}
+    }
+}
+
+priv fn BluetoothHost.hand_over(mut h: BluetoothHost, id: u32, event: real_remote.Event) {
+    h.lines.with_mutex { mut own => if line_at(own, id) is .Some(at) { own[at].incoming.push_back(event.clone()) } }
+}
+
+/// Sends what the drivers left.
+priv fn BluetoothHost.flush(mut h: BluetoothHost) needs { RemoteBridge } {
+    let waiting: Vec<(u32, Vec<Vec<u8>>)> = h.lines.with_mutex { mut own =>
+        let all: Vec<(u32, Vec<Vec<u8>>)> = []
+        for line in mut own { if !line.outgoing.is_empty() { all.push((line.id, std.mem.replace(mut line.outgoing, Vec.new()))) } }
+        all
+    }
+    for (id, packets) in waiting {
+        for packet in packets {
+            if RemoteBridge.send_packet(h.handle, id, packet) { continue }
+            // The driver hears of it with its next packet, and lets go of the Remote.
+            h.lines.with_mutex { mut own => if line_at(own, id) is .Some(at) { own[at].refused = true } }
+            break
+        }
+    }
+    let closed: Vec<u32> = h.lines.with_mutex { mut own =>
+        let all: Vec<u32> = [line.id for line in own if line.closed]
+        own.retain({ line => !line.closed })
+        all
+    }
+    for id in closed { RemoteBridge.forget_line(h.handle, id) }
+}
+
+pub fn BluetoothHost.poll(mut h: BluetoothHost, now_ms: u64) needs { RemoteBridge, real_remote.Angles } {
+    if h.handle == 0 { return }
+    let buffer: [u8; 512] = [0; 512]
+    loop {
+        let id = 0u32
+        let length = 0u64
+        let kind = RemoteBridge.next_event(h.handle, mut id, mut buffer, mut length)
+        if kind == 0 { break }
+        h.note(kind, id, buffer[0..length])
+    }
+    h.manager.poll(now_ms)
+    h.flush()
+    for line in h.manager.drain_logs() { h.logs.push(line.clone()) }
+}
+
+pub fn BluetoothHost.wireless(mut h: BluetoothHost) -> Vec<Option<Wireless>> {
+    let all: Vec<Option<Wireless>> = []
+    let inputs = h.manager.inputs()
+    for slot in 0..real_remote.SLOTS {
+        let plug = RemotePlug { kind: .None, motion_plus: false }
+        h.manager.with(slot, { mut driver =>
+            let now = driver.topology()
+            plug = RemotePlug { kind: now.extension, motion_plus: now.motion_plus }
+        })
+        all.push(if inputs[slot] is .Some(input) { .Some(Wireless { input: input.clone(), plug }) } else { .None })
+    }
+    all
+}
+
+/// What the side that drives the Remotes and the session pass each other: finished values, whose lock is held only to
+/// swap them. So a slow Remote cannot hold up the game.
+pub linear struct RemoteBoard {
+    /// After the last pass, by slot.
+    seen: Vec<Option<Wireless>>
+    links: Vec<Option<wii.remote.Accessory>>
+    logs: Vec<str>
+    /// What the session asked for since that pass: slot, player lights and motor.
+    lights: Vec<(u64, u8, bool)>
+    lends: [bool; 4]
+}
+
+pub fn RemoteBoard.new() -> RemoteBoard { RemoteBoard { seen: [.None, .None, .None, .None], links: no_links(), logs: [], lights: [], lends: [false; 4] } }
+
+pub fn RemoteBoard.release(move b: RemoteBoard) {
+    let RemoteBoard { links, .. } = move b
+    links.drain_with() { move link => let_go(move link) }
+}
+
+/// Does what the session asked for, polls the Remotes, and shows the session what they are like now.
+fn BluetoothHost.pass(mut h: BluetoothHost, board: std.sync.Shared<std.sync.Mutex<RemoteBoard>>, now_ms: u64) needs { RemoteBridge, real_remote.Angles } {
+    let (lights, lends) = board.with_mutex { mut b => (std.mem.replace(mut b.lights, Vec.new()), b.lends) }
+    h.manager.set_own_accessories(lends)
+    for (slot, leds, rumble) in lights { h.manager.set_guest_output(slot, leds, rumble) }
+    h.poll(now_ms)
+    let seen = h.wireless()
+    let links = Vec.new_linear<Option<wii.remote.Accessory>>()
+    for slot in 0..real_remote.SLOTS { links.push_linear(h.manager.accessory(slot)) }
+    let logs = std.mem.replace(mut h.logs, Vec.new())
+    board.with_mutex { mut b =>
+        std.mem.swap(mut b.seen, mut seen)
+        std.mem.swap(mut b.links, mut links)
+        for line in logs { b.logs.push(line.clone()) }
+    }
+    links.drain_with() { move link => let_go(move link) }
+}
+
+/// The Remotes as a session sees them, while something else drives them.
+pub layer ServedRemotes(board: std.sync.Shared<std.sync.Mutex<RemoteBoard>>): RealRemotes {
+    fn poll_remotes(now_ms: u64) {}
+    fn remote_lines() -> Vec<str> { board.with_mutex { mut b => std.mem.replace(mut b.logs, Vec.new()) } }
+    fn wireless() -> Vec<Option<Wireless>> { board.with_mutex { mut b => b.seen.clone() } }
+    fn light_wireless(slot: u64, leds: u8, rumble: bool) { board.with_mutex { mut b => b.lights.push((slot, leds, rumble)) } }
+    fn lend_accessories(slots: [bool; 4]) { board.with_mutex { mut b => b.lends = slots } }
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory> { board.with_mutex { mut b => share_link(b.links[slot]) } }
+    fn press_sync() {}
+    fn has_sync() -> bool { false }
+    fn remotes_failure() -> Option<str> { .None }
+}
+
+/// The Remotes that the Mac finds over Bluetooth, for the thread that has to drive them: each poll is a pass.
+pub layer BluetoothRemotes(host: view std.sync.Shared<std.sync.Mutex<BluetoothHost>>, board: std.sync.Shared<std.sync.Mutex<RemoteBoard>>): RealRemotes needs { RemoteBridge, real_remote.Angles } {
+    fn poll_remotes(now_ms: u64) { host.with_mutex { mut h => h.pass(board, now_ms) } }
+    fn remote_lines() -> Vec<str> { provide { ServedRemotes(board) } { RealRemotes.remote_lines() } }
+    fn wireless() -> Vec<Option<Wireless>> { provide { ServedRemotes(board) } { RealRemotes.wireless() } }
+    fn light_wireless(slot: u64, leds: u8, rumble: bool) { provide { ServedRemotes(board) } { RealRemotes.light_wireless(slot, leds, rumble) } }
+    fn lend_accessories(slots: [bool; 4]) { provide { ServedRemotes(board) } { RealRemotes.lend_accessories(slots) } }
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory> { provide { ServedRemotes(board) } { RealRemotes.wireless_accessory(slot) } }
+    fn press_sync() {}
+    fn has_sync() -> bool { false }
+    fn remotes_failure() -> Option<str> { .None }
+}
+
+/// Whether a slot lends an accessory.
+priv fn has_accessory(slot: u64) -> bool needs { RealRemotes } {
+    let link = RealRemotes.wireless_accessory(slot)
+    let there = link.is_some()
+    let_go(move link)
+    there
+}
+
+/// A bridge whose events a test wrote, and which keeps what is sent.
+priv struct Radio { events: Vec<(i32, u32, Vec<u8>)> = [], sent: Vec<(u32, Vec<u8>)> = [], refuses: bool = false, forgotten: Vec<u32> = [] }
+
+priv layer ScriptedRadio(radio: view std.sync.Shared<std.sync.Mutex<Radio>>): RemoteBridge {
+    fn start_search() -> u64 { 1 }
+    fn stop_search(handle: u64) {}
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool {
+        radio.with_mutex { mut r =>
+            r.sent.push((line, packet.to_vec()))
+            !r.refuses
+        }
+    }
+    fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 {
+        let next = radio.with_mutex { mut r => r.events.try_remove(0) }
+        let .Some(event) = next else { return 0 }
+        line = event.1
+        length = event.2.len()
+        for i in 0..length { buffer[i] = event.2[i] }
+        event.0
+    }
+    fn forget_line(handle: u64, line: u32) { radio.with_mutex { mut r => r.forgotten.push(line) } }
+}
+
+priv fn packet_of(report: [u8]) -> Vec<u8> { real_remote.Framing.Bluetooth.encode_input(report) }
+
+test "a Remote connects over the bridge, answers and goes away" {
+    let radio = std.sync.Shared.new_mutex<Radio>(Radio { events: [(LOG, 0, std.bytes.of_str("hello")), (CONNECTED, 5, std.bytes.of_str("Nintendo RVL-CNT-01\0aa-bb"))] })
+    defer std.sync.Shared.release_mutex(move radio)
+    provide { ScriptedRadio(radio), real_remote.OwnAngles } {
+        let host = std.sync.Shared.new_mutex<BluetoothHost>(BluetoothHost.start_framed(true, .Bluetooth))
+        defer std.sync.Shared.release_mutex_with(move host) { move h => BluetoothHost.close(move h) }
+        let board = std.sync.Shared.new_mutex<RemoteBoard>(RemoteBoard.new())
+        defer std.sync.Shared.release_mutex_with(move board) { move b => RemoteBoard.release(move b) }
+        provide { BluetoothRemotes(host, board) } {
+            RealRemotes.poll_remotes(0)
+            let lines = RealRemotes.remote_lines()
+            assert lines.len() >= 2 && lines[0] == "hello" && lines[1] == "real remote 1 connected: Nintendo RVL-CNT-01 (aa-bb)"
+            // The set-up starts with output reports on the data channel.
+            let first = radio.with_mutex { mut r => r.sent.clone() }
+            assert !first.is_empty() && first[0].0 == 5 && first[0].1[0] == real_remote.OUTPUT_PREFIX
+            assert RealRemotes.wireless()[0] is .Some(_) && RealRemotes.wireless()[1] is .None
+            // Core buttons: A.
+            radio.with_mutex { mut r => r.events = [(REPORT, 5, packet_of([0x30, 0, 0x08]))] }
+            RealRemotes.poll_remotes(10)
+            assert RealRemotes.wireless()[0] is .Some(own) && own.input.buttons == wii.remote.A
+            // It lends its accessory, and an empty slot has none.
+            RealRemotes.lend_accessories([true, true, false, false])
+            RealRemotes.poll_remotes(12)
+            assert has_accessory(0) && !has_accessory(1)
+            RealRemotes.lend_accessories([false; 4])
+            // Either change sets the Remote up again, from its lights on.
+            RealRemotes.poll_remotes(15)
+            assert !has_accessory(0)
+            // A channel that takes nothing more ends the Remote.
+            radio.with_mutex { mut r => r.refuses = true }
+            RealRemotes.light_wireless(0, 1, true)
+            RealRemotes.poll_remotes(18)
+            RealRemotes.light_wireless(0, 2, true)
+            RealRemotes.poll_remotes(20)
+            assert RealRemotes.wireless()[0] is .None && radio.with_mutex({ mut r => r.forgotten.clone() }) == [5]
+        }
+    }
+}
+
+/// The Remote of a test reports `buttons` and the session looks, `after` nanoseconds later. How often HOME opened or
+/// closed the screen so far, and what the game gets.
+priv fn press_remote(mut desk: Desk, radio: view std.sync.Shared<std.sync.Mutex<Radio>>, menu: std.sync.Shared<std.sync.Mutex<MenuScript>>, buttons: u16, after: u64) -> (u64, u16) needs { Controllers, GameMenu, PointerFit, RealRemotes, Senders, Window, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Clock.sleep(std.time.nanos(after))
+    radio.with_mutex { mut r => r.events.push((REPORT, 5, packet_of([0x30, (buttons >> 8).to_u8(), (buttons & 0xff).to_u8()]))) }
+    RealRemotes.poll_remotes(std.sys.Clock.now() / 1_000_000)
+    let held: Option<Held> = if desk.paused {
+        desk.watch_home()
+        .None
+    } else { .Some(desk.sample(0)) }
+    let seen: u16 = if held is .Some(own) && own.players[0].remote is .Some(remote) { remote.buttons } else { 0 }
+    (menu.with_mutex { mut m => m.homes }, seen)
+}
+
+test "HOME on a real Remote opens and closes the screen, or is the game's" {
+    let radio = std.sync.Shared.new_mutex<Radio>(Radio { events: [(CONNECTED, 5, std.bytes.of_str("Nintendo RVL-CNT-01\0aa-bb"))] })
+    defer std.sync.Shared.release_mutex(move radio)
+    let menu = std.sync.Shared.new_mutex<MenuScript>(MenuScript {})
+    defer std.sync.Shared.release_mutex(move menu)
+    let script = std.sync.Shared.new_mutex<Script>(Script { events: [.Focused(true)] })
+    defer std.sync.Shared.release_mutex(move script)
+    let (home, a) = (wii.remote.HOME, wii.remote.A)
+    provide { ScriptedRadio(radio), real_remote.OwnAngles, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let host = std.sync.Shared.new_mutex<BluetoothHost>(BluetoothHost.start_framed(true, .Bluetooth))
+        defer std.sync.Shared.release_mutex_with(move host) { move h => BluetoothHost.close(move h) }
+        let board = std.sync.Shared.new_mutex<RemoteBoard>(RemoteBoard.new())
+        defer std.sync.Shared.release_mutex_with(move board) { move b => RemoteBoard.release(move b) }
+        provide { BluetoothRemotes(host, board), ScriptedMenu(menu), ScriptedWindow(script), NoControllers, NoPointerFit, NoSenders } {
+            RealRemotes.poll_remotes(0)
+            let _ = Window.next_event()
+            let desk = Desk.new(Arguments { real_remotes: true }, Kept { wii: true })?
+            desk.guest_home = false
+            // The program's own screen: a press opens it once, and the game sees only the other button.
+            assert press_remote(mut desk, radio, menu, a, 10 * MILLI) == (0, a)
+            assert press_remote(mut desk, radio, menu, a | home, 10 * MILLI) == (1, a) && press_remote(mut desk, radio, menu, a | home, 10 * MILLI) == (1, a)
+            // While the console stands still the same button closes it.
+            desk.paused = true
+            assert press_remote(mut desk, radio, menu, 0, 10 * MILLI).0 == 1 && press_remote(mut desk, radio, menu, home, 10 * MILLI).0 == 2
+            desk.paused = false
+            assert press_remote(mut desk, radio, menu, home, 10 * MILLI).0 == 2 && press_remote(mut desk, radio, menu, 0, 10 * MILLI) == (2, 0)
+            // The game's own screen: a short press is the game's as it ends, and one of a second opens the program's.
+            desk.guest_home = true
+            assert press_remote(mut desk, radio, menu, home, 10 * MILLI) == (2, 0) && press_remote(mut desk, radio, menu, 0, 200 * MILLI) == (2, home)
+            assert press_remote(mut desk, radio, menu, 0, 10 * MILLI) == (2, 0) && press_remote(mut desk, radio, menu, home, 10 * MILLI) == (2, 0)
+            for _ in 0..9 { assert press_remote(mut desk, radio, menu, home, 100 * MILLI) == (2, 0) }
+            let long = press_remote(mut desk, radio, menu, home, 100 * MILLI)
+            let after = press_remote(mut desk, radio, menu, 0, 10 * MILLI)
+            assert long == (3, 0) && after == (3, 0)
+        }
+    }
+}
+
+priv const MILLI: u64 = 1_000_000
+
+/// Whether the Remote has connected, and if the session looked while the first packet was on its way.
+struct SlowSend { connected: bool = false, waited: Vec<bool> = [] }
+
+/// A bridge whose first packet is on its way until the session has looked at the Remotes.
+layer SlowRadio(looked: std.sync.Channel<bool>, begun: std.sync.Channel<bool>, slow: std.sync.Shared<std.sync.Mutex<SlowSend>>): RemoteBridge {
+    fn start_search() -> u64 { 1 }
+    fn stop_search(handle: u64) {}
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool {
+        if slow.with_mutex({ mut w => !w.waited.is_empty() }) { return true }
+        let _ = begun.try_send(true)
+        let in_time = looked.recv_timeout(5_000_000_000) is .Ok(_)
+        slow.with_mutex { mut w => w.waited.push(in_time) }
+        true
+    }
+    fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 {
+        if slow.with_mutex({ mut w => std.mem.replace(mut w.connected, true) }) { return 0 }
+        line = 5
+        let name = std.bytes.of_str("Nintendo RVL-CNT-01\0aa-bb")
+        length = name.len()
+        for i in 0..length { buffer[i] = name[i] }
+        CONNECTED
+    }
+    fn forget_line(handle: u64, line: u32) {}
+}

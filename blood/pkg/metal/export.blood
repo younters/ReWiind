@@ -1,0 +1,148 @@
+/// The export target: instead of a layer's drawable, the presenter draws each presentation into
+/// one of a small ring of IOSurface-backed BGRA8 textures and hands the surface to a sink right
+/// after the command buffer is committed. The command buffer signals the queue's shared event at
+/// the presentation's serial, so the consumer waits on the GPU, not the CPU. A slot is reused only
+/// after the consumer releases its frame.
+namespace metal
+
+/// A C function called as `call(context, frame)` on the presenter's thread, right after each
+/// commit. It takes over the frame, which it gives back with `ExportedFrame.release`.
+@repr(C)
+@derive(Copy)
+pub struct Sink { pub call: u64 = 0, pub context: u64 = 0 }
+
+/// One presentation drawn into an exported surface.
+@repr(C)
+@derive(Copy)
+pub struct ExportedFrame {
+    /// The `IOSurfaceRef`.
+    pub surface: Obj
+    pub width: u32
+    pub height: u32
+    /// The `id<MTLSharedEvent>` that reaches `value` once the picture is written.
+    pub event: Obj
+    pub value: u64
+    slot: Obj
+}
+
+/// Whether the GPU has written the picture.
+pub fn ExportedFrame.written(f: ExportedFrame) -> bool needs { Sys } { Sys.signaled_value(f.event) >= f.value }
+
+/// Blocks until the GPU has written the picture.
+pub fn ExportedFrame.wait(f: ExportedFrame) needs { Sys } { while !f.written() { let _ = Sys.usleep(200) } }
+
+/// The surface's rows. Call only once the picture is written.
+pub fn ExportedFrame.read(f: ExportedFrame) -> Pixels needs { Sys } {
+    let read_only: u32 = 1
+    let _ = Sys.surface_lock(f.surface, read_only, 0)
+    let pitch = Sys.surface_row(f.surface)
+    let bytes = bytes_at(Sys.surface_base(f.surface), pitch * Sys.surface_height(f.surface))
+    let _ = Sys.surface_unlock(f.surface, read_only, 0)
+    Pixels { bytes, pitch: pitch.to_u32() }
+}
+
+/// Gives the slot back to the ring and lets go of the frame. Call once.
+pub fn ExportedFrame.release(f: ExportedFrame) needs { Sys } {
+    let _ = Sys.semaphore_signal(f.slot)
+    let_go(f.slot)
+    let_go(f.event)
+    Sys.cf_release(f.surface.address())
+}
+
+/// `free` is a semaphore: its one signal is there while neither the presenter nor the consumer
+/// holds the slot.
+@repr(C)
+@derive(Copy)
+priv struct Slot { surface: Obj = NIL, texture: Obj = NIL, free: Obj = NIL }
+
+/// Slots in flight before the presenter skips a presentation: one shown, one queued in the
+/// consumer, one being drawn, one spare for a late release.
+priv const SLOTS: u64 = 4
+
+@repr(C)
+@derive(Copy)
+pub struct Ring {
+    /// Nothing is exported when the sink's function is 0.
+    sink: Sink = Sink {}
+    width: u32 = 0
+    height: u32 = 0
+    count: u64 = 0
+    slots: [Slot; 4] = [Slot {}; 4]
+}
+
+/// A free slot of the given size, or none while every slot is still held.
+fn Ring.acquire(mut ring: Ring, device: Device, width: u32, height: u32) -> Option<u64> needs { Sys } {
+    if ring.width != width || ring.height != height {
+        ring.close()
+        ring.width = width
+        ring.height = height
+    }
+    for i in 0..ring.count { if Sys.semaphore_wait(ring.slots[i].free, 0) == 0 { return .Some(i) } }
+    if ring.count == SLOTS { return .None }
+    let .Some(surface) = new_surface(width, height) else { return .None }
+    let .Some(texture) = surface_texture(device, surface, width, height) else {
+        Sys.cf_release(surface.address())
+        return .None
+    }
+    ring.slots[ring.count] = Slot { surface, texture, free: Sys.semaphore_create(0) }
+    ring.count += 1
+    .Some(ring.count - 1)
+}
+
+fn Ring.texture(ring: Ring, slot: u64) -> Obj { ring.slots[slot].texture }
+
+/// Hands `slot` to the sink; its picture is written when `event` reaches `value`.
+fn Ring.send(ring: Ring, slot: u64, event: Obj, value: u64) needs { Sys } {
+    let s = ring.slots[slot]
+    Sys.deliver(ring.sink.call, ring.sink.context, ExportedFrame {
+        surface: Sys.cf_retain(s.surface), width: ring.width, height: ring.height, event: Sys.retain(event), value, slot: Sys.retain(s.free)
+    })
+}
+
+/// Gives back a slot that was acquired but not drawn.
+fn Ring.abandon(ring: Ring, slot: u64) needs { Sys } { let _ = Sys.semaphore_signal(ring.slots[slot].free) }
+
+fn Ring.close(mut ring: Ring) needs { Sys } {
+    for i in 0..ring.count {
+        let slot = ring.slots[i]
+        Sys.cf_release(slot.surface.address())
+        let_go(slot.texture)
+        let_go(slot.free)
+        ring.slots[i] = Slot {}
+    }
+    ring.count = 0
+}
+
+/// A new BGRA8 IOSurface.
+priv fn new_surface(width: u32, height: u32) -> Option<Obj> needs { Sys } {
+    let pixel_format_bgra: u32 = 0x42475241
+    let sint32: i64 = 3
+    let dictionary = Sys.dictionary_create(0, 4, Sys.key_callbacks(), Sys.value_callbacks())
+    if dictionary == 0 { return .None }
+    let properties = [
+        (Sys.key_width(), width), (Sys.key_height(), height), (Sys.key_element(), 4u32), (Sys.key_format(), pixel_format_bgra)
+    ]
+    for (key, value) in properties {
+        let number = Sys.number_create(0, sint32, [value.cast_signed()])
+        // The key is the CFString the C variable holds.
+        let held: [u64; 1] = [0]
+        let _ = Sys.words_out(mut held, key.raw(), 8)
+        Sys.dictionary_set(dictionary, held[0], number)
+        Sys.cf_release(number)
+    }
+    let surface = Sys.surface_create(dictionary)
+    Sys.cf_release(dictionary)
+    optional(surface)
+}
+
+priv fn surface_texture(device: Device, surface: Obj, width: u32, height: u32) -> Option<Obj> needs { Sys } {
+    let descriptor = Sys.new(Sys.texture_descriptor())
+    defer let_go(descriptor)
+    Sys.set_texture_type(descriptor, TYPE_2D)
+    Sys.set_pixel_format(descriptor, BGRA8)
+    Sys.set_width(descriptor, width.to_u64())
+    Sys.set_height(descriptor, height.to_u64())
+    Sys.set_storage(descriptor, STORAGE_SHARED)
+    Sys.set_usage(descriptor, USAGE_TARGET | USAGE_READ)
+    Sys.new_surface_texture(device.object, descriptor, surface, 0)
+}

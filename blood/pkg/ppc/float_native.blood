@@ -1,0 +1,271 @@
+/// Float arithmetic on the host's floats, for operands and results where that is provably
+/// exact to the bit, flags included. Everything else is left to the exact arithmetic.
+///
+/// The large stages take a closure: the compiler expands an `@inline` function with a closure in
+/// its caller before it splits the program into units. Without one, even `@inline(always)` leaves
+/// a body this large shared, deciding the operation at run time.
+namespace ppc.float
+
+priv const SINGLE_HALF: u64 = 1 << 28
+priv const SINGLE_TAIL: u64 = (1 << 29) - 1
+priv const SMALLEST_SINGLE: u64 = 0x3810_0000_0000_0000
+priv const LARGEST_SINGLE: u64 = 0x47ef_ffff_e000_0000
+
+/// A wide sum can be at most half a wide ulp away from the exact sum.
+/// For an interior normal single, only a wide midpoint can round differently.
+@inline(always)
+priv fn can_round_paired_sum(subtract: bool, sum: f64, single: f32, a: u64, b: u64) -> bool {
+    let bits = single.to_bits()
+    let exponent = (bits >> 23) & 0xff
+    if exponent.wrapping_sub(2) < 252 {
+        // Two 24-bit significands sum exactly in f64 when their exponents differ by at most 28.
+        // At a larger separation, the smaller operand cannot reach even the closest single
+        // midpoint, a distance of at least 2^-25 of the binade.
+        return sum.to_bits() & SINGLE_TAIL != SINGLE_HALF || (a | b) & SINGLE_TAIL == 0
+    }
+    // A rounded zero could be an underflow. Require exact cancellation or two zeros.
+    let cancel = if subtract { 0u64 } else { SIGN }
+    bits & 0x7fff_ffff == 0 && (a ^ b == cancel || (a | b) & ~SIGN == 0)
+}
+
+/// Rounds both lanes before committing either destination. FPSCR is handled by the caller.
+@inline(always)
+priv fn paired_sum_dead(subtract: bool, a: [u64; 2], b: [u64; 2]) -> Option<[u64; 2]> {
+    let (a0, a1) = (std.f64.from_bits(a[0]), std.f64.from_bits(a[1]))
+    let (b0, b1) = (std.f64.from_bits(b[0]), std.f64.from_bits(b[1]))
+    let sum0 = if subtract { a0 - b0 } else { a0 + b0 }
+    let sum1 = if subtract { a1 - b1 } else { a1 + b1 }
+    let (single0, single1) = (sum0.to_f32(), sum1.to_f32())
+    let rounds = can_round_paired_sum(subtract, sum0, single0, a[0], b[0])
+        && can_round_paired_sum(subtract, sum1, single1, a[1], b[1])
+    if !rounds { return .None }
+    .Some([single0.to_f64().to_bits(), single1.to_f64().to_bits()])
+}
+
+/// Keeps every nonzero input between 2^-450 and 2^451 in magnitude.
+/// For sums, products, and fused operations, each term is a multiple of 2^-1004 or larger. For
+/// division, quotient*divisor is on the scale of the dividend, and its low bit is also well
+/// within the normal range. This keeps both the result and the residual computations away from
+/// f64 overflow and underflow. Unusual exponents are rejected by their bits so that host
+/// handling of subnormals cannot affect the guard.
+@inline(always)
+priv fn safe_operand(bits: u64) -> bool {
+    let magnitude = bits & ~SIGN
+    (magnitude >> 52).wrapping_sub(1023 - 450) <= 900 || magnitude == 0
+}
+
+/// At these exponent limits all inputs are multiples of 2^-1022, and the sum of the two largest
+/// magnitudes is still representable. Both the sum and its residual are therefore normal or zero.
+@inline(always)
+priv fn safe_add_operand(bits: u64) -> bool {
+    let magnitude = bits & ~SIGN
+    (magnitude >> 52).wrapping_sub(53) <= 2045 - 53 || magnitude == 0
+}
+
+@inline(always)
+priv fn safe_sum(a: u64, b: u64) -> bool { safe_add_operand(a) && safe_add_operand(b) }
+
+/// What `rounded` lost of `a + b`. With the larger operand first, the two terms represent the
+/// exact sum even when the rounded sum loses part of the smaller term.
+@inline(always)
+priv fn sum_tail(a: f64, b: f64, rounded: f64) -> f64 {
+    if a.abs() >= b.abs() { b - (rounded - a) } else { a - (rounded - b) }
+}
+
+@inline(always)
+priv fn negative(value: f64) -> bool { value.to_bits() & SIGN != 0 }
+
+/// The sign of `a * c + b - rounded`, as a value with that sign.
+@inline(always)
+priv fn fused_residual(a: f64, b: f64, c: f64, rounded: f64) -> Option<f64> {
+    let product = a * c
+    if (a.to_bits() | c.to_bits()) & SINGLE_TAIL == 0 { return .Some(sum_tail(product, b, rounded)) }
+    let product_tail = a.fma(c, -product)
+    let head = product + b
+    let head_tail = sum_tail(product, b, head)
+    // Only the sign of the exact residual is needed. If the sum of its two tails is nonzero, the
+    // exponent guard keeps it from rounding to zero.
+    if head == rounded { return .Some(product_tail + head_tail) }
+    if head_tail == 0.0 { return .Some(sum_tail(head, product_tail, head + product_tail)) }
+    // The difference must be exact before it can be compared to the two tails. Sterbenz's lemma
+    // guarantees that for this ratio.
+    if negative(head) != negative(rounded) || head.abs() < rounded.abs() * 0.5 || head.abs() * 0.5 > rounded.abs() {
+        return .None
+    }
+    let difference = rounded - head
+    let tail = product_tail + head_tail
+    .Some(if tail == difference { sum_tail(product_tail, head_tail, tail) } else { tail - difference })
+}
+
+@inline(always)
+priv fn exact(bits: u64) -> Outcome { Outcome { bits, causes: 0, fraction: 0 } }
+
+@inline(always)
+priv fn inexact(rounded: f64, negate: u64, away_from_zero: bool) -> Outcome {
+    Outcome { bits: rounded.to_bits() ^ negate, causes: XX, fraction: FI | when(away_from_zero, FR) }
+}
+
+/// Calls `then` with the outcome of one lane, or returns false when the exact arithmetic must
+/// decide. With `dead_flags` the causes and the fraction bits of the outcome mean nothing.
+@inline
+priv fn native_lane(lane: Lane, precision: ppc.Precision, dead_flags: bool, then: Outcome -> ()) -> bool {
+    let Lane { op, a, b, c } = lane
+    let addend = if op is .Sub | .Msub | .Nmsub { b ^ SIGN } else { b }
+    let paired_sum = precision is .Pair && (op is .Add | .Sub)
+    let safe = match op {
+        // For paired sums, the operand guard waits until exact zero must be proved or the
+        // residual is needed. A normal single result with nonzero discarded bits away from a
+        // midpoint already decides rounding and FR: the error of the wide sum is at most half a
+        // wide ulp.
+        .Add | .Sub => paired_sum || safe_sum(a, b)
+        // For single precision, a normal f32 result already bounds the f64 product near the f32
+        // exponent range. The exact product has at most 106 significant bits, so its f64 rounding
+        // residual is normal or zero.
+        .Mul => !(precision is .Double) || (safe_operand(a) && safe_operand(c))
+        .Div | .Reciprocal => safe_operand(a) && safe_operand(b) && b & ~SIGN != 0
+        .Madd | .Msub | .Nmadd | .Nmsub => safe_operand(a) && safe_operand(b) && safe_operand(c)
+        // Rounding has no residual operation to protect. All normal inputs and signed zeros are
+        // safe; the single result is checked below.
+        .Round => ((b & ~SIGN) >> 52).wrapping_sub(1) <= 2045 || b & ~SIGN == 0
+        .ReciprocalSqrt => true
+        _ => false
+    }
+    if !safe { return false }
+    let outcome = if op is .ReciprocalSqrt {
+        // A positive normal input raises nothing, and the estimate leaves FR and FI zero.
+        // Its double result is normal; a single one must be too, for its class.
+        let .Some(bits) = fast_reciprocal_sqrt(b, precision) else { return false }
+        if !(precision is .Double) && (bits >> 52).wrapping_sub(1023 - 126) > 253 { return false }
+        exact(bits)
+    } else {
+        let value = nearest_double(op, a, addend, c)
+        // The reference computes 1/b like a division, then drops XX and leaves FR and FI zero. A
+        // native result is normal, so XX is its only possible cause.
+        let dead = dead_flags || op is .Reciprocal
+        let result = if precision is .Double {
+            double_outcome(op, a, addend, c, value, dead) { => residual(op, a, addend, c, value) }
+        } else {
+            single_outcome(op, a, addend, c, value, paired_sum, dead) { => residual(op, a, addend, c, value) }
+        }
+        let .Some(outcome) = result else { return false }
+        outcome
+    }
+    then(outcome)
+    true
+}
+
+/// The result rounded once, to a double.
+@inline(always)
+priv fn nearest_double(op: ppc.FloatOp, a: u64, addend: u64, c: u64) -> f64 {
+    let (x, y, z) = (std.f64.from_bits(a), std.f64.from_bits(addend), std.f64.from_bits(c))
+    match op {
+        .Add | .Sub => x + y
+        .Mul => x * z
+        .Div | .Reciprocal => x / y
+        .Round => y
+        _ => if (a | c) & SINGLE_TAIL == 0 { x * z + y } else { x.fma(z, y) }
+    }
+}
+
+@inline(always)
+priv fn negation(op: ppc.FloatOp) -> u64 { if op is .Nmadd | .Nmsub { SIGN } else { 0u64 } }
+
+@inline
+priv fn double_outcome(
+    op: ppc.FloatOp,
+    a: u64,
+    addend: u64,
+    c: u64,
+    value: f64,
+    dead_flags: bool,
+    residual: () -> Option<f64>,
+) -> Option<Outcome> {
+    if value == 0.0 { return zero_result(op, value, a, addend, c) }
+    let negate = negation(op)
+    // The operand checks bound every nonzero double result to the normal range.
+    if dead_flags { return .Some(exact(value.to_bits() ^ negate)) }
+    let .Some(tail) = residual() else { return .None }
+    if tail == 0.0 { return .Some(exact(value.to_bits() ^ negate)) }
+    .Some(inexact(value, negate, negative(tail) != negative(value)))
+}
+
+@inline
+priv fn single_outcome(
+    op: ppc.FloatOp,
+    a: u64,
+    addend: u64,
+    c: u64,
+    value: f64,
+    paired_sum: bool,
+    dead_flags: bool,
+    residual: () -> Option<f64>,
+) -> Option<Outcome> {
+    let single = value.to_f32()
+    let interior = ((single.to_bits() >> 23) & 0xff).wrapping_sub(2) < 252
+    let rounded = single.to_f64()
+    let negate = negation(op)
+    let discarded = value.to_bits() & SINGLE_TAIL
+    let halfway = discarded == SINGLE_HALF
+    // Both ends of the normal range are left to the reference, so that rounding across either
+    // boundary uses its exception rules.
+    if !interior {
+        let magnitude = addend & ~SIGN
+        if dead_flags || !(op is .Round) || magnitude < SMALLEST_SINGLE || magnitude > LARGEST_SINGLE {
+            if paired_sum && !safe_sum(a, addend) { return .None }
+            return zero_result(op, value, a, addend, c)
+        }
+    }
+    if dead_flags { return if halfway { .None } else { .Some(exact(rounded.to_bits() ^ negate)) } }
+    // When the discarded bits are neither zero nor a midpoint, they determine both rounding and
+    // FR regardless of the f64 residual.
+    if discarded & (SINGLE_HALF - 1) != 0 { return .Some(inexact(rounded, negate, discarded > SINGLE_HALF)) }
+    if paired_sum && !safe_sum(a, addend) { return .None }
+    let .Some(tail) = residual() else { return .None }
+    if tail == 0.0 {
+        return .Some(if halfway { inexact(rounded, negate, rounded.abs() > value.abs()) } else { exact(rounded.to_bits() ^ negate) })
+    }
+    if halfway { return .Some(beside_midpoint(value, negate, negative(tail) == negative(value))) }
+    .Some(inexact(rounded, negate, negative(tail) != negative(value)))
+}
+
+/// The f64 approximation landed on a single midpoint. Moves one f64 ulp toward the exact result
+/// to round on the correct side.
+@inline(always)
+priv fn beside_midpoint(value: f64, negate: u64, larger: bool) -> Outcome {
+    let bits = value.to_bits()
+    let adjacent = if larger { bits + 1 } else { bits - 1 }
+    let corrected = std.f64.from_bits(adjacent).to_f32().to_f64()
+    inexact(corrected, negate, corrected.abs() > value.abs())
+}
+
+/// A value with the sign of the exact result less `value`, zero when `value` is exact.
+@inline(always)
+priv fn residual(op: ppc.FloatOp, a_bits: u64, b_bits: u64, c_bits: u64, value: f64) -> Option<f64> {
+    let (a, b, c) = (std.f64.from_bits(a_bits), std.f64.from_bits(b_bits), std.f64.from_bits(c_bits))
+    match op {
+        .Add | .Sub => .Some(sum_tail(a, b, value))
+        // Two significands with at most 24 bits multiply exactly.
+        .Mul => .Some(if (a.to_bits() | c.to_bits()) & SINGLE_TAIL == 0 { 0.0 } else { a.fma(c, -value) })
+        // a - value*b has the sign of the quotient residual times b.
+        .Div => {
+            let tail = (-value).fma(b, a)
+            .Some(if negative(b) { -tail } else { tail })
+        }
+        .Madd | .Msub | .Nmadd | .Nmsub => fused_residual(a, b, c, value)
+        _ => .Some(0.0)
+    }
+}
+
+/// The operand guards keep nonzero results above the f64 subnormal range, except for single
+/// products. Checks the operands before accepting a zero product.
+@inline(always)
+priv fn zero_result(op: ppc.FloatOp, value: f64, a: u64, addend: u64, c: u64) -> Option<Outcome> {
+    let zero_factor = a & ~SIGN == 0 || c & ~SIGN == 0
+    if value != 0.0 || (op is .Mul && !zero_factor) { return .None }
+    if op is .Nmadd | .Nmsub {
+        // Compute the pre-negation sign explicitly so cancellation gives -0.
+        let negative_sum = zero_factor && addend & ~SIGN == 0 && (a ^ c) & addend & SIGN != 0
+        return .Some(exact(if negative_sum { 0 } else { SIGN }))
+    }
+    .Some(exact(value.to_bits()))
+}

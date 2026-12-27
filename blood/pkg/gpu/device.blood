@@ -1,0 +1,278 @@
+/// The back end's textures that more than one part of a renderer holds, and what is known of it.
+///
+/// Lists name textures by id, so nothing keeps a texture alive for the GPU on its own. Copies,
+/// fields, decoded images and bindings each hold the textures they use with `Device.hold` and let
+/// go with `Device.drop`. The last `drop` retires a texture, and `Device.destroy_retired` releases
+/// it once every list that might name it has been submitted. In the browser it is destroyed then
+/// too: WebGPU frees a texture's memory only on `destroy()` or garbage collection, and EFB copies
+/// pile up by the gigabyte long before a collection runs.
+namespace gpu
+
+const WEB: bool = std.os.target() is .Wasm
+
+/// A texture and what it was made as. Copies of this value are not holds.
+@derive(Copy)
+pub struct Image { pub id: gfx.Texture, pub desc: gfx.TextureDesc }
+
+pub fn Image.size(i: Image) -> [u32; 2] { [i.desc.width, i.desc.height] }
+
+pub struct Device {
+    pub kind: gfx.Kind
+    pub max_texture_size: u32
+    pub uniform_alignment: u32
+    /// The holds of each texture, by its id's slot.
+    priv holds: Vec<u32>
+    priv retired: Vec<gfx.Texture>
+    /// Uploads, each submitted as soon as its texture's levels are recorded, so a texture is
+    /// written at once as it would be with a queue write.
+    priv uploads: gfx.List
+    priv batch: Batch
+    priv last_ticket: u64
+    /// Finished asynchronous calls that nobody has asked about yet.
+    priv settled: Vec<gfx.Settlement>
+    /// Tickets of pipelines nobody waits for any more.
+    priv abandoned: Vec<u64>
+    /// What the renderers have to say, for the host's log.
+    pub messages: Vec<str>
+    /// How long the draws of this field may still compile their own pipelines, in ns, instead of using the general one.
+    first_visits_left: u64 = 0
+}
+
+pub fn Device.new() -> Device needs { gfx.Gpu } {
+    Device {
+        kind: gfx.Gpu.about(), max_texture_size: gfx.Gpu.limit(.MaxTextureSize)
+        uniform_alignment: gfx.Gpu.limit(.UniformAlignment), holds: Vec.new(), retired: Vec.new(), uploads: gfx.List.new()
+        batch: Batch { lists: Vec.new(), spare: Vec.new(), submits: 0, command_buffers: 0, last: .None }
+        last_ticket: 0, settled: Vec.new(), abandoned: Vec.new(), messages: Vec.new()
+    }
+}
+
+/// A new texture, held once.
+pub fn Device.create(mut d: Device, desc: gfx.TextureDesc) -> Image needs { gfx.Gpu } {
+    let id = gfx.Gpu.create_texture(desc)
+    d.adopt(id, desc)
+}
+
+/// A texture made elsewhere (a surface's), held once and let go like the others.
+pub fn Device.adopt(mut d: Device, id: gfx.Texture, desc: gfx.TextureDesc) -> Image {
+    let slot = id.slot()
+    while d.holds.len() <= slot { d.holds.push(0) }
+    d.holds[slot] = 1
+    Image { id, desc }
+}
+
+/// Holds a texture that something already holds. None is never held.
+@inline
+pub fn Device.hold(mut d: Device, id: gfx.Texture) {
+    if id.is_none() { return }
+    d.holds[id.slot()] += 1
+}
+
+@inline
+pub fn Device.drop(mut d: Device, id: gfx.Texture) {
+    if id.is_none() { return }
+    let slot = id.slot()
+    d.holds[slot] -= 1
+    if d.holds[slot] == 0 { d.retired.push(id) }
+}
+
+/// Releases the textures nothing holds any more, then everything let go while lists were open.
+/// Call only when every recorded list has been submitted: WebGPU lets submitted work finish with a
+/// destroyed texture, but rejects a later submission.
+pub fn Device.destroy_retired(mut d: Device) needs { gfx.Gpu } {
+    d.release_dropped()
+    gfx.Gpu.release_deferred()
+}
+
+/// `Device.destroy_retired`, unless a renderer has recorded work that is not submitted: that may still name what was let
+/// go. The submission of that work then releases it.
+pub fn Device.release_unused(mut d: Device) needs { gfx.Gpu } { if d.batch.lists.is_empty() { d.destroy_retired() } }
+
+/// Releases the textures nothing holds any more, but leaves the back end's own releases to the
+/// next `Device.destroy_retired`.
+pub fn Device.release_dropped(mut d: Device) needs { gfx.Gpu } {
+    for at in 0..d.retired.len() {
+        let id = d.retired[at]
+        gfx.Gpu.release_texture(id, WEB)
+    }
+    d.retired.clear()
+}
+
+/// Records the upload of one level, `size` texels of four bytes, for `Device.submit_uploads`.
+pub fn Device.upload_level(mut d: Device, id: gfx.Texture, level: u32, size: [u32; 2], texels: [u8]) {
+    let bytes_per_row = size[0] * 4
+    let span = d.uploads.reserve(.Upload, bytes_per_row * size[1], 4)
+    d.uploads.upload(id, level, gfx.Rect { width: size[0], height: size[1] }, span, bytes_per_row)
+    d.uploads.write(span, 0, texels)
+}
+
+pub fn Device.submit_uploads(mut d: Device) needs { gfx.Gpu } {
+    let _ = gfx.Gpu.submit(d.uploads)
+    d.uploads.reset()
+}
+
+/// Writes all of one level at once.
+pub fn Device.write_level(mut d: Device, id: gfx.Texture, level: u32, size: [u32; 2], texels: [u8]) needs { gfx.Gpu } {
+    d.upload_level(id, level, size, texels)
+    d.submit_uploads()
+}
+
+/// Work collected for one field's submission. The renderers of a device that defer share it, so
+/// their work reaches the GPU in the order it was recorded, as immediate submission would send it.
+struct Batch {
+    /// Finished work: on native back ends one list, which each piece of any renderer's work takes,
+    /// extends and puts back; in the browser a list for each piece.
+    lists: Vec<gfx.List>
+    /// Cleared lists, kept for their ring memory.
+    spare: Vec<gfx.List>
+    /// Submissions of this batch so far, and the lists they carried.
+    submits: u64
+    command_buffers: u64
+    /// The serial of the latest submission of this batch not yet taken as a field's end.
+    last: Option<u64>
+}
+
+/// The list one renderer records into. Each finished piece of work is submitted at once, or queued
+/// in the device's batch when the renderer defers.
+pub struct Submission {
+    /// Record into it after `Device.begin_work`.
+    pub list: gfx.List
+    pub deferred: bool
+    /// `list` is the batch's, taken for a piece of work that is not finished.
+    taken: bool
+    /// Vertex, index and uniform bytes this renderer queued in the batch since it was last
+    /// submitted.
+    pub queued_bytes: u64
+    submits: u64
+    command_buffers: u64
+    /// The serial of the latest immediate submission not yet taken as a field's end.
+    last: Option<u64>
+}
+
+pub fn Submission.new() -> Submission {
+    Submission { list: gfx.List.new(), deferred: false, taken: false, queued_bytes: 0, submits: 0, command_buffers: 0, last: .None }
+}
+
+/// Makes `s.list` ready for a piece of work, which `Device.push_work` ends. Renderers that share
+/// the batch record one after the other, never inside each other's pieces.
+pub fn Device.begin_work(mut d: Device, mut s: Submission) {
+    if !s.deferred || s.taken { return }
+    let last: Option<gfx.List> = if WEB { .None } else { d.batch.lists.try_pop() }
+    s.list = last ?? d.batch.spare.try_pop() ?? gfx.List.new()
+    s.taken = true
+}
+
+/// Ends a piece of work recorded into `s.list`: submits it, or leaves it in the batch.
+pub fn Device.push_work(mut d: Device, mut s: Submission) needs { gfx.Gpu } {
+    if s.deferred {
+        if !s.taken { return }
+        s.taken = false
+        // Else two renderers recorded at once.
+        assert WEB || d.batch.lists.is_empty()
+        d.batch.lists.push(std.mem.replace(mut s.list, gfx.List.new()))
+        return
+    }
+    s.submits += 1
+    s.command_buffers += 1
+    s.last = .Some(gfx.Gpu.submit(s.list))
+    s.list.reset()
+    d.release_unused()
+}
+
+/// Submits the batch, including the work other renderers added to it.
+pub fn Device.finish_batch(mut d: Device, mut s: Submission) needs { gfx.Gpu } {
+    // Never inside a piece of work.
+    assert !s.taken
+    s.queued_bytes = 0
+    if s.deferred && !d.batch.lists.is_empty() {
+        let lists = std.mem.take(mut d.batch.lists)
+        d.batch.submits += 1
+        d.batch.command_buffers += lists.len()
+        for at in 0..lists.len() {
+            d.batch.last = .Some(gfx.Gpu.submit(lists[at]))
+            lists[at].reset()
+        }
+        d.batch.spare.append_move(move lists)
+    }
+    d.release_unused()
+}
+
+/// The latest submission of this renderer's lists since the last call, batched (by any renderer
+/// that defers) or immediate. Everything recorded before it reaches the GPU with it.
+pub fn Device.take_submitted(mut d: Device, mut s: Submission) -> Option<u64> {
+    let own = std.mem.replace(mut s.last, .None)
+    if !s.deferred { return own }
+    let batched = std.mem.replace(mut d.batch.last, .None)
+    if batched is .Some(_) { batched } else { own }
+}
+
+/// Submissions and lists of this renderer, immediate and batched.
+pub fn Device.submission_counts(d: Device, s: Submission) -> (u64, u64) {
+    if s.deferred { (s.submits + d.batch.submits, s.command_buffers + d.batch.command_buffers) } else { (s.submits, s.command_buffers) }
+}
+
+/// Discards what was never submitted, when the renderers go away.
+pub fn Device.discard_batch(mut d: Device) {
+    let lists = std.mem.take(mut d.batch.lists)
+    for at in 0..lists.len() { lists[at].reset() }
+}
+
+/// A new number for an asynchronous call.
+pub fn Device.ticket(mut d: Device) -> u64 {
+    d.last_ticket += 1
+    d.last_ticket
+}
+
+/// Takes over what the back end has finished.
+pub fn Device.collect_settlements(mut d: Device) needs { gfx.Gpu } {
+    while gfx.Gpu.next_settlement() is .Some(settled) {
+        if d.abandoned.find_index({ ticket => ticket == settled.ticket }) is .Some(at) {
+            d.abandoned[at] = d.abandoned[d.abandoned.len() - 1]
+            d.abandoned.truncate(d.abandoned.len() - 1)
+            if settled.value != 0 { gfx.Gpu.release_pipeline(gfx.Pipeline { bits: settled.value }) }
+        } else {
+            d.settled.push(move settled)
+        }
+    }
+}
+
+/// The outcome of a finished call, once.
+pub fn Device.take_settled(mut d: Device, ticket: u64) -> Option<gfx.Settlement> {
+    let .Some(at) = d.settled.find_index({ settled => settled.ticket == ticket }) else { return .None }
+    d.settled.try_remove(at)
+}
+
+/// Lets go of the pipeline this ticket stands for, now or when it is finished.
+pub fn Device.abandon(mut d: Device, ticket: u64) needs { gfx.Gpu } {
+    if d.take_settled(ticket) is .Some(settled) {
+        if settled.value != 0 { gfx.Gpu.release_pipeline(gfx.Pipeline { bits: settled.value }) }
+    } else {
+        d.abandoned.push(ticket)
+    }
+}
+
+/// Whether this call has finished, once the back end's settlements are collected.
+pub fn Device.has_settled(d: Device, ticket: u64) -> bool { d.settled.find_index({ settled => settled.ticket == ticket }) is .Some(_) }
+
+priv fn drop_during_a_batch() needs { gfx.Gpu, std.test.Asserts } {
+    let desc = gfx.TextureDesc { width: 4, height: 4, roles: gfx.SAMPLED }
+    let d = Device.new()
+    let field = Submission.new()
+    field.deferred = true
+    let named = d.create(desc)
+    d.begin_work(mut field)
+    d.push_work(mut field)
+    d.drop(named.id)
+    // A picture shown now must not free what the recorded work names: the slot of its id is not given out again.
+    d.release_unused()
+    let other = d.create(desc)
+    assert other.id.slot() != named.id.slot()
+    d.finish_batch(mut field)
+    assert d.create(desc).id.slot() == named.id.slot()
+}
+
+test "what a recorded and unsubmitted batch may name is not released" {
+    let gpu = std.sync.Shared.new_mutex<gfx.Null>(gfx.Null.new())
+    provide { gfx.NullGpu(gpu) } { drop_during_a_batch() }
+    std.sync.Shared.release_mutex(move gpu)
+}

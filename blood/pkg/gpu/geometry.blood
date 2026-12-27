@@ -1,0 +1,502 @@
+/// The vertices and indices of draws, as the shaders read them.
+namespace gpu
+
+priv const NO_OFFSET: u32 = 0xff
+
+/// Where a CPU-path vertex keeps its values: the clip position, then the colours and texture
+/// coordinates of its inputs in order, packed.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub stride: u32
+    pub inputs: shader.VertexInputs
+    priv coords: [u32; 8]
+}
+
+pub fn Layout.new(inputs: shader.VertexInputs) -> Layout {
+    let own = shader.VertexInputs { rasters: inputs.rasters & 3, coords: inputs.coords & 0xff }
+    let offset: u32 = 16 + 16 * own.rasters.popcount()
+    let coords: [u32; 8] = [NO_OFFSET; 8]
+    for index in 0u32..8 {
+        if own.coord(index) {
+            coords[index.to_u64()] = offset
+            offset += 12
+        }
+    }
+    Layout { stride: offset, inputs: own, coords }
+}
+
+/// The vertex attributes at the shader's locations: position 0, colours 1-2, coordinates 3-10.
+pub fn Layout.attributes(l: Layout) -> Vec<gfx.VertexAttribute> {
+    let all = Vec.with_capacity<gfx.VertexAttribute>(11)
+    all.push(gfx.VertexAttribute { format: .Float32x4, offset: 0, location: 0 })
+    let offset: u32 = 16
+    for index in 0u32..2 {
+        if l.inputs.raster(index) {
+            all.push(gfx.VertexAttribute { format: .Float32x4, offset, location: 1 + index })
+            offset += 16
+        }
+    }
+    for index in 0u32..8 {
+        if l.inputs.coord(index) {
+            all.push(gfx.VertexAttribute { format: .Float32x3, offset, location: 3 + index })
+            offset += 12
+        }
+    }
+    all
+}
+
+const EFB_SIZE: [f32; 2] = [640.0, 528.0]
+
+
+
+/// The vertices of a draw whose batch is already decoded. The renderer is given no other.
+@inline
+fn draw_vertices(draw: render.Draw) -> [gx.Vertex] {
+    let .Decoded(vertices) = draw.vertices else {
+        assert false
+        return draw_vertices(draw)
+    }
+    vertices.view_of()
+}
+
+priv fn scissor_axis(low: u32, high: u32, offset: u32, limit: u32) -> (u32, u32) {
+    let start = std.num.min((low & 4095).saturating_sub(offset), limit)
+    let end = std.num.min(((high & 4095) + 1).saturating_sub(offset), limit)
+    (start, end.saturating_sub(start))
+}
+
+pub fn scissor(state: gx.State) -> render.Rect {
+    let offset = state.bp(0x59)
+    let low = state.bp(0x20)
+    let high = state.bp(0x21)
+    let (x, width) = scissor_axis(low >> 12, high >> 12, (offset & 1023) * 2, render.WIDTH)
+    let (y, height) = scissor_axis(low, high, ((offset >> 10) & 1023) * 2, render.HEIGHT)
+    render.Rect { x, y, width, height }
+}
+
+/// The guest pixels the draw may cover: its scissor around its transformed vertices. None when it
+/// covers nothing.
+fn covered(draw: render.Draw) -> Option<render.Rect> {
+    let layout = Layout.new(shader.ALL_INPUTS)
+    let cache = transform.Cache.new()
+    let out = Packed.new()
+    append_shapes(draw, mut cache, mut out, .None, layout, false)
+    let area = scissor(draw.state)
+    let low: [f32; 2] = [std.f32.INFINITY; 2]
+    let high: [f32; 2] = [std.f32.NEG_INFINITY; 2]
+    for vertex in 0..vertex_count(out.vertices, layout.stride).to_u64() {
+        let at = vertex * layout.stride.to_u64()
+        let x = f32.from_bits(std.bytes.load_u32_le(out.vertices, at))
+        let y = f32.from_bits(std.bytes.load_u32_le(out.vertices, at + 4))
+        let w = f32.from_bits(std.bytes.load_u32_le(out.vertices, at + 12))
+        if w <= 0.0 { return .Some(area) }
+        let place: [f32; 2] = [(x / w + 1.0) / 2.0 * EFB_SIZE[0], (1.0 - y / w) / 2.0 * EFB_SIZE[1]]
+        for axis in 0..2 {
+            low[axis] = std.f32.min(low[axis], place[axis])
+            high[axis] = std.f32.max(high[axis], place[axis])
+        }
+    }
+    let (x, width) = covered_axis(area.x, area.width, low[0], high[0])
+    let (y, height) = covered_axis(area.y, area.height, low[1], high[1])
+    if width == 0 || height == 0 { return .None }
+    .Some(render.Rect { x, y, width, height })
+}
+
+priv fn covered_axis(start: u32, length: u32, low: f32, high: f32) -> (u32, u32) {
+    let end = std.num.min(start + length, std.f32.max(high, 0.0).ceil().to_u32_sat())
+    let first = std.num.max(start, std.f32.max(low, 0.0).to_u32_sat())
+    (first, end.saturating_sub(first))
+}
+
+/// The texture maps a draw has an image for, and of those the ones whose level of detail can
+/// change what they sample.
+@derive(Copy)
+pub struct DrawMaps { pub present: u32, pub gradients: u32 }
+
+pub fn DrawMaps.of(draw: render.Draw, images: render.Images) -> DrawMaps {
+    let maps = DrawMaps { present: 0, gradients: 0 }
+    for map in 0..8u64 {
+        let id = draw.inputs.images[map]
+        if id == 0 { continue }
+        let bit = 1u32 << map.to_u32()
+        maps.present |= bit
+        assert images.contains(id)
+        if images.get(id) is .Some(image) && Sampling.of_map(draw.state, map).depends_on_gradients(image.levels.len()) {
+            maps.gradients |= bit
+        }
+    }
+    maps
+}
+
+/// The maps that sample the same at every level of detail (`shader.Key.with_lod_free_maps`). The
+/// texture bound for a map has the image's levels: an upload has all of them, and a retained EFB
+/// copy stands only for a one-level image.
+@inline
+pub fn DrawMaps.lod_free(m: DrawMaps) -> u32 { m.present & ~m.gradients }
+
+/// Whether the draw's triangles share their vertices through indices: those of strips, fans and
+/// quads do. On Metal, sharing indices can change texture derivatives at a common edge, so unless
+/// `share_gradient_vertices` says the back end's derivatives do not depend on it, a draw keeps
+/// independent vertices when those derivatives affect its texture sampling.
+@inline
+pub fn use_indices(draw: render.Draw, maps: DrawMaps, share_gradient_vertices: bool) -> bool {
+    draw.primitive != .Triangles && (share_gradient_vertices || maps.gradients == 0)
+}
+
+/// Whether the fast transform takes draws of `primitive`: triangles of any kind.
+@inline
+pub fn fast_primitive(primitive: gx.Primitive) -> bool { primitive is .Triangles | .TriangleStrip | .TriangleFan | .Quads }
+
+/// The first pixel whose centre is at or past an edge.
+priv fn pixel_edge(value: f32, scale: f32) -> u32 { (value * scale - 0.5).ceil().to_u32_sat() }
+
+/// A scissor rectangle in device pixels of `scale` per EFB pixel, limited to the pixels whose
+/// centres are inside the GX viewport of `state`: what the GX x and y clip planes keep of a
+/// triangle in front of the eye, which the fast transform leaves the GPU to clip only at the edges
+/// of the EFB.
+pub fn within_viewport(rect: gfx.Rect, state: gx.State, scale: u32) -> gfx.Rect {
+    let .Some(bounds) = transform.viewport_bounds(state) else { return rect }
+    let s = scale.to_f32()
+    let x = std.num.max(rect.x, pixel_edge(bounds[0], s))
+    let y = std.num.max(rect.y, pixel_edge(bounds[1], s))
+    let right = std.num.min(rect.x + rect.width, pixel_edge(bounds[2], s))
+    let bottom = std.num.min(rect.y + rect.height, pixel_edge(bounds[3], s))
+    gfx.Rect { x, y, width: right.saturating_sub(x), height: bottom.saturating_sub(y) }
+}
+
+/// The CPU-path bytes of a batch.
+pub struct Packed { pub vertices: Vec<u8>, pub indices: Vec<u8> }
+
+pub fn Packed.new() -> Packed { Packed { vertices: Vec.new(), indices: Vec.new() } }
+
+/// The fast transform's position pass of the draws `counts` divides the vertices of `draw` into,
+/// or of one draw when it is empty. It finds whether anything is packed before the vertex layout
+/// is chosen.
+@inline
+pub fn begin_fast_run(draw: render.Draw, counts: [u16], mut cache: transform.Cache) -> transform.FastPass {
+    cache.begin_run(draw.state, draw.primitive, draw_vertices(draw), counts, EFB_SIZE)
+}
+
+/// Appends the triangles of a draw whose position pass `begin_fast_run` has just done, or all of
+/// its shapes through the exact transform when it needs that. `out.vertices` must already end at a
+/// whole vertex of `layout` (`align_vertices`).
+pub fn finish_fast(draw: render.Draw, pass: transform.FastPass, mut cache: transform.Cache, mut out: Packed, layout: Layout, indexed: bool) {
+    match pass {
+        .Exact => append_shapes(draw, mut cache, mut out, .None, layout, indexed)
+        .Done(_) => {}
+        .Pending(_) => {
+            let output = transform.FastOutput {
+                rasters: layout.inputs.rasters.to_u8(), coords: layout.inputs.coords.to_u8(), device: EFB_SIZE, indexed
+            }
+            let _ = cache.finish(draw.state, draw.primitive, draw_vertices(draw), output, mut out.vertices, mut out.indices)
+            // Triangle lists are drawn without indices, so their exact triangles are too.
+            let packer = Loose { out: std.mem.replace(mut out, Packed.new()), layout, indexed: indexed && draw.primitive != .Triangles }
+            cache.emit_exact(draw.state, EFB_SIZE, mut packer)
+            out = move packer.out
+        }
+    }
+}
+
+/// Triangles that share no vertices with each other.
+struct Loose { out: Packed, layout: Layout, indexed: bool }
+
+priv fn Loose.corner(mut l: Loose, p: transform.PointRef) {
+    if l.indexed { l.out.indices.push_u32_le(vertex_count(l.out.vertices, l.layout.stride)) }
+    pack_vertex(mut l.out.vertices, p, p.device, l.layout)
+}
+
+impl transform.Shapes for Loose {
+    fn triangle(mut l: Loose, a: transform.PointRef, b: transform.PointRef, c: transform.PointRef) {
+        l.corner(a)
+        l.corner(b)
+        l.corner(c)
+    }
+    fn line(mut l: Loose, a: transform.PointRef, b: transform.PointRef) {}
+    fn point(mut l: Loose, a: transform.PointRef) {}
+}
+
+/// A wide-screen mapping and the render width it maps to.
+@derive(Copy)
+pub struct Widened { pub horizontal: transform.HorizontalMapping, pub width: f32 }
+
+/// How lines and points grow into quads.
+struct Shaper {
+    out: Packed
+    layout: Layout
+    indexed: bool
+    offset: TextureOffset
+    /// Half a line's width and half a point's size.
+    line: f32
+    point: f32
+    width: f32
+    // The last vertices packed, by the low bits of their number in the draw.
+    recent_keys: [u64; 4]
+    recent: [u32; 4]
+    next: u32
+}
+
+priv const NO_SOURCE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Appends the draw's shapes through the exact transform as vertices of `layout`, through indices
+/// when `indexed` (`use_indices`). `out.vertices` must already end at a whole vertex of that layout
+/// (`align_vertices`); indices count vertices from its start.
+pub fn append_shapes(draw: render.Draw, mut cache: transform.Cache, mut out: Packed, mapping: Option<Widened>, layout: Layout, indexed: bool) {
+    let size = draw.state.bp(0x22)
+    let line = (size & 255).to_f32() / 12.0
+    let point = ((size >> 8) & 255).to_f32() / 12.0
+    let offset = match draw.primitive {
+        .Lines | .LineStrip => {
+            if line == 0.0 { return }
+            TextureOffset.new(draw.state, size, 16, 18)
+        }
+        .Points => {
+            if point == 0.0 { return }
+            TextureOffset.new(draw.state, size, 19, 19)
+        }
+        _ => TextureOffset { mask: 0, delta: 0.0 }
+    }
+    let vertices = draw_vertices(draw)
+    let count = vertices.len()
+    let triangles = match draw.primitive {
+        .Triangles => count / 3
+        .Quads => count / 4 * 2
+        .TriangleStrip | .TriangleFan => count.saturating_sub(2)
+        _ => 0
+    }
+    let stride = layout.stride.to_u64()
+    if triangles != 0 {
+        if indexed {
+            out.vertices.reserve(count * stride)
+            out.indices.reserve(triangles * 12)
+        } else {
+            out.vertices.reserve(triangles * 3 * stride)
+        }
+    }
+    let horizontal: Option<transform.HorizontalMapping> = .None
+    let width = EFB_SIZE[0]
+    if mapping is .Some(m) {
+        horizontal = .Some(m.horizontal)
+        width = m.width
+    }
+    let next = vertex_count(out.vertices, layout.stride)
+    let shaper = Shaper {
+        out: std.mem.replace(mut out, Packed.new()), layout, indexed, offset, line, point, width
+        recent_keys: [NO_SOURCE; 4], recent: [0; 4], next
+    }
+    // Triangles' points carry their device positions, worked out with the transform's vertex
+    // lanes; lines and points move theirs first and work them out again.
+    cache.emit_shapes(draw.state, draw.primitive, vertices, horizontal, .Some([width, EFB_SIZE[1]]), mut shaper)
+    out = move shaper.out
+}
+
+/// The index of `p`, packed unless it is one of the last few.
+@inline
+priv fn Shaper.share(mut s: Shaper, p: transform.PointRef) -> u32 {
+    let source = p.source_index() ?? NO_SOURCE
+    let bucket = source & 3
+    if source != NO_SOURCE && s.recent_keys[bucket] == source { return s.recent[bucket] }
+    let vertex = s.next
+    s.next = vertex.wrapping_add(1)
+    pack_vertex(mut s.out.vertices, p, p.device, s.layout)
+    if source != NO_SOURCE {
+        s.recent_keys[bucket] = source
+        s.recent[bucket] = vertex
+    }
+    vertex
+}
+
+impl transform.Shapes for Shaper {
+    fn triangle(mut s: Shaper, a: transform.PointRef, b: transform.PointRef, c: transform.PointRef) {
+        if s.indexed {
+            let first = s.share(a)
+            let second = s.share(b)
+            let third = s.share(c)
+            s.out.indices.push_u64_le(first.to_u64() | (second.to_u64() << 32))
+            s.out.indices.push_u32_le(third)
+        } else {
+            pack_vertex(mut s.out.vertices, a, a.device, s.layout)
+            pack_vertex(mut s.out.vertices, b, b.device, s.layout)
+            pack_vertex(mut s.out.vertices, c, c.device, s.layout)
+        }
+    }
+
+    fn line(mut s: Shaper, a: transform.PointRef, b: transform.PointRef) {
+        let flat = (a.position[0] - b.position[0]).abs() > (a.position[1] - b.position[1]).abs()
+        let x = if flat { 0.0 } else { s.line }
+        let y = if flat { s.line } else { 0.0 }
+        let start = s.out.vertices.len()
+        s.corner(a, [-x, -y], [0.0, 0.0])
+        s.corner(b, [-x, -y], [0.0, 0.0])
+        s.corner(b, [x, y], [1.0, 1.0])
+        s.corner(a, [x, y], [1.0, 1.0])
+        s.close_quad(start)
+    }
+
+    fn point(mut s: Shaper, a: transform.PointRef) {
+        let h = s.point
+        let start = s.out.vertices.len()
+        s.corner(a, [-h, -h], [0.0, 0.0])
+        s.corner(a, [h, -h], [1.0, 0.0])
+        s.corner(a, [h, h], [1.0, 1.0])
+        s.corner(a, [-h, h], [0.0, 1.0])
+        s.close_quad(start)
+    }
+}
+
+/// One corner of a line's or point's quad, moved by `shift`, with its coordinates offset by
+/// `corner` where the registers ask for it.
+priv fn Shaper.corner(mut s: Shaper, p: transform.PointRef, shift: [f32; 2], corner: [f32; 2]) {
+    let position = p.position
+    position[0] += shift[0]
+    position[1] += shift[1]
+    let start = s.out.vertices.len()
+    pack_vertex(mut s.out.vertices, p, transform.device_position(position, s.width, EFB_SIZE[1]), s.layout)
+    let mask = s.offset.mask
+    while mask != 0 {
+        let coord = mask.trailing_zeros().to_u64()
+        mask &= mask - 1
+        // A coordinate the layout leaves out is one no shader of the draw reads.
+        if s.layout.coords[coord] == NO_OFFSET { continue }
+        let at = start + s.layout.coords[coord].to_u64()
+        let stq: [f32; 3] = if coord < p.textures().len() { p.textures()[coord] } else { [0.0; 3] }
+        let q = if stq[2] == 0.0 { 1.0 } else { stq[2] }
+        s.out.vertices.put_u32_le(at, (stq[0] + q * s.offset.delta * corner[0]).to_bits())
+        s.out.vertices.put_u32_le(at + 4, (stq[1] + q * s.offset.delta * corner[1]).to_bits())
+    }
+}
+
+/// Makes two triangles of the four corners that start at byte `start`.
+priv fn Shaper.close_quad(mut s: Shaper, start: u64) {
+    let stride = s.layout.stride.to_u64()
+    if s.indexed {
+        let base = (start / stride).to_u32()
+        for corner in [0u32, 1, 2, 0, 2, 3] { s.out.indices.push_u32_le(base + corner) }
+        return
+    }
+    // The first three corners are already in order. The second triangle is the first, the third
+    // and the fourth, which moves to the end.
+    s.out.vertices.resize_u8(start + 6 * stride, 0)
+    s.out.vertices.copy_within(start + 5 * stride, start + 3 * stride, stride)
+    s.out.vertices.copy_within(start + 4 * stride, start + 2 * stride, stride)
+    s.out.vertices.copy_within(start + 3 * stride, start, stride)
+}
+
+@derive(Copy)
+struct TextureOffset { mask: u32, delta: f32 }
+
+fn TextureOffset.new(state: gx.State, size: u32, shift: u32, flag: u32) -> TextureOffset {
+    let deltas: [f32; 8] = [0.0, 0.0625, 0.125, 0.25, 0.5, 1.0, 0.0, 0.0]
+    let mask: u32 = 0
+    for coord in 0u8..8 {
+        if state.bp(0x30 + coord * 2) & (1u32 << flag) != 0 { mask |= 1u32 << coord.to_u32() }
+    }
+    TextureOffset { mask, delta: deltas[((size >> shift) & 7).to_u64()] }
+}
+
+@inline
+pub fn vertex_count(bytes: [u8], stride: u32) -> u32 { (bytes.len() / stride.to_u64()).to_u32() }
+
+/// The part of `scissor` that triangles with these vertices can touch on a target of `size` pixels.
+/// `vertex` gives the number of each of the `count` corners.
+@inline
+pub fn touched(scissor: gfx.Rect, size: [u32; 2], vertices: [u8], stride: u32, count: u64, vertex: |u64| -> u64) -> gfx.Rect {
+    let wide = size[0].to_f32()
+    let tall = size[1].to_f32()
+    let low: [f32; 2] = [std.f32.INFINITY; 2]
+    let high: [f32; 2] = [-std.f32.INFINITY; 2]
+    for corner in 0..count {
+        let at = vertex(corner) * stride.to_u64()
+        let x = f32.from_bits(std.bytes.load_u32_le(vertices, at))
+        let y = f32.from_bits(std.bytes.load_u32_le(vertices, at + 4))
+        let w = f32.from_bits(std.bytes.load_u32_le(vertices, at + 12))
+        // Behind the eye, or no number: the triangle may reach anywhere.
+        if !(w > 0.0 && x.is_finite() && y.is_finite()) { return scissor }
+        let place: [f32; 2] = [(x / w + 1.0) * 0.5 * wide, (1.0 - y / w) * 0.5 * tall]
+        for i in 0..2u64 {
+            low[i] = std.f32.min(low[i], place[i])
+            high[i] = std.f32.max(high[i], place[i])
+        }
+    }
+    // A pixel more on each side covers rounding here and in the GPU.
+    let left = std.f32.max(low[0].floor() - 1.0, 0.0).to_u32_sat()
+    let top = std.f32.max(low[1].floor() - 1.0, 0.0).to_u32_sat()
+    let right = std.f32.max(high[0].ceil() + 1.0, 0.0).to_u32_sat()
+    let bottom = std.f32.max(high[1].ceil() + 1.0, 0.0).to_u32_sat()
+    let area = scissor.shared(gfx.Rect { x: left, y: top, width: right.saturating_sub(left), height: bottom.saturating_sub(top) })
+    if !area.is_empty() { return area }
+    // Nothing of it shows, but a pass area without pixels would mean the whole picture.
+    gfx.Rect { x: scissor.x, y: scissor.y, width: std.num.min(scissor.width, 1), height: std.num.min(scissor.height, 1) }
+}
+
+/// Pads `bytes` with zeros to a whole number of `stride`-byte vertices and returns that number: the
+/// index of the next vertex appended with this stride. Draws of different layouts share one vertex
+/// buffer this way, each indexing it with its own stride.
+@inline
+pub fn align_vertices(mut bytes: Vec<u8>, stride: u32) -> u32 {
+    let step = stride.to_u64()
+    let count = (bytes.len() + step - 1) / step
+    if count * step != bytes.len() { bytes.resize_u8(count * step, 0) }
+    count.to_u32()
+}
+
+@inline(always)
+priv fn pair(a: f32, b: f32) -> u64 { a.to_bits().to_u64() | (b.to_bits().to_u64() << 32) }
+
+/// Appends the device position, then each colour and texture coordinate the layout keeps, in
+/// order. One past the point's own is zero, as the GPU would interpolate it.
+@inline
+priv fn pack_vertex(mut bytes: Vec<u8>, p: transform.PointRef, device: [f32; 4], layout: Layout) {
+    let at = bytes.len()
+    bytes.resize_u8(at + layout.stride.to_u64(), 0)
+    bytes.put_u64_le(at, pair(device[0], device[1]))
+    bytes.put_u64_le(at + 8, pair(device[2], device[3]))
+    at += 16
+    let colours = p.colours()
+    for index in 0u32..2 {
+        if !layout.inputs.raster(index) { continue }
+        if index.to_u64() < colours.len() {
+            let c = colours[index.to_u64()]
+            bytes.put_u64_le(at, pair(c[0], c[1]))
+            bytes.put_u64_le(at + 8, pair(c[2], c[3]))
+        }
+        at += 16
+    }
+    let coords = p.textures()
+    let mask = layout.inputs.coords
+    while mask != 0 {
+        let index = mask.trailing_zeros().to_u64()
+        mask &= mask - 1
+        if index < coords.len() {
+            let t = coords[index]
+            bytes.put_u64_le(at, pair(t[0], t[1]))
+            bytes.put_u32_le(at + 8, t[2].to_bits())
+        }
+        at += 12
+    }
+}
+
+/// `touched` for one triangle of clip positions x, y and w.
+priv fn triangle_area(scissor: gfx.Rect, corners: [[f32; 3]; 3]) -> gfx.Rect {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.resize_u8(48, 0)
+    for n in 0..3u64 {
+        let at: [u64; 3] = [0, 4, 12]
+        for i in 0..3u64 { std.bytes.store_u32_le_slice(mut bytes, n * 16 + at[i], corners[n][i].to_bits()) }
+    }
+    touched(scissor, [640, 480], bytes, 16, 3) { corner => corner }
+}
+
+test "the touched area holds every visible triangle" {
+    let all = gfx.Rect { width: 640, height: 480 }
+    // The upper left quarter, with a pixel of margin, whatever the perspective.
+    let quarter: [[f32; 3]; 3] = [[-1.0, 1.0, 1.0], [0.0, 1.0, 1.0], [-2.0, 0.0, 2.0]]
+    assert triangle_area(all, quarter) == gfx.Rect { width: 321, height: 241 }
+    let part = gfx.Rect { x: 100, y: 200, width: 400, height: 200 }
+    assert triangle_area(part, quarter) == gfx.Rect { x: 100, y: 200, width: 221, height: 41 }
+    assert triangle_area(all, [[-9.0, 9.0, 1.0], [9.0, 9.0, 1.0], [-9.0, -9.0, 1.0]]) == all
+    // A corner behind the eye, or without a number, says nothing about the area.
+    let bad: [[f32; 3]; 3] = [[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [std.f32.NAN, 0.0, 1.0]]
+    for corner in bad { assert triangle_area(all, [quarter[0], quarter[1], corner]) == all }
+    // Off screen: one pixel, because an empty area would mean the whole target.
+    assert triangle_area(all, [[2.0, 0.0, 1.0], [3.0, 0.0, 1.0], [2.0, 1.0, 1.0]]) == gfx.Rect { width: 1, height: 1 }
+}

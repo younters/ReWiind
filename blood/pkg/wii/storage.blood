@@ -1,0 +1,737 @@
+/// The console's internal storage area: directories, files, open handles and what the host has
+/// to store.
+namespace wii.storage
+
+priv const CLUSTER_SIZE: u64 = 16_384
+priv const TOTAL_CLUSTERS: u64 = 32_768
+priv const RESERVED_CLUSTERS: u64 = 256
+priv const USABLE_CLUSTERS: u64 = TOTAL_CLUSTERS - RESERVED_CLUSTERS
+priv const TOTAL_INODES: u64 = 6_143
+priv const MAX_OPEN_FILES: u64 = 16
+priv const MAX_DEPTH: u64 = 8
+priv const MAX_PATH_LENGTH: u64 = 63
+priv const MAX_COMPONENT_LENGTH: u64 = 12
+priv const MAX_FILE_SIZE: u64 = USABLE_CLUSTERS * CLUSTER_SIZE
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid
+    Denied
+    Exists
+    NotFound
+    NoInodes
+    NoClusters
+    TooManyOpen
+    TooDeep
+    InUse
+    Busy
+}
+
+pub fn Error.code(e: Error) -> i32 {
+    match e {
+        .Invalid => -101
+        .Denied => -102
+        .Exists => -105
+        .NotFound => -106
+        .NoInodes => -107
+        .NoClusters => -108
+        .TooManyOpen => -109
+        .TooDeep => -110
+        .InUse => -111
+        .Busy => -118
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid => "invalid storage argument"
+        .Denied => "storage access denied"
+        .Exists => "storage entry already exists"
+        .NotFound => "storage entry not found"
+        .NoInodes => "no free storage inodes"
+        .NoClusters => "no free storage clusters"
+        .TooManyOpen => "too many open storage files"
+        .TooDeep => "storage directory is too deep"
+        .InUse => "storage entry is in use"
+        .Busy => "storage entry is busy"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Attributes {
+    pub owner: u32 = 0
+    pub group: u16 = 0
+    pub owner_access: u8 = 0
+    pub group_access: u8 = 0
+    pub other_access: u8 = 0
+    pub flags: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub cluster_size: u32
+    pub free_clusters: u32
+    pub used_clusters: u32
+    pub bad_clusters: u32
+    pub reserved_clusters: u32
+    pub free_inodes: u32
+    pub used_inodes: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Start, Current, End }
+
+@derive(Copy, Eq, Show)
+pub struct Handle { pub number: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Access {
+    pub read: bool = false
+    pub write: bool = false
+}
+
+@derive(Eq)
+pub enum Change {
+    Directory { path: str, attributes: Attributes }
+    File { path: str, attributes: Attributes, contents: Vec<u8> }
+    /// `prefix`, then zeros up to `length`.
+    SparseFile { path: str, attributes: Attributes, prefix: Vec<u8>, length: u64 }
+    Removed { path: str }
+    /// The next change takes a file away that is newer than a loaded state: the host puts a copy
+    /// aside first (spec 06e section 6).
+    Keep { path: str }
+}
+
+priv struct FileData {
+    contents: Vec<u8> = []
+    /// The length of a sparse file, whose `contents` may be shorter.
+    length: Option<u64> = .None
+    dirty: bool = false
+    /// A boot preference changes guest reads without dirtying the file: offset and value.
+    read_override: Option<(u64, u8)> = .None
+}
+
+priv fn file_len(f: FileData) -> u64 { f.length ?? f.contents.len() }
+
+priv fn FileData.change(f: FileData, path: str, attributes: Attributes) -> Change {
+    match f.length {
+        .Some(length) => .SparseFile {
+            path: path.clone(), attributes: attributes, prefix: f.contents.clone(), length: length,
+        }
+        .None => .File { path: path.clone(), attributes: attributes, contents: f.contents.clone() }
+    }
+}
+
+/// A file or a directory. A deleted entry keeps its place, not `live`.
+priv struct Entry {
+    live: bool = true
+    name: str
+    parent: Option<u64>
+    attributes: Attributes
+    directory: bool
+    /// A directory's entries.
+    children: Vec<u64> = []
+    /// A file's contents.
+    file: FileData = FileData {}
+}
+
+@derive(Copy)
+priv struct OpenFile {
+    handle: Handle
+    entry: u64
+    read: bool
+    write: bool
+    position: u32
+    es_content: bool
+}
+
+pub struct Storage {
+    priv entries: Vec<Entry>
+    /// By handle, lowest first.
+    priv handles: Vec<OpenFile>
+    priv next_handle: u64
+    priv changes: Vec<Change>
+    priv used_clusters: u64
+    priv used_inodes: u64
+    /// Files newer than the state the guest's memory came from, sorted.
+    priv newer: Vec<str>
+    /// What the console's settings say of the picture's shape, once read and until a file changes (`State.widescreen_preference`).
+    pub widescreen: Option<Option<bool>> = .None
+}
+
+pub fn Storage.new() -> Storage {
+    let root = Entry { name: "", parent: .None, attributes: Attributes {}, directory: true }
+    Storage {
+        entries: [root]
+        handles: []
+        next_handle: 0
+        changes: []
+        used_clusters: 0
+        used_inodes: 1
+        newer: []
+    }
+}
+
+pub fn Storage.create_directory(mut s: Storage, path: str, attributes: Attributes) -> () fails { Error } {
+    s.create_entry(path, attributes, true)?
+}
+
+pub fn Storage.create_file(mut s: Storage, path: str, attributes: Attributes) -> () fails { Error } {
+    s.create_entry(path, attributes, false)?
+}
+
+pub fn Storage.delete(mut s: Storage, path: str) -> () fails { Error } {
+    let components = parse_path(path)?
+    if components.is_empty() { fail .Invalid }
+    s.delete_entry(s.find(components)?, path, true)?
+}
+
+pub fn Storage.rename(mut s: Storage, from: str, to: str) -> () fails { Error } {
+    s.widescreen = .None
+    let from_components = parse_path(from)?
+    let to_components = parse_path(to)?
+    if from_components.is_empty() || to_components.is_empty() { fail .Invalid }
+    let last = to_components.len() - 1
+
+    let source = s.find(from_components)?
+    let parent = s.find(to_components[..last])?
+    if !s.entries[parent].directory { fail .NotFound }
+    if from == to { return }
+    if s.entries[source].directory && s.is_within(parent, source) { fail .Invalid }
+
+    let replaced = s.child(parent, to_components[last])
+    for open in s.handles {
+        if s.is_within(open.entry, source) || replaced == .Some(open.entry) { fail .Busy }
+    }
+    if replaced is .Some(old) {
+        if s.entries[source].directory || s.entries[old].directory { fail .Exists }
+    }
+    s.check_rename_geometry(source, last + 1, to.len())?
+
+    // The renamed file takes the replaced one's place in the directory.
+    let next_sibling: Option<u64> = .None
+    if replaced is .Some(old) {
+        let after = false
+        for child in s.entries[parent].children {
+            if after && child != source {
+                next_sibling = .Some(child)
+                break
+            }
+            if child == old { after = true }
+        }
+        s.remove_subtree(old)
+    }
+    if s.entries[source].parent is .Some(old_parent) { s.remove_child(old_parent, source) }
+
+    s.entries[source].name = to_components[last].clone()
+    s.entries[source].parent = .Some(parent)
+    let position = s.entries[parent].children.len()
+    if next_sibling is .Some(next) {
+        position = s.entries[parent].children.find_index { child => child == next } ?? position
+    }
+    s.entries[parent].children.insert(position, source) ?? ()
+
+    s.record(.Removed { path: from.clone() })
+    s.record_subtree(source, to)
+}
+
+pub fn Storage.read_directory(s: Storage, path: str) -> Vec<str> fails { Error } {
+    let entry = s.find(parse_path(path)?)?
+    if !s.entries[entry].directory { fail .Invalid }
+    [s.entries[child].name.clone() for child in s.entries[entry].children]
+}
+
+pub fn Storage.attributes(s: Storage, path: str) -> Attributes fails { Error } {
+    s.entries[s.find(parse_path(path)?)?].attributes
+}
+
+/// Whether nothing is stored at a valid `path`.
+pub fn Storage.is_missing(s: Storage, path: str) -> bool {
+    try { s.attributes(path)?; false } catch { e => e == .NotFound }
+}
+
+pub fn Storage.set_attributes(mut s: Storage, path: str, attributes: Attributes) -> () fails { Error } {
+    let id = s.find(parse_path(path)?)?
+    s.entries[id].attributes = attributes
+    if s.entries[id].directory {
+        s.record(.Directory { path: path.clone(), attributes: attributes })
+    } else if !s.entries[id].file.dirty {
+        let change = s.entries[id].file.change(path, attributes)
+        s.record(move change)
+    }
+}
+
+/// Clusters and inodes used by `path` and everything in it.
+pub fn Storage.usage(s: Storage, path: str) -> (u32, u32) fails { Error } {
+    let pending: Vec<u64> = [s.find(parse_path(path)?)?]
+    let clusters: u64 = 0
+    let inodes: u64 = 0
+    while pending.try_pop() is .Some(current) {
+        inodes += 1
+        if s.entries[current].directory {
+            for child in s.entries[current].children { pending.push(child) }
+        } else {
+            clusters += clusters_for(file_len(s.entries[current].file))
+        }
+    }
+    (clusters.to_u32(), inodes.to_u32())
+}
+
+pub fn Storage.stats(s: Storage) -> Stats {
+    Stats {
+        cluster_size: CLUSTER_SIZE.to_u32()
+        free_clusters: (USABLE_CLUSTERS - s.used_clusters).to_u32()
+        used_clusters: s.used_clusters.to_u32()
+        bad_clusters: 0
+        reserved_clusters: RESERVED_CLUSTERS.to_u32()
+        free_inodes: (TOTAL_INODES - s.used_inodes).to_u32()
+        used_inodes: s.used_inodes.to_u32()
+    }
+}
+
+pub fn Storage.open(mut s: Storage, path: str, access: Access) -> Handle fails { Error } {
+    s.open_handle(path, access, false)?
+}
+
+/// Title contents have their own share of the open files.
+pub fn Storage.open_content(mut s: Storage, path: str) -> Handle fails { Error } {
+    s.open_handle(path, Access { read: true }, true)?
+}
+
+priv fn Storage.open_handle(mut s: Storage, path: str, access: Access, es_content: bool) -> Handle fails { Error } {
+    let entry = s.find(parse_path(path)?)?
+    if s.entries[entry].directory { fail .Denied }
+    if !access.read && !access.write { fail .Invalid }
+    let open = s.handles.count { open => open.es_content == es_content }
+    if open >= MAX_OPEN_FILES || s.next_handle > std.u32.MAX.to_u64() { fail .TooManyOpen }
+    let handle = Handle { number: s.next_handle.to_u32() }
+    s.next_handle += 1
+    insert_handle(mut s, OpenFile {
+        handle: handle, entry: entry, read: access.read, write: access.write, position: 0, es_content: es_content,
+    })
+    handle
+}
+
+/// Keeps the list sorted; a handle that is there already is replaced.
+priv fn insert_handle(mut s: Storage, open: OpenFile) {
+    let at = s.handles.len()
+    while at > 0 && s.handles[at - 1].handle.number >= open.handle.number { at -= 1 }
+    if at < s.handles.len() && s.handles[at].handle == open.handle {
+        s.handles[at] = open
+    } else {
+        s.handles.insert(at, open) ?? ()
+    }
+}
+
+priv fn Storage.handle_index(s: Storage, handle: Handle) -> u64 fails { Error } {
+    for i in 0..s.handles.len() { if s.handles[i].handle == handle { return i } }
+    fail .Invalid
+}
+
+pub fn Storage.close(mut s: Storage, handle: Handle) -> () fails { Error } {
+    let index = s.handle_index(handle)?
+    let entry = s.handles[index].entry
+    let _ = s.handles.try_remove(index)
+    if !s.is_open(entry) { s.record_dirty(entry) }
+}
+
+priv fn Storage.is_open(s: Storage, entry: u64) -> bool { s.handles.any { open => open.entry == entry } }
+
+/// Records every file that was written and not closed yet.
+pub fn Storage.flush(mut s: Storage) {
+    for id in 0..s.entries.len() { if s.entries[id].live { s.record_dirty(id) } }
+}
+
+priv fn Storage.record_dirty(mut s: Storage, id: u64) {
+    if s.entries[id].directory || !s.entries[id].file.dirty { return }
+    let path = path_of(s, id)
+    s.record_subtree(id, path)
+}
+
+pub fn Storage.read(mut s: Storage, handle: Handle, length: u32) -> Vec<u8> fails { Error } {
+    let index = s.handle_index(handle)?
+    let open = s.handles[index]
+    if !open.read { fail .Denied }
+    if s.entries[open.entry].directory { fail .Invalid }
+    let start = open.position.to_u64()
+    let count = std.num.min(length.to_u64(), file_len(s.entries[open.entry].file) - start)
+    let end = start + count
+    let stored = s.entries[open.entry].file.contents.len()
+    let out: Vec<u8> = if start < stored {
+        s.entries[open.entry].file.contents.view_of()[start..std.num.min(end, stored)].to_vec()
+    } else {
+        []
+    }
+    out.resize_u8(count, 0)
+    if s.entries[open.entry].file.read_override is .Some(change) {
+        if change.0 >= start && change.0 < end { out[change.0 - start] = change.1 }
+    }
+    s.handles[index].position = end.to_u32()
+    out
+}
+
+pub fn Storage.write(mut s: Storage, handle: Handle, data: [u8]) -> u32 fails { Error } {
+    s.widescreen = .None
+    let index = s.handle_index(handle)?
+    let open = s.handles[index]
+    if !open.write { fail .Denied }
+    if data.is_empty() { return 0 }
+    if s.entries[open.entry].directory { fail .Invalid }
+    let old_size = file_len(s.entries[open.entry].file)
+    let start = open.position.to_u64()
+    let end = start + data.len()
+    if end > MAX_FILE_SIZE { fail .NoClusters }
+    let new_size = std.num.max(old_size, end)
+    let additional = clusters_for(new_size) - clusters_for(old_size)
+    if additional > USABLE_CLUSTERS - s.used_clusters { fail .NoClusters }
+
+    if end > s.entries[open.entry].file.contents.len() { s.entries[open.entry].file.contents.resize_u8(end, 0) }
+    s.entries[open.entry].file.contents.copy_from_slice(start, data, 0, data.len())
+    // The guest owns the file once it writes it, including its item layout.
+    s.entries[open.entry].file.read_override = .None
+    if s.entries[open.entry].file.length.is_some() { s.entries[open.entry].file.length = .Some(new_size) }
+    s.entries[open.entry].file.dirty = true
+    s.used_clusters += additional
+    s.handles[index].position = end.to_u32()
+    data.len().to_u32()
+}
+
+pub fn Storage.seek(mut s: Storage, handle: Handle, offset: i32, origin: Origin) -> u32 fails { Error } {
+    let index = s.handle_index(handle)?
+    let open = s.handles[index]
+    if s.entries[open.entry].directory { fail .Invalid }
+    let size = file_len(s.entries[open.entry].file).to_i64()
+    let base = match origin {
+        .Start => 0i64
+        .Current => open.position.to_i64()
+        .End => size
+    }
+    let position = base + offset.to_i64()
+    if position < 0 || position > size { fail .Invalid }
+    s.handles[index].position = position.to_u32()
+    position.to_u32()
+}
+
+/// The file's length and the handle's place in it.
+pub fn Storage.position(s: Storage, handle: Handle) -> (u32, u32) fails { Error } {
+    let open = s.handles[s.handle_index(handle)?]
+    if s.entries[open.entry].directory { fail .Invalid }
+    (file_len(s.entries[open.entry].file).to_u32(), open.position)
+}
+
+/// Applies a change the host stored earlier, without recording it again.
+pub fn Storage.import(mut s: Storage, move change: Change) -> () fails { Error } {
+    s.widescreen = .None
+    match move change {
+        .Keep { .. } => {}
+        .Removed { path } => s.import_removal(path)?
+        .Directory { path, attributes } => s.import_entry(parse_path(path)?, attributes, .None)?
+        .File { path, attributes, contents } => {
+            s.import_entry(parse_path(path)?, attributes, .Some(FileData { contents: move contents }))?
+        }
+        .SparseFile { path, attributes, prefix, length } => {
+            if prefix.len() > length || length > MAX_FILE_SIZE { fail .Invalid }
+            let file = FileData { contents: move prefix, length: .Some(length) }
+            s.import_entry(parse_path(path)?, attributes, .Some(move file))?
+        }
+    }
+}
+
+priv fn Storage.import_removal(mut s: Storage, path: str) -> () fails { Error } {
+    let components = parse_path(path)?
+    if components.is_empty() { fail .Invalid }
+    let parent: u64 = 0
+    for i in 0..components.len() {
+        let .Some(child) = s.child(parent, components[i]) else { return }
+        if i + 1 == components.len() {
+            s.delete_entry(child, path, false)?
+            return
+        }
+        if !s.entries[child].directory { fail .NotFound }
+        parent = child
+    }
+}
+
+/// A file with no contents given is a directory. Missing parents are made.
+priv fn Storage.import_entry(
+    mut s: Storage,
+    components: Vec<str>,
+    attributes: Attributes,
+    move contents: Option<FileData>,
+) -> () fails { Error } {
+    if components.is_empty() {
+        if contents.is_some() { fail .Exists }
+        s.entries[0].attributes = attributes
+        return
+    }
+    let size: u64 = match contents {
+        .Some(file) => file_len(file)
+        .None => 0
+    }
+    let new_clusters = clusters_for(size)
+    let last = components.len() - 1
+    let parent: u64 = 0
+    let missing = last
+    for i in 0..components.len() {
+        let .Some(child) = s.child(parent, components[i]) else {
+            missing = i
+            break
+        }
+        if i == last {
+            if s.entries[child].directory == contents.is_some() { fail .Exists }
+            if move contents is .Some(file) {
+                if s.is_open(child) { fail .Busy }
+                let resulting = s.used_clusters - clusters_for(file_len(s.entries[child].file)) + new_clusters
+                if resulting > USABLE_CLUSTERS { fail .NoClusters }
+                s.used_clusters = resulting
+                s.entries[child].file = move file
+            }
+            s.entries[child].attributes = attributes
+            return
+        }
+        if !s.entries[child].directory { fail .NotFound }
+        parent = child
+    }
+
+    if s.used_inodes + components.len() - missing > TOTAL_INODES { fail .NoInodes }
+    if new_clusters > USABLE_CLUSTERS - s.used_clusters { fail .NoClusters }
+    for i in missing..last { parent = s.insert_entry(parent, components[i], Attributes {}, .None) }
+    s.used_clusters += new_clusters
+    let _ = s.insert_entry(parent, components[last], attributes, move contents)
+}
+
+/// Has the host store the file as it is now.
+pub fn Storage.record_file(mut s: Storage, path: str) -> () fails { Error } {
+    let id = s.find(parse_path(path)?)?
+    if s.entries[id].directory { fail .Invalid }
+    s.record_subtree(id, path)
+}
+
+priv fn file_id(s: Storage, path: str) -> Option<u64> {
+    let current: u64 = 0
+    // A path that is none has no names either, and leads to the root.
+    for name in parse_path(path) ?? [] { current = s.child(current, name)? }
+    if s.entries[current].directory { .None } else { .Some(current) }
+}
+
+/// The entry at `path` and everything in it. Nothing when it isn't there.
+fn Storage.records(s: Storage, path: str) -> Vec<Change> {
+    let root = try { s.find(parse_path(path)?)? } catch {
+        Error.Invalid | Error.Denied | Error.Exists | Error.NotFound | Error.NoInodes | Error.NoClusters | Error.TooManyOpen | Error.TooDeep | Error.InUse | Error.Busy => return []
+    }
+    let out: Vec<Change> = []
+    s.add_records(root, mut out)
+    out
+}
+
+priv fn Storage.add_records(s: Storage, id: u64, mut out: Vec<Change>) {
+    let path = path_of(s, id)
+    let attributes = s.entries[id].attributes
+    if !s.entries[id].directory {
+        out.push(s.entries[id].file.change(path, attributes))
+        return
+    }
+    out.push(.Directory { path: path, attributes: attributes })
+    for child in s.entries[id].children { s.add_records(child, mut out) }
+}
+
+pub fn Storage.has_file(s: Storage, path: str) -> bool { file_id(s, path).is_some() }
+
+/// Logical size of a file without opening it or materializing sparse bytes.
+pub fn Storage.file_size(s: Storage, path: str) -> Option<u64> { .Some(file_len(s.entries[file_id(s, path)?].file)) }
+
+pub fn Storage.file_contents(s: Storage, path: str) -> Option<Vec<u8>> {
+    let id = file_id(s, path)?
+    let out = s.entries[id].file.contents.clone()
+    out.resize_u8(file_len(s.entries[id].file), 0)
+    .Some(out)
+}
+
+/// Has the guest read `value` at `offset` until it writes the file.
+pub fn Storage.override_read_byte(mut s: Storage, path: str, offset: u64, value: u8) {
+    s.widescreen = .None
+    if file_id(s, path) is .Some(id) { s.entries[id].file.read_override = .Some((offset, value)) }
+}
+
+/// Whether `take_changes` would give any.
+pub fn Storage.has_changes(s: Storage) -> bool { !s.changes.is_empty() }
+
+pub fn Storage.take_changes(mut s: Storage) -> Vec<Change> { std.mem.replace(mut s.changes, []) }
+
+priv fn Storage.create_entry(mut s: Storage, path: str, attributes: Attributes, directory: bool) -> () fails { Error } {
+    let components = parse_path(path)?
+    if components.is_empty() { fail .Exists }
+    let last = components.len() - 1
+    let parent = s.find(components[..last])?
+    if !s.entries[parent].directory { fail .NotFound }
+    if s.child(parent, components[last]).is_some() { fail .Exists }
+    if s.used_inodes >= TOTAL_INODES { fail .NoInodes }
+    if directory {
+        let _ = s.insert_entry(parent, components[last], attributes, .None)
+        s.record(.Directory { path: path.clone(), attributes: attributes })
+    } else {
+        let above = s.entries[parent].attributes
+        let own = Attributes { owner: above.owner, group: above.group, ..attributes }
+        let _ = s.insert_entry(parent, components[last], own, .Some(FileData {}))
+        s.record(.File { path: path.clone(), attributes: own, contents: [] })
+    }
+}
+
+fn Storage.delete_entry(mut s: Storage, entry: u64, path: str, record: bool) -> () fails { Error } {
+    for open in s.handles { if s.is_within(open.entry, entry) { fail .InUse } }
+    s.remove_subtree(entry)
+    if record { s.record(.Removed { path: path.clone() }) }
+}
+
+/// Whether everything under `source` still has a valid path of `depth` parts and `length`.
+priv fn Storage.check_rename_geometry(s: Storage, source: u64, depth: u64, length: u64) -> () fails { Error } {
+    let too_long = false
+    let pending: Vec<(u64, u64, u64)> = [(source, depth, length)]
+    while pending.try_pop() is .Some(next) {
+        let (current, parts, bytes) = next
+        if parts > MAX_DEPTH { fail .TooDeep }
+        if bytes > MAX_PATH_LENGTH { too_long = true }
+        for child in s.entries[current].children {
+            pending.push((child, parts + 1, bytes + s.entries[child].name.len() + 1))
+        }
+    }
+    if too_long { fail .Invalid }
+}
+
+priv fn Storage.record_subtree(mut s: Storage, id: u64, path: str) {
+    let attributes = s.entries[id].attributes
+    if !s.entries[id].directory {
+        s.entries[id].file.dirty = false
+        let change = s.entries[id].file.change(path, attributes)
+        s.record(move change)
+        return
+    }
+    s.record(.Directory { path: path.clone(), attributes: attributes })
+    let children = s.entries[id].children.clone()
+    for child in children {
+        let child_path = path.clone()
+        if child_path != "/" { child_path.push("/") }
+        child_path.push(s.entries[child].name)
+        s.record_subtree(child, child_path)
+    }
+}
+
+/// `move contents` for a file, none for a directory.
+priv fn Storage.insert_entry(
+    mut s: Storage,
+    parent: u64,
+    name: str,
+    attributes: Attributes,
+    move contents: Option<FileData>,
+) -> u64 {
+    let id = s.entries.len()
+    let entry = Entry {
+        name: name.clone(), parent: .Some(parent), attributes: attributes, directory: contents.is_none(),
+    }
+    if move contents is .Some(file) { entry.file = move file }
+    s.entries.push(move entry)
+    s.entries[parent].children.push(id)
+    s.used_inodes += 1
+    id
+}
+
+priv fn Storage.remove_child(mut s: Storage, parent: u64, child: u64) {
+    let at = s.entries[parent].children.find_index { each => each == child }
+    if at is .Some(index) { let _ = s.entries[parent].children.try_remove(index) }
+}
+
+priv fn Storage.remove_subtree(mut s: Storage, entry: u64) {
+    s.widescreen = .None
+    if s.entries[entry].parent is .Some(parent) { s.remove_child(parent, entry) }
+    let pending: Vec<u64> = [entry]
+    while pending.try_pop() is .Some(current) {
+        if !s.entries[current].live { continue }
+        s.used_inodes -= 1
+        if !s.entries[current].directory { s.used_clusters -= clusters_for(file_len(s.entries[current].file)) }
+        for child in s.entries[current].children { pending.push(child) }
+        s.entries[current] = Entry {
+            live: false, name: "", parent: .None, attributes: Attributes {}, directory: false,
+        }
+    }
+}
+
+fn Storage.find(s: Storage, components: [str]) -> u64 fails { Error } {
+    let current: u64 = 0
+    for component in components {
+        let .Some(child) = s.child(current, component) else { fail Error.NotFound }
+        current = child
+    }
+    current
+}
+
+priv fn Storage.child(s: Storage, parent: u64, name: str) -> Option<u64> {
+    for child in s.entries[parent].children { if s.entries[child].name == name { return .Some(child) } }
+    .None
+}
+
+priv fn Storage.is_within(s: Storage, entry: u64, ancestor: u64) -> bool {
+    let current = entry
+    while current != ancestor {
+        let .Some(parent) = s.entries[current].parent else { return false }
+        current = parent
+    }
+    true
+}
+
+priv fn path_of(s: Storage, entry: u64) -> str {
+    let ids: Vec<u64> = []
+    let current = entry
+    while current != 0 {
+        ids.push(current)
+        current = s.entries[current].parent ?? 0
+    }
+    if ids.is_empty() { return "/" }
+    let path = ""
+    while ids.try_pop() is .Some(id) {
+        path.push("/")
+        path.push(s.entries[id].name)
+    }
+    path
+}
+
+/// Records a change for the host, after a `Keep` for each file it takes away that is newer than
+/// what the guest knew.
+priv fn Storage.record(mut s: Storage, move change: Change) {
+    if !s.newer.is_empty() {
+        let lost: Vec<str> = []
+        let path: Option<view str> = match change {
+            .File { path, .. } => .Some(path)
+            .SparseFile { path, .. } => .Some(path)
+            .Removed { path } => .Some(path)
+            .Directory { .. } | .Keep { .. } => .None
+        }
+        if path is .Some(taken) {
+            for name in s.newer { if name == taken || below(name, taken) { lost.push(name.clone()) } }
+        }
+        s.newer.retain { name => !lost.contains(name) }
+        for name in move lost { s.changes.push(.Keep { path: name }) }
+    }
+    s.changes.push(move change)
+}
+
+/// Whether `path` is inside `directory`.
+priv fn below(path: str, directory: str) -> bool {
+    path.len() > directory.len() && path.starts_with(directory) && path.byte(directory.len()) == '/'
+}
+
+/// The names in an absolute path; none for the root.
+priv fn parse_path(path: str) -> Vec<str> fails { Error } {
+    if path.len() > MAX_PATH_LENGTH || !path.starts_with("/") { fail .Invalid }
+    let bytes: [u8] = path
+    for byte in bytes { if byte < 0x21 || byte > 0x7E { fail .Invalid } }
+    if path == "/" { return [] }
+    let names = path[1..].clone()
+    let components = names.split("/")
+    for part in components {
+        if part.is_empty() || part.len() > MAX_COMPONENT_LENGTH || part == "." || part == ".." { fail .Invalid }
+    }
+    if components.len() > MAX_DEPTH { fail .TooDeep }
+    components
+}
+
+priv fn clusters_for(length: u64) -> u64 { wii.disc_timing.div_ceil(length, CLUSTER_SIZE) }

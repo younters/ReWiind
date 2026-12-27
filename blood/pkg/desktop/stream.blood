@@ -1,0 +1,384 @@
+/// The machine's side of the graphics task: render commands as packets of the worker's stream. The
+/// guest always sees finished reads.
+namespace desktop
+
+pub const COMMANDS: u32 = 0
+pub const CAPTURE: u32 = 1
+pub const PEEK: u32 = 2
+pub const COPY: u32 = 3
+pub const RESET: u32 = 4
+pub const WINDOW_FIELD: u32 = 7
+pub const CONFIGURE: u32 = 10
+/// Commands that end with a presented field, of which the graphics task has a few at most to draw.
+pub const FIELD: u32 = 11
+/// The task gets its commands in parts of about this many bytes, so that it draws a field while the
+/// machine still runs it, and the last part leaves it little to do before the field can be shown.
+const BATCH_BYTES: u64 = 262144
+/// What a vertex of a run that the reader keeps counts towards a part: about its size in a run that is
+/// sent whole, as drawing it costs the same.
+const KEPT_VERTEX_BYTES: u64 = 24
+/// A renderer in this program gets them after so many draws and commands at the latest, as in Rust, where a read of the EFB is to be
+/// expected: the machine then waits for all that the renderer has yet to draw.
+const BATCH_COMMANDS: u64 = 256
+/// For so many fields after a read of the EFB another is to be expected.
+const READING_FIELDS: u64 = 4
+
+/// Where the packets go.
+pub trait PacketPort {
+    /// Hands over a packet that has no reply. It may keep the bytes and leave another list in their
+    /// place.
+    fn hand_packet(mut port: Self, kind: u32, mut bytes: Vec<u8>)
+    /// Takes the images that go beside the next packet. Only a port to a renderer in this program gets any
+    /// (`StreamOptions.in_program`).
+    fn hand_images(mut port: Self, move images: Vec<render.Image>) { assert images.is_empty() }
+    /// Sends a packet and waits for its reply. A port that `defers` gives none at first: the same call
+    /// after `gx.Answers.wait` has it. The pixels of a field it adds itself.
+    fn ask_renderer(mut port: Self, kind: u32, mut bytes: Vec<u8>) -> Option<Vec<u8>>
+    fn defers(port: Self) -> bool { false }
+    /// Whether a question waits for its reply.
+    fn awaits_reply(port: Self) -> bool { false }
+    /// A field was presented, with its pixels when capturing.
+    fn note_field(mut port: Self, move frame: render.Frame, captured: bool)
+    fn wants_drain(port: Self) -> bool { false }
+    /// See `render.Sink.note_sound_work`.
+    fn note_sound_work(mut port: Self, busy: bool) {}
+    /// The EFB snapshot that came with the reply to a `PEEK`, or with `each_field` the latest that the graphics task took
+    /// of its own accord. A port that has none is asked for every read.
+    fn take_snapshot(mut port: Self, each_field: bool) -> SnapshotNews { .Same }
+}
+
+/// What the graphics task published since the last look.
+pub enum SnapshotNews { Same, Cleared, New(gpu.EfbSnapshot) }
+
+/// What the renderer behind a port can do, as it bears on what the machine sends.
+@derive(Copy)
+pub struct StreamOptions {
+    /// Fields come back with their pixels.
+    pub capture: bool = false
+    pub render_scale: u32 = 1
+    /// EFB reads use the last published snapshot.
+    pub fast_depth: bool = false
+    /// The port has snapshots for that. The browser's worker answers such reads itself.
+    pub snapshots: bool = true
+    pub fast_transform: bool = false
+    /// A texture pack or dump needs whole textures.
+    pub texture_keys: bool = false
+    /// The largest side of a copy, in guest pixels.
+    pub most_copy: Option<u32> = .None
+    /// Whether draws name the copies they depend on. By default they do unless capturing.
+    pub copy_dependencies: Option<bool> = .None
+    /// The renderer is in this program: see `render.Writer.for_program`.
+    pub in_program: bool = false
+}
+
+pub struct CommandStream<P> {
+    pub port: P
+    options: StreamOptions
+    writer: render.Writer
+    /// What the kept runs since the last flush count towards `BATCH_BYTES`.
+    kept_bytes: u64 = 0
+    /// The draws and other commands since the last flush. A run that the reader keeps counts as one.
+    commands: u64 = 0
+    /// How many more fields expect a read of the EFB.
+    reading_fields: u64 = 0
+    field: render.WindowField
+    sent_field: render.WindowField
+    /// Copies the renderer could not read back. A port that defers is asked for them again by every read, as
+    /// in Rust, but only once in a read, whose tries all have the cycle `read_at`.
+    unavailable: Vec<render.Range> = Vec.new()
+    read_at: u64 = u64.MAX
+    snapshot: Option<gpu.EfbSnapshot> = .None
+    efb_changes: EfbChanges = EfbChanges {}
+}
+
+/// Whether a command since the snapshot was taken may have changed the EFB's colours and depths. Until then reads are
+/// answered from the snapshot (spec 05 section 8.3).
+@derive(Copy)
+struct EfbChanges { colour: bool = false, depth: bool = false }
+
+const EFB_REPLACED: EfbChanges = EfbChanges { colour: true, depth: true }
+
+priv const DEPTH_ACCESS: u32 = 1 << 22
+
+/// Whether the snapshot may not answer a read of `address`.
+@inline
+priv fn EfbChanges.reach(c: EfbChanges, state: gx.State, address: u32) -> bool {
+    if address & DEPTH_ACCESS != 0 { return c.depth }
+    // Format 3 reads depth bits as colour.
+    c.colour || (c.depth && state.bp(0x43) & 7 == 3)
+}
+
+@inline
+priv fn CommandStream.note_draw<P>(mut s: CommandStream<P>, state: gx.State) {
+    s.efb_changes.colour = true
+    if state.bp(0x40) & 0x11 == 0x11 { s.efb_changes.depth = true }
+}
+
+priv fn CommandStream.note_command<P>(mut s: CommandStream<P>, command: render.Command) {
+    match command {
+        .Draw(draw) => s.note_draw(draw.view().state)
+        .Present(_) | .LiveCopyGenerations(_) | .ReleaseCopy(_) => {}
+        .Reset | .Copy(_) | .Clear(_) | .Write { .. } => s.efb_changes = EFB_REPLACED
+    }
+}
+
+fn no_field() -> render.WindowField { render.WindowField { aspect: .Unknown, copy: .None } }
+
+/// Call `CommandStream.begin` before anything else.
+pub fn CommandStream.new<P: PacketPort>(move port: P, options: StreamOptions) -> CommandStream<P> from { port } {
+    let writer = if options.in_program { render.Writer.for_program() } else { render.Writer.for_worker() }
+    CommandStream<P> { port: move port, options, writer: move writer, field: no_field(), sent_field: no_field() }
+}
+
+/// Starts the renderer over and tells it how the guest's reads work.
+pub fn CommandStream.begin<P: PacketPort>(mut s: CommandStream<P>) {
+    s.encode(.Reset, render.Images.new())
+    s.flush(RESET)
+    let flags: Vec<u8> = [(if s.options.fast_depth { 1u8 } else { 0 }) | (if s.options.fast_transform { 2u8 } else { 0 })]
+    s.port.hand_packet(CONFIGURE, mut flags)
+}
+
+/// See `render.Writer.sent_states`.
+fn CommandStream.sent_states<P>(s: CommandStream<P>) -> (u64, gx.DeltaStatistics) { s.writer.sent_states() }
+
+priv fn CommandStream.encode<P: PacketPort>(mut s: CommandStream<P>, command: render.Command, images: render.Images) {
+    let written = try {
+        s.writer.push(command, images)?
+        true
+    } catch { render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => false }
+    assert written
+}
+
+/// Hands over the commands since the last flush once they are enough work.
+priv fn CommandStream.flush_batch<P: PacketPort>(mut s: CommandStream<P>) {
+    s.commands += 1
+    let waits = s.reading_fields != 0 && s.commands >= BATCH_COMMANDS
+    if waits || s.writer.out.len() + s.writer.handed_bytes + s.kept_bytes >= BATCH_BYTES { s.flush(COMMANDS) }
+}
+
+priv fn CommandStream.flush<P: PacketPort>(mut s: CommandStream<P>, kind: u32) {
+    s.kept_bytes = 0
+    s.commands = 0
+    if s.writer.out.is_empty() { return }
+    s.hand_images()
+    s.port.hand_packet(kind, mut s.writer.out)
+    s.writer.out.clear()
+}
+
+/// Gives the port the images of the packet that comes next.
+priv fn CommandStream.hand_images<P: PacketPort>(mut s: CommandStream<P>) {
+    if s.writer.handed.is_empty() { return }
+    s.writer.handed_bytes = 0
+    s.port.hand_images(std.mem.take(mut s.writer.handed))
+}
+
+priv fn CommandStream.finish_field<P: PacketPort>(mut s: CommandStream<P>, move present: render.Present) {
+    let frame = move present.frame
+    s.reading_fields = s.reading_fields.saturating_sub(1)
+    if s.options.capture {
+        s.kept_bytes = 0
+        s.hand_images()
+        if s.port.ask_renderer(CAPTURE, mut s.writer.out) is .Some(pixels) {
+            assert pixels.len() == frame.width * frame.height * 3
+            frame.rgb = pixels
+        }
+        s.writer.out.clear()
+        s.port.note_field(move frame, true)
+        return
+    }
+    if s.field != s.sent_field {
+        let metadata = std.bytes.of_str(std.json.encode(s.field))
+        s.port.hand_packet(WINDOW_FIELD, mut metadata)
+        s.sent_field = s.field
+    }
+    s.flush(FIELD)
+    s.port.note_field(move frame, false)
+}
+
+/// Encodes a draw one way or another.
+priv fn CommandStream.wrote<P: PacketPort>(mut s: CommandStream<P>, done: bool) {
+    assert done
+    s.flush_batch()
+}
+
+impl<P: PacketPort> render.Sink for CommandStream<P> {
+    fn submit(mut s: CommandStream<P>, move command: render.Command, images: render.Images) {
+        s.note_command(command)
+        s.encode(command, images)
+        if move command is .Present(present) { s.finish_field(move present) } else { s.flush_batch() }
+    }
+
+    fn submit_batch(mut s: CommandStream<P>, move command: render.Command, images: render.Images) {
+        // The stream takes draws whose vertices are not decoded.
+        s.note_command(command)
+        s.encode(command, images)
+        if move command is .Present(present) { s.finish_field(move present) } else { s.flush_batch() }
+    }
+
+    fn submit_draw(mut s: CommandStream<P>, state: gx.State, primitive: gx.Primitive, move vertices: gx.VertexBatch, inputs: render.Inputs, images: render.Images) {
+        s.note_draw(state)
+        s.wrote(try {
+            s.writer.push_draw(state, primitive, vertices, inputs, images)?
+            true
+        } catch { render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => false })
+    }
+
+    /// The host clears the renderer before it loads a state, and the last draws of a field that had begun come after that.
+    fn took_state(mut s: CommandStream<P>) {
+        s.efb_changes = EFB_REPLACED
+        s.encode(.Reset, render.Images.new())
+        s.flush(RESET)
+    }
+
+    fn take_image(mut s: CommandStream<P>, move image: render.Image) -> render.Image { s.writer.hand_image(move image) }
+
+    fn holds_image(s: CommandStream<P>, id: u64) -> bool { s.writer.has_handed(id) }
+
+    fn borrows_direct_vertices(s: CommandStream<P>) -> bool { true }
+
+    fn submit_direct_draw(mut s: CommandStream<P>, state: gx.State, primitive: gx.Primitive, format: u8, count: u64, bytes: [u8], inputs: render.Inputs, images: render.Images) {
+        s.note_draw(state)
+        s.wrote(try {
+            s.writer.push_direct_draw(state, primitive, format, count, bytes, inputs, images)?
+            true
+        } catch { render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => false })
+    }
+
+    fn submit_direct_run(mut s: CommandStream<P>, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], inputs: render.Inputs, images: render.Images) {
+        s.note_draw(state)
+        s.commands += counts.len().saturating_sub(1)
+        s.wrote(try {
+            s.writer.push_direct_run(state, primitive, format, counts, bytes, inputs, images)?
+            true
+        } catch { render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => false })
+    }
+
+    fn keeps_runs(s: CommandStream<P>) -> bool { true }
+
+    fn submit_new_run(mut s: CommandStream<P>, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], inputs: render.Inputs, images: render.Images) -> Option<u64> {
+        s.note_draw(state)
+        s.commands += counts.len().saturating_sub(1)
+        let kept: Option<u64> = try { .Some(s.writer.push_new_run(state, primitive, format, counts, bytes, inputs, images)?) } catch {
+            render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => .None
+        }
+        s.wrote(kept.is_some())
+        kept
+    }
+
+    fn submit_kept_run(mut s: CommandStream<P>, state: gx.State, primitive: gx.Primitive, format: u8, vertices: u64, id: u64, inputs: render.Inputs, images: render.Images) -> bool {
+        s.note_draw(state)
+        let done: Option<bool> = try { .Some(s.writer.push_kept_run(state, primitive, format, vertices, id, inputs, images)?) } catch {
+            render.Error.Ended | render.Error.Json | render.Error.Invalid(_) => .None
+        }
+        if done == .Some(true) { s.kept_bytes += vertices * KEPT_VERTEX_BYTES }
+        s.wrote(done.is_some())
+        done ?? false
+    }
+
+    fn window_field(mut s: CommandStream<P>, field: render.WindowField) { s.field = field }
+    @inline
+    fn defers_answers(s: CommandStream<P>) -> bool { s.port.defers() }
+    fn awaits_answer(s: CommandStream<P>) -> bool { s.port.awaits_reply() }
+    fn note_sound_work(mut s: CommandStream<P>, busy: bool) { PacketPort.note_sound_work(mut s.port, busy) }
+    fn needs_drain(s: CommandStream<P>) -> bool { s.port.wants_drain() }
+    fn samples_retained_textures(s: CommandStream<P>) -> bool { true }
+    fn samples_retained_mips(s: CommandStream<P>) -> bool { !s.options.texture_keys }
+    fn samples_cropped_retained_textures(s: CommandStream<P>, size: [u32; 2]) -> bool {
+        !s.options.texture_keys && s.retains_overlapping_copies(size)
+    }
+    fn tracks_copy_dependencies(s: CommandStream<P>) -> bool { s.options.copy_dependencies ?? !s.options.capture }
+    fn captures_texture_keys(s: CommandStream<P>) -> bool { s.options.texture_keys }
+    fn reads_frame_copies(s: CommandStream<P>) -> bool { true }
+    fn retains_overlapping_copies(s: CommandStream<P>, size: [u32; 2]) -> bool {
+        // Copies within the EFB fit at any scale the renderer takes.
+        if s.options.most_copy is .Some(most) { return size[0] <= most && size[1] <= most }
+        size[0] <= render.WIDTH && size[1] <= render.HEIGHT
+    }
+    fn presents_retained_frames(s: CommandStream<P>) -> bool { true }
+
+    /// The renderer keeps 64 MiB of pending copies. Small ones need not push out an older one just to
+    /// free a slot.
+    fn pending_copy_pixel_budget(s: CommandStream<P>) -> Option<u64> {
+        let scale = s.options.render_scale.to_u64()
+        .Some(16777216 / scale / scale)
+    }
+
+    fn release_copy(mut s: CommandStream<P>, range: render.Range) { s.submit(.ReleaseCopy(range), render.Images.new()) }
+
+    fn begin_read(mut s: CommandStream<P>, time: u64) {
+        if s.port.defers() && s.read_at != time {
+            s.read_at = time
+            s.unavailable.clear()
+        }
+    }
+
+    fn read_copy(mut s: CommandStream<P>, range: render.Range) -> Option<render.CopyPixels> {
+        if s.unavailable.contains(range) { return .None }
+        s.flush(COMMANDS)
+        let request = std.bytes.of_str(std.json.encode(range))
+        let .Some(reply) = s.port.ask_renderer(COPY, mut request) else { return .None }
+        assert reply.len() >= 8
+        let size: [u64; 2] = [std.bytes.load_u32_le(reply, 0).to_u64(), std.bytes.load_u32_le(reply, 4).to_u64()]
+        assert size[0] * size[1] * 4 == reply.len() - 8
+        // Without that copy the renderer answers 0 by 0: the guest then reads memory as it is.
+        if size == [0, 0] {
+            if s.unavailable.len() >= 128 && !s.port.defers() { s.unavailable.clear() }
+            s.unavailable.push(range)
+            return .None
+        }
+        .Some(render.CopyPixels { size, rgba: reply[8..].to_vec() })
+    }
+
+    fn read_efb(mut s: CommandStream<P>, state: gx.State, pe: [u16; 5], address: u32) -> u32 {
+        if s.options.fast_depth && s.options.snapshots && !s.options.capture {
+            match s.port.take_snapshot(true) {
+                .Same => {}
+                .Cleared => s.snapshot = .None
+                .New(snapshot) => s.snapshot = .Some(move snapshot)
+            }
+            return if s.snapshot is .Some(own) { own.read(state, pe, address) } else { gpu.cleared_value(state, pe, address) }
+        }
+        if s.snapshot is .Some(_) && (s.port.take_snapshot(false) is .Cleared) { s.snapshot = .None }
+        if !s.efb_changes.reach(state, address) {
+            if s.snapshot is .Some(own) { return own.read(state, pe, address) }
+        }
+        s.snapshot = .None
+        if s.options.in_program { s.reading_fields = READING_FIELDS }
+        s.flush(COMMANDS)
+        let query = Vec.with_capacity<u8>(18)
+        query.push_u32_le(state.bp(0x43) & 7)
+        query.push_u32_le(address)
+        for value in pe { query.push_u16_le(value) }
+        let .Some(reply) = s.port.ask_renderer(PEEK, mut query) else { return 0 }
+        assert reply.len() == 4
+        if s.port.take_snapshot(false) is .New(snapshot) {
+            s.snapshot = .Some(move snapshot)
+            s.efb_changes = EfbChanges {}
+        }
+        std.bytes.load_u32_le(reply, 0)
+    }
+}
+
+/// Keeps the packets.
+priv struct ToyPort { kinds: Vec<u32> = Vec.new(), bytes: Vec<u8> = Vec.new() }
+
+impl PacketPort for ToyPort {
+    fn hand_packet(mut port: ToyPort, kind: u32, mut bytes: Vec<u8>) {
+        port.kinds.push(kind)
+        port.bytes.append_copy(bytes)
+    }
+    fn ask_renderer(mut port: ToyPort, kind: u32, mut bytes: Vec<u8>) -> Option<Vec<u8>> { .None }
+    fn note_field(mut port: ToyPort, move frame: render.Frame, captured: bool) {}
+}
+
+test "a loaded state clears the renderer after what was not sent yet" {
+    let stream = CommandStream.new(ToyPort {}, StreamOptions {})
+    let images = render.Images.new()
+    stream.submit(.ReleaseCopy(render.Range { address: 32, bytes: 64, generation: 1 }), images)
+    assert stream.port.kinds.is_empty()
+    stream.took_state()
+    assert stream.port.kinds == [RESET]
+    let reader = render.Reader.for_worker()
+    reader.append(stream.port.bytes)
+    try { assert reader.read()? is .Some(.ReleaseCopy(_)) && reader.read()? is .Some(.Reset) && reader.read()? is .None } catch { _ => assert false }
+}

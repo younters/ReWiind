@@ -1,0 +1,143 @@
+/// Shared-storage chunks that a submission's ring bytes are copied into. A chunk is reused once
+/// the serial that used it last has completed.
+namespace metal
+
+/// A shared-storage buffer and its CPU address.
+@derive(Copy)
+pub struct Buffer { pub object: Obj, address: u64, pub len: u64 }
+
+/// A shared buffer of `size` bytes (at least four are allocated), which the caller releases.
+pub fn Buffer.create(device: Device, size: u64) -> Option<Buffer> needs { Sys } {
+    let shared: u64 = 0
+    let .Some(object) = Sys.new_buffer(device.object, std.num.max(size, 4), shared) else { return .None }
+    .Some(Buffer { object, address: Sys.contents(object).raw(), len: size })
+}
+
+/// Copies `bytes` to `at`. No GPU work that uses them may be in flight.
+fn Buffer.fill(buffer: Buffer, at: u64, bytes: [u8]) needs { Sys } requires fits(buffer.len, at, bytes.len()) {
+    let _ = Sys.copy_in(buffer.address + at, bytes, bytes.len())
+}
+
+/// A copy of the buffer's bytes. No GPU work that writes them may be in flight.
+fn Buffer.bytes(buffer: Buffer) -> Vec<u8> needs { Sys } { bytes_at(buffer.address, buffer.len) }
+
+fn bytes_at(address: u64, len: u64) -> Vec<u8> needs { Sys } {
+    let bytes = Vec.with_capacity<u8>(len)
+    bytes.resize_u8(len, 0)
+    let _ = Sys.copy_out(mut bytes, address, len)
+    bytes
+}
+
+/// The smallest chunk, and how much memory idle chunks may hold.
+pub const CHUNK_SIZE: u64 = 4 << 20
+pub const IDLE_BUDGET: u64 = 48 << 20
+
+/// Ring offsets inside a chunk; every record's own alignment divides it.
+priv const ALIGNMENT: u64 = 256
+
+@derive(Copy)
+priv struct Chunk { buffer: Buffer, used: u64, serial: u64 }
+
+/// Where one of a list's host chunks was copied.
+@derive(Copy)
+pub struct Staged { pub buffer: Obj, pub offset: u32, pub len: u32 }
+
+pub struct Rings {
+    chunks: Vec<Chunk>
+    allocated: u64
+    /// Per ring, the chunk written last. The next list appends after its used bytes while the GPU
+    /// may still read those before them; the chunk's serial moves to the newest list. Without this
+    /// every list took a whole chunk per ring for a few kilobytes and waited for the GPU once the
+    /// idle budget was spent.
+    current: [Option<Obj>; 4]
+}
+
+pub fn Rings.new() -> Rings { Rings { chunks: Vec.new(), allocated: 0, current: [.None; 4] } }
+
+/// Copies one ring's `bytes` of the list submitted as `serial`.
+pub fn Rings.stage(mut r: Rings, device: Device, mut queue: Queue, ring: gfx.Ring, bytes: [u8], serial: u64) -> Staged needs { Sys } {
+    let size = bytes.len()
+    let slot = ring.index()
+    if r.current[slot] is .Some(object) {
+        let at = r.find(object)
+        let offset = gfx.align_up(r.chunks[at].used, ALIGNMENT)
+        if offset + size <= r.chunks[at].buffer.len { return r.write(at, offset, bytes, serial) }
+    }
+    let at = r.acquire(device, mut queue, size, serial)
+    let object = r.chunks[at].buffer.object
+    for i in 0..4 { if r.current[i] == .Some(object) { r.current[i] = .None } }
+    r.current[slot] = .Some(object)
+    r.write(at, 0, bytes, serial)
+}
+
+priv fn Rings.find(r: Rings, object: Obj) -> u64 {
+    let at: u64 = 0
+    while r.chunks[at].buffer.object != object { at += 1 }
+    at
+}
+
+priv fn Rings.write(mut r: Rings, at: u64, offset: u64, bytes: [u8], serial: u64) -> Staged needs { Sys } {
+    r.chunks[at].buffer.fill(offset, bytes)
+    r.chunks[at].used = offset + bytes.len()
+    r.chunks[at].serial = serial
+    Staged { buffer: r.chunks[at].buffer.object, offset: offset.to_u32(), len: bytes.len().to_u32() }
+}
+
+/// A chunk of at least `size` bytes that neither the GPU nor the list `serial` uses.
+priv fn Rings.acquire(mut r: Rings, device: Device, mut queue: Queue, size: u64, serial: u64) -> u64 needs { Sys } {
+    queue.reap(0)
+    let oldest: Option<u64> = .None
+    for at in 0..r.chunks.len() {
+        let chunk = r.chunks[at]
+        if chunk.serial == serial || chunk.buffer.len < size { continue }
+        if chunk.serial <= queue.done { return at }
+        let older = match oldest {
+            .Some(o) => chunk.serial < r.chunks[o].serial
+            .None => true
+        }
+        if older { oldest = .Some(at) }
+    }
+    let capacity = std.num.max(CHUNK_SIZE, size)
+    if r.allocated >= IDLE_BUDGET || capacity > IDLE_BUDGET - r.allocated {
+        if oldest is .Some(at) {
+            queue.reap(r.chunks[at].serial)
+            return at
+        }
+    }
+    let made = Buffer.create(device, capacity)
+    assert made is .Some(_)
+    if made is .Some(buffer) {
+        r.allocated += capacity
+        r.chunks.push(Chunk { buffer, used: 0, serial: 0 })
+    }
+    r.chunks.len() - 1
+}
+
+/// Frees idle chunks above the idle budget.
+pub fn Rings.trim(mut r: Rings, done: u64) needs { Sys } {
+    let idle: u64 = 0
+    let kept: u64 = 0
+    for at in 0..r.chunks.len() {
+        let chunk = r.chunks[at]
+        if chunk.serial <= done {
+            if chunk.buffer.len > IDLE_BUDGET - idle {
+                r.allocated -= chunk.buffer.len
+                for i in 0..4 { if r.current[i] == .Some(chunk.buffer.object) { r.current[i] = .None } }
+                let_go(chunk.buffer.object)
+                continue
+            }
+            idle += chunk.buffer.len
+        }
+        r.chunks[kept] = chunk
+        kept += 1
+    }
+    r.chunks.truncate(kept)
+}
+
+/// Frees every chunk, once all submissions have completed.
+pub fn Rings.close(mut r: Rings) needs { Sys } {
+    for chunk in r.chunks { let_go(chunk.buffer.object) }
+    r.chunks.clear()
+    r.allocated = 0
+    r.current = [.None; 4]
+}

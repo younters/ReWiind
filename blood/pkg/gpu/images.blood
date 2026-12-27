@@ -1,0 +1,215 @@
+/// Decoded guest images and the samplers they are read with.
+namespace gpu
+
+/// Decodes every level of `image` into a new texture, held once.
+pub fn upload_image(mut d: Device, image: render.Image) -> Image needs { gfx.Gpu } {
+    let made = d.create(gfx.TextureDesc {
+        width: image.size[0], height: image.size[1], levels: image.levels.len().to_u32()
+        roles: gfx.COPY_DEST | gfx.SAMPLED
+    })
+    // Image packets use a supported format.
+    let format = texture.Format.from_code(image.format)
+    assert format is .Some(_)
+    for level in 0..image.levels.len() {
+        let size = level_size_of(image, level)
+        let texels = decode_level(format ?? .I4, size, image.levels[level], image.palette)
+        d.upload_level(made.id, level.to_u32(), size, texels)
+    }
+    d.submit_uploads()
+    made
+}
+
+/// A level that does not decode is transparent black.
+fn decode_level(format: texture.Format, size: [u32; 2], bytes: [u8], palette: Option<render.Palette>) -> Vec<u8> {
+    let colours: Option<texture.Palette> = .None
+    if palette is .Some(p) {
+        if texture.PaletteFormat.from_code(p.format) is .Some(kind) {
+            colours = .Some(texture.Palette { format: kind, bytes: p.bytes })
+        }
+    }
+    try { texture.decode(format, size[0], size[1], bytes, colours)? } catch {
+        texture.Error.ZeroSize | texture.Error.TooLarge | texture.Error.ShortInput | texture.Error.MissingPalette => Vec.zeroed_u8(size[0].to_u64() * size[1].to_u64() * 4)
+    }
+}
+
+fn level_size_of(image: render.Image, level: u64) -> [u32; 2] {
+    let shift = std.num.min(level, 31).to_u32()
+    [std.num.max(image.size[0] >> shift, 1), std.num.max(image.size[1] >> shift, 1)]
+}
+
+const MAX_CONTENTS: u64 = 2048
+// Leave room for submitted work and the browser compositor on unified memory.
+const MAX_CONTENT_BYTES: u64 = if WEB { 32 << 20 } else { 64 << 20 }
+/// Past this many snapshots the lookup by id starts again.
+const MAX_SNAPSHOTS: u64 = 4 * MAX_CONTENTS
+
+/// What was made of one image, with the encoded bytes to compare the next one with.
+priv struct Decoded {
+    image: render.Image
+    texture: gfx.Texture
+    bytes: u64
+    used: u64
+}
+
+/// Decoded images by a hash of their contents. One is reused only when every byte also compares
+/// equal, so a collision costs an upload, never a wrong image. Each entry holds its texture.
+pub struct Contents {
+    priv entries: Map<u64, Decoded> = Map.new()
+    // The hash of each snapshot resolved, by its id, so that one bound again (after the renderer
+    // drops its bindings) is found without hashing and comparing its bytes. It counts only while
+    // that hash's entry was made from the same snapshot.
+    priv snapshots: Map<u64, u64> = Map.new()
+    priv bytes: u64 = 0
+    priv clock: u64 = 0
+}
+
+pub fn Contents.new() -> Contents { Contents {} }
+
+pub fn Contents.clear(mut c: Contents, mut d: Device) {
+    for entry in c.entries.values_view() { d.drop(entry.texture) }
+    c.entries.clear()
+    c.snapshots.clear()
+    c.bytes = 0
+    c.clock = 0
+}
+
+/// The texture with `image`'s contents, made if there is none. The caller holds it once.
+pub fn Contents.resolve(mut c: Contents, mut d: Device, image: render.Image) -> gfx.Texture needs { gfx.Gpu } {
+    if c.snapshots.lookup(image.id) is .Some(known) {
+        if c.entries.index_of_opt(known) is .Some(at) {
+            // What hashing and comparing the same snapshot's bytes would find.
+            if c.entries.values_view()[at].image.id == image.id { return c.reuse(mut d, at) }
+        }
+    }
+    let hash = contents_hash(image)
+    if c.snapshots.len() >= MAX_SNAPSHOTS { c.snapshots.clear() }
+    c.snapshots.insert(image.id, hash)
+    if c.entries.index_of_opt(hash) is .Some(at) {
+        if c.entries.values_view()[at].image.same_contents(image) { return c.reuse(mut d, at) }
+    }
+    c.clock += 1
+    let made = upload_image(mut d, image).id
+    let bytes = content_bytes(image)
+    if bytes > MAX_CONTENT_BYTES { return made }
+    // A hash collision replaces one entry.
+    c.evict(mut d, hash)
+    while c.entries.len() >= MAX_CONTENTS || c.bytes + bytes > MAX_CONTENT_BYTES {
+        let oldest = c.oldest()
+        c.evict(mut d, oldest)
+    }
+    d.hold(made)
+    c.entries.insert(hash, Decoded { image: image.clone(), texture: made, bytes, used: c.clock })
+    c.bytes += bytes
+    made
+}
+
+@inline
+priv fn Contents.reuse(mut c: Contents, mut d: Device, at: u64) -> gfx.Texture {
+    c.clock += 1
+    let now = c.clock
+    c.entries.with_value_mut(at) { mut entry => entry.used = now }
+    let found = c.entries.values_view()[at].texture
+    d.hold(found)
+    found
+}
+
+priv fn Contents.oldest(c: Contents) -> u64 {
+    let used = c.entries.values_view()
+    let best: u64 = 0
+    for at in 1..used.len() {
+        if used[at].used < used[best].used { best = at }
+    }
+    c.entries.keys_view()[best]
+}
+
+priv fn Contents.evict(mut c: Contents, mut d: Device, hash: u64) {
+    if c.entries.remove(hash) is .Some(old) {
+        c.bytes -= old.bytes
+        d.drop(old.texture)
+    }
+}
+
+priv fn contents_hash(image: render.Image) -> u64 {
+    let hash = std.hash.mix64(image.format.to_u64() | (image.levels.len() << 32))
+    hash = std.hash.mix64(hash ^ (image.size[0].to_u64() | (image.size[1].to_u64() << 32)))
+    for level in image.levels { hash = std.hash.wyhash(level, hash) }
+    if image.palette is .Some(palette) {
+        hash = std.hash.wyhash(palette.bytes, hash ^ (palette.format.to_u64() + 1))
+    }
+    hash
+}
+
+/// The encoded bytes kept and the decoded texels.
+priv fn content_bytes(image: render.Image) -> u64 {
+    let total: u64 = if image.palette is .Some(palette) { palette.bytes.len() } else { 0 }
+    for level in 0..image.levels.len() {
+        let size = level_size_of(image, level)
+        total += image.levels[level].len() + size[0].to_u64() * size[1].to_u64() * 4
+    }
+    total
+}
+
+/// How a texture unit samples: the mode and level-of-detail registers' bits that matter here.
+@derive(Copy, Eq)
+pub struct Sampling { priv mode: u32, priv lod: u32 }
+
+/// Marks a sampler for explicit minification levels, past the register's bits.
+const EXPLICIT_LEVELS: u32 = 1 << 16
+
+impl std.Hash for Sampling {
+    fn hash(s: Sampling) -> u64 { std.hash.mix64(s.mode.to_u64() | (s.lod.to_u64() << 32)) }
+}
+
+@inline
+pub fn Sampling.new(mode: u32, lod: u32) -> Sampling { Sampling { mode: mode & 0xff, lod: lod & 0xffff } }
+
+/// The sampling that texture map `map`'s registers ask for.
+@inline
+pub fn Sampling.of_map(state: gx.State, map: u64) -> Sampling {
+    let unit = (map / 4 * 32 + map % 4).to_u8()
+    Sampling.new(state.bp(0x80 + unit), state.bp(0x84 + unit))
+}
+
+@inline
+priv fn Sampling.mipmaps(s: Sampling) -> bool {
+    let mip = (s.mode >> 5) & 3
+    mip == 1 || mip == 2
+}
+
+/// Whether the level of detail, and so the coordinates' gradients, can change what is sampled from
+/// an image of `levels` levels.
+pub fn Sampling.depends_on_gradients(s: Sampling, levels: u64) -> bool {
+    let filters_differ = (s.mode & 16 != 0) != (s.mode & 128 != 0)
+    s.lod >> 8 != 0 && (filters_differ || (levels > 1 && s.mipmaps()))
+}
+
+/// Samples explicit minification levels without hardware LOD clamps or blending.
+pub fn Sampling.minification(s: Sampling) -> Sampling {
+    let linear = s.mode & 128
+    Sampling { mode: (s.mode & 15) | linear | (linear >> 3), lod: EXPLICIT_LEVELS }
+}
+
+priv fn wrap_mode(bits: u32) -> gfx.AddressMode {
+    match bits & 3 {
+        1 => .Repeat
+        2 => .MirrorRepeat
+        _ => .ClampToEdge
+    }
+}
+
+priv fn filter_mode(linear: bool) -> gfx.FilterMode { if linear { .Linear } else { .Nearest } }
+
+pub fn Sampling.desc(s: Sampling) -> gfx.SamplerDesc {
+    let (lod_min, lod_max): (f32, f32) = (0.0, 32.0)
+    if s.lod & EXPLICIT_LEVELS == 0 {
+        lod_max = if s.mipmaps() { (s.lod >> 8).to_f32() / 16.0 } else { 0.0 }
+        lod_min = std.f32.min((s.lod & 255).to_f32() / 16.0, lod_max)
+    }
+    // WebGPU does not expose a sampler LOD bias with explicit gradients.
+    gfx.SamplerDesc {
+        address_u: wrap_mode(s.mode), address_v: wrap_mode(s.mode >> 2)
+        mag: filter_mode(s.mode & 16 != 0), min: filter_mode(s.mode & 128 != 0)
+        mipmap: filter_mode((s.mode >> 5) & 3 == 2)
+        lod_min, lod_max
+    }
+}

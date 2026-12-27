@@ -1,0 +1,360 @@
+/// Display lists as last parsed, so that calling one again compares its bytes and runs its commands
+/// without parsing them.
+namespace gx
+
+const LIST_CHUNK_BYTES: u64 = 4096
+const MAX_CACHED_LIST_BYTES: u64 = 65536
+const LIST_GENERATION_ENTRIES: u64 = 4096
+const LIST_GENERATION_BYTES: u64 = 4194304
+
+/// A draw on its own is worth keeping from this many vertices.
+const MIN_LONE_VERTICES: u64 = 12
+/// More vertices than this go in another run, so a record stays small.
+const MAX_RUN_VERTICES: u64 = 8192
+/// Vertices or lists written anew this often in a row are not worth following.
+const MAX_MISSES: u8 = 4
+/// Places in the table of a generation: twice its lists, so that a search ends soon.
+priv const LIST_PLACES: u64 = 8192
+
+/// Draws of a list that follow each other and draw the same thing, and what a sink keeps of them (`Sink.draw_new_run`).
+/// One line of a cache.
+@repr(C)
+@align(64)
+struct Run {
+    /// The index of its first command, and how many commands there are.
+    first: u32
+    commands: u32
+    vertices: u32
+    /// How many arrays the kept vertices came from.
+    arrays: u8
+    /// How many times in a row its arrays were written to before it was drawn again.
+    misses: u8
+    /// Whether the sink keeps `id`. That is still its vertices while the arrays are where they were, and nothing
+    /// wrote to the parts of them it reads.
+    kept: bool
+    id: u64
+    stamp: u64
+    /// The base and stride of each array, then the address and length of each part.
+    reads: Vec<(u32, u32)>
+    /// Where its parts of `run_bytes` and `run_counts` start. They end where the next run's start.
+    bytes_start: u32
+    counts_start: u32
+}
+
+// Cached lists are at most 64 KiB, including the end offset itself.
+@inline(always)
+fn pack_list_end(opcode: u8, end: u64) -> u32 { (opcode.to_u32() << 24) | end.to_u32() }
+
+@inline(always)
+fn list_end(entry: u32) -> u64 { (entry & 0xff_ffff).to_u64() }
+
+@inline(always)
+fn list_opcode(entry: u32) -> u8 { (entry >> 24).to_u8() }
+
+/// A list's bytes, command boundaries, and what running it found out. A call that finds them the same
+/// reads the first two lines of a cache, as the lists of a frame are more than one holds.
+@repr(C)
+@align(64)
+struct CachedList {
+    /// The VCD words, next to the fast VAT check.
+    vcd: [u32; 2]
+    /// From `Memory.follow_list`: memory still held `bytes` if nothing wrote to it since. NO_STAMP if it is not followed.
+    stamp: u64
+    /// Every command before this one that is not in a run has to be executed on its own.
+    searched: u32
+    /// One bit for each vertex format that its draws use.
+    used_formats: u8
+    /// How many times in a row it was written to before it ran again.
+    misses: u8
+    /// Whether it may take more memory than was counted.
+    grew: bool
+    /// The opcode and end offset of each command, with one entry per BP run within a chunk.
+    ends: Vec<u32>
+    /// The VAT words of the lowest format that its draws use.
+    first_vat: [u32; 3]
+    bytes: Vec<u8>
+    /// Its address and length.
+    key: u64
+    /// The runs found so far, in order.
+    runs: Vec<Run>
+    /// The VAT words that it was read under.
+    vat: [[u32; 3]; 8]
+    /// The vertex data of the draws in runs, without the headers.
+    run_bytes: Vec<u8>
+    /// How many vertices each of those draws has.
+    run_counts: Vec<u16>
+    indices: IndexMemo
+    /// The memory that its generation counts for it.
+    counted: u64
+}
+
+const NO_STAMP: u64 = u64.MAX
+
+fn CachedList.new(key: u64) -> CachedList {
+    CachedList {
+        key, vcd: [0; 2], stamp: NO_STAMP, searched: 0, used_formats: 0, misses: 0, grew: true, ends: Vec.new(), first_vat: [0; 3], bytes: Vec.new()
+        runs: Vec.new(), vat: [[0; 3]; 8], run_bytes: Vec.new(), run_counts: Vec.new()
+        indices: IndexMemo {}, counted: 0
+    }
+}
+
+/// Keep the first `bytes` and `commands`, and nothing found out about them.
+fn CachedList.truncate(mut l: CachedList, bytes: u64, commands: u64) {
+    l.bytes.truncate(bytes)
+    l.ends.truncate(commands)
+    l.indices.clear()
+    l.runs.clear()
+    l.run_bytes.clear()
+    l.run_counts.clear()
+    l.searched = 0
+    l.stamp = NO_STAMP
+    l.grew = true
+}
+
+/// Follow writes to the list at `address` from now on. The caller compares all its bytes next.
+@inline(never)
+fn CachedList.follow<H: Memory>(mut l: CachedList, address: u32, length: u64, mut host: H) {
+    l.stamp = gx.Memory.follow_list(mut host, address, length.to_u32()) ?? NO_STAMP
+    if l.stamp == NO_STAMP { l.misses = MAX_MISSES }
+}
+
+/// The next command that starts a known run or still needs to be searched for one.
+@inline
+fn CachedList.next_merge(l: CachedList, run: u64) -> u64 {
+    if run < l.runs.len() { return l.runs[run].first.to_u64() }
+    if l.searched.to_u64() < l.ends.len() { return l.searched.to_u64() }
+    u64.MAX
+}
+
+/// Look for a run that begins with the command at index `first` and byte `start`, and keep it. Its
+/// commands are draws with the same opcode that have vertices and end by byte `limit`. A list is
+/// checked in chunks, so `limit` is the same each time. With `lone`, a single draw of some size
+/// makes a run.
+fn CachedList.find_run(mut l: CachedList, first: u64, start: u64, limit: u64, opcode: u8, lone: bool) {
+    l.searched = (first + 1).to_u32()
+    let (bytes, counts) = (l.run_bytes.len(), l.run_counts.len())
+    let (at, vertices): (u64, u64) = (start, 0)
+    for n in first..l.ends.len() {
+        let entry = l.ends[n]
+        let end = list_end(entry)
+        if end > limit || list_opcode(entry) != opcode { break }
+        let count = std.bytes.load_u16_be(l.bytes, at + 1)
+        if count == 0 || vertices + count.to_u64() > MAX_RUN_VERTICES { break }
+        vertices += count.to_u64()
+        l.run_counts.push(count)
+        l.run_bytes.push_bytes(l.bytes[at + 3..end])
+        at = end
+    }
+    let commands = l.run_counts.len() - counts
+    if commands < 2 && !(lone && vertices >= MIN_LONE_VERTICES) {
+        l.run_bytes.truncate(bytes)
+        l.run_counts.truncate(counts)
+        return
+    }
+    l.searched = (first + commands).to_u32()
+    l.grew = true
+    l.runs.push(Run {
+        first: first.to_u32(), commands: commands.to_u32(), vertices: vertices.to_u32(), arrays: 0, misses: 0, kept: false, id: 0, stamp: 0
+        reads: Vec.new(), bytes_start: bytes.to_u32(), counts_start: counts.to_u32()
+    })
+}
+
+/// The memory it takes.
+priv fn CachedList.heap_bytes(l: CachedList) -> u64 {
+    let total = l.bytes.cap() + l.ends.cap() * 4 + l.indices.heap_bytes()
+        + l.runs.cap() * std.mem.size_of<Run>() + l.run_bytes.cap() + l.run_counts.cap() * 2
+    for run in l.runs { total += run.reads.cap() * 8 }
+    total
+}
+
+/// One bit for each vertex format that the draws in the first `parsed` bytes use.
+priv fn CachedList.find_used_formats(l: CachedList, parsed: u64) -> u8 {
+    let used: u8 = 0
+    for entry in l.ends { used |= format_bit(list_opcode(entry)) }
+    // A different VAT can make a formerly truncated draw fit in the list.
+    if parsed < l.bytes.len() { used |= format_bit(l.bytes[parsed]) }
+    used
+}
+
+@inline
+priv fn format_bit(opcode: u8) -> u8 {
+    if opcode >= 0x80 && opcode < 0xc0 { 1u8 << (opcode & 7) } else { 0 }
+}
+
+/// The registers that say how long draws are: two VCD words, then three VAT words for each format.
+@derive(Copy)
+struct Formats { vcd: [u32; 2], vat: [[u32; 3]; 8] }
+
+fn Formats.current(state: State) -> Formats {
+    let formats = Formats { vcd: [state.cp(0x50), state.cp(0x60)], vat: [[0; 3]; 8] }
+    for format in 0..8u8 {
+        formats.vat[format.to_u64()] = [state.cp(0x70 + format), state.cp(0x80 + format), state.cp(0x90 + format)]
+    }
+    formats
+}
+
+/// Notes what decides how long its draws are, after the first `parsed` bytes were read under `formats`.
+fn CachedList.note_formats(mut l: CachedList, parsed: u64, formats: Formats) {
+    l.vcd = formats.vcd
+    l.vat = formats.vat
+    l.used_formats = l.find_used_formats(parsed)
+    if l.used_formats != 0 { l.first_vat = formats.vat[l.used_formats.trailing_zeros().to_u64()] }
+}
+
+/// Whether its draws are still as long as when it was parsed.
+@inline
+fn CachedList.still_fits(l: CachedList, state: State) -> bool {
+    let used = l.used_formats
+    // Registers alone are as long under any formats.
+    if used == 0 { return true }
+    if l.vcd[0] != state.cp(0x50) || l.vcd[1] != state.cp(0x60) { return false }
+    if !same_vat(l.first_vat, state, used.trailing_zeros()) { return false }
+    used &= used - 1
+    while used != 0 {
+        let format = used.trailing_zeros()
+        if !same_vat(l.vat[format.to_u64()], state, format) { return false }
+        used &= used - 1
+    }
+    true
+}
+
+@inline
+priv fn same_vat(words: [u32; 3], state: State, format: u8) -> bool {
+    words[0] == state.cp(0x70 + format) && words[1] == state.cp(0x80 + format) && words[2] == state.cp(0x90 + format)
+}
+
+// Cached lengths use at most 17 bits. Store the one-based slot above the length, below the address.
+priv const LIST_SLOT_SHIFT: u64 = 17
+priv const LIST_SLOT_MASK: u64 = 0xfffe_0000
+
+/// Cached lists, and the memory they take.
+struct ListGeneration {
+    lists: Vec<CachedList> = Vec.new()
+    /// Each occupied bucket carries the full key and its one-based slot. Zero is free.
+    places: Vec<u64> = Vec.new()
+    bytes: u64 = 0
+}
+
+@inline
+priv fn first_place(key: u64) -> u64 { (key ^ (key >> 37)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51 }
+
+/// The bucket and its one-based slot for `key`.
+@inline
+fn ListGeneration.place_of(g: ListGeneration, key: u64) -> Option<(u64, u64)> {
+    let places = g.places.view_of()
+    if places.is_empty() { return .None }
+    let place = first_place(key)
+    loop {
+        let entry = places[place]
+        if entry == 0 { return .None }
+        if entry & ~LIST_SLOT_MASK == key { return .Some((place, (entry & LIST_SLOT_MASK) >> LIST_SLOT_SHIFT)) }
+        place = (place + 1) % LIST_PLACES
+    }
+}
+
+/// Adds a list whose key is not there, and returns its slot.
+fn ListGeneration.add(mut g: ListGeneration, move list: CachedList) -> u64 {
+    if g.places.is_empty() { g.places = std.Vec.filled(LIST_PLACES, 0u64) }
+    let place = first_place(list.key)
+    while g.places[place] != 0 { place = (place + 1) % LIST_PLACES }
+    g.bytes += list.counted
+    g.places[place] = list.key | ((g.lists.len() + 1) << LIST_SLOT_SHIFT)
+    g.lists.push(move list)
+    g.lists.len() - 1
+}
+
+fn ListGeneration.remove(mut g: ListGeneration, key: u64) -> Option<CachedList> {
+    let .Some((place, slot)) = g.place_of(key) else { return .None }
+    let slot = slot.wrapping_sub(1)
+    // The last list takes its slot.
+    let last = g.lists.len() - 1
+    if slot != last {
+        let moved_key = g.lists[last].key
+        if g.place_of(moved_key) is .Some((other, _)) { g.places[other] = moved_key | ((slot + 1) << LIST_SLOT_SHIFT) }
+    }
+    // Close the gap, so that every search still meets its list before a free place.
+    let gap = place
+    let next = (gap + 1) % LIST_PLACES
+    while g.places[next] != 0 {
+        let home = first_place(g.places[next] & ~LIST_SLOT_MASK)
+        if (next + LIST_PLACES - home) % LIST_PLACES >= (next + LIST_PLACES - gap) % LIST_PLACES {
+            g.places[gap] = g.places[next]
+            gap = next
+        }
+        next = (next + 1) % LIST_PLACES
+    }
+    g.places[gap] = 0
+    let tail = try { g.lists.pop()? } catch { std.NotFound { .. } => return .None }
+    let list = if slot == last { move tail } else { std.mem.replace(mut g.lists[slot], move tail) }
+    g.bytes -= list.counted
+    .Some(move list)
+}
+
+/// How a decoder found display lists in its cache.
+@derive(Copy, Eq, Default)
+pub struct ListStatistics {
+    /// Calls that found their list in the cache's current generation and ran it in place.
+    pub found: u64 = 0
+    /// Calls that found their list in the previous generation and moved it to the current.
+    pub promoted: u64 = 0
+    /// Lists added to the cache.
+    pub inserted: u64 = 0
+    /// Pieces that ran without being compared, as nothing had written to them.
+    pub unwritten: u64 = 0
+}
+
+/// Lists used since the generations last changed places are in `current`. Changing places when it
+/// is full keeps hot lists without a queue in order of use.
+struct ListCache {
+    current: ListGeneration = ListGeneration {}
+    previous: ListGeneration = ListGeneration {}
+    statistics: ListStatistics = ListStatistics {}
+}
+
+/// Where the cached list for `key` is in the current generation. Moves it there if it was in the
+/// previous one.
+@inline(never)
+fn ListCache.find(mut c: ListCache, key: u64) -> Option<u64> {
+    if key & 0xffff_ffff > MAX_CACHED_LIST_BYTES { return .None }
+    if c.current.place_of(key) is .Some((_, slot)) {
+        c.statistics.found += 1
+        return .Some(slot.wrapping_sub(1))
+    }
+    c.promote(key)
+}
+
+@inline(never)
+priv fn ListCache.promote(mut c: ListCache, key: u64) -> Option<u64> {
+    // The current generation can pass its limits by the lists moved into it; the next new list
+    // makes the generations change places.
+    let .Some(list) = c.previous.remove(key) else { return .None }
+    c.statistics.promoted += 1
+    .Some(c.current.add(move list))
+}
+
+/// Counts the memory of a list that grew while it ran.
+@inline(never)
+fn ListCache.recount(mut c: ListCache, slot: u64) {
+    let bytes = c.current.lists[slot].heap_bytes()
+    c.current.bytes = c.current.bytes - c.current.lists[slot].counted + bytes
+    c.current.lists[slot].counted = bytes
+    c.current.lists[slot].grew = false
+}
+
+/// Drops the list for `key`.
+fn ListCache.forget(mut c: ListCache, key: u64) { let _ = c.current.remove(key) }
+
+fn ListCache.insert(mut c: ListCache, move list: CachedList) {
+    let bytes = list.heap_bytes()
+    if bytes > LIST_GENERATION_BYTES { return }
+    if c.current.lists.len() >= LIST_GENERATION_ENTRIES || c.current.bytes + bytes > LIST_GENERATION_BYTES {
+        std.mem.swap(mut c.current, mut c.previous)
+        c.current.lists.clear()
+        std.slice.fill(mut c.current.places, 0)
+        c.current.bytes = 0
+    }
+    c.statistics.inserted += 1
+    list.counted = bytes
+    list.grew = false
+    let _ = c.current.add(move list)
+}

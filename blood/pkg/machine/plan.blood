@@ -1,0 +1,760 @@
+/// Plans of library calls: what a routine would do from the live registers, found without changing
+/// anything, and then done at once or compared with the guest code.
+namespace machine
+
+/// A run of bytes that a routine writes.
+@derive(Copy)
+struct Effect {
+    /// A copy, or a fill.
+    copies: bool
+    effective: u32
+    physical: u32
+    size: u32
+    /// Of a copy.
+    source_effective: u32 = 0
+    source: u32 = 0
+    /// Of a function's fill. A loop repeats `Plan.pattern`.
+    byte: u8 = 0
+    descending: bool
+}
+
+@derive(Copy)
+struct Compared {
+    left: u32
+    right: u32
+    difference: i32
+}
+
+struct Plan {
+    /// The registers as the routine leaves them. Only those that `copy_registers` copies count.
+    cpu: ppc.Cpu
+    context: Context
+    effects: Vec<Effect>
+    instructions: u32
+    interval: u16
+    work: Work
+    compared: Option<Compared>
+    /// The bytes of one iteration of a fill loop.
+    pattern: Vec<u8>
+}
+
+fn Plan.new() -> Plan {
+    Plan {
+        cpu: ppc.Cpu.new(), context: Context { mode: 0, spans: [], path: [] }, effects: [], instructions: 0, interval: 0
+        work: Work {}, compared: .None, pattern: []
+    }
+}
+
+/// Copies the registers that a routine may use.
+priv fn copy_registers(mut to: ppc.Cpu, from: ppc.Cpu) {
+    to.gpr = from.gpr
+    to.cr = from.cr
+    to.xer = from.xer
+    to.ctr = from.ctr
+    to.pc = from.pc
+    to.lr = from.lr
+}
+
+fn Plan.begin(mut plan: Plan, cpu: ppc.Cpu, interval: u16) {
+    copy_registers(mut plan.cpu, cpu)
+    plan.context.mode = cpu.msr & MODE
+    plan.context.spans.clear()
+    plan.context.path.clear()
+    plan.effects.clear()
+    plan.instructions = 0
+    plan.interval = interval
+    plan.work = Work { calls: 1 }
+    plan.compared = .None
+    plan.pattern.clear()
+}
+
+fn Plan.retire(mut plan: Plan, count: u32, backward: bool) {
+    plan.instructions += count
+    plan.interval = if backward { 0 } else { ((plan.interval.to_u32() + count) % SERVICE_INTERVAL.to_u32()).to_u16() }
+}
+
+fn Plan.mark(mut plan: Plan, pc: u32, taken: u8) { plan.context.path.push(PathMark { pc, taken }) }
+
+fn Plan.step(mut plan: Plan, op: ppc.Op) fails { Reason } {
+    let at = plan.cpu.pc
+    plan.evaluate(op)?
+    plan.retire(1, plan.cpu.pc <= at)
+}
+
+fn Plan.evaluate(mut plan: Plan, op: ppc.Op) fails { Reason } {
+    let trial = Trial {}
+    try { ppc.evaluate(mut trial, mut plan.cpu, op)? } catch { _ => fail .Inputs }
+}
+
+priv fn overlap(a: u32, a_size: u32, b: u32, b_size: u32) -> bool {
+    a.to_u64() < b.to_u64() + b_size.to_u64() && b.to_u64() < a.to_u64() + a_size.to_u64()
+}
+
+/// Adds a write. No other may touch its bytes, nor have written its source.
+fn Plan.add(mut plan: Plan, effect: Effect) fails { Reason } {
+    for i in 0..plan.effects.len() {
+        let earlier = plan.effects[i]
+        if overlap(effect.physical, effect.size, earlier.physical, earlier.size) { fail .Alias }
+        if effect.copies && overlap(effect.source, effect.size, earlier.physical, earlier.size) { fail .Alias }
+    }
+    plan.effects.push(effect)
+    plan.work.bytes += effect.size.to_u64()
+}
+
+fn Plan.first_word(plan: Plan) -> u32 {
+    let word: u32 = 0
+    for i in 0..least(plan.pattern.len(), 4) { word |= plan.pattern[i].to_u32() << (24 - 8 * i.to_u32()) }
+    word
+}
+
+/// Registers alone: anything else ends the plan.
+struct Trial {}
+
+impl ppc.State for Trial {
+    fn load(mut s: Trial, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn store(mut s: Trial, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check(mut s: Trial, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_store_translation(s: Trial, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_zero(s: Trial, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn reserve_line(mut s: Trial, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn conditional_store(mut s: Trial, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn read_spr(mut s: Trial, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        if register != 9 { fail .Fault(UNPROVEN) }
+        cpu.ctr
+    }
+    fn write_spr(mut s: Trial, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        if register != 9 { fail .Fault(UNPROVEN) }
+        cpu.ctr = value
+    }
+    fn invalidate(mut s: Trial, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn translation_changed(mut s: Trial, mut cpu: ppc.Cpu) {}
+}
+
+// Memory.
+
+/// The bytes from `at` on, up to `end`, that surely map in one way.
+fn Machine.mapping_chunk<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, at: u32, end: u32) -> u32 {
+    let size = end - at
+    let paged = page_table_active(cpu)
+    if cpu.msr & ppc.MSR_DR == 0 || (!paged && size <= 0x2_0000 - (at & 0x1_ffff)) { return size }
+    let user = cpu.msr & ppc.MSR_PR != 0
+    let covered = false
+    for pair in 0..(if eight_pairs(cpu, machine.config.profile) { 8u64 } else { 4u64 }) {
+        let index = bat_index(pair, false)
+        let .Some(found) = block(cpu.spr[index], cpu.spr[index + 1], user) else { continue }
+        // A pair that starts later may win over a wider one.
+        if found.start > at { size = least(size, found.start - at) }
+        else if at & ~found.within == found.start {
+            covered = true
+            size = least(size, found.within - (at - found.start) + 1)
+        }
+    }
+    if paged && !covered { size = least(size, 0x1000 - (at & 0xfff)) }
+    size
+}
+
+/// The physical address of a span of main memory that lies there in one piece. The context gets how
+/// it is mapped. Frame copies may be pending under it.
+fn Machine.memory_span<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, mut spans: Vec<SpanKey>, effective: u32, size: u32, store: bool
+) -> u32 fails { Reason } {
+    if size == 0 || effective.to_u64() + size.to_u64() > 0xffff_ffff { fail .Access }
+    let end = effective + size
+    let locked = cpu.spr[920] & ppc.HID2_LCE != 0
+    if locked && end > LOCKED_BASE && effective < LOCKED_BASE + LOCKED_BYTES.to_u32() { fail .Access }
+    let at = effective
+    let first: u32 = 0
+    while at < end {
+        let step = machine.mapping_chunk(cpu, at, end)
+        let .To { physical, attributes } = machine.translate(cpu, at, if store { .Store } else { .Load }, true) else { fail .Access }
+        let piped = store && cpu.spr[920] & HID2_WPE != 0 && attributes & 0x20 != 0
+        if piped && cpu.spr[921].wrapping_sub(physical) < step { fail .Access }
+        if at == effective { first = physical } else if first.to_u64() + (at - effective).to_u64() != physical.to_u64() { fail .Access }
+        let key = SpanKey { offset: at.wrapping_sub(physical), mem2: physical >= MEM2_BASE, attributes }
+        if spans.is_empty() || spans[spans.len() - 1] != key { spans.push(key) }
+        at += step
+    }
+    if !machine.devices.cx.memory.holds(first, size.to_u64()) { fail .Access }
+    first
+}
+
+/// The same, with no pending frame copy.
+fn Machine.settled_span<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, mut spans: Vec<SpanKey>, effective: u32, size: u32, store: bool
+) -> u32 fails { Reason } {
+    let physical = machine.memory_span(cpu, mut spans, effective, size, store)?
+    if machine.devices.copy_overlaps(physical, size.to_u64()) { fail .PendingCopy }
+    physical
+}
+
+/// The same for loops, which tell a fault from an address that is no main memory.
+fn Machine.loop_span<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, mut spans: Vec<SpanKey>, effective: u32, size: u32, store: bool, copies: bool
+) -> u32 fails { Reason } {
+    try {
+        return if copies { machine.settled_span(cpu, mut spans, effective, size, store)? } else {
+            machine.memory_span(cpu, mut spans, effective, size, store)?
+        }
+    } catch { error => if error != .Access { fail error } }
+    let end = effective.to_u64() + size.to_u64()
+    let page = (effective & ~0xfff).to_u64()
+    while page < end && end <= 0xffff_ffff {
+        let mapped = machine.translate(cpu, most(page.to_u32(), effective), if store { .Store } else { .Load }, false)
+        if !(mapped is .To { .. }) { fail .Fault }
+        page += 0x1000
+    }
+    fail .Region
+}
+
+/// Compares two runs of bytes. Returns how many it looked at, and how the last ones differ.
+fn Machine.compare_memory<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, mut spans: Vec<SpanKey>, left: u32, right: u32, size: u32
+) -> (u32, i32) fails { Reason } {
+    let page: u32 = if page_table_active(cpu) { 0x1000 } else { 0x2_0000 }
+    let examined: u32 = 0
+    while examined < size {
+        let a = left.to_u64() + examined.to_u64()
+        let b = right.to_u64() + examined.to_u64()
+        if a > 0xffff_ffff || b > 0xffff_ffff { fail .Access }
+        let (a, b) = (a.to_u32(), b.to_u32())
+        let chunk = least(least(size - examined, page - (a & (page - 1))), page - (b & (page - 1)))
+        let .To { physical: x, .. } = machine.translate(cpu, a, .Load, false) else { fail .Access }
+        let .To { physical: y, .. } = machine.translate(cpu, b, .Load, false) else { fail .Access }
+        let room = least(machine.devices.cx.memory.room(x), machine.devices.cx.memory.room(y))
+        if room < chunk.to_u64() { chunk = room.to_u32() }
+        let first = machine.settled_span(cpu, mut spans, a, chunk, false)?
+        let second = machine.settled_span(cpu, mut spans, b, chunk, false)?
+        let one = machine.devices.cx.memory.bytes(first, chunk.to_u64())
+        let other = machine.devices.cx.memory.bytes(second, chunk.to_u64())
+        if unequal_at(one, other) is .Some(at) {
+            return (examined + at.to_u32() + 1, one[at].to_i32() - other[at].to_i32())
+        }
+        examined += chunk
+    }
+    (size, 0)
+}
+
+fn Machine.memory_word<S: render.Sink>(machine: Machine<S>, physical: u32, width: u8) -> u32 fails { Reason } {
+    if !machine.devices.cx.memory.holds(physical, width.to_u64()) { fail .Access }
+    machine.devices.cx.memory.load(physical, width.to_u64()).to_u32()
+}
+
+// Whole functions.
+
+/// Follows the function from its start to its return.
+fn Machine.plan_function<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, deadline: u64, routine: Routine, mut plan: Plan
+) fails { Reason } {
+    if machine.is_observed() || machine.flow.limits_dirty { fail .Observation }
+    let .Some(proof) = routine.proof else { fail .Structure }
+    plan.begin(cpu, machine.flow.interval)
+    for _ in 0..MAX_SLOTS {
+        let pc = plan.cpu.pc
+        let slot = proof.slot(pc)?
+        let number = proof.slots[slot].kernel
+        if number != 0 && proof.kernels[number - 1].operation == proof.operation {
+            machine.plan_kernel(cpu, proof, proof.kernels[number - 1], mut plan)?
+            continue
+        }
+        if proof.slots[slot].op is .Branch(branch) {
+            if branch.target == .Link && !branch.link {
+                if !always(branch) && plan.cpu.lr & ~3 == pc + 4 { fail .Structure }
+                plan.step(proof.slots[slot].op)?
+                let taken = always(branch) || plan.cpu.pc != pc + 4
+                plan.mark(pc, if taken { 1 } else { 0 })
+                if !taken { continue }
+                machine.check_result(cpu, proof.operation, mut plan)?
+                let end = machine.flow.time.saturating_add(plan.instructions.to_u64() * machine.cost())
+                if end >= least(deadline, machine.flow.back_limit) { fail .Observation }
+                return
+            }
+            if branch.link { fail .Structure }
+            let .Some(target) = branch.direct(pc) else { fail .Structure }
+            // Going back is for loops.
+            if target <= pc {
+                let at = (target.wrapping_sub(proof.start) >> 2).to_u64()
+                if at >= proof.slots.len() || proof.slots[at].kernel == 0 { fail .Structure }
+            }
+            plan.step(proof.slots[slot].op)?
+            plan.mark(pc, if plan.cpu.pc != pc + 4 { 1 } else { 0 })
+            continue
+        }
+        if proof.slots[slot].op is .Memory(transfer) {
+            if proof.operation != .Fill { fail .Structure }
+            machine.plan_store(cpu, transfer, mut plan)?
+            continue
+        }
+        if !pure(proof.slots[slot].op) { fail .Structure }
+        plan.step(proof.slots[slot].op)?
+    }
+    fail .Structure
+}
+
+/// A single store of a function that fills.
+fn Machine.plan_store<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, transfer: ppc.Transfer, mut plan: Plan) fails { Reason } {
+    let .Unsigned(width) = transfer.kind else { fail .Structure }
+    if !transfer.store || width == 8 { fail .Structure }
+    let effective = transfer.address.get(plan.cpu)
+    let size = width.to_u32()
+    let byte = cpu.gpr[4].to_u8()
+    if (plan.cpu.gpr[transfer.register.to_u64()] ^ (byte.to_u32() * 0x0101_0101)) & (0xffff_ffffu32 >> (32 - 8 * size)) != 0 { fail .Inputs }
+    let physical = machine.settled_span(cpu, mut plan.context.spans, effective, size, true)?
+    plan.add(Effect { copies: false, effective, physical, size, byte, descending: false })?
+    if transfer.update {
+        let .Some(base) = transfer.address.base else { fail .Structure }
+        plan.cpu.gpr[base.to_u64()] = effective
+    }
+    plan.cpu.pc += 4
+    plan.retire(1, false)
+}
+
+/// Whether the function did what its arguments ask: the destination in r3, the value or the source
+/// in r4, and the length in r5.
+fn Machine.check_result<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, operation: Operation, mut plan: Plan) fails { Reason } {
+    let (target, value, size) = (cpu.gpr[3], cpu.gpr[4], cpu.gpr[5])
+    if operation == .Compare {
+        let result = plan.cpu.gpr[3]
+        if size == 0 && result == 0 && plan.work.examined == 0 && plan.work.bytes == 0 { return }
+        let .Some(compared) = plan.compared else { fail .Inputs }
+        let sign: u32 = if compared.difference > 0 { 1 } else if compared.difference < 0 { 0xffff_ffff } else { 0 }
+        if plan.work.bytes != size.to_u64() || compared.left != target || compared.right != value
+            || (result != compared.difference.to_u32() && result != sign) { fail .Inputs }
+        return
+    }
+    if plan.work.bytes != size.to_u64() { fail .Inputs }
+    if size == 0 { return }
+    let copies = operation == .Copy
+    if plan.effects.len() == 1 {
+        let only = plan.effects[0]
+        if only.copies == copies && only.effective == target
+            && (if copies { only.source_effective == value } else { only.byte == value.to_u8() }) { return }
+    }
+    // The parts can go through different mappings of the same bytes.
+    let checked: Vec<SpanKey> = []
+    let physical = machine.settled_span(cpu, mut checked, target, size, true)?
+    let source = if copies { machine.settled_span(cpu, mut checked, value, size, false)? } else { 0u32 }
+    for i in 0..plan.effects.len() {
+        let effect = plan.effects[i]
+        if effect.physical < physical || effect.copies != copies { fail .Inputs }
+        let offset = effect.physical - physical
+        if offset.to_u64() + effect.size.to_u64() > size.to_u64() { fail .Inputs }
+        let right = if copies { effect.source == source + offset } else { effect.byte == value.to_u8() }
+        if !right { fail .Inputs }
+    }
+}
+
+/// Plans all iterations of a loop in a function.
+fn Machine.plan_kernel<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, proof: RoutineProof, kernel: Kernel, mut plan: Plan) fails { Reason } {
+    let most = kernel.iterations(plan.cpu)?
+    let body = kernel.body_size()
+    let count = most
+    if kernel.operation == .Compare { count = machine.plan_comparison(cpu, kernel, most, mut plan)? }
+    if count > MAX_PLANNED.saturating_sub(plan.instructions) / body { fail .Observation }
+    let skipped = (count - 1) * body
+    // The time comes before any look at the memory.
+    let end = machine.flow.time.saturating_add((plan.instructions + skipped + body).to_u64() * machine.cost())
+    if end >= machine.flow.back_limit { fail .Observation }
+    let (effective, size) = kernel.destination.bounds(plan.cpu, count)?
+    let descending = kernel.descends()
+    let copy: Option<Effect> = .None
+    if kernel.operation == .Fill {
+        let .Some(fill) = kernel.fill else { fail .Inputs }
+        let value = fill.value.value(plan.cpu)?
+        let byte = value.to_u8()
+        if (value ^ (byte.to_u32() * 0x0101_0101)) & fill.mask != 0 { fail .Inputs }
+        let physical = machine.settled_span(cpu, mut plan.context.spans, effective, size, true)?
+        plan.add(Effect { copies: false, effective, physical, size, byte, descending })?
+    } else if kernel.operation == .Copy {
+        let .Some(from) = kernel.source else { fail .Inputs }
+        let (source_effective, _) = from.bounds(plan.cpu, count)?
+        let source = machine.settled_span(cpu, mut plan.context.spans, source_effective, size, false)?
+        let physical = machine.settled_span(cpu, mut plan.context.spans, effective, size, true)?
+        let crosses = overlap(physical, size, source, size)
+        // Within an iteration wider loads and stores could depend on each other.
+        if crosses && (!proof.both_ways || kernel.width() != 1 || (physical != source && (physical > source) != descending)) {
+            fail .Alias
+        }
+        plan.mark(kernel.head, if physical == source { 3 } else if crosses { 2 } else { 1 })
+        let effect = Effect { copies: true, effective, physical, size, source_effective, source, descending }
+        plan.add(effect)?
+        copy = .Some(effect)
+    }
+    let shape = (if count == 1 { 0x80u8 } else { 0u8 }) | (if descending { 0x40u8 } else { 0u8 })
+        | ((effective & 31).to_u8() & (least(kernel.width(), 32) - 1).to_u8())
+    plan.mark(kernel.head, shape)
+    if kernel.direct_exit is .Some(loads) {
+        if copy is .Some(effect) {
+            let last = effect.source + (if descending { 0u32 } else { size - kernel.width() })
+            for i in 0..loads.len() {
+                plan.cpu.gpr[loads[i].register.to_u64()] = machine.memory_word(last + loads[i].offset, loads[i].width)?
+            }
+        }
+        kernel.advance(mut plan.cpu, count)
+        plan.cpu.ctr = 0
+        plan.cpu.pc = kernel.latch + 4
+        plan.retire(skipped, skipped != 0)
+        plan.retire(body, false)
+        return
+    }
+    kernel.advance(mut plan.cpu, count - 1)
+    if kernel.count is .Ctr { plan.cpu.ctr = most - count + 1 }
+    plan.retire(skipped, skipped != 0)
+    machine.plan_last_iteration(cpu, proof, kernel, copy, mut plan)?
+}
+
+/// Goes through the last iteration one instruction at a time. Its stores are in the plan already.
+fn Machine.plan_last_iteration<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, proof: RoutineProof, kernel: Kernel, copy: Option<Effect>, mut plan: Plan
+) fails { Reason } {
+    for i in 0..kernel.body_size() {
+        let at = kernel.head + i * 4
+        let slot = proof.slot(at)?
+        if proof.slots[slot].op is .Memory(transfer) {
+            let address = transfer.address.get(plan.cpu)
+            if !transfer.store {
+                let .Unsigned(width) = transfer.kind else { fail .Inputs }
+                let physical: u32 = 0
+                if copy is .Some(effect) {
+                    if address < effect.source_effective { fail .Access }
+                    physical = effect.source + (address - effect.source_effective)
+                } else { physical = machine.settled_span(cpu, mut plan.context.spans, address, width.to_u32(), false)? }
+                plan.cpu.gpr[transfer.register.to_u64()] = machine.memory_word(physical, width)?
+            }
+            if transfer.update {
+                let .Some(base) = transfer.address.base else { fail .Inputs }
+                plan.cpu.gpr[base.to_u64()] = address
+            }
+            plan.cpu.pc = at + 4
+            plan.retire(1, false)
+        } else { plan.step(proof.slots[slot].op)? }
+        if kernel.unequal == .Some(at) && plan.cpu.pc != at + 4 {
+            let .Some(compared) = plan.compared else { fail .Inputs }
+            if compared.difference == 0 { fail .Inputs }
+            plan.mark(kernel.head, 0xff)
+            return
+        }
+    }
+    if plan.cpu.pc != kernel.latch + 4 { fail .Inputs }
+}
+
+/// Compares the two runs, as far as there is time. Returns the iterations until the loop ends.
+fn Machine.plan_comparison<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, kernel: Kernel, most: u32, mut plan: Plan) -> u32 fails { Reason } {
+    let .Some(from) = kernel.source else { fail .Inputs }
+    let left = kernel.destination.first.value(plan.cpu)?
+    let right = from.first.value(plan.cpu)?
+    if plan.compared.is_some() || most != cpu.gpr[5] || left != cpu.gpr[3] || right != cpu.gpr[4] { fail .Inputs }
+    let room = machine.flow.back_limit.saturating_sub(machine.flow.time).saturating_sub(1) / machine.cost()
+    let fits = room.saturating_sub(plan.instructions.to_u64()) / kernel.body_size().to_u64()
+    let size = least(least(most.to_u64(), fits), MAX_PLANNED.to_u64()).to_u32()
+    if size == 0 { fail .Observation }
+    let (examined, difference) = machine.compare_memory(cpu, mut plan.context.spans, left, right, size)?
+    if difference == 0 && size < most { fail .Observation }
+    plan.work.bytes += most.to_u64()
+    plan.work.examined += examined.to_u64()
+    plan.compared = .Some(Compared { left, right, difference })
+    examined
+}
+
+/// Makes the writes of a function.
+fn Machine.apply<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effect: Effect) {
+    if effect.copies { machine.devices.cx.memory.move_bytes(effect.source, effect.physical, effect.size.to_u64()) } else {
+        machine.devices.cx.memory.fill_bytes(effect.physical, effect.size.to_u64(), effect.byte)
+    }
+    machine.written(cpu, effect.physical, effect.size.to_u64())
+}
+
+// Comparing plans with guest code.
+
+/// A store as a plan foresees it or as the guest made it.
+@derive(Copy)
+struct StoreSeen {
+    physical: u32
+    width: u32
+    value: u32
+}
+
+/// The store that an instruction of a routine is about to make, still with its effective address.
+priv fn coming_store(cpu: ppc.Cpu, op: ppc.Op) -> Option<StoreSeen> {
+    let .Memory(transfer) = op else { return .None }
+    let .Unsigned(width) = transfer.kind else { return .None }
+    if !transfer.store { return .None }
+    .Some(StoreSeen { physical: transfer.address.get(cpu), width: width.to_u32(), value: cpu.gpr[transfer.register.to_u64()] })
+}
+
+/// The stores that the guest made, with their bytes in a row.
+struct Seen {
+    stores: Vec<StoreSeen>
+}
+
+fn Machine.see<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, store: StoreSeen, mut seen: Seen) {
+    if machine.translate(cpu, store.physical, .Store, false) is .To { physical, .. } {
+        seen.stores.push(StoreSeen { physical, width: store.width, value: store.value })
+    }
+}
+
+/// The bytes that each write of the plan leaves.
+fn Machine.foresee<S: render.Sink>(machine: Machine<S>, plan: Plan) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..plan.effects.len() {
+        let effect = plan.effects[i]
+        let size = effect.size.to_u64()
+        if effect.copies { all.push(gx.copy_of(machine.devices.cx.memory.bytes(effect.source, size))) }
+        else if plan.pattern.is_empty() { all.push(std.Vec.filled(size, effect.byte)) }
+        else {
+            let bytes: Vec<u8> = std.Vec.filled(size, 0u8)
+            for j in 0..size { bytes[j] = plan.pattern[j % plan.pattern.len()] }
+            all.push(bytes)
+        }
+    }
+    all
+}
+
+/// Whether the guest stored these bytes and nothing else, in the order of the plan.
+fn Seen.is_foreseen(seen: Seen, plan: Plan, foreseen: Vec<Vec<u8>>) -> bool {
+    let next: u64 = 0
+    for i in 0..plan.effects.len() {
+        let effect = plan.effects[i]
+        let done: u32 = 0
+        while done < effect.size {
+            if next >= seen.stores.len() { return false }
+            let store = seen.stores[next]
+            next += 1
+            if store.width > effect.size - done { return false }
+            let offset = if effect.descending { effect.size - done - store.width } else { done }
+            let mask = 0xffff_ffffu32 >> (32 - 8 * store.width)
+            if store.physical != effect.physical + offset
+                || hw_dsp.load_be(foreseen[i], offset.to_u64(), store.width.to_u64()).to_u32() != store.value & mask { return false }
+            done += store.width
+        }
+    }
+    next == seen.stores.len()
+}
+
+/// Whether memory and the reservation are as planned.
+fn Machine.is_foreseen<S: render.Sink>(machine: Machine<S>, plan: Plan, foreseen: Vec<Vec<u8>>, before: Option<u32>) -> Option<str> {
+    let reservation = before
+    for i in 0..plan.effects.len() {
+        drop_reservation(mut reservation, plan.effects[i].physical, plan.effects[i].size.to_u64())
+    }
+    if machine.devices.cx.memory.reservation != reservation { return .Some("reservation") }
+    for i in 0..plan.effects.len() {
+        let effect = plan.effects[i]
+        if !std.bytes.eq(machine.devices.cx.memory.bytes(effect.physical, effect.size.to_u64()), foreseen[i]) { return .Some("ram") }
+    }
+    .None
+}
+
+/// Runs a planned call as guest code. Returns what went another way.
+fn Machine.compare_function<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, routine: Routine, plan: Plan
+) -> Option<str> needs { hw.Host } {
+    let .Some(proof) = routine.proof else { return .Some("control_flow") }
+    machine.sync_clock(mut cpu)
+    let cycles = plan.instructions.to_u64() * machine.cost()
+    let end = machine.flow.time + cycles
+    let time_base = machine.flow.clock.time_base_after(cycles)
+    let ticks = time_base.wrapping_sub(machine.flow.clock.time_base).to_u32()
+    let expected = cpu.clone()
+    copy_registers(mut expected, plan.cpu)
+    expected.spr[22] = cpu.spr[22].wrapping_sub(ticks)
+    let visibility = machine.visibility
+    let reservation = machine.devices.cx.memory.reservation
+    let foreseen = machine.foresee(plan)
+    let seen = Seen { stores: [] }
+    for _ in 0..plan.instructions {
+        let slot = ((cpu.pc.wrapping_sub(proof.start)) >> 2).to_u64()
+        if slot >= proof.slots.len() || !proof.slots[slot].there { return .Some("control_flow") }
+        let store = coming_store(cpu, proof.slots[slot].op)
+        machine.run_compiled(mut cpu, deadline, proof.slots[slot].word, cpu.pc.wrapping_add(4), proof.slots[slot].op)
+        if store is .Some(made) { if !machine.excepted_now() { machine.see(cpu, made, mut seen) } }
+        if machine.ends_now() { return .Some("guest_stop") }
+    }
+    if !seen.is_foreseen(plan, foreseen) { return .Some("ordered_effects") }
+    machine.refresh_limits(mut cpu, deadline)
+    if machine.flow.clock.time_base != time_base { return .Some("time_base") }
+    if machine.flow.time != end || machine.flow.interval != plan.interval { return .Some("cycles_or_service_boundary") }
+    if cpu != expected { return .Some("registers") }
+    if machine.visibility != visibility { return .Some("cache_invalidation") }
+    machine.is_foreseen(plan, foreseen, reservation)
+}
+
+// Loops inside functions.
+
+/// Plans the iterations that end before `budget` cycles are over. The branch back services the
+/// slice when it is, so the next iteration runs as guest code and meets the service.
+fn Machine.plan_loop<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, routine: Routine, budget: u64, mut plan: Plan) fails { Reason } {
+    let .Some(proof) = routine.proof else { fail .Structure }
+    plan.begin(cpu, machine.flow.interval)
+    plan.cpu.pc = routine.entry
+    let total = proof.kernels[0].iterations(plan.cpu)?
+    if total < proof.kernels[0].least_iterations() { fail .TooLittleWork }
+    let body = proof.kernels[0].body_size()
+    let each = body.to_u64() * machine.cost()
+    let count = if total.to_u64() * each < budget { total } else { least((budget - 1) / each, total.to_u64()).to_u32() }
+    if count == 0 || count.to_u64() * body.to_u64() > 0xffff_ffff { fail .Observation }
+    let (effective, size) = proof.kernels[0].destination.bounds(plan.cpu, count)?
+    let descending = proof.kernels[0].descends()
+    let split = count < total
+    let shape = (if descending { 2u8 } else { 0u8 }) | (if split { 4u8 } else { 0u8 })
+    if proof.kernels[0].operation == .Fill {
+        let .Some(fill) = proof.kernels[0].fill else { fail .Structure }
+        let value = fill.value.value(plan.cpu)?
+        for _ in 0..proof.kernels[0].width() { plan.pattern.push(0) }
+        for i in 0..proof.kernels[0].pieces.len() {
+            let piece = proof.kernels[0].pieces[i]
+            for j in 0..piece.width { plan.pattern[(piece.offset + j).to_u64()] = (value >> (8 * (piece.width - 1 - j))).to_u8() }
+        }
+        let physical = machine.loop_span(cpu, mut plan.context.spans, effective, size, true, false)?
+        plan.add(Effect { copies: false, effective, physical, size, byte: plan.pattern[0], descending })?
+        plan.mark(routine.entry, shape)
+    } else {
+        let .Some(from) = proof.kernels[0].source else { fail .Structure }
+        let (source_effective, _) = from.bounds(plan.cpu, count)?
+        let source = machine.loop_span(cpu, mut plan.context.spans, source_effective, size, false, true)?
+        let physical = machine.loop_span(cpu, mut plan.context.spans, effective, size, true, true)?
+        let crosses = overlap(physical, size, source, size)
+        // The loop copies the bytes from before it when it never reads one that it has written.
+        if crosses && (if descending { physical <= source } else { physical >= source }) { fail .Alias }
+        plan.mark(routine.entry, shape | (if crosses { 1u8 } else { 0u8 }))
+        plan.add(Effect { copies: true, effective, physical, size, source_effective, source, descending })?
+    }
+    plan.work.iterations = count.to_u64()
+    plan.work.splits = if split { 1 } else { 0 }
+    plan.instructions = count * body
+    proof.kernels[0].advance(mut plan.cpu, count - 1)
+    if proof.kernels[0].count is .Ctr { plan.cpu.ctr = plan.cpu.ctr.wrapping_sub(count - 1) }
+    let effect = plan.effects[0]
+    for i in 0..proof.slots.len() {
+        let at = routine.entry + i.to_u32() * 4
+        plan.cpu.pc = at
+        let .Memory(transfer) = proof.slots[i].op else {
+            plan.evaluate(proof.slots[i].op)?
+            continue
+        }
+        let address = transfer.address.get(plan.cpu)
+        if !transfer.store {
+            let offset = address.wrapping_sub(effect.source_effective)
+            if !effect.copies || offset >= size { fail .Inputs }
+            plan.cpu.gpr[transfer.register.to_u64()] = machine.memory_word(effect.source + offset, 1)?
+        }
+        if transfer.update {
+            let .Some(base) = transfer.address.base else { fail .Structure }
+            plan.cpu.gpr[base.to_u64()] = address
+        }
+        plan.cpu.pc = at + 4
+    }
+    if plan.cpu.pc != (if split { routine.entry } else { routine.latch + 4 }) { fail .Inputs }
+}
+
+/// Makes the writes of a loop, with everything that its single stores would do.
+fn Machine.apply_loop<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, routine: Routine, plan: Plan) {
+    let .Some(proof) = routine.proof else { return }
+    let effect = plan.effects[0]
+    let size = effect.size.to_u64()
+    if effect.copies { machine.devices.cx.memory.move_bytes(effect.source, effect.physical, size) } else {
+        machine.devices.cx.memory.repeat_bytes(effect.physical, size, plan.pattern)
+    }
+    machine.devices.cx.memory.mark(effect.physical, size)
+    let range = Range { address: effect.physical, bytes: size }
+    if !effect.copies && machine.devices.copy_overlaps(range.address, range.bytes) {
+        // Copies that the fill covers whole are dropped.
+        machine.devices.overwrite_copies(range.address, range.bytes)
+        machine.update_mask(cpu)
+    }
+    if machine.devices.watches_memory() {
+        machine.note_loop_stores(cpu, range, proof.kernels[0].pieces, proof.kernels[0].width(), effect.descending)
+    }
+    machine.release_line(cpu, effect.physical, size)
+}
+
+priv const BLOCKS_IN_WORD: u64 = 64
+
+/// Tells the renderer about the stores of a loop in their order. One can clear watch marks but not
+/// set them, so those in unwatched blocks are passed over.
+fn Machine.note_loop_stores<S: render.Sink>(
+    mut machine: Machine<S>, cpu: ppc.Cpu, range: Range, pieces: Vec<Piece>, width: u32, descending: bool
+) {
+    let period = width.to_u64()
+    if stay_in_blocks(range.address, pieces, period)
+        && machine.devices.note_fill(range.address, range.bytes, descending) { return }
+    let count = range.bytes / period * pieces.len()
+    let number: u64 = 0
+    while number < count {
+        let iteration = number / pieces.len()
+        let piece = pieces[number % pieces.len()]
+        let base = if descending { range.bytes - period * (iteration + 1) } else { period * iteration }
+        let address = range.address + (base + piece.offset.to_u64()).to_u32()
+        let mem2 = address >= MEM2_BASE
+        let offset = (address & ~MEM2_BASE).to_u64()
+        let size = piece.width.to_u64()
+        let hit = if mem2 { watched(machine.devices.cx.memory.marks.mem2, offset, size) } else { watched(machine.devices.cx.memory.marks.mem1, offset, size) }
+        if hit {
+            machine.store_hit(cpu, Range { address, bytes: size })
+            number += 1
+            continue
+        }
+        let word = offset / (WATCH_BLOCK * BLOCKS_IN_WORD)
+        let marks = if mem2 { machine.devices.cx.memory.marks.mem2[word] } else { machine.devices.cx.memory.marks.mem1[word] }
+        let clear = if marks == 0 { WATCH_BLOCK * BLOCKS_IN_WORD } else { WATCH_BLOCK }
+        // Go on with the store that has the first byte beyond the clear blocks.
+        let start = address.to_u64() - offset % clear
+        let next: u64 = 0
+        if descending {
+            if start <= range.address.to_u64() { return }
+            next = store_at(range.bytes - (start - range.address.to_u64()), pieces, period, true)
+        } else {
+            if start + clear >= range.address.to_u64() + range.bytes { return }
+            next = store_at(start + clear - range.address.to_u64(), pieces, period, false)
+        }
+        number = most(next, number + 1)
+    }
+}
+
+/// The number of the store that writes the byte `distance` bytes on from where the loop starts.
+priv fn store_at(distance: u64, pieces: Vec<Piece>, period: u64, descending: bool) -> u64 {
+    let within = distance % period
+    let covered: u64 = 0
+    for i in 0..pieces.len() {
+        covered += pieces[i].width.to_u64()
+        if within < covered { return distance / period * pieces.len() + i }
+    }
+    distance / period * pieces.len()
+}
+
+/// Whether no store of a loop goes across the end of a watched block.
+priv fn stay_in_blocks(start: u32, pieces: Vec<Piece>, period: u64) -> bool {
+    // A piece comes at every multiple of this within a block.
+    let step = 1u64 << least(period.trailing_zeros(), 5)
+    for i in 0..pieces.len() {
+        let residue = (start.to_u64() + pieces[i].offset.to_u64()) % step
+        for at in 33 - pieces[i].width.to_u64()..32 { if at % step == residue { return false } }
+    }
+    true
+}
+
+/// Runs the planned iterations as guest code. Returns what went another way.
+fn Machine.compare_loop<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, routine: Routine, plan: Plan) -> Option<str> needs { hw.Host } {
+    let .Some(proof) = routine.proof else { return .Some("control_flow") }
+    let expected = cpu.clone()
+    copy_registers(mut expected, plan.cpu)
+    let reservation = machine.devices.cx.memory.reservation
+    let foreseen = machine.foresee(plan)
+    let seen = Seen { stores: [] }
+    cpu.pc = routine.entry
+    for _ in 0..plan.instructions {
+        let slot = (cpu.pc.wrapping_sub(routine.entry) / 4).to_u64()
+        if slot >= proof.slots.len() { return .Some("control_flow") }
+        let pc = cpu.pc
+        let store = coming_store(cpu, proof.slots[slot].op)
+        if machine.evaluate(mut cpu, proof.slots[slot].op).is_some() {
+            // The plan checked every byte.
+            let kind = if plan.effects[0].copies { "byte copy loop" } else { "fill loop" }
+            machine.set_stop(.Fatal("$kind at ${hex(routine.entry)}: failure at ${hex(pc)} after its span checked"))
+            return .Some("fault")
+        }
+        if store is .Some(made) { machine.see(cpu, made, mut seen) }
+    }
+    if !seen.is_foreseen(plan, foreseen) { return .Some("ordered_effects") }
+    if cpu != expected { return .Some("registers") }
+    machine.is_foreseen(plan, foreseen, reservation)
+}

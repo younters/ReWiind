@@ -1,0 +1,488 @@
+/// Runs the DSP up to the machine's time, and says when that is needed next.
+namespace hw_dsp
+
+/// Without anything to see, the DSP still runs at least once in so many cycles.
+const CHECKPOINT: u64 = 4096
+
+/// Brings the DSP up to `cx.time`. Returns whether scheduled events besides the next step changed.
+priv fn sync_unit<M: Machine>(mut units: Vec<Unit>, mut cx: Context<M>) -> bool {
+    if !units[0].fast.is_empty() { return false }
+    let .Some(cycle) = units[0].prepare_sync(mut cx, false) else { return false }
+    let (reschedule, _) = run_slots(mut units, mut cx, cycle, false, { => false })
+    reschedule
+}
+
+/// Runs a whole quantum. `cancelled` may end it early. Returns the cycle at which the program asked
+/// for another one: only the device can load that.
+@inline
+priv fn sync_quantum<M: Machine>(mut units: Vec<Unit>, mut cx: Context<M>, cancelled: () -> bool) -> Option<u64> {
+    let .Some(cycle) = units[0].prepare_sync(mut cx, true) else { return .None }
+    let (_, switch_at) = run_slots(mut units, mut cx, cycle, true, { => cancelled() })
+    switch_at
+}
+
+/// Does what needs no steps: waits, and dry runs to adopt. Returns the first slot to run, if any.
+fn Unit.prepare_sync<M: Machine>(mut u: Unit, mut cx: Context<M>, quantum: bool) -> Option<u64> {
+    let time = cx.time
+    if !quantum && !u.adoptable.is_empty() && u.recurrence is .None && time < u.adoptable[0].to - PERIOD {
+        DryScratch.reduce_budget(mut u.dry, u.adoptable[0].from, time)
+    }
+    let .Some(cycle) = u.next_step else { return .None }
+    if cycle > time { return .None }
+    if u.waiting_for_native_mail() {
+        u.next_step = next_cycle(time)
+        return .None
+    }
+    if !quantum && u.wait_period is .Some(period) {
+        u.rollback_trial()
+        u.count_sync(cycle, time)
+        Machine.note_dsp_work(mut cx.machine, true)
+        let next = u.retire_wait(cycle, time, period.to_u64())
+        if next is .None { Machine.note_dsp_work(mut cx.machine, false) }
+        return next
+    }
+    let fits = !u.adoptable.is_empty() && u.adoptable[0].from == cycle && u.wait_period is .None && u.running_program()
+    let whole = fits && u.adoptable[0].to - PERIOD <= time
+    let part = fits && !whole && !u.dry.checkpoints.is_empty() && u.dry.checkpoints[0].cycle - PERIOD <= time
+    if !whole && !part { u.rollback_trial() }
+    if u.core.is_empty() { return .None }
+    if !quantum {
+        u.count_sync(cycle, time)
+        Machine.note_dsp_work(mut cx.machine, true)
+    }
+    let reached = if whole { u.commit_dry_run(mut cx) } else if part { u.commit_dry_checkpoint(mut cx) } else { cycle }
+    if reached <= time { return .Some(reached) }
+    u.next_step = .Some(reached)
+    Machine.note_dsp_work(mut cx.machine, false)
+    .None
+}
+
+fn Unit.count_sync(mut u: Unit, cycle: u64, time: u64) {
+    u.statistics.syncs += 1
+    let .Some(horizon) = u.horizon else { return }
+    if u.horizon_from == .Some(cycle) && horizon > cycle && time >= horizon {
+        u.statistics.reached += 1
+        u.statistics.covered += (horizon - cycle) / PERIOD
+    }
+}
+
+/// Runs the slots from `start` to `cx.time`. Returns whether other events changed, and in a quantum
+/// the cycle at which the program asked for another one.
+@inline
+priv fn run_slots<M: Machine>(
+    mut units: Vec<Unit>,
+    mut cx: Context<M>,
+    start: u64,
+    quantum: bool,
+    cancelled: () -> bool,
+) -> (bool, Option<u64>) {
+    let target = cx.time
+    let cycle = start
+    let reschedule = false
+    let switch_at: Option<u64> = .None
+    let cancel_at = start
+    let detector = QuantumRecurrence {}
+    let quantum_repeat: Option<Recurrence> = .None
+    let step_next = false
+    let cores = std.mem.take(mut units[0].core)
+    let bus: DeviceBus<M> = DeviceBus { units: std.mem.take(mut units), cx: move cx, raised: 0, side_effects: 0 }
+    // A register write can end a wait without changing what the loop polls. At the head of a round,
+    // the wait's own accounting decides.
+    if bus.units[0].wait_period is .None && bus.units[0].dry.wait_phase == .Some(.Head) { bus.units[0].dry.wait_phase = .None }
+    loop {
+        if quantum && cycle >= cancel_at {
+            if cancelled() {
+                bus.units[0].next_step = .Some(cycle)
+                break
+            }
+            cancel_at = cycle.saturating_add(4096 * PERIOD)
+        }
+        if bus.units[0].wait_period is .Some(period) {
+            let .Some(next) = bus.units[0].retire_wait(cycle, target, period.to_u64()) else { break }
+            cycle = next
+        }
+        if Machine.defers_copies(bus.cx.machine) {
+            if bus.units[0].held_dma is .Some(length) {
+                // The transfer that ended the last run. The renderer has answered since.
+                bus.units[0].held_dma = .None
+                bus.cx.time = cycle
+                dsp.run_dma(mut cores[0], mut bus, length)
+                if bus.units[0].held_dma.is_none() {
+                    let entered = !bus.units[0].native_list.is_empty() && bus.units[0].enter_list(bus.cx, cores[0], cycle)
+                    cycle += (if entered { 31u64 } else { 1 }) * PERIOD
+                }
+                if bus.units[0].held_dma.is_some() || cycle > target {
+                    bus.units[0].next_step = .Some(cycle)
+                    break
+                }
+                continue
+            }
+            if bus.units[0].switch_waits(cores[0], mut bus.cx, cycle) {
+                bus.units[0].next_step = .Some(cycle)
+                break
+            }
+        }
+        if bus.units[0].inbox.is_some() || !bus.units[0].native_list.is_empty() {
+            if bus.units[0].list_waits(mut bus.cx, cycle) {
+                bus.units[0].next_step = .Some(cycle)
+                break
+            }
+            let .Some(next) = bus.units[0].native_step(mut bus.cx, mut cores, cycle, target) else { break }
+            cycle = next
+            if cycle > target {
+                if !quantum {
+                    bus.cx.time = target
+                    cycle = bus.units[0].read_ahead(mut bus.cx, cores[0], cycle)
+                }
+                bus.units[0].next_step = .Some(cycle)
+                break
+            }
+            continue
+        }
+        let repeating = if quantum { quantum_repeat } else { bus.units[0].recurrence }
+        if repeating is .Some(repeat) {
+            if cycle >= repeat.start && target - cycle >= (repeat.period - 1) * PERIOD {
+                // Whole periods leave the state as it is.
+                let slots = (target - cycle) / PERIOD + 1
+                let retired = slots / repeat.period * repeat.period
+                bus.units[0].execution.instructions += retired
+                if retired > (u64.MAX - cycle) / PERIOD {
+                    bus.units[0].next_step = .None
+                    break
+                }
+                cycle += retired * PERIOD
+                if cycle > target {
+                    bus.units[0].next_step = .Some(cycle)
+                    break
+                }
+            }
+        }
+        let external_pending = cores[0].pending(7)
+        let pc = cores[0].pc()
+        let event: dsp.Event = .None
+        let ran: u32 = 0
+        bus.raised = 0
+        if !quantum && !external_pending && !step_next {
+            let slots = std.num.min((target - cycle) / PERIOD + 1, 0xffff_ffff).to_u32()
+            // Only a polling jump starts a wait, and a prefix never runs one. So stop at edges only
+            // to end a wait's round or to retire periods.
+            let edges = AllEdges { stops: bus.units[0].dry.wait_phase.is_some() || bus.units[0].recurrence.is_some() }
+            let (count, last, raised, stopped) = cores[0].run_iram_prefix(mut bus, slots, 0xffff, mut edges)
+            ran = count
+            if ran != 0 {
+                pc = last
+                event = raised
+                // The batch had no effects on the bus. Its last instruction is accounted for below.
+                bus.units[0].execution.instructions += (ran - 1).to_u64()
+                cycle += (ran - 1).to_u64() * PERIOD
+                bus.cx.time = cycle
+            }
+            step_next = ran != 0 && stopped
+        } else {
+            step_next = false
+        }
+        if ran == 0 {
+            bus.cx.time = cycle
+            if pc >= 0x8000 && pc <= 0x8fff && cores[0].instruction_address() is .Some(address) {
+                bus.units[0].record_rom(address, cores[0], mut bus.cx)
+                bus.side_effects += 1
+            }
+            event = cores[0].step(mut bus)
+        }
+        if external_pending && !cores[0].pending(7) {
+            bus.units[0].execution.cpu_interrupts_taken += 1
+            bus.side_effects += 1
+        }
+        if !(event is .None) { bus.side_effects += 1 }
+        let in_rom = event is .Rom { .. }
+        if in_rom {
+            if quantum { cores[0].stop_watching_data_writes() }
+        } else {
+            bus.units[0].execution.instructions += 1
+        }
+        if Machine.defers_copies(bus.cx.machine) && bus.units[0].held_dma.is_some() {
+            bus.units[0].next_step = .Some(cycle)
+            break
+        }
+        let slots: u64 = 1
+        match event {
+            .None => {
+                if cores[0].pc() <= pc && bus.units[0].enter_wait(mut cores[0], pc, quantum) { bus.side_effects += 1 }
+            }
+            .Halted => {
+                bus.units[0].control |= HALT
+                reschedule = true
+            }
+            .Rom { address } => {
+                if dsp.RomRoutine.at(address) is .Some(routine) {
+                    if routine is .Loader {
+                        bus.units[0].enter_loader()
+                        if !quantum { bus.units[0].schedule_program(bus.cx.time, bus.cx.hz) }
+                        reschedule = true
+                    } else if routine is .SwitchProgram {
+                        if quantum {
+                            switch_at = .Some(cycle)
+                            break
+                        }
+                        let request = cores[0].program_switch()
+                        bus.units[0].load_switched_program(mut cores[0], request, mut bus.cx)
+                        if bus.units[0].play_program.is_some() {
+                            reschedule = true
+                            break
+                        }
+                    } else {
+                        cores[0].mix(routine)
+                        cores[0].rom_return()
+                        slots = routine.instructions().to_u64()
+                        bus.units[0].execution.instructions += slots
+                    }
+                } else {
+                    bus.units[0].miss_rom(address)
+                }
+            }
+            _ => bus.units[0].report_event(event, mut bus.cx)
+        }
+        if !bus.units[0].native_list.is_empty() {
+            if bus.units[0].enter_list(bus.cx, cores[0], cycle) { slots = 31 }
+        }
+        let fits = cycle <= u64.MAX - slots * PERIOD
+        let next = if fits { cycle + slots * PERIOD } else { u64.MAX }
+        let keeps_running = !(event is .Rom { .. } | .Halted) || bus.units[0].running_program()
+        if !fits || next > target || !keeps_running {
+            bus.units[0].next_step = if fits && bus.units[0].running_program() { .Some(next) } else { .None }
+            break
+        }
+        if quantum && cores[0].pc() <= pc && bus.units[0].wait_period is .None && quantum_repeat is .None {
+            // The inputs stay the same until the quantum ends. When the processor's state and data
+            // repeat without any other effect, whole periods can retire at once.
+            quantum_repeat = detector.backward_edge(mut cores[0], next, bus.units[0].execution.instructions, bus.side_effects)
+            if quantum_repeat.is_some() { cores[0].stop_watching_data_writes() }
+        }
+        cycle = next
+    }
+    bus.cx.time = target
+    if quantum {
+        cores[0].stop_watching_data_writes()
+    } else {
+        Machine.note_dsp_work(mut bus.cx.machine, false)
+    }
+    bus.units[0].core = move cores
+    units = std.mem.take(mut bus.units)
+    cx = move bus.cx
+    (reschedule, switch_at)
+}
+
+/// Does the next part of the native program's work: a mail, the list's transfer, or a step of the
+/// list. Returns the cycle to go on at, or `.None` when `next_step` says it.
+fn Unit.native_step<M: Machine>(mut u: Unit, mut cx: Context<M>, mut cores: Vec<dsp.Core>, cycle: u64, target: u64) -> Option<u64> {
+    if u.inbox is .Some(waiting) { return u.take_native_mail(mut cx, mut cores, waiting.0, cycle, target) }
+    u.list_step(mut cx, mut cores, cycle, target)
+}
+
+/// The program just transferred a list that can run natively. Starts its record, unless the voices
+/// speak against it. Returns whether the list runs.
+fn Unit.enter_list<M: Machine>(mut u: Unit, cx: Context<M>, core: dsp.Core, cycle: u64) -> bool {
+    if u.native_list[0].preflight(cx, AuxSamples { bytes: u.aux }, core.coefficients(), u.lists_as_rust) is .Some(reason) {
+        u.hand_off(reason, cycle, 0)
+        return false
+    }
+    if u.seeks_native {
+        u.seeks_native = false
+        u.native_allowed = true
+        u.hand_offs.returns += 1
+        u.native_list[0].scratch = DelayScratch.from_data(core.data_memory())
+    }
+    if u.history.is_empty() {
+        u.history.push(History.new(u, core, cycle))
+        u.with_selection({ selection => selection.activate() })
+    }
+    u.recurrence = .None
+    u.dry.wait_phase = .None
+    true
+}
+
+/// After a backward jump: whether the program is in a wait loop now.
+fn Unit.enter_wait(mut u: Unit, mut core: dsp.Core, pc: u16, quantum: bool) -> bool {
+    u.dry.wait_phase = .None
+    let inputs = u.poll_inputs()
+    let .Some(period) = core.poll_period(pc, { => inputs }) else { return false }
+    u.wait_period = .Some(period.instructions)
+    u.wait_counts_as_execution = period.includes_clr
+    if quantum { core.stop_watching_data_writes() } else { u.dry.wait_phase = .Some(.Head) }
+    true
+}
+
+fn Unit.poll_inputs(u: Unit) -> dsp.PollInputs {
+    dsp.PollInputs {
+        cpu_mail_high: u.cpu_mail_high(),
+        dsp_mail_high: u.dsp_mail_high(),
+        dma_control: u.registers.dma_control,
+        aram_dma_mask: u.registers.stored_value(AMDM),
+    }
+}
+
+/// The program jumped to ROM that does not exist here.
+fn Unit.miss_rom(mut u: Unit, address: u16) {
+    let missing = std.mem.replace(mut u.execution.missing_irom, .None)
+    let table = if move missing is .Some(known) { known.clone() } else { Table.new<u64>() }
+    if table.find(address.to_u64()) is .Some(seat) { table.values[seat] += 1 } else { table.put(address.to_u64(), 1) }
+    u.execution.missing_irom = .Some(move table)
+    u.program = .Stopped
+}
+
+fn Unit.record_rom<M: Machine>(mut u: Unit, address: u16, core: dsp.Core, mut cx: Context<M>) {
+    let key = address.to_u64()
+    if !u.execution.irom.contains(key) {
+        let visit = first_visit(core, cx.time)
+        if !core.has_irom() && dsp.RomRoutine.at(address) is .None {
+            Machine.log_line(mut cx.machine,
+                "DSP stopped at missing IROM ${hex(address.to_u32(), 4)}, registers ${hex_list(visit.registers)}, call stack ${hex_list(visit.call_stack)}")
+        }
+        u.execution.irom.put(key, move visit)
+    }
+    if u.execution.irom.find(key) is .Some(seat) { u.execution.irom.values[seat].count += 1 }
+}
+
+/// Passes the whole rounds of a wait up to `target`. Returns where a partial round is left to run.
+@inline
+fn Unit.retire_wait(mut u: Unit, cycle: u64, target: u64, period: u64) -> Option<u64> {
+    let slots = (target - cycle) / PERIOD + 1
+    let remainder = slots % period
+    let skipped = slots - remainder
+    if u.wait_counts_as_execution { u.execution.instructions += skipped } else { u.execution.skipped += skipped }
+    if remainder == 0 {
+        let last = cycle + (slots - 1) * PERIOD
+        u.next_step = if last > u64.MAX - PERIOD { .None } else { .Some(last + PERIOD) }
+        return .None
+    }
+    let next = cycle + skipped * PERIOD
+    // A wait from a save proves its phase at the end of its round.
+    if u.dry.wait_phase == .Some(.Head) {
+        let rest = (period - 1) * PERIOD
+        u.dry.wait_phase = if next > u64.MAX - rest { .None } else { .Some(.Remainder { tail: next + rest }) }
+    }
+    u.clear_wait()
+    .Some(next)
+}
+
+/// Passes a wait to the end of a quantum, without the worker. Returns false when the program is not
+/// in one.
+fn Unit.retire_quantum_wait(mut u: Unit, end: u64) -> bool {
+    let .Some(period) = u.wait_period else { return false }
+    let .Some(step) = u.next_step else { return false }
+    if step > end { return false }
+    let .Some(tail) = u.retire_wait(step, end, period.to_u64()) else { return true }
+    let inputs = u.poll_inputs()
+    let slots = (end - tail) / PERIOD + 1
+    for _ in 0..slots { let _ = u.core[0].step(mut inputs) }
+    u.execution.instructions += slots
+    u.next_step = .Some(tail + slots * PERIOD)
+    true
+}
+
+/// Finds a loop in a quantum by its backward edges, with samples at doubling distances.
+priv struct QuantumRecurrence {
+    mark: Vec<QuantumMark> = []
+    side_effects: u64 = 0
+    edges: u64 = 0
+    window: u64 = 0
+}
+
+priv struct QuantumMark {
+    pc: u16
+    state: dsp.Trial
+    cycle: u64
+    instructions: u64
+}
+
+fn QuantumRecurrence.backward_edge(
+    mut search: QuantumRecurrence,
+    mut core: dsp.Core,
+    cycle: u64,
+    instructions: u64,
+    side_effects: u64,
+) -> Option<Recurrence> {
+    // A loop with effects in every round takes no samples.
+    if search.side_effects != side_effects {
+        search.side_effects = side_effects
+        if !search.mark.is_empty() {
+            search.mark.clear()
+            core.stop_watching_data_writes()
+        }
+        return .None
+    }
+    let pc = core.pc()
+    if !search.mark.is_empty() && !core.data_write_watch_overflowed() {
+        if pc == search.mark[0].pc {
+            let period = instructions - search.mark[0].instructions
+            if cycle - search.mark[0].cycle == period * PERIOD && core.state_snapshot() == search.mark[0].state
+                && core.watched_data_restored() {
+                return .Some(Recurrence { start: cycle, period })
+            }
+        }
+        search.edges += 1
+        if search.edges < search.window { return .None }
+        search.window *= 2
+    } else {
+        search.window = 1
+    }
+    search.edges = 0
+    search.mark.clear()
+    search.mark.push(QuantumMark { pc, state: core.state_snapshot(), cycle, instructions })
+    core.watch_data_writes()
+    .None
+}
+
+fn Unit.can_interrupt_cpu(u: Unit, enabled: bool) -> bool {
+    enabled && u.control & (DSP_IRQ | DSP_IRQ << 1) == DSP_IRQ << 1
+}
+
+/// When the DSP must run next. While it may interrupt the CPU, that is the first step whose effects
+/// the CPU could see; the steps until then run in one batch with the same results.
+fn Unit.processor_deadline(mut u: Unit, enabled: bool, wii: bool, device_event: u64) -> Option<u64> {
+    if !u.fast.is_empty() { return u.fast[0].end }
+    let .Some(step) = u.next_step else { return .None }
+    // Play mode tracks the CPU's own deadlines, so an idle DSP needs none.
+    if u.waiting_for_native_mail() { return if u.play_audio { .None } else { next_checkpoint(step) } }
+    if !u.native_list.is_empty() || u.inbox.is_some() || u.arriving_at_poll.is_some() { return .Some(step) }
+    if u.wait_period is .None && u.can_interrupt_cpu(enabled) {
+        if u.stepwise { return .Some(step) }
+        if u.horizon is .Some(horizon) {
+            if horizon >= step { return .Some(horizon) }
+        }
+        // The end of a wait's round changes how later slots are counted, even without an effect.
+        if u.dry.wait_phase is .Some(.Remainder { tail }) {
+            if tail >= step { return .Some(tail) }
+        }
+        return .Some(u.find_horizon(step, wii, device_event))
+    }
+    if u.play_audio && u.wait_period.is_some() { .None } else { next_checkpoint(step) }
+}
+
+priv fn next_checkpoint(step: u64) -> Option<u64> {
+    let past = step % CHECKPOINT
+    if past == 0 { return .Some(step) }
+    if step - past > u64.MAX - CHECKPOINT { .None } else { .Some(step - past + CHECKPOINT) }
+}
+
+/// Whether each step is due at its own cycle rather than at a checkpoint.
+fn Unit.stepped_with_cpu(u: Unit, enabled: bool) -> bool {
+    u.fast.is_empty() && !u.waiting_for_native_mail() && u.next_step.is_some() && u.wait_period is .None
+        && u.can_interrupt_cpu(enabled)
+}
+
+/// The next slot at which the CPU could take an interrupt. A native list may be many slots from its
+/// next step, but the program that it stands for runs in every one.
+fn Unit.next_cpu_slot(u: Unit, time: u64) -> Option<u64> {
+    let .Some(step) = u.next_step else { return .None }
+    if u.native_list.is_empty() && u.inbox is .None { return .Some(step) }
+    .Some(std.num.min(step, next_cycle(time) ?? u64.MAX))
+}
+
+/// Whether a read of the mailbox or control registers has to run the DSP first. A dry run in
+/// progress shows that nothing changes there before its end.
+fn Unit.poll_needs_sync(u: Unit, time: u64, enabled: bool) -> bool {
+    let .Some(step) = u.next_step else { return false }
+    if step > time { return false }
+    !(u.can_interrupt_cpu(enabled) && !u.adoptable.is_empty() && time < u.adoptable[0].to)
+}

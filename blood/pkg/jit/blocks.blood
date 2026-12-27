@@ -1,0 +1,624 @@
+/// The compiled blocks: what each was made from, how to find it, which branch to which, and when they
+/// are dropped.
+///
+/// A block that loses its instructions is retired: no lookup finds it and no branch leads to it, but
+/// its code stays until the buffer is reset, and it comes back if the same instructions do.
+namespace jit
+
+/// What a block was compiled under: MSR's IR and PR, and the machine's counts of changes to the
+/// instruction BAT registers and to its bound sections.
+@derive(Copy, Eq)
+pub struct Keys {
+    pub msr: u32
+    pub bats: u64
+    pub code: u64
+}
+
+/// Physical addresses, without the end.
+@derive(Copy, Eq)
+struct Range { start: u32, end: u32 }
+
+@derive(Copy)
+struct BlockExit {
+    exit: Exit
+    linked: bool
+}
+
+/// Where the program went after a block, as long as `epoch` lasts.
+@derive(Copy)
+struct Successor {
+    address: u32
+    block: u64
+    epoch: u64
+    keys: Keys
+}
+
+struct Block {
+    address: u32
+    /// The instructions, in the order of `ranges`.
+    words: Vec<u32>
+    ranges: Vec<Range>
+    /// Around all of `ranges`.
+    around: Range
+    length: u32
+    unlinked: u32
+    /// The instructions that are scalar loads and stores, by bit.
+    loads: u64
+    stores: u64
+    keys: Keys
+    epoch: u64
+    entry: u64
+    /// Where code goes that has not checked the block's page: `entry` if it is not `paged`.
+    checked: u64
+    exits: Vec<BlockExit>
+    successors: [Option<Successor>; 2]
+    alive: bool
+    /// Whether it covers an address where a section could bind, once its missed probe is forgotten.
+    bindable: bool
+    /// Fetched through the page table (spec 01 section 4): one page, entered only while the
+    /// instruction TLB maps the address to `physical`. A link inside the page needs no check, as
+    /// nothing in blocks changes how instructions are mapped.
+    paged: bool
+    physical: u32
+}
+
+fn Block.is_in(b: Block, range: Range) -> bool {
+    for own in b.ranges { if own.start < range.end && range.start < own.end { return true } }
+    false
+}
+
+/// Whether both are in one page and were compiled from one frame.
+fn Block.shares_page(b: Block, other: Block) -> bool {
+    b.paged && other.paged && b.address >> 12 == other.address >> 12 && b.physical >> 12 == other.physical >> 12
+}
+
+/// Exit `exit` of block `block`, which leads to a block.
+@derive(Copy)
+struct Edge { block: u64, exit: u64 }
+
+/// The blocks for indirect branches. There is one table for code that runs with instruction
+/// translation and one for code without it, so that interrupts do not cost the program its table.
+struct TargetTable {
+    targets: Vec<Target>
+    /// What its blocks were compiled under. `None` while it is empty.
+    keys: Option<Keys>
+    epoch: u64
+}
+
+fn TargetTable.new() -> TargetTable { TargetTable { targets: std.Vec.filled(TARGETS, NO_TARGET), keys: .None, epoch: 0 } }
+
+fn TargetTable.clear(mut t: TargetTable) {
+    std.slice.fill(mut t.targets, NO_TARGET)
+    t.keys = .None
+}
+
+@inline
+fn target_slot(address: u32, bits: u32) -> u64 { (address >> 2).to_u64() & ((1u64 << bits) - 1) }
+
+fn TargetTable.enter(mut t: TargetTable, block: Block, bits: u32) {
+    let slot = target_slot(block.address, bits)
+    if t.targets[slot].address != block.address && t.epoch == block.epoch && t.keys == .Some(block.keys) {
+        t.targets[slot] = Target { address: block.address, length: block.length, entry: block.checked }
+    }
+}
+
+@inline
+fn table_for(msr: u32) -> u64 { if msr & ppc.MSR_IR != 0 { 1 } else { 0 } }
+
+@derive(Copy)
+struct Found { address: u32, block: u64 }
+const NOT_FOUND: Found = Found { address: 0xffff_ffff, block: 0xffff_ffff_ffff_ffff }
+
+/// Addresses that may have a block: their range, and a bit for each 32-byte line, by its low bits.
+@derive(Copy)
+struct Addresses {
+    first: u32
+    last: u32
+    lines: [u64; 8]
+}
+
+const NO_ADDRESSES: Addresses = Addresses { first: 0xffff_ffff, last: 0, lines: [0; 8] }
+
+fn Addresses.add(mut a: Addresses, address: u32) {
+    a.first = std.num.min(a.first, address)
+    a.last = std.num.max(a.last, address)
+    let line = (address >> 5).to_u64() & 511
+    a.lines[line >> 6] |= 1u64 << (line & 63)
+}
+
+@inline
+fn Addresses.may_have(a: Addresses, address: u32) -> bool {
+    let line = (address >> 5).to_u64() & 511
+    address >= a.first && address <= a.last && a.lines[line >> 6] & (1u64 << (line & 63)) != 0
+}
+
+const NOWHERE_PHYSICAL: Range = Range { start: 0xffff_ffff, end: 0 }
+
+fn Range.with(a: Range, b: Range) -> Range { Range { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end) } }
+
+/// All blocks of a machine. Call `release` at the end, which gives the memory of the code back.
+pub struct Jit {
+    layout: Layout
+    helpers: Helpers
+    addresses: Addresses
+    blocks: Vec<Block>
+    /// The live block of each address.
+    live: std.Map<u32, u64>
+    /// The last retired block of each address.
+    retired: std.Map<u32, u64>
+    /// Every address that ever had a block.
+    seen: std.Set<u32>
+    /// The blocks with code in each physical page, some of them retired.
+    pages: std.Map<u32, Vec<u64>>
+    /// The exits that lead to each address.
+    links: std.Map<u32, Vec<Edge>>
+    found: Vec<Found>
+    tables: [TargetTable; 2]
+    built: BuiltCache
+    adoption: Adoption
+    /// Where the recompiled code that blocks called returns, while it runs.
+    waits_at: u32
+    /// Goes up whenever a block's number may stand for another.
+    epoch: u64
+    physical: Range
+    bindable: u64
+    /// The machine's count of forgotten probes that the bindable blocks were compiled in.
+    probes: u64
+    buffer: CodeBuffer
+    /// How often the buffer was filled anew, from 1.
+    fills: u64
+    /// Whether `names` gets a line for each piece of code.
+    names_code: bool
+    /// Whether `lmw` and `stmw` go to MEM1 without a call. Rust's blocks always call.
+    multiples_in_place: bool
+    names: Vec<str>
+    entry_code: CodeBuffer
+    /// The entry code's address, once it is there.
+    trampoline: Option<u64>
+    elsewhere: Elsewhere
+    warm: WarmUp
+    /// The address after the last interpreted instruction, if that could only go on there: a block
+    /// from further up would cover it, so it is no start of its own.
+    interior: u32
+    /// The last interpreted instruction.
+    interpreted: ppc.Op
+    /// Where the program went on after a block that stopped short: a start of its own.
+    continues: u32
+    /// A block was refused as something is due inside it. The program goes on in its middle after
+    /// this time, which is a start too.
+    split_at: u64
+    stats: Stats
+    counts_kinds: bool
+    loads: u64
+    stores: u64
+    marking_stores: u64
+    marking_stores_slow: u64
+}
+
+/// All blocks were dropped, as some code could not be made executable again.
+@derive(Copy, Eq, Show)
+struct Dropped {}
+
+const NO_ADDRESS: u32 = 0xffff_ffff
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Jit.new(layout: Layout, helpers: Helpers) -> Jit {
+    Jit {
+        layout, helpers, addresses: NO_ADDRESSES, blocks: [], live: std.Map.new(), retired: std.Map.new(), seen: std.Set.new()
+        pages: std.Map.new(), links: std.Map.new(), found: std.Vec.filled(TARGETS, NOT_FOUND)
+        tables: [TargetTable.new(), TargetTable.new()], built: BuiltCache.new(), adoption: Adoption.new(), waits_at: NO_ADDRESS, epoch: 1, physical: NOWHERE_PHYSICAL, bindable: 0, probes: 0
+        buffer: CodeBuffer.new(true), fills: 1, names_code: false, multiples_in_place: true, names: [], entry_code: CodeBuffer.new(false), trampoline: .None, elsewhere: NOWHERE
+        warm: WarmUp.new(HOT), interior: NO_ADDRESS, interpreted: .Illegal, continues: NO_ADDRESS, split_at: NEVER
+        stats: NO_STATS, counts_kinds: false, loads: 0, stores: 0, marking_stores: 0, marking_stores_slow: 0
+    }
+}
+
+/// Compiles an address after `runs` runs of it, and otherwise when and what Rust does.
+pub fn Jit.set_threshold(mut j: Jit, runs: u16) {
+    j.warm.threshold = std.num.max(runs, 1)
+    j.warm.again = HOT_AGAIN_IN_RUST
+    j.adoption.on = false
+}
+
+/// For tests: see `PagesFirst`.
+pub fn Jit.always_look_in_pages(mut j: Jit) { j.layout.pages_first = .Always }
+
+/// Counts interpreted instructions by kind.
+pub fn Jit.count_kinds(mut j: Jit, on: bool) { j.counts_kinds = on }
+
+/// Has new blocks call for `lmw` and `stmw`, for a comparison with Rust's.
+pub fn Jit.call_for_multiples(mut j: Jit) { j.multiples_in_place = false }
+/// Has them do in place what Rust's call for: `lmw` and `stmw`, a `mtmsr` that sets EE, and sums and products of doubles.
+pub fn Jit.work_in_place(mut j: Jit, enable: EnableOffsets) {
+    j.multiples_in_place = true
+    j.layout.enable = .Some(enable)
+}
+
+/// Keeps the address, the size and a name of all code from now on, as Linux's `perf` reads them from its map files.
+pub fn Jit.name_code(mut j: Jit) { j.names_code = true }
+/// Whether `take_names` would give any.
+pub fn Jit.has_names(j: Jit) -> bool { !j.names.is_empty() }
+
+/// The lines since the last call.
+pub fn Jit.take_names(mut j: Jit) -> Vec<str> { if j.names.is_empty() { [] } else { std.mem.replace(mut j.names, []) } }
+
+fn Jit.note_name(mut j: Jit, start: u64, words: u64, name: str) { j.names.push("${std.text.fmt_hex_u64(start, 1)} ${std.text.fmt_hex_u64(words * 4, 1)} $name") }
+
+/// The code buffer, for tests that fill it.
+pub fn Jit.limit_code(mut j: Jit, bytes: Option<u64>) { j.buffer.limit = bytes }
+pub fn Jit.code_bytes(j: Jit) -> u64 { j.buffer.used() }
+
+pub fn Jit.release(mut j: Jit) needs { CodePages } {
+    j.forget()
+    j.buffer.release()
+    j.entry_code.release()
+    j.trampoline = .None
+}
+
+pub fn Jit.stats(j: Jit) -> Stats {
+    let stats = j.stats
+    stats.hot_collisions = j.warm.collisions
+    stats.hot_warmup_losses = j.warm.losses
+    stats.mem_load_direct = j.loads.saturating_sub(stats.mem_load_slow_ok)
+    stats.mem_store_direct = j.stores.saturating_sub(stats.mem_store_slow_ok)
+    stats.mem_store_dsp_dirty_inline = j.marking_stores.saturating_sub(j.marking_stores_slow)
+    stats
+}
+
+/// The entry code, made at its first use.
+fn Jit.ensure_entry_code(mut j: Jit) -> bool needs { CodePages } {
+    if j.trampoline.is_some() { return true }
+    let code = entry_code(j.layout)
+    try {
+        let start = j.entry_code.emit(code.words)?
+        if j.names_code { j.note_name(start, code.words.len(), "jit_trampoline") }
+        j.trampoline = .Some(start)
+        j.elsewhere = code.elsewhere.moved_to(start)
+        true
+    } catch {
+        BufferError.Full | BufferError.Refused | BufferError.Unprotected => {
+            j.entry_code.release()
+            false
+        }
+    }
+}
+
+// Finding blocks.
+
+@inline
+fn Jit.is_current(j: Jit, block: u64, keys: Keys) -> bool {
+    j.blocks[block].alive && j.blocks[block].epoch == j.epoch && j.blocks[block].keys == keys
+}
+
+fn Jit.find(mut j: Jit, address: u32, keys: Keys) -> Option<u64> {
+    let slot = target_slot(address, j.layout.target_bits)
+    let found = j.found[slot]
+    if !(found.address == address && found.block < j.blocks.len() && j.is_current(found.block, keys)) {
+        let .Some(block) = j.live.get_cloned(address) else { return .None }
+        if !j.is_current(block, keys) { return .None }
+        found = Found { address, block }
+        j.found[slot] = found
+    }
+    j.tables[table_for(keys.msr)].enter(j.blocks[found.block], j.layout.target_bits)
+    .Some(found.block)
+}
+
+/// Brings the table for indirect branches up to date with what the program runs under.
+fn Jit.refresh_targets(mut j: Jit, keys: Keys) {
+    let which = table_for(keys.msr)
+    if j.tables[which].epoch == j.epoch && j.tables[which].keys == .Some(keys) { return }
+    j.tables[which].clear()
+    j.tables[which].keys = .Some(keys)
+    j.tables[which].epoch = j.epoch
+    for i in 0..j.live.len() {
+        let block = j.live.values_view()[i]
+        if j.is_current(block, keys) { j.tables[which].enter(j.blocks[block], j.layout.target_bits) }
+    }
+}
+
+@derive(Copy)
+struct Next {
+    block: u64
+    /// Whether the last block knew it.
+    known: bool
+}
+
+/// The block at `address`, where the program went from the block at `from`. Links the two if one
+/// branch can do it.
+fn Jit.successor(mut j: Jit, from: u32, address: u32, keys: Keys) -> Option<Next> needs { CodePages } fails { Dropped } {
+    let slot = target_slot(from, j.layout.target_bits)
+    let cached = j.found[slot]
+    let source = if cached.address == from && cached.block < j.blocks.len()
+        && j.blocks[cached.block].alive && j.blocks[cached.block].epoch == j.epoch { Option.Some(cached.block) }
+        else { j.live.get_cloned(from) }
+    let next: Option<u64> = .None
+    if source is .Some(id) { next = j.known_successor(id, address, keys) }
+    let known = next.is_some()
+    if !known {
+        next = j.find(address, keys)
+        if next is .Some(block) && source is .Some(id) {
+            let entry = Successor { address, block, epoch: j.epoch, keys }
+            let first = match j.blocks[id].successors[0] {
+                .Some(old) => old.address == address || old.epoch != j.epoch
+                .None => true
+            }
+            let which: u64 = if first { 0 } else { 1 }
+            j.blocks[id].successors[which] = .Some(entry)
+        }
+    }
+    let .Some(block) = next else { return .None }
+    j.tables[table_for(keys.msr)].enter(j.blocks[block], j.layout.target_bits)
+    if source is .Some(id) && j.blocks[id].unlinked != 0 { j.link_blocks(id, block)? }
+    .Some(Next { block, known })
+}
+
+fn Jit.known_successor(j: Jit, from: u64, address: u32, keys: Keys) -> Option<u64> {
+    for entry in j.blocks[from].successors {
+        if entry is .Some(s) && s.address == address && s.epoch == j.epoch && s.keys == keys && s.block < j.blocks.len()
+            && j.blocks[s.block].alive && j.blocks[s.block].epoch == j.epoch { return .Some(s.block) }
+    }
+    .None
+}
+
+fn Jit.link_blocks(mut j: Jit, from: u64, to: u64) needs { CodePages } fails { Dropped } {
+    if !j.blocks[from].alive || !j.blocks[to].alive || j.blocks[from].keys != j.blocks[to].keys { return }
+    let address = j.blocks[to].address
+    let free: Option<u64> = .None
+    for i in 0..j.blocks[from].exits.len() {
+        let e = j.blocks[from].exits[i]
+        if e.exit.target == address && !e.linked {
+            free = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = free else { return }
+    let exit = j.blocks[from].exits[i].exit
+    let at = j.blocks[from].entry + exit.at * 4
+    let entry = if j.blocks[from].shares_page(j.blocks[to]) { j.blocks[to].entry } else { j.blocks[to].checked }
+    let .Some(words) = link(exit.backward, at, entry, j.blocks[to].length) else {
+        j.stats.links_refused += 1
+        return
+    }
+    if j.change_code(at, words)? {
+        j.blocks[from].exits[i].linked = true
+        j.blocks[from].unlinked -= 1
+        j.links.push_entry(address, Edge { block: from, exit: i })
+        j.stats.links_patched += 1
+    }
+}
+
+/// Changes a slot. False if nothing changed.
+fn Jit.change_code(mut j: Jit, at: u64, words: [u32]) -> bool needs { CodePages } fails { Dropped } {
+    try {
+        j.buffer.patch(at, words)?
+        true
+    } catch {
+        BufferError.Full | BufferError.Refused => false
+        BufferError.Unprotected => {
+            j.drop_all()
+            fail Dropped {}
+        }
+    }
+}
+
+/// Makes an exit leave the chain again.
+fn Jit.unlink(mut j: Jit, edge: Edge) needs { CodePages } fails { Dropped } {
+    let exit = j.blocks[edge.block].exits[edge.exit].exit
+    if !j.change_code(j.blocks[edge.block].entry + exit.at * 4, unlinked(exit.backward))? {
+        j.drop_all()
+        fail Dropped {}
+    }
+    j.blocks[edge.block].exits[edge.exit].linked = false
+    j.blocks[edge.block].unlinked += 1
+}
+
+fn Jit.unlink_all_to(mut j: Jit, address: u32) needs { CodePages } fails { Dropped } {
+    let .Some(edges) = j.links.remove(address) else { return }
+    for edge in edges {
+        if j.blocks[edge.block].alive && j.blocks[edge.block].exits[edge.exit].linked {
+            j.unlink(edge)?
+            j.stats.link_unlinks += 1
+        }
+    }
+}
+
+// Dropping blocks.
+
+/// Which blocks an invalidation is for.
+@derive(Copy)
+enum Lost {
+    /// Those with an instruction in the range.
+    In(Range)
+    /// The same, and all bindable ones.
+    BindableOrIn(Range)
+    /// The bindable ones with an instruction in the range.
+    BindableIn(Range)
+}
+
+fn Lost.hits(lost: Lost, block: Block) -> bool {
+    match lost {
+        .In(range) => block.is_in(range)
+        .BindableOrIn(range) => block.bindable || block.is_in(range)
+        .BindableIn(range) => block.bindable && block.is_in(range)
+    }
+}
+
+/// Drops all blocks and counts, for HID0's ICFI, a change of what the machine is, or a loaded state.
+pub fn Jit.invalidate_all(mut j: Jit) needs { CodePages } {
+    // Retired blocks keep their code until the buffer is reset, even once no block is live.
+    if !j.blocks.is_empty() {
+        j.stats.invalidations += j.live.len()
+        j.forget()
+    }
+    j.warm.clear()
+}
+
+/// Drops the blocks with instructions at the physical addresses from `start` to before `end`. Also
+/// drops the bindable ones if `probes`, the machine's count of forgotten probes, has changed.
+pub fn Jit.invalidate(mut j: Jit, start: u32, end: u32, probes: u64) needs { CodePages } {
+    let forgotten = probes != j.probes && j.bindable != 0
+    j.probes = probes
+    if start < end { j.warm.forgive() }
+    if j.live.is_empty() || !forgotten && (end <= j.physical.start || start >= j.physical.end) { return }
+    let range = Range { start, end }
+    if forgotten { j.retire(.BindableOrIn(range)) } else { j.retire_in(range, .In(range)) }
+}
+
+/// Drops the bindable blocks over a physical address whose missed probe the machine just forgot.
+pub fn Jit.invalidate_bindable(mut j: Jit, physical: u32) needs { CodePages } {
+    if j.bindable == 0 { return }
+    let range = Range { start: physical, end: physical.saturating_add(1) }
+    j.retire_in(range, .BindableIn(range))
+}
+
+/// Retires blocks by the pages they are in, and leaves everything else as it is.
+fn Jit.retire_in(mut j: Jit, range: Range, lost: Lost) needs { CodePages } {
+    let first = range.start >> 12
+    let last = range.end.saturating_sub(1) >> 12
+    if (last - first).to_u64() > j.pages.len() { return j.retire(lost) }
+    let hit: Vec<u64> = []
+    for page in first..last + 1 {
+        let .Some(at) = j.pages.index_of_opt(page) else { continue }
+        let kept: Vec<u64> = []
+        for block in j.pages.values_view()[at] {
+            if !j.blocks[block].alive { continue }
+            kept.push(block)
+            if lost.hits(j.blocks[block]) { hit.push(block) }
+        }
+        j.pages.insert(page, kept)
+    }
+    for block in hit {
+        // A block in two pages is there twice.
+        if !j.blocks[block].alive { continue }
+        j.stats.invalidations += 1
+        if lost is .BindableIn(_) { j.stats.bindable_retired += 1 }
+        if !j.retire_one(block) { return }
+    }
+    if j.live.is_empty() && !j.blocks.is_empty() { j.forget() }
+}
+
+/// Retires one block. False if that dropped all.
+fn Jit.retire_one(mut j: Jit, block: u64) -> bool needs { CodePages } {
+    let address = j.blocks[block].address
+    j.blocks[block].alive = false
+    if j.blocks[block].bindable { j.bindable -= 1 }
+    let _ = j.live.remove(address)
+    j.retired.insert(address, block)
+    let slot = target_slot(address, j.layout.target_bits)
+    if j.found[slot].address == address { j.found[slot] = NOT_FOUND }
+    for i in 0..2 { if j.tables[i].targets[slot].address == address { j.tables[i].targets[slot] = NO_TARGET } }
+    try {
+        j.unlink_all_to(address)?
+        true
+    } catch { Dropped { .. } => false }
+}
+
+/// Looks at every block. Those that stay get a new epoch.
+fn Jit.retire(mut j: Jit, lost: Lost) needs { CodePages } {
+    let gone: Vec<u32> = []
+    let live: std.Map<u32, u64> = std.Map.new()
+    let (addresses, physical) = (NO_ADDRESSES, NOWHERE_PHYSICAL)
+    for i in 0..j.live.len() {
+        let block = j.live.values_view()[i]
+        let address = j.blocks[block].address
+        if lost.hits(j.blocks[block]) {
+            j.blocks[block].alive = false
+            j.retired.insert(address, block)
+            if j.blocks[block].bindable {
+                j.bindable -= 1
+                if !(lost is .In(_)) { j.stats.bindable_retired += 1 }
+            }
+            gone.push(address)
+        } else {
+            live.insert(address, block)
+            addresses.add(address)
+            physical = physical.with(j.blocks[block].around)
+        }
+    }
+    if gone.is_empty() { return }
+    j.stats.invalidations += gone.len()
+    if live.is_empty() { return j.forget() }
+    j.live = live
+    j.epoch += 1
+    j.addresses = addresses
+    j.physical = physical
+    j.clear_lookups()
+    for address in gone {
+        let whole = try {
+            j.unlink_all_to(address)?
+            true
+        } catch { Dropped { .. } => false }
+        if !whole { return }
+    }
+    for i in 0..j.live.len() {
+        let block = j.live.values_view()[i]
+        j.blocks[block].epoch = j.epoch
+    }
+}
+
+fn Jit.clear_lookups(mut j: Jit) {
+    std.slice.fill(mut j.found, NOT_FOUND)
+    for i in 0..2 { j.tables[i].clear() }
+}
+
+/// Starts over with no blocks.
+fn Jit.forget(mut j: Jit) needs { CodePages } {
+    j.live.clear()
+    j.blocks.clear()
+    j.pages.clear()
+    j.retired.clear()
+    j.links.clear()
+    j.clear_lookups()
+    j.buffer.reset()
+    j.fills += 1
+    j.epoch += 1
+    j.physical = NOWHERE_PHYSICAL
+    j.addresses = NO_ADDRESSES
+    j.bindable = 0
+}
+
+/// Starts over after a page with blocks may have stayed writable.
+fn Jit.drop_all(mut j: Jit) needs { CodePages } {
+    j.stats.protect_failures += 1
+    j.stats.invalidations += j.live.len()
+    j.buffer.release()
+    j.forget()
+    j.warm.clear()
+}
+
+// Adding blocks.
+
+/// Brings a retired block back under other keys, without its links.
+fn Jit.revive(mut j: Jit, block: u64, keys: Keys, bindable: bool) needs { CodePages } fails { Dropped } {
+    for i in 0..j.blocks[block].exits.len() {
+        if j.blocks[block].exits[i].linked { j.unlink(Edge { block, exit: i })? }
+    }
+    j.blocks[block].keys = keys
+    j.blocks[block].epoch = j.epoch
+    j.blocks[block].successors = [.None, .None]
+    j.blocks[block].bindable = bindable
+    j.blocks[block].alive = true
+    if bindable { j.bindable += 1 }
+    j.stats.blocks_reused += 1
+    let _ = j.retired.remove(j.blocks[block].address)
+    j.publish(block)
+}
+
+/// Enters a live block in every lookup.
+fn Jit.publish(mut j: Jit, block: u64) {
+    let address = j.blocks[block].address
+    j.live.insert(address, block)
+    j.found[target_slot(address, j.layout.target_bits)] = Found { address, block }
+    // Until now the program may have been interpreted there.
+    if j.built.addresses[built_slot(address)] == address { j.built.addresses[built_slot(address)] = NO_ADDRESS }
+    j.tables[table_for(j.blocks[block].keys.msr)].enter(j.blocks[block], j.layout.target_bits)
+    for i in 0..j.blocks[block].ranges.len() {
+        let range = j.blocks[block].ranges[i]
+        for page in range.start >> 12..((range.end - 1) >> 12) + 1 {
+            let at = j.pages.ensure(page, [])
+            if !j.pages.values_view()[at].contains(block) { j.pages.push_at(at, block) }
+        }
+    }
+    j.physical = j.physical.with(j.blocks[block].around)
+    j.addresses.add(address)
+}

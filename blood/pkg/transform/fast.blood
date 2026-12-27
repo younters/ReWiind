@@ -1,0 +1,407 @@
+/// The fast transform of a group of vertices: straight to the device position, leaving the division
+/// by w and most clipping to the GPU.
+namespace transform
+
+/// The clip planes as bits, in the order of the exact transform: the eye (w below 1e-6), left, right,
+/// bottom, top, near and far.
+const EYE_PLANE: u32 = 1
+const SIDE_PLANES: u32 = 30
+const NEAR_PLANE: u32 = 32
+const FAR_PLANE: u32 = 64
+
+/// The `FastPlan.side_ratio` of a draw whose vertices may have different colours.
+const SIDE_RATIO: f32 = 1.04
+
+/// The draw-constant setup.
+@derive(Copy)
+struct FastPlan {
+    /// The draw's projection composed with the viewport and the device size, in the projection's own
+    /// form, so that a device position is one projection of the view position.
+    device: [f32; 6]
+    /// The draw's own projection, for the GX clip planes.
+    projection: [f32; 6]
+    /// The planes that a triangle reaching past needs the exact transform for: the eye and the near
+    /// plane, where the GPU would interpolate colours along the cut edges in screen space and not in
+    /// clip space, and the far plane if the depth range does not put the GPU's where GX has it.
+    exact_planes: u32
+    /// How many times the smallest w of a triangle reaching past a side of the viewport its largest
+    /// may be. The GPU interpolates colours in screen space over the whole triangle, the exact
+    /// transform over the part in view, whose new corners have theirs from clip space. The two agree
+    /// for equal w, and differ by under 1% of the range of the colours at `SIDE_RATIO`.
+    side_ratio: f32
+    /// The colours and coordinates that each vertex carries, as in `FastOutput`.
+    rasters: u8 = 0
+    coords: u8 = 0
+    /// Those worked out: the ones carried, and the ones they read.
+    channels: u8 = 0
+    textures: u8 = 0
+}
+
+/// What each vertex of the fast transform carries after its device position: the colour channels in
+/// `rasters` (bits 0 and 1), then the coordinates in `coords`, in order, four and three `f32` each. One
+/// that the draw does not have is zero. This is the vertex layout of the exact path for them.
+@derive(Copy)
+pub struct FastOutput {
+    pub rasters: u8
+    pub coords: u8
+    /// The device width and height in EFB pixels.
+    pub device: [f32; 2]
+    /// Whether strips, fans and quads share vertices through indices; triangle lists never do.
+    pub indexed: bool
+}
+
+/// The bytes of one vertex.
+pub fn FastOutput.stride(o: FastOutput) -> u64 {
+    16 + 16 * (o.rasters & 3).popcount().to_u64() + 12 * o.coords.popcount().to_u64()
+}
+
+/// The fast transform's projection to a device of this size for the draw just updated, or none when
+/// the GPU's depth planes cannot stand in for the draw's: its depth range reaches outside the
+/// device's, or its viewport or projection is not finite. It comes from the XF registers and the
+/// scissor offset alone.
+fn Setup.fast_plan(d: Setup, size: [f32; 2]) -> Option<FastPlan> {
+    let (scale, origin, offset) = (d.viewport.scale, d.viewport.origin, d.viewport.offset)
+    // `device_position` of the viewport projection as a function of clip x, y, z and w:
+    // device x = clip x * ax + w * bx, and so on.
+    let ax = 2.0 * scale[0] / size[0]
+    let bx = 2.0 * (origin[0] - offset[0]) / size[0] - 1.0
+    let ay = -2.0 * scale[1] / size[1]
+    let by = 1.0 - 2.0 * (origin[1] - offset[1]) / size[1]
+    let az = scale[2] / MOST_DEPTH
+    let bz = origin[2] / MOST_DEPTH
+    // GX clips at -w <= z <= 0, where the device depth over w is `near` and `far`; the device clips
+    // that to 0 to 1.
+    let (near, far) = (bz - az, bz)
+    let same_planes = (close(near, 0.0) && close(far, 1.0)) || (close(near, 1.0) && close(far, 0.0))
+    let inside = near.min(far) >= -1e-6 && near.max(far) <= 1.0 + 1e-6
+    if !same_planes && !inside { return .None }
+    let p = d.projection
+    // w is 1 for an orthographic projection and -z for a perspective one.
+    let device = if d.orthographic {
+        [ax * p[0], ax * p[1] + bx, ay * p[2], ay * p[3] + by, az * p[4], az * p[5] + bz]
+    } else {
+        [ax * p[0], ax * p[1] - bx, ay * p[2], ay * p[3] - by, az * p[4] - bz, az * p[5]]
+    }
+    for i in 0..6u64 {
+        if !device[i].is_finite() || !p[i].is_finite() { return .None }
+    }
+    .Some(FastPlan { device, projection: p, exact_planes: EYE_PLANE | NEAR_PLANE | (if same_planes { 0 } else { FAR_PLANE }), side_ratio: std.f32.INFINITY })
+}
+
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() <= 1e-6 }
+
+/// No limit when w is the same everywhere or no colour differs between vertices.
+fn Setup.side_ratio(d: Setup) -> f32 {
+    if d.orthographic { return std.f32.INFINITY }
+    for i in 0..d.viewport.channel_count {
+        if !(d.channels[i] is .Constant(_)) { return SIDE_RATIO }
+    }
+    std.f32.INFINITY
+}
+
+priv fn first_bits(count: u64) -> u8 { ((1u32 << count.to_u32()) - 1).to_u8() }
+
+/// Completes the plan with what `output` carries and what that reads, for the draw just updated.
+fn Setup.plan_outputs(d: Setup, mut plan: FastPlan, output: FastOutput) {
+    let textures = output.coords & first_bits(d.viewport.tex_count)
+    let channels = output.rasters & 3
+    // Coordinates read only earlier ones.
+    for back in 0..d.viewport.tex_count {
+        let t = d.viewport.tex_count - 1 - back
+        if (textures >> t.to_u8()) & 1 == 0 { continue }
+        if d.texture_inputs is .Some(inputs) {
+            if inputs[t] is .Reuse(previous) { textures |= 1u8 << previous.to_u8() }
+            continue
+        }
+        match d.generators[t].source {
+            .Bump { source, light: _ } => if source < t { textures |= 1u8 << source.to_u8() }
+            .Colour(channel) => channels |= 1u8 << channel.to_u8()
+            .Matrix { row, abc: _, stq: _ } => if row == 2 { channels |= 1 }
+            .Zero => {}
+        }
+    }
+    plan.rasters = output.rasters & 3
+    plan.coords = output.coords
+    plan.channels = channels & first_bits(d.viewport.channel_count)
+    plan.textures = textures
+}
+
+/// Whether a lit channel in `channels` reads the transformed normal.
+fn Setup.fast_normals(d: Setup, channels: u8) -> bool {
+    if !d.lit_normals { return false }
+    for i in 0..2u64 {
+        if (channels >> i.to_u8()) & 1 == 0 { continue }
+        if d.channels[i] is .Lit(lit) && (lit.controls[0].reads_normal() || lit.controls[1].reads_normal()) { return true }
+    }
+    false
+}
+
+/// The positions of four vertices, for choosing triangles before anything else is worked out.
+@derive(Copy)
+struct FastGroup {
+    view: V3 = V3.zero()
+    device: [simd<f32, 4>; 4] = [zero(); 4]
+    /// The device position over w, for the winding. It means nothing behind the eye.
+    x: [f32; 4] = [0.0; 4]
+    y: [f32; 4] = [0.0; 4]
+    /// The GX clip planes each vertex is outside of.
+    outside: [u32; 4] = [0; 4]
+}
+
+/// The planes that every vertex is outside of. The spare lanes of the last group repeat a vertex.
+fn outside_all(groups: [FastGroup]) -> u32 {
+    let all: u32 = 0xffff_ffff
+    for group in groups { all &= group.outside[0] & group.outside[1] & group.outside[2] & group.outside[3] }
+    all
+}
+
+/// The first pass over a draw: positions and clip planes, a group in each slot of `out`. False when
+/// the draw needs the exact transform, because a position is not finite.
+fn Setup.fast_positions(mut d: Setup, state: gx.State, plan: FastPlan, vertices: [gx.Vertex], mut out: [FastGroup]) -> bool {
+    match (d.orthographic, d.position_matrix.varying) {
+        (false, false) => d.position_groups(state, plan, vertices, mut out, false, false)
+        (true, false) => d.position_groups(state, plan, vertices, mut out, true, false)
+        (false, true) => d.position_groups(state, plan, vertices, mut out, false, true)
+        (true, true) => d.position_groups(state, plan, vertices, mut out, true, true)
+    }
+}
+
+@inline(always)
+priv fn Setup.position_groups(mut d: Setup, state: gx.State, plan: FastPlan, vertices: [gx.Vertex], mut out: [FastGroup], orthographic: bool, varying: bool) -> bool {
+    let (at, slot): (u64, u64) = (0, 0)
+    let valid = std.simd.boolx4.splat(true)
+    while at + LANES <= vertices.len() {
+        valid = valid & d.position_lanes(state, plan, four(vertices[at..at + LANES]), mut out[slot], orthographic, varying)
+        at += LANES
+        slot += 1
+    }
+    if at < vertices.len() { valid = valid & d.position_lanes(state, plan, last_four(vertices[at..]), mut out[slot], orthographic, varying) }
+    std.simd.boolx4.all(valid)
+}
+
+/// Returns which vertices the fast transform can take.
+@inline(always)
+priv fn Setup.position_lanes(mut d: Setup, state: gx.State, plan: FastPlan, group: Four, mut out: FastGroup, orthographic: bool, varying: bool) -> simd<bool, 4> {
+    let matrix = d.position_matrix.lanes(state, varying, position_indices(group, 63))
+    let view = matrix.transform(positions(group), true)
+
+    let device = projected(plan.device, view, orthographic)
+    let w = device[3]
+    let valid = finite(device[0]) & finite(device[1]) & finite(device[2]) & finite(w)
+
+    let clip = projected(plan.projection, view, orthographic)
+    let before_near = negative(clip[2] + w)
+    let past_far = clip[2] > zero()
+    let behind = if orthographic { std.simd.boolx4.splat(false) } else { negative(w - splat(1e-6)) }
+    let outside = plane_bits([behind, negative(clip[0] + w), negative(w - clip[0]), negative(clip[1] + w), negative(w - clip[1]), before_near, past_far])
+
+    // Composing the depth can round a vertex on one of GX's depth planes to just past the device's,
+    // where the GPU would cut away a whole triangle lying on the plane. One that GX keeps stays in the
+    // device's range.
+    let depth = at_least_zero(device[2])
+    depth = select(depth < w, depth, w)
+    device[2] = select(before_near | past_far, device[2], depth)
+
+    let inverse = if orthographic { one() } else { one() / w }
+    out.view = view
+    out.device = device
+    out.x = std.simd.f32x4.to_array(if orthographic { device[0] } else { device[0] * inverse })
+    out.y = std.simd.f32x4.to_array(if orthographic { device[1] } else { device[1] * inverse })
+    out.outside = outside
+    valid
+}
+
+/// `view` through a projection.
+@inline(always)
+priv fn projected(p: [f32; 6], view: V3, orthographic: bool) -> [simd<f32, 4>; 4] {
+    let z = fused(splat(p[4]), view.z, splat(p[5]))
+    if orthographic {
+        [fused(splat(p[0]), view.x, splat(p[1])), fused(splat(p[2]), view.y, splat(p[3])), z, one()]
+    } else {
+        [fused(splat(p[0]), view.x, splat(p[1]) * view.z), fused(splat(p[2]), view.y, splat(p[3]) * view.z), z, -view.z]
+    }
+}
+
+/// The second pass: writes to `out` the vertices whose bits are set in `alive`, a mask for each group of
+/// `points`, one after another with their colours and coordinates.
+fn Setup.fast_attributes(mut d: Setup, state: gx.State, plan: FastPlan, vertices: [gx.Vertex], points: [FastGroup], alive: [u8], mut out: [u8]) {
+    let varying = d.position_matrix.varying || d.varying_textures()
+    match (d.fast_normals(plan.channels), varying) {
+        (false, false) => d.attribute_groups(state, plan, vertices, points, alive, mut out, false, false)
+        (true, false) => d.attribute_groups(state, plan, vertices, points, alive, mut out, true, false)
+        (false, true) => d.attribute_groups(state, plan, vertices, points, alive, mut out, false, true)
+        (true, true) => d.attribute_groups(state, plan, vertices, points, alive, mut out, true, true)
+    }
+}
+
+@inline(always)
+priv fn Setup.attribute_groups(mut d: Setup, state: gx.State, plan: FastPlan, vertices: [gx.Vertex], points: [FastGroup], alive: [u8], mut out: [u8], normal: bool, varying: bool) {
+    let to: u64 = 0
+    // Here, so that they are cleared once and not for each group.
+    let coords: [V3; 8] = [V3.zero(); 8]
+    let rows: [[simd<f32, 4>; 4]; 8] = [[zero(); 4]; 8]
+    // Those of a channel that the draw does not have stay zero.
+    let colours: [[simd<f32, 4>; 4]; 2] = [[zero(); 4]; 2]
+    let rasters: [[simd<f32, 4>; 4]; 2] = [[zero(); 4]; 2]
+    // A group with any vertex alive is worked out whole, which costs less than gathering the vertices
+    // alive into groups of their own.
+    for n in 0..alive.len() {
+        if alive[n] == 0 { continue }
+        let at = n * LANES
+        if at + LANES <= vertices.len() {
+            to = d.attribute_lanes(state, plan, four(vertices[at..at + LANES]), points[n], alive[n], mut colours, mut rasters, mut coords, mut rows, mut out, to, normal, varying)
+        } else {
+            to = d.attribute_lanes(state, plan, last_four(vertices[at..]), points[n], alive[n], mut colours, mut rasters, mut coords, mut rows, mut out, to, normal, varying)
+        }
+    }
+}
+
+/// Writes vertices from `at` on, and returns where the next go.
+@inline(always)
+priv fn Setup.attribute_lanes(mut d: Setup, state: gx.State, plan: FastPlan, group: Four, point: FastGroup, alive: u8, mut colours: [[simd<f32, 4>; 4]; 2], mut rasters: [[simd<f32, 4>; 4]; 2], mut coords: [V3; 8], mut rows: [[simd<f32, 4>; 4]; 8], mut out: [u8], at: u64, normal: bool, varying: bool) -> u64 {
+    let lit_normal = if normal {
+        d.normal_matrix.lanes(state, varying, position_indices(group, 31)).rotate(normals(group, 0), true).normalised(true)
+    } else {
+        V3.zero()
+    }
+    for i in 0..2u64 {
+        if (plan.channels >> i.to_u8()) & 1 != 0 { colours[i] = d.channel_colour(i, group, point.view, lit_normal, true) }
+    }
+    if plan.textures != 0 { d.textures(state, group, point.view, colours, .Some(plan.textures), varying, mut coords) }
+    // What is written, turned into a row for each vertex: to take one lane after another goes through memory each time.
+    let device = turned(point.device)
+    for i in 0..2u64 { if (plan.rasters >> i.to_u8()) & 1 != 0 { rasters[i] = turned(colours[i]) } }
+    let count: u64 = 0
+    let mask = plan.coords
+    while mask != 0 {
+        let from = (mask.trailing_zeros() & 7).to_u64()
+        mask &= mask - 1
+        rows[count & 7] = turned([coords[from].x, coords[from].y, coords[from].z, zero()])
+        count += 1
+    }
+    let to = at
+    for lane in 0..LANES {
+        if (alive >> lane.to_u8()) & 1 == 0 { continue }
+        device[lane].store(mut out, to)
+        to += 16
+        for i in 0..2u64 {
+            if (plan.rasters >> i.to_u8()) & 1 == 0 { continue }
+            rasters[i][lane].store(mut out, to)
+            to += 16
+        }
+        for i in 0..count {
+            let row = rows[i & 7][lane]
+            if to + 16 <= out.len() {
+                // The fourth number is none: what comes next is written over it.
+                row.store(mut out, to)
+            } else {
+                std.bytes.store_u32_le_slice(mut out, to, row.lane(0).to_bits())
+                std.bytes.store_u32_le_slice(mut out, to + 4, row.lane(1).to_bits())
+                std.bytes.store_u32_le_slice(mut out, to + 8, row.lane(2).to_bits())
+            }
+            to += 12
+        }
+    }
+    to
+}
+
+@inline(always)
+priv fn turned(v: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    [
+        std.simd.f32x4.from_array([v[0].lane(0), v[1].lane(0), v[2].lane(0), v[3].lane(0)]), std.simd.f32x4.from_array([v[0].lane(1), v[1].lane(1), v[2].lane(1), v[3].lane(1)])
+        std.simd.f32x4.from_array([v[0].lane(2), v[1].lane(2), v[2].lane(2), v[3].lane(2)]), std.simd.f32x4.from_array([v[0].lane(3), v[1].lane(3), v[2].lane(3), v[3].lane(3)])
+    ]
+}
+
+/// The triangles of `count` vertices.
+fn triangle_count(primitive: gx.Primitive, count: u64) -> u64 {
+    match primitive {
+        .Triangles => count / 3
+        .Quads => count / 4 * 2
+        .TriangleStrip | .TriangleFan => if count < 2 { 0 } else { count - 2 }
+        _ => 0
+    }
+}
+
+/// How the triangles of a draw are chosen.
+@derive(Copy)
+struct Choice {
+    exact_planes: u32
+    side_ratio: f32
+    keep_positive: bool
+    keep_negative: bool
+}
+
+fn Choice.new(plan: FastPlan, culling: u32) -> Choice {
+    Choice { exact_planes: plan.exact_planes, side_ratio: plan.side_ratio, keep_positive: culling < 2, keep_negative: culling == 0 || culling == 2 }
+}
+
+/// Sorts the triangles of the `count` vertices from `base` on, in drawing order and with the corner
+/// order of the exact transform: writes those kept to `kept` from `end` on, whose new end it returns, and
+/// adds those that the exact transform takes to `exact`. It drops those wholly outside a clip plane and
+/// those that GX culls by their winding.
+fn sort_triangles(primitive: gx.Primitive, base: u64, count: u64, points: [FastGroup], choice: Choice, mut kept: [[u32; 3]], end: u64, mut exact: Vec<[u32; 3]>) -> u64 {
+    let to = end
+    // A loop for each primitive.
+    match primitive {
+        .Triangles => {
+            for n in 0..count / 3 {
+                let first = base + 3 * n
+                to = sort_triangle(first, first + 1, first + 2, points, choice, mut kept, to, mut exact)
+            }
+        }
+        .Quads => {
+            for n in 0..count / 4 {
+                let first = base + 4 * n
+                to = sort_triangle(first, first + 1, first + 2, points, choice, mut kept, to, mut exact)
+                to = sort_triangle(first, first + 2, first + 3, points, choice, mut kept, to, mut exact)
+            }
+        }
+        .TriangleStrip => {
+            for i in 0..triangle_count(primitive, count) {
+                let first = base + i
+                let odd = i & 1
+                to = sort_triangle(first, first + 1 + odd, first + 2 - odd, points, choice, mut kept, to, mut exact)
+            }
+        }
+        .TriangleFan => {
+            for i in 0..triangle_count(primitive, count) {
+                to = sort_triangle(base, base + i + 1, base + i + 2, points, choice, mut kept, to, mut exact)
+            }
+        }
+        _ => {}
+    }
+    to
+}
+
+@inline(always)
+priv fn sort_triangle(a: u64, b: u64, c: u64, points: [FastGroup], choice: Choice, mut kept: [[u32; 3]], end: u64, mut exact: Vec<[u32; 3]>) -> u64 {
+    let (outside_a, outside_b, outside_c) = (points[a / LANES].outside[a % LANES], points[b / LANES].outside[b % LANES], points[c / LANES].outside[c % LANES])
+    let (ax, ay) = (points[a / LANES].x[a % LANES], points[a / LANES].y[a % LANES])
+    let (bx, by) = (points[b / LANES].x[b % LANES], points[b / LANES].y[b % LANES])
+    let (cx, cy) = (points[c / LANES].x[c % LANES], points[c / LANES].y[c % LANES])
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    let reaches = outside_a | outside_b | outside_c
+    let outside = outside_a & outside_b & outside_c != 0
+    let triangle: [u32; 3] = [a.to_u32(), b.to_u32(), c.to_u32()]
+    if !outside && (reaches & choice.exact_planes != 0 || (reaches & SIDE_PLANES != 0 && depths_apart(points, a, b, c, choice.side_ratio)) || !area.is_finite()) {
+        exact.push(triangle)
+        return end
+    }
+    // Written past the end and counted only when kept, so that nothing branches on the winding. The
+    // device's y points up and the screen's down, so the area has the other sign.
+    kept[end] = triangle
+    let (positive, negative) = (bit(area < 0.0), bit(area > 0.0))
+    end + (bit(!outside) & ((positive & bit(choice.keep_positive)) | (negative & bit(choice.keep_negative))))
+}
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+@inline(never)
+priv fn depths_apart(points: [FastGroup], a: u64, b: u64, c: u64, ratio: f32) -> bool {
+    let wa = points[a / LANES].device[3].lane(a % LANES)
+    let wb = points[b / LANES].device[3].lane(b % LANES)
+    let wc = points[c / LANES].device[3].lane(c % LANES)
+    wa.max(wb).max(wc) > wa.min(wb).min(wc) * ratio
+}

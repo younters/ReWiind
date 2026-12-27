@@ -1,0 +1,638 @@
+/// The command processor, its FIFO, and the pixel engine's registers.
+namespace hw_graphics
+
+/// Bytes on their way to the command FIFO: a burst of 32, then the number that wait. The gather
+/// buffer that compiled code appends to has this layout, and is lent to `Graphics.append`.
+pub const GATHER_BYTES: u64 = 33
+pub const GATHER_LENGTH_AT: u64 = 32
+
+/// Appends bytes that do not complete a burst. Returns false, having done nothing, if they would.
+@inline
+pub fn gather_append(mut gather: [u8], bytes: [u8]) -> bool {
+    let start = gather[GATHER_LENGTH_AT].to_u64()
+    let end = start + bytes.len()
+    if end >= 32 { return false }
+    for i in 0..bytes.len() { gather[start + i] = bytes[i] }
+    gather[GATHER_LENGTH_AT] = end.to_u8()
+    true
+}
+
+/// Appends at most 32 bytes. Returns true if they complete a burst, which is then in `block`.
+@inline
+priv fn gather_burst(mut gather: [u8], bytes: [u8], mut block: [u8; 32]) -> bool {
+    if gather_append(mut gather, bytes) { return false }
+    let start = gather[GATHER_LENGTH_AT].to_u64()
+    let head = 32 - start
+    for i in 0..start { block[i] = gather[i] }
+    for i in 0..head { block[start + i] = bytes[i] }
+    for i in head..bytes.len() { gather[i - head] = bytes[i] }
+    gather[GATHER_LENGTH_AT] = (bytes.len() - head).to_u8()
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum SignalKind { Finish, Token { value: u16, interrupt: bool } }
+
+/// Something the pixel engine reports when the commands before it are done.
+@derive(Copy, Eq, Show)
+priv struct Signal { time: u64, kind: SignalKind }
+
+/// No cause has these bits.
+priv const STALE_CAUSE: u32 = 0xffff_ffff
+
+/// The graphics hardware, telling `S` what it draws.
+pub struct Graphics<S> {
+    /// Beside the unit, not in it, as it reports to the unit while it runs.
+    priv decoder: gx.Decoder
+    unit: Unit<S>
+}
+
+/// Everything that the commands act on.
+struct Unit<S> {
+    priv pi: [u32; 3] = [0; 3]
+    priv cp: [u16; 32] = [0; 32]
+    priv pe: [u16; 5] = [0; 5]
+    /// Bits 0 and 1 enable the token's and the finish's interrupt; 2 and 3 are set while the event waits to be acknowledged.
+    priv pe_interrupt: u16 = 0
+    priv token: u16 = 0
+    /// The gather buffer while it is redirected to RAM, laid out like the processor's.
+    priv ram_gather: [u8; 33] = [0; 33]
+    priv busy_until: u64 = 0
+    /// In order of time.
+    priv signals: Vec<Signal> = []
+    /// Whether these were logged.
+    priv invalid_port: bool = false
+    priv invalid_read: bool = false
+    renderer: Renderer = Renderer {}
+    counts: GraphicsCounts = GraphicsCounts {}
+    priv covers: bool = false
+    priv coverage: Coverage = Coverage {}
+    /// FIFO blocks decoded from the bytes in hand instead of from RAM.
+    priv written_blocks: u64 = 0
+    /// `cause` as last computed.
+    priv cause_cache: std.cell.Cell<u32>
+    output: Output<S>
+    /// Fields for the host, drawn in software.
+    frames: Vec<render.Frame> = []
+    /// The caller's memory, marks, changed pages and reservation, while commands run.
+    guest: hw_dsp.Memory = hw_dsp.Memory {}
+    /// The time of the block being decoded.
+    priv time: u64 = 0
+    priv black: Vec<u8> = []
+    /// Whether display lists run again without being compared while nothing writes to them.
+    follows_lists: bool = true
+}
+
+/// `mem1` and `mem2` are the sizes of RAM.
+pub fn Graphics.new<S: render.Sink>(mode: Mode, move sink: S, mem1: u64, mem2: u64) -> Graphics<S> {
+    Graphics {
+        decoder: gx.Decoder.new()
+        unit: Unit { cause_cache: std.cell.Cell.new(STALE_CAUSE), output: Output.new(mode, move sink, mem1, mem2) }
+    }
+}
+
+/// Whether display lists run again without being compared while nothing writes to them, as they do from the start.
+/// Following them watches more memory, so the generations that a sink is told have other numbers than Rust's.
+pub fn Graphics.follow_lists<S>(mut g: Graphics<S>, follows: bool) { g.unit.follows_lists = follows }
+
+pub fn Graphics.output<S>(g: Graphics<S>) -> view Output<S> { g.unit.output }
+pub fn Graphics.registers<S>(g: Graphics<S>) -> view gx.State { g.decoder.state() }
+pub fn Graphics.decoder_counts<S>(g: Graphics<S>) -> gx.Counts { g.decoder.counts() }
+pub fn Graphics.list_statistics<S>(g: Graphics<S>) -> gx.ListStatistics { g.decoder.list_statistics() }
+pub fn Graphics.gather_statistics<S>(g: Graphics<S>) -> gx.GatherStatistics { g.decoder.gather_statistics() }
+
+/// FIFO blocks decoded, and how many of them from the bytes that a burst had just written.
+pub fn Graphics.fifo_blocks<S>(g: Graphics<S>) -> (u64, u64) { (g.unit.counts.fifo_blocks, g.unit.written_blocks) }
+
+/// The fields drawn in software since the last call.
+pub fn Graphics.take_frames<S>(mut g: Graphics<S>) -> Vec<render.Frame> { std.mem.take(mut g.unit.frames) }
+
+/// Lets the machine drain the sink.
+pub fn Graphics.change_sink<S, T>(mut g: Graphics<S>, action: |mut S| -> T) -> T { action(mut g.unit.output.sink) }
+
+/// Draws through another sink from now on. Nothing may have been drawn yet.
+pub fn Graphics.replace_sink<S: render.Sink>(mut g: Graphics<S>, mode: Mode, move sink: S, mem1: u64, mem2: u64) {
+    g.unit.output = Output.new(mode, move sink, mem1, mem2)
+}
+
+pub fn Graphics.note_sound_work<S: render.Sink>(mut g: Graphics<S>, busy: bool) { render.Sink.note_sound_work(mut g.unit.output.sink, busy) }
+
+/// Whether the sink gets commands from now on.
+pub fn Graphics.set_captures<S>(mut g: Graphics<S>, captures: bool) { g.unit.output.captures = captures }
+
+/// Lets a machine that draws in software for itself judge the picture's shape: that needs the marks of a mirrored
+/// one, whose sink hears nothing. The others stay as they are. The sizes are those of its memory.
+pub fn Graphics.watch_draws<S: render.Sink>(mut g: Graphics<S>, mem1: u64, mem2: u64) { g.unit.output.watch_draws(mem1, mem2) }
+
+/// Looks for the picture's shape from now on, for the window.
+/// With `console_only` only a console set to 16:9 gives a wide picture (spec 04c section 2.1, `off`).
+pub fn Graphics.detect_aspect<S>(mut g: Graphics<S>, console_only: bool) {
+    g.unit.output.detects_aspect = true
+    g.unit.output.aspect.console_only = console_only
+}
+
+/// The same, or no longer: the window then hears that the shape is unknown.
+pub fn Graphics.set_aspect_detection<S: render.Sink>(mut g: Graphics<S>, on: bool) {
+    g.unit.output.detects_aspect = on
+    if on { return }
+    g.unit.output.aspect = AspectDetection {}
+    if g.unit.output.active() { render.Sink.window_field(mut g.unit.output.sink, render.WindowField { aspect: .Unknown, copy: .None }) }
+}
+
+// What the rest of the machine does with RAM.
+
+/// Reads the copies back that `range` (an address and a length) needs, or all of them. With
+/// `overwrite` the range is about to be written, so its own bytes are not needed. Call it when
+/// `Output.copy_pending` says so. Returns whether any was.
+pub fn Graphics.finish_copies<S: render.Sink>(mut g: Graphics<S>, range: Option<(u32, u64)>, overwrite: bool, mut guest: hw_dsp.Memory) -> bool {
+    g.unit.output.finish_copies(range, overwrite, mut guest)
+}
+
+/// The same for a read, with the renderer's answers where the sink has to wait for them.
+pub fn Graphics.await_copies<S: render.Sink>(mut g: Graphics<S>, range: Option<(u32, u64)>, mut guest: hw_dsp.Memory) -> bool needs { gx.Answers } {
+    g.unit.output.await_copies(range, mut guest)
+}
+
+/// Notes that the processor replaces a range that meets pending copies (`Output.copy_range_overlaps`),
+/// before or after it does. The copies keep their other bytes pending if they can.
+pub fn Graphics.overwrite_copies<S: render.Sink>(mut g: Graphics<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) {
+    g.unit.output.overwrite_copies(address, bytes, mut guest)
+}
+
+/// Writes RAM as a DMA does. Returns false, having done nothing, outside RAM.
+pub fn Graphics.write_ram<S: render.Sink>(mut g: Graphics<S>, address: u32, data: [u8], mut guest: hw_dsp.Memory) -> bool {
+    g.unit.output.write_ram(address, data, mut guest)
+}
+
+/// Everything about a DMA's write but the store. Returns false outside RAM.
+pub fn Graphics.prepare_write<S: render.Sink>(mut g: Graphics<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) -> bool {
+    g.unit.output.prepare_write(address, bytes, mut guest)
+}
+
+/// Notes a store of the processor to a block whose mark is set: `size` bytes at `offset` in a bank.
+/// True if `overwrite_copies` must follow for the same bytes: only that needs the memory.
+@inline
+pub fn Graphics.note_store<S: render.Sink>(mut g: Graphics<S>, mem2: bool, offset: u64, size: u64, mut marks: hw_dsp.Marks) -> bool {
+    g.unit.output.note_store(mem2, offset, size, mut marks)
+}
+
+/// Notes any other write of the processor, before it is made. The caller sees to the reservation
+/// and the changed pages. True if `overwrite_copies` must follow.
+@inline
+pub fn Graphics.note_write<S: render.Sink>(mut g: Graphics<S>, address: u32, bytes: u64, marks: hw_dsp.Marks) -> bool {
+    g.unit.output.note_write(address, bytes, marks)
+}
+
+/// `note_write` for each block of a range that starts and ends with one, and no copy to settle. Returns false, having
+/// done nothing, when they must be noted one by one.
+pub fn Graphics.note_blocks<S: render.Sink>(mut g: Graphics<S>, address: u32, bytes: u64, marks: hw_dsp.Marks) -> bool {
+    g.unit.output.note_blocks(address, bytes, marks)
+}
+
+/// Notes a host copy or fill that writes every byte of `start..end` in a bank, block after block.
+/// Returns false, having done nothing, when its stores must be noted one by one.
+pub fn Graphics.note_fill<S: render.Sink>(mut g: Graphics<S>, mem2: bool, start: u64, end: u64, descending: bool, mut guest: hw_dsp.Memory) -> bool {
+    g.unit.output.note_fill(mem2, start, end, descending, mut guest.marks)
+}
+
+pub fn Graphics.report<S>(g: Graphics<S>) -> GraphicsCounts {
+    let report = g.unit.counts.clone()
+    report.include_decoder(g.decoder.counts())
+    report.gx_copy_resolves = g.unit.output.copy_resolves()
+    report
+}
+
+pub fn Graphics.is_valid<S>(g: Graphics<S>) -> bool {
+    if !g.decoder.is_valid() || !g.unit.renderer.is_valid() { return false }
+    if g.unit.counts.bp_52.len() > REMEMBERED || g.unit.counts.stream_problems.len() > REMEMBERED { return false }
+    for i in 1..g.unit.signals.len() {
+        if g.unit.signals[i].time < g.unit.signals[i - 1].time { return false }
+    }
+    true
+}
+
+// The processor interface: where bursts go.
+
+/// The bit that says the write pointer wrapped. The bits of a pointer are below it.
+@inline
+priv fn wrap_flag(guest: hw_dsp.Memory) -> u32 { if guest.mem2.is_empty() { 1 << 26 } else { 1 << 29 } }
+
+@inline
+priv fn next_block(pointer: u32, end: u32, base: u32) -> u32 { if pointer == end { base } else { pointer.wrapping_add(32) } }
+
+/// The base (0), end (1) or write pointer (2).
+pub fn Graphics.pi_register<S>(g: Graphics<S>, index: u64) -> u32 { g.unit.pi[index] }
+
+pub fn Graphics.write_pi<S>(mut g: Graphics<S>, index: u64, mask: u32, bits: u32, guest: hw_dsp.Memory) {
+    g.unit.pi[index] = (g.unit.pi[index] & ~mask | bits & mask) & (wrap_flag(guest) - 1) & ~31u32
+}
+
+pub fn Graphics.discard_gather<S>(mut g: Graphics<S>, mut gather: [u8]) {
+    gather[GATHER_LENGTH_AT] = 0
+    g.unit.ram_gather[GATHER_LENGTH_AT] = 0
+    g.unit.coverage.discard_gather()
+}
+
+/// Appends a store or a DMA of at most 32 bytes. Returns false if a burst fell outside RAM. While
+/// coverage is on, call `attribute_store`, `attribute_dma` or `attribute_region` first.
+@inline
+pub fn Graphics.append<S: render.Sink>(mut g: Graphics<S>, mut gather: [u8], bytes: [u8], mut guest: hw_dsp.Memory) -> bool needs { gx.Answers } {
+    let block: [u8; 32] = [0; 32]
+    if !gather_burst(mut gather, bytes, mut block) { return true }
+    g.burst(block, mut guest)
+}
+
+/// Appends a store while the gather buffer is redirected to RAM.
+pub fn Graphics.append_ram<S: render.Sink>(mut g: Graphics<S>, address: u32, bytes: [u8], mut guest: hw_dsp.Memory) {
+    let block: [u8; 32] = [0; 32]
+    if !gather_burst(mut g.unit.ram_gather, bytes, mut block) { return }
+    let _ = g.unit.output.write_block(address, block, mut guest)
+    if g.unit.covers { g.unit.coverage.burst_written(address, block) }
+}
+
+priv fn Graphics.burst<S: render.Sink>(mut g: Graphics<S>, block: [u8; 32], mut guest: hw_dsp.Memory) -> bool needs { gx.Answers } {
+    let flag = wrap_flag(guest)
+    let (base, end, write) = (g.unit.pi[0], g.unit.pi[1], g.unit.pi[2])
+    let pointer = write & (flag - 1)
+    if !g.unit.output.write_block(pointer, block, mut guest) {
+        g.unit.refuse_burst(pointer, mut guest.log)
+        return false
+    }
+    if g.unit.covers { g.unit.coverage.burst_written(pointer, block) }
+    g.unit.pi[2] = next_block(pointer, end, base) & (flag - 1) | write & flag | (if pointer == end { flag } else { 0 })
+    if g.unit.cp[1] & 16 != 0 {
+        let (base, end) = (g.unit.pair(0x20), g.unit.pair(0x24))
+        g.unit.set_pair(0x34, next_block(g.unit.pair(0x34), end, base) & guest.address_mask())
+        g.unit.set_pair(0x30, g.unit.pair(0x30).wrapping_add(32))
+        g.consume(.Some(pointer), block, mut guest)
+    }
+    true
+}
+
+priv fn Unit.refuse_burst<S>(mut u: Unit<S>, pointer: u32, mut log: Vec<str>) {
+    if u.invalid_port { return }
+    u.invalid_port = true
+    u.counts.count_problem("unmapped_fifo_write")
+    log.push("graphics FIFO write outside main memory at 0x${std.text.fmt_hex_u64(pointer.to_u64(), 8)}")
+}
+
+/// What a burst left for the machine to look at.
+@derive(Copy, Eq, Show)
+pub enum BurstEnd {
+    /// Nothing: no cause, deadline, copy or line for the log is new.
+    Quiet
+    /// Only the state of the devices.
+    Same
+    /// A deadline or the interrupt line as well, or the burst fell outside RAM.
+    Changed
+}
+
+/// Whether the command processor stands at the write pointer, takes each burst at once and needs no pending copy
+/// for it.
+@inline
+pub fn Graphics.passes_bursts<S>(g: Graphics<S>, address_mask: u32) -> bool {
+    let (base, end, pointer) = (g.unit.pi[0], g.unit.pi[1], g.unit.pi[2] & address_mask)
+    // Linked, reading, and without a breakpoint.
+    g.unit.cp[1] & 0x13 == 0x11 && g.unit.pair(0x30) == 0 && g.unit.pair(0x34) == pointer && g.unit.pair(0x38) == pointer
+        && g.unit.pair(0x20) == base && g.unit.pair(0x24) == end && !g.unit.covers
+        && !g.unit.output.copy_range_overlaps(pointer, BLOCK)
+}
+
+/// Exchanges guest memory with the empty one that waits here. Call it before and after `pass_burst`.
+@inline
+pub fn Graphics.exchange_memory<S>(mut g: Graphics<S>, mut memory: hw_dsp.Memory) { trade_memory(mut g.unit.guest, mut memory) }
+
+/// A burst while `passes_bursts` holds, with the machine's memory in `exchange_memory` and no reservation. It
+/// is what `burst` does then: the pointers move together and the distance stays zero.
+pub fn Graphics.pass_burst<S: render.Sink>(mut g: Graphics<S>, block: [u8; 32], time: u64, widescreen: Option<bool>) -> BurstEnd needs { gx.Answers } {
+    let (cause, deadline, copies) = (g.cause(), g.deadline(), g.unit.output.has_pending_copies())
+    let flag = wrap_flag(g.unit.guest)
+    let pointer = g.unit.pi[2] & (flag - 1)
+    g.unit.guest.time = time
+    g.unit.guest.widescreen = widescreen
+    if !g.unit.output.write_block(pointer, block, mut g.unit.guest) {
+        let log = std.mem.take(mut g.unit.guest.log)
+        g.unit.refuse_burst(pointer, mut log)
+        g.unit.guest.log = move log
+        return .Changed
+    }
+    g.unit.pass_pointers(flag, time)
+    g.decoder.feed(block, mut g.unit)
+    g.burst_end(cause, deadline, copies)
+}
+
+/// What a burst left, where these were the cause, the deadline and whether copies were pending before it.
+@inline
+fn Graphics.burst_end<S: render.Sink>(g: Graphics<S>, cause: u32, deadline: u64, copies: bool) -> BurstEnd {
+    if g.cause() != cause || g.deadline() != deadline { return .Changed }
+    if g.unit.output.has_pending_copies() != copies || !g.unit.guest.log.is_empty() || g.needs_drain() { .Same } else { .Quiet }
+}
+
+/// Moves the pointers over a block that the command processor takes at once.
+@inline
+fn Unit.pass_pointers<S>(mut u: Unit<S>, flag: u32, time: u64) {
+    let (base, end, write) = (u.pi[0], u.pi[1], u.pi[2])
+    let pointer = write & (flag - 1)
+    let next = next_block(pointer, end, base) & (flag - 1)
+    u.pi[2] = next | write & flag | (if pointer == end { flag } else { 0 })
+    for register in [0x34u64, 0x38] {
+        u.cp[register / 2] = next.to_u16() & 0xffe0
+        u.cp[register / 2 + 1] = (next >> 16).to_u16()
+    }
+    u.written_blocks += 1
+    u.counts.fifo_blocks += 1
+    u.busy_until = std.num.max(u.busy_until, time).saturating_add(16)
+    u.time = time
+}
+
+/// `pass_pointers` for one block after another, all of them before the end of the FIFO.
+fn Unit.pass_block_run<S>(mut u: Unit<S>, flag: u32, times: [u64]) {
+    let earlier = times.len() - 1
+    for time in times[..earlier] { u.busy_until = std.num.max(u.busy_until, time).saturating_add(16) }
+    u.pi[2] += 32 * earlier.to_u32()
+    u.written_blocks += earlier
+    u.counts.fifo_blocks += earlier
+    u.pass_pointers(flag, times[earlier])
+}
+
+/// `pass_burst` for a block in the middle of a command, which most blocks of a draw are. Nothing reads guest memory
+/// then, so the machine keeps its memory. Returns None, having done nothing, when `pass_burst` must do it.
+@inline(always)
+pub fn Graphics.gather_burst<S: render.Sink>(mut g: Graphics<S>, block: [u8; 32], time: u64, mut memory: hw_dsp.Memory) -> Option<BurstEnd> {
+    if !g.decoder.only_gathers(BLOCK) { return .None }
+    let flag = wrap_flag(memory)
+    if !store_unwatched(mut memory, g.unit.pi[2] & (flag - 1), block) { return .None }
+    g.unit.pass_pointers(flag, time)
+    g.decoder.gather(block)
+    .Some(if g.needs_drain() { .Same } else { .Quiet })
+}
+
+/// The lines for the host's log since the last call.
+pub fn Graphics.take_log<S>(mut g: Graphics<S>) -> Vec<str> { std.mem.take(mut g.unit.guest.log) }
+
+// The command processor.
+
+/// A register of two halves, low first.
+@inline
+priv fn Unit.pair<S>(u: Unit<S>, register: u64) -> u32 { (u.cp[register / 2] & 0xffe0).to_u32() | u.cp[register / 2 + 1].to_u32() << 16 }
+
+@inline
+priv fn Unit.set_pair<S>(mut u: Unit<S>, register: u64, value: u32) {
+    u.cause_cache.set(STALE_CAUSE)
+    u.cp[register / 2] = value.to_u16() & 0xffe0
+    u.cp[register / 2 + 1] = (value >> 16).to_u16()
+}
+
+@inline
+priv fn Unit.is_ready<S>(u: Unit<S>) -> bool { u.cp[1] & 1 != 0 && u.pair(0x30) != 0 }
+
+/// Reached whatever the distance: programs put the breakpoint at the write pointer and wait for its
+/// interrupt with nothing left to read.
+@inline
+priv fn Unit.is_at_breakpoint<S>(u: Unit<S>) -> bool { u.cp[1] & 3 == 3 && u.pair(0x38) == u.pair(0x3c) }
+
+priv fn Unit.status<S>(u: Unit<S>, time: u64) -> u16 {
+    let distance = u.pair(0x30)
+    let breakpoint = u.is_at_breakpoint()
+    let idle = (!u.is_ready() || breakpoint) && time >= u.busy_until
+    (if distance > u.pair(0x28) { 1u16 } else { 0 }) | (if distance < u.pair(0x2c) { 2u16 } else { 0 })
+        | (if idle { 12u16 } else { 0 }) | (if breakpoint { 16u16 } else { 0 })
+}
+
+/// The interrupts it asks for, as bits of the processor interface: command processor 11, finish 10
+/// and token 9.
+@inline
+pub fn Graphics.cause<S>(g: Graphics<S>) -> u32 {
+    let cached = g.unit.cause_cache.get()
+    if cached != STALE_CAUSE { return cached }
+    let cause = g.unit.compute_cause()
+    g.unit.cause_cache.set(cause)
+    cause
+}
+
+priv fn Unit.compute_cause<S>(u: Unit<S>) -> u32 {
+    let control = u.cp[1]
+    let processor = (control & 0x0c != 0 && u.status(0) & 3 & (control >> 2) != 0) || (control & 32 != 0 && u.is_at_breakpoint())
+    (if processor { 1u32 << 11 } else { 0 }) | (if u.pe_interrupt & 10 == 10 { 1u32 << 10 } else { 0 })
+        | (if u.pe_interrupt & 5 == 5 { 1u32 << 9 } else { 0 })
+}
+
+/// The first cycle at which these bytes can change without a register write. None if reading them
+/// means more than that.
+pub fn Graphics.poll_deadline<S>(g: Graphics<S>, pe: bool, offset: u32, width: u8, time: u64) -> Option<u64> {
+    let end = offset + width.to_u32()
+    if pe {
+        // The status and the token change only when a signal is due.
+        return if end <= 0x0c || (offset >= 0x0e && end <= 0x10) { .Some(g.deadline()) } else { .None }
+    }
+    if end > 4 { return .None }
+    let shows_busy = offset <= 1 && end > 1
+    .Some(if shows_busy && time < g.unit.busy_until && (!g.unit.is_ready() || g.unit.is_at_breakpoint()) { g.unit.busy_until } else { u64.MAX })
+}
+
+/// The problem counted once when a read of the interrupt register misses a pending finish.
+const HIDDEN_FINISH: str = "finish_read_while_disabled"
+
+/// Whether a pixel engine read is the first to miss a finish that is pending while its interrupt is disabled. A program that
+/// polls for it here would never see it.
+@inline
+pub fn Graphics.hides_finish<S>(g: Graphics<S>, offset: u32, width: u8) -> bool {
+    g.unit.pe_interrupt & 10 == 8 && offset <= 0x0b && offset + width.to_u32() > 0x0b && !g.unit.counts.has_problem(HIDDEN_FINISH)
+}
+
+/// Counts that read and gives the line for the log.
+pub fn Graphics.count_hidden_finish<S>(mut g: Graphics<S>) -> str {
+    g.unit.counts.count_problem(HIDDEN_FINISH)
+    "pixel engine interrupt register read while a finish is pending and its interrupt is disabled; a program that polls for it here waits for ever"
+}
+
+/// Reads a register of the pixel engine or the command processor.
+pub fn Graphics.read<S>(g: Graphics<S>, pe: bool, offset: u32, width: u8, time: u64) -> u32 {
+    let value: u32 = 0
+    for byte in offset..offset + width.to_u32() {
+        let register = (byte & ~1u32).to_u64()
+        let word: u16 = if pe {
+            match register {
+                0 | 2 | 4 | 6 | 8 => g.unit.pe[register / 2]
+                // What is pending never shows (spec 02b section 4): a handler that sets its own bit in what it read must not
+                // acknowledge the other event.
+                0x0a => g.unit.pe_interrupt & 3
+                0x0e => g.unit.token
+                _ => 0
+            }
+        } else if register == 0 { g.unit.status(time) } else if register >= 0x40 || register == 4 { 0 } else {
+            let low_half = register >= 0x20 && register & 2 == 0
+            g.unit.cp[register / 2] & (if low_half { 0xffe0 } else { 0xffff })
+        }
+        value = value << 8 | ((if byte & 1 == 0 { word >> 8 } else { word }) & 255).to_u32()
+    }
+    value
+}
+
+/// Writes a register of the pixel engine or the command processor, which may set commands going.
+pub fn Graphics.write<S: render.Sink>(mut g: Graphics<S>, pe: bool, offset: u32, width: u8, value: u32, mut guest: hw_dsp.Memory) needs { gx.Answers } {
+    for i in 0..width.to_u32() {
+        let byte = offset + i
+        let register = (byte & ~1u32).to_u64()
+        let shift: u16 = if byte & 1 == 0 { 8 } else { 0 }
+        let mask = 0xffu16 << shift
+        let bits = ((value >> ((width.to_u32() - 1 - i) * 8)) & 255).to_u16() << shift
+        if pe {
+            if register <= 8 { g.unit.pe[register / 2] = g.unit.pe[register / 2] & ~mask | bits } else if register == 0x0a && shift == 0 {
+                // Writing 1 acknowledges an interrupt.
+                g.unit.cause_cache.set(STALE_CAUSE)
+                g.unit.pe_interrupt = g.unit.pe_interrupt & 12 & ~bits | bits & 3
+            }
+        } else if register == 2 || (register >= 6 && register <= 0x3e) {
+            g.unit.cause_cache.set(STALE_CAUSE)
+            let word = g.unit.cp[register / 2] & ~mask | bits
+            g.unit.cp[register / 2] = match register {
+                2 => word & 0x3f
+                0x22 | 0x26 | 0x36 | 0x3a | 0x3e => word & (guest.address_mask() >> 16).to_u16()
+                _ => word
+            }
+        }
+    }
+    if !pe { g.consume(.None, [0; 32], mut guest) }
+}
+
+/// Decodes the blocks between the read and write pointers. `block` is what a burst has just written
+/// at `written`. When the read pointer is there, the decoder takes the bytes in hand instead of
+/// loading them back from a line whose store may still be on its way to the cache.
+priv fn Graphics.consume<S: render.Sink>(mut g: Graphics<S>, written: Option<u32>, block: [u8; 32], mut guest: hw_dsp.Memory) needs { gx.Answers } {
+    let first = true
+    while g.unit.is_ready() && !g.unit.is_at_breakpoint() {
+        let pointer = g.unit.pair(0x38)
+        g.unit.set_pair(0x38, next_block(pointer, g.unit.pair(0x24), g.unit.pair(0x20)) & guest.address_mask())
+        g.unit.set_pair(0x30, g.unit.pair(0x30) - 32)
+        let pending = g.unit.output.has_pending_copies() && g.unit.output.copy_pending(guest.marks, pointer, BLOCK)
+        while g.unit.output.awaits_range(pointer, BLOCK, mut guest) { gx.Answers.wait() }
+        if pending { g.unit.output.finish_copies_for_gx(pointer, BLOCK, mut guest) }
+        // Only the first block can be the one just written: decoding any block before it could have
+        // written RAM there.
+        let in_hand = first && !pending && written == .Some(pointer)
+        first = false
+        if in_hand {
+            g.unit.written_blocks += 1
+            g.decode_block(pointer, block, mut guest)
+        } else if guest.spans(pointer, BLOCK) {
+            let loaded: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_bytes(mut loaded, guest.bytes(pointer, BLOCK))
+            g.decode_block(pointer, loaded, mut guest)
+        } else if !g.unit.invalid_read {
+            g.unit.invalid_read = true
+            g.unit.counts.count_problem("unmapped_fifo_read")
+            guest.log.push("command processor FIFO read outside main memory at 0x${std.text.fmt_hex_u64(pointer.to_u64(), 8)}")
+        }
+    }
+}
+
+/// Exchanges what commands use of guest memory. The whole struct is large enough to be copied by a call, three times,
+/// for each block.
+@inline
+priv fn trade_memory(mut a: hw_dsp.Memory, mut b: hw_dsp.Memory) {
+    std.mem.swap(mut a.mem1, mut b.mem1)
+    std.mem.swap(mut a.mem2, mut b.mem2)
+    std.mem.swap(mut a.marks.mem1, mut b.marks.mem1)
+    std.mem.swap(mut a.marks.mem2, mut b.marks.mem2)
+    std.mem.swap(mut a.marks.copy_lines, mut b.marks.copy_lines)
+    std.mem.swap(mut a.marks.pages, mut b.marks.pages)
+    std.mem.swap(mut a.changes.pages.mem1, mut b.changes.pages.mem1)
+    std.mem.swap(mut a.changes.pages.mem2, mut b.changes.pages.mem2)
+    std.mem.swap(mut a.reservation, mut b.reservation)
+}
+
+/// Each block has its own busy time, as a copy can write RAM that the next one's indexed reads see.
+@inline
+priv fn Graphics.decode_block<S: render.Sink>(mut g: Graphics<S>, address: u32, block: [u8; 32], mut guest: hw_dsp.Memory) needs { gx.Answers } {
+    g.unit.counts.fifo_blocks += 1
+    g.unit.busy_until = std.num.max(g.unit.busy_until, guest.time).saturating_add(16)
+    g.unit.time = guest.time
+    if g.unit.covers { g.unit.coverage.consume(address, block, g.decoder.position() + g.decoder.pending()) }
+    trade_memory(mut g.unit.guest, mut guest)
+    g.unit.guest.time = guest.time
+    g.unit.guest.widescreen = guest.widescreen
+    g.decoder.feed(block, mut g.unit)
+    trade_memory(mut g.unit.guest, mut guest)
+    if !g.unit.guest.log.is_empty() { for line in std.mem.take(mut g.unit.guest.log) { guest.log.push(line.clone()) } }
+    if g.unit.covers { g.unit.coverage.trim(g.decoder.position()) }
+}
+
+// Signals.
+
+/// When the next finish or token is due, or `u64.MAX`.
+@inline
+pub fn Graphics.deadline<S>(g: Graphics<S>) -> u64 { if g.unit.signals.is_empty() { u64.MAX } else { g.unit.signals[0].time } }
+
+pub fn Graphics.service<S>(mut g: Graphics<S>, time: u64) {
+    while g.deadline() <= time {
+        let .Some(signal) = g.unit.signals.try_remove(0) else { return }
+        match signal.kind {
+            .Finish => {
+                g.unit.pe_interrupt |= 8
+                g.unit.counts.finish += 1
+            }
+            .Token { value, interrupt } => {
+                g.unit.token = value
+                g.unit.counts.token += 1
+                if interrupt { g.unit.pe_interrupt |= 4 }
+            }
+        }
+        g.unit.cause_cache.set(STALE_CAUSE)
+    }
+}
+
+// The window onto the embedded frame buffer.
+
+/// Sees every draw consumed before it.
+pub fn Graphics.read_efb<S: render.Sink>(mut g: Graphics<S>, address: u32) -> u32 needs { gx.Answers } {
+    if g.unit.output.external() {
+        let word = render.Sink.read_efb(mut g.unit.output.sink, g.decoder.state(), g.unit.pe, address)
+        while g.unit.output.awaits_answer() {
+            gx.Answers.wait()
+            word = render.Sink.read_efb(mut g.unit.output.sink, g.decoder.state(), g.unit.pe, address)
+        }
+        return word
+    }
+    g.unit.renderer.read_efb_word(g.decoder.state(), g.unit.pe, address)
+}
+
+pub fn Graphics.write_efb<S: render.Sink>(mut g: Graphics<S>, address: u32, value: u32) {
+    if g.unit.output.active() && g.unit.output.captures {
+        g.unit.output.submit_command(move .Write { state: Box.new(g.decoder.state().to_owned()), pe: g.unit.pe, address, value })
+    }
+    if !g.unit.output.external() { g.unit.renderer.write_efb_word(g.decoder.state(), g.unit.pe, address, value) }
+}
+
+// Coverage: which guest code writes the commands.
+
+pub fn Graphics.enable_coverage<S>(mut g: Graphics<S>) {
+    g.unit.covers = true
+    g.decoder.set_trace_commands(true)
+}
+
+pub fn Graphics.covers<S>(g: Graphics<S>) -> bool { g.unit.covers }
+
+/// Whether the sink must be drained before the guest goes on.
+@inline
+pub fn Graphics.needs_drain<S: render.Sink>(g: Graphics<S>) -> bool { g.unit.output.sink.needs_drain() }
+
+/// Attributes a store of `bytes` bytes, about to be appended. `redirected` when it goes to RAM.
+pub fn Graphics.attribute_store<S>(mut g: Graphics<S>, site: StoreSite, bytes: u64, gather: [u8], redirected: bool, guest: hw_dsp.Memory) {
+    if !g.unit.covers { return }
+    if redirected {
+        g.unit.coverage.store_ram(site, bytes, g.unit.ram_gather[GATHER_LENGTH_AT].to_u64(), guest)
+    } else { g.unit.coverage.store(site, bytes, gather[GATHER_LENGTH_AT].to_u64(), guest) }
+}
+
+pub fn Graphics.attribute_dma<S>(mut g: Graphics<S>, bytes: u64, gather: [u8]) {
+    if g.unit.covers { g.unit.coverage.store_dma(bytes, gather[GATHER_LENGTH_AT].to_u64()) }
+}
+
+/// Attributes a store of compiled code. Returns false when its writer is not known yet, so that the
+/// store must run on the interpreter instead.
+pub fn Graphics.attribute_region<S>(mut g: Graphics<S>, pc: u32, time: u64, bytes: u64, gather: [u8]) -> bool {
+    !g.unit.covers || g.unit.coverage.region_store(pc, time, bytes, gather[GATHER_LENGTH_AT].to_u64())
+}
+
+pub fn Graphics.coverage_report<S>(g: Graphics<S>) -> Option<str> { if g.unit.covers { .Some(g.unit.coverage.report()) } else { .None } }

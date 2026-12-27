@@ -1,0 +1,943 @@
+import { homeTitle, siteScope, writeHandover } from "./handover.mjs";
+import {
+    APPLY_DISPLAY, PAUSE_DISPLAY, PREPARE_DISPLAY, PREPARE_START, RESET, GraphicsFailure, graphicsRing,
+} from "./graphics-ring.mjs";
+import {
+    combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
+} from "./display-settings.mjs";
+import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
+import { FieldSchedule } from "./field-schedule.mjs";
+import { HID_REPORT, hidRing } from "./hid-ring.mjs";
+import { DiscError, instantiate } from "./machine.mjs";
+import { openStorage, temporaryStorage } from "./storage.mjs";
+import {
+    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, PAUSED,
+    REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
+    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, writeAudio,
+} from "./shared.mjs";
+
+let control, input, audio, storage, build, current, source, options, lastRun;
+let hidIn, hidOut;
+let settings = {}, scope, site, titleId, leaving = false;
+const modules = new Map();
+const warmed = new WeakSet();
+const failedModules = new Set();
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+let graphics, graphicsStopped;
+// Save states (spec 06e): slots 1-3, and the resume state of a tile launch (`autoResume`
+// saves it on leaving; `resumeWanted` loads it, or a kept place, once after the first start).
+const STATE_SLOTS = 3;
+let autoResume = false, resumeWanted = false, resumeWriter, pendingResume;
+const queued = [];
+const reader = new FileReaderSync();
+const reportError = error => postMessage({ type: "error", message: String(error.message ?? error) });
+
+let outstandingField = false;
+function present(run) {
+    if (outstandingField || !run.pendingField || Atomics.load(control, PAUSED) !== 0) return;
+    const field = run.pendingField;
+    run.pendingField = undefined;
+    outstandingField = true;
+    if (!run.firstFrame) {
+        run.firstFrame = performance.now() - run.started;
+        postMessage({ type: "first-frame", ms: run.firstFrame });
+    }
+    // Keep the last raw interlaced field while waiting for the page to paint.
+    if (field.previous) postMessage(field);
+    else postMessage(field, [field.rgb.buffer]);
+}
+
+// Each synchronous read is a round trip to the browser process, and the machine mostly reads
+// the disc sequentially in 16 KiB pieces. Reads smaller than a block go through one aligned
+// block read ahead per file.
+const READ_AHEAD = 1024 * 1024;
+
+function filesFor(files) {
+    const paths = new Map(files.map(({ path }, index) => [path, index]));
+    const blocks = new Map();
+    const readRange = (file, start, end) => new Uint8Array(reader.readAsArrayBuffer(file.slice(start, end)));
+    return {
+        open: name => paths.get(name) ?? -1,
+        size: id => files[id].file.size,
+        read(id, offset, output) {
+            const { file } = files[id];
+            if (offset + output.length > file.size) return false;
+            if (output.length >= READ_AHEAD) {
+                output.set(readRange(file, offset, offset + output.length));
+                return true;
+            }
+            while (output.length) {
+                let block = blocks.get(id);
+                if (!block || offset < block.start || offset >= block.start + block.bytes.length) {
+                    const start = offset - offset % READ_AHEAD;
+                    block = { start, bytes: readRange(file, start, Math.min(start + READ_AHEAD, file.size)) };
+                    blocks.set(id, block);
+                }
+                const count = Math.min(output.length, block.start + block.bytes.length - offset);
+                output.set(block.bytes.subarray(offset - block.start, offset - block.start + count));
+                offset += count;
+                output = output.subarray(count);
+            }
+            return true;
+        },
+    };
+}
+
+function servedDisc(disc) {
+    const worker = new Worker("./disc-reader.mjs", { type: "module" });
+    const failed = message => new DiscError(`Could not read from the served disc. ${message}`);
+    const waiting = slow => postMessage({ type: "served-disc-waiting", slow });
+    const cache = new DiscCache(disc, message => worker.postMessage(message), waiting);
+    // Fetch the boot header before the machine can block on synchronous reads.
+    const ready = new Promise((resolve, reject) => {
+        let told = false;
+        const slow = setTimeout(() => waiting(told = true), SLOW_MS);
+        worker.onmessage = ({ data }) => {
+            clearTimeout(slow);
+            if (told) waiting(false);
+            if (data.message === undefined) resolve();
+            else reject(failed(data.message));
+        };
+        worker.onerror = () => {
+            clearTimeout(slow);
+            reject(new DiscError("Could not start the served disc reader."));
+        };
+    });
+    cache.start();
+    return {
+        disc,
+        ready,
+        stats: () => ({ ...cache.stats }),
+        close: () => worker.terminate(),
+        open: name => name === "" ? 0 : -1,
+        size: () => disc.length,
+        read(_id, offset, output) {
+            try {
+                return cache.read(offset, output);
+            } catch (error) {
+                throw failed(error.message);
+            }
+        },
+    };
+}
+
+function runError(error) {
+    if (source?.disc && error instanceof DiscError) {
+        source.close();
+        source = undefined;
+        postMessage({ type: "served-disc-error", message: String(error.message ?? error) });
+    } else {
+        reportError(error);
+    }
+}
+
+async function moduleStore() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open("alchemii-modules", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("modules");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function compile(key, file, retry) {
+    const started = performance.now();
+    let db;
+    let module;
+    try {
+        db = await moduleStore();
+        module = await new Promise((resolve, reject) => {
+            const req = db.transaction("modules").objectStore("modules").get(key);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+    } catch {
+        // Some browsers disallow caching compiled modules.
+    }
+    try {
+        const cached = module instanceof WebAssembly.Module;
+        let transferBytes = 0;
+        if (!cached) {
+            const url = new URL(`${file}?v=${key}`, self.location.href);
+            // A failed compile can leave a bad response in the HTTP cache.
+            const response = await fetch(url, { cache: retry ? "reload" : "default" });
+            if (!response.ok) throw new Error(`Wasm download returned HTTP ${response.status}`);
+            transferBytes = Number(response.headers.get("content-length")) || 0;
+            module = await WebAssembly.compileStreaming(response);
+            if (db) {
+                try {
+                    db.transaction("modules", "readwrite").objectStore("modules").put(module, key);
+                } catch {
+                    // Compile normally when WebAssembly.Module cannot be cloned.
+                }
+            }
+        }
+        return { module, compileMs: performance.now() - started, transferBytes, cached };
+    } finally {
+        db?.close();
+    }
+}
+
+function moduleFor(settings) {
+    const play = build.playModule && settings.play === true;
+    const key = play ? build.playModule : build.module;
+    if (!modules.has(key)) {
+        const promise = compile(key, play ? "alchemii-game-play.wasm" : "alchemii-game.wasm", failedModules.has(key));
+        modules.set(key, promise);
+        promise.catch(() => {
+            failedModules.add(key);
+            modules.delete(key);
+        });
+    }
+    return modules.get(key);
+}
+
+function storedSettings() {
+    const saved = storage.settings;
+    if (build.play) return { ...saved, play: true };
+    // A site can be republished without its Play binary. Do not apply a
+    // persisted Play selection to an exact or standalone fast-float module.
+    if (playPreset(saved)) return build.playModule ? { ...saved, play: true } : { ...saved, ...exactOptions };
+    return build.playModule ? { play: !("fast" in saved), ...saved } : saved;
+}
+
+function host(run) {
+    return {
+        graphics: graphics && {
+            submit(kind, bytes) {
+                if (kind === RESET && run.boot) {
+                    run.boot.reset = bytes.slice();
+                    return 0;
+                }
+                return graphics.submit(kind, bytes);
+            },
+            receive: bytes => graphics.receive(bytes),
+        },
+        wii: run.options.capture ? undefined : storage?.wii,
+        card: run.options.capture ? undefined : storage?.card,
+        input(index, output) {
+            const offset = index * INPUT_ENTRY_BYTES;
+            for (;;) {
+                const sequence = Atomics.load(control, INPUT_SEQUENCE);
+                if (sequence & 1) continue;
+                const present = Atomics.load(input, offset);
+                for (let i = 0; i < output.length; i++) output[i] = Atomics.load(input, offset + 1 + i);
+                if (sequence === Atomics.load(control, INPUT_SEQUENCE)) return present;
+            }
+        },
+        frame(width, height, flags, bytes, cycle) {
+            if (run.pendingPolicy) {
+                run.schedule.reset(run.pendingPolicy.frame_pacing);
+                run.pendingField = undefined;
+                run.pendingPolicy = undefined;
+            }
+            const rgb = bytes.slice();
+            const field = { type: "field", width, height, flags, rgb };
+            const previous = run.previousField;
+            run.previousField = flags & 2 ? field : undefined;
+            if (flags & 2) {
+                if (!previous || !(previous.flags & 2) || !((previous.flags ^ flags) & 1)
+                    || ((previous.flags ^ flags) & 4) || previous.width !== width || previous.height !== height) return;
+                field.previous = previous.rgb;
+            }
+            run.schedule.push(field, cycle, run.coreHz);
+        },
+        audio(rate, samples) {
+            writeAudio(audio, rate, samples);
+        },
+        rumble(mask) {
+            Atomics.store(control, RUMBLE, mask);
+        },
+        hidRead: output => hidIn?.read(output) ?? -1,
+        hidWrite(device, id, data) {
+            const payload = new Uint8Array(1 + data.length);
+            payload[0] = id;
+            payload.set(data, 1);
+            return hidOut?.write(HID_REPORT, device, payload) ? 0 : 1;
+        },
+        send(kind, bytes) {
+            if (kind === 9) {
+                const [view, items] = JSON.parse(decoder.decode(bytes));
+                if (run.calibration && !["closed", "saved"].includes(run.calibration.stage) && view.stage === "closed") {
+                    Atomics.store(control, PAUSED, 1);
+                }
+                run.calibration = view;
+                postMessage({ type: "calibration", view, items, observationInterval: 1 });
+                return;
+            }
+            if (kind === 11) {
+                const picture = bytes.slice();
+                postMessage({ type: "mark-picture", picture }, [picture.buffer]);
+                return 0;
+            }
+            if (kind === 10) {
+                try {
+                    storage.saveSettings({
+                        ...storage.settings, pointer_calibrations: JSON.parse(decoder.decode(bytes)),
+                    });
+                    settings = storedSettings();
+                    postMessage({ type: "calibration-settings", entries: settings.pointer_calibrations });
+                    return 0;
+                } catch {
+                    return 1;
+                }
+            }
+            if (kind === 8) {
+                postMessage({ type: "banner", banner: decoder.decode(bytes) });
+                return;
+            }
+            // The wasm ABI also uses kind 7 for a recording requested synchronously by the page.
+            if (kind === 7 && !run.recording) {
+                run.nextTitle = decoder.decode(bytes);
+                return;
+            }
+            if (kind === 16) {
+                postMessage({ type: "states-status", status: decoder.decode(bytes) });
+                return 0;
+            }
+            if (kind === 15) {
+                receivedState(run, bytes);
+                return 0;
+            }
+            if (kind === 5 || kind === 6) {
+                if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
+                else {
+                    run.canRetry = false;
+                    storeGuest(kind, bytes);
+                }
+            }
+            else {
+                const data = bytes.slice();
+                postMessage({ type: "capture", kind, data }, [data.buffer]);
+            }
+        },
+    };
+}
+
+function receivedState(run, bytes) {
+    const name = run.stateTarget;
+    run.stateTarget = undefined;
+    if (name === "resume") {
+        try { resumeWriter?.write(bytes); } catch (error) { console.warn("resume state", error); }
+        return;
+    }
+    if (!name) return;
+    const slot = name.slice(5);
+    storage.writeState(name, bytes.slice())
+        .then(() => reportStates(`Saved to slot ${slot}.`, Number(slot)))
+        .catch(error => reportStates(`Couldn't save slot ${slot}: ${error.message}`));
+}
+
+// `saved` asks the page, which has the canvas, for the small picture of that slot's state.
+async function reportStates(status, saved) {
+    const slots = await storage.stateTimes(STATE_SLOTS).catch(() => []);
+    const pictures = await Promise.all(slots.map((time, index) =>
+        time === null ? null : storage.readPicture(index + 1, time)));
+    postMessage({ type: "states", slots, pictures, status, saved });
+}
+
+async function keepPicture({ slot, time, bytes }) {
+    try {
+        await storage.writePicture(slot, time, bytes);
+        await reportStates();
+    } catch (error) {
+        console.warn("state picture", error);
+    }
+}
+
+// Keeps where the game was for the next tile launch (spec 06e section 5).
+function saveResume(run) {
+    if (!autoResume || !resumeWriter || !run) return;
+    try {
+        run.stateTarget = "resume";
+        run.machine.saveStateNow();
+    } catch (error) {
+        console.warn("resume state", error);
+    }
+}
+
+async function stateCommand({ op, slot }) {
+    const run = current;
+    if (!run) return reportStates("Start the game first.");
+    if (op === "save") {
+        // The module saves at the end of the field: run the paused guest on to it.
+        run.stateTarget = `slot-${slot}`;
+        run.machine.saveState();
+        for (let steps = 0; steps < 500 && run.stateTarget; steps++) run.machine.step();
+        return;
+    }
+    if (op === "load") {
+        const file = await storage.readState(`slot-${slot}`);
+        if (!file) return reportStates(`Slot ${slot} is empty.`);
+        try {
+            load(run, file.bytes, false);
+            return reportStates(`Loaded slot ${slot}.`);
+        } catch (error) {
+            return reportStates(`Couldn't load slot ${slot}: ${error.message}`);
+        }
+    }
+    if (op === "fresh") {
+        // No resume state for this session until the next quit, then a fresh boot.
+        try { resumeWriter?.write(new Uint8Array()); } catch { /* none kept */ }
+        await start().catch(runError);
+        return;
+    }
+    if (op === "quit") saveResume(run);
+}
+
+// The guest's clock is the state's afterwards. Pacing goes on from there, else the game stands
+// still for as long as it was played before, and the speed figure leaves the jump out.
+function load(run, bytes, resume) {
+    const before = run.machine.metric(0);
+    run.machine.loadState(bytes, resume);
+    const cycles = run.machine.metric(0);
+    run.loadedCycles += cycles - before;
+    run.anchor = performance.now() - 1000 * cycles / run.coreHz;
+}
+
+// The resume state of a tile launch, once: taken from storage, then loaded, or kept beside it
+// when the machine refuses it.
+async function resumeOnce(run) {
+    if (!resumeWanted) return;
+    resumeWanted = false;
+    const file = pendingResume;
+    pendingResume = undefined;
+    if (!file) return;
+    try {
+        load(run, file.bytes, true);
+        postMessage({ type: "states-status", status: "Resumed where you left off." });
+    } catch (error) {
+        console.warn("resume state", error);
+        const place = file.place || await storage.keepPlace(file.bytes).catch(error => {
+            console.warn("resume state", error);
+            return false;
+        });
+        const kept = place ? " Your place is kept." : "";
+        // Told once the game is there to see: starting can take longer than the line stays.
+        await start().then(() => postMessage({
+            type: "states-status", status: `Couldn't resume, so the game started fresh.${kept}`,
+        }), runError);
+    }
+}
+
+function storeGuest(kind, bytes) {
+    if (kind === 5) storage?.change(bytes);
+    else storage?.setCard(bytes);
+}
+
+function prepareGraphics(kind, display) {
+    if (!graphics) throw new Error("WebGPU is unavailable for this build and canvas.");
+    const length = graphics.submit(kind, encoder.encode(JSON.stringify(display)));
+    const reply = new Uint8Array(length);
+    graphics.receive(reply);
+    if (length !== 1 || reply[0] !== 0) throw new Error(decoder.decode(reply));
+}
+
+function retrySoftware() {
+    options.capability = undefined;
+    graphics = undefined;
+    postMessage({ type: "notice", message: "WebGPU launch failed. Retrying with software rendering." });
+    return start();
+}
+
+async function start(nextFiles, nextOptions, nextDisc, edit) {
+    try {
+        await launch(nextFiles, nextOptions, nextDisc, edit);
+    } catch (error) {
+        // A device can fail during instantiation, preparation or RESET.
+        if (!(error instanceof GraphicsFailure) || edit || current || !options?.capability) throw error;
+        await retrySoftware();
+    }
+}
+
+async function launch(nextFiles, nextOptions, nextDisc, edit) {
+    if (leaving) return;
+    clearTimeout(graphicsStopped);
+    graphicsStopped = undefined;
+    if (nextFiles || nextDisc) {
+        if (current) stop(current);
+        if (!nextDisc || source?.disc?.url !== nextDisc.url || source?.disc?.length !== nextDisc.length) {
+            source?.close?.();
+            source = nextDisc ? servedDisc(nextDisc) : filesFor(nextFiles);
+        }
+        options = nextOptions;
+    }
+    if (!source) return;
+    if (current) {
+        current.machine.save();
+        storage?.commit();
+    } else {
+        // After a failed boot, saving corrected settings must wait for Start.
+        // A stale run here would also trigger a restart on the settings edit.
+        lastRun = undefined;
+    }
+    const identity = displayIdentity(build);
+    const global = await readGlobalDisplay();
+    const display = edit?.effective ?? resolveDisplay(global, settings, identity, options.capability).effective;
+    const gpu = display.renderer === "gpu";
+    const run = {
+        options: { ...options, gpu }, canRetry: gpu && !edit && !current,
+        started: performance.now(), previousStats: 0, loadedCycles: 0, firstFrame: 0, paceWaitMs: 0,
+        boot: { writes: [] },
+    };
+    run.schedule = new FieldSchedule(field => {
+        run.pendingField = field;
+        present(run);
+    });
+    run.schedule.reset(display.frame_pacing);
+    const runSettings = options.capture && !options.captureSelected ? { ...settings, ...exactOptions } : settings;
+    const emulationSettings = { ...runSettings };
+    const pointer_calibrations = emulationSettings.pointer_calibrations;
+    const remote_extensions = remoteExtensions(emulationSettings);
+    for (const key of [...Object.keys(display), "pointer_calibrations", "display_overrides", "display_preferences_migrated", ...pageSettings]) {
+        delete emulationSettings[key];
+    }
+    const [{ module, ...timing }] = await Promise.all([moduleFor(runSettings), source.ready]);
+    postMessage({ type: "compiled", ...timing });
+    const { capability, console, unpaced, captureSelected, ...machineOptions } = run.options;
+    run.machine = await instantiate(module, source, {
+        render_scale: options.capture ? 1 : display.scale,
+        ...machineOptions, pointer_calibrations, remote_extensions, settings: machineSettings(build, emulationSettings), live: true, site,
+        card: !options.capture && console === "GameCube", display_aspect: display.display_widescreen !== "off",
+    }, host(run));
+    run.coreHz = run.machine.metric(4);
+    if (gpu) {
+        const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
+        prepareGraphics(PREPARE_START, { ...image, hz: run.coreHz });
+    }
+    if (edit) await saveDisplay(identity, edit.edits);
+    if (current) stop(current);
+    if (gpu) {
+        graphics.resetStats();
+        graphics.submit(RESET, run.boot.reset);
+    }
+    for (const [kind, bytes] of run.boot.writes) storeGuest(kind, bytes);
+    delete run.boot;
+    outstandingField = false;
+    Atomics.store(control, PAUSED, 0);
+    Atomics.store(control, RUMBLE, 0);
+    Atomics.store(control, AUDIO_START, Atomics.load(audio, 0));
+    Atomics.add(control, AUDIO_EPOCH, 1);
+    run.begin = run.anchor = performance.now();
+    run.startMemoryBytes = run.machine.memoryBytes();
+    current = lastRun = run;
+    const mode = ["exact", "play", "custom"][run.machine.metric(5)];
+    run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
+    run.spin = display.pacing === "spin";
+    Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
+    postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
+    if (!options.capture) await resumeOnce(run);
+    schedule();
+    // Let the active instance compile its hot code before filling in cold
+    // profile targets. Use guest progress so pauses and load speed do not
+    // advance the warm-up. This delay applies to every profiled Play build.
+    if (mode === "play" && !warmed.has(module)) {
+        function trigger() {
+            if (current !== run) return;
+            if (run.machine.metric(3) < 2150) {
+                setTimeout(trigger, 100);
+                return;
+            }
+            warmProfile(run, module);
+        }
+        setTimeout(trigger, 1000);
+    }
+}
+
+function warmProfile(run, module) {
+    if (!WebAssembly.Module.exports(module).some(e => e.name === "alchemii_warm_profile")) return;
+    let worker;
+    try {
+        worker = new Worker("./warm-worker.mjs", { type: "module" });
+        const finish = () => {
+            worker.terminate();
+            run.warmer = undefined;
+        };
+        worker.onmessage = () => {
+            warmed.add(module);
+            finish();
+        };
+        worker.onmessageerror = finish;
+        worker.onerror = event => {
+            event.preventDefault();
+            finish();
+        };
+        worker.postMessage(module);
+        run.warmer = worker;
+    } catch {
+        // Nested workers and cloning Wasm modules are optional.
+        worker?.terminate();
+    }
+}
+
+function stop(run) {
+    run.warmer?.terminate();
+    run.machine.save();
+    storage?.commit();
+    run.schedule.reset();
+    current = undefined;
+}
+
+async function saveDisplay(identity, edits) {
+    if (identity) storage.saveSettings(combineDisplayEdits(storage.settings, identity, edits));
+    else await writeGlobalDisplay(edits);
+    settings = storedSettings();
+    postMessage({ type: "display-settings", settings });
+}
+
+async function leave(title) {
+    if (!site || leaving) return;
+    leaving = true;
+    try {
+        if (title === homeTitle) saveResume(current);
+        if (current) stop(current);
+        storage?.commit();
+    } catch (error) {
+        leaving = false;
+        throw error;
+    }
+    source?.close?.();
+    if (storage) postMessage({ type: "save-size", bytes: storage.saveBytes(titleId) });
+    storage?.close?.();
+    let token;
+    try {
+        token = await writeHandover(scope, title);
+    } catch (error) {
+        postMessage({ type: "notice", message: `Could not store the title switch. ${error.message}` });
+    }
+    postMessage({ type: "navigate", token, title });
+}
+
+// A posted task gives the worker a chance to receive host commands without the
+// minimum delay browsers apply to nested timers.
+const tickChannel = new MessageChannel();
+let tickQueued = false;
+tickChannel.port1.onmessage = () => {
+    tickQueued = false;
+    if (current) tick(current);
+};
+
+function schedule() {
+    if (!tickQueued) {
+        tickQueued = true;
+        tickChannel.port2.postMessage(0);
+    }
+}
+
+// Real Remotes by player slot (their device numbers and pointers), for the page's menus.
+function publishRemotes(machine) {
+    for (let slot = 0; slot < 4; slot++) {
+        const base = REAL_REMOTES + slot * REAL_REMOTE_WORDS;
+        const connected = machine.realRemote(slot, 0) > 0;
+        const seen = connected && machine.realRemote(slot, 2) > 0;
+        Atomics.store(control, base, Number(connected) | (Number(seen) << 1));
+        Atomics.store(control, base + 1, connected ? machine.realRemote(slot, 1) : 0);
+        Atomics.store(control, base + 2, seen ? Math.round(machine.realRemote(slot, 3) * 1e6) : 0);
+        Atomics.store(control, base + 3, seen ? Math.round(machine.realRemote(slot, 4) * 1e6) : 0);
+    }
+}
+
+function tick(run) {
+    if (current !== run) return;
+    try {
+        const { machine } = run;
+        const paused = Atomics.load(control, PAUSED) !== 0;
+        if (paused) {
+            if (!run.paused) {
+                machine.save();
+                storage?.commit();
+                run.schedule.reset();
+                run.pendingField = undefined;
+                if (run.options.gpu) graphics.submit(PAUSE_DISPLAY, new Uint8Array());
+            }
+            run.paused = true;
+            // The HOME screen reads real Remotes while the guest waits.
+            machine.realPoll();
+            publishRemotes(machine);
+            setTimeout(() => tick(run), 16);
+            return;
+        }
+        if (run.paused) {
+            run.anchor = performance.now() - 1000 * machine.metric(0) / run.coreHz;
+            run.paused = false;
+        }
+        if (run.displayEdit) {
+            const display = run.displayEdit;
+            run.displayEdit = undefined;
+            run.spin = display.pacing === "spin";
+            Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
+            run.machine.displayAspect(display.display_widescreen !== "off");
+            if (run.options.gpu) graphics.submit(APPLY_DISPLAY, new Uint8Array());
+            else run.pendingPolicy = display;
+        }
+        const slice = performance.now();
+        let cycle, now;
+        do {
+            if (!machine.step()) {
+                run.warmer?.terminate();
+                current = undefined;
+                machine.finish();
+                storage?.commit();
+                stats(run, performance.now());
+                if (run.nextTitle && site) {
+                    leave(run.nextTitle).catch(reportError);
+                } else if (run.nextTitle) {
+                    postMessage({ type: "notice", message: "Title switching requires a multi-title site." });
+                    postMessage({ type: "finished" });
+                } else {
+                    postMessage({ type: "finished" });
+                }
+                return;
+            }
+            cycle = machine.metric(0);
+            now = performance.now();
+            if (!options.unpaced) {
+                const target = run.anchor + 1000 * cycle / run.coreHz;
+                if (target < now - 100) run.anchor = now - 1000 * cycle / run.coreHz - 100;
+                // Only shorten an existing sleep. Guest time, catch-up and
+                // audio watermarks continue to use the unadjusted target.
+                const release = target - Math.max(0, Atomics.load(control, ADVANCE_US)) / 1000;
+                if (release > now + 1) {
+                    const token = Atomics.load(control, WAKE);
+                    const fill = Atomics.load(control, AUDIO_FILL) / 1000;
+                    if (!Atomics.load(control, AUDIO_ACTIVE) || fill >= 45 || target > now + 10) {
+                        const until = now + Math.min(10, release - now);
+                        // Performance pacing: the waits are 1-2 ms each, and a thread
+                        // that sleeps that often runs its heavy fields on slow cores.
+                        if (run.spin) while (performance.now() < until && Atomics.load(control, WAKE) === token);
+                        else Atomics.wait(control, WAKE, token, until - now);
+                        run.paceWaitMs += performance.now() - now;
+                        break;
+                    }
+                }
+            }
+        } while (now - slice < 12 && Atomics.load(control, PAUSED) === 0);
+        publishRemotes(machine);
+        storage?.commit();
+        if (now - run.previousStats > 500) stats(run, now);
+        schedule();
+    } catch (error) {
+        run.warmer?.terminate();
+        current = undefined;
+        if (error instanceof GraphicsFailure && run.canRetry) {
+            run.schedule.reset();
+            retrySoftware().catch(runError);
+            return;
+        }
+        try { run.machine.finish(); storage?.commit(); } catch { /* show the original error */ }
+        // The ring only says that the graphics worker stopped. Its reason
+        // follows through the page (graphics-failed), unless the worker hangs.
+        if (error instanceof GraphicsFailure) graphicsStopped = setTimeout(runError, 1000, error);
+        else runError(error);
+    }
+}
+
+function stats(run, now) {
+    const { machine } = run;
+    const cycles = machine.metric(0);
+    const fields = machine.metric(3);
+    const translated = machine.metric(1);
+    const fallback = machine.metric(2);
+    const elapsed = (now - run.begin) / 1000;
+    postMessage({
+        type: "stats", cycles, fields, elapsed, translated, fallbackInstructions: fallback,
+        speed: elapsed > 0 ? (cycles - run.loadedCycles) / run.coreHz / elapsed : 0,
+        fieldMs: fields ? elapsed * 1000 / fields : 0,
+        fallback: fallback / Math.max(translated + fallback, 1),
+        audioMs: Atomics.load(control, AUDIO_FILL) / 1000,
+        paceWaitMs: run.paceWaitMs,
+        idleSkippedInstructions: machine.metric(6),
+        startMemoryBytes: run.startMemoryBytes, memoryBytes: machine.memoryBytes(),
+        ...source.stats?.(),
+        ...(run.options.gpu ? graphics.stats() : {}),
+    });
+    run.previousStats = now;
+}
+
+async function handle(data) {
+    if (leaving) return;
+    switch (data.type) {
+        case "setup": {
+            control = new Int32Array(data.control);
+            input = new Uint8Array(data.input);
+            audio = new Int32Array(data.audio);
+            hidIn = hidRing(data.hidIn);
+            hidOut = hidRing(data.hidOut);
+            build = data.build;
+            try {
+                site = !!data.build.site;
+                titleId = data.build.title;
+                if (site) scope = await siteScope(new URL("../../", self.location.href));
+                const storageScope = site && data.build.console === "Wii" ? scope : data.build.scope;
+                storage = await openStorage(storageScope, build.scope, build);
+            } catch (error) {
+                postMessage({ type: "notice", message: `OPFS unavailable. Saves last until the page closes. ${error.message}` });
+                storage = temporaryStorage();
+            }
+            settings = storedSettings();
+            autoResume = !!data.autoResume;
+            resumeWanted = !!data.resume;
+            // Read the resume state before the writer holds its file, then empty the file so a
+            // state that fails or crashes the game is gone by the next launch.
+            if (resumeWanted) pendingResume = await storage.readState("resume");
+            if (data.earlier) {
+                // The newest kept place instead. It stays, and the resume state becomes one too.
+                const bytes = await storage.readPlace().catch(error => console.warn("kept place", error));
+                if (bytes) {
+                    if (pendingResume) {
+                        await storage.keepPlace(pendingResume.bytes)
+                            .catch(error => console.warn("resume state: not kept", error));
+                    }
+                    pendingResume = { bytes, place: true };
+                }
+            }
+            if (autoResume || pendingResume) {
+                resumeWriter = await storage.stateWriter("resume").catch(() => undefined);
+                try { resumeWriter?.write(new Uint8Array()); } catch { /* none kept */ }
+            }
+            reportStates();
+            // Report a compile failure from the start attempt. A failed warmup can be retried.
+            moduleFor(settings);
+            postMessage({ type: "settings", settings, persistent: !!storage.export });
+            break;
+        }
+        case "graphics-presented":
+            // A presentation or a persistent guest write makes an automatic
+            // restart unsafe. Leave recovery to the player after that point.
+            if (current) current.canRetry = false;
+            break;
+        case "graphics-failed":
+            graphics = undefined;
+            if (options) options.capability = undefined;
+            if (current?.options.gpu || graphicsStopped !== undefined) {
+                const run = current;
+                current = undefined;
+                clearTimeout(graphicsStopped);
+                graphicsStopped = undefined;
+                run?.warmer?.terminate();
+                run?.schedule.reset();
+                if (run?.canRetry) await retrySoftware().catch(runError);
+                else runError(new Error(`WebGPU stopped. ${data.message} Press Start to retry with software rendering.`));
+            }
+            break;
+        case "graphics":
+            graphics = graphicsRing(data.buffer).producer(data.port, data.notifyByPort);
+            break;
+        case "home":
+            await leave(homeTitle);
+            break;
+        case "state":
+            await stateCommand(data);
+            break;
+        case "state-picture":
+            await keepPicture(data);
+            break;
+        case "start":
+            await start(data.files, data.options, data.disc).catch(runError);
+            break;
+        case "reset":
+            await start().catch(runError);
+            break;
+        case "settings":
+            if (current) stop(current);
+            storage?.setSettings(data.settings);
+            storage?.commit();
+            settings = storedSettings();
+            postMessage({ type: "settings", settings, persistent: !!storage.export });
+            // A failed start leaves the source available for an explicit retry.
+            if (lastRun) await start().catch(runError);
+            break;
+        case "page-settings":
+            // Page-only settings (extension, swing strength) are saved without a restart.
+            storage?.saveSettings({ ...storage.settings, ...data.changes });
+            settings = storedSettings();
+            postMessage({ type: "display-settings", settings });
+            break;
+        case "display-edit": {
+            try {
+                const identity = data.allGames ? undefined : displayIdentity(build);
+                if (current && data.restart) {
+                    await start(undefined, undefined, undefined, data);
+                } else {
+                    const filterOnly = Object.keys(data.edits).every(key => ["display_fit", "display_filter", "sharpness", "renderer"].includes(key));
+                    if (current?.options.gpu && !filterOnly) prepareGraphics(PREPARE_DISPLAY, data.effective);
+                    await saveDisplay(identity, data.edits);
+                    if (current) {
+                        if (!filterOnly) current.displayEdit = data.effective;
+                        postMessage({ type: "picture-filter", display: data.effective });
+                    }
+                }
+                postMessage({ type: "display-edit-result" });
+            } catch (error) {
+                postMessage({ type: "display-edit-result", error: error.message });
+            }
+            break;
+        }
+        case "calibrate":
+            if (current) {
+                try {
+                    current.machine.calibrate(data.action, ...data.point);
+                } catch (error) {
+                    postMessage({ type: "calibration-error", message: error.message });
+                }
+            }
+            break;
+        case "pointer-frame":
+            try {
+                if (["probing", "marking"].includes(current?.calibration?.stage)) current.machine.observe(data.observation);
+            } finally {
+                postMessage({ type: "pointer-frame-consumed", token: data.token });
+            }
+            break;
+        case "field-presented":
+            outstandingField = false;
+            if (lastRun) present(lastRun);
+            break;
+        case "report":
+            lastRun?.machine.report();
+            break;
+        case "record":
+            if (lastRun) {
+                lastRun.recording = true;
+                try {
+                    lastRun.machine.record();
+                } finally {
+                    lastRun.recording = false;
+                }
+            }
+            break;
+        case "export":
+            current?.machine.save();
+            storage?.commit();
+            if (storage?.export) {
+                const archive = storage.export();
+                postMessage({ type: "archive", data: archive }, [archive.buffer]);
+            }
+            break;
+        case "import":
+            if (current) stop(current);
+            if (!storage?.import) throw new Error("OPFS unavailable");
+            storage.import(data.data);
+            storage.commit();
+            settings = storedSettings();
+            postMessage({ type: "settings", settings, persistent: true });
+            await start().catch(runError);
+            break;
+    }
+}
+
+let busy = false;
+self.onmessage = async ({ data }) => {
+    queued.push(data);
+    if (busy) return;
+    busy = true;
+    while (queued.length) {
+        try {
+            await handle(queued.shift());
+        } catch (error) {
+            reportError(error);
+        }
+    }
+    busy = false;
+};

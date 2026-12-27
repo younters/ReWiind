@@ -1,0 +1,623 @@
+/// Data accesses: main memory, the locked cache, the device registers and the graphics port.
+namespace machine
+
+/// Where an access goes.
+@derive(Copy)
+pub enum Place {
+    /// The physical address of main memory.
+    Ram(u32)
+    /// The offset in the locked cache.
+    Locked(u64)
+    /// The physical address of a register.
+    Register(u32)
+    /// The physical address of each byte, when they are not in order.
+    Scattered([u32; 8])
+}
+
+/// How a store by compiled code went.
+@derive(Copy, Eq, Show)
+pub enum Stored {
+    Done
+    /// Nothing happened: an exact interpreter must run the instruction.
+    Refused
+    /// Done, and the code must return after this instruction.
+    Leave
+}
+
+pub fn Stored.code(stored: Stored) -> u32 {
+    match stored { .Done => 0, .Refused => 1, .Leave => 2 }
+}
+
+// Translation for data.
+
+/// The physical address of an access that the data tables take, inside one page.
+@inline
+fn Machine.mapped<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, address: u32, size: u64, store: bool) -> Option<u32> {
+    if cpu.msr & ppc.MSR_DR == 0 {
+        return if machine.devices.cx.memory.holds(address, size) { .Some(address) } else { .None }
+    }
+    let page = (address >> 17).to_u64()
+    let base = if store { machine.data.tables.write[page] } else { machine.data.tables.read[page] }
+    let within = address & 0x1_ffff
+    if base == NO_PAGE || within.to_u64() + size > 0x2_0000 { .None } else { .Some(base | within) }
+}
+
+/// The offset in the locked cache of an access that it takes.
+@inline
+pub fn locked_offset(cpu: ppc.Cpu, address: u32, size: u64) -> Option<u64> {
+    let offset = address.wrapping_sub(LOCKED_BASE).to_u64()
+    if cpu.spr[920] & ppc.HID2_LCE != 0 && offset + size <= LOCKED_BYTES { .Some(offset) } else { .None }
+}
+
+/// Translates through the registers or the page table. With `settled`, see `Tlb.translate`.
+pub fn Machine.translate<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, effective: u32, purpose: Purpose, settled: bool
+) -> Mapped {
+    let mapped = bat_translate(cpu, machine.config.profile, effective, purpose)
+    if mapped is .Uncovered { return machine.tlb.translate(cpu, machine.devices.cx.memory, effective, purpose, settled) }
+    mapped
+}
+
+/// Prepares a committing access: one through the page table enters the TLB and sets R and C.
+@inline
+pub fn Machine.touch<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, purpose: Purpose) {
+    if page_table_active(cpu) { machine.touch_page(cpu, effective, purpose) }
+}
+
+@inline(never)
+fn Machine.touch_page<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, purpose: Purpose) {
+    // With translation off the address maps to itself.
+    if !(bat_translate(cpu, machine.config.profile, effective, purpose) is .Uncovered) { return }
+    if machine.tlb.touch(cpu, machine.devices.cx.memory, effective, purpose) is .Some(update) {
+        if !machine.devices.cx.memory.holds(update.address, 4) { return }
+        machine.devices.cx.memory.store(update.address, 4, update.value.to_u64())
+        machine.written(cpu, update.address, 4)
+    }
+}
+
+@inline
+fn Machine.touch_span<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, access: ppc.Access, purpose: Purpose) {
+    if !page_table_active(cpu) { return }
+    machine.touch_page(cpu, access.address, purpose)
+    let last = access.address.wrapping_add(access.width.to_u32() - 1)
+    if (access.address ^ last) >= 0x1000 { machine.touch_page(cpu, last, purpose) }
+}
+
+/// The error of an access to a physical address where nothing is.
+pub fn unmapped(cpu: ppc.Cpu, physical: u32, effective: u32) -> ppc.Error {
+    if cpu.msr & ppc.MSR_ME != 0 { return .Fault(.MachineCheck(0)) }
+    .Fatal("unmapped physical address ${hex(physical)} (effective ${hex(effective)}) with MSR[ME] clear")
+}
+
+/// As Rust's `{:#010x}`.
+pub fn hex(value: u32) -> str {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let out: Vec<u8> = std.slice.to_vec(b"0x")
+    for i in 0..8u32 { out.push(digits[((value >> (28 - 4 * i)) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn denied(address: u32, cause: u32, store: bool) -> ppc.Error {
+    .Fault(storage_fault(address, cause, if store { .Store } else { .Load }))
+}
+
+/// Whether registers are at both ends of a range, in one window.
+priv fn in_registers(profile: hw_dsp.Profile, first: u32, last: u32) -> bool {
+    // The embedded framebuffer, and the registers of the GameCube and the Wii.
+    both_within(first, last, 0x0800_0000, 0x087f_ffff) || both_within(first, last, 0x0c00_0000, 0x0c00_ffff)
+        || (profile == .Wii && (both_within(first, last, 0x0d00_0000, 0x0d00_ffff)
+            || both_within(first, last, 0x0d80_0000, 0x0d80_ffff)))
+}
+
+@inline
+priv fn both_within(first: u32, last: u32, start: u32, end: u32) -> bool {
+    first >= start && first <= end && last >= start && last <= end
+}
+
+/// Finds where an access goes, with every check that the processor makes.
+pub fn Machine.place<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, access: ppc.Access, store: bool) -> Place fails { ppc.Error } {
+    let ppc.Access { address, width } = access
+    let size = width.to_u64()
+    if !(size == 1 || size == 2 || size == 4 || size == 8) {
+        fail .Fatal("invalid memory width $size at ${hex(address)}")
+    }
+    if machine.data.valid {
+        if machine.mapped(cpu, address, size, store) is .Some(physical) { return .Ram(physical) }
+    }
+    if locked_offset(cpu, address, size) is .Some(offset) { return .Locked(offset) }
+    let purpose: Purpose = if store { .Store } else { .Load }
+    let physical = machine.physical(cpu, address, address, purpose)?
+    let last = address.wrapping_add(width.to_u32() - 1)
+    if (address ^ last) >= 0x2_0000 || last < address || ((address ^ last) >= 0x1000 && page_table_active(cpu)) {
+        let end = machine.physical(cpu, last, address, purpose)?
+        if physical.to_u64() + size - 1 != end.to_u64() { return machine.scattered(cpu, access, purpose)? }
+    }
+    if machine.devices.cx.memory.holds(physical, size) { return .Ram(physical) }
+    let end = physical.saturating_add(width.to_u32() - 1)
+    let profile = machine.config.profile
+    if in_registers(profile, physical, end) { return .Register(physical) }
+    if in_registers(profile, physical, physical) || in_registers(profile, end, end) { fail .Fault(.Alignment(address)) }
+    fail unmapped(cpu, physical, address)
+}
+
+/// Translates `effective`. A fault names `reported`, the start of the access.
+fn Machine.physical<S: render.Sink>(
+    machine: Machine<S>, cpu: ppc.Cpu, effective: u32, reported: u32, purpose: Purpose
+) -> u32 fails { ppc.Error } {
+    match machine.translate(cpu, effective, purpose, false) {
+        .To { physical, .. } => physical
+        .Denied(cause) => fail .Fault(storage_fault(reported, cause, purpose))
+        .Uncovered => fail .Fault(storage_fault(reported, NO_TRANSLATION, purpose))
+    }
+}
+
+/// An access across two pages that do not follow each other in memory.
+fn Machine.scattered<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, access: ppc.Access, purpose: Purpose) -> Place fails { ppc.Error } {
+    let addresses: [u32; 8] = [0; 8]
+    for i in 0..access.width.to_u32() {
+        let effective = access.address.wrapping_add(i)
+        let physical = machine.physical(cpu, effective, effective, purpose)?
+        if in_registers(machine.config.profile, physical, physical) { fail .Fault(.Alignment(access.address)) }
+        addresses[i.to_u64()] = physical
+    }
+    for i in 0..access.width.to_u64() {
+        if !machine.devices.cx.memory.holds(addresses[i], 1) { fail unmapped(cpu, addresses[i], access.address) }
+    }
+    .Scattered(addresses)
+}
+
+// What goes with reading and writing main memory.
+
+/// Finishes the frame copies that belong in a range before it is read.
+@inline
+pub fn Machine.finish_copies<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, bytes: u64) {
+    if machine.devices.copy_near(physical, bytes) {
+        // The tries of one instruction have its cycle, by which the renderer tells them from another read.
+        let time = std.mem.replace(mut machine.devices.cx.time, machine.flow.time)
+        machine.devices.finish_copies(.Some((physical, bytes)))
+        machine.devices.cx.time = time
+        machine.update_mask(cpu)
+    }
+}
+
+/// The same with the renderer's answers.
+@inline
+fn Machine.await_copies<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, bytes: u64) needs { gx.Answers } {
+    if machine.devices.copy_near(physical, bytes) {
+        machine.devices.await_copies(.Some((physical, bytes)))
+        machine.update_mask(cpu)
+    }
+}
+
+/// Before an instruction reads main memory. It ends when the renderer has to answer first, and
+/// `Machine.answer` sees to that.
+@inline
+fn Machine.finish_for_load<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, bytes: u64) fails { ppc.Error } {
+    machine.finish_copies(cpu, physical, bytes)
+    if machine.devices.awaits_answer() {
+        machine.exchange.asked = true
+        fail .Fault(.MachineCheck(0))
+    }
+}
+
+/// Follows a write of main memory by the processor.
+@inline
+pub fn Machine.written<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, bytes: u64) {
+    machine.devices.cx.memory.mark(physical, bytes)
+    let pending = machine.devices.copies_pending()
+    machine.devices.note_write(physical, bytes)
+    if pending { machine.update_mask(cpu) }
+    machine.release_line(cpu, physical, bytes)
+}
+
+/// The same for one store of at most 32 bytes that keeps the reservation as it is.
+@inline
+pub fn Machine.stored<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, size: u64) {
+    machine.devices.cx.memory.mark(physical, size)
+    if machine.is_watched(physical, size) { machine.store_hit(cpu, Range { address: physical, bytes: size }) }
+}
+
+@inline
+fn Machine.is_watched<S: render.Sink>(machine: Machine<S>, physical: u32, size: u64) -> bool {
+    if physical >= MEM2_BASE { watched(machine.devices.cx.memory.marks.mem2, (physical - MEM2_BASE).to_u64(), size) } else {
+        watched(machine.devices.cx.memory.marks.mem1, physical.to_u64(), size)
+    }
+}
+
+@inline(never)
+fn Machine.store_hit<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, range: Range) {
+    let pending = machine.devices.copies_pending()
+    machine.devices.note_store(range.address, range.bytes)
+    if pending && !machine.devices.copies_pending() { machine.update_mask(cpu) }
+}
+
+/// Drops the reservation if a write reaches its line.
+@inline
+pub fn Machine.release_line<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, start: u32, bytes: u64) {
+    if machine.devices.cx.memory.reservation.is_none() { return }
+    drop_reservation(mut machine.devices.cx.memory.reservation, start, bytes)
+    if machine.devices.cx.memory.reservation.is_none() { machine.update_mask(cpu) }
+}
+
+/// Writes main memory like a DMA of the processor's. Returns false outside it.
+pub fn Machine.write_physical<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, data: [u8]) -> bool {
+    if !machine.devices.cx.memory.holds(physical, data.len()) { return false }
+    if physical >= MEM2_BASE {
+        let start = (physical - MEM2_BASE).to_u64()
+        let target = machine.devices.cx.memory.mem2.slice_mut(start, start + data.len())
+        std.slice.copy_bytes(mut target, data)
+    } else {
+        let start = physical.to_u64()
+        let target = machine.devices.cx.memory.mem1.slice_mut(start, start + data.len())
+        std.slice.copy_bytes(mut target, data)
+    }
+    machine.last_icbi = .None
+    machine.written(cpu, physical, data.len())
+    true
+}
+
+// Registers and the port.
+
+fn Machine.note_unclaimed<S: render.Sink>(mut machine: Machine<S>, address: u32, pc: u32) {
+    machine.report.note_unclaimed(address, pc)
+    if machine.unclaimed.contains(address) { return }
+    machine.unclaimed.insert(address, true)
+    machine.diagnostics.push("unclaimed hardware register at ${hex(address)}")
+}
+
+@inline
+priv fn low_bits(value: u32, width: u8) -> u32 {
+    match width { 1 => value & 0xff, 2 => value & 0xffff, _ => value }
+}
+
+fn Machine.read_register<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, width: u8) -> u32 needs { hw.Host } {
+    machine.before_devices(machine.flow.time)
+    let read = machine.devices.read(address, width)
+    machine.after_devices(cpu)
+    if read.changed || machine.schedule_dirty {
+        machine.start_worker(cpu)
+        machine.refresh_schedule(mut cpu)
+    }
+    if read.value is .Some(found) {
+        let value = low_bits(found, width)
+        machine.report.note_read(address, machine.flow.time, cpu.pc, value)
+        return value
+    }
+    machine.note_unclaimed(address, cpu.pc)
+    0
+}
+
+fn Machine.write_register<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, pc: u32, address: u32, width: u8, value: u32) needs { hw.Host } {
+    machine.before_devices(machine.flow.time)
+    let claimed = machine.devices.write(address, width, low_bits(value, width))
+    machine.finish_devices(mut cpu)
+    if !claimed { machine.note_unclaimed(address, pc) }
+}
+
+@inline
+pub fn is_port(physical: u32) -> bool { physical & ~31 == PORT }
+
+/// Stores to the port from the interpreter.
+fn Machine.store_port<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, pc: u32, value: u64, size: u64) needs { hw.Host } {
+    machine.before_devices(machine.flow.time)
+    machine.note_port_source(cpu, pc, .Interpreter, size)
+    machine.append_and_hand_over(value, size)
+    machine.finish_devices(mut cpu)
+}
+
+/// Stores a block of the locked cache's DMA to the port. It goes behind what waits there.
+pub fn Machine.transfer_to_port<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, block: [u8; 32]) needs { hw.Host } {
+    machine.before_devices(machine.flow.time)
+    machine.note_port_source(cpu, cpu.pc, .Transfer, 32)
+    for i in 0..4u64 { machine.append_and_hand_over(std.bytes.load_u64_be(block, i * 8), 8) }
+    machine.finish_devices(mut cpu)
+}
+
+fn Machine.note_port_source<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, pc: u32, source: PortSource, bytes: u64) {
+    if !machine.port_coverage { return }
+    let gather = machine.port[0].gather.together()
+    if source is .Transfer { machine.devices.attribute_transfer(bytes, gather) } else {
+        machine.devices.attribute_store(store_site(cpu, pc), bytes, gather, false)
+    }
+}
+
+/// Where the interpreter's store is, for the report of the port's writers.
+priv fn store_site(cpu: ppc.Cpu, pc: u32) -> hw_graphics.StoreSite {
+    let arguments: [u32; 8] = [0; 8]
+    for i in 0..8u64 { arguments[i] = cpu.gpr[3 + i] }
+    hw_graphics.StoreSite { pc, lr: cpu.lr, bases: [cpu.gpr[2], cpu.gpr[13]], arguments }
+}
+
+fn Machine.append_and_hand_over<S: render.Sink>(mut machine: Machine<S>, value: u64, size: u64) needs { hw.Host } {
+    let .Some(block) = machine.append(value, size) else { return }
+    let _ = machine.devices.take_block(block)
+}
+
+/// Puts bytes into the gather buffer. Returns the block that they complete.
+@inline(always)
+pub fn Machine.append<S: render.Sink>(mut machine: Machine<S>, value: u64, size: u64) -> Option<[u8; 32]> {
+    machine.port[0].append(value, size)
+}
+
+/// The same for the port alone. Bytes behind the gathered ones stay as they are.
+@inline(always)
+fn Port.append(mut port: Port, value: u64, size: u64) -> Option<[u8; 32]> {
+    let length = port.gather.length.to_u64()
+    let end = length + size
+    port.bytes += size
+    if end > 32 { return port.append_across(value, length, size) }
+    match size {
+        8 => std.bytes.store_u64_be_slice(mut port.gather.bytes, length, value)
+        4 => std.bytes.store_u32_be_slice(mut port.gather.bytes, length, value.to_u32())
+        2 => std.bytes.store_u16_be_slice(mut port.gather.bytes, length, value.to_u16())
+        _ => for i in 0..size { port.gather.bytes[length + i] = (value >> (8 * (size - 1 - i))).to_u8() }
+    }
+    port.gather.length = (end % 32).to_u8()
+    if end == 32 { .Some(port.gather.bytes) } else { .None }
+}
+
+/// Bytes that end behind a block, from 1 to 7 on each side of its end.
+@inline
+fn Port.append_across(mut port: Port, value: u64, length: u64, size: u64) -> Option<[u8; 32]> {
+    let rest = length + size - 32
+    let kept = ~0u64 << (8 * (size - rest))
+    let last = std.bytes.load_u64_be(port.gather.bytes, 24) & kept | (value >> (8 * rest)) & ~kept
+    std.bytes.store_u64_be_slice(mut port.gather.bytes, 24, last)
+    let block = port.gather.bytes
+    let room = 64 - 8 * rest
+    let first = (value << room) | std.bytes.load_u64_be(block, 0) & ((1u64 << room) - 1)
+    std.bytes.store_u64_be_slice(mut port.gather.bytes, 0, first)
+    port.gather.length = rest.to_u8()
+    .Some(block)
+}
+
+/// A store through a cache-inhibited page to the address in WPAR goes into the gather pipe.
+fn Machine.gathered<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, physical: u32, value: u64, size: u64) -> bool {
+    if cpu.spr[920] & HID2_WPE == 0 || physical != cpu.spr[921] { return false }
+    let inhibited = match machine.translate(cpu, effective, .Store, false) {
+        .To { attributes, .. } => attributes & 0x20 != 0
+        _ => false
+    }
+    if inhibited { machine.exchange.work.push(.Gather { address: physical, value, size }) }
+    inhibited
+}
+
+fn Machine.gather<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, pc: u32, physical: u32, value: u64, size: u64) needs { hw.Host } {
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..size { bytes[i] = (value >> (8 * (size - 1 - i))).to_u8() }
+    machine.before_devices(machine.flow.time)
+    if machine.port_coverage { machine.devices.attribute_store(store_site(cpu, pc), size, [0; 33], true) }
+    machine.devices.append_memory(physical, bytes[0..size])
+    machine.finish_devices(mut cpu)
+    machine.release_line(cpu, physical, size)
+}
+
+// The interpreter's way to the hardware.
+
+/// What an instruction of the interpreter still has to do with the hardware.
+@derive(Copy)
+pub enum Errand {
+    Write { address: u32, width: u8, value: u32 }
+    Port { value: u64, size: u64 }
+    /// A block of the locked cache for the port.
+    Transfer([u8; 32])
+    Gather { address: u32, value: u64, size: u64 }
+}
+
+/// The interpreter works through `ppc.State`, whose functions cannot need a service, so none of them
+/// may call the hardware. Its stores wait in `work` until the instruction is over. A load of a register
+/// ends it instead: `evaluate` reads the register and runs the instruction again with the answer.
+pub struct Exchange {
+    pub work: Vec<Errand> = []
+    answers: Vec<u32> = []
+    /// How many of them the instruction has used.
+    taken: u64 = 0
+    missing: Option<(u32, u8)> = .None
+    /// The instruction ended because the renderer has to answer first.
+    asked: bool = false
+}
+
+@inline
+fn Exchange.read(mut exchange: Exchange, address: u32, width: u8) -> u32 fails { ppc.Error } {
+    if exchange.taken < exchange.answers.len() {
+        exchange.taken += 1
+        return exchange.answers[exchange.taken - 1]
+    }
+    exchange.missing = .Some((address, width))
+    fail .Fault(.MachineCheck(0))
+}
+
+/// Reads the register that the instruction ended for, or lets the renderer answer. Returns whether the
+/// instruction must run again.
+@inline
+pub fn Machine.answer<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) -> bool needs { hw.Host } {
+    if machine.exchange.asked {
+        gx.Answers.wait()
+        machine.exchange.asked = false
+        machine.exchange.taken = 0
+        return true
+    }
+    let .Some((address, width)) = machine.exchange.missing else {
+        if machine.exchange.taken != 0 {
+            machine.exchange.answers.clear()
+            machine.exchange.taken = 0
+        }
+        return false
+    }
+    machine.exchange.missing = .None
+    machine.exchange.taken = 0
+    let value = machine.read_register(mut cpu, address, width)
+    machine.exchange.answers.push(value)
+    true
+}
+
+/// Does what waits for the hardware, in order. The instruction at `pc` asked for it; `cpu.pc` may be past it.
+@inline
+pub fn Machine.do_work<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, pc: u32) needs { hw.Host } {
+    if machine.exchange.work.is_empty() { return }
+    for i in 0..machine.exchange.work.len() {
+        match machine.exchange.work[i] {
+            .Write { address, width, value } => {
+                machine.write_register(mut cpu, pc, address, width, value)
+                machine.release_line(cpu, address, width.to_u64())
+            }
+            .Port { value, size } => {
+                machine.store_port(mut cpu, pc, value, size)
+                machine.release_line(cpu, PORT, 32)
+            }
+            .Transfer(block) => machine.transfer_to_port(mut cpu, block)
+            .Gather { address, value, size } => machine.gather(mut cpu, pc, address, value, size)
+        }
+    }
+    machine.exchange.work.clear()
+}
+
+/// The interpreter's memory and supervisor registers.
+impl<S: render.Sink> ppc.State for Machine<S> {
+    fn load(mut s: Machine<S>, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } {
+        let size = access.width.to_u64()
+        if s.data.valid && s.mapped(cpu, access.address, size, false) is .Some(physical) {
+            s.finish_for_load(cpu, physical, size)?
+            return s.devices.cx.memory.load(physical, size)
+        }
+        if s.data.valid && s.paged_memory(cpu, access.address, size, false) is .Some(physical) {
+            s.finish_for_load(cpu, physical, size)?
+            return s.devices.cx.memory.load(physical, size)
+        }
+        s.touch_span(cpu, access, .Load)
+        match s.place(cpu, access, false)? {
+            .Ram(physical) => {
+                s.finish_for_load(cpu, physical, size)?
+                s.devices.cx.memory.load(physical, size)
+            }
+            .Locked(offset) => hw_dsp.load_be(s.locked, offset, size)
+            .Scattered(addresses) => {
+                let value: u64 = 0
+                for i in 0..size {
+                    s.finish_for_load(cpu, addresses[i], 1)?
+                    value = (value << 8) | s.devices.cx.memory.load(addresses[i], 1)
+                }
+                value
+            }
+            .Register(address) => {
+                if size < 8 || is_port(address) { return s.exchange.read(address, access.width)?.to_u64() }
+                let high = s.exchange.read(address, 4)?
+                (high.to_u64() << 32) | s.exchange.read(address + 4, 4)?.to_u64()
+            }
+        }
+    }
+
+    fn store(mut s: Machine<S>, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {
+        let ppc.Access { address, width } = store.access
+        let size = width.to_u64()
+        if s.data.valid && s.mapped(cpu, address, size, true) is .Some(physical) {
+            s.devices.cx.memory.store(physical, size, store.value)
+            s.written(cpu, physical, size)
+            return
+        }
+        if s.data.valid && s.paged_memory(cpu, address, size, true) is .Some(physical) {
+            if s.gathered(cpu, address, physical, store.value, size) { return }
+            s.devices.cx.memory.store(physical, size, store.value)
+            s.written(cpu, physical, size)
+            return
+        }
+        s.touch_span(cpu, store.access, .Store)
+        match s.place(cpu, store.access, true)? {
+            .Ram(physical) => {
+                if s.gathered(cpu, address, physical, store.value, size) { return }
+                s.devices.cx.memory.store(physical, size, store.value)
+                s.written(cpu, physical, size)
+            }
+            .Locked(offset) => {
+                let all = s.locked.slice_mut(0, LOCKED_BYTES)
+                hw_dsp.store_be(mut all, offset, size, store.value)
+                s.release_line(cpu, address, size)
+            }
+            .Scattered(addresses) => {
+                for i in 0..size {
+                    s.devices.cx.memory.store(addresses[i], 1, (store.value >> (8 * (size - 1 - i))) & 0xff)
+                    s.written(cpu, addresses[i], 1)
+                }
+            }
+            .Register(physical) => {
+                if is_port(physical) { s.exchange.work.push(.Port { value: store.value, size }) }
+                else if size < 8 { s.exchange.work.push(.Write { address: physical, width, value: store.value.to_u32() }) }
+                else {
+                    s.exchange.work.push(.Write { address: physical, width: 4, value: (store.value >> 32).to_u32() })
+                    s.exchange.work.push(.Write { address: physical + 4, width: 4, value: store.value.to_u32() })
+                }
+            }
+        }
+    }
+
+    fn check(mut s: Machine<S>, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {
+        s.touch_span(cpu, access, if write { .Store } else { .Load })
+        let _ = s.place(cpu, access, write)?
+    }
+
+    fn check_cache_store_translation(s: Machine<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        // dcbi needs the right to write, but no memory behind the address.
+        if locked_offset(cpu, address, 1).is_none() { let _ = s.physical(cpu, address, address, .Store)? }
+    }
+
+    fn check_cache_zero(s: Machine<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        let place = s.place(cpu, ppc.Access { address, width: 1 }, true)?
+        if place is .Locked(_) { return }
+        match s.translate(cpu, address, .Store, false) {
+            .To { attributes, .. } => if attributes & 0x60 != 0 || place is .Register(_) { fail .Fault(.Alignment(address)) }
+            .Denied(cause) => fail denied(address, cause, true)
+            .Uncovered => fail denied(address, NO_TRANSLATION, true)
+        }
+    }
+
+    fn reserve_line(mut s: Machine<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        s.touch(cpu, address, .Load)
+        let physical = whole(s.place(cpu, ppc.Access { address, width: 4 }, false)?, address)?
+        s.devices.cx.memory.reservation = .Some(physical & ~31)
+        s.cancel(GATHER | LOCKED)
+        s.flow.mask &= ~(WRITE1 | WRITE2 | UNTRANSLATED)
+    }
+
+    fn conditional_store(mut s: Machine<S>, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } {
+        let address = store.access.address
+        s.touch(cpu, address, .Store)
+        let physical = whole(s.place(cpu, store.access, true)?, address)?
+        let held = s.devices.cx.memory.reservation == .Some(physical & ~31)
+        s.devices.cx.memory.reservation = .None
+        s.update_mask(cpu)
+        if held { ppc.State.store(mut s, mut cpu, store)? }
+        held
+    }
+
+    fn read_spr(mut s: Machine<S>, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        if register == 22 || register == 268 || register == 269 { s.sync_clock(mut cpu) }
+        s.read_special(cpu, register)?
+    }
+
+    fn write_spr(mut s: Machine<S>, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        if register == 22 || register == 284 || register == 285 { s.sync_clock(mut cpu) }
+        s.write_special(mut cpu, register, value)?
+    }
+
+    fn invalidate(mut s: Machine<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        s.place(cpu, ppc.Access { address, width: 1 }, false)?
+        let physical = s.physical(cpu, address, address, .Load)?
+        s.after_icbi(cpu, physical & ~31)
+    }
+
+    fn translation_changed(mut s: Machine<S>, mut cpu: ppc.Cpu) { s.flush_translations() }
+}
+
+/// The address whose line `lwarx` and `stwcx.` compare.
+priv fn whole(place: Place, address: u32) -> u32 fails { ppc.Error } {
+    match place {
+        .Ram(physical) => physical
+        .Locked(offset) => LOCKED_BASE + offset.to_u32()
+        .Register(physical) => physical
+        .Scattered(_) => fail .Fault(.Alignment(address))
+    }
+}
+
+pub fn Machine.flush_translations<S: render.Sink>(mut machine: Machine<S>) {
+    if machine.tlb.flush() { machine.bump_mapping() }
+}

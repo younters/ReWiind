@@ -1,0 +1,300 @@
+/// Buffers the console's sample pairs and resamples them to a host device's rate, steering its speed
+/// slightly so that the buffer keeps its latency.
+namespace audio
+
+const RATE_32K: u32 = 32_000
+const RATE_48K: u32 = 48_000
+pub const MAX_HOST_RATE: u32 = 768_000
+
+// Common 96,000 Hz timebase: 32 kHz pair = 3 ticks, 48 kHz pair = 2 ticks, 1 ms = 96 ticks.
+const TICKS_PER_MS: u64 = 96
+const TICKS_32K: u64 = 3
+const TICKS_48K: u64 = 2
+const MAX_TICKS: u64 = 48_000
+
+// Power-of-two capacity strictly above 500 ms at 48,000 Hz (24,000 pairs).
+const RING_CAP: u64 = 32_768
+const RING_MASK: u64 = 32_767
+
+const CORRECTION_GAIN: f64 = 0.02
+const MAX_CORRECTION: f64 = 0.005
+const MAX_CORRECTION_STEP: f64 = 0.000_005
+const INV_I16_SCALE: f64 = 0.000_030_517_578_125
+
+@derive(Copy, Eq)
+pub struct Config {
+    host_rate: u32 = 48_000
+    latency_ms: u32 = 60
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub pushed: u64
+    produced: u64
+    pub dropped: u64
+    pub underruns: u64
+    buffered_ms: f64
+    correction: f64
+}
+
+@derive(Copy)
+priv struct Pair {
+    samples: [i16; 2] = [0, 0]
+    is_48k: bool = false
+}
+
+priv struct Ring {
+    data: Vec<Pair>
+    head: u64 = 0
+    len: u64 = 0
+    count_32k: u64 = 0
+    count_48k: u64 = 0
+}
+
+@inline
+priv fn buffered_ticks(ring: Ring) -> u64 { ring.count_32k * TICKS_32K + ring.count_48k * TICKS_48K }
+
+@inline
+priv fn pair_at(ring: Ring, offset: u64) -> Pair { ring.data[(ring.head + offset) & RING_MASK] }
+
+priv fn append(mut ring: Ring, pairs: [[i16; 2]], is_48k: bool) {
+    for samples in pairs {
+        ring.data[(ring.head + ring.len) & RING_MASK] = Pair { samples, is_48k }
+        ring.len += 1
+    }
+    if is_48k { ring.count_48k += pairs.len() } else { ring.count_32k += pairs.len() }
+}
+
+@inline
+priv fn pop_front(mut ring: Ring) -> Option<Pair> {
+    if ring.len == 0 { return .None }
+    let pair = ring.data[ring.head]
+    ring.head = (ring.head + 1) & RING_MASK
+    ring.len -= 1
+    if pair.is_48k { ring.count_48k -= 1 } else { ring.count_32k -= 1 }
+    .Some(pair)
+}
+
+priv fn clear(mut ring: Ring) {
+    ring.head = 0
+    ring.len = 0
+    ring.count_32k = 0
+    ring.count_48k = 0
+}
+
+/// Playing and fading out count the frames of their fade.
+@derive(Copy)
+priv enum State { Waiting, Playing(u64), FadingOut(u64) }
+
+pub struct Stream {
+    priv inv_host_rate: f64
+    priv ratio_32k: f64
+    priv ratio_48k: f64
+    priv target_ticks: u64
+    priv fade_frames: u64
+    priv volume_ramp_frames: f64
+    priv ring: Ring
+    priv previous: Option<[i16; 2]> = .None
+    priv frac: f64 = 0.0
+    priv state: State = .Waiting
+    priv last_frame: [f64; 2] = [0.0, 0.0]
+    priv smoothed_error: f64 = 0.0
+    priv correction: f64 = 0.0
+    priv volume: f64 = 1.0
+    priv muted: bool = false
+    priv gain: f64 = 1.0
+    priv gain_start: f64 = 1.0
+    priv gain_frames: u64 = 0
+    priv pushed: u64 = 0
+    priv produced: u64 = 0
+    priv dropped: u64 = 0
+    priv underruns: u64 = 0
+}
+
+pub fn Stream.new(config: Config) -> Option<Stream> {
+    if config.host_rate == 0 || config.host_rate > MAX_HOST_RATE { return .None }
+    let latency = std.num.clamp(config.latency_ms, 20, 300).to_u64()
+    let rate = config.host_rate.to_u64()
+    let host_rate = config.host_rate.to_f64()
+    .Some(Stream {
+        inv_host_rate: 1.0 / host_rate,
+        ratio_32k: RATE_32K.to_f64() / host_rate,
+        ratio_48k: RATE_48K.to_f64() / host_rate,
+        target_ticks: latency * TICKS_PER_MS,
+        fade_frames: (rate * 5 + 999) / 1000,
+        volume_ramp_frames: ((rate * 10 + 999) / 1000).to_f64(),
+        ring: Ring { data: std.Vec.filled(RING_CAP, Pair {}) },
+    })
+}
+
+/// Stereo pairs (left, right) at 32_000 or 48_000 pairs per second; any other rate is ignored and counted as dropped.
+pub fn Stream.push(mut s: Stream, rate: u32, pairs: [[i16; 2]]) {
+    if rate != RATE_32K && rate != RATE_48K {
+        s.dropped = s.dropped.saturating_add(pairs.len())
+        return
+    }
+    if pairs.is_empty() { return }
+    let is_48k = rate == RATE_48K
+    let ticks = if is_48k { TICKS_48K } else { TICKS_32K }
+    let max_pairs = MAX_TICKS / ticks
+    s.pushed = s.pushed.saturating_add(pairs.len())
+    let removed: u64 = 0
+    let first: u64 = 0
+    if pairs.len() > max_pairs {
+        first = pairs.len() - max_pairs
+        removed = s.ring.len + first
+        clear(mut s.ring)
+    } else {
+        while buffered_ticks(s.ring) + pairs.len() * ticks > MAX_TICKS && pop_front(mut s.ring).is_some() { removed += 1 }
+    }
+    append(mut s.ring, pairs[first..], is_48k)
+    if removed != 0 {
+        s.dropped = s.dropped.saturating_add(removed)
+        s.frac = 0.0
+        s.previous = .None
+        if s.state is .Playing(_) { s.state = .Playing(0) }
+    }
+}
+
+/// Fills interleaved left, right frames; an odd trailing element is set to 0.0.
+pub fn Stream.fill(mut s: Stream, mut out: [f32]) {
+    let at: u64 = 0
+    while at + 1 < out.len() {
+        let frame = next_frame(mut s)
+        out[at] = frame[0]
+        out[at + 1] = frame[1]
+        at += 2
+    }
+    if at < out.len() { out[at] = 0.0 }
+}
+
+priv fn next_frame(mut s: Stream) -> [f32; 2] {
+    step_gain(mut s)
+    s.produced = s.produced.saturating_add(1)
+    match s.state {
+        .Waiting => {
+            if buffered_ticks(s.ring) < s.target_ticks || s.ring.len < 3 { return [0.0, 0.0] }
+            s.smoothed_error = 0.0
+            s.state = .Playing(0)
+            play_frame(mut s, 0)
+        }
+        .Playing(fade_in) => {
+            if s.ring.len >= 3 { return play_frame(mut s, fade_in) }
+            s.underruns = s.underruns.saturating_add(1)
+            fade_out_frame(mut s, 0)
+        }
+        .FadingOut(fade_out) => fade_out_frame(mut s, fade_out)
+    }
+}
+
+pub fn Stream.set_volume(mut s: Stream, volume: f32) {
+    if volume.is_nan() { return }
+    let old = target_gain(s)
+    // Adding zero turns -0.0 into 0.0.
+    s.volume = volume.clamp(0.0, 1.0).to_f64() + 0.0
+    restart_ramp(mut s, old)
+}
+
+pub fn Stream.set_muted(mut s: Stream, muted: bool) {
+    let old = target_gain(s)
+    s.muted = muted
+    restart_ramp(mut s, old)
+}
+
+pub fn Stream.stats(s: Stream) -> Stats {
+    Stats {
+        pushed: s.pushed,
+        produced: s.produced,
+        dropped: s.dropped,
+        underruns: s.underruns,
+        buffered_ms: buffered_ticks(s.ring).to_f64() / TICKS_PER_MS.to_f64(),
+        correction: s.correction,
+    }
+}
+
+priv fn target_gain(s: Stream) -> f64 { if s.muted { 0.0 } else { s.volume } }
+
+priv fn restart_ramp(mut s: Stream, old_target: f64) {
+    if target_gain(s) != old_target {
+        s.gain_start = s.gain
+        s.gain_frames = 0
+    }
+}
+
+@inline
+priv fn step_gain(mut s: Stream) {
+    let target = target_gain(s)
+    if s.gain == target { return }
+    s.gain_frames += 1
+    let delta = s.gain_frames.to_f64() / s.volume_ramp_frames
+    let rising = target > s.gain_start
+    let next = if rising { s.gain_start + delta } else { s.gain_start - delta }
+    s.gain = if (next < target) == rising { next } else { target }
+}
+
+priv fn play_frame(mut s: Stream, fade_in: u64) -> [f32; 2] {
+    let target = s.target_ticks.to_f64()
+    let error = (buffered_ticks(s.ring).to_f64() - target) / target
+    s.smoothed_error += s.inv_host_rate * (error - s.smoothed_error)
+    let wanted = (CORRECTION_GAIN * s.smoothed_error).clamp(-MAX_CORRECTION, MAX_CORRECTION)
+    let step = (wanted - s.correction).clamp(-MAX_CORRECTION_STEP, MAX_CORRECTION_STEP)
+    s.correction = (s.correction + step).clamp(-MAX_CORRECTION, MAX_CORRECTION)
+
+    let current = pair_at(s.ring, 0)
+    let p1 = current.samples
+    let p0 = s.previous ?? p1
+    let p2 = pair_at(s.ring, 1).samples
+    let p3 = pair_at(s.ring, 2).samples
+    let fade = 1.0
+    if fade_in < s.fade_frames {
+        s.state = .Playing(fade_in + 1)
+        fade = fade_in.to_f64() / s.fade_frames.to_f64()
+    }
+    let left = catmull_rom(p0[0], p1[0], p2[0], p3[0], s.frac) * fade
+    let right = catmull_rom(p0[1], p1[1], p2[1], p3[1], s.frac) * fade
+    s.last_frame = [left, right]
+
+    s.frac += (if current.is_48k { s.ratio_48k } else { s.ratio_32k }) * (1.0 + s.correction)
+    let whole = s.frac.floor()
+    s.frac -= whole
+    advance(mut s, whole.to_u64())
+    [clamp_output(left * s.gain), clamp_output(right * s.gain)]
+}
+
+priv fn advance(mut s: Stream, pairs: u64) {
+    if pairs > s.ring.len {
+        clear(mut s.ring)
+        s.frac = 0.0
+        s.previous = .None
+        return
+    }
+    for _ in 0..pairs {
+        if pop_front(mut s.ring) is .Some(pair) { s.previous = .Some(pair.samples) }
+    }
+}
+
+priv fn fade_out_frame(mut s: Stream, fade_out: u64) -> [f32; 2] {
+    let factor = (s.fade_frames - fade_out).to_f64() / s.fade_frames.to_f64()
+    s.state = if fade_out + 1 >= s.fade_frames { State.Waiting } else { State.FadingOut(fade_out + 1) }
+    [clamp_output(s.last_frame[0] * factor * s.gain), clamp_output(s.last_frame[1] * factor * s.gain)]
+}
+
+@inline
+priv fn catmull_rom(s0: i16, s1: i16, s2: i16, s3: i16, t: f64) -> f64 {
+    let y0 = s0.to_f64() * INV_I16_SCALE
+    let y1 = s1.to_f64() * INV_I16_SCALE
+    let y2 = s2.to_f64() * INV_I16_SCALE
+    let y3 = s3.to_f64() * INV_I16_SCALE
+    let a = 3.0 * (y1 - y2) + (y3 - y0)
+    let b = 2.0 * (y0 - y1) + 3.0 * (y2 - y1) + (y2 - y3)
+    let c = y2 - y0
+    let d = 2.0 * y1
+    0.5 * (((a * t + b) * t + c) * t + d)
+}
+
+/// Never returns -0.0.
+@inline
+priv fn clamp_output(sample: f64) -> f32 {
+    let limited = sample.clamp(-1.0, 1.0).to_f32()
+    if limited == 0.0 { 0.0 } else { limited }
+}

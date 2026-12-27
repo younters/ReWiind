@@ -1,0 +1,846 @@
+/// The browser graphics worker behind the exports of `abi.blood`: the machine's renderer, the fields
+/// it made for the page, and the jobs JavaScript waits for.
+///
+/// A job is a request that takes several turns of the browser's event loop. It goes on as far as it
+/// can when it starts and after every answer from WebGPU, and ends with `Page.complete`.
+namespace webgpu_worker
+
+priv const NOT_CREATED: str = "the graphics worker is not created"
+
+/// A presented field on its way to the canvas.
+priv struct Field { picture: gpu.DisplayPicture, native: [u32; 2], cycle: u64, wide: bool }
+
+/// Reads of the shown picture for the pointer calibration (spec 03c-pointer-auto section 3).
+priv struct Observation { interval: u64, next: u64, pending: Option<Observed> }
+
+@derive(Copy)
+priv struct Observed { cycle: u64, size: [u32; 2], read: gpu.DisplayRead }
+
+/// Presented fields and how many of them the GPU has finished: each is followed by a wait for the
+/// queue.
+priv struct Fences { shown: u64 = 0, finished: u64 = 0, tickets: Vec<u64> = Vec.new(), waiting: Option<FenceWait> = .None }
+
+@derive(Copy)
+priv struct FenceWait { job: u32, target: u64 }
+
+priv struct NextRenderer { renderer: gpu.Renderer, image: gpu.WindowImage }
+
+priv struct NextImage { image: gpu.WindowImage, prepared: Option<gpu.PreparedImage> }
+
+priv struct Graphics {
+    renderer: gpu.Renderer
+    presenter: gpu.Presenter
+    next_renderer: Option<NextRenderer> = .None
+    pending: Option<NextImage> = .None
+    image: gpu.WindowImage
+    commit: bool = false
+    metadata: render.WindowField
+    last_wide: bool = false
+    display: Option<Field> = .None
+    canvas: [u32; 2]
+    shown: Option<Field> = .None
+    /// The last filtered picture's size, and the size of its place on the canvas.
+    placed: Option<[[u32; 2]; 2]> = .None
+    format: gfx.Format
+    reader: render.Reader
+    field: Option<gpu.Picture> = .None
+    efb: Option<gpu.EfbSnapshot> = .None
+    depth: bool = false
+    transform: bool = false
+    observation: Option<Observation> = .None
+    observed: Vec<u8> = Vec.new()
+}
+
+/// Tickets of the two error scopes around some work, validation first.
+@derive(Copy)
+priv struct Scopes { validation: u64, memory: u64 }
+
+priv enum Launch {
+    /// The renderer is made, or the reason it could not be.
+    Made { scopes: Scopes, renderer: Vec<gpu.Renderer>, refusal: str }
+    Window { renderer: gpu.Renderer, preparation: gpu.Preparation }
+    Pipelines { scopes: Scopes, renderer: gpu.Renderer }
+}
+
+priv enum Work {
+    Create { canvas: [u32; 2], format: gfx.Format, launch: Launch }
+    Start { image: gpu.WindowImage, format: gfx.Format, mode: gpu.PipelineMode, launch: Launch }
+    Display { image: gpu.WindowImage, preparation: gpu.Preparation }
+    Check { scopes: Scopes }
+    Capture { request: gpu.CaptureRequest }
+    Peek { format: u32, address: u32, pe: [u16; 5], request: gpu.EfbRequest }
+    Copy { request: gpu.CopyRequest }
+}
+
+priv struct Job { number: u32, work: Work }
+
+/// What a job came to: `Again` goes on at once, `Later` after the next answer.
+priv enum Turn { Later(Work), Again(Work), Ended }
+
+pub struct Worker {
+    priv d: gpu.Device
+    /// One once `Worker.create` is through.
+    priv graphics: Vec<Graphics>
+    priv jobs: Vec<Job>
+    /// Request bytes from JavaScript: packets, reads, window fields and pipeline descriptions.
+    priv input: Vec<u8>
+    /// The message of the last call that returned a negative status.
+    priv message: Vec<u8>
+    /// Fields moved to JavaScript, by id less one.
+    priv fields: Vec<Option<Field>>
+    priv description: Vec<u32>
+    priv fences: Fences
+}
+
+pub fn Worker.new() -> Worker needs { gfx.Gpu } {
+    Worker {
+        d: gpu.Device.new(), graphics: Vec.new(), jobs: Vec.new(), input: Vec.new(), message: Vec.new(), fields: Vec.new()
+        description: Vec.new(), fences: Fences {}
+    }
+}
+
+priv fn resolve(job: u32, bytes: [u8]) needs { webgpu.Page } { webgpu.Page.complete(job, 0, bytes) }
+priv fn reject(job: u32, reason: str) needs { webgpu.Page } { webgpu.Page.complete(job, 1, std.bytes.of_str(reason)) }
+
+priv fn window_image(scale: u32, anisotropy: u32, msaa: u32, hud: u32) -> gpu.WindowImage {
+    let placed: Option<gpu.WidescreenHud> = match hud {
+        1 => .Some(.Center)
+        2 => .Some(.Stretch)
+        _ => .None
+    }
+    gpu.WindowImage { scale, anisotropy: std.num.min(anisotropy, 255), msaa, hud: placed }
+}
+
+priv fn no_field() -> render.WindowField { render.WindowField { aspect: .Unknown, copy: .None } }
+
+/// The scopes `Worker.check_field` closes. They cover everything outside the narrower scopes of a
+/// launch, a display change or a read.
+priv fn open_scopes() needs { gfx.Gpu } {
+    gfx.Gpu.push_error_scope(.OutOfMemory)
+    gfx.Gpu.push_error_scope(.Validation)
+}
+
+priv fn Scopes.close(mut d: gpu.Device) -> Scopes needs { gfx.Gpu } {
+    let scopes = Scopes { validation: d.ticket(), memory: d.ticket() }
+    gfx.Gpu.pop_error_scope(scopes.validation)
+    gfx.Gpu.pop_error_scope(scopes.memory)
+    scopes
+}
+
+/// What the scopes caught, once both have answered: out of memory before validation.
+priv fn Scopes.outcome(s: Scopes, mut d: gpu.Device) -> Option<gfx.Settlement> needs { gfx.Gpu } {
+    d.collect_settlements()
+    if !d.has_settled(s.validation) || !d.has_settled(s.memory) { return .None }
+    let .Some(validation) = d.take_settled(s.validation) else { return .None }
+    let .Some(memory) = d.take_settled(s.memory) else { return .None }
+    .Some(if memory.status == .Ok { move validation } else { move memory })
+}
+
+priv fn scope_text(scope: gfx.Settlement, out_of_memory: str) -> str {
+    if scope.status == .OutOfMemory { out_of_memory.clone() } else { scope.message.clone() }
+}
+
+priv fn Field.close(f: Field, mut d: gpu.Device) { f.picture.close(mut d) }
+
+priv fn close_field(mut d: gpu.Device, move field: Option<Field>) {
+    if field is .Some(old) { old.close(mut d) }
+}
+
+/// Hands the renderers' messages to the page and ends the jobs that can go on. Call after every
+/// change.
+pub fn Worker.settle(mut w: Worker) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    w.d.collect_settlements()
+    w.count_fences()
+    w.tell()
+    let jobs = std.mem.take(mut w.jobs)
+    for job in move jobs { w.run(job.number, move job.work) }
+}
+
+/// Shows the page what the renderers have to say.
+pub fn Worker.tell(mut w: Worker) needs { webgpu.Page } {
+    if w.d.messages.is_empty() { return }
+    for text in std.mem.take(mut w.d.messages) { webgpu.Page.warn(std.bytes.of_str(text)) }
+}
+
+/// Goes on with a job as far as it can, and keeps it if it has to wait.
+priv fn Worker.run(mut w: Worker, number: u32, move work: Work) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let current = move work
+    loop {
+        let turn = w.step(number, move current)
+        w.tell()
+        match move turn {
+            .Later(rest) => {
+                w.jobs.push(Job { number, work: move rest })
+                return
+            }
+            .Again(next) => current = move next
+            .Ended => return
+        }
+    }
+}
+
+priv fn Worker.step(mut w: Worker, number: u32, move work: Work) -> Turn needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    match move work {
+        .Create { canvas, format, launch } => w.step_create(number, canvas, format, move launch)
+        .Start { image, format, mode, launch } => w.step_start(number, image, format, mode, move launch)
+        .Display { image, preparation } => w.step_display(number, image, move preparation)
+        .Check { scopes } => {
+            let .Some(scope) = scopes.outcome(mut w.d) else { return .Later(.Check { scopes }) }
+            if scope.status == .Ok { resolve(number, []) } else { reject(number, scope_text(scope, "The GPU ran out of memory.")) }
+            .Ended
+        }
+        .Capture { request } => {
+            let going = move request
+            match w.graphics[0].renderer.step_capture(mut w.d, mut going) {
+                .Waiting => return .Later(.Capture { request: move going })
+                .Failed(why) => reject(number, why)
+                .Done(frame) => resolve(number, frame.rgb)
+            }
+            .Ended
+        }
+        .Peek { format, address, pe, request } => {
+            let going = move request
+            match w.graphics[0].renderer.step_efb(mut w.d, mut going) {
+                .Waiting => return .Later(.Peek { format, address, pe, request: move going })
+                .Failed(why) => reject(number, why)
+                .Done(snapshot) => {
+                    w.answer_peek(number, snapshot, format, address, pe)
+                    w.graphics[0].efb = .Some(move snapshot)
+                }
+            }
+            .Ended
+        }
+        .Copy { request } => {
+            let going = move request
+            match w.graphics[0].renderer.step_copy_pixels(mut w.d, mut going) {
+                .Waiting => return .Later(.Copy { request: move going })
+                .Failed(why) => reject(number, why)
+                .Done(pixels) => {
+                    let bytes = Vec.with_capacity<u8>(8 + pixels.rgba.len())
+                    for side in pixels.size { bytes.push_u32_le(side.to_u32()) }
+                    bytes.push_bytes(pixels.rgba)
+                    resolve(number, bytes)
+                }
+            }
+            .Ended
+        }
+    }
+}
+
+/// Starts a renderer between two error scopes.
+priv fn Worker.launch(mut w: Worker, scale: u32) -> Launch needs { gfx.Gpu } {
+    open_scopes()
+    let renderer: Vec<gpu.Renderer> = Vec.new()
+    let refusal = ""
+    try { renderer.push(gpu.Renderer.create(mut w.d, gpu.Options { scale, efb_readbacks: false })?) } catch {
+        gpu.Refused { reason } => refusal = reason.clone()
+    }
+    .Made { scopes: Scopes.close(mut w.d), renderer: move renderer, refusal: move refusal }
+}
+
+/// The renderer of a launch whose scopes have answered, or the reason there is none.
+priv fn Worker.launched(mut w: Worker, scope: gfx.Settlement, move made: Vec<gpu.Renderer>, refusal: str) -> gpu.Renderer needs { gfx.Gpu, gpu.Workshop } fails { gpu.Refused } {
+    let .Some(renderer) = made.try_pop() else {
+        fail gpu.Refused { reason: if scope.status == .Ok { refusal.clone() } else { scope_text(scope, "Out of Memory") } }
+    }
+    let ready = move renderer
+    if scope.status != .Ok {
+        ready.close(mut w.d)
+        fail gpu.Refused { reason: scope_text(scope, "Out of Memory") }
+    }
+    ready.defer_submissions()
+    ready
+}
+
+pub fn Worker.create(mut w: Worker, job: u32, width: u32, height: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let .Some(format) = gfx.Gpu.surface_format() else {
+        reject(job, "No supported WebGPU canvas format")
+        return
+    }
+    let launch = w.launch(1)
+    w.run(job, .Create { canvas: [width, height], format, launch: move launch })
+}
+
+priv fn Worker.step_create(mut w: Worker, number: u32, canvas: [u32; 2], format: gfx.Format, move launch: Launch) -> Turn needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let .Made { scopes, renderer, refusal } = move launch else { return .Ended }
+    let .Some(scope) = scopes.outcome(mut w.d) else {
+        return .Later(.Create { canvas, format, launch: .Made { scopes, renderer: move renderer, refusal: move refusal } })
+    }
+    try {
+        let ready = w.launched(scope, move renderer, refusal)?
+        open_scopes()
+        let presenter = gpu.Presenter.new(mut w.d)
+        w.close_graphics()
+        w.graphics.push(Graphics {
+            renderer: move ready, presenter: move presenter, image: window_image(1, 1, 1, 0), metadata: no_field(), canvas, format
+            reader: render.Reader.for_worker()
+        })
+        w.fences = Fences {}
+        resolve(number, [])
+    } catch { gpu.Refused { reason } => reject(number, reason) }
+    .Ended
+}
+
+/// Lets go of the worker's renderer and its fields, for a new one.
+priv fn Worker.close_graphics(mut w: Worker) needs { gfx.Gpu, gpu.Workshop } {
+    while w.graphics.try_pop() is .Some(old) {
+        let g = move old
+        g.forget_fields(mut w.d)
+        g.drop_pending(mut w.d)
+        if std.mem.replace(mut g.next_renderer, .None) is .Some(next) {
+            let unused = move next
+            unused.renderer.close(mut w.d)
+        }
+        g.presenter.close(mut w.d)
+        g.renderer.close(mut w.d)
+    }
+}
+
+pub fn Worker.prepare_start(mut w: Worker, job: u32, scale: u32, anisotropy: u32, msaa: u32, hud: u32, mode: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let chosen: gpu.PipelineMode = match mode {
+        0 => .Background
+        1 => .General
+        2 => .Specialized
+        _ => {
+            reject(job, "Invalid graphics pipeline mode")
+            return
+        }
+    }
+    let format = w.created().format
+    let launch = w.launch(scale)
+    w.run(job, .Start { image: window_image(scale, anisotropy, msaa, hud), format, mode: chosen, launch: move launch })
+}
+
+priv fn Worker.step_start(mut w: Worker, number: u32, image: gpu.WindowImage, format: gfx.Format, mode: gpu.PipelineMode, move launch: Launch) -> Turn needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    match move launch {
+        .Made { scopes, renderer, refusal } => {
+            let .Some(scope) = scopes.outcome(mut w.d) else {
+                return .Later(.Start { image, format, mode, launch: .Made { scopes, renderer: move renderer, refusal: move refusal } })
+            }
+            let ready: Vec<gpu.Renderer> = Vec.new()
+            try {
+                ready.push(w.launched(scope, move renderer, refusal)?)
+                let preparation = ready[0].prepare_window_image(w.d, image)?
+                let .Some(own) = ready.try_pop() else { return .Ended }
+                return .Again(.Start { image, format, mode, launch: .Window { renderer: move own, preparation: move preparation } })
+            } catch { gpu.Refused { reason } => reject(number, reason) }
+            for unused in mut ready { unused.close(mut w.d) }
+            .Ended
+        }
+        .Window { renderer, preparation } => {
+            let ready = move renderer
+            let going = move preparation
+            match ready.step_preparation(mut w.d, mut going) {
+                .Waiting => return .Later(.Start { image, format, mode, launch: .Window { renderer: move ready, preparation: move going } })
+                .Failed(why) => {
+                    ready.close(mut w.d)
+                    reject(number, why)
+                    return .Ended
+                }
+                .Done(prepared) => ready.apply_window_image(mut w.d, move prepared, false)
+            }
+            w.tell()
+            open_scopes()
+            ready.prepare_pipelines(mut w.d, format, mode)
+            let scopes = Scopes.close(mut w.d)
+            .Again(.Start { image, format, mode, launch: .Pipelines { scopes, renderer: move ready } })
+        }
+        .Pipelines { scopes, renderer } => {
+            let .Some(scope) = scopes.outcome(mut w.d) else {
+                return .Later(.Start { image, format, mode, launch: .Pipelines { scopes, renderer: move renderer } })
+            }
+            let ready = move renderer
+            if scope.status != .Ok {
+                ready.close(mut w.d)
+                reject(number, scope_text(scope, "Out of Memory"))
+                return .Ended
+            }
+            let replaced = std.mem.replace(mut w.graphics[0].next_renderer, .Some(NextRenderer { renderer: move ready, image }))
+            if move replaced is .Some(old) {
+                let unused = move old
+                unused.renderer.close(mut w.d)
+            }
+            resolve(number, [])
+            .Ended
+        }
+    }
+}
+
+pub fn Worker.prepare_display(mut w: Worker, job: u32, scale: u32, anisotropy: u32, msaa: u32, hud: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let image = window_image(scale, anisotropy, msaa, hud)
+    let _ = w.created()
+    if image == w.graphics[0].image {
+        w.set_pending(NextImage { image, prepared: .None })
+        resolve(job, [])
+        return
+    }
+    let started: Option<gpu.Preparation> = .None
+    try { started = .Some(w.graphics[0].renderer.prepare_window_image(w.d, image)?) } catch {
+        gpu.Refused { reason } => reject(job, reason)
+    }
+    if move started is .Some(preparation) { w.run(job, .Display { image, preparation: move preparation }) }
+}
+
+priv fn Worker.step_display(mut w: Worker, number: u32, image: gpu.WindowImage, move preparation: gpu.Preparation) -> Turn needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let going = move preparation
+    match w.graphics[0].renderer.step_preparation(mut w.d, mut going) {
+        .Waiting => return .Later(.Display { image, preparation: move going })
+        .Failed(why) => reject(number, why)
+        .Done(prepared) => {
+            w.set_pending(NextImage { image, prepared: .Some(move prepared) })
+            resolve(number, [])
+        }
+    }
+    .Ended
+}
+
+priv fn Worker.set_pending(mut w: Worker, move next: NextImage) needs { gfx.Gpu, gpu.Workshop } {
+    w.graphics[0].drop_pending(mut w.d)
+    w.graphics[0].pending = .Some(move next)
+}
+
+/// The renderer's state. Calls that need it come after `Worker.create` has answered.
+priv fn Worker.created(w: Worker) -> view Graphics needs { webgpu.Page } {
+    if w.graphics.is_empty() { webgpu.stop(NOT_CREATED) }
+    w.graphics[0]
+}
+
+/// Whether a job is using the renderer, which nothing else may then touch.
+priv fn Worker.is_held(w: Worker) -> bool {
+    for job in w.jobs {
+        if job.work is .Display { .. } | .Capture { .. } | .Peek { .. } | .Copy { .. } { return true }
+    }
+    false
+}
+
+pub fn Worker.apply_display(mut w: Worker) needs { webgpu.Page } {
+    let _ = w.created()
+    w.graphics[0].commit = true
+}
+
+/// Room for `length` request bytes: their address.
+pub fn Worker.make_room(mut w: Worker, length: u32) -> u32 needs { webgpu.Page } {
+    // Memory here is never given back: let go of a buffer that is too small before a larger one is made, and
+    // leave an eighth above it instead of twice the size.
+    let length = length.to_u64()
+    if w.input.cap() < length {
+        w.input = Vec.new()
+        w.input = Vec.with_capacity(length + length / 8)
+    }
+    w.input.resize_u8(length, 0)
+    webgpu.Page.address(w.input)
+}
+
+priv fn Worker.request(w: Worker, length: u32) -> [u8] from { w } {
+    assert length.to_u64() <= w.input.len()
+    w.input[0..length.to_u64()]
+}
+
+pub fn Worker.message(w: Worker) -> [u8] from { w } { w.message.view_of() }
+
+priv fn Worker.refuse(mut w: Worker, reason: str) -> i32 {
+    w.message = std.slice.to_vec<u8>(std.bytes.of_str(reason))
+    -1
+}
+
+pub fn Worker.window_field(mut w: Worker, length: u32) -> i32 needs { webgpu.Page } {
+    let _ = w.created()
+    try {
+        w.graphics[0].metadata = std.json.decode_bytes(w.request(length))?
+        0
+    } catch { std.json.Bad { .. } => w.refuse("the window field is not valid JSON") }
+}
+
+/// Runs one packet of records, which ends at a command's end. Gives 1 at a change of the display,
+/// 0 otherwise, or -1 with a message.
+pub fn Worker.commands(mut w: Worker, length: u32) -> i32 needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let _ = w.created()
+    let packet = std.mem.take(mut w.input)
+    assert length.to_u64() <= packet.len()
+    packet.truncate(length.to_u64())
+    w.graphics[0].reader.lend(move packet)
+    let result: i32 = 0
+    try { if w.graphics[0].play(mut w.d)? { result = 1 } } catch {
+        gpu.Refused { reason } => result = w.refuse(reason)
+    }
+    w.input = w.graphics[0].reader.take_back()
+    result
+}
+
+pub fn Worker.configure(mut w: Worker, depth: bool, transform: bool) needs { webgpu.Page } {
+    let _ = w.created()
+    w.graphics[0].depth = depth
+    w.graphics[0].transform = transform
+    w.graphics[0].renderer.set_fast_transform(mut w.d, transform)
+}
+
+/// Resolves every allocation and command since the last check, before the caller shows a field or
+/// answers the machine: a failed one must never reach the canvas or a capture. False with nothing to
+/// gate; the scopes then stay open until the next field or reply.
+///
+/// Using a resource that was never allocated is a validation error, which the browser would report
+/// alone before this resolves. Catching both names the cause. The next scopes open in the same call,
+/// so no work falls between two checks.
+pub fn Worker.check_field(mut w: Worker, reply: bool, job: u32) -> bool needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    if !reply && (w.created().display is .None) { return false }
+    let scopes = Scopes.close(mut w.d)
+    open_scopes()
+    w.run(job, .Check { scopes })
+    true
+}
+
+/// The next pipeline description's words, kept until the next call, or none.
+pub fn Worker.take_pipeline_description(mut w: Worker) -> u32 needs { webgpu.Page } {
+    let _ = w.created()
+    let .Some(words) = w.graphics[0].renderer.take_pipeline_description() else { return 0 }
+    w.description = move words
+    webgpu.Page.words_address(w.description)
+}
+
+pub fn Worker.description_words(w: Worker) -> u32 { w.description.len().to_u32() }
+
+pub fn Worker.warm_pipeline(mut w: Worker, words: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let _ = w.created()
+    let description = Vec.with_capacity<u32>(words.to_u64())
+    let bytes = w.request(words * 4)
+    for at in 0..words.to_u64() { description.push(std.bytes.load_u32_le(bytes, at * 4)) }
+    w.graphics[0].renderer.warm_pipeline(mut w.d, description)
+}
+
+pub fn Worker.service_pipelines(mut w: Worker) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let _ = w.created()
+    w.graphics[0].renderer.service_pipelines(mut w.d)
+}
+
+pub fn Worker.general_draws(w: Worker) -> u64 needs { webgpu.Page } { w.created().renderer.statistics(w.d).general_draws }
+
+/// Moves the displayed field to JavaScript: its id, or 0.
+pub fn Worker.take_display(mut w: Worker) -> u32 needs { webgpu.Page } {
+    let _ = w.created()
+    let field = std.mem.replace(mut w.graphics[0].display, .None)
+    if field is .None { return 0 }
+    let at = w.fields.find_index({ held => held is .None }) ?? w.fields.len()
+    if at == w.fields.len() { w.fields.push(.None) }
+    w.fields[at] = move field
+    at.to_u32() + 1
+}
+
+priv fn Worker.take_field(mut w: Worker, id: u32) -> Option<Field> {
+    if id == 0 || id.to_u64() > w.fields.len() { return .None }
+    std.mem.replace(mut w.fields[id.to_u64() - 1], .None)
+}
+
+/// What JavaScript asks of a field it holds: its cycle, whether it is wide and its native size.
+pub struct FieldFacts { pub cycle: u64 = 0, pub wide: bool = false, pub native: [u32; 2] = [0, 0] }
+
+pub fn Worker.field_facts(w: Worker, id: u32) -> FieldFacts {
+    if id != 0 && id.to_u64() <= w.fields.len() {
+        if w.fields[id.to_u64() - 1] is .Some(field) { return FieldFacts { cycle: field.cycle, wide: field.wide, native: field.native } }
+    }
+    FieldFacts {}
+}
+
+pub fn Worker.free_field(mut w: Worker, id: u32) {
+    let field = w.take_field(id)
+    close_field(mut w.d, move field)
+}
+
+/// The last filtered picture's size, or that of its place on the canvas.
+pub fn Worker.shown_size(w: Worker, place: bool) -> [u32; 2] needs { webgpu.Page } {
+    let .Some(sizes) = w.created().placed else { return [0, 0] }
+    if place { sizes[1] } else { sizes[0] }
+}
+
+/// Shows a field and takes it. Without an id it shows the last one again. False when there is no such
+/// field, and while a read or a display change holds the renderer: the field is dropped then.
+pub fn Worker.show(mut w: Worker, id: u32, canvas: [u32; 2], options: render.display.Options) -> bool needs { gfx.Gpu, webgpu.Page } {
+    let taken = w.take_field(id)
+    if id != 0 && (taken is .None) { return false }
+    if w.graphics.is_empty() || w.is_held() {
+        close_field(mut w.d, move taken)
+        return false
+    }
+    if taken is .None { taken = std.mem.replace(mut w.graphics[0].shown, .None) }
+    let .Some(field) = move taken else { return false }
+    let filtered = canvas[0] != 0 && canvas[1] != 0
+    if filtered { w.graphics[0].canvas = canvas }
+    w.graphics[0].present(mut w.d, field, if filtered { .Some(options) } else { .None })
+    w.fences.shown += 1
+    let ticket = w.d.ticket()
+    w.fences.tickets.push(ticket)
+    gfx.Gpu.on_submitted_work_done(ticket)
+    if id != 0 { w.graphics[0].observe(mut w.d, field) }
+    if filtered {
+        let old = std.mem.replace(mut w.graphics[0].shown, .Some(move field))
+        close_field(mut w.d, move old)
+    } else {
+        field.close(mut w.d)
+    }
+    true
+}
+
+/// Counts the presented fields the GPU has finished. A failure (a lost device) also counts, so
+/// nothing waits for a fence that never lands.
+priv fn Worker.count_fences(mut w: Worker) needs { webgpu.Page } {
+    let at: u64 = 0
+    while at < w.fences.tickets.len() {
+        if w.d.take_settled(w.fences.tickets[at]) is .None {
+            at += 1
+            continue
+        }
+        let _ = w.fences.tickets.try_remove(at)
+        w.fences.finished += 1
+    }
+    let .Some(wait) = w.fences.waiting else { return }
+    if w.fences.finished >= wait.target {
+        w.fences.waiting = .None
+        resolve(wait.job, [])
+    }
+}
+
+/// Ends `job` once at most `in_flight` presented fields are still on the GPU. False if that is so
+/// already.
+pub fn Worker.settled(mut w: Worker, in_flight: u32, job: u32) -> bool {
+    let target = w.fences.shown.saturating_sub(in_flight.to_u64())
+    if w.fences.finished >= target { return false }
+    w.fences.waiting = .Some(FenceWait { job, target })
+    true
+}
+
+pub fn Worker.set_observation(mut w: Worker, interval: u32) needs { gfx.Gpu, webgpu.Page } {
+    let _ = w.created()
+    w.graphics[0].drop_observation(mut w.d)
+    if interval != 0 { w.graphics[0].observation = .Some(Observation { interval: interval.to_u64(), next: 0, pending: .None }) }
+}
+
+/// The address of the next observation's bytes (time, width, height, RGB rows), or 0.
+pub fn Worker.take_observation(mut w: Worker) -> u32 needs { gfx.Gpu, webgpu.Page } {
+    let _ = w.created()
+    w.graphics[0].observed = Vec.new()
+    let .Some(observer) = std.mem.replace(mut w.graphics[0].observation, .None) else { return 0 }
+    let own = move observer
+    let ready = false
+    if std.mem.replace(mut own.pending, .None) is .Some(observed) {
+        match observed.read.completed(mut w.d) {
+            .Pending => own.pending = .Some(move observed)
+            .Failed => observed.read.close(mut w.d)
+            .Ready(rgb) => {
+                let bytes = Vec.with_capacity<u8>(16 + rgb.len())
+                bytes.push_u64_le(observed.cycle)
+                for side in observed.size { bytes.push_u32_le(side) }
+                bytes.push_bytes(rgb)
+                w.graphics[0].observed = move bytes
+                observed.read.close(mut w.d)
+                ready = true
+            }
+        }
+    }
+    w.graphics[0].observation = .Some(move own)
+    if ready { webgpu.Page.address(w.graphics[0].observed) } else { 0 }
+}
+
+pub fn Worker.observation_length(w: Worker) -> u32 needs { webgpu.Page } { w.created().observed.len().to_u32() }
+
+pub fn Worker.capture(mut w: Worker, job: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let _ = w.created()
+    let shared: Option<gpu.Picture> = .None
+    if w.graphics[0].field is .Some(field) { shared = .Some(field.share(mut w.d)) }
+    let .Some(picture) = move shared else {
+        reject(job, "No GPU field to capture")
+        return
+    }
+    let request = w.graphics[0].renderer.request_capture(mut w.d, move picture)
+    w.run(job, .Capture { request: move request })
+}
+
+/// Reads an EFB pixel. The request has the format, the address and five PE control registers.
+pub fn Worker.peek(mut w: Worker, job: u32, length: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let request = w.request(length)
+    if length < 8 {
+        reject(job, "Bad EFB request")
+        return
+    }
+    if length < 18 || length > 19 {
+        reject(job, "Bad EFB control registers")
+        return
+    }
+    if length != 18 {
+        reject(job, "Bad EFB request size")
+        return
+    }
+    let format = std.bytes.load_u32_le(request, 0)
+    let address = std.bytes.load_u32_le(request, 4)
+    let pe: [u16; 5] = [0; 5]
+    for at in 0..5u64 { pe[at] = std.bytes.load_u16_le(request, 8 + at * 2) }
+    let _ = w.created()
+    if w.graphics[0].depth {
+        if w.graphics[0].renderer.take_readback(mut w.d) is .Some(snapshot) { w.graphics[0].efb = .Some(move snapshot) }
+    }
+    if w.graphics[0].efb is .Some(snapshot) {
+        w.answer_peek(job, snapshot, format, address, pe)
+        return
+    }
+    let read = w.graphics[0].renderer.request_efb(mut w.d)
+    w.run(job, .Peek { format, address, pe, request: move read })
+}
+
+priv fn Worker.answer_peek(w: Worker, job: u32, snapshot: gpu.EfbSnapshot, format: u32, address: u32, pe: [u16; 5]) needs { webgpu.Page } {
+    let bytes = Vec.with_capacity<u8>(4)
+    bytes.push_u32_le(snapshot.read_format(format, pe, address))
+    resolve(job, bytes)
+}
+
+/// Reads the copy at a range given as JSON.
+pub fn Worker.copy_pixels(mut w: Worker, job: u32, length: u32) needs { gfx.Gpu, gpu.Workshop, webgpu.Page } {
+    let wanted: Option<render.Range> = .None
+    try { wanted = .Some(std.json.decode_bytes<render.Range>(w.request(length))?) } catch { std.json.Bad { .. } => wanted = .None }
+    let .Some(range) = wanted else {
+        reject(job, "the copy's range is not valid JSON")
+        return
+    }
+    let _ = w.created()
+    let request = w.graphics[0].renderer.request_copy_pixels(mut w.d, range)
+    w.run(job, .Copy { request: move request })
+}
+
+/// Runs a packet of the machine's commands. Tells whether a prepared display change took effect.
+/// Runs what the reader was lent.
+priv fn Graphics.play(mut g: Graphics, mut d: gpu.Device) -> bool needs { gfx.Gpu, gpu.Workshop } fails { gpu.Refused } {
+    let boundary = false
+    loop {
+        let next: Option<render.Command> = .None
+        try {
+            match g.reader.next()? {
+                .Draw => {
+                    if !g.depth { g.efb = .None }
+                    g.renderer.draw(mut d, g.reader.draw(), g.reader.images(), .None)
+                }
+                .Run => {
+                    if !g.depth { g.efb = .None }
+                    g.renderer.play_run(mut d, mut g.reader)?
+                }
+                .Command(command) => next = .Some(move command)
+                .End => return boundary
+            }
+        } catch {
+            render.Error.Ended => fail gpu.Refused { reason: "the packet ends inside a record" }
+            render.Error.Json => fail gpu.Refused { reason: "a line of the packet is not a record" }
+            render.Error.Invalid(reason) => fail gpu.Refused { reason: reason.clone() }
+        }
+        let .Some(command) = move next else { continue }
+        if command is .Reset {
+            g.start_over(mut d)
+        } else if !g.depth && (command is .Clear(_) | .Write { .. }) {
+            g.efb = .None
+        }
+        if g.commit && (command is .Present(_)) && g.commit_image(mut d) { boundary = true }
+        if g.renderer.push(mut d, move command, g.reader.images(), g.metadata) is .Some(picture) { g.take_picture(mut d, move picture) }
+    }
+}
+
+/// What a reset does before the renderer sees it: the renderer prepared for a launch takes over.
+priv fn Graphics.start_over(mut g: Graphics, mut d: gpu.Device) needs { gfx.Gpu, gpu.Workshop } {
+    g.efb = .None
+    if std.mem.replace(mut g.next_renderer, .None) is .Some(next) {
+        let old = std.mem.replace(mut g.renderer, move next.renderer)
+        old.close(mut d)
+        g.image = next.image
+    }
+    // The machine configures the worker as it boots, before this reset brings in the renderer
+    // prepared for its launch.
+    g.renderer.set_fast_transform(mut d, g.transform)
+    g.drop_pending(mut d)
+    g.commit = false
+    g.metadata = no_field()
+    g.last_wide = false
+    g.forget_fields(mut d)
+}
+
+priv fn Graphics.forget_fields(mut g: Graphics, mut d: gpu.Device) needs { gfx.Gpu } {
+    if std.mem.replace(mut g.field, .None) is .Some(old) { old.close(mut d) }
+    close_field(mut d, std.mem.replace(mut g.display, .None))
+    close_field(mut d, std.mem.replace(mut g.shown, .None))
+    g.drop_observation(mut d)
+}
+
+priv fn Graphics.drop_observation(mut g: Graphics, mut d: gpu.Device) needs { gfx.Gpu } {
+    if std.mem.replace(mut g.observation, .None) is .Some(old) {
+        if old.pending is .Some(observed) { observed.read.close(mut d) }
+    }
+}
+
+priv fn Graphics.drop_pending(mut g: Graphics, mut d: gpu.Device) needs { gfx.Gpu, gpu.Workshop } {
+    if std.mem.replace(mut g.pending, .None) is .Some(old) {
+        let unused = move old
+        if std.mem.replace(mut unused.prepared, .None) is .Some(prepared) {
+            let images = move prepared
+            images.close(mut d)
+        }
+    }
+}
+
+/// Gives the window the image prepared for it, before the next field is shown.
+priv fn Graphics.commit_image(mut g: Graphics, mut d: gpu.Device) -> bool needs { gfx.Gpu, gpu.Workshop } {
+    let .Some(next) = std.mem.replace(mut g.pending, .None) else { return false }
+    g.commit = false
+    g.image = next.image
+    if move next.prepared is .Some(prepared) {
+        g.renderer.apply_window_image(mut d, move prepared, true)
+        if std.mem.replace(mut g.field, .None) is .Some(field) {
+            let plain = move field
+            plain.use_reference_image(mut d)
+            g.field = .Some(move plain)
+        }
+    }
+    true
+}
+
+/// Makes a new field's picture the one to display.
+priv fn Graphics.take_picture(mut g: Graphics, mut d: gpu.Device, move picture: gpu.Picture) needs { gfx.Gpu, gpu.Workshop } {
+    let wide = g.metadata.aspect == .Anamorphic || picture.is_widened()
+    let shown: Option<gpu.DisplayPicture> = .None
+    if g.last_wide == wide && (g.field is .Some(before)) { shown = picture.for_display(mut d, .Some(before)) } else { shown = picture.for_display(mut d, .None) }
+    let display: Option<Field> = .None
+    if shown is .Some(both) {
+        let height = picture.frame.height * (if picture.frame.interlaced { 2 } else { 1 })
+        display = .Some(Field { picture: both, native: [picture.frame.width.to_u32(), height.to_u32()], cycle: picture.frame.time, wide })
+    }
+    close_field(mut d, std.mem.replace(mut g.display, move display))
+    g.renderer.submit_field(mut d)
+    // The pending XFB texture stays on the GPU. Only a guest read needs its pixels, and
+    // `Worker.copy_pixels` finds that exact generation. A transfer here would delay the canvas
+    // behind a copy of the whole frame.
+    if g.depth { let _ = g.renderer.request_readback(mut d) }
+    if std.mem.replace(mut g.field, .Some(move picture)) is .Some(old) { old.close(mut d) }
+    g.last_wide = wide
+}
+
+/// Draws a field on the canvas. Without `options` it uses the original blit, which the frozen
+/// graphics replay compares.
+priv fn Graphics.present(mut g: Graphics, mut d: gpu.Device, field: Field, options: Option<render.display.Options>) needs { gfx.Gpu } {
+    let surface = gfx.Gpu.acquire_surface()
+    if options is .Some(how) {
+        let viewport = field.picture.viewport(g.canvas, field.wide, how.fit)
+        g.placed = .Some([field.picture.size(), [viewport[2].to_u32_sat(), viewport[3].to_u32_sat()]])
+        g.presenter.set_filter(mut d, how)
+        let _ = g.presenter.present_display(mut d, field.picture, gpu.Destination { target: surface, format: g.format, viewport }, .None)
+    } else {
+        let viewport: [f32; 4] = [0.0, 0.0, g.canvas[0].to_f32(), g.canvas[1].to_f32()]
+        g.renderer.present_display(mut d, field.picture, gpu.Destination { target: surface, format: g.format, viewport })
+    }
+    g.renderer.submit_field(mut d)
+    gfx.Gpu.release_surface(surface)
+}
+
+/// Reads a shown field for the observer when it is due and has no read on its way.
+priv fn Graphics.observe(mut g: Graphics, mut d: gpu.Device, field: Field) needs { gfx.Gpu } {
+    let .Some(observer) = std.mem.replace(mut g.observation, .None) else { return }
+    let own = move observer
+    if (own.pending is .None) && field.cycle >= own.next {
+        own.next = field.cycle.wrapping_add(own.interval)
+        if field.picture.observe(mut d) is .Some(read) {
+            own.pending = .Some(Observed { cycle: field.cycle, size: field.picture.observed_size(), read })
+        }
+    }
+    g.observation = .Some(move own)
+}

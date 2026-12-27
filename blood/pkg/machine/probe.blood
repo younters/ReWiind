@@ -1,0 +1,931 @@
+/// The instructions as the processor sees them: fetched lines, their decoded form, and the search
+/// for compiled sections that match them.
+namespace machine
+
+priv const LINE_SLOTS: u64 = 4096
+
+/// Lines stay as they were fetched until an `icbi`, whatever is stored over them (spec 01 section
+/// 7). `raw` has every fetched line. The slots hold the lines in use, decoded.
+pub struct Lines {
+    pub raw: std.Map<u32, [u8; 32]>
+    /// For each 4 KiB page with such lines, a bit for each of them.
+    priv pages: std.Map<u32, [u64; 2]>
+    /// The line in each slot, or 1.
+    priv tags: Vec<u32>
+    priv words: Vec<u32>
+    priv ops: Vec<ppc.Op>
+    /// The last instructions lowered, by their words.
+    priv lowered: Lowered
+    /// Advances when a line goes.
+    generation: u32 = 0
+}
+
+priv const NO_LINE: u32 = 1
+
+/// `ppc.lower` for words that come again: it takes much longer than most instructions run.
+priv struct Lowered {
+    words: Vec<u32>
+    ops: Vec<ppc.Op>
+}
+
+priv const LOWERED_BITS: u32 = 10
+
+@inline
+priv fn Lowered.get(mut lowered: Lowered, word: u32) -> ppc.Op {
+    let slot = (word.wrapping_mul(0x9e37_79b1) >> (32 - LOWERED_BITS)).to_u64()
+    if lowered.words[slot] != word {
+        lowered.words[slot] = word
+        lowered.ops[slot] = ppc.lower(word)
+    }
+    lowered.ops[slot]
+}
+
+/// `ppc.lower`, for the interpreter.
+@inline
+pub fn Machine.lower<S: render.Sink>(mut machine: Machine<S>, word: u32) -> ppc.Op { machine.lines.lowered.get(word) }
+
+pub fn Lines.new() -> Lines {
+    Lines {
+        raw: std.Map.new(), pages: std.Map.new(), tags: std.Vec.filled(LINE_SLOTS, NO_LINE), words: std.Vec.filled(LINE_SLOTS * 8, 0u32)
+        ops: std.Vec.filled(LINE_SLOTS * 8, ppc.lower(0))
+        lowered: Lowered { words: std.Vec.filled(1u64 << LOWERED_BITS, 0u32), ops: std.Vec.filled(1u64 << LOWERED_BITS, ppc.lower(0)) }
+    }
+}
+
+@inline
+priv fn line_slot(line: u32) -> u64 { (line >> 5).to_u64() % LINE_SLOTS }
+
+/// Keeps a line as fetched.
+pub fn Lines.remember(mut lines: Lines, line: u32, raw: [u8; 32]) {
+    lines.raw.insert(line, raw)
+    let known = lines.pages.get_cloned(line >> 12) ?? [0; 2]
+    let bit = ((line >> 5) & 127).to_u64()
+    known[bit / 64] |= 1u64 << (bit % 64)
+    lines.pages.insert(line >> 12, known)
+}
+
+pub fn Lines.forget(mut lines: Lines, line: u32) {
+    lines.generation = lines.generation.wrapping_add(1)
+    if lines.raw.remove(line).is_some() {
+        let known = lines.pages.get_cloned(line >> 12) ?? [0; 2]
+        let bit = ((line >> 5) & 127).to_u64()
+        known[bit / 64] &= ~(1u64 << (bit % 64))
+        if known == [0; 2] { lines.pages.remove(line >> 12) } else { lines.pages.insert(line >> 12, known) }
+    }
+    let slot = line_slot(line)
+    if lines.tags[slot] == line { lines.tags[slot] = NO_LINE }
+}
+
+pub fn Lines.clear(mut lines: Lines) {
+    lines.generation = lines.generation.wrapping_add(1)
+    lines.raw.clear()
+    lines.pages.clear()
+    refill(mut lines.tags, NO_LINE)
+}
+
+fn Lines.decode(mut lines: Lines, line: u32, raw: [u8; 32]) {
+    let slot = line_slot(line)
+    for i in 0..8u64 {
+        let word = std.bytes.load_u32_be(raw[0..32], i * 4)
+        // The operations always belong to the words, and most lines come back unchanged.
+        if lines.words[slot * 8 + i] != word {
+            lines.words[slot * 8 + i] = word
+            lines.ops[slot * 8 + i] = lines.lowered.get(word)
+        }
+    }
+    lines.tags[slot] = line
+}
+
+/// Where the instruction at a physical address is among the decoded ones, after fetching its line
+/// if need be. `effective` is for the error.
+@inline
+pub fn Machine.fetch_decoded<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, physical: u32) -> u64 needs { gx.Answers } fails { ppc.Error } {
+    let line = physical & ~31
+    let slot = line_slot(line)
+    if machine.lines.tags[slot] != line { machine.fetch_line(cpu, effective, physical)? }
+    slot * 8 + ((physical & 31) >> 2).to_u64()
+}
+
+/// The same without a fetch.
+@inline
+fn Lines.decoded(lines: Lines, physical: u32) -> Option<u64> {
+    let slot = line_slot(physical & ~31)
+    if lines.tags[slot] != physical & ~31 { return .None }
+    .Some(slot * 8 + ((physical & 31) >> 2).to_u64())
+}
+
+@inline(never)
+fn Machine.fetch_line<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, physical: u32) needs { gx.Answers } fails { ppc.Error } {
+    let line = physical & ~31
+    if machine.lines.raw.get_cloned(line) is .Some(raw) { return machine.lines.decode(line, raw) }
+    if !machine.devices.cx.memory.holds(line, 32) { fail unmapped(cpu, physical, effective) }
+    machine.await_copies(cpu, line, 32)
+    let raw = machine.memory_line(line)
+    machine.lines.remember(line, raw)
+    machine.lines.decode(line, raw)
+}
+
+fn Machine.memory_line<S: render.Sink>(machine: Machine<S>, line: u32) -> [u8; 32] {
+    let raw: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut raw, machine.devices.cx.memory.bytes(line, 32))
+    raw
+}
+
+/// The physical address of the instruction at `cpu.pc`, as a fetch finds it: a page of the page
+/// table enters the TLB and gets its R bit.
+pub fn Machine.fetch_address<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) -> u32 fails { ppc.Error } {
+    let pc = cpu.pc
+    if machine.instructions.valid {
+        if machine.instructions.address(cpu, pc) is .Some(physical) { return physical }
+    }
+    if pc & 3 != 0 { fail .Fault(.Alignment(pc)) }
+    // A page that is in the TLB already has its R bit, so nothing is left to enter.
+    if bat_translate(cpu, machine.config.profile, pc, .Fetch) is .Uncovered {
+        if machine.tlb.translate(cpu, machine.devices.cx.memory, pc, .Fetch, true) is .To { physical, .. } { return physical }
+    }
+    machine.touch(cpu, pc, .Fetch)
+    match machine.translate(cpu, pc, .Fetch, false) {
+        .To { physical, .. } => physical
+        .Denied(cause) => fail .Fault(storage_fault(pc, cause, .Fetch))
+        .Uncovered => fail .Fault(storage_fault(pc, NO_TRANSLATION, .Fetch))
+    }
+}
+
+// Dropping instructions.
+
+/// Drops the instructions of a line and all that was made from them.
+pub fn Machine.forget_line<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, line: u32) {
+    machine.bump_visibility()
+    machine.lines.forget(line)
+    machine.known.forget(line)
+    if !machine.library.is_empty() { machine.library[0].forget_line(line) }
+    let unbound = machine.code.invalidate(line)
+    machine.renew_range(line, line.saturating_add(32))
+    machine.forget_known_misses()
+    machine.check_watched_lines()
+    if unbound { machine.sync_calls(cpu) }
+}
+
+/// The last `icbi`, for `Machine.quiet_since_last_icbi`.
+@derive(Copy)
+pub struct LastIcbi {
+    pc: u32
+    /// The physical page of its line.
+    page: u32
+    time: u64
+    /// When the next hardware event was due.
+    due: u64
+    /// How long a round of its loop takes, once that is known to write nothing; else 0.
+    round: u64
+}
+
+/// How many pages in a row without a changed line end the search of `forget_changed_lines`.
+priv const UNCHANGED_PAGES: u32 = 4
+
+/// Follows an `icbi` of a line.
+pub fn Machine.after_icbi<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, line: u32) {
+    machine.forget_line(cpu, line)
+    if !machine.quiet_since_last_icbi(cpu, line) { machine.forget_changed_lines(cpu, line) }
+}
+
+/// Whether an `icbi` in the same page was the last instruction but a few that cannot write memory, so
+/// that `forget_changed_lines` would find what it found then. That is so in the loop that invalidates
+/// a range. A round of exactly its length ran nothing else, not even a handler; device writes come
+/// with hardware events, and those of the host forget the last `icbi`.
+fn Machine.quiet_since_last_icbi<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, line: u32) -> bool {
+    let now = machine.flow.time
+    let round: u64 = 0
+    let same_page = false
+    if machine.last_icbi is .Some(last) {
+        if last.pc == cpu.pc && now > last.time && now < last.due {
+            let passed = now - last.time
+            if passed == last.round || machine.is_icbi_loop(cpu, passed) { round = passed }
+        }
+        same_page = last.page == line >> 12
+    }
+    let due = if machine.schedule_dirty { now } else { machine.device_due() }
+    machine.last_icbi = .Some(LastIcbi { pc: cpu.pc, page: line >> 12, time: now, due, round })
+    round != 0 && same_page
+}
+
+/// Whether the `icbi` at the program counter begins a loop of `cycles` that writes nothing: one to
+/// three additions or comparisons, and the branch back to the `icbi`.
+fn Machine.is_icbi_loop<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, cycles: u64) -> bool {
+    let cost = machine.cost()
+    if cost == 0 || cycles % cost != 0 || cycles / cost < 3 || cycles / cost > 5 { return false }
+    let words = (cycles / cost).to_u32()
+    for at in 1..words {
+        let .Some(physical) = machine.instruction_at(cpu, cpu.pc.wrapping_add(4 * at)) else { return false }
+        let .Some(word) = machine.visible_word(physical) else { return false }
+        let kind = word >> 26
+        // A conditional branch, relative and without a link.
+        if at == words - 1 { return kind == 16 && word & 0xffff == (0u32.wrapping_sub(4 * at)) & 0xfffc }
+        // Additions of a constant, comparisons, and additions of two registers.
+        let operation = (word >> 1) & 0x3ff
+        if !(kind == 10 || kind == 11 || kind == 14 || (kind == 31 && (operation == 0 || operation == 32 || operation == 266))) {
+            return false
+        }
+    }
+    false
+}
+
+/// After an `icbi` of `line`: drops the fetched lines near it that no longer match memory. Games load a
+/// module over an old one and invalidate only the lines they patch; on the console, whose cache is
+/// small, the rest of the old module was replaced long before (spec 01 section 7). Goes on from page to
+/// page as long as it finds changed lines.
+fn Machine.forget_changed_lines<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, line: u32) {
+    let page = line >> 12
+    if !machine.forget_changed_page(cpu, page) { return }
+    for up in [true, false] {
+        let at = page
+        let unchanged: u32 = 0
+        while unchanged < UNCHANGED_PAGES && (up || at != 0) {
+            at = if up { at + 1 } else { at - 1 }
+            if !machine.devices.cx.memory.holds(at << 12, 0x1000) { break }
+            unchanged = if machine.forget_changed_page(cpu, at) { 0 } else { unchanged + 1 }
+        }
+    }
+}
+
+/// Drops the fetched lines of a page that no longer match memory. Returns whether there were any.
+fn Machine.forget_changed_page<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, page: u32) -> bool {
+    let .Some(known) = machine.lines.pages.get_cloned(page) else { return false }
+    if !machine.devices.cx.memory.holds(page << 12, 0x1000) { return false }
+    let any = false
+    for half in 0..2u64 {
+        let left = known[half]
+        while left != 0 {
+            let line = (page << 12) + 32 * (half * 64 + left.trailing_zeros()).to_u32()
+            left &= left - 1
+            let same = if machine.lines.raw.get_view(line) is .Some(raw) {
+                std.bytes.eq(raw[0..32], machine.devices.cx.memory.bytes(line, 32))
+            } else { true }
+            if same { continue }
+            any = true
+            if machine.report.on { machine.report_unbound(cpu, line) }
+            machine.forget_line(cpu, line)
+        }
+    }
+    any
+}
+
+/// Reports the section bound at a changed line, which is about to lose its binding.
+@inline(never)
+fn Machine.report_unbound<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, line: u32) {
+    let bound = machine.code.binding_at(line)
+    if bound.is_none() { bound = machine.code.binding_at(line + 28) }
+    let .Some(binding) = bound else { return }
+    let .Some(old) = machine.lines.raw.get_cloned(line) else { return }
+    let new = machine.memory_line(line)
+    let words: Vec<ChangedWord> = []
+    for i in 0..8u64 {
+        let (before, now) = (std.bytes.load_u32_be(old[0..32], i * 4), std.bytes.load_u32_be(new[0..32], i * 4))
+        if before != now { words.push(ChangedWord { address: line + i.to_u32() * 4, old: before, new: now }) }
+    }
+    machine.report.note_unbound(UnboundSection {
+        cycle: machine.flow.time, pc: cpu.pc, module: machine.code.sections[binding.section].module
+        section: machine.code.sections[binding.section].section, start: binding.start, words
+    })
+}
+
+/// Follows the invalidation of the whole instruction cache.
+pub fn Machine.forget_all_lines<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    machine.bump_visibility()
+    machine.bump_mapping()
+    machine.lines.clear()
+    if !machine.library.is_empty() { machine.library[0].forget_all() }
+    if machine.code.clear() { machine.sync_calls(cpu) }
+    machine.renew_all()
+}
+
+/// Brings the call table and the entry checks in line with the bindings.
+pub fn Machine.sync_calls<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    machine.cancel(BINDINGS)
+    machine.code.fill_calls(machine.original_calls, mut machine.calls, machine.unbound_call)
+    machine.sync_places()
+    machine.update_entry_check(cpu)
+}
+
+/// Forgets misses that a store without an `icbi` made wrong: compares a few of the lines they read.
+fn Machine.check_watched_lines<S: render.Sink>(mut machine: Machine<S>) {
+    for _ in 0..LINES_CHECKED {
+        let .Some(line) = machine.code.next_watched_line() else { return }
+        let same = if machine.lines.raw.get_view(line) is .Some(raw) { machine.code.watched_line_is(raw[0..32]) }
+        else if machine.devices.cx.memory.holds(line, 32) { machine.code.watched_line_is(machine.devices.cx.memory.bytes(line, 32)) }
+        else { machine.code.watched_line_is([]) }
+        machine.code.finish_watched_line(same)
+        if !same { machine.forget_known_misses() }
+    }
+}
+
+/// Follows the misses that `code` just forgot.
+fn Machine.forget_known_misses<S: render.Sink>(mut machine: Machine<S>) {
+    for physical in std.mem.replace(mut machine.code.forgotten, []) {
+        machine.known.forget(physical)
+        machine.renew_miss(physical)
+    }
+}
+
+/// The instruction at a physical address as a fetch would give it.
+pub fn Machine.visible_word<S: render.Sink>(machine: Machine<S>, physical: u32) -> Option<u32> {
+    if !machine.devices.cx.memory.holds(physical, 4) { return .None }
+    let at = (physical & 31).to_u64()
+    if machine.lines.raw.get_view(physical & ~31) is .Some(raw) { return .Some(std.bytes.load_u32_be(raw[0..32], at)) }
+    .Some(machine.devices.cx.memory.load(physical, 4).to_u32())
+}
+
+// The search.
+
+/// The instructions around a search.
+struct Window {
+    /// The physical address of the first, which starts a line.
+    first: u32
+    words: Vec<Option<u32>>
+    /// For each line, whether it was fetched.
+    fetched: Vec<bool>
+}
+
+@inline
+fn Window.slot(window: Window, address: u32) -> Option<u64> {
+    if address < window.first { return .None }
+    let slot = ((address - window.first) / 4).to_u64()
+    if slot < window.words.len() { .Some(slot) } else { .None }
+}
+
+@inline
+fn Window.word(window: Window, address: u32) -> Option<u32> {
+    if window.slot(address) is .Some(slot) { window.words[slot] } else { .None }
+}
+
+/// The lines that a search for `length` instructions may compare: theirs, the one before, and
+/// those that the words around the last ones reach.
+fn Machine.window<S: render.Sink>(machine: Machine<S>, physical: u32, length: u32) -> Window {
+    let first = (physical & ~31).saturating_sub(32)
+    let last = physical.saturating_add((length + 5) * 4) & ~31
+    let window = Window { first, words: [], fetched: [] }
+    for i in 0..=(last - first) / 32 {
+        let line = first + i * 32
+        window.fetched.push(machine.lines.raw.contains(line))
+        for slot in 0..8u32 { window.words.push(machine.visible_word(line + slot * 4)) }
+    }
+    window
+}
+
+/// The dispatch id of the instruction `word` at `cpu.pc`, after binding the section that has it. Or
+/// why there is none, and then nearby instructions are remembered to have none either.
+pub fn Machine.find_compiled<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32, word: u32) -> u32 fails { NotCompiled } {
+    if machine.code.sections.is_empty() { fail NotCompiled { reason: .NotDiscovered } }
+    let effective = cpu.pc
+    if machine.code.binding_at(physical) is .Some(binding) {
+        return usable(machine.code.sections[binding.section].entry(physical - binding.start))?
+    }
+    let here = Miss { physical, effective }
+    if machine.code.missed(here) { fail NotCompiled { reason: machine.code.reason(here) } }
+    let length = machine.code.stretch_from(physical)
+    let window = machine.window(physical, length)
+    machine.code.counts.searches += 1
+    let answered: u32 = 0
+    while answered < length {
+        let at = physical + answered * 4
+        let miss = Miss { physical: at, effective: effective.wrapping_add(answered * 4) }
+        let at_word = word
+        if answered != 0 {
+            let .Some(next) = window.word(at) else { break }
+            if machine.code.binding_at(at).is_some() { break }
+            at_word = next
+        }
+        if answered == 0 || !machine.code.missed(miss) {
+            let reads = ProbeReads {}
+            if machine.search(window, miss, at_word, mut reads) is .Some(found) {
+                // One further on waits until the title runs it.
+                if answered != 0 { break }
+                machine.bind(cpu, found.section, physical - found.offset)
+                return usable(machine.code.sections[found.section].entry(found.offset))?
+            }
+            machine.code.remember_miss(miss, reads)
+        }
+        answered += 1
+    }
+    machine.code.counts.ahead += (answered - 1).to_u64()
+    machine.code.end_stretch(physical.wrapping_add(answered * 4), answered)
+    fail NotCompiled { reason: machine.code.reason(here) }
+}
+
+/// The interpreter must run the instruction.
+@derive(Eq, Show)
+pub struct NotCompiled { pub reason: Missing }
+
+priv fn usable(id: u32) -> u32 fails { NotCompiled } {
+    if id == 0 { fail NotCompiled { reason: .NotDiscovered } }
+    id
+}
+
+/// The section that can bind with an entry at `at`, or `.None` and in `reads` what ruled out all.
+fn Machine.search<S: render.Sink>(mut machine: Machine<S>, window: Window, at: Miss, word: u32, mut reads: ProbeReads) -> Option<Candidate> {
+    let physical = at.physical
+    machine.note_read(physical, window, mut reads)
+    let next = window.word(physical.wrapping_add(4))
+    if next.is_some() { machine.note_read(physical + 4, window, mut reads) }
+    let around: [u32; 6] = [0; 6]
+    let complete = true
+    for i in 0..6u64 {
+        let place = physical.wrapping_add((AROUND[i] * 4).to_u32())
+        if window.word(place) is .Some(value) {
+            around[i] = value
+            machine.note_read(place, window, mut reads)
+        } else { complete = false }
+    }
+    let candidates = machine.fixed_candidates(at.effective)
+    let hash: Option<u32> = if complete { .Some(around_hash(around)) } else { .None }
+    for candidate in machine.code.index.find(word, next, hash) { candidates.push(candidate) }
+    for i in 0..candidates.len() {
+        let candidate = candidates[i]
+        machine.code.counts.entries += 1
+        if physical < candidate.offset { continue }
+        let start = physical - candidate.offset
+        // Sections can share all the words that the index knows. The words near the entry rule
+        // out nearly all of those, and then the miss depends on these few lines alone.
+        let failure = machine.nearby_difference(candidate, start, window, physical)
+        if failure is .Nothing {
+            machine.code.counts.sections += 1
+            failure = machine.section_difference(candidate.section, start, at.effective.wrapping_sub(candidate.offset))
+        }
+        match failure {
+            .Nothing => return .Some(candidate)
+            .Lasting => {}
+            .Bytes { first, last } => {
+                machine.note_read(first, window, mut reads)
+                machine.note_read(last, window, mut reads)
+            }
+            .Other => { reads.is_volatile = true }
+        }
+        if !reads.in_module && machine.code.sections[candidate.section].module != 0 {
+            reads.in_module = machine.module_is_there(candidate, start)
+        }
+    }
+    .None
+}
+
+/// The entries at an effective address of the sections that can only run in one place.
+fn Machine.fixed_candidates<S: render.Sink>(machine: Machine<S>, effective: u32) -> Vec<Candidate> {
+    let found: Vec<Candidate> = []
+    if !machine.code.in_fixed(effective) { return found }
+    for i in 0..machine.code.sections.len() {
+        let .Some(address) = machine.code.sections[i].address else { continue }
+        if effective >= address && machine.code.sections[i].entry(effective - address) != 0 {
+            found.push(Candidate { section: i, offset: effective - address })
+        }
+    }
+    found
+}
+
+/// Notes that a search read an instruction. A store to a line not fetched is seen at once, so there
+/// the word counts too.
+fn Machine.note_read<S: render.Sink>(machine: Machine<S>, address: u32, window: Window, mut reads: ProbeReads) {
+    let address = address & ~3
+    if reads.last == .Some(address) { return }
+    reads.last = .Some(address)
+    let line = address & ~31
+    let count = reads.lines.len()
+    if count == 0 || reads.lines[count - 1] != line { reads.lines.push(line) }
+    let slot = window.slot(address)
+    let fetched = if slot is .Some(i) { window.fetched[i / 8] } else { machine.lines.raw.contains(line) }
+    if fetched { return }
+    let word = if slot is .Some(i) { window.words[i] } else { machine.visible_word(address) }
+    if word is .Some(value) { reads.unfetched.push(TableUpdate { address, value }) } else { reads.is_volatile = true }
+}
+
+/// Why a section can't be at a place.
+@derive(Copy, Eq, Show)
+enum Difference {
+    /// It can.
+    Nothing
+    /// Nothing that could change.
+    Lasting
+    /// The bytes from the first to the last address are others.
+    Bytes { first: u32, last: u32 }
+    /// Something else, such as a frame copy still to come.
+    Other
+}
+
+/// Compares the words of the lines around an entry, those from the entry on first.
+fn Machine.nearby_difference<S: render.Sink>(
+    machine: Machine<S>, candidate: Candidate, start: u32, window: Window, physical: u32
+) -> Difference {
+    let near = most((physical & ~31).saturating_sub(32), window.first)
+    let entry = start + candidate.offset
+    let end = near.saturating_add(96)
+    let address = entry
+    while address < end {
+        if machine.word_differs(candidate.section, start, window, address) { return .Bytes { first: address, last: address } }
+        address += 4
+    }
+    address = entry
+    while address >= near + 4 {
+        address -= 4
+        if machine.word_differs(candidate.section, start, window, address) { return .Bytes { first: address, last: address } }
+    }
+    .Nothing
+}
+
+fn Machine.word_differs<S: render.Sink>(machine: Machine<S>, section: u64, start: u32, window: Window, address: u32) -> bool {
+    if address < start { return false }
+    let at = address - start
+    if at.to_u64() + 4 > machine.code.sections[section].original.len() { return false }
+    let .Some(visible) = window.word(address) else { return false }
+    let changed = std.bytes.load_u32_be(machine.code.sections[section].original, at.to_u64()) ^ visible
+    changed != 0 && changed & ~relocated_bits(machine.code.sections[section].relocations, at) != 0
+}
+
+/// Compares a whole section with memory, relocations included.
+fn Machine.section_difference<S: render.Sink>(mut machine: Machine<S>, section: u64, start: u32, effective: u32) -> Difference {
+    let length = machine.code.sections[section].original.len()
+    // A pending frame copy might change a line that no one has fetched yet.
+    if machine.devices.copy_overlaps(start, length) { return .Other }
+    if !machine.devices.cx.memory.holds(start, length) { return .Lasting }
+    let cursor: u64 = 0
+    let unknown: Vec<Unknown> = []
+    for i in 0..machine.code.sections[section].relocations.len() {
+        let relocation = machine.code.sections[section].relocations[i]
+        let at = relocation.offset.to_u64()
+        let width = relocation.width().to_u64()
+        if at < cursor || at + width > length { return .Lasting }
+        if machine.first_difference(section, start, cursor, at) is .Some(offset) { return one_byte(start, offset) }
+        let field = Difference.Bytes { first: start + at.to_u32(), last: start + (at + width).to_u32() - 1 }
+        let value = machine.visible_field(start + at.to_u32(), width)
+        let before = hw_dsp.load_be(machine.code.sections[section].original, at, width).to_u32()
+        if (value ^ before) & ~relocation.mask() != 0 { return field }
+        cursor = at + width
+        let source = effective.wrapping_add(relocation.offset)
+        let bits = value & relocation.mask()
+        let own = relocation.target_module == machine.code.sections[section].module
+            && relocation.target_section == machine.code.sections[section].section
+        if relocation.target_module == 0 {
+            if relocation.encode(relocation.addend, source) != bits { return field }
+            // The field of a branch out of reach is cut off, and the CPU goes elsewhere.
+            if relocation.branch_target(bits, source) is .Some(target) && target != relocation.addend { return field }
+        } else if own {
+            if relocation.encode(effective.wrapping_add(relocation.addend), source) != bits { return field }
+        } else {
+            let branch = relocation.kind == 2 || (relocation.kind >= 7 && relocation.kind <= 13)
+            let unresolved = if machine.code.sections[section].unresolved_offset is .Some(offset) {
+                branch && relocation.encode(effective.wrapping_add(offset), source) == bits
+            } else { false }
+            if !unresolved { add_unknown(mut unknown, Field { relocation, source, value: bits }) }
+        }
+    }
+    if machine.first_difference(section, start, cursor, length) is .Some(offset) { return one_byte(start, offset) }
+    for i in 0..unknown.len() { if !consistent(unknown[i].fields) { return .Other } }
+    .Nothing
+}
+
+priv fn one_byte(start: u32, offset: u64) -> Difference {
+    .Bytes { first: start + offset.to_u32(), last: start + offset.to_u32() }
+}
+
+/// The first of the section's bytes `from..to` that is not in memory at `start`. Nearly all searches end in the
+/// first lines, so this looks at one line at a time and copies nothing.
+fn Machine.first_difference<S: render.Sink>(machine: Machine<S>, section: u64, start: u32, from: u64, to: u64) -> Option<u64> {
+    let at = from
+    while at < to {
+        let address = start + at.to_u32()
+        let within = (address & 31).to_u64()
+        let count = std.num.min(32 - within, to - at)
+        let own = machine.code.sections[section].original[at..at + count]
+        if machine.lines.raw.get_view(address & ~31) is .Some(raw) {
+            if unequal_at(raw[within..within + count], own) is .Some(offset) { return .Some(at + offset) }
+        } else if unequal_at(machine.devices.cx.memory.bytes(address, count), own) is .Some(offset) {
+            return .Some(at + offset)
+        }
+        at += count
+    }
+    .None
+}
+
+/// Where two slices of one length differ first.
+priv fn unequal_at(a: [u8], b: [u8]) -> Option<u64> {
+    if std.bytes.eq(a, b) { return .None }
+    for i in 0..a.len() { if a[i] != b[i] { return .Some(i) } }
+    .None
+}
+
+/// A big-endian field of up to four bytes, from the lines that were fetched before or else from memory.
+fn Machine.visible_field<S: render.Sink>(machine: Machine<S>, address: u32, width: u64) -> u32 {
+    let within = (address & 31).to_u64()
+    if within + width > 32 {
+        let first = 32 - within
+        let rest = width - first
+        return machine.visible_field(address, first) << (rest * 8).to_u32() | machine.visible_field(address + first.to_u32(), rest)
+    }
+    if machine.lines.raw.get_view(address & ~31) is .Some(raw) { return hw_dsp.load_be(raw[0..32], within, width).to_u32() }
+    hw_dsp.load_be(machine.devices.cx.memory.bytes(address, width), 0, width).to_u32()
+}
+
+/// The fields that refer to a section whose place is not known.
+struct Unknown {
+    module: u32
+    section: u8
+    fields: Vec<Field>
+}
+
+priv fn add_unknown(mut all: Vec<Unknown>, field: Field) {
+    let module = field.relocation.target_module
+    let section = field.relocation.target_section
+    for i in 0..all.len() {
+        if all[i].module == module && all[i].section == section {
+            all[i].fields.push(field)
+            return
+        }
+    }
+    all.push(Unknown { module, section, fields: [field] })
+}
+
+/// Whether a full fetched line at the entry is the section's, without relocations in it. Then the
+/// module is here even if the rest of it could not bind. Many modules share a single instruction.
+fn Machine.module_is_there<S: render.Sink>(machine: Machine<S>, candidate: Candidate, start: u32) -> bool {
+    let address = start + candidate.offset
+    let offset = candidate.offset.saturating_sub(address & 31)
+    let line = start + offset
+    let section = candidate.section
+    if line & 31 != 0 || offset.to_u64() + 32 > machine.code.sections[section].original.len() { return false }
+    for i in 0..8u32 { if relocated_bits(machine.code.sections[section].relocations, offset + i * 4) != 0 { return false } }
+    let .Some(raw) = machine.lines.raw.get_view(line) else { return false }
+    std.bytes.eq(raw[0..32], machine.code.sections[section].original[offset.to_u64()..offset.to_u64() + 32])
+}
+
+/// Binds a section that the search found. All its lines count as fetched from now on.
+fn Machine.bind<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, section: u64, start: u32) {
+    let end = start + machine.code.sections[section].original.len().to_u32()
+    let line = start & ~31
+    while line < end {
+        if !machine.lines.raw.contains(line) { machine.lines.remember(line, machine.memory_line(line)) }
+        line += 32
+    }
+    machine.code.bind(section, start)
+    machine.sync_calls(cpu)
+    machine.renew_range(start, end)
+}
+
+// Dispatch.
+
+/// Remembers dispatch lookups. The entries of a mapping stay valid while the game goes back and
+/// forth between two of them, as it does around interrupts.
+pub struct DispatchMemo {
+    guard: u64
+    generation: u64
+    tag: u32
+    before_guard: u64
+    before_generation: u64
+    before_tag: u32
+    newest: u32
+    wraps: u64 = 0
+    slots: Vec<KnownEntry>
+    /// Without those that `KnownEntries` counts.
+    lookups: u64 = 0
+    hits: u64 = 0
+    resets: u64 = 0
+}
+
+priv const MEMO_SLOTS: u64 = 1024
+
+/// Which of the record's `Private.entries` hold.
+@repr(C)
+@derive(Copy)
+pub struct KnownEntries {
+    /// Binding epoch and MSR mode of the entries tagged `tag`. Settling a new call
+    /// epoch invalidates this key before compiled code can use the record again.
+    context: u64
+    epoch: u64
+    tag: u32
+    /// Lookups of `dispatch_next_id` answered here.
+    pub hits: u64
+    /// Slices that `Record.redispatch` started, each with a lookup.
+    pub starts: u64
+}
+
+priv const NO_KNOWN_CONTEXT: u64 = u64.MAX
+const NO_ENTRIES: KnownEntries = KnownEntries { context: NO_KNOWN_CONTEXT, epoch: 0, tag: 0, hits: 0, starts: 0 }
+
+@inline
+priv fn entry_context(bindings: u32, msr: u32) -> u64 {
+    bindings.to_u64() << 32 | (msr & (ppc.MSR_IR | ppc.MSR_PR)).to_u64()
+}
+
+@inline
+fn Record.check_known_epoch(mut record: Record, epoch: u64) {
+    if record.own.known.epoch != epoch { record.own.known.context = NO_KNOWN_CONTEXT }
+}
+
+/// The record keeps the last entries that compiled code asked for in itself: a function that reads through an address
+/// cannot do without the arena's save (README). Fused libraries
+/// declare its layout separately from the ordinary Play layout.
+/// Native dispatch in scripts/blood-exports.py also reads these fields. The machine layout test checks them.
+const DISPATCH_MSR: u32 = 664
+const DISPATCH_DIRTY: u32 = 5160
+const DISPATCH_CONTEXT: u32 = 5472
+const DISPATCH_TAG: u32 = 5488
+const DISPATCH_HITS: u32 = 5496
+const DISPATCH_ENTRIES: u32 = 20816
+const DISPATCH_ENTRY_SIZE: u32 = 16
+const DISPATCH_ENTRY_ID: u32 = 8
+const DISPATCH_MSR_MASK: u32 = 0x4020
+const DISPATCH_HASH: u32 = 0x9e3779b1
+
+// This table follows the legacy layout at the next 32-byte boundary.
+const RESOLVED_ENTRIES: u32 = 53600
+const RESOLVED_STRIDE: u32 = 32
+const RESOLVED_BITS: u32 = 10
+const RESOLVED_SLOTS: u64 = 1u64 << RESOLVED_BITS
+
+@repr(C)
+@align(32)
+@derive(Copy)
+struct ResolvedEntry {
+    key: u64
+    function: u64
+    packed: u64
+}
+
+const NO_RESOLVED_ENTRY: ResolvedEntry = ResolvedEntry { key: 0, function: 0, packed: 0 }
+
+const ENTRY_BITS: u32 = 11
+const ENTRY_SLOTS: u64 = 1u64 << ENTRY_BITS
+
+@inline
+fn entry_slot(target: u32) -> u64 { (target.wrapping_mul(DISPATCH_HASH) >> (32 - ENTRY_BITS)).to_u64() }
+
+/// A target, its dispatch id and the tag it holds under.
+@repr(C)
+@derive(Copy)
+pub struct KnownEntry {
+    /// Target in the low word and tag in the high word, compared together on a lookup.
+    key: u64
+    id: u32
+}
+
+const NO_ENTRY: KnownEntry = KnownEntry { key: 0, id: 0 }
+
+@inline
+fn entry_key(target: u32, tag: u32) -> u64 { target.to_u64() | tag.to_u64() << 32 }
+
+@inline
+priv fn memo_slot(target: u32) -> u64 { (target.wrapping_mul(DISPATCH_HASH) >> 22).to_u64() }
+
+/// `dispatch_id` for an entry that was found before.
+@inline
+pub fn Record.known_dispatch(record: Record, target: u32) -> Option<u32> {
+    if record.known_place(target) is .Some(id) { .Some(region_or_none(id)) } else { .None }
+}
+
+/// The ids below those of regions are for the interpreter, so compiled code must return to dispatch.
+@inline
+priv fn region_or_none(id: u32) -> u32 { if id <= BOUNDARY { 0 } else { id } }
+
+/// `place_id` likewise.
+@inline
+fn Record.known_place(record: Record, target: u32) -> Option<u32> {
+    if record.own.known.context != entry_context(record.play.code_dirty, record.cpu.msr) { return .None }
+    let slot = entry_slot(target)
+    if record.own.entries[slot].key != entry_key(target, record.own.known.tag) { return .None }
+    .Some(record.own.entries[slot].id)
+}
+
+/// `Machine.region_may_enter` from the record alone: whether the entry at `pc` was found bound since the bindings or the
+/// mapping last changed. The region must lie in one block of 128 KiB: that `pc` in it was found shows that it is mapped,
+/// and moved as a whole. If the record cannot tell, the machine must look.
+@inline
+pub fn Record.region_known(record: Record, base: u32, end: u32, number: u32, entry: u32) -> bool {
+    let id = (number << (record.own.region_bits & 31)) | entry
+    (base ^ end) < 0x2_0000 && id > BOUNDARY && record.known_place(record.cpu.pc) is .Some(known) && known == id
+}
+
+/// `region_may_enter` for compiled code, after which the record may know the entry.
+pub fn Machine.region_enters<S: render.Sink>(machine: Machine<S>, mut record: Record, base: u32, end: u32, number: u32, entry: u32) -> bool {
+    if !machine.region_may_enter(record.cpu, base, end, number, entry) { return false }
+    machine.share_entry(mut record, record.cpu.pc)
+    true
+}
+
+/// `dispatch_id` for compiled code.
+pub fn Machine.dispatch_from_code<S: render.Sink>(mut machine: Machine<S>, mut record: Record, target: u32) -> u32 {
+    machine.counts.lookups_from_code += 1
+    let id = machine.dispatch_id(record.cpu, target)
+    machine.share_entry(mut record, target)
+    id
+}
+
+/// Lets the record answer for `target` if `dispatch_id` found it, and those it has under the same tag, until
+/// a binding or a mapping changes: each such change cancels `BINDINGS`, which changes `code_dirty`.
+@inline
+fn Machine.share_entry<S: render.Sink>(machine: Machine<S>, mut record: Record, target: u32) {
+    let holds = !machine.force_fallback && machine.memo.generation == machine.code.generation
+        && machine.memo.guard == call_guard(machine.flow.call_epoch, record.cpu.msr)
+        && (machine.instructions.valid || record.cpu.msr & ppc.MSR_IR == 0)
+    // A wrap can reuse the last tag the record saw. Clear both tables before publishing it.
+    if machine.memo.wraps != record.dispatch_wraps {
+        for slot in 0..ENTRY_SLOTS { record.own.entries[slot] = NO_ENTRY }
+        record.clear_resolved()
+        record.dispatch_wraps = machine.memo.wraps
+    }
+    record.own.known = KnownEntries {
+        context: if holds { entry_context(record.play.code_dirty, record.cpu.msr) } else { NO_KNOWN_CONTEXT }, epoch: machine.flow.call_epoch, tag: machine.memo.tag
+        hits: record.own.known.hits, starts: record.own.known.starts
+    }
+    if holds {
+        let entry = machine.memo.slots[memo_slot(target)]
+        if entry.key == entry_key(target, machine.memo.tag) {
+            record.own.entries[entry_slot(target)] = entry
+        }
+    }
+}
+
+fn Record.clear_resolved(mut record: Record) {
+    record.resolved = [NO_RESOLVED_ENTRY; 1024]
+}
+
+/// Lets only the interpreter run, or compiled code again.
+pub fn Machine.set_fallback<S: render.Sink>(mut machine: Machine<S>, on: bool) {
+    machine.force_fallback = on
+    machine.cancel(BINDINGS)
+}
+
+pub fn DispatchMemo.new() -> DispatchMemo {
+    DispatchMemo {
+        guard: NEVER, generation: 0, tag: 0, before_guard: NEVER, before_generation: 0, before_tag: 0, newest: 0
+        slots: std.Vec.filled(MEMO_SLOTS, NO_ENTRY)
+    }
+}
+
+/// The dispatch id at a guest address, or 0 when compiled code must return to dispatch.
+@inline
+pub fn Machine.dispatch_id<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, target: u32) -> u32 { region_or_none(machine.place_id(cpu, target)) }
+
+/// The same, but also `RELOCATED` and `BOUNDARY`.
+@inline
+fn Machine.place_id<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, target: u32) -> u32 {
+    if machine.force_fallback { return 0 }
+    let guard = call_guard(machine.flow.call_epoch, cpu.msr)
+    machine.memo.lookups += 1
+    if machine.memo.guard != guard || machine.memo.generation != machine.code.generation {
+        machine.memo.switch_to(guard, machine.code.generation)
+    }
+    let slot = memo_slot(target)
+    let key = entry_key(target, machine.memo.tag)
+    let entry = machine.memo.slots[slot]
+    if entry.key == key {
+        machine.memo.hits += 1
+        return entry.id
+    }
+    let id = machine.bound_id(cpu, target)
+    machine.memo.slots[slot] = KnownEntry { key, id }
+    id
+}
+
+@inline(never)
+fn DispatchMemo.switch_to(mut memo: DispatchMemo, guard: u64, generation: u64) {
+    let tag = memo.before_tag
+    let back = memo.before_guard == guard && memo.before_generation == generation
+    memo.before_guard = memo.guard
+    memo.before_generation = memo.generation
+    memo.before_tag = memo.tag
+    memo.guard = guard
+    memo.generation = generation
+    if back {
+        memo.tag = tag
+        return
+    }
+    memo.newest = memo.newest.wrapping_add(1)
+    if memo.newest == 0 {
+        refill(mut memo.slots, NO_ENTRY)
+        memo.before_guard = NEVER
+        memo.newest = 1
+        memo.wraps = memo.wraps.wrapping_add(1)
+    }
+    memo.tag = memo.newest
+    memo.resets += 1
+}
+
+/// The dispatch id bound at a guest address, or 0.
+@inline
+pub fn Machine.bound_id<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, target: u32) -> u32 {
+    let offset = target ^ 0x8000_0000
+    if offset < machine.boot_bytes && target & 3 == 0 && cpu.msr & ppc.MSR_IR != 0 { return machine.code.entry_at(offset) }
+    if machine.instructions.address(cpu, target) is .Some(physical) { machine.code.entry_at(physical) } else { 0 }
+}
+
+/// Whether compiled code may treat a region's addresses as physical ones moved as a whole.
+@inline
+pub fn Machine.region_is_mapped<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, from: u32, to: u32) -> bool {
+    if (from ^ to) < 0x1000 { return true }
+    if (from ^ to) < 0x2_0000 { return machine.instructions.links(cpu, from, to) }
+    ((from ^ 0x8000_0000) | (to ^ 0x8000_0000)) < machine.boot_bytes || machine.instructions.links(cpu, from, to)
+}
+
+/// Checks the mapping and the binding of a region that is about to run from its block `entry`.
+pub fn Machine.region_may_enter<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, base: u32, end: u32, number: u32, entry: u32) -> bool {
+    if !machine.instructions.valid && cpu.msr & ppc.MSR_IR != 0 { return false }
+    if !machine.region_is_mapped(cpu, base, end) { return false }
+    if machine.code.sections.is_empty() { return true }
+    let id = (number << machine.code.region_bits) | entry
+    id != 0 && machine.bound_id(cpu, cpu.pc) == id
+}

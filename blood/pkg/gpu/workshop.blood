@@ -1,0 +1,498 @@
+/// Pipelines compiled by tasks of their own (spec 04d), so that the queue goes on whatever the
+/// renderer does. `serve_orders` runs in each of the tasks; the renderers of a `Device` hand their
+/// queues over (`compiler.blood` has the order of the work) and take what is finished.
+///
+/// The tasks write the shaders too, and hold no lock while they or the back end compile: `gfx.Gpu`
+/// takes its own only around the call.
+namespace gpu
+
+/// A piece of work of one renderer.
+struct Order {
+    /// Who asked: a number for each life of a renderer's compiler.
+    owner: u64
+    rank: Rank
+    work: Work
+    samples: u32
+    replaces: bool
+    /// The shader, once it is there.
+    module: gfx.Shader = gfx.Shader {}
+}
+
+struct Made { owner: u64, work: Work, pipeline: gfx.Pipeline, module: gfx.Shader }
+
+/// A shader of one owner; without a key it is the general one.
+@derive(Eq)
+priv struct ModuleKey { owner: u64, shader: Option<ShaderKey> }
+
+impl std.Hash for ModuleKey {
+    fn hash(k: ModuleKey) -> u64 { mix(k.owner, if k.shader is .Some(own) { own.hash() } else { 0 }) }
+}
+
+priv enum Module {
+    /// A task compiles it. These orders wait for it, and then go back into the queues.
+    Coming(Vec<Order>)
+    Ready(gfx.Shader)
+}
+
+/// The kinds of work, the first one first.
+@derive(Copy, Eq, std.arena.Ordinal)
+enum Rank {
+    General
+    Wanted
+    Listed
+    Later
+}
+
+pub struct Orders {
+    waiting: [std.VecDeque<Order>; 4]
+    /// Taken by a task, and not yet by the renderer.
+    current: Vec<(u64, Work)> = Vec.new()
+    made: Vec<Made> = Vec.new()
+    modules: Map<ModuleKey, Module> = Map.new()
+    is_closing: bool = false
+}
+
+/// The renderers' side.
+linear struct Counter {
+    orders: std.sync.Shared<std.sync.Mutex<Orders>>
+    work: std.sync.Sink<bool>
+    done: std.sync.Channel<bool>
+}
+
+/// How a renderer reaches the tasks that compile for it. A service, because the browser's program has the same
+/// renderers but no locks between threads: Blood refuses a program for it that could reach one, and a layer that is
+/// not provided is not reached.
+pub service Workshop {
+    /// False where the renderer asks the back end itself; then nothing else here may be called.
+    fn has_tasks() -> bool
+    /// Hands orders over. One of a kind that a listed or later order has already takes its place.
+    fn place_orders(move orders: Vec<Order>)
+    /// What the tasks have made for `owner`.
+    fn collect_made(owner: u64) -> Vec<Made>
+    /// Takes an order back, for the renderer to do it now. False when a task has it already: then its
+    /// turn has come, and `await_made` waits for no other work than that.
+    fn take_back(owner: u64, work: Work) -> bool
+    /// Waits until the tasks have made something, perhaps for another renderer.
+    fn await_made()
+    /// The time, in ns.
+    fn now() -> u64
+    /// The shader of `key`, if a task has made it.
+    fn module_made(owner: u64, key: ShaderKey) -> Option<gfx.Shader>
+    /// Drops what `owner` has in the queues, and what waits for a shader. Returns whether tasks still work for it.
+    fn cancel_orders(owner: u64) -> bool
+    /// Forgets the shaders made for `owner`, whose work is over. Returns them: the general one, and the others.
+    fn take_modules(owner: u64) -> (Option<gfx.Shader>, Vec<gfx.Shader>)
+}
+
+/// The renderer compiles through its back end alone: the browser, and programs without tasks.
+pub layer NoWorkshop: Workshop {
+    fn has_tasks() -> bool { false }
+    fn place_orders(move orders: Vec<Order>) { no_workshop() }
+    fn collect_made(owner: u64) -> Vec<Made> { no_workshop() }
+    fn take_back(owner: u64, work: Work) -> bool { no_workshop() }
+    fn await_made() { no_workshop() }
+    fn now() -> u64 { no_workshop() }
+    fn module_made(owner: u64, key: ShaderKey) -> Option<gfx.Shader> { no_workshop() }
+    fn cancel_orders(owner: u64) -> bool { no_workshop() }
+    fn take_modules(owner: u64) -> (Option<gfx.Shader>, Vec<gfx.Shader>) { no_workshop() }
+}
+
+/// The tasks behind a handle of `open_workshop`.
+pub layer SharedWorkshop(counter: u64): Workshop needs { std.sys.Clock } {
+    fn has_tasks() -> bool { true }
+    fn place_orders(move orders: Vec<Order>) { if !orders.is_empty() { at_counter(counter) { mut c => c.place(orders) } } }
+    fn collect_made(owner: u64) -> Vec<Made> { at_counter(counter) { mut c => c.collect(owner) } }
+    fn take_back(owner: u64, work: Work) -> bool { at_counter(counter) { mut c => c.take_back(owner, work) } }
+    fn await_made() { at_counter(counter) { mut c => c.await_made() } }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn module_made(owner: u64, key: ShaderKey) -> Option<gfx.Shader> {
+        at_counter(counter) { mut c => c.module_of(ModuleKey { owner, shader: .Some(key.clone()) }) }
+    }
+    fn cancel_orders(owner: u64) -> bool { at_counter(counter) { mut c => c.cancel(owner) } }
+    fn take_modules(owner: u64) -> (Option<gfx.Shader>, Vec<gfx.Shader>) { at_counter(counter) { mut c => c.take_modules(owner) } }
+}
+
+priv const COUNTER: std.hot.BoxKey<Counter> = std.hot.box_key<Counter>()
+
+/// A workshop: the orders, what wakes a task (a word for each order), what wakes the graphics task
+/// when something is made, and the handle for `SharedWorkshop`. The graphics task alone may use that.
+/// `release_workshop` ends both.
+pub fn open_workshop() -> (std.sync.Shared<std.sync.Mutex<Orders>>, std.sync.Channel<bool>, std.sync.Sink<bool>, u64) {
+    let none = Orders { waiting: [std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new()] }
+    let orders = std.sync.Shared.new_mutex<Orders>(move none)
+    let work = std.sync.Channel.unbounded<bool>()
+    let done = std.sync.Channel.new<bool>(1)
+    let (theirs, sink) = (orders.share(), done.sink())
+    let counter = match std.hot.try_box_new<Counter>(Counter { orders: move theirs, work: work.sink(), done: move done }) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            Counter.release(move back)
+            no_workshop()
+        }
+    }
+    (move orders, move work, move sink, counter)
+}
+
+/// Ends the tasks after what they are doing now.
+pub fn close_workshop(orders: std.sync.Shared<std.sync.Mutex<Orders>>, work: std.sync.Channel<bool>) {
+    orders.with_mutex { mut o => o.is_closing = true }
+    work.close()
+}
+
+/// After the tasks and the renderers have ended.
+pub fn release_workshop(move orders: std.sync.Shared<std.sync.Mutex<Orders>>, move work: std.sync.Channel<bool>, move done: std.sync.Sink<bool>, counter: u64) {
+    Counter.release(std.hot.box_into_inner<Counter>(counter))
+    std.sync.Sink.release(move done)
+    std.sync.Channel.release(move work)
+    std.sync.Shared.release_mutex(move orders)
+}
+
+priv fn Counter.release(move c: Counter) {
+    let Counter { orders, work, done } = move c
+    std.sync.Sink.release(move work)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release_mutex(move orders)
+}
+
+priv fn Orders.next(mut o: Orders) -> Option<Order> {
+    if o.is_closing { return .None }
+    for rank in 0..4u64 {
+        if o.waiting[rank].pop_front() is .Some(order) {
+            o.current.push((order.owner, order.work.clone()))
+            return .Some(move order)
+        }
+    }
+    .None
+}
+
+/// What a task does about an order's shader.
+priv enum NextStep { Compile(gfx.Shader), MakeModule, Leave }
+
+priv fn Orders.step(mut o: Orders, order: Order) -> NextStep {
+    if !order.module.is_none() { return .Compile(order.module) }
+    let key = order.module_key()
+    if o.modules.remove(key) is .Some(state) {
+        match move state {
+            .Ready(module) => {
+                o.modules.insert(key, .Ready(module))
+                .Compile(module)
+            }
+            .Coming(orders) => {
+                let waiting = move orders
+                waiting.push(order.clone())
+                o.modules.insert(key, .Coming(move waiting))
+                .Leave
+            }
+        }
+    } else {
+        o.modules.insert(key, .Coming(Vec.new()))
+        .MakeModule
+    }
+}
+
+/// Notes a shader that was made, and puts back the orders that waited for it, each ahead of its kind. No task has
+/// them then, so a renderer can still take them back. Returns how many.
+priv fn Orders.finish_module(mut o: Orders, order: Order, module: gfx.Shader) -> u64 {
+    let key = order.module_key()
+    let waited: Vec<Order> = match o.modules.remove(key) {
+        .Some(.Coming(orders)) => move orders
+        _ => Vec.new()
+    }
+    o.modules.insert(key, .Ready(module))
+    let count = waited.len()
+    for at in 0..count {
+        let other = waited[count - 1 - at].clone()
+        o.forget(other.owner, other.work)
+        let rank = other.rank.index()
+        o.waiting[rank].push_front(Order { module, ..other })
+    }
+    count
+}
+
+/// Notes that no task has this work any more.
+priv fn Orders.forget(mut o: Orders, owner: u64, work: Work) { o.current.retain({ order => order.0 != owner || order.1 != work }) }
+
+priv fn Order.module_key(o: Order) -> ModuleKey {
+    ModuleKey { owner: o.owner, shader: match o.work { .General(_) => .None, .Exact(job) => .Some(job.key.shader.clone()) } }
+}
+
+priv fn Order.make_module(o: Order) -> gfx.Shader needs { gfx.Gpu } {
+    match o.work {
+        .General(_) => general_shader(o.samples > 1)
+        .Exact(job) => job.key.shader.compile(o.samples > 1, o.replaces)
+    }
+}
+
+priv fn Order.compile(o: Order, module: gfx.Shader) -> gfx.Pipeline needs { gfx.Gpu } {
+    match o.work {
+        .General(fixed) => gfx.Gpu.create_pipeline(fixed.desc(module, o.samples, shader.ALL_INPUTS, false))
+        .Exact(job) => gfx.Gpu.create_pipeline(job.key.desc(module, o.samples, job.depth_buffer, o.replaces))
+    }
+}
+
+/// Compiles until the workshop closes.
+pub fn serve_orders(orders: std.sync.Shared<std.sync.Mutex<Orders>>, work: std.sync.Channel<bool>, done: std.sync.Sink<bool>) needs { gfx.Gpu } {
+    loop {
+        let _ = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        while orders.with_mutex({ mut o => o.next() }) is .Some(order) { fill(orders, work, done, order) }
+    }
+}
+
+priv fn fill(orders: std.sync.Shared<std.sync.Mutex<Orders>>, work: std.sync.Channel<bool>, done: std.sync.Sink<bool>, order: Order) needs { gfx.Gpu } {
+    let module = gfx.Shader {}
+    match orders.with_mutex({ mut o => o.step(order) }) {
+        .Compile(ready) => module = ready
+        .Leave => return
+        .MakeModule => {
+            module = order.make_module()
+            let resumed = orders.with_mutex { mut o => o.finish_module(order, module) }
+            for _ in 0..resumed { let _ = work.send(true) }
+            // A renderer that waits for one of them can take it back now.
+            if resumed != 0 { let _ = done.try_send(true) }
+        }
+    }
+    let made = Made { owner: order.owner, work: order.work.clone(), pipeline: order.compile(module), module }
+    orders.with_mutex { mut o => o.made.push(made.clone()) }
+    let _ = done.try_send(true)
+}
+
+// The renderers' side.
+
+priv fn at_counter<R: ?Discard>(handle: u64, f: |mut Counter| -> R) -> R {
+    match std.hot.try_box_lease(handle, COUNTER) {
+        .Claimed { value } => {
+            let (lease, own) = value
+            let result = f(mut own)
+            std.hot.box_restore(move lease, move own)
+            result
+        }
+        .Invalid => no_workshop()
+        .Busy => no_workshop()
+    }
+}
+
+priv fn no_workshop<T: ?Discard>() -> T {
+    assert false
+    no_workshop()
+}
+
+priv fn Counter.place(c: Counter, orders: Vec<Order>) {
+    c.orders.with_mutex { mut o => for item in orders { o.place(item) } }
+    for _ in 0..orders.len() { let _ = c.work.send(true) }
+}
+
+priv fn Orders.has_taken(o: Orders, owner: u64, work: Work) -> bool {
+    for taken in o.current { if taken.0 == owner && taken.1 == work { return true } }
+    false
+}
+
+/// Takes an order out of the queues.
+priv fn Orders.withdraw(mut o: Orders, owner: u64, work: Work) {
+    for rank in 0..4u64 {
+        let kept: std.VecDeque<Order> = std.VecDeque.new()
+        while o.waiting[rank].pop_front() is .Some(order) {
+            if order.owner != owner || order.work != work { kept.push_back(move order) }
+        }
+        o.waiting[rank] = move kept
+    }
+}
+
+priv fn Orders.place(mut o: Orders, order: Order) {
+    if o.has_taken(order.owner, order.work) { return }
+    if order.rank == .Wanted || order.rank == .General { o.withdraw(order.owner, order.work) }
+    o.waiting[order.rank.index()].push_back(order.clone())
+}
+
+priv fn Counter.collect(c: Counter, owner: u64) -> Vec<Made> { c.orders.with_mutex { mut o => o.collect(owner) } }
+
+priv fn Orders.collect(mut o: Orders, owner: u64) -> Vec<Made> {
+    let taken: Vec<Made> = Vec.new()
+    if !o.made.any({ made => made.owner == owner }) { return taken }
+    let kept: Vec<Made> = Vec.new()
+    for made in std.mem.take(mut o.made) {
+        if made.owner != owner {
+            kept.push(made.clone())
+            continue
+        }
+        o.forget(owner, made.work)
+        taken.push(made.clone())
+    }
+    o.made = move kept
+    taken
+}
+
+priv fn Counter.take_back(c: Counter, owner: u64, work: Work) -> bool {
+    c.orders.with_mutex { mut o =>
+        let is_free = !o.has_taken(owner, work)
+        if is_free { o.withdraw(owner, work) }
+        is_free
+    }
+}
+
+priv fn Counter.await_made(c: Counter) { let _ = try { c.done.recv()? } catch { std.sync.ChannelClosed { .. } => false } }
+
+priv fn Counter.module_of(c: Counter, key: ModuleKey) -> Option<gfx.Shader> { c.orders.with_mutex { mut o => o.module_of(key) } }
+
+priv fn Orders.module_of(o: Orders, key: ModuleKey) -> Option<gfx.Shader> {
+    if o.modules.lookup(key) is .Some(.Ready(module)) { .Some(module) } else { .None }
+}
+
+priv fn Counter.cancel(c: Counter, owner: u64) -> bool { c.orders.with_mutex { mut o => o.cancel(owner) } }
+
+priv fn Orders.cancel(mut o: Orders, owner: u64) -> bool {
+    for rank in 0..4u64 {
+        let kept: std.VecDeque<Order> = std.VecDeque.new()
+        while o.waiting[rank].pop_front() is .Some(order) { if order.owner != owner { kept.push_back(move order) } }
+        o.waiting[rank] = move kept
+    }
+    let keys: Vec<ModuleKey> = Vec.new()
+    for key in o.modules.keys_view() { if key.owner == owner { keys.push(key.clone()) } }
+    for key in keys {
+        if o.modules.remove(key) is .Some(state) {
+            let kept: Module = match move state {
+                .Ready(module) => .Ready(module)
+                .Coming(parked) => {
+                    for order in parked { o.forget(owner, order.work) }
+                    .Coming(Vec.new())
+                }
+            }
+            o.modules.insert(key.clone(), move kept)
+        }
+    }
+    o.current.any({ order => order.0 == owner })
+}
+
+priv fn Counter.take_modules(c: Counter, owner: u64) -> (Option<gfx.Shader>, Vec<gfx.Shader>) { c.orders.with_mutex { mut o => o.take_modules(owner) } }
+
+priv fn Orders.take_modules(mut o: Orders, owner: u64) -> (Option<gfx.Shader>, Vec<gfx.Shader>) {
+    let general: Option<gfx.Shader> = .None
+    let others: Vec<gfx.Shader> = Vec.new()
+    let keys: Vec<ModuleKey> = Vec.new()
+    for key in o.modules.keys_view() { if key.owner == owner { keys.push(key.clone()) } }
+    for key in keys {
+        if o.modules.remove(key) is .Some(.Ready(module)) {
+            if key.shader is .None { general = .Some(module) } else { others.push(module) }
+        }
+    }
+    (general, others)
+}
+
+priv fn general_order(rank: Rank, fixed: FixedState) -> Order { Order { owner: 7, rank, work: .General(fixed), samples: 1, replaces: false } }
+
+/// Orders whose shader a task is compiling go back into the queues with it, and a renderer that ends drops them.
+test "what waits for a shader can be dropped" {
+    let fixed = startup_variants()
+    let o = Orders { waiting: [std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new()] }
+    for at in 0u64..4 { o.place(general_order(if at == 2 { .Later } else { .General }, fixed[at])) }
+    // The first one's task makes the shader, and the others wait for it.
+    let made: Vec<Order> = Vec.new()
+    while o.next() is .Some(order) {
+        let step = o.step(order)
+        if step is .MakeModule { made.push(move order) } else { assert step is .Leave }
+    }
+    assert made.len() == 1 && o.current.len() == 4
+    let module = gfx.Shader { bits: 5 }
+    assert o.finish_module(made[0], module) == 3
+    // They keep their order, and no task has them.
+    assert o.current.len() == 1 && o.waiting[Rank.General.index()].len() == 2 && o.waiting[Rank.Later.index()].len() == 1
+    let .Some(next) = o.next() else { assert false }
+    assert next.work == .General(fixed[1]) && next.module == module
+    // Two are being compiled now. The others are dropped.
+    assert o.cancel(7)
+    assert o.next() is .None && o.current.len() == 2
+
+    // Dropped while the shader is being compiled, only the task that compiles it is left.
+    let early = Orders { waiting: [std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new()] }
+    for at in 0u64..3 { early.place(general_order(.General, fixed[at])) }
+    while early.next() is .Some(order) { let _ = early.step(order) }
+    assert early.cancel(7) && early.current.len() == 1
+    assert early.finish_module(made[0], module) == 0 && early.next() is .None
+}
+
+/// A clock that goes on by a millisecond at each look.
+priv layer CountingClock(looks: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock {
+    fn now() -> u64 {
+        looks.with_mutex { mut count =>
+            count += 1
+            count * 1_000_000
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(at: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(time: std.time.Duration) {}
+}
+
+/// A draw of its own shader for each `number`, whose state the general pipeline has a variant for.
+priv fn first_visit(number: u32) -> render.Draw {
+    let words = gx.State.new().register_words().to_vec()
+    // The BP registers come last, before their mask.
+    let first = words.len() - 257
+    words[first + 0x41] = 0x18
+    words[first + 0xc0] = number
+    let state = gx.State.from_register_words(words) ?? gx.State.new()
+    render.Draw { state, primitive: .Triangles, vertices: .Decoded { vertices: Vec.new() }, inputs: render.Inputs {} }
+}
+
+/// Chooses the pipeline for a draw. Returns whether the general one draws it.
+priv fn visit(mut e: Renderer, mut d: Device, number: u32) -> bool needs { gfx.Gpu, Workshop } {
+    let (draw, maps) = (first_visit(number), DrawMaps { present: 0, gradients: 0 })
+    let plan = Plan.new(draw, maps, 1, 0, LogicMode {})
+    e.select_pipeline(mut d, mut plan, draw, maps)
+    plan.general
+}
+
+/// What a task of the workshop would do, one order at a time.
+priv fn work_off(orders: std.sync.Shared<std.sync.Mutex<Orders>>, work: std.sync.Channel<bool>, done: std.sync.Sink<bool>) needs { gfx.Gpu } {
+    while orders.with_mutex({ mut o => o.next() }) is .Some(order) { fill(orders, work, done, order) }
+}
+
+test "a field compiles its own pipelines until its time is up" {
+    let gpu = std.sync.Shared.new_mutex<gfx.Null>(gfx.Null.new())
+    defer std.sync.Shared.release_mutex(move gpu)
+    let looks = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move looks)
+    let (orders, work, done, counter) = open_workshop()
+    provide { gfx.NullGpu(gpu), CountingClock(looks), std.tasks.Tasks.Deterministic } { provide { SharedWorkshop(counter) } {
+        let d = Device.new()
+        let e = try { Renderer.create(mut d, Options { scale: 1, efb_readbacks: false })? } catch { Refused { .. } => assert false }
+        e.draw_while_compiling(mut d)
+        work_off(orders, work, done)
+        e.pump_compiler(mut d)
+        let ahead = e.stats.pipelines_ahead
+
+        // Without time, everything is left to the workshop.
+        assert visit(mut e, mut d, 1) && e.stats.pipelines == 0
+        work_off(orders, work, done)
+        assert !visit(mut e, mut d, 1) && e.stats.pipelines == 0 && e.stats.pipelines_ahead == ahead + 1
+
+        // Each compilation takes a millisecond here: two fit, and the rest of the field is drawn generally.
+        d.allow_first_visits(2_000_000)
+        assert !visit(mut e, mut d, 2) && !visit(mut e, mut d, 3) && visit(mut e, mut d, 4) && visit(mut e, mut d, 5)
+        assert e.stats.pipelines == 2
+        // What the renderer compiled is not in the workshop's queue as well.
+        work_off(orders, work, done)
+        assert !visit(mut e, mut d, 4) && !visit(mut e, mut d, 5)
+        assert e.stats.pipelines == 2 && e.stats.pipelines_ahead == ahead + 3
+
+        // One still queued there is taken back.
+        assert visit(mut e, mut d, 6)
+        d.allow_first_visits(2_000_000)
+        assert !visit(mut e, mut d, 6) && e.stats.pipelines == 3
+        assert orders.with_mutex({ mut o => o.next() }) is .None
+
+        // One that a task compiles at that moment is waited for, and not made twice.
+        d.allow_first_visits(0)
+        assert visit(mut e, mut d, 7)
+        let .Some(taken) = orders.with_mutex({ mut o => o.next() }) else { assert false }
+        d.allow_first_visits(2_000_000)
+        scope {
+            let task = fork { fill(orders, work, done, taken) }
+            assert !visit(mut e, mut d, 7)
+            task.join_ok()
+        }
+        assert e.stats.pipelines == 3 && e.stats.pipelines_ahead == ahead + 4
+        e.close(mut d)
+    } }
+    close_workshop(orders, work)
+    release_workshop(move orders, move work, move done, counter)
+}

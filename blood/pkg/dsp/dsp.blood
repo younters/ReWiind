@@ -1,0 +1,498 @@
+/// The audio DSP: its state, its memories and trial runs that can be undone.
+namespace dsp
+
+/// Data-space hardware registers are accessed through this interface.
+pub trait Bus {
+    fn read_register(mut bus: Self, address: u16) -> u16;
+    fn write_register(mut bus: Self, address: u16, value: u16);
+
+    fn dma(mut bus: Self, length: u16, mut instructions: [u16], mut data: [u16]) {
+        Bus.write_register(mut bus, 0xffcb, length)
+    }
+
+    /// Whether the next DMA may write instruction memory. A bus with unknown DMA behavior must
+    /// keep the conservative default.
+    fn dma_changes_instruction_memory(bus: Self) -> bool { true }
+
+    fn take_interrupts(mut bus: Self) -> u8 { 0 }
+}
+
+/// Decides at each backward edge of `Core.run_iram_prefix` whether the prefix stops there.
+pub trait EdgeFilter {
+    /// Called at a backward edge with the state after its slot; true stops the prefix.
+    fn stop(mut edges: Self, core: Core) -> bool;
+
+    /// The prefix is at the start of a loop of one slot, which repeats only changing the loop
+    /// counter (`Core.loop_counter`), one less after each repeat. Returns how many of the next
+    /// `repeats` repeats `stop` would let pass, so that the prefix can run them without calling it.
+    /// `passed` then counts those that ran.
+    fn passable(mut edges: Self, core: Core, repeats: u32) -> u32 { 0 }
+
+    /// Accounts for `count` repeats that passed as `passable` allowed.
+    fn passed(mut edges: Self, count: u32) {}
+}
+
+/// Result of one execution step.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    None
+    Halted
+    Rom { address: u16 }
+    Unassigned { address: u16, word: u16 }
+    StackRange { register: u8 }
+}
+
+/// Complete processor state. Instruction, data, coefficient, and optional IROM contents are saved.
+pub struct Core {
+    priv regs: Registers
+    priv pc: u16
+    /// The raised exceptions, a bit per level.
+    priv pending: u8
+    priv imem: InstructionMemory
+    priv dmem: Vec<u16>
+    priv coef: Vec<u16>
+    priv irom: InstructionMemory
+    priv irom_loaded: bool
+    priv defer_exception: bool
+    priv loop_atomic: bool
+    /// The first stack that overflowed or underflowed in this step.
+    priv range_event: Option<u8>
+    /// Data memory words overwritten during a trial, with their old values.
+    priv undo: Vec<(u16, u16)>
+    priv tracking: WriteTracking
+    priv watched: [(u16, u16); 16]
+    /// Watched writes, or one more than fit.
+    priv watch_count: u64
+    /// Prefixes step every slot through the interpreter (`set_reference_prefix`).
+    priv reference_prefix: bool
+}
+
+@derive(Copy, Eq)
+priv enum WriteTracking { None, Trial, Watch }
+
+const WATCHED_WRITES: u64 = 16
+
+/// The exception levels that exist, as `Core.pending` holds them.
+const EXCEPTIONS: u8 = 0xb8
+
+/// Processor state outside its memories, for trial rewind or exact comparison.
+@derive(Eq)
+pub struct Trial {
+    priv regs: Registers
+    priv pc: u16
+    priv pending: u8
+    priv defer_exception: bool
+    priv loop_atomic: bool
+    priv range_event: Option<u8>
+}
+
+/// A point within a trial (`Core.trial_mark`).
+pub struct Mark {
+    priv state: Trial
+    priv undo: u64
+}
+
+/// `Core.loop_counter` at the mark.
+@inline
+pub fn Mark.loop_counter(mark: Mark) -> u16 { mark.state.regs.stacks[LOOP_COUNTS].words[0] }
+
+/// The effect of a trial's steps (`Core.trial_outcome`), to apply with `Core.adopt`.
+pub struct Outcome {
+    priv state: Trial
+    priv writes: Vec<(u16, u16)>
+}
+
+pub fn Core.new() -> Core {
+    let coef = Vec.filled(2048, 0u16)
+    for table in 0..4u64 {
+        for phase in 0..128u64 {
+            let offset = table * 512 + phase * 4
+            coef[offset + 1] = ((32767 * (128 - phase) + 64) / 128).to_u16()
+            coef[offset + 2] = ((32767 * phase + 64) / 128).to_u16()
+        }
+    }
+    core_from(Trial { regs: Registers {}, pc: 0, pending: 0, defer_exception: false, loop_atomic: false,
+        range_event: .None }, Vec.filled(INSTRUCTION_WORDS, 0u16), Vec.filled(4096, 0u16), move coef, .None)
+}
+
+priv fn core_from(
+    state: Trial,
+    move instructions: Vec<u16>,
+    move data: Vec<u16>,
+    move coefficients: Vec<u16>,
+    move rom: Option<Vec<u16>>,
+) -> Core {
+    let irom_loaded = rom.is_some()
+    Core {
+        regs: state.regs.clone(),
+        pc: state.pc,
+        pending: state.pending,
+        imem: InstructionMemory { words: move instructions },
+        dmem: move data,
+        coef: move coefficients,
+        irom: InstructionMemory { words: rom.unwrap_or([]) },
+        irom_loaded,
+        defer_exception: state.defer_exception,
+        loop_atomic: state.loop_atomic,
+        range_event: state.range_event,
+        undo: [],
+        tracking: .None,
+        watched: [(0, 0); 16],
+        watch_count: 0,
+        reference_prefix: false,
+    }
+}
+
+/// Starts steps that `end_trial` will undo. They must not write instruction memory, which only DMA
+/// does; a trial's bus stops before DMA.
+pub fn Core.begin_trial(mut core: Core) -> Trial {
+    core.undo.clear()
+    core.tracking = .Trial
+    core.state_snapshot()
+}
+
+/// The state during a trial, to `rewind` to later in the same trial.
+@inline
+pub fn Core.trial_mark(core: Core) -> Mark { Mark { state: core.state_snapshot(), undo: core.undo.len() } }
+
+/// Checks whether a trial returned to the processor and data memory state at `mark`. As with
+/// rewind, the mark must come from the current trial.
+@inline
+pub fn Core.trial_matches(core: Core, mark: Mark) -> bool {
+    core.state_matches(mark) && (core.undo.len() == mark.undo || trial_memory_matches(core, mark.undo))
+}
+
+/// The counter of the innermost loop, as the top of the loop counter stack would be if the stack
+/// is not empty.
+@inline
+pub fn Core.loop_counter(core: Core) -> u16 { core.regs.stacks[LOOP_COUNTS].words[0] }
+
+/// Checks only the processor state outside data memory against `mark`, a necessary condition of
+/// `trial_matches`.
+@inline
+pub fn Core.state_matches(core: Core, mark: Mark) -> bool {
+    let state = mark.state
+    core.pc == state.pc && core.pending == state.pending && core.defer_exception == state.defer_exception
+        && core.loop_atomic == state.loop_atomic && core.range_event == state.range_event
+        && core.regs == state.regs
+}
+
+@cold
+priv fn trial_memory_matches(core: Core, from: u64) -> bool {
+    // The first undo entry for each address is its value at the mark.
+    let seen: [u64; 64] = [0; 64]
+    let at = from
+    while at < core.undo.len() {
+        let (address, value) = core.undo[at]
+        let word = (address / 64).to_u64()
+        let bit = 1u64 << (address % 64).to_u64()
+        if seen[word] & bit == 0 && core.dmem[address.to_u64()] != value { return false }
+        seen[word] |= bit
+        at += 1
+    }
+    true
+}
+
+/// Undoes the trial's steps after `mark`.
+pub fn Core.rewind(mut core: Core, mark: Mark) {
+    undo_writes(mut core, mark.undo)
+    set_state(mut core, mark.state)
+}
+
+priv fn undo_writes(mut core: Core, from: u64) {
+    let at = core.undo.len()
+    while at > from {
+        at -= 1
+        let (address, value) = core.undo[at]
+        core.dmem[address.to_u64()] = value
+    }
+    core.undo.truncate(from)
+}
+
+/// What the trial's steps so far did: the state now and the data memory words written.
+pub fn Core.trial_outcome(core: Core) -> Outcome {
+    let outcome = Outcome { state: core.state_snapshot(), writes: Vec.with_capacity(core.undo.len()) }
+    core.update_trial_outcome(mut outcome)
+    outcome
+}
+
+/// Captures the current trial using the outcome's existing write buffer.
+pub fn Core.update_trial_outcome(core: Core, mut outcome: Outcome) {
+    outcome.state = core.state_snapshot()
+    outcome.writes.clear()
+    for write in core.undo { outcome.writes.push((write.0, core.dmem[write.0.to_u64()])) }
+}
+
+/// Applies a trial's outcome to the state the trial started from, as if its steps ran.
+pub fn Core.adopt(mut core: Core, outcome: Outcome) {
+    for write in outcome.writes { core.dmem[write.0.to_u64()] = write.1 }
+    set_state(mut core, outcome.state)
+}
+
+/// Starts or resets a bounded record of interpreter DMEM writes.
+@inline
+pub fn Core.watch_data_writes(mut core: Core) {
+    core.tracking = .Watch
+    core.watch_count = 0
+}
+
+/// Stops tracking interpreter DMEM writes.
+@inline
+pub fn Core.stop_watching_data_writes(mut core: Core) { core.tracking = .None }
+
+/// Whether the current DMEM write watch has exceeded its capacity.
+@inline
+pub fn Core.data_write_watch_overflowed(core: Core) -> bool {
+    core.tracking == .Watch && core.watch_count > WATCHED_WRITES
+}
+
+/// Whether interpreter DMEM writes returned all touched words to their values at the watch. The
+/// caller must exclude bulk memory changes (such as DMA) since starting the watch.
+pub fn Core.watched_data_restored(core: Core) -> bool {
+    if core.tracking != .Watch || core.watch_count > WATCHED_WRITES { return false }
+    for i in 0..core.watch_count {
+        let (address, old) = core.watched[i]
+        if core.dmem[address.to_u64()] != old {
+            // Only the first write to an address recorded its value at the watch.
+            let earlier = false
+            for j in 0..i { earlier = earlier || core.watched[j].0 == address }
+            if !earlier { return false }
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn write_dmem(mut core: Core, address: u16, value: u16) {
+    let at = address.to_u64()
+    if at >= core.dmem.len() { return }
+    if core.tracking != .None { record_write(mut core, address) }
+    core.dmem[at] = value
+}
+
+@inline
+priv fn record_write(mut core: Core, address: u16) {
+    let write = (address, core.dmem[address.to_u64()])
+    if core.tracking == .Trial {
+        core.undo.push(write)
+    } else if core.watch_count < WATCHED_WRITES {
+        core.watched[core.watch_count] = write
+        core.watch_count += 1
+    } else {
+        core.watch_count = WATCHED_WRITES + 1
+    }
+}
+
+/// Captures the processor state outside its memories for an exact comparison.
+@inline
+pub fn Core.state_snapshot(core: Core) -> Trial {
+    Trial {
+        regs: core.regs.clone(),
+        pc: core.pc,
+        pending: core.pending,
+        defer_exception: core.defer_exception,
+        loop_atomic: core.loop_atomic,
+        range_event: core.range_event,
+    }
+}
+
+/// `trial_mark` over an older mark, with one copy of the registers.
+@inline
+pub fn Core.mark_over(core: Core, mut mark: Mark) {
+    mark.state.regs = core.regs.clone()
+    mark.state.pc = core.pc
+    mark.state.pending = core.pending
+    mark.state.defer_exception = core.defer_exception
+    mark.state.loop_atomic = core.loop_atomic
+    mark.state.range_event = core.range_event
+    mark.undo = core.undo.len()
+}
+
+priv fn set_state(mut core: Core, state: Trial) {
+    core.regs = state.regs.clone()
+    core.pc = state.pc
+    core.pending = state.pending
+    core.defer_exception = state.defer_exception
+    core.loop_atomic = state.loop_atomic
+    core.range_event = state.range_event
+}
+
+/// Restores the state saved by `begin_trial`, including every data memory word written.
+pub fn Core.end_trial(mut core: Core, trial: Trial) {
+    undo_writes(mut core, 0)
+    core.commit_trial()
+    set_state(mut core, trial)
+}
+
+/// Keeps the trial's current processor and data memory state and stops tracking writes.
+pub fn Core.commit_trial(mut core: Core) {
+    core.undo.clear()
+    core.tracking = .None
+}
+
+pub fn Core.start(mut core: Core, address: u16) {
+    core.imem.polling.clear()
+    set_state(mut core, Trial { regs: Registers {}, pc: address, pending: 0, defer_exception: false,
+        loop_atomic: false, range_event: .None })
+}
+
+/// Raises an exception; levels other than 3, 4, 5 and 7 are ignored.
+pub fn Core.raise(mut core: Core, level: u8) {
+    if level < 8 { core.pending |= (1u8 << level) & EXCEPTIONS }
+}
+
+@inline
+pub fn Core.pending(core: Core, level: u8) -> bool {
+    level < 8 && core.pending & EXCEPTIONS & 1u8 << level != 0
+}
+
+@inline
+pub fn Core.pc(core: Core) -> u16 { core.pc }
+
+pub fn Core.set_pc(mut core: Core, pc: u16) { core.pc = pc }
+
+pub fn Core.register(core: Core, index: u8) -> u16 { raw(core.regs, index) }
+
+pub fn Core.set_register(mut core: Core, index: u8, value: u16) { put_raw(mut core.regs, index, value) }
+
+/// The sign-extended accumulator; 0 for an index above 1.
+pub fn Core.accumulator(core: Core, index: u64) -> i64 {
+    if index < 2 { signed(core.regs.ac[index]) } else { 0i64 }
+}
+
+pub fn Core.set_accumulator(mut core: Core, index: u64, value: i64) {
+    if index < 2 { core.regs.ac[index] = wrap(value) }
+}
+
+@inline
+pub fn Core.product(core: Core) -> i64 { product_of(core.regs) }
+
+pub fn Core.status(core: Core) -> u16 { core.regs.sr & ~RESERVED }
+
+pub fn Core.set_status(mut core: Core, value: u16) { core.regs.sr = value & ~RESERVED }
+
+pub fn Core.instruction_memory(core: Core) -> [u16] { core.imem.words }
+
+pub fn Core.instruction_memory_mut(mut core: Core) -> [u16] {
+    forget_decoded(mut core.imem)
+    core.imem.words.view_of_mut()
+}
+
+pub fn Core.data_memory(core: Core) -> [u16] { core.dmem }
+
+pub fn Core.data_memory_mut(mut core: Core) -> [u16] { core.dmem.view_of_mut() }
+
+/// Returns false, changing nothing, unless there are 4096 words.
+pub fn Core.load_irom(mut core: Core, words: [u16]) -> bool {
+    if words.len() != INSTRUCTION_WORDS { return false }
+    core.irom = InstructionMemory { words: words.to_vec() }
+    core.irom_loaded = true
+    true
+}
+
+/// The active coefficient ROM, including the configured reference tables.
+pub fn Core.coefficients(core: Core) -> [u16] { core.coef }
+
+/// Returns false, changing nothing, unless there are 2048 words.
+pub fn Core.load_coefficients(mut core: Core, words: [u16]) -> bool {
+    if words.len() != 2048 { return false }
+    core.coef = words.to_vec()
+    true
+}
+
+pub fn Core.valid_state(core: Core) -> bool {
+    core.imem.words.len() == INSTRUCTION_WORDS && core.dmem.len() == 4096 && core.coef.len() == 2048
+        && (!core.irom_loaded || core.irom.words.len() == INSTRUCTION_WORDS) && core.pending & ~EXCEPTIONS == 0
+}
+
+pub fn Core.has_irom(core: Core) -> bool { core.irom_loaded }
+
+/// Return addresses from newest to oldest, borrowed from the core.
+pub fn Core.call_stack_words(core: Core) -> [u16] {
+    core.regs.stacks[CALLS].words[0..core.regs.stacks[CALLS].len.to_u64()]
+}
+
+pub fn Core.call_stack(core: Core) -> Vec<u16> { core.call_stack_words().to_vec() }
+
+/// The newest address that a call instruction, rather than a loop or an exception, was at.
+pub fn Core.caller(core: Core) -> Option<u16> {
+    for i in 0..core.regs.stacks[CALLS].len.to_u64() {
+        let site = core.regs.call_sites[i]
+        if site != 0 { return .Some(site.to_u16()) }
+    }
+    .None
+}
+
+/// Equal state, memories and settings; what is derived from the instructions does not count.
+impl Eq for Core {
+    fn eq(a: Core, b: Core) -> bool {
+        a.state_snapshot() == b.state_snapshot() && a.imem.words == b.imem.words && a.dmem == b.dmem
+            && a.coef == b.coef && a.irom_loaded == b.irom_loaded && a.irom.words == b.irom.words
+            && a.undo == b.undo && a.tracking == b.tracking && a.reference_prefix == b.reference_prefix
+            && (a.tracking != .Watch || same_watch(a, b))
+    }
+}
+
+priv fn same_watch(a: Core, b: Core) -> bool {
+    if a.watch_count != b.watch_count { return false }
+    let used = if a.watch_count < WATCHED_WRITES { a.watch_count } else { WATCHED_WRITES }
+    for i in 0..used {
+        if a.watched[i] != b.watched[i] { return false }
+    }
+    true
+}
+
+/// A register as an instruction reads it: a stack register pops.
+@inline(always)
+priv fn read_register(mut core: Core, index: u8) -> u16 {
+    if is_stack(index) { pop_stack(mut core, one_of_four(index)) } else { raw(core.regs, index) }
+}
+
+/// A register as an instruction writes it: a stack register pushes.
+@inline(always)
+priv fn write_register(mut core: Core, index: u8, value: u16) {
+    if is_stack(index) {
+        push_stack(mut core, one_of_four(index), value)
+    } else if index >= 30 && core.regs.sr & SATURATE != 0 {
+        core.regs.ac[one_of_two(index)] = wrap(middle(value))
+    } else {
+        put_raw(mut core.regs, index, value)
+    }
+}
+
+@inline(always)
+priv fn read_saturating(mut core: Core, index: u8) -> u16 {
+    if index >= 30 {
+        saturating_middle(core.regs.ac[one_of_two(index)], core.regs.sr)
+    } else {
+        read_register(mut core, index)
+    }
+}
+
+priv fn push_stack(mut core: Core, stack: u64, value: u16) {
+    let full = if stack == CALLS { call_push(mut core.regs, value, .None) } else { stack_push(mut core.regs.stacks[stack], stack_depth(stack), value) }
+    if full { note_range(mut core, stack) }
+}
+
+priv fn push_call(mut core: Core, address: u16) {
+    let next = core.pc
+    if call_push(mut core.regs, next, .Some(address)) { note_range(mut core, CALLS) }
+}
+
+@inline
+priv fn pop_stack(mut core: Core, stack: u64) -> u16 {
+    let popped = if stack == CALLS { call_pop(mut core.regs) } else { stack_pop(mut core.regs.stacks[stack]) }
+    if popped is .Some(value) { return value }
+    note_range(mut core, stack)
+    0
+}
+
+@cold
+priv fn note_range(mut core: Core, stack: u64) {
+    if core.range_event is .None { core.range_event = .Some(12 + stack.to_u8()) }
+}
+
+@inline(always)
+priv fn update_address(mut core: Core, register: u64, step: i32) {
+    core.regs.ar[register] = ring_step(core.regs.ar[register], core.regs.wr[register], step)
+}

@@ -1,0 +1,193 @@
+/// The special-purpose registers, and the DMA of the locked cache that two of them start.
+namespace machine
+
+@derive(Copy)
+struct Rule {
+    read: bool
+    /// The bits that a write sets.
+    write: u32
+    user: bool
+    /// Where the value is.
+    index: u16
+}
+
+priv const ALL: u32 = 0xffff_ffff
+
+priv fn supervisor(register: u16, write: u32) -> Rule { Rule { read: true, write, user: false, index: register } }
+priv fn user(register: u16, write: u32) -> Rule { Rule { read: true, write, user: true, index: register } }
+
+/// `.None` for a register that the console does not have.
+priv fn rule(profile: hw_dsp.Profile, register: u16) -> Option<Rule> {
+    let wii = profile == .Wii
+    let block = if register & 1 == 0 { 0xfffe_1fffu32 } else { 0xfffe_007bu32 }
+    if (register >= 528 && register <= 543) || (wii && register >= 560 && register <= 575) { return .Some(supervisor(register, block)) }
+    if register >= 272 && register <= 275 { return .Some(supervisor(register, ALL)) }
+    if register >= 912 && register <= 919 { return .Some(supervisor(register, 0x3f07_3f07)) }
+    if register >= 936 && register <= 942 {
+        // What user code reads of the performance counters.
+        return .Some(Rule { read: true, write: 0, user: true, index: register + 16 })
+    }
+    match register {
+        1 => .Some(user(register, ppc.XER_WRITE_MASK))
+        8 | 9 => .Some(user(register, ALL))
+        18 | 19 | 22 | 26 | 27 | 922 | 923 | 952 | 953 | 954 | 955 | 957 | 958 | 1010 | 1013 => .Some(supervisor(register, ALL))
+        25 => .Some(supervisor(register, 0xffff_01ff))
+        268 | 269 | 943 => .Some(user(register, 0))
+        282 => .Some(supervisor(register, 0x8000_003f))
+        284 | 285 => .Some(Rule { read: false, write: ALL, user: false, index: register })
+        // 959 holds the slots of SDA and USDA (750CL section 2.1.2.6), 1009 the PLL's pins.
+        287 | 959 | 1009 => .Some(supervisor(register, 0))
+        920 => .Some(supervisor(register, 0x70ff_0000))
+        921 => .Some(supervisor(register, 0xffff_ffe0))
+        956 => .Some(supervisor(register, 0xffc0_0000))
+        1008 => .Some(supervisor(register, 0xcbf1_ffed))
+        1011 if wii => .Some(supervisor(register, 0x7f78_0000))
+        1012 | 1018 if wii => .Some(supervisor(register, 0))
+        1017 => .Some(supervisor(register, 0xc06c_0000))
+        1019 => .Some(supervisor(register, 0x0000_01ff))
+        1020 | 1021 => .Some(supervisor(register, 0x3f80_0007))
+        1022 => .Some(supervisor(register, 0x0000_3fff))
+        _ => .None
+    }
+}
+
+/// The write mask of a register that only holds its value, so that reading and writing it do
+/// nothing else, if the processor may use it under `msr`: XER, LR, CTR, DSISR, DAR, SRR0, SRR1,
+/// SPRG0 to 3 and GQR0 to 7.
+pub fn plain_register(profile: hw_dsp.Profile, register: u16, msr: u32) -> Option<u32> {
+    let holds = match register {
+        1 | 8 | 9 | 18 | 19 | 26 | 27 => true
+        _ => (register >= 272 && register <= 275) || (register >= 912 && register <= 919)
+    }
+    if !holds { return .None }
+    let .Some(rule) = rule(profile, register) else { return .None }
+    if rule.user || msr & ppc.MSR_PR == 0 { .Some(rule.write) } else { .None }
+}
+
+/// Reads a register. The clock must be in sync for the time base and the decrementer.
+pub fn Machine.read_special<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+    if register == 268 { return machine.flow.clock.time_base.to_u32() }
+    if register == 269 { return (machine.flow.clock.time_base >> 32).to_u32() }
+    let .Some(rule) = rule(machine.config.profile, register) else { fail .Fault(ppc.ILLEGAL) }
+    if !rule.user && cpu.msr & ppc.MSR_PR != 0 { fail .Fault(ppc.PRIVILEGED) }
+    if !rule.read { fail .Fault(ppc.ILLEGAL) }
+    match register {
+        1 => cpu.xer
+        8 => cpu.lr
+        9 => cpu.ctr
+        287 => machine.config.pvr
+        _ => cpu.spr[rule.index.to_u64()]
+    }
+}
+
+/// Writes a register and does what follows from it.
+pub fn Machine.write_special<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+    let .Some(rule) = rule(machine.config.profile, register) else { fail .Fault(ppc.ILLEGAL) }
+    if cpu.msr & ppc.MSR_PR != 0 && !(rule.user && rule.write != 0) { fail .Fault(ppc.PRIVILEGED) }
+    // Writes that do nothing.
+    if register == 943 || register == 959 || register == 1009 { return }
+    if rule.write == 0 { fail .Fault(ppc.ILLEGAL) }
+    let value = value & rule.write
+    if (register >= 528 && register <= 535) || (register >= 560 && register <= 567) || register == 1011 {
+        // The running block was entered under the old instruction mapping.
+        machine.bump_visibility()
+        machine.instructions.valid = false
+        machine.flow.entry_check_needed = true
+    }
+    if (register >= 536 && register <= 543) || (register >= 568 && register <= 575)
+        || register == 920 || register == 921 || register == 1011 {
+        machine.data.valid = false
+        machine.cancel(GATHER | LOCKED)
+        machine.flow.mask = 0
+    }
+    match register {
+        1 => { cpu.xer = value }
+        8 => { cpu.lr = value }
+        9 => { cpu.ctr = value }
+        22 => {
+            if cpu.spr[22] & 0x8000_0000 == 0 && value & 0x8000_0000 != 0 { machine.flow.clock.decrementer_pending = 1 }
+            cpu.spr[22] = value
+            machine.flow.clock.decrementer_deadline = 0
+            machine.cancel(ENABLE)
+            machine.reclamp_processor(mut cpu)
+        }
+        284 => {
+            machine.flow.clock.time_base = (machine.flow.clock.time_base & 0xffff_ffff_0000_0000) | value.to_u64()
+            machine.cancel(TIME_BASE)
+        }
+        285 => {
+            machine.flow.clock.time_base = (value.to_u64() << 32) | (machine.flow.clock.time_base & 0xffff_ffff)
+            machine.cancel(TIME_BASE)
+        }
+        1008 => {
+            if value & 0x800 != 0 { machine.forget_all_lines(cpu) }
+            cpu.spr[1008] = value & ~0x0c00
+        }
+        1011 => { cpu.spr[1011] = value | 0x8000_0000 }
+        25 => {
+            let had_table = page_table_active(cpu)
+            cpu.spr[25] = value
+            machine.flush_translations()
+            // Blocks from before do not look for direct pages.
+            if !had_table && page_table_active(cpu) { machine.renew_all() }
+        }
+        921 => {
+            cpu.spr[921] = value
+            machine.cancel(GATHER)
+            machine.devices.discard_port()
+            machine.port[0].gather.length = 0
+        }
+        923 => {
+            cpu.spr[923] = value & ~3
+            if value & 3 == 2 && cpu.spr[920] & ppc.HID2_LCE != 0 { machine.locked_transfer(mut cpu, cpu.spr[922], value)? }
+        }
+        _ => { cpu.spr[rule.index.to_u64()] = value }
+    }
+}
+
+/// Stores whole blocks of the locked cache to memory at once, as `write_physical` does one by one. Returns false,
+/// having done nothing, when they must be stored so.
+fn Machine.store_locked<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, memory: u32, cache: u64, bytes: u64) -> bool {
+    if cache >= LOCKED_BYTES || bytes > LOCKED_BYTES - cache || !machine.devices.cx.memory.holds(memory, bytes) { return false }
+    if !machine.devices.note_blocks(memory, bytes) { return false }
+    if memory >= MEM2_BASE {
+        let start = (memory - MEM2_BASE).to_u64()
+        let target = machine.devices.cx.memory.mem2.slice_mut(start, start + bytes)
+        std.slice.copy_bytes(mut target, machine.locked[cache..cache + bytes])
+    } else {
+        let start = memory.to_u64()
+        let target = machine.devices.cx.memory.mem1.slice_mut(start, start + bytes)
+        std.slice.copy_bytes(mut target, machine.locked[cache..cache + bytes])
+    }
+    machine.last_icbi = .None
+    machine.devices.cx.memory.mark(memory, bytes)
+    if machine.devices.copies_pending() { machine.update_mask(cpu) }
+    machine.release_line(cpu, memory, bytes)
+    true
+}
+
+/// Moves blocks of 32 bytes between the locked cache and memory or the graphics port.
+fn Machine.locked_transfer<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, upper: u32, lower: u32) fails { ppc.Error } {
+    let start = upper & ~31
+    let locked = lower & ~31
+    let load = lower & 16 != 0
+    let count = ((upper & 31) << 2) | ((lower >> 2) & 3)
+    let blocks = if count == 0 { 128u32 } else { count }
+    if !load && start != PORT && machine.store_locked(cpu, start, locked.wrapping_sub(LOCKED_BASE).to_u64(), blocks.to_u64() * 32) { return }
+    for block in 0..blocks {
+        let cache = locked.wrapping_add(block * 32).wrapping_sub(LOCKED_BASE).to_u64()
+        if cache >= LOCKED_BYTES { continue }
+        let memory = start.wrapping_add(block * 32)
+        if load {
+            if !machine.devices.cx.memory.holds(memory, 32) { continue }
+            machine.finish_for_load(cpu, memory, 32)?
+            let target = machine.locked.slice_mut(cache, cache + 32)
+            std.slice.copy_bytes(mut target, machine.devices.cx.memory.bytes(memory, 32))
+            machine.release_line(cpu, locked.wrapping_add(block * 32), 32)
+            continue
+        }
+        let bytes: [u8; 32] = [0; 32]
+        std.slice.copy_bytes(mut bytes, machine.locked[cache..cache + 32])
+        if start == PORT { machine.exchange.work.push(.Transfer(bytes)) } else { machine.write_physical(cpu, memory, bytes) }
+    }
+}

@@ -1,0 +1,216 @@
+/// Memory cards as image files: read at the start, and written as the console changes them.
+namespace desktop
+
+pub const NEWER_KEPT: str = "There was a newer save than the one you left with. A copy of it is kept with your saves."
+/// A card that changes all the time is written this often.
+priv const CARD_PAUSE: u64 = 1_000_000_000
+/// And handed to the task that writes this often, so that a trap in the game's task loses no more than that.
+priv const HAND_PAUSE: u64 = 50_000_000
+
+pub enum CardPlace { Empty, Memory, File(str) }
+
+priv struct SlotFile {
+    place: CardPlace
+    megabits: u32
+    fresh: bool = false
+    last_hand: Option<u64> = .None
+    /// The file is not written again before.
+    next_write: u64 = 0
+    /// Something waits for that time.
+    waits: bool = false
+    /// A save state was loaded whose card is not what the file has (spec 06e section 6).
+    diverged: Option<card.Diverged> = .None
+}
+
+pub struct Cards {
+    slots: [SlotFile; 2]
+    /// Something the player should read.
+    notice: Option<str> = .None
+}
+
+/// Where a card is, by its setting: `none`, `memory` or a file.
+pub fn CardPlace.of(setting: Option<str>) -> CardPlace {
+    let .Some(text) = setting else { return .Empty }
+    if text == "none" { .Empty } else if text == "memory" { .Memory } else { .File(text.clone()) }
+}
+
+pub fn Cards.new(places: [CardPlace; 2], sizes: [Option<u32>; 2]) -> Cards {
+    Cards { slots: [SlotFile { place: places[0].clone(), megabits: sizes[0] ?? 16 }, SlotFile { place: places[1].clone(), megabits: sizes[1] ?? 16 }] }
+}
+
+pub fn Cards.take_notice(mut c: Cards) -> Option<str> { std.mem.replace(mut c.notice, .None) }
+
+/// The file's bytes, or nothing without a file.
+priv fn read_card(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SaveFailed } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { fail SaveFailed { reason: "card $path: ${os_text(kind)}" } }
+            .None
+        }
+    }
+}
+
+/// A save state replaced the console's cards. From now on a card file that is not the same gets only
+/// the saves the guest changes, so those made after the state survive.
+pub fn Cards.loaded_state(mut c: Cards) needs { Console, Saves, std.sys.Fs } fails { SaveFailed } {
+    Saves.flush_saves()?
+    for slot in 0..2u64 {
+        c.slots[slot].diverged = .None
+        if c.slots[slot].place is .File(path) {
+            let guest = Console.card_image(slot)
+            let file: Option<Vec<u8>> = if guest is .Some(_) { read_card(path)? } else { .None }
+            if guest is .Some(ours) && (file is .Some(theirs)) { c.slots[slot].diverged = card.Diverged.new(ours, theirs) }
+        }
+    }
+}
+
+/// Puts the cards into the console. `previous` has the cards of the console before a restart, for
+/// those kept in memory.
+pub fn Cards.attach(mut c: Cards, previous: [Option<Vec<u8>>; 2]) needs { Console, Saves, std.sys.Fs } fails { SaveFailed, ConsoleRefused } {
+    // Read back the latest saved image, not the file before it.
+    Saves.flush_saves()?
+    for slot in 0..2u64 {
+        c.slots[slot].diverged = .None
+        let image: Option<Vec<u8>> = match c.slots[slot].place {
+            .Empty => continue
+            .Memory => previous[slot].clone()
+            .File(path) => read_card(path)?
+        }
+        if image is .None {
+            let megabits = c.slots[slot].megabits
+            image = card.format(card.flash_identifier(if slot == 0 { .A } else { .B }, megabits), megabits)
+            if c.slots[slot].place is .File(_) { c.slots[slot].fresh = true }
+        }
+        if move image is .Some(bytes) { Console.insert_card(slot, move bytes)? }
+    }
+}
+
+/// Saves the cards that changed. The last save, at `exit`, waits for the files; otherwise a failure
+/// surfaces at the next one.
+pub fn Cards.persist(mut c: Cards, exit: bool) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } {
+    c.persist_changed(exit, [Console.card_is_changed(0), Console.card_is_changed(1)])?
+}
+
+/// The same with what the console says of each card.
+pub fn Cards.persist_changed(mut c: Cards, exit: bool, cards: [Option<bool>; 2]) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } {
+    for slot in 0..2u64 {
+        let .Some(changed) = cards[slot] else { continue }
+        if !changed && !c.slots[slot].fresh { continue }
+        let path = if c.slots[slot].place is .File(own) { own.clone() } else { continue }
+        let now = std.sys.Clock.now()
+        if !exit && (c.slots[slot].last_hand is .Some(at) && now - at < HAND_PAUSE) { continue }
+        let .Some(image) = Console.card_image(slot) else { continue }
+        c.slots[slot].last_hand = .Some(now)
+        c.save(slot, path, move image, now, exit)?
+    }
+    if exit { Saves.flush_saves()? } else { Saves.check_saves()? }
+}
+
+priv fn Cards.save(mut c: Cards, slot: u64, path: str, move image: Vec<u8>, now: u64, exit: bool) needs { Console, Saves, std.sys.Fs, std.sys.Stdio } fails { SaveFailed } {
+    let context = "card $path"
+    let merged: card.Merged = .File { image: image.clone(), replaced: false }
+    if std.mem.replace(mut c.slots[slot].diverged, .None) is .Some(kept) {
+        let diverged = move kept
+        merged = diverged.update(image)
+        c.slots[slot].diverged = .Some(move diverged)
+    }
+    match merged {
+        .File { image: contents, replaced } => {
+            if replaced {
+                Saves.flush_saves()?
+                try { let _ = std.sys.Fs.copy_file(path, "$path.before-load")? } catch {
+                    std.sys.IoError { kind, .. } => fail SaveFailed { reason: "$context: ${os_text(kind)}" }
+                }
+                c.notice = .Some(NEWER_KEPT.clone())
+            }
+            Saves.submit_file_by(path, contents.clone(), context, c.slots[slot].due(now))
+            c.slots[slot].fresh = false
+            Console.note_card_saved(slot)
+        }
+        .Unfinished => if exit { c.rescue(slot, path, move image, "The game was still saving.") }
+        .Impossible { reason } => c.rescue(slot, path, move image, reason)
+    }
+}
+
+/// When contents handed over now may be written.
+priv fn SlotFile.due(mut f: SlotFile, now: u64) -> u64 {
+    if f.waits && now >= f.next_write {
+        // Those that waited were written then.
+        f.next_write += CARD_PAUSE
+        f.waits = false
+    }
+    f.waits = now < f.next_write
+    if !f.waits { f.next_write = now + CARD_PAUSE }
+    if f.waits { f.next_write } else { now }
+}
+
+/// Writes the console's card beside the file, which stays as it is.
+priv fn Cards.rescue(mut c: Cards, slot: u64, path: str, move image: Vec<u8>, reason: str) needs { Console, Saves, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("card $path: not saved: $reason")
+    c.notice = .Some("This save isn't on the memory card. $reason")
+    Saves.submit_file("$path.unsaved", move image, "card $path")
+    Console.note_card_saved(slot)
+}
+
+/// A console with a card in slot A, for the tests.
+priv struct CardBox { image: Vec<u8>, changed: bool = false }
+
+priv layer BoxedCard(box: std.sync.Shared<std.sync.Mutex<CardBox>>): Console {
+    fn console_time() -> u64 { 0 }
+    fn run_console(budget: u64) -> Stopped { .Finished("") }
+    fn look() -> ConsoleLook { ConsoleLook {} }
+    fn last_console_field() -> Option<ConsoleField> { .None }
+    fn finish_disc_read(read: DiscRead, move bytes: Option<Vec<u8>>) fails { ConsoleRefused } {}
+    fn look_for_shape(searches: bool) {}
+    fn wii_reads() -> Vec<(u64, wii.services.DiscRead)> { [] }
+    fn finish_wii_read(id: u64, move bytes: Option<Vec<u8>>) fails { ConsoleRefused } {}
+    fn hold_input(held: Held) {}
+    fn hold_accessory(player: u64, move link: Option<wii.remote.Accessory>) { let_go(move link) }
+    fn take_feedback() -> Feedback { Feedback {} }
+    fn take_log() -> ConsoleLog { ConsoleLog {} }
+    fn count_instructions() -> (u64, u64) { (0, 0) }
+    fn take_storage_changes(flush: bool) -> Vec<wii.storage.Change> { Vec.new() }
+    fn card_is_changed(slot: u64) -> Option<bool> { if slot == 0 { .Some(box.with_mutex { mut b => b.changed }) } else { .None } }
+    fn card_image(slot: u64) -> Option<Vec<u8>> { if slot == 0 { .Some(box.with_mutex { mut b => b.image.clone() }) } else { .None } }
+    fn note_card_saved(slot: u64) { box.with_mutex { mut b => b.changed = false } }
+    fn insert_card(slot: u64, move image: Vec<u8>) fails { ConsoleRefused } { box.with_mutex { mut b => b.image = move image } }
+    fn save_console() -> Vec<u8> fails { ConsoleRefused } { Vec.new() }
+    fn restore_console(state: [u8], resume: bool) fails { ConsoleRefused } {}
+}
+
+test "a card is made, saved when it changes, and kept from a loaded state" {
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let box = std.sync.Shared.new_mutex<CardBox>(CardBox { image: Vec.new() })
+    defer std.sync.Shared.release_mutex(move box)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } { provide { DirectSaves(queue), BoxedCard(box) } {
+        let cards = Cards.new([CardPlace.of(.Some("/cards/a.raw")), CardPlace.of(.Some("none"))], [.Some(4), .None])
+        cards.attach([.None, .None])?
+        // A new card is written once, changed or not.
+        cards.persist(false)?
+        let first = std.sys.Fs.read("/cards/a.raw")?
+        assert first.len() == 4 * 131_072 && first == box.with_mutex({ mut b => b.image.clone() })
+        box.with_mutex { mut b =>
+            b.image[8192 * 6] ^= 1
+            b.changed = true
+        }
+        // It was written less than a second ago.
+        cards.persist(false)?
+        assert std.sys.Fs.read("/cards/a.raw")? == first
+        cards.persist(true)?
+        assert std.sys.Fs.read("/cards/a.raw")? != first
+        // A state brings the old card back; the file has no save that the guest changed.
+        box.with_mutex { mut b => b.image = first.clone() }
+        cards.loaded_state()?
+        box.with_mutex { mut b => b.changed = true }
+        cards.persist(true)?
+        assert std.sys.Fs.read("/cards/a.raw")? != first
+        // One in the middle of a change to its directory is written beside the file at the end.
+        box.with_mutex { mut b =>
+            for at in 8192u64..5 * 8192 { b.image[at] = 0 }
+            b.changed = true
+        }
+        cards.persist(true)?
+        assert std.sys.Fs.exists("/cards/a.raw.unsaved")? && (cards.take_notice() is .Some(_))
+    } }
+}

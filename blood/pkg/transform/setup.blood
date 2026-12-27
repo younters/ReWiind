@@ -1,0 +1,557 @@
+/// What a draw's registers mean for its vertices, kept from draw to draw while they stay the same.
+namespace transform
+
+const POSITION_BANK: u64 = 1
+const NORMAL_BANK: u64 = 2
+const POST_BANK: u64 = 3
+const LIGHT_BANK: u64 = 4
+
+@inline
+fn float(state: gx.State, address: u16) -> f32 { std.f32.from_bits(state.xf(address)) }
+
+fn vector3(state: gx.State, start: u16) -> [f32; 3] {
+    [float(state, start), float(state, start + 1), float(state, start + 2)]
+}
+
+fn vector6(state: gx.State, start: u16) -> [f32; 6] {
+    [float(state, start), float(state, start + 1), float(state, start + 2), float(state, start + 3), float(state, start + 4), float(state, start + 5)]
+}
+
+/// The rows of a matrix; those of a normal matrix leave their fourth numbers zero.
+@derive(Copy)
+struct Rows { of: [[f32; 4]; 3] = [[0.0; 4]; 3] }
+
+/// The matrix `index` of `bank`, whose rows have `width` numbers. It wraps after 256 words, and words
+/// past the end of the bank read as zero.
+fn load_matrix(state: gx.State, bank: u64, index: u8, width: u64) -> Rows {
+    let words = state.register_bank(bank)
+    let rows = Rows {}
+    let start = index.to_u64() * width
+    for row in 0..3u64 {
+        for column in 0..width {
+            let at = (start + width * row + column) & 0xff
+            if at < words.len() { rows.of[row][column] = std.f32.from_bits(words[at]) }
+        }
+    }
+    rows
+}
+
+/// The stamps of the 64-word quarters holding the words that `load_matrix` reads. Every change to a
+/// quarter gives it a stamp that no other change has, so equal stamps mean an unchanged matrix.
+@inline
+fn matrix_stamps(state: gx.State, bank: u64, index: u8, width: u64) -> [u64; 2] {
+    let quarters = state.quarter_versions()[bank]
+    let start = index.to_u64() * width
+    [quarters[(start & 0xff) >> 6], quarters[((start + 3 * width - 1) & 0xff) >> 6]]
+}
+
+struct MatrixCache {
+    bank: u64
+    width: u64
+    index: u8 = 0
+    rows: Rows = Rows {}
+    /// Whether vertices of the draw name different matrices.
+    varying: bool = false
+    /// The `matrix_stamps` of `index` when `rows` were loaded for a draw; none before the first load
+    /// and after a reload for a single vertex.
+    stamps: Option<[u64; 2]> = .None
+}
+
+fn MatrixCache.positions() -> MatrixCache { MatrixCache { bank: POSITION_BANK, width: 4 } }
+
+fn MatrixCache.normals() -> MatrixCache { MatrixCache { bank: NORMAL_BANK, width: 3 } }
+
+/// Makes the cache hold matrix `index` for a draw. True if that took a load.
+fn MatrixCache.prepare(mut m: MatrixCache, state: gx.State, index: u8) -> bool {
+    let stamps = matrix_stamps(state, m.bank, index, m.width)
+    if m.index == index && m.has_stamps(stamps) { return false }
+    m.index = index
+    m.rows = load_matrix(state, m.bank, index, m.width)
+    m.stamps = .Some(stamps)
+    true
+}
+
+priv fn MatrixCache.has_stamps(m: MatrixCache, stamps: [u64; 2]) -> bool {
+    let .Some(held) = m.stamps else { return false }
+    held[0] == stamps[0] && held[1] == stamps[1]
+}
+
+/// Makes the cache hold matrix `index` for one vertex of a draw whose vertices name different ones.
+@inline
+fn MatrixCache.select(mut m: MatrixCache, state: gx.State, index: u8) {
+    if m.index != index { m.reload(state, index) }
+}
+
+@cold
+priv fn MatrixCache.reload(mut m: MatrixCache, state: gx.State, index: u8) {
+    m.index = index
+    m.rows = load_matrix(state, m.bank, index, m.width)
+    m.stamps = .None
+}
+
+@derive(Copy)
+struct Viewport {
+    scale: [f32; 3] = [0.0; 3]
+    origin: [f32; 3] = [0.0; 3]
+    offset: [f32; 2] = [0.0; 2]
+    culling: u32 = 0
+    channel_count: u64 = 0
+    tex_count: u64 = 0
+    /// The device width and height in EFB pixels for `device_position`, when wanted.
+    device: Option<[f32; 2]> = .None
+}
+
+@derive(Copy)
+struct ChannelControl {
+    material_vertex: bool
+    ambient_vertex: bool
+    enabled: bool
+    lights: u8
+    diffuse: u32
+    attenuation: u32
+}
+
+priv fn ChannelControl.new(control: u32) -> ChannelControl {
+    let enabled = control & 2 != 0
+    ChannelControl {
+        material_vertex: control & 1 != 0
+        ambient_vertex: control & 0x40 != 0
+        enabled
+        lights: if enabled { (((control >> 2) & 15) | ((control >> 7) & 0xf0)).to_u8() } else { 0 }
+        diffuse: (control >> 7) & 3
+        attenuation: (control >> 9) & 3
+    }
+}
+
+/// Whether some light needs the vertex normal.
+fn ChannelControl.reads_normal(c: ChannelControl) -> bool {
+    c.lights != 0 && (c.diffuse == 1 || c.diffuse == 2 || c.attenuation == 1)
+}
+
+@derive(Copy)
+struct LitChannel {
+    vertex_colour: bool
+    material: [u8; 4]
+    ambient: [u8; 4]
+    /// For the colour and for alpha.
+    controls: [ChannelControl; 2]
+}
+
+/// Whether one set of light sums serves both halves.
+@inline
+fn LitChannel.shares_lights(c: LitChannel) -> bool {
+    let (rgb, alpha) = (c.controls[0], c.controls[1])
+    rgb.enabled && alpha.enabled && rgb.lights != 0 && rgb.lights == alpha.lights && rgb.diffuse == alpha.diffuse && rgb.attenuation == alpha.attenuation
+}
+
+priv fn LitChannel.light_evaluations(c: LitChannel) -> u64 {
+    let rgb = c.controls[0].lights.popcount().to_u64()
+    if c.shares_lights() { rgb } else { rgb + c.controls[1].lights.popcount().to_u64() }
+}
+
+@derive(Copy)
+enum Channel {
+    Constant([f32; 4])
+    Vertex
+    VertexRgb(f32)
+    VertexAlpha([f32; 3])
+    Lit(LitChannel)
+}
+
+@inline
+priv fn colour_bytes(word: u32) -> [u8; 4] { [(word >> 24).to_u8(), (word >> 16).to_u8(), (word >> 8).to_u8(), word.to_u8()] }
+
+/// `material` lit by `ambient` alone, with the hardware's rounding.
+@inline
+fn lit_component(material: u8, light: i32) -> i32 { (material.to_i32() * (light + (light >> 7))) >> 8 }
+
+priv fn Channel.new(state: gx.State, layout: u32, i: u64) -> Channel {
+    let index = i.to_u16()
+    let vertex_colour = layout & (3u32 << (13 + 2 * i).to_u32()) != 0
+    let material = colour_bytes(state.xf(0x100c + index))
+    let controls = [ChannelControl.new(state.xf(0x100e + index)), ChannelControl.new(state.xf(0x1010 + index))]
+    if controls[0].enabled || controls[1].enabled {
+        let ambient = colour_bytes(state.xf(0x100a + index))
+        let constant = true
+        for c in controls {
+            if c.lights != 0 || (vertex_colour && (c.material_vertex || (c.enabled && c.ambient_vertex))) { constant = false }
+        }
+        if !constant { return .Lit(LitChannel { vertex_colour, material, ambient, controls }) }
+        let result: [f32; 4] = [0.0; 4]
+        for n in 0..4u64 {
+            let c = controls[if n < 3 { 0 } else { 1 }]
+            let own = if c.material_vertex { 255u8 } else { material[n] }
+            let light = if c.ambient_vertex { 255u8 } else { ambient[n] }
+            result[n] = if c.enabled { lit_component(own, light.to_i32()).to_f32() } else { own.to_f32() }
+        }
+        return .Constant(result)
+    }
+    let (rgb_vertex, alpha_vertex) = (controls[0].material_vertex, controls[1].material_vertex)
+    let rgb = [material[0].to_f32(), material[1].to_f32(), material[2].to_f32()]
+    let alpha = material[3].to_f32()
+    if vertex_colour {
+        if rgb_vertex { return if alpha_vertex { .Vertex } else { .VertexRgb(alpha) } }
+        if alpha_vertex { return .VertexAlpha(rgb) }
+    }
+    if rgb_vertex { rgb = [255.0; 3] }
+    .Constant([rgb[0], rgb[1], rgb[2], if alpha_vertex { 255.0 } else { alpha }])
+}
+
+@derive(Copy)
+struct Light {
+    colour: [f32; 4] = [0.0; 4]
+    a: [f32; 3] = [0.0; 3]
+    k: [f32; 3] = [0.0; 3]
+    position: [f32; 3] = [0.0; 3]
+    normalised_position: [f32; 3] = [0.0; 3]
+    direction: [f32; 3] = [0.0; 3]
+}
+
+priv fn Light.new(state: gx.State, i: u16) -> Light {
+    let base = 0x600 + 16 * i
+    let colour = colour_bytes(state.xf(base + 3))
+    let position = vector3(state, base + 10)
+    Light {
+        colour: [colour[0].to_f32(), colour[1].to_f32(), colour[2].to_f32(), colour[3].to_f32()]
+        a: vector3(state, base + 4)
+        k: vector3(state, base + 7)
+        position
+        normalised_position: normalise(position)
+        direction: vector3(state, base + 13)
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn normalise(v: [f32; 3]) -> [f32; 3] {
+    let length = dot(v, v).sqrt()
+    if length.is_finite() && length > 0.0 { [v[0] / length, v[1] / length, v[2] / length] } else { [0.0; 3] }
+}
+
+@derive(Copy)
+enum TexSource {
+    Matrix { row: u32, abc: bool, stq: bool }
+    Bump { source: u64, light: [f32; 3] }
+    Colour(u64)
+    Zero
+}
+
+@derive(Copy)
+struct DualTex { config: u32, matrix: Rows }
+
+@derive(Copy)
+struct TexGen { source: TexSource = .Zero, dual: Option<DualTex> = .None }
+
+priv fn TexGen.new(state: gx.State, i: u64, dual: bool) -> TexGen {
+    let control = state.xf(0x1040 + i.to_u16())
+    let kind = (control >> 4) & 7
+    let source: TexSource = match kind {
+        0 => .Matrix { row: (control >> 7) & 31, abc: control & 4 != 0, stq: control & 2 != 0 }
+        1 => .Bump { source: ((control >> 12) & 7).to_u64(), light: vector3(state, 0x60a + 16 * ((control >> 15) & 7).to_u16()) }
+        2 | 3 => .Colour((kind - 2).to_u64())
+        _ => .Zero
+    }
+    if !dual || kind > 1 { return TexGen { source } }
+    let config = state.xf(0x1050 + i.to_u16()) & 0x13f
+    TexGen { source, dual: .Some(DualTex { config, matrix: load_matrix(state, POST_BANK, (config & 63).to_u8(), 4) }) }
+}
+
+/// The dual transform's configuration, or a number that none has.
+priv fn TexGen.dual_key(g: TexGen) -> u32 {
+    if g.dual is .Some(dual) { dual.config } else { 0xffff_ffff }
+}
+
+/// Where a coordinate comes from when every generator takes a vertex coordinate through a matrix.
+@derive(Copy)
+enum RegularTex { Transform { coordinate: u64, stq: bool }, Reuse(u64) }
+
+/// None unless every generator is regular. `varying` has a bit for each coordinate whose matrix
+/// varies within the draw.
+priv fn plan_textures(generators: [TexGen], first: gx.Vertex, varying: u8) -> Option<[RegularTex; 8]> {
+    let inputs: [RegularTex; 8] = [.Reuse(0); 8]
+    for t in 0..generators.len() {
+        let .Matrix { row, abc: _, stq } = generators[t].source else { return .None }
+        if row < 5 || row > 12 { return .None }
+        inputs[t] = .Transform { coordinate: (row - 5).to_u64(), stq }
+        if (varying >> t.to_u8()) & 1 != 0 { continue }
+        // These sources always give 1 as the third input, whatever the generator's form is. Only a
+        // coordinate with the same constant matrix and dual transform can be used again.
+        for i in 0..t {
+            if (varying >> i.to_u8()) & 1 != 0 || (first.texture_matrices[i] ^ first.texture_matrices[t]) & 63 != 0 { continue }
+            if generators[i].source is .Matrix { row: other_row, abc: _, stq: other_stq } && other_row == row && other_stq == stq
+                && generators[i].dual_key() == generators[t].dual_key() {
+                inputs[t] = .Reuse(i)
+                break
+            }
+        }
+    }
+    .Some(inputs)
+}
+
+/// A stamp that no register bank has.
+const NO_STAMP: u64 = 0xffff_ffff_ffff_ffff
+
+struct Setup {
+    /// The stamps of the register banks when they were last read.
+    versions: [u64; 7] = [NO_STAMP; 7]
+    layout: u32 = 0
+    projection: [f32; 6] = [0.0; 6]
+    orthographic: bool = false
+    viewport: Viewport = Viewport {}
+    position_matrix: MatrixCache = MatrixCache.positions()
+    normal_matrix: MatrixCache = MatrixCache.normals()
+    lit_normals: bool = false
+    /// The register words that the channels and the generators were built from.
+    channel_key: Option<[u32; 10]> = .None
+    texgen_key: Option<[u32; 18]> = .None
+    channels: [Channel; 2] = [Channel.Constant([0.0; 4]); 2]
+    light_mask: u8 = 0
+    lights_loaded: u8 = 0
+    /// The stamps of the two quarters of the light bank (lights 0 to 3 and 4 to 7) when the lights in
+    /// `lights_loaded` were.
+    light_stamps: [u64; 2] = [NO_STAMP; 2]
+    lights: [Light; 8] = [Light {}; 8]
+    generators: [TexGen; 8] = [TexGen {}; 8]
+    has_emboss: bool = false
+    tex_matrices: [MatrixCache; 8] = [MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions(), MatrixCache.positions()]
+    texture_inputs: Option<[RegularTex; 8]> = .None
+    next_source: u64 = 1
+    /// The work of the channels and of the general generators.
+    channel_work: VertexWork = VertexWork {}
+    generator_work: VertexWork = VertexWork {}
+    /// The matrix indices (position, then each coordinate) of the last update if its draw had the same
+    /// for every vertex, while what that update set up for them stands.
+    constant_indices: Option<[u8; 9]> = .None
+    /// Set everything up afresh for each draw.
+    recompute: bool = false
+}
+
+fn Setup.new() -> Setup { Setup {} }
+
+/// The work for each vertex of the draw just updated.
+fn Setup.work(d: Setup) -> VertexWork {
+    let work = d.channel_work
+    work.normal = d.lit_normals
+    work.dual_coords = d.generator_work.dual_coords
+    if d.texture_inputs is .Some(inputs) {
+        for t in 0..d.viewport.tex_count {
+            match inputs[t] {
+                .Transform { .. } => work.regular_coords += 1
+                .Reuse(_) => work.reused_coords += 1
+            }
+        }
+    } else {
+        work.matrix_coords = d.generator_work.matrix_coords
+        work.emboss_coords = d.generator_work.emboss_coords
+        work.colour_coords = d.generator_work.colour_coords
+        work.zero_coords = d.generator_work.zero_coords
+    }
+    work
+}
+
+/// Whether the matrix of a coordinate varies within the draw.
+fn Setup.varying_textures(d: Setup) -> bool {
+    for t in 0..d.viewport.tex_count {
+        if d.generators[t].source is .Matrix { .. } && d.tex_matrices[t].varying { return true }
+    }
+    false
+}
+
+/// Which matrix indices differ between `vertices`: the position's, and a bit for each coordinate's.
+/// Indices that the vertex layout holds count as different.
+priv fn varying_matrices(vertices: [gx.Vertex], layout: u32, tex_count: u64) -> (bool, u8) {
+    let position = layout & 1 != 0
+    let enabled = ((1u32 << tex_count.to_u32()) - 1).to_u8()
+    let textures = (layout >> 1).to_u8() & enabled
+    if position && textures == enabled { return (position, textures) }
+    let first_position = vertices[0].position_matrix
+    let first_textures = std.bytes.load_u64_le(vertices[0].texture_matrices, 0)
+    let (position_changes, texture_changes): (u8, u64) = (0, 0)
+    for vertex in vertices {
+        position_changes |= first_position ^ vertex.position_matrix
+        texture_changes |= first_textures ^ std.bytes.load_u64_le(vertex.texture_matrices, 0)
+    }
+    if position_changes & 63 != 0 { position = true }
+    for t in 0..tex_count {
+        if (texture_changes >> (t * 8)) & 63 != 0 { textures |= 1u8 << t.to_u8() }
+    }
+    (position, textures)
+}
+
+/// The vertex colour and normal fields of the vertex layout, then the channel count, the ambient and
+/// material colours and the controls: all that the channels and the lit normals depend on.
+priv fn channel_key(state: gx.State, layout: u32) -> [u32; 10] {
+    let key: [u32; 10] = [0; 10]
+    key[0] = layout & (0x3fu32 << 11)
+    for i in 1..10u64 { key[i] = state.xf(0x1008 + i.to_u16()) }
+    key
+}
+
+/// The dual transform enable, the coordinate count, and the generator and dual transform controls.
+priv fn texgen_key(state: gx.State) -> [u32; 18] {
+    let key: [u32; 18] = [0; 18]
+    key[0] = state.xf(0x1012)
+    key[1] = state.xf(0x103f)
+    for i in 0..8u64 {
+        key[2 + i] = state.xf(0x1040 + i.to_u16())
+        key[10 + i] = state.xf(0x1050 + i.to_u16())
+    }
+    key
+}
+
+fn scissor_offset(state: gx.State) -> [f32; 2] {
+    let scissor = state.bp(0x59)
+    [2.0 * (scissor & 0x3ff).to_f32(), 2.0 * ((scissor >> 10) & 0x3ff).to_f32()]
+}
+
+priv fn Setup.build_channels(mut d: Setup, state: gx.State) {
+    let count = state.xf(0x1009) & 3
+    d.viewport.channel_count = if count > 2 { 2 } else { count.to_u64() }
+    d.light_mask = 0
+    let needs_normal = false
+    let work = VertexWork {}
+    for i in 0..d.viewport.channel_count {
+        let channel = Channel.new(state, d.layout, i)
+        d.channels[i] = channel
+        match channel {
+            .Constant(_) => work.constant_channels += 1
+            .Lit(lit) => {
+                work.lit_channels += 1
+                work.light_evaluations += lit.light_evaluations()
+                for control in lit.controls {
+                    d.light_mask |= control.lights
+                    if control.reads_normal() { needs_normal = true }
+                }
+            }
+            _ => work.vertex_channels += 1
+        }
+    }
+    d.channel_work = work
+    d.lit_normals = d.layout & (3u32 << 11) != 0 && needs_normal
+}
+
+priv fn Setup.build_generators(mut d: Setup, state: gx.State) {
+    let dual = state.xf(0x1012) & 1 != 0
+    d.has_emboss = false
+    let work = VertexWork {}
+    for t in 0..d.viewport.tex_count {
+        let generator = TexGen.new(state, t, dual)
+        match generator.source {
+            .Matrix { .. } => work.matrix_coords += 1
+            .Bump { .. } => {
+                work.emboss_coords += 1
+                d.has_emboss = true
+            }
+            .Colour(_) => work.colour_coords += 1
+            .Zero => work.zero_coords += 1
+        }
+        if generator.dual is .Some(_) { work.dual_coords += 1 }
+        d.generators[t] = generator
+    }
+    d.generator_work = work
+}
+
+/// Reads what changed since the last draw for a draw of `vertices`, of which there is one at least.
+fn Setup.update(mut d: Setup, state: gx.State, vertices: [gx.Vertex], mut stats: Statistics) {
+    let versions = state.bank_versions()
+    let changed: [bool; 7] = [false; 7]
+    let registers_changed = false
+    for bank in 0..7u64 {
+        if d.versions[bank] != versions[bank] {
+            changed[bank] = true
+            registers_changed = true
+        }
+    }
+    if registers_changed {
+        stats.register_updates += 1
+        d.read_registers(state, changed, mut stats)
+        d.versions = versions
+    }
+
+    let first = vertices[0]
+    let tex_count = d.viewport.tex_count
+    let (position_varies, textures_vary) = varying_matrices(vertices, d.layout, tex_count)
+    let constant: Option<[u8; 9]> = .None
+    if !position_varies && textures_vary == 0 {
+        let indices: [u8; 9] = [first.position_matrix & 63; 9]
+        for t in 0..8u64 { indices[t + 1] = first.texture_matrices[t] & 63 }
+        // Only a draw with varying indices loads another matrix while it is drawn, so with the same
+        // registers these indices find everything as the draw before left it.
+        if !registers_changed && !d.recompute && d.constant_indices is .Some(held) && std.slice.eq<u8>(held, indices) {
+            stats.setup_reuses += 1
+            d.next_source = 1
+            return
+        }
+        constant = .Some(indices)
+    }
+    d.constant_indices = constant
+    d.texture_inputs = plan_textures(d.generators[..tex_count], first, textures_vary)
+    let index = first.position_matrix & 63
+    if d.position_matrix.prepare(state, index) { stats.matrix_loads += 1 }
+    d.position_matrix.varying = position_varies
+    if d.lit_normals || d.has_emboss {
+        if d.normal_matrix.prepare(state, index & 31) { stats.matrix_loads += 1 }
+        d.normal_matrix.varying = position_varies
+    }
+    for t in 0..tex_count {
+        if !(d.generators[t].source is .Matrix { .. }) { continue }
+        if d.tex_matrices[t].prepare(state, first.texture_matrices[t] & 63) { stats.matrix_loads += 1 }
+        d.tex_matrices[t].varying = (textures_vary >> t.to_u8()) & 1 != 0
+    }
+    d.next_source = 1
+}
+
+@inline(never)
+priv fn Setup.read_registers(mut d: Setup, state: gx.State, changed: [bool; 7], mut stats: Statistics) {
+    let (cp_changed, post_changed, lights_changed, registers_changed) = (changed[0], changed[POST_BANK], changed[LIGHT_BANK], changed[5])
+    if cp_changed { d.layout = state.cp(0x50) }
+    if cp_changed || registers_changed {
+        let key = channel_key(state, d.layout)
+        if !(d.channel_key is .Some(held) && std.slice.eq<u32>(held, key)) {
+            d.channel_key = .Some(key)
+            d.build_channels(state)
+            stats.channel_rebuilds += 1
+        }
+    }
+    if registers_changed {
+        let count = state.xf(0x103f) & 15
+        d.viewport.tex_count = if count > 8 { 8 } else { count.to_u64() }
+        d.projection = vector6(state, 0x1020)
+        d.orthographic = state.xf(0x1026) & 1 != 0
+        d.viewport.scale = vector3(state, 0x101a)
+        d.viewport.origin = vector3(state, 0x101d)
+    }
+    if changed[6] {
+        d.viewport.offset = scissor_offset(state)
+        d.viewport.culling = (state.bp(0) >> 14) & 3
+    }
+    if lights_changed {
+        let stamps = state.quarter_versions()[LIGHT_BANK]
+        for quarter in 0..2u64 {
+            if d.light_stamps[quarter] != stamps[quarter] {
+                d.light_stamps[quarter] = stamps[quarter]
+                d.lights_loaded &= ~(0x0fu8 << (4 * quarter).to_u8())
+            }
+        }
+    }
+    let missing = d.light_mask & ~d.lights_loaded
+    for i in 0..8u64 {
+        if (missing >> i.to_u8()) & 1 == 0 { continue }
+        d.lights[i] = Light.new(state, i.to_u16())
+        stats.light_loads += 1
+    }
+    d.lights_loaded |= missing
+    // The generators also hold the matrices of dual transforms and the places of emboss lights.
+    let rebuild = (post_changed && d.generator_work.dual_coords != 0) || (lights_changed && d.has_emboss)
+    if registers_changed {
+        let key = texgen_key(state)
+        if !(d.texgen_key is .Some(held) && std.slice.eq<u32>(held, key)) {
+            d.texgen_key = .Some(key)
+            rebuild = true
+        }
+    }
+    if rebuild {
+        d.build_generators(state)
+        stats.texgen_rebuilds += 1
+    }
+}

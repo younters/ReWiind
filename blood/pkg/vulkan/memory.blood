@@ -1,0 +1,276 @@
+/// Device-memory blocks and sub-allocation.
+///
+/// Images and buffers use separate blocks, so two allocations never share a
+/// `bufferImageGranularity` page. Free ranges coalesce. A dedicated allocation is used when the
+/// driver requires one. Buffer blocks are mapped once for their lifetime.
+namespace vulkan
+
+@derive(Copy, Eq)
+pub enum Class {
+    /// Images in device-local memory.
+    Image
+    /// Host-visible buffers the CPU writes and the GPU reads (rings, uploads, parameters).
+    Write
+    /// Host-visible buffers the GPU writes and the CPU reads (read slots); host-cached if possible.
+    Read
+}
+
+/// `VkMemoryPropertyFlags`.
+const DEVICE_LOCAL: u32 = 1
+const HOST_VISIBLE: u32 = 2
+const HOST_COHERENT: u32 = 4
+const HOST_CACHED: u32 = 8
+
+@derive(Copy, Eq)
+struct Range { start: u64, end: u64 }
+
+struct Block {
+    /// 0 for an unused place in the table.
+    memory: u64 = 0
+    /// Its address, or 0 for image memory.
+    mapped: u64 = 0
+    size: u64 = 0
+    /// The atom size of non-coherent host memory, else 0.
+    atom: u64 = 0
+    memory_type: u32 = 0
+    class: Class = .Image
+    dedicated: bool = false
+    /// In address order.
+    free: Vec<Range> = Vec.new()
+    live: u32 = 0
+}
+
+/// A range for `size` bytes, or none. `alignment` is a power of two.
+fn Block.take(mut b: Block, size: u64, alignment: u64) -> Option<u64> {
+    for i in 0..b.free.len() {
+        let range = b.free[i]
+        if range.start > 0xffffffffffffffff - (alignment - 1) { continue }
+        let offset = gfx.align_up(range.start, alignment)
+        if offset > range.end || size > range.end - offset { continue }
+        let end = offset + size
+        if offset == range.start {
+            if end == range.end { let _ = b.free.remove(i) ?? range } else { b.free[i].start = end }
+        } else {
+            b.free[i].end = offset
+            if end != range.end { b.free.insert(i + 1, Range { start: end, end: range.end }) ?? () }
+        }
+        b.live += 1
+        return .Some(offset)
+    }
+    .None
+}
+
+/// Gives `range` back, joined with its neighbours.
+fn Block.put(mut b: Block, range: Range) {
+    let at: u64 = 0
+    while at < b.free.len() && b.free[at].start < range.start { at += 1 }
+    let left = at != 0 && b.free[at - 1].end == range.start
+    let right = at < b.free.len() && b.free[at].start == range.end
+    if left && right {
+        b.free[at - 1].end = b.free[at].end
+        let _ = b.free.remove(at) ?? range
+    } else if left {
+        b.free[at - 1].end = range.end
+    } else if right {
+        b.free[at].start = range.start
+    } else {
+        b.free.insert(at, range) ?? ()
+    }
+}
+
+/// A range of a block. Copy it freely; release it exactly once.
+@derive(Copy)
+pub struct Allocation {
+    block: u64 = 0
+    pub memory: u64 = 0
+    pub offset: u64 = 0
+    pub size: u64 = 0
+    block_size: u64 = 0
+    atom: u64 = 0
+    /// The mapped address of `offset`, or 0 for image memory.
+    pub mapped: u64 = 0
+    /// Host-cached memory: CPU reads run at cache speed rather than uncached-load speed.
+    pub cached: bool = false
+}
+
+/// The whole atoms around `offset..offset + size`, or none for coherent memory.
+@inline
+priv fn Allocation.atoms(a: Allocation, offset: u64, size: u64) -> Option<MappedMemoryRange> {
+    if a.atom == 0 || size == 0 { return .None }
+    let start = (a.offset + offset) / a.atom * a.atom
+    let end = std.num.min(gfx.align_up(a.offset + offset + size, a.atom), a.block_size)
+    .Some(MappedMemoryRange { memory: a.memory, offset: start, size: end - start })
+}
+
+/// Makes host writes in `offset..offset + size` visible to the device.
+@inline
+pub fn Allocation.flush(a: Allocation, device: Device, offset: u64, size: u64) needs { Vk, std.Unsafe } fails { Error } {
+    if a.atoms(offset, size) is .Some(range) { device.check(Vk.ranges(device.procs.flush, device.handle, 1, range))? }
+}
+
+/// Makes device writes in `offset..offset + size` visible to the host.
+pub fn Allocation.invalidate(a: Allocation, device: Device, offset: u64, size: u64) needs { Vk, std.Unsafe } fails { Error } {
+    if a.atoms(offset, size) is .Some(range) { device.check(Vk.ranges(device.procs.invalidate, device.handle, 1, range))? }
+}
+
+@derive(Copy, Eq)
+pub struct MemoryUsage { pub blocks: u64 = 0, pub bytes: u64 = 0, pub allocations: u64 = 0 }
+
+pub struct Allocator { blocks: Vec<Block> }
+
+pub fn Allocator.new() -> Allocator { Allocator { blocks: Vec.new() } }
+
+/// Which types exist is queried, never assumed: the Pi 5 may offer one coherent, uncached type.
+/// Write rings prefer device-local host-visible memory (unified memory), read slots prefer
+/// host-cached memory.
+fn choose_type(memory: MemoryTypes, mask: u32, class: Class) -> Option<u32> {
+    let none: u32 = 0xffffffff
+    let preferences: [u32; 4] = match class {
+        .Image => [DEVICE_LOCAL, none, none, none]
+        .Write => [DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, HOST_VISIBLE | HOST_COHERENT, HOST_VISIBLE, none]
+        .Read => [HOST_VISIBLE | HOST_CACHED | HOST_COHERENT, HOST_VISIBLE | HOST_CACHED, HOST_VISIBLE | HOST_COHERENT, HOST_VISIBLE]
+    }
+    for flags in preferences {
+        for i in 0..memory.count {
+            if mask >> i.to_u32() & 1 != 0 && memory.types[i].flags & flags == flags { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// What must have memory of its own: nothing, or one buffer or image.
+@derive(Copy)
+struct Dedicated { image: u64 = 0, buffer: u64 = 0 }
+
+fn Dedicated.is_none(d: Dedicated) -> bool { d.image == 0 && d.buffer == 0 }
+
+fn Allocator.allocate(mut a: Allocator, device: Device, scratch: Scratch, needed: MemoryRequirements, class: Class, dedicated: Dedicated) -> Allocation
+    needs { Vk, std.Unsafe } fails { Error } {
+    let memory = device.memory_types
+    let .Some(memory_type) = choose_type(memory, needed.types, class) else { fail unsupported("a matching memory type") }
+    let flags = memory.types[memory_type.to_u64()].flags
+    let atom: u64 = if class != .Image && flags & HOST_COHERENT == 0 { device.limits.non_coherent_atom } else { 0 }
+    let alignment = std.num.max(std.num.max(needed.alignment, atom), 1)
+    let size = needed.size
+    if dedicated.is_none() && atom != 0 {
+        if size > 0xffffffffffffffff - (atom - 1) { fail Error { kind: .OutOfMemory } }
+        size = gfx.align_up(size, atom)
+    }
+    let fresh = Block { size, atom, memory_type, class, dedicated: !dedicated.is_none() }
+    if !dedicated.is_none() {
+        let at = a.add_block(device, scratch, move fresh, dedicated)?
+        a.blocks[at].live = 1
+        return a.allocation(device, at, 0, size)
+    }
+    for at in 0..a.blocks.len() {
+        let suits = a.blocks[at].memory != 0 && !a.blocks[at].dedicated && a.blocks[at].class == class && a.blocks[at].memory_type == memory_type
+        if !suits { continue }
+        if a.blocks[at].take(size, alignment) is .Some(offset) { return a.allocation(device, at, offset, size) }
+    }
+    let heap = memory.heaps[memory.types[memory_type.to_u64()].heap.to_u64()]
+    let preferred: u64 = if class is .Image { 32 << 20 } else { 16 << 20 }
+    fresh.size = std.num.max(size, std.num.min(preferred, heap / 8))
+    let smallest = Block { size, atom, memory_type, class }
+    let grown = fresh.size != size
+    let at = try { a.add_block(device, scratch, move fresh, dedicated)? } catch {
+        Error { kind, what, code } => {
+            if !grown || kind != .OutOfMemory { fail Error { kind, what, code } }
+            a.add_block(device, scratch, move smallest, dedicated)?
+        }
+    }
+    let offset = a.blocks[at].take(size, alignment)
+    assert offset is .Some(_)
+    a.allocation(device, at, offset ?? 0, size)
+}
+
+priv fn Allocator.allocation(a: Allocator, device: Device, at: u64, offset: u64, size: u64) -> Allocation {
+    let b = a.blocks[at]
+    Allocation {
+        block: at, memory: b.memory, offset, size, block_size: b.size, atom: b.atom
+        mapped: if b.mapped == 0 { 0 } else { b.mapped + offset }
+        cached: device.memory_types.types[b.memory_type.to_u64()].flags & HOST_CACHED != 0
+    }
+}
+
+/// Makes the memory `block` describes and gives its place in the table.
+priv fn Allocator.add_block(mut a: Allocator, device: Device, scratch: Scratch, move block: Block, dedicated: Dedicated) -> u64
+    needs { Vk, std.Unsafe } fails { Error } {
+    scratch.clear()
+    let next: u64 = 0
+    if !dedicated.is_none() { next = scratch.put(DedicatedAllocateInfo { image: dedicated.image, buffer: dedicated.buffer }) }
+    let info = MemoryAllocateInfo { next, size: block.size, ty: block.memory_type }
+    block.memory = device.make(device.procs.allocate_memory, scratch.put(info))?
+    if block.class != .Image {
+        let code = Vk.map(device.procs.map, device.handle, block.memory, 0, block.size, 0, mut block.mapped)
+        if code != SUCCESS {
+            device.destroy(device.procs.free_memory, block.memory)
+            fail device.failure(code)
+        }
+    }
+    if !block.dedicated { block.free.push(Range { start: 0, end: block.size }) }
+    for at in 0..a.blocks.len() {
+        if a.blocks[at].memory == 0 {
+            a.blocks[at] = move block
+            return at
+        }
+    }
+    a.blocks.push(move block)
+    a.blocks.len() - 1
+}
+
+/// Returns an allocation to its block. The resource bound to it must already be destroyed.
+fn Allocator.release(mut a: Allocator, device: Device, allocation: Allocation) needs { Vk } {
+    let at = allocation.block
+    assert a.blocks[at].memory != 0 && a.blocks[at].live != 0
+    let dedicated = a.blocks[at].dedicated
+    if !dedicated { a.blocks[at].put(Range { start: allocation.offset, end: allocation.offset + allocation.size }) }
+    a.blocks[at].live -= 1
+    if a.blocks[at].live != 0 { return }
+    // Keep one empty block per pool for future resources.
+    if !dedicated && !a.has_other_empty(at) { return }
+    destroy_block(device, std.mem.replace(mut a.blocks[at], Block {}))
+}
+
+priv fn Allocator.has_other_empty(a: Allocator, at: u64) -> bool {
+    let (memory_type, class) = (a.blocks[at].memory_type, a.blocks[at].class)
+    for i in 0..a.blocks.len() {
+        let b = a.blocks[i]
+        if i != at && b.memory != 0 && !b.dedicated && b.live == 0 && b.memory_type == memory_type && b.class == class { return true }
+    }
+    false
+}
+
+/// Gives the blocks kept for future resources back to the driver.
+fn Allocator.trim(mut a: Allocator, device: Device) needs { Vk } {
+    for at in 0..a.blocks.len() {
+        if a.blocks[at].memory != 0 && a.blocks[at].live == 0 { destroy_block(device, std.mem.replace(mut a.blocks[at], Block {})) }
+    }
+}
+
+/// Device memory held now: blocks, their bytes and the live allocations in them.
+pub fn Allocator.usage(a: Allocator) -> MemoryUsage {
+    let usage = MemoryUsage {}
+    for b in a.blocks {
+        if b.memory == 0 { continue }
+        usage.blocks += 1
+        usage.bytes += b.size
+        usage.allocations += b.live.to_u64()
+    }
+    usage
+}
+
+/// Frees every block. The device must be idle.
+fn Allocator.close(mut a: Allocator, device: Device) needs { Vk } {
+    for b in a.blocks {
+        if b.memory == 0 { continue }
+        let live = b.live
+        if live != 0 { report_line("Vulkan memory: $live allocations remain live at shutdown") }
+        destroy_block(device, b)
+    }
+    a.blocks.clear()
+}
+
+priv fn destroy_block(device: Device, b: Block) needs { Vk } {
+    if b.mapped != 0 { Vk.unmap(device.procs.unmap, device.handle, b.memory) }
+    device.destroy(device.procs.free_memory, b.memory)
+}

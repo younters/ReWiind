@@ -1,0 +1,473 @@
+/// Structural proofs for counted affine walks (spec 05b), as far as the emitters use them. The
+/// runtime proves the instructions again when a loop runs. Each address must advance by
+/// exactly one iteration's footprint. Data must come from an invariant fill value or the
+/// corresponding load in this iteration. Ported from crates/runtime/src/library.
+namespace recompiler
+
+pub const LIBRARY_MEMORY: u8 = 2
+/// Reserved bit in the exact emitter's entry ABI. No runtime sets this bit.
+/// Preserving the gate keeps already generated exact modules reproducible.
+pub const RESERVED_ENTRY: u8 = 1
+/// Spec 05b §2.1 and §2.2: translated code may ask the runtime to run counted byte-copy and
+/// fill loops. Enabled together with call shortcuts.
+pub const LIBRARY_LOOPS: u8 = 4
+/// Spec 05b: at the entry of a routine that the runtime can do itself (`ppc.Cursor`), translated code
+/// asks the runtime first.
+pub const LIBRARY_LOOKS: u8 = 8
+/// Common lower bound used by the compiled entry gate.
+pub const LIBRARY_MIN_ARGUMENT: u32 = 48
+/// Spec 05b §2.1 and §2.2: a loop that moves fewer bytes stays in guest code.
+priv const MEM_LOOP_MIN_BYTES: u32 = 64
+/// Spec 05b §2.2: nor does a fill loop that would retire fewer guest instructions.
+priv const MEM_LOOP_MIN_INSTRUCTIONS: u32 = 192
+/// The most bytes of code of a proof.
+priv const MAX_CODE: u32 = 512
+
+@derive(Copy, Eq)
+priv enum Operation { Fill, Copy, Compare }
+
+@derive(Copy, Eq)
+priv enum Expr {
+    Affine { base: Option<u8>, offset: i32 }
+    Loaded(u64)
+}
+
+priv fn constant_expr(offset: i32) -> Expr { .Affine { base: .None, offset } }
+
+/// `None` when the sum does not fit.
+priv fn sum(a: i32, b: i32) -> Option<i32> {
+    let all = a.to_i64() + b.to_i64()
+    if all < -0x8000_0000 || all > 0x7fff_ffff { .None } else { .Some(all.to_i32()) }
+}
+
+priv fn Expr.minus(e: Expr, by: i32) -> Option<Expr> {
+    let .Affine { base, offset } = e else { return .None }
+    let all = offset.to_i64() - by.to_i64()
+    if all < -0x8000_0000 || all > 0x7fff_ffff { .None } else { .Some(.Affine { base, offset: all.to_i32() }) }
+}
+
+priv fn Expr.plus(e: Expr, other: Expr) -> Option<Expr> {
+    let .Affine { base: a, offset: x } = e else { return .None }
+    let .Affine { base: b, offset: y } = other else { return .None }
+    if a is .Some(_) && b is .Some(_) { return .None }
+    let .Some(offset) = sum(x, y) else { return .None }
+    .Some(.Affine { base: if b is .None { a } else { b }, offset })
+}
+
+priv fn Expr.stride(e: Expr, steps: [i32; 32]) -> Option<i32> {
+    let .Affine { base, .. } = e else { return .None }
+    .Some(if base is .Some(reg) { steps[reg.to_u64()] } else { 0 })
+}
+
+@derive(Copy)
+priv struct Track { first: Expr, stride: i32, width: u32 }
+
+@derive(Copy)
+priv struct Comparison { a: Expr, b: Expr }
+
+@derive(Copy)
+priv enum Count {
+    Ctr
+    Cr { comparison: Comparison, a_step: i32, b_step: i32, bit: u8, on: bool }
+}
+
+@derive(Copy)
+priv struct Kernel {
+    operation: Operation
+    count: Count
+    /// Bytes of an iteration.
+    width: u32
+    /// Every load and store moves one byte.
+    bytewise: bool
+    stores: bool
+}
+
+@derive(Copy)
+priv struct Piece { address: Expr, width: u8, value: Expr }
+
+priv struct LoopBody {
+    regs: [Expr; 32]
+    comparisons: [Option<Comparison>; 8]
+    loads: Vec<Piece>
+    stores: Vec<Piece>
+    writes_flags: bool
+}
+
+priv fn LoopBody.new() -> LoopBody {
+    let regs: [Expr; 32] = [constant_expr(0); 32]
+    for r in 0..32u8 { regs[r.to_u64()] = .Affine { base: .Some(r), offset: 0 } }
+    LoopBody { regs, comparisons: [.None; 8], loads: [], stores: [], writes_flags: false }
+}
+
+priv fn LoopBody.value(b: LoopBody, v: ppc.Value) -> Option<Expr> {
+    match v {
+        .Reg(reg) => .Some(b.regs[reg.to_u64()])
+        .Imm(n) => .Some(constant_expr(n.to_i32()))
+        .Carry | .Moving => .None
+    }
+}
+
+priv fn LoopBody.address(b: LoopBody, address: ppc.Address) -> Option<Expr> {
+    let base = if address.base is .Some(r) { b.regs[r.to_u64()] } else { constant_expr(0) }
+    let .Some(offset) = b.value(address.offset) else { return .None }
+    base.plus(offset)
+}
+
+/// Whether the instruction can be part of a loop.
+priv fn LoopBody.analyse(mut body: LoopBody, ins: Instruction) -> bool {
+    match ins.op {
+        .Assign(op) if !op.carry_in && !op.overflow => {
+            let .Some(a) = body.value(op.a) else { return false }
+            let .Some(b) = body.value(op.b) else { return false }
+            let result: Option<Expr> = match op.op {
+                .Add => a.plus(b)
+                .Sub => {
+                    if a is .Affine { base: .None, offset } { b.minus(offset) } else { .None }
+                }
+                .Or if a == b => .Some(a)
+                _ => .None
+            }
+            let .Some(value) = result else { return false }
+            body.regs[op.dst.to_u64()] = value
+            if op.record || op.carry_out { body.writes_flags = true }
+            if op.record { body.comparisons[0] = .Some(Comparison { a: value, b: constant_expr(0) }) }
+            true
+        }
+        .Compare { field, a, b, .. } => {
+            body.writes_flags = true
+            let .Some(x) = body.value(a) else { return false }
+            let .Some(y) = body.value(b) else { return false }
+            body.comparisons[field.to_u64()] = .Some(Comparison { a: x, b: y })
+            true
+        }
+        .Memory(op) => {
+            let .Unsigned(width) = op.kind else { return false }
+            if !(width is 1 | 2 | 4) { return false }
+            let .Some(address) = body.address(op.address) else { return false }
+            let piece = Piece { address, width, value: body.regs[op.register.to_u64()] }
+            if op.store { body.stores.push(piece) } else {
+                body.regs[op.register.to_u64()] = .Loaded(body.loads.len())
+                body.loads.push(piece)
+            }
+            if op.update {
+                let .Some(base) = op.address.base else { return false }
+                body.regs[base.to_u64()] = address
+            }
+            true
+        }
+        .Noop { supervisor: false } => true
+        _ => false
+    }
+}
+
+/// How far each register moves in an iteration.
+priv fn LoopBody.steps(b: LoopBody) -> Option<[i32; 32]> {
+    let steps: [i32; 32] = [0; 32]
+    for reg in 0..32u64 {
+        match b.regs[reg] {
+            .Affine { base: .Some(base), offset } if base.to_u64() == reg => steps[reg] = offset
+            .Loaded(_) => {}
+            _ => return .None
+        }
+    }
+    .Some(steps)
+}
+
+priv fn LoopBody.stable(b: LoopBody, expr: Expr) -> bool {
+    match expr {
+        .Affine { base: .Some(base), .. } => !(b.regs[base.to_u64()] is .Loaded(_))
+        .Affine { .. } => true
+        .Loaded(_) => false
+    }
+}
+
+/// The bytes that `accesses` cover together in an iteration.
+priv fn LoopBody.track(b: LoopBody, accesses: [Piece], steps: [i32; 32]) -> Option<Track> {
+    if accesses.len == 0 { return .None }
+    let first = constant_expr(0)
+    let width: i32 = 0
+    let backwards = false
+    for i in 0..accesses.len {
+        let access = accesses[i]
+        let size = access.width.to_i32()
+        let .Some(stride) = access.address.stride(steps) else { return .None }
+        if !b.stable(access.address) || stride == 0 { return .None }
+        if i > 0 {
+            let .Some(expected) = first.plus(constant_expr(if backwards { -(width + size) } else { width })) else {
+                return .None
+            }
+            if access.address != expected { return .None }
+        } else {
+            backwards = stride < 0
+            first = access.address
+            if backwards {
+                let .Some(end) = first.plus(constant_expr(size)) else { return .None }
+                first = end
+            }
+        }
+        width += size
+    }
+    if backwards {
+        let .Some(start) = first.minus(width) else { return .None }
+        first = start
+    }
+    let .Some(stride) = first.stride(steps) else { return .None }
+    if stride.to_i64() != width.to_i64() && stride.to_i64() != -width.to_i64() { return .None }
+    .Some(Track { first, stride, width: width.to_u32() })
+}
+
+/// The value the loop at `branch` compares, when both sides hold still or step.
+priv fn LoopBody.counted(b: LoopBody, branch: ppc.Branch) -> Option<Comparison> {
+    if branch.options & 20 != 4 || branch.condition % 4 == 3 { return .None }
+    let .Some(c) = b.comparisons[(branch.condition / 4).to_u64()] else { return .None }
+    if b.stable(c.a) && b.stable(c.b) { .Some(c) } else { .None }
+}
+
+/// Only the exact emitter uses this signature. It never creates a runnable
+/// kernel, mutates guest state or enables a shortcut.
+priv fn reserved_entry(ops: [Option<Instruction>], branch: ppc.Branch) -> bool {
+    if branch.link { return false }
+    let body = LoopBody.new()
+    let first: Option<Expr> = .None
+    for i in 0..ops.len {
+        let .Some(ins) = ops[i] else { return false }
+        if first is .None && ins.op is .Cache { kind, address }
+            && kind is .Probe | .InvalidateData | .InvalidateInstruction | .Zero {
+            first = body.address(address)
+            if first is .None { return false }
+        } else if !body.analyse(ins) { return false }
+    }
+    if !body.loads.is_empty() || !body.stores.is_empty() { return false }
+    let .Some(line) = first else { return false }
+    let .Some(steps) = body.steps() else { return false }
+    if line.stride(steps) != .Some(32) { return false }
+    branch.options & 22 == 16 || body.counted(branch) is .Some(_)
+}
+
+/// `ops` are the instructions before the backward `branch` at `latch`, the first at `head`.
+priv fn recognise_kernel(ops: [Option<Instruction>], head: u32, latch: u32, branch: ppc.Branch) -> Option<Kernel> {
+    if branch.link { return .None }
+    let body = LoopBody.new()
+    let unequal = false
+    for i in 0..ops.len {
+        let .Some(ins) = ops[i] else { return .None }
+        if !unequal && ins.op is .Branch(early) && body.leaves(early, head + i.to_u32() * 4, latch) {
+            unequal = true
+        } else if !body.analyse(ins) { return .None }
+    }
+    let .Some(steps) = body.steps() else { return .None }
+    let count: Count = .Ctr
+    if branch.options & 22 != 16 {
+        let .Some(comparison) = body.counted(branch) else { return .None }
+        let .Some(a_step) = comparison.a.stride(steps) else { return .None }
+        let .Some(b_step) = comparison.b.stride(steps) else { return .None }
+        count = .Cr { comparison, a_step, b_step, bit: branch.condition % 4, on: branch.options & 8 != 0 }
+    }
+    if unequal { return body.compares(steps, count) }
+    let .Some(destination) = body.track(body.stores, steps) else { return .None }
+    let operation: Operation = .Copy
+    if body.loads.is_empty() {
+        let value = body.stores[0].value
+        if !body.stable(value) || value.stride(steps) != .Some(0) || body.stores.any({ s => s.value != value }) {
+            return .None
+        }
+        operation = .Fill
+    } else {
+        let .Some(source) = body.track(body.loads, steps) else { return .None }
+        if source.stride != destination.stride || body.loads.len() != body.stores.len() { return .None }
+        for i in 0..body.loads.len() {
+            if body.stores[i].value != .Loaded(i) || body.stores[i].width != body.loads[i].width { return .None }
+        }
+    }
+    .Some(Kernel {
+        operation, count, width: destination.width
+        bytewise: body.loads.all({ l => l.width == 1 }) && body.stores.all({ s => s.width == 1 })
+        stores: !body.stores.is_empty()
+    })
+}
+
+/// Whether `early` at `address` leaves the loop when two loaded values differ.
+priv fn LoopBody.leaves(b: LoopBody, early: ppc.Branch, address: u32, latch: u32) -> bool {
+    if early.link || early.options & 28 != 4 || early.condition % 4 != 2 || b.loads.len() != 2 { return false }
+    if !(early.direct(address) is .Some(target) && target > latch) { return false }
+    let .Some(c) = b.comparisons[(early.condition / 4).to_u64()] else { return false }
+    c.a is .Loaded(x) && c.b is .Loaded(y) && x != y
+}
+
+priv fn LoopBody.compares(b: LoopBody, steps: [i32; 32], count: Count) -> Option<Kernel> {
+    if b.loads.len() != 2 || !b.stores.is_empty() || b.loads.any({ l => l.width != 1 }) { return .None }
+    let loads = b.loads.view_of()
+    let .Some(left) = b.track(loads[..1], steps) else { return .None }
+    let .Some(right) = b.track(loads[1..], steps) else { return .None }
+    if left.stride != 1 || right.stride != 1 { return .None }
+    .Some(Kernel { operation: .Compare, count, width: 1, bytewise: true, stores: false })
+}
+
+/// A register plus a constant; no register reads zero.
+@derive(Copy, Eq, Show)
+pub struct Operand {
+    pub base: Option<u8>
+    pub offset: i32
+}
+
+/// The test that lets translated code skip entries below break-even.
+@derive(Copy, Eq, Show)
+pub enum MemLoopGate {
+    /// A loop counted by CTR: at its backward branch CTR holds the iterations left. Ask
+    /// only if CTR is at least `minimum`.
+    Ctr { minimum: u32 }
+    /// A loop that runs until two values become equal, stepping toward each other by a fixed
+    /// amount: ask only if `a - b` (`b - a` with `negate`), as an unsigned 32-bit value, is
+    /// at least `below`.
+    Difference { a: Operand, b: Operand, negate: bool, below: u32 }
+}
+
+/// A counted byte-copy or fill loop as the emitter sees it.
+@derive(Copy, Eq, Show)
+pub struct MemLoop {
+    /// Whether it is a fill loop (§2.2) rather than a byte copy (§2.1).
+    pub fill: bool
+    /// When the loop's count has a form that translated code can evaluate exactly.
+    pub gate: Option<MemLoopGate>
+}
+
+priv fn div_ceil(a: u32, b: u32) -> u32 { (a + b - 1) / b }
+
+priv fn operand(e: Expr) -> Option<Operand> {
+    if e is .Affine { base, offset } { .Some(Operand { base, offset }) } else { .None }
+}
+
+/// The test fails only when the runtime would reject the entry as below break-even: when the
+/// loop has fewer than `minimum` iterations left (`Kernel::loop_gate` in the runtime has the
+/// proof).
+priv fn Kernel.gate(k: Kernel, instructions: u32) -> Option<MemLoopGate> {
+    let minimum = div_ceil(MEM_LOOP_MIN_BYTES, k.width)
+    if k.operation == .Fill { minimum = std.num.max(minimum, div_ceil(MEM_LOOP_MIN_INSTRUCTIONS, instructions)) }
+    match k.count {
+        .Ctr => .Some(.Ctr { minimum })
+        .Cr { comparison, a_step, b_step, bit: 2, on: false } => {
+            let step = a_step.to_i64() - b_step.to_i64()
+            let size = if step < 0 { -step } else { step }
+            let below = (minimum.to_i64() - 1) * size
+            if below <= 0 || below > 0xffff_ffff { return .None }
+            let .Some(a) = operand(comparison.a) else { return .None }
+            let .Some(b) = operand(comparison.b) else { return .None }
+            .Some(.Difference { a, b, negate: step > 0, below: below.to_u32() })
+        }
+        .Cr { .. } => .None
+    }
+}
+
+/// The counted byte-copy loop (spec 05b §2.1) or fill loop (§2.2) that `words` form, from the
+/// one at `head` to the backward branch, if any.
+pub fn mem_loop(head: u32, words: [u32]) -> Option<MemLoop> {
+    if words.len == 0 || words.len > (MAX_CODE / 4).to_u64() { return .None }
+    let latch = head + 4 * (words.len.to_u32() - 1)
+    let .Branch(branch) = ppc.lower(words[words.len - 1]) else { return .None }
+    if branch.direct(latch) != .Some(head) { return .None }
+    let ops: Vec<Option<Instruction>> = []
+    for word in words[..words.len - 1] { ops.push(.Some(Instruction { op: ppc.lower(word), word })) }
+    let .Some(kernel) = recognise_kernel(ops, head, latch, branch) else { return .None }
+    let fill = kernel.operation == .Fill && kernel.stores
+    if !fill && !(kernel.operation == .Copy && kernel.bytewise) { return .None }
+    .Some(MemLoop { fill, gate: kernel.gate(words.len.to_u32()) })
+}
+
+/// A backward branch that ends a recognised loop, by slot.
+@derive(Copy)
+priv struct Latch { head: u64, mask: u8 }
+
+priv fn returns(b: ppc.Branch) -> bool { b.target == .Link && !b.link && b.options & 20 == 20 }
+
+/// Classify ordinary compiled entry offsets for the emitter: `entries` are slots of the
+/// section at `start`, whose words `ops` has where they are known. The runtime must
+/// still prove the currently bound instructions and validate the call.
+pub fn library_entry_candidates(start: u32, ops: [Option<Instruction>], entries: [u64], exact_abi: bool) -> Vec<(u64, u8)> {
+    // A prospective entry must reach a backward branch with a body supported by
+    // the same kernel recogniser. Mark the bounded range of possible starts.
+    let limit = (MAX_CODE / 4).to_u64()
+    let possible: Vec<bool> = Vec.filled(ops.len, false)
+    let latches: Vec<Option<Latch>> = Vec.filled(ops.len, .None)
+    let any = false
+    for slot in 0..ops.len {
+        let .Some(ins) = ops[slot] else { continue }
+        let latch = start.to_u64() + slot * 4
+        if latch > 0xffff_ffff { break }
+        let .Branch(branch) = ins.op else { continue }
+        let .Some(target) = branch.direct(latch.to_u32()) else { continue }
+        let head = target.to_u64()
+        if head >= latch || head < start.to_u64() || latch - head >= MAX_CODE.to_u64() { continue }
+        // The body must be made of whole words from the head, which none is off a word.
+        if head % 4 != start.to_u64() % 4 { continue }
+        let first = (head - start.to_u64()) / 4
+        let body = ops[first..slot]
+        let mask: u8 = if recognise_kernel(body, target, latch.to_u32(), branch) is .Some(_) { LIBRARY_MEMORY }
+            else if exact_abi && reserved_entry(body, branch) { RESERVED_ENTRY } else { continue }
+        latches[slot] = .Some(Latch { head: first, mask })
+        for i in (slot + 1).saturating_sub(limit)..=first { possible[i] = true }
+        any = true
+    }
+    let found: Vec<(u64, u8)> = []
+    if !any && exact_abi { return found }
+    for slot in entries {
+        if !exact_abi && starts_cursor(start, ops, slot) {
+            found.push((slot, LIBRARY_LOOKS))
+            continue
+        }
+        if slot >= ops.len || !possible[slot] { continue }
+        let mask = reach_latches(start, ops, latches, slot, exact_abi)
+        if mask != 0 { found.push((slot, mask)) }
+    }
+    found
+}
+
+/// Whether the routine that places a cursor is at slot `entry`.
+priv fn starts_cursor(start: u32, ops: [Option<Instruction>], entry: u64) -> bool {
+    ppc.Cursor.recognise(start.wrapping_add(entry.to_u32() * 4), { at =>
+        let slot = (at.wrapping_sub(start) / 4).to_u64()
+        if at < start || (at - start) % 4 != 0 || slot >= ops.len { .None }
+        else if ops[slot] is .Some(ins) { .Some(ins.op) } else { .None }
+    }).is_some()
+}
+
+/// The masks of the loops that an entry at slot `entry` reaches with nothing in between that
+/// a proof does not support.
+priv fn reach_latches(start: u32, ops: [Option<Instruction>], latches: Vec<Option<Latch>>, entry: u64, emission: bool) -> u8 {
+    let limit = (MAX_CODE / 4).to_u64()
+    if start.to_u64() + entry * 4 + MAX_CODE.to_u64() > 0xffff_ffff { return 0 }
+    let seen: Vec<bool> = Vec.filled(limit, false)
+    let frontier: Vec<u64> = [0]
+    // Places are slots from the entry. One before it wraps around and is out of range.
+    while frontier.try_pop() is .Some(at) {
+        if at >= limit || seen[at] || entry + at >= ops.len { continue }
+        let .Some(ins) = ops[entry + at] else { continue }
+        seen[at] = true
+        let falls = match ins.op {
+            .Branch(b) => {
+                if !b.link && b.target is .Relative(_) | .Absolute(_) {
+                    let pc = start.wrapping_add(((entry + at) * 4).to_u32())
+                    let to = (b.direct(pc) ?? 0).wrapping_sub(start.wrapping_add((entry * 4).to_u32()))
+                    if b.options & 20 != 20 { frontier.push(at + 1) }
+                    if to % 4 == 0 { frontier.push((to / 4).to_u64()) }
+                    false
+                } else { b.target == .Link && !b.link && !returns(b) }
+            }
+            .Cache { .. } => emission
+            .Memory(_) | .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. } | .CrField { .. }
+                | .Noop { supervisor: false } | .InstructionSync | .Special { special: .Spr(9), .. } => true
+            _ => false
+        }
+        if falls { frontier.push(at + 1) }
+    }
+    let mask: u8 = 0
+    for at in 0..limit {
+        if !seen[at] { continue }
+        let .Some(found) = latches[entry + at] else { continue }
+        // Every instruction of the loop must be on the way.
+        if found.head < entry { continue }
+        let all = true
+        for i in found.head - entry..at { if !seen[i] { all = false } }
+        if all { mask |= found.mask }
+    }
+    mask
+}

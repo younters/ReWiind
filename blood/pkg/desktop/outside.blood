@@ -1,0 +1,701 @@
+/// The machine's way out: what it draws, plays, reads from the players and tells the program. Compiled
+/// code calls the machine back with nothing but its record, so all of it is behind one `std.hot` handle,
+/// which the record keeps in `own.host`. While the machine runs only its thread uses it; the program's
+/// first thread connects it and takes it back.
+///
+/// The program connects it with `Outside.connect`, gives the machine a `CommandStream` over
+/// `OutsidePort`, and provides `hw.Outlet = ConsoleOutlet(record.own.host), gx.Answers = gx.AtOnce` in each function that it exports.
+namespace desktop
+
+/// What the console told, since the last look.
+pub struct ConsoleLog {
+    /// Its own lines, for tools.
+    pub lines: Vec<str> = []
+    /// What went wrong.
+    pub problems: Vec<str> = []
+    /// The code it compiled, for `CodeMap`.
+    pub code: Vec<str> = []
+}
+
+fn ConsoleLog.is_empty(l: ConsoleLog) -> bool { l.lines.is_empty() && l.problems.is_empty() && l.code.is_empty() }
+
+fn ConsoleLog.print(l: ConsoleLog) needs { std.sys.Stdio } {
+    tell_tools(l.lines)
+    for problem in l.problems { std.sys.Stdio.eprintln(problem) }
+}
+
+/// What the console does for the player, since the last look.
+pub struct Feedback {
+    /// The new states of the motors that changed.
+    pub motors: [Option<bool>; 4] = [.None; 4]
+    /// The player lights and the motor of each Remote, when the game set them.
+    pub remotes: [Option<(u8, bool)>; 4] = [.None; 4]
+    /// The window should show the picture 16:9.
+    pub wide: Option<bool> = .None
+}
+
+/// How many requests a report shows.
+priv const REQUESTS_KEPT: u64 = 256
+
+/// The players' side of the console: what they hold, as the console sees it, and what it gives back.
+/// The input of a field stays as it was when the console first asked for it.
+pub struct Front {
+    pub held: Held = Held {}
+    /// Plays instead of the players.
+    pub script: Option<InputScript> = .None
+    pub recorder: Option<InputRecorder> = .None
+    /// The recording of play that `recorder` writes for.
+    playing: Option<PlayRecord> = .None
+    /// The accessories that the players want on the Remotes. None leaves what is plugged.
+    pub plugs: [Option<RemotePlug>; 4] = [.None; 4]
+    /// Every block of sound, for a run that writes them to a file.
+    pub sound: Vec<hw_dsp.AudioBlock> = []
+    pub keeps_sound: bool = false
+    /// The last requests to the Wii's system software, for a run that reports them.
+    pub requests: Vec<str> = []
+    pub keeps_requests: bool = false
+    /// The console drew a field itself, which it does with exact copies: the slice ends there.
+    shows: bool = false
+    /// The machine draws for itself, so its fields go to the graphics task. `boot_title` sets it.
+    pub in_software: bool = false
+    /// The shape that the machine judged last.
+    is_wide: bool = false
+    /// Also logs the requests to the Wii's system software.
+    pub logs_requests: bool = false
+    pads: [Option<GameCubePad>; 4] = [.None; 4]
+    remotes: [Option<wii.remote.Input>; 4] = [.None, .None, .None, .None]
+    /// Whether the console can reach each player's own accessory. The connections are in `Outside`.
+    linked: [bool; 4] = [false; 4]
+    /// The calibration of the pointer: one at most.
+    pub pointing: Vec<Pointing> = []
+    pad_field: Option<u64> = .None
+    remote_field: Option<u64> = .None
+    /// Which motors the console runs, of the GameCube ports and of the Remotes, and which of the two
+    /// each controller follows: the last that did something.
+    pad_motors: [bool; 4] = [false; 4]
+    remote_motors: [bool; 4] = [false; 4]
+    follows_remote: [bool; 4] = [false; 4]
+    feedback: Feedback = Feedback {}
+    log: ConsoleLog = ConsoleLog {}
+}
+
+@derive(Copy, Eq)
+pub struct RemotePlug { pub kind: extension.Kind, pub motion_plus: bool }
+
+fn Front.note_request(mut f: Front, line: str) {
+    if f.logs_requests { f.log.lines.push(line.clone()) }
+    if !f.keeps_requests { return }
+    if f.requests.len() == REQUESTS_KEPT { let _ = f.requests.try_remove(0) }
+    f.requests.push(line.clone())
+}
+
+/// Makes ready for a console that starts anew: its fields count from zero again, and all motors stand still.
+fn Front.start_over(mut f: Front) {
+    f.pads = [.None; 4]
+    f.remotes = [.None, .None, .None, .None]
+    f.pad_field = .None
+    f.remote_field = .None
+    f.pad_motors = [false; 4]
+    f.remote_motors = [false; 4]
+    f.follows_remote = [false; 4]
+    f.shows = false
+    f.is_wide = false
+    f.feedback = Feedback { motors: [.Some(false); 4], remotes: [.Some((0u8, false)); 4], wide: .Some(false) }
+    f.requests.clear()
+    for p in mut f.pointing { p.start_over() }
+}
+
+/// Takes what happened since the last call.
+pub fn Front.take_feedback(mut f: Front) -> Feedback { std.mem.replace(mut f.feedback, Feedback {}) }
+
+pub fn Front.take_log(mut f: Front) -> ConsoleLog { std.mem.replace(mut f.log, ConsoleLog {}) }
+
+/// Takes what the players hold now. Who has an own accessory or a real Remote feels its motor and no other.
+fn Front.hold(mut f: Front, held: Held) {
+    let before: [bool; 4] = [f.motor(0), f.motor(1), f.motor(2), f.motor(3)]
+    f.held = held.clone()
+    for i in 0..4u64 { if f.motor(i) != before[i] { f.feedback.motors[i] = .Some(!before[i]) } }
+}
+
+fn Front.pad(mut f: Front, port: u64, field: u64, time: u64) -> Option<hw.Controller> {
+    if f.pad_field != .Some(field) {
+        f.pad_field = .Some(field)
+        for i in 0..4u64 {
+            f.pads[i] = if f.script is .Some(script) { script.controller(i, field) } else { f.held.players[i].controller }
+        }
+        if f.recorder is .Some(_) { f.record_pads(field, time) }
+    }
+    // A calibration first needs the settings of the console's picture.
+    if f.pointing.is_empty() { f.latch_remotes(field, time) }
+    if port >= 4 { return .None }
+    let pad = f.pads[port]?
+    .Some(hw.Controller { buttons: pad.buttons, stick: pad.stick, c_stick: pad.c_stick, triggers: pad.triggers, analog_buttons: pad.analog_buttons })
+}
+
+priv fn Front.record_pads(mut f: Front, field: u64, time: u64) {
+    let .Some(own) = std.mem.replace(mut f.recorder, .None) else { return }
+    let recorder = move own
+    recorder.mark(field, time)
+    for i in 0..4u64 { recorder.controller(i, field, f.pads[i]) }
+    f.recorder = .Some(move recorder)
+}
+
+priv fn Front.latch_remotes(mut f: Front, field: u64, time: u64) {
+    if f.remote_field == .Some(field) { return }
+    f.remote_field = .Some(field)
+    for i in 0..4u64 { f.remotes[i] = f.remote_input(i, field, time) }
+    let .Some(own) = std.mem.replace(mut f.recorder, .None) else { return }
+    let recorder = move own
+    recorder.mark(field, time)
+    for i in 0..4u64 { recorder.remote(i, field, f.remotes[i]) }
+    f.recorder = .Some(move recorder)
+}
+
+priv fn Front.remote_input(mut f: Front, index: u64, field: u64, time: u64) -> Option<wii.remote.Input> {
+    if f.script is .Some(script) {
+        let input = script.remote(index, field)?
+        for p in mut f.pointing { p.aim_scripted(index, time, mut input) }
+        return .Some(input)
+    }
+    let own = f.held.players[index].remote?
+    // Nothing stands in for the real Remote: without its accessory this one is disconnected.
+    if f.held.own_accessory[index] && !f.linked[index] { return .None }
+    let input = own.for_console()
+    if !own.is_wireless { for p in mut f.pointing { p.aim(index, time, own.pointer, mut input) } }
+    .Some(input)
+}
+
+/// Whether a script moves the mouse: then nothing is latched, and each question moves it on, as in Rust.
+priv fn Front.has_script_mouse(f: Front) -> bool { if f.pointing.is_empty() { false } else { f.pointing[0].is_scripted } }
+
+fn Front.remote(mut f: Front, index: u64, field: u64, time: u64) -> Option<wii.remote.Input> {
+    if f.has_script_mouse() && index < 4 {
+        f.remotes[index] = f.remote_input(index, field, time)
+        let .Some(own) = std.mem.replace(mut f.recorder, .None) else { return f.remotes[index] }
+        let recorder = move own
+        recorder.mark(field, time)
+        recorder.remote(index, field, f.remotes[index])
+        f.recorder = .Some(move recorder)
+        return f.remotes[index]
+    }
+    f.latch_remotes(field, time)
+    if index < 4 { f.remotes[index] } else { .None }
+}
+
+/// A scripted attempt looks at a finished field.
+fn Front.watch_pointer(mut f: Front, frame: render.Frame, previous: Option<render.Frame>) -> Option<str> {
+    let line: Option<str> = .None
+    for p in mut f.pointing { line = p.watch(frame, previous) }
+    line
+}
+
+fn Front.see_settings(mut f: Front, field: u64, seen: wii.remote.PictureView) {
+    let points = if f.held.players[0].remote is .Some(own) { !own.is_wireless } else { !f.held.own_accessory[0] }
+    for p in mut f.pointing { if p.see_settings(field, seen, points) is .Some(line) { f.log.problems.push(line) } }
+}
+
+priv fn Front.motor(f: Front, index: u64) -> bool {
+    let is_real = f.held.own_accessory[index] || (f.held.players[index].remote is .Some(own) && own.is_wireless)
+    if f.follows_remote[index] && !is_real { f.remote_motors[index] } else { f.pad_motors[index] }
+}
+
+fn Front.drive(mut f: Front, index: u64, on: bool, remote: bool) {
+    let before = f.motor(index)
+    if remote { f.remote_motors[index] = on } else { f.pad_motors[index] = on }
+    f.follows_remote[index] = remote
+    if f.motor(index) != before { f.feedback.motors[index] = .Some(!before) }
+}
+
+/// The plain part, and the ways to the other tasks.
+pub linear struct Outside {
+    jobs: std.sync.Sink<GraphicsJob>
+    spares: std.sync.Channel<Vec<u8>>
+    replies: std.sync.Channel<Vec<u8>>
+    news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>
+    sound: std.sync.Shared<std.sync.Mutex<SoundQueue>>
+    copies: CopyLine
+    /// Packets sent, by every console so far: `news` counts how many of them the graphics task has taken.
+    sent: u64 = 0
+    /// A replay is on its way, perhaps of a console that is gone.
+    /// The one of the players. It is on the heap, as every packet and block of sound takes this struct out and in.
+    front: Vec<Front>
+    /// The connections to the accessories of real Remotes: the players', and those of the field that `Front` holds the
+    /// input of. Four each.
+    links: Vec<Option<wii.remote.Accessory>>
+    field_links: Vec<Option<wii.remote.Accessory>>
+    links_field: Option<u64>
+    /// A Bluetooth adapter of the game's own.
+    radio: Option<RadioLine>
+    /// One with `--stats`, or none.
+    times: Vec<HostTimes>
+}
+
+/// Ends a holder's part of a connection to an accessory.
+fn let_go(move link: Option<wii.remote.Accessory>) {
+    match move link {
+        .Some(own) => wii.remote.Accessory.release(move own)
+        .None => {}
+    }
+}
+
+/// Whether to tell the player that nothing answers at the accessory port. True once.
+fn went_silent(link: Option<wii.remote.Accessory>) -> bool {
+    match link {
+        .Some(own) => own.take_silent()
+        .None => false
+    }
+}
+
+fn no_links() -> Vec<Option<wii.remote.Accessory>> {
+    let links = Vec.new_linear<Option<wii.remote.Accessory>>()
+    for _ in 0..4u64 { links.push_linear(.None) }
+    links
+}
+
+fn share_link(link: Option<wii.remote.Accessory>) -> Option<wii.remote.Accessory> {
+    match link {
+        .Some(own) => .Some(own.share())
+        .None => .None
+    }
+}
+
+/// The accessories change with the input, at a field.
+priv fn Outside.follow_links(mut o: Outside) {
+    if o.links_field == o.front[0].remote_field { return }
+    o.links_field = o.front[0].remote_field
+    for i in 0..4u64 { let_go(std.mem.replace(mut o.field_links[i], share_link(o.links[i]))) }
+}
+
+/// What a player's real Remote lends from now on, for the machine over `outside`.
+pub fn lend_front(outside: u64, player: u64, move link: Option<wii.remote.Accessory>) {
+    let given = move link
+    on_outside(outside) { mut o =>
+        o.front[0].linked[player] = given.is_some()
+        let_go(std.mem.replace(mut o.links[player], share_link(given)))
+    }
+    let_go(move given)
+}
+
+/// Gives the machine a Bluetooth adapter of its own, before it starts. `serve_radio_output` has the other ends.
+pub fn join_radio(outside: u64, radio: std.sync.Shared<std.sync.Mutex<RadioState>>, orders: std.sync.Channel<RadioOrder>, move results: std.sync.Channel<i32>) {
+    let line: Option<RadioLine> = .Some(RadioLine { state: radio.share(), orders: orders.sink(), results: move results })
+    on_outside(outside) { mut o => std.mem.swap(mut o.radio, mut line) }
+    // One that was there before.
+    match move line {
+        .Some(old) => old.release()
+        .None => {}
+    }
+}
+
+/// Counts the machine's waits by the time in `clock`, from before it is made. `serve_time` keeps that.
+pub fn count_waits(outside: u64, clock: std.sync.Shared<std.sync.Atomic<u64>>) {
+    on_outside(outside) { mut o => o.times.push_linear(HostTimes { clock: clock.share() }) }
+}
+
+/// The waits so far, and how long the sound chip worked.
+fn waits_of(outside: u64) -> ([Waited; 7], u64) {
+    on_outside(outside) { mut o => if o.times.is_empty() { ([Waited {}; 7], 0u64) } else { (o.times[0].waits, o.times[0].sound_ns) } }
+}
+
+/// Whether the machine has a Bluetooth adapter of its own.
+fn has_own_radio(outside: u64) -> bool { on_outside(outside) { mut o => o.radio.is_some() } }
+
+priv const OUTSIDE: std.hot.BoxKey<Outside> = std.hot.box_key<Outside>()
+
+@inline(never)
+priv fn outside_is_away<T: ?Discard>() -> T {
+    assert false
+    outside_is_away()
+}
+
+/// Connects a machine. The graphics task gets a sink of `spares` and of `replies`, which must be made
+/// before. The task of the copies has the other end of `copies`.
+/// The handle is for `OutsidePort`, `ConsoleOutlet` and `disconnect`.
+pub fn Outside.connect(
+    jobs: std.sync.Channel<GraphicsJob>, move spares: std.sync.Channel<Vec<u8>>, move replies: std.sync.Channel<Vec<u8>>,
+    move copies: CopyLine, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>, sound: std.sync.Shared<std.sync.Mutex<SoundQueue>>, move front: Front,
+) -> u64 {
+    let own = Outside { jobs: jobs.sink(), spares: move spares, replies: move replies, news: news.share(), sound: sound.share(), copies: move copies, front: [move front], links: no_links(), field_links: no_links(), links_field: .None, radio: .None, times: Vec.new_linear<HostTimes>() }
+    match std.hot.try_box_new_shared<Outside>(move own) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            Outside.release(move back)
+            outside_is_away()
+        }
+    }
+}
+
+/// Ends the connection, after the machine. Gives back the players' side, with the record.
+pub fn disconnect(handle: u64) -> Front {
+    let own = std.hot.box_into_inner<Outside>(handle)
+    let front = std.mem.replace(mut own.front[0], Front {})
+    Outside.release(move own)
+    front
+}
+
+priv fn Outside.release(move o: Outside) {
+    let Outside { jobs, spares, replies, news, sound, copies, links, field_links, radio, times, .. } = move o
+    match move radio {
+        .Some(line) => line.release()
+        .None => {}
+    }
+    times.drain_with() { move own => HostTimes.release(move own) }
+    links.drain_with() { move link => let_go(move link) }
+    field_links.drain_with() { move link => let_go(move link) }
+    CopyLine.release(move copies)
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move spares)
+    std.sync.Channel.release(move replies)
+    std.sync.Shared.release_mutex(move news)
+    std.sync.Shared.release_mutex(move sound)
+}
+
+/// Calls `f` with what is behind a handle.
+@inline
+priv fn on_outside<R: ?Discard>(handle: u64, f: |mut Outside| -> R) -> R {
+    match std.hot.try_box_lease(handle, OUTSIDE) {
+        .Claimed { value } => {
+            let (lease, own) = value
+            let result = f(mut own)
+            std.hot.box_restore(move lease, move own)
+            result
+        }
+        .Invalid => outside_is_away()
+        .Busy => outside_is_away()
+    }
+}
+
+/// Calls `f` with the players' side.
+pub fn on_front<R>(handle: u64, f: |mut Front| -> R) -> R { on_outside(handle) { mut o => f(mut o.front[0]) } }
+
+/// Makes the players' side ready for the next console over `outside`, after `GraphicsLink.reset`.
+fn start_front_over(outside: u64) {
+    on_outside(outside) { mut o =>
+        o.front[0].start_over()
+        // The connections follow at the first field.
+        o.links_field = .None
+        o.news.with_mutex { mut n =>
+            n[0].looks.clear()
+            n[0].seen = .None
+        }
+    }
+}
+
+/// The machine's packets on their way to the graphics task.
+pub struct OutsidePort {
+    handle: u64
+    /// `Outside.sent`, and how many of those the graphics task had taken, at the last look.
+    sent: u64 = 0
+    taken: u64 = 0
+    /// Whether somebody wants to know how long the sound chip works.
+    times_sound: bool
+    /// The images that go with the next packet.
+    images: Vec<render.Image> = []
+}
+
+/// `handle` is 0 for a module that only describes itself, which uses nothing of it.
+pub fn OutsidePort.new(handle: u64) -> OutsidePort { OutsidePort { handle, times_sound: handle != 0 && on_outside(handle, { mut o => !o.times.is_empty() }) } }
+
+/// The reply when the graphics task has stopped: nothing to read. The session hears why from
+/// `finished_frames`.
+priv fn empty_reply(kind: u32) -> Vec<u8> { Vec.filled<u8>(if kind == COPY { 8 } else { 4 }, 0) }
+
+/// Sends the bytes and leaves an empty list with old storage in their place. False once the graphics
+/// task has stopped.
+priv fn Outside.send(mut o: Outside, kind: u32, mut bytes: Vec<u8>, mut images: Vec<render.Image>) -> bool {
+    let spare: Vec<u8> = match o.spares.try_recv() {
+        .Ok(used) => move used
+        .Err(_) => Vec.new()
+    }
+    spare.clear()
+    // Before the task can take it, so that it never counts more.
+    o.sent += 1
+    let job: GraphicsJob = .Packet { kind, bytes: std.mem.replace(mut bytes, move spare), images: std.mem.take(mut images) }
+    if o.times.is_empty() { return o.jobs.send(move job).is_ok() }
+    // Only a full queue makes the machine wait.
+    match o.jobs.try_send(move job) {
+        .Ok(_) => true
+        .Err(refused) => match move refused {
+            .Closed { .. } => false
+            .Full { item } => {
+                let since = o.times[0].now()
+                let sent = o.jobs.send(move item).is_ok()
+                o.times[0].end_wait(.GpuQueue, since)
+                sent
+            }
+        }
+    }
+}
+
+priv fn Outside.ask(mut o: Outside, kind: u32, mut bytes: Vec<u8>, mut images: Vec<render.Image>) -> Vec<u8> {
+    if !o.send(kind, mut bytes, mut images) { return empty_reply(kind) }
+    if !o.times.is_empty() {
+        match o.replies.try_recv() {
+            .Ok(reply) => return reply
+            .Err(_) => {}
+        }
+        let since = o.times[0].now()
+        let reply = try { o.replies.recv()? } catch { std.sync.ChannelClosed { .. } => empty_reply(kind) }
+        o.times[0].end_wait(match kind { COPY => .GpuCopy, PEEK => .GpuEfb, _ => .Gpu }, since)
+        return reply
+    }
+    try { o.replies.recv()? } catch { std.sync.ChannelClosed { .. } => empty_reply(kind) }
+}
+
+/// How many packets were sent, and how many of them the graphics task has taken.
+fn Outside.packets(o: Outside) -> (u64, u64) { (o.sent, o.news.with_mutex { mut n => n[0].taken }) }
+
+priv fn OutsidePort.look(mut port: OutsidePort, seen: (u64, u64)) {
+    port.sent = seen.0
+    port.taken = seen.1
+}
+
+/// The frames that come back are awaited by these figures.
+priv fn Outside.count_field(o: Outside, frame: render.Frame) {
+    let field = ConsoleField { count: frame.number, time: frame.time, cycles: frame.field_cycles }
+    o.news.with_mutex { mut n =>
+        n[0].submitted += 1
+        n[0].last_field = .Some(field)
+    }
+}
+
+/// Ends the slice, and hands on a field whose pixels are the picture.
+priv fn Outside.show_field(mut o: Outside, frame: render.Frame) {
+    o.front[0].shows = true
+    if !o.front[0].in_software { return }
+    o.count_field(frame)
+    let _ = o.jobs.send(.Field { frame: frame.clone(), wide: o.front[0].is_wide })
+}
+
+impl PacketPort for OutsidePort {
+    fn hand_packet(mut port: OutsidePort, kind: u32, mut bytes: Vec<u8>) {
+        let seen = on_outside(port.handle) { mut o =>
+            let _ = o.send(kind, mut bytes, mut port.images)
+            o.packets()
+        }
+        port.look(seen)
+    }
+
+    fn hand_images(mut port: OutsidePort, move images: Vec<render.Image>) { port.images = move images }
+
+    fn ask_renderer(mut port: OutsidePort, kind: u32, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let (reply, seen) = on_outside(port.handle) { mut o =>
+            let answer = o.ask(kind, mut bytes, mut port.images)
+            (move answer, o.packets())
+        }
+        port.look(seen)
+        .Some(move reply)
+    }
+
+    fn note_field(mut port: OutsidePort, move frame: render.Frame, captured: bool) {
+        on_outside(port.handle) { mut o => if !o.front[0].in_software { o.count_field(frame) } }
+    }
+
+    fn note_sound_work(mut port: OutsidePort, busy: bool) {
+        if port.times_sound { on_outside(port.handle) { mut o => o.times[0].note_sound(busy) } }
+    }
+
+    /// The machine lets the session run once the renderer is far behind.
+    fn wants_drain(port: OutsidePort) -> bool {
+        // The last look is a lower bound, and nearly always enough.
+        if (port.sent - port.taken) * 2 < GRAPHICS_QUEUE { return false }
+        let (sent, taken) = on_outside(port.handle) { mut o => o.packets() }
+        (sent - taken) * 2 >= GRAPHICS_QUEUE
+    }
+
+    fn take_snapshot(mut port: OutsidePort, each_field: bool) -> SnapshotNews {
+        on_outside(port.handle) { mut o =>
+            o.news.with_mutex { mut n =>
+                if each_field { n[0].peeked = true }
+                std.mem.replace(mut n[0].snapshot, .Same)
+            }
+        }
+    }
+}
+
+/// The hardware's host, over the handle in the record.
+pub layer ConsoleOutlet(handle: u64): hw.Outlet {
+    fn log_line(line: str) { on_front(handle) { mut f => f.log.lines.push(line.clone()) } }
+    fn log_request(line: str) { on_front(handle) { mut f => f.note_request(line) } }
+    fn play_samples(block: hw_dsp.AudioBlock) {
+        on_outside(handle) { mut o =>
+            if o.front[0].recorder is .Some(_) { o.front[0].record_sound(block) }
+            if o.front[0].keeps_sound { o.front[0].sound.push(block.clone()) }
+            o.sound.with_mutex { mut q => q.add(block) }
+        }
+    }
+    fn note_sound_work(busy: bool) {}
+    fn show_frame(frame: render.Frame) { on_outside(handle) { mut o => o.show_field(frame) } }
+    fn shape_window(wide: bool) {
+        on_front(handle) { mut f =>
+            f.feedback.wide = .Some(wide)
+            f.is_wide = wide
+        }
+    }
+
+    fn sample_controller(port: u64, field: u64, time: u64) -> Option<hw.Controller> {
+        on_outside(handle) { mut o =>
+            let pad = o.front[0].pad(port, field, time)
+            o.follow_links()
+            pad
+        }
+    }
+    fn drive_rumble(port: u64, mode: u8) { if port < 4 { on_front(handle) { mut f => f.drive(port, mode == 1, false) } } }
+
+    fn sample_remote(index: u64, field: u64, time: u64) -> Option<wii.remote.Input> {
+        on_outside(handle) { mut o =>
+            let input = o.front[0].remote(index, field, time)
+            o.follow_links()
+            input
+        }
+    }
+    fn wanted_extension(index: u64, field: u64) -> Option<extension.Kind> {
+        on_front(handle) { mut f =>
+            let kind = f.wanted_kind(index, field)
+            f.record_plug(index, field, kind, .None)
+            kind
+        }
+    }
+    fn wanted_motion_plus(index: u64, field: u64) -> Option<bool> {
+        on_front(handle) { mut f =>
+            let on = f.wanted_plus(index, field)
+            f.record_plug(index, field, .None, on)
+            on
+        }
+    }
+    fn light_remote(index: u64, leds: u8, rumble: bool) {
+        if index >= 4 { return }
+        on_front(handle) { mut f =>
+            f.feedback.remotes[index] = .Some((leds, rumble))
+            f.drive(index, rumble, true)
+        }
+    }
+    fn read_switches() -> hw.Switches { hw.Switches { reset_pressed: on_front(handle) { mut f => f.held.reset } } }
+    fn read_signals() -> hw.ExternalSignals { hw.ExternalSignals {} }
+    fn interrupts() -> bool { false }
+    fn wants_control() -> bool { on_front(handle) { mut f => f.shows } }
+
+    fn shared_accessory(index: u64) -> Option<wii.remote.Accessory> { if index < 4 { on_outside(handle) { mut o => share_link(o.field_links[index]) } } else { .None } }
+    fn needs_picture(field: u64) -> bool { on_front(handle) { mut f => !f.pointing.is_empty() && (f.remote_field != .Some(field) || f.has_script_mouse()) } }
+    fn take_picture(field: u64, view_of: wii.remote.PictureView) { on_front(handle) { mut f => f.see_settings(field, view_of) } }
+    fn note_mouse_remote(connected: bool) { on_front(handle) { mut f => for p in mut f.pointing { p.c.set_connected(connected) } } }
+    fn has_radio() -> bool { has_own_radio(handle) }
+    fn send_to_radio(command: bool, bytes: [u8]) -> i32 { on_outside(handle) { mut o => if o.radio is .Some(line) { line.send(command, bytes) } else { 0 } } }
+    fn receive_from_radio(event: bool) -> Option<Vec<u8>> { on_outside(handle) { mut o => if o.radio is .Some(line) { line.receive(event) } else { .None } } }
+    fn note_radio_delivery(event: bool, bytes: [u8]) {
+        on_outside(handle) { mut o =>
+            let told: Option<str> = if o.radio is .Some(line) { line.note(event, bytes) } else { .None }
+            if told is .Some(text) { o.front[0].log.problems.push("USB Bluetooth $text") }
+        }
+    }
+    fn clear_radio() { on_outside(handle) { mut o => if o.radio is .Some(line) { line.clear() } } }
+
+    fn keep_save(title: u64, save: [wii.storage.Change]) -> Result<(), str> { on_outside(handle) { mut o => o.copies.keep(title, save) } }
+    fn serves_path(path: str) -> bool { false }
+    fn answer_request(path: str, call: hw.Call) -> hw.Answer { .Immediate(-6) }
+}
+
+priv fn Front.record_sound(mut f: Front, block: hw_dsp.AudioBlock) {
+    let .Some(own) = std.mem.replace(mut f.recorder, .None) else { return }
+    let recorder = move own
+    recorder.audio(block.time, block.samples)
+    f.recorder = .Some(move recorder)
+}
+
+priv fn Front.wanted_kind(f: Front, index: u64, field: u64) -> Option<extension.Kind> {
+    if index >= 4 { return .None }
+    if f.script is .Some(script) && script.extension(index, field) is .Some(kind) { return .Some(kind) }
+    if f.plugs[index] is .Some(plug) { .Some(plug.kind) } else { .None }
+}
+
+priv fn Front.wanted_plus(f: Front, index: u64, field: u64) -> Option<bool> {
+    if index >= 4 { return .None }
+    if f.script is .Some(script) && script.motion_plus(index, field) is .Some(on) { return .Some(on) }
+    if f.plugs[index] is .Some(plug) { .Some(plug.motion_plus) } else { .None }
+}
+
+test "a console that starts anew has motors at rest and asks for its input again" {
+    let front = Front { keeps_requests: true }
+    front.held.players[0].controller = .Some(GameCubePad { buttons: 1 })
+    assert front.pad(0, 7, 0) is .Some(own) && own.buttons == 1
+    front.drive(0, true, false)
+    front.drive(1, true, true)
+    front.note_request("a")
+    let _ = front.take_feedback()
+    front.held.players[0].controller = .Some(GameCubePad { buttons: 2 })
+    front.start_over()
+    let told = front.take_feedback()
+    assert told.motors == [.Some(false); 4] && told.remotes == [.Some((0u8, false)); 4] && told.wide == .Some(false)
+    assert !front.motor(0) && !front.motor(1) && front.requests.is_empty()
+    // The same field, of the next console.
+    assert front.pad(0, 7, 0) is .Some(next) && next.buttons == 2
+}
+
+test "input stays the same within a field, and motors follow who spoke last" {
+    let f = Front {}
+    f.held.players[1] = Player { controller: .Some(GameCubePad { buttons: 3 }), remote: .Some(RemoteInput { buttons: wii.remote.A }) }
+    assert f.pad(0, 7, 0) is .None && (f.pad(1, 7, 0) ?? hw.Controller {}).buttons == 3
+    f.held.players[1] = Player {}
+    assert f.pad(1, 7, 1) is .Some(_) && f.remote(1, 7, 1) is .Some(_)
+    assert f.pad(1, 8, 2) is .None && f.remote(1, 8, 2) is .None && f.pad(9, 8, 2) is .None
+    f.drive(2, true, false)
+    assert f.take_feedback().motors[2] == .Some(true)
+    f.drive(2, false, true)
+    assert f.take_feedback().motors[2] == .Some(false)
+    f.drive(2, true, true)
+    f.drive(2, true, false)
+    assert f.take_feedback().motors == [.None, .None, .Some(true), .None] && f.take_feedback().motors[2] is .None
+}
+
+/// Player 1 in front of the console: the input and whether an accessory comes with it, at `field`.
+priv fn seen_at(outside: u64, field: u64) -> (Option<u16>, bool) {
+    provide { ConsoleOutlet(outside) } {
+        let input = hw.Outlet.sample_remote(0, field, field)
+        let link = hw.Outlet.shared_accessory(0)
+        let there = link.is_some()
+        let_go(move link)
+        (if input is .Some(own) { .Some(own.buttons) } else { .None }, there)
+    }
+}
+
+test "a game that only asks for Remotes also leaves check lines" {
+    let f = Front { recorder: .Some(InputRecorder.new(.Some("/r"))) }
+    let _ = f.remote(1, 60, 700)
+    let _ = f.pad(0, 60, 800)
+    let last: Option<(u64, u64)> = if f.recorder is .Some(own) { own.checked } else { .None }
+    assert last == .Some((60, 700))
+}
+
+test "nothing stands in for a Remote with its own accessory, and both change at a field" {
+    let jobs = std.sync.Channel.new<GraphicsJob>(1)
+    let news = share_news(GraphicsNews {})
+    let sound = std.sync.Shared.new_mutex<SoundQueue>(SoundQueue.new(SoundOptions {}))
+    let (asked, answered, copies) = open_copies()
+    asked.close()
+    let outside = Outside.connect(jobs, std.sync.Channel.unbounded<Vec<u8>>(), std.sync.Channel.unbounded<Vec<u8>>(), move copies, news, sound, Front {})
+    let held = Held { own_accessory: [true, false, false, false] }
+    held.players[0].remote = .Some(RemoteInput { buttons: wii.remote.B, is_wireless: true })
+    lend_front(outside, 0, .Some(wii.remote.Accessory.new()))
+    hold_front(outside, held)
+    assert seen_at(outside, 0) == (.Some(wii.remote.B), true)
+    // The accessory goes first, and the field keeps it.
+    lend_front(outside, 0, .None)
+    hold_front(outside, held)
+    assert seen_at(outside, 0) == (.Some(wii.remote.B), true) && seen_at(outside, 1) == (.None, false)
+    held.players[0].remote = .None
+    hold_front(outside, held)
+    assert seen_at(outside, 2) == (.None, false)
+    // Its motor is no other controller's.
+    provide { ConsoleOutlet(outside) } { hw.Outlet.light_remote(0, 1, true) }
+    assert on_front(outside) { mut f => f.take_feedback() }.motors[0] is .None
+    held.own_accessory[0] = false
+    held.players[0].remote = .Some(RemoteInput { buttons: wii.remote.A })
+    hold_front(outside, held)
+    assert seen_at(outside, 3) == (.Some(wii.remote.A), false)
+    assert on_front(outside) { mut f => f.take_feedback() }.motors[0] == .Some(true)
+    let _ = disconnect(outside)
+    release_copies(move asked, move answered)
+    std.sync.Shared.release_mutex(move sound)
+    std.sync.Shared.release_mutex(move news)
+    jobs.release()
+}

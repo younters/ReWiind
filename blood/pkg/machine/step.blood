@@ -1,0 +1,1204 @@
+/// Exact skips of a wait whose state moves by a fixed step (spec 05 section 5, "Waits that move by a fixed
+/// step").
+///
+/// A guest can wait in a loop that keeps a clock: each round adds the time since the last round to a
+/// counter in RAM and compares the counter with a limit. No round leaves the machine as it was, so the
+/// proofs of `period.blood` refuse it. But a *group* of rounds that lasts a whole number of time base ticks
+/// sees the clock at the same point between two ticks as the group before, so whatever is computed from
+/// differences of the clock repeats, and every word the group changes moves by the same step each time.
+///
+/// The proof runs one group twice on a copy of the registers with a read-only view of the machine. The
+/// first walk gives each word its step, the difference over the group. The second carries every value as
+/// an *expression*: the value a word had at the start of the group, or the time base there, plus a
+/// constant, together with its step from group to group. Values that move may be copied, added to a
+/// constant, subtracted from one another, stored and loaded as whole words, and compared. Anything else
+/// done with one fails the proof. When the state at the end of the group is the state at its start moved
+/// by one step, the same holds for every later group by induction, for as long as each comparison and
+/// carry of a moving value has the outcome it had. That number of groups follows from the values and their
+/// steps.
+///
+/// The expressions also say which start values the path depends on, so a proof is kept and used again
+/// while the code, the mapping, the point between two ticks, the registers and those words are the same. The
+/// limits are worked out again from the values at hand.
+///
+/// The evaluator that proves is not the code that runs: compiled code may round differently. A proof is
+/// therefore used only after one group has run and left what it predicts.
+namespace machine
+
+/// The longest round looked at, and the longest group.
+priv const MAX_ROUND: u64 = 4096
+priv const MAX_GROUP: u64 = 0x1_0000
+/// Arrivals with the same registers before a proof is tried.
+priv const ARRIVALS: u32 = 8
+/// Arrivals before a kept proof is looked for where one served before.
+priv const KNOWN_ARRIVALS: u32 = 2
+/// Arrivals in a row that did not repeat before looking pauses, and for how many cycles: under one
+/// percent of a field. Code that leads back to blocks tens of thousands of times in a field then pays one
+/// comparison for most of them.
+priv const MISSES: u32 = 8
+priv const REST: u64 = 0x1_0000
+priv const FIRST_BACKOFF: u64 = 0x1_0000
+priv const MAX_BACKOFF: u64 = 0x1000_0000
+priv const KEPT: u64 = 16
+priv const PLACES: u64 = 64
+priv const EVERY: u32 = 0xffff_ffff
+
+/// Why a proof failed.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// An instruction that is not remembered, or one the walk does not follow.
+    Instruction
+    /// An access that is not to ordinary RAM.
+    Device
+    /// A register other than the plain ones and the time base.
+    Register
+    /// The MSR changed.
+    Msr
+    /// A moving value was used for more than the walk can follow.
+    Moving
+    /// The group did not end where it started, or not with the start state moved by a step.
+    State
+    /// The group is too long.
+    Length
+    /// The group ran and left something else.
+    Prediction
+}
+
+fn Refusal.place(why: Refusal) -> u64 {
+    match why { .Instruction => 0, .Device => 1, .Register => 2, .Msr => 3, .Moving => 4, .State => 5, .Length => 6, .Prediction => 7 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepCounts {
+    /// Arrivals with nothing changed since the last ones.
+    pub arrivals: u64 = 0
+    pub proofs: u64 = 0
+    /// By `Refusal.place`.
+    pub refused: [u64; 8] = [0; 8]
+    /// Skips by a proof made for an earlier wait or place in it.
+    pub skips: u64 = 0
+    pub groups: u64 = 0
+    pub instructions: u64 = 0
+    /// Skips that end before an event, and before a comparison could change.
+    pub at_event: u64 = 0
+    pub at_limit: u64 = 0
+    /// Kept proofs that did not hold: code or mapping, registers, fixed words.
+    pub stale: [u64; 3] = [0; 3]
+    pub checked: u64 = 0
+}
+
+/// The `--stats` line.
+pub fn StepCounts.summary(c: StepCounts) -> str {
+    let refused = std.text.join(["$n" for n in c.refused], ", ")
+    let stale = std.text.join(["$n" for n in c.stale], ", ")
+    "step_idle_arrivals=${c.arrivals} step_idle_proofs=${c.proofs} step_idle_refused=[$refused] step_idle_skips=${c.skips} step_idle_groups=${c.groups} step_idle_instructions=${c.instructions} step_idle_at_event=${c.at_event} step_idle_at_limit=${c.at_limit} step_idle_stale=[$stale] step_idle_checked=${c.checked}"
+}
+
+/// What an expression starts from: nothing, the lower time base at the start of the group, or, from
+/// `INPUT` on, the start value of an input word.
+priv const FIXED: u64 = 0
+priv const CLOCK: u64 = 1
+priv const INPUT: u64 = 2
+
+/// How a value depends on the start of the group and on the group's number.
+@derive(Copy, Eq)
+struct Moves {
+    base: u64
+    step: u32
+}
+
+priv const PLAIN: Moves = Moves { base: FIXED, step: 0 }
+
+/// `base + offset + step * group`.
+@derive(Copy)
+struct Expression {
+    moves: Moves
+    offset: u32
+}
+
+/// A value now, and how it depends on the group.
+@derive(Copy)
+struct Operand {
+    value: u32
+    moves: Moves
+}
+
+/// A word read before the group wrote it.
+@derive(Copy)
+struct Input {
+    word: u32
+    value: u32
+    step: u32
+    /// The path depends on the value itself.
+    fixed: bool
+}
+
+/// An outcome that must stay as it was.
+@derive(Copy)
+enum Outcome {
+    /// Of `a` and `b`: -1, 0 or 1.
+    Compare { a: Expression, b: Expression, signed: bool, order: i64 }
+    /// Whether `a + b + carry` carries out.
+    Carry { a: Expression, b: Expression, carry: u32, out: bool }
+}
+
+/// A word the group wrote: the bytes, a mask of those written, and what the word is made of.
+@derive(Copy)
+struct Cell {
+    word: u32
+    value: u32
+    mask: u32
+    moves: Moves
+}
+
+@derive(Copy)
+struct WrittenWord {
+    word: u32
+    mask: u32
+    end: Expression
+}
+
+@derive(Copy)
+struct WalkedLine {
+    physical: u32
+    version: u32
+}
+
+/// Two start values whose difference the path depends on.
+@derive(Copy, Eq)
+struct Tie {
+    a: u64
+    b: u64
+    apart: u32
+}
+
+@derive(Copy)
+struct Touched {
+    access: ppc.Access
+    physical: u32
+    store: bool
+}
+
+/// The registers the walk used.
+@derive(Copy)
+struct Used {
+    gprs: u32
+    /// By half of a pair: a double leaves the second one alone.
+    fprs: [u32; 2]
+    /// Condition bits used, and whether the count register is.
+    cr: u32
+    ctr: bool
+}
+
+/// A proved group and what it holds for.
+struct KeptGroup {
+    pc: u32
+    /// Cycles of a round, the point between two ticks, and how far apart the points are that rounds
+    /// come by.
+    round: u64
+    fraction: u64
+    apart: u64
+    mapping: u64
+    lines: Vec<WalkedLine>
+    used: Used
+    sprs: Vec<u16>
+    /// The registers as they were at both ends of the group.
+    cpu: ppc.Cpu
+    inputs: Vec<Input>
+    clock: u64
+    upper: bool
+    ties: Vec<Tie>
+    checks: Vec<Outcome>
+    accesses: Vec<Touched>
+    written: Vec<WrittenWord>
+    instructions: u32
+    cycles: u64
+    ticks: u32
+    /// A group has run and left what this predicts.
+    seen: bool
+    last_use: u64
+}
+
+/// What a word must hold in the bytes of `mask`.
+@derive(Copy)
+struct Expected {
+    word: u32
+    value: u32
+    mask: u32
+}
+
+/// What the machine must look like at a coming arrival.
+struct Prediction {
+    time: u64
+    pc: u32
+    cpu: ppc.Cpu
+    words: Vec<Expected>
+    kept: u64
+    checking: bool
+}
+
+@derive(Copy)
+struct RefusedPlace {
+    pc: u32
+    until: u64
+    wait: u64
+}
+
+/// The place whose arrivals are counted, and the proofs kept.
+pub struct StepIdle {
+    /// Arrivals before this time are not looked at.
+    wake: u64 = 0
+    pc: u32 = 0
+    time: u64 = 0
+    gap: u64 = 0
+    streak: u32 = 0
+    misses: u32 = 0
+    gpr: [u32; 32] = [0; 32]
+    /// Nothing can be skipped before this time.
+    quiet: u64 = 0
+    /// The place of the last skip, where fewer arrivals do.
+    known: u32 = 0
+    refused: Vec<RefusedPlace> = []
+    kept: Vec<KeptGroup> = []
+    prediction: Option<Prediction> = .None
+    /// Skip nothing (`ALCHEMII_NO_STEP_IDLE`).
+    pub off: bool = false
+    /// Run every skip, compare, and say what went wrong and why proofs fail (`ALCHEMII_CHECK_STEP_IDLE`).
+    pub checking: bool = false
+    pub counts: StepCounts = StepCounts {}
+}
+
+/// Forgets the waits after the state of the machine was replaced.
+pub fn StepIdle.reset(mut step: StepIdle) {
+    step = StepIdle { counts: step.counts, off: step.off, checking: step.checking }
+}
+
+fn StepIdle.miss(mut step: StepIdle, time: u64) {
+    step.misses += 1
+    // A predicted arrival has to be seen.
+    if step.misses >= MISSES && (if step.prediction is .Some(coming) { coming.time < time } else { true }) {
+        step.misses = 0
+        step.wake = time.saturating_add(REST)
+    }
+}
+
+@inline
+priv fn refused_slot(pc: u32) -> u64 { (pc / 4).to_u64() % PLACES }
+
+fn StepIdle.refuse(mut step: StepIdle, pc: u32, time: u64, why: Refusal) {
+    step.counts.refused[why.place()] += 1
+    if step.refused.is_empty() { step.refused = std.Vec.filled(PLACES, RefusedPlace { pc: 0, until: 0, wait: 0 }) }
+    let place = step.refused[refused_slot(pc)]
+    let wait = if place.pc == pc { least(most(place.wait * 2, FIRST_BACKOFF), MAX_BACKOFF) } else { FIRST_BACKOFF }
+    step.refused[refused_slot(pc)] = RefusedPlace { pc, until: time.saturating_add(wait), wait }
+}
+
+fn StepIdle.refused_until(step: StepIdle, pc: u32) -> u64 {
+    if step.refused.is_empty() { return 0 }
+    let place = step.refused[refused_slot(pc)]
+    if place.pc == pc { place.until } else { 0 }
+}
+
+fn StepIdle.drop_kept(mut step: StepIdle, at: u64) { try { let _ = step.kept.remove(at)? } catch { std.NotFound { .. } => { assert at < step.kept.len() } } }
+
+fn StepIdle.keeps(step: StepIdle, pc: u32) -> bool {
+    for i in 0..step.kept.len() { if step.kept[i].pc == pc { return true } }
+    false
+}
+
+/// How many groups, this one first, `value` stays in its range when it moves by `step`.
+priv fn before_wrap(value: i64, step: i64, low: i64, high: i64) -> u64 {
+    if step == 0 { return NEVER }
+    if step > 0 { ((high - value) / step + 1).to_u64() } else { ((value - low) / -step + 1).to_u64() }
+}
+
+/// How many groups, this one first, `difference` keeps its sign when it moves by `step`.
+priv fn same_sign(difference: i64, step: i64) -> u64 {
+    if step == 0 { return NEVER }
+    if difference == 0 { return 1 }
+    if difference < 0 && step > 0 { return ceil_div((-difference).to_u64(), step.to_u64()) }
+    if difference > 0 && step < 0 { return ceil_div(difference.to_u64(), (-step).to_u64()) }
+    NEVER
+}
+
+@inline
+priv fn order_of(a: i64, b: i64) -> i64 { if a < b { -1 } else if a == b { 0 } else { 1 } }
+
+@inline
+priv fn widened(value: u32, signed: bool) -> i64 { if signed { value.to_i32().to_i64() } else { value.to_i64() } }
+
+@inline
+fn Expression.pace(e: Expression) -> i64 { e.moves.step.to_i32().to_i64() }
+
+/// How many groups, this one first, have the recorded outcome. `start` gives the start value of a base.
+fn Outcome.holds(outcome: Outcome, start: |u64| -> u32) -> u64 {
+    match outcome {
+        .Compare { a, b, signed, order } => {
+            let low: i64 = if signed { -0x8000_0000 } else { 0 }
+            let high: i64 = if signed { 0x7fff_ffff } else { 0xffff_ffff }
+            let x = widened(start(a.moves.base).wrapping_add(a.offset), signed)
+            let y = widened(start(b.moves.base).wrapping_add(b.offset), signed)
+            if order_of(x, y) != order { return 0 }
+            let whole = least(before_wrap(x, a.pace(), low, high), before_wrap(y, b.pace(), low, high))
+            least(whole, same_sign(x - y, a.pace() - b.pace()))
+        }
+        .Carry { a, b, carry, out } => {
+            let x = start(a.moves.base).wrapping_add(a.offset).to_i64()
+            let y = start(b.moves.base).wrapping_add(b.offset).to_i64()
+            // Positive when it carries, negative when it does not, never zero.
+            let over = 2 * (x + y + carry.to_i64() - 0x1_0000_0000) + 1
+            if (over > 0) != out { return 0 }
+            let whole = least(before_wrap(x, a.pace(), 0, 0xffff_ffff), before_wrap(y, b.pace(), 0, 0xffff_ffff))
+            least(whole, same_sign(over, 2 * (a.pace() + b.pace())))
+        }
+    }
+}
+
+/// The general registers that an instruction reads, and those that it writes.
+@derive(Copy)
+struct Registers {
+    reads: u32
+    writes: u32
+}
+
+/// `.None` for an instruction that the walk refuses.
+priv fn general_registers(op: ppc.Op) -> Option<Registers> {
+    match op {
+        .Assign(assign) => .Some(Registers { reads: value_bit(assign.a) | value_bit(assign.b), writes: 1u32 << assign.dst })
+        .Compare { a, b, .. } => .Some(Registers { reads: value_bit(a) | value_bit(b), writes: 0 })
+        .Rotate { dst, src, shift, insert, .. } => .Some(Registers {
+            reads: (1u32 << src) | value_bit(shift) | (if insert { 1u32 << dst } else { 0u32 }), writes: 1u32 << dst
+        })
+        .Memory(transfer) => {
+            let data: u32 = match transfer.kind {
+                .Unsigned(_) | .SignedHalf | .Reverse(_) => 1u32 << transfer.register
+                .Multiple => EVERY << transfer.register
+                .Float(width) => {
+                    if width != 8 && (width != 4 || transfer.store) { return .None }
+                    0
+                }
+                _ => return .None
+            }
+            let update: u32 = 0
+            if transfer.update {
+                let .Some(base) = transfer.address.base else { return .None }
+                update = 1u32 << base
+            }
+            let at = address_bits(transfer.address)
+            .Some(if transfer.store { Registers { reads: at | data, writes: update } } else { Registers { reads: at, writes: data | update } })
+        }
+        .Cache { kind, .. } => if kind is .Touch { .Some(Registers { reads: 0, writes: 0 }) } else { .None }
+        .CrBit { .. } | .CrField { .. } | .InstructionSync | .Noop { .. } | .Branch(_) => .Some(Registers { reads: 0, writes: 0 })
+        .Special { reg, special, write } => {
+            if !(special is .Spr(_) | .Msr | .Cr | .CrMask(_)) { return .None }
+            .Some(if write { Registers { reads: 1u32 << reg, writes: 0 } } else { Registers { reads: 0, writes: 1u32 << reg } })
+        }
+        // Compiled code may leave the status of an operation unrecorded, so nothing may use it.
+        .Float(float) => {
+            if float.record || float.op is .ReadStatus | .WriteStatus(_) | .SetStatusBit(_) | .MoveStatusField | .StatusImmediate { return .None }
+            .Some(Registers { reads: 0, writes: 0 })
+        }
+        _ => .None
+    }
+}
+
+/// Whether an operation neither reads nor writes the second half of a register.
+priv fn first_half_only(float: ppc.Float) -> bool {
+    if float.precision != .Double { return false }
+    match float.op {
+        .Add | .Sub | .Mul | .Div | .Madd | .Msub | .Nmadd | .Nmsub | .Abs | .Neg | .Nabs | .Move | .Select | .Round | .Convert(_) => true
+        .Compare { lane, .. } => lane == 0
+        _ => false
+    }
+}
+
+@inline
+priv fn condition_field(field: u8) -> u32 { 0xf000_0000u32 >> (4 * (field & 7)) }
+
+/// Condition register bits that an instruction may read or write.
+priv fn condition_bits(op: ppc.Op) -> u32 {
+    match op {
+        .Assign(assign) => if assign.record { condition_field(0) } else { 0 }
+        .Rotate { record, .. } => if record { condition_field(0) } else { 0 }
+        .Compare { field, .. } => condition_field(field)
+        .Branch(branch) => if branch.options & 16 != 0 { 0 } else { condition_field(branch.condition / 4) }
+        .Float(float) => if float.op is .Compare { .. } { condition_field(float.dst / 4) } else { 0 }
+        .Memory(_) | .Cache { .. } | .InstructionSync | .Noop { .. } => 0
+        .Special { special, .. } => if special is .Spr(_) | .Msr { 0 } else { EVERY }
+        _ => EVERY
+    }
+}
+
+/// Status bits that describe the last result only: FR, FI and FPRF. The walk refuses every instruction that
+/// reads them.
+priv const LAST_RESULT: u32 = 0x0007_f000
+
+struct GroupWalk<S> {
+    machine: view Machine<S>
+    executed: u32
+    /// Ticks of the time base in a group.
+    ticks: u32
+    /// The second walk, which knows the step of each word over a group.
+    proves: bool
+    steps: std.Map<u32, u32>
+    moves: [Moves; 32]
+    /// Registers read before they were written, or written.
+    used: Used
+    sprs: Vec<u16>
+    upper: bool
+    cells: Vec<Cell>
+    /// Where each word is in it.
+    cell_at: std.Map<u32, u64>
+    inputs: Vec<Input>
+    input_at: std.Map<u32, u64>
+    ties: Vec<Tie>
+    checks: Vec<Outcome>
+    lines: Vec<WalkedLine>
+    accesses: Vec<Touched>
+    /// By `touched_key`.
+    access_at: std.Map<u64, u64>
+    /// The words an instruction loaded, and what it stores.
+    loaded: Vec<Moves>
+    storing: Vec<Moves>
+    stored: u64
+    refusal: Refusal
+}
+
+@inline
+priv fn touched_key(access: ppc.Access, store: bool) -> u64 {
+    (access.address.to_u64() << 9) | (access.width.to_u64() << 1) | (if store { 1u64 } else { 0u64 })
+}
+
+fn GroupWalk.new<S: render.Sink>(machine: view Machine<S>, ticks: u32, proves: bool, move steps: std.Map<u32, u32>) -> GroupWalk<S> {
+    GroupWalk {
+        machine, executed: 0, ticks, proves, steps, moves: [PLAIN; 32], used: Used { gprs: 0, fprs: [0; 2], cr: 0, ctr: false }
+        sprs: [], upper: false, cells: [], cell_at: std.Map.new(), inputs: [], input_at: std.Map.new(), ties: [], checks: []
+        lines: [], accesses: [], access_at: std.Map.new(), loaded: [], storing: [], stored: 0, refusal: .Instruction
+    }
+}
+
+/// Ends the walk.
+fn GroupWalk.no<S: render.Sink, T>(mut walk: GroupWalk<S>, why: Refusal) -> T fails { ppc.Error } {
+    walk.refusal = why
+    fail .Fault(UNPROVEN)
+}
+
+/// The path depends on the value itself.
+fn GroupWalk.fix<S: render.Sink>(mut walk: GroupWalk<S>, moves: Moves) fails { ppc.Error } {
+    if !walk.proves { return }
+    if moves.step != 0 || moves.base == CLOCK { return walk.no(.Moving)? }
+    if moves.base >= INPUT { walk.inputs[moves.base - INPUT].fixed = true }
+}
+
+fn GroupWalk.fix_registers<S: render.Sink>(mut walk: GroupWalk<S>, registers: u32) fails { ppc.Error } {
+    for i in 0..32u64 { if registers & (1u32 << i.to_u32()) != 0 { walk.fix(walk.moves[i])? } }
+}
+
+fn GroupWalk.base_value<S: render.Sink>(walk: GroupWalk<S>, base: u64) -> u32 {
+    if base == FIXED { return 0 }
+    if base == CLOCK { return low_word(walk.machine.flow.clock.time_base) }
+    walk.inputs[base - INPUT].value
+}
+
+@inline
+priv fn low_word(value: u64) -> u32 { (value & 0xffff_ffff).to_u32() }
+
+fn GroupWalk.expression<S: render.Sink>(walk: GroupWalk<S>, value: u32, moves: Moves) -> Expression {
+    Expression { moves, offset: value.wrapping_sub(walk.base_value(moves.base)) }
+}
+
+/// The path depends on how far apart two moving start values are.
+fn GroupWalk.tie<S: render.Sink>(mut walk: GroupWalk<S>, a: u64, b: u64) {
+    if a == b { return }
+    let tie = Tie { a, b, apart: walk.base_value(a).wrapping_sub(walk.base_value(b)) }
+    if !walk.ties.contains(tie) { walk.ties.push(tie) }
+}
+
+fn GroupWalk.operand<S: render.Sink>(walk: GroupWalk<S>, cpu: ppc.Cpu, value: ppc.Value) -> Operand {
+    Operand { value: value.get(cpu), moves: if value is .Reg(register) { walk.moves[register.to_u64()] } else { PLAIN } }
+}
+
+/// What an addition or subtraction leaves in its register.
+fn GroupWalk.sum<S: render.Sink>(mut walk: GroupWalk<S>, cpu: ppc.Cpu, op: ppc.Assign) -> Moves fails { ppc.Error } {
+    let a = walk.operand(cpu, op.a)
+    let b = walk.operand(cpu, op.b)
+    if a.moves == PLAIN && b.moves == PLAIN { return PLAIN }
+    if op.op == .Or && !op.carry_in && !op.carry_out && !op.overflow && (op.a == op.b || b.value == 0 && b.moves == PLAIN) { return a.moves }
+    if !(op.op is .Add | .Sub) || op.overflow {
+        walk.fix(a.moves)?
+        walk.fix(b.moves)?
+        return PLAIN
+    }
+    // `Sub` computes b - a.
+    let sub = op.op == .Sub
+    let carry: u32 = if op.carry_in { if cpu.xer & ppc.XER_CA != 0 { 1 } else { 0 } } else if sub { 1 } else { 0 }
+    // One fixed value and one that moves: the fixed one is a constant.
+    if a.moves != PLAIN && b.moves != PLAIN && !(sub && a.moves.step == b.moves.step && a.moves.step != 0) {
+        if sub && a.moves == b.moves { return walk.difference(op, a, b, carry)? }
+        if a.moves.step == 0 {
+            walk.fix(a.moves)?
+            a.moves = PLAIN
+        }
+        if b.moves.step == 0 {
+            walk.fix(b.moves)?
+            b.moves = PLAIN
+        }
+    }
+    if a.moves == PLAIN && b.moves == PLAIN { return PLAIN }
+    if a.moves != PLAIN && b.moves != PLAIN {
+        return if sub { walk.difference(op, a, b, carry)? } else { walk.no(.Moving)? }
+    }
+    if sub && a.moves != PLAIN {
+        walk.fix(a.moves)?
+        return PLAIN
+    }
+    if op.carry_out {
+        let first = if sub { ~a.value } else { a.value }
+        let out = first.to_u64() + b.value.to_u64() + carry.to_u64() > 0xffff_ffff
+        walk.checks.push(.Carry { a: walk.expression(first, a.moves), b: walk.expression(b.value, b.moves), carry, out })
+    }
+    if a.moves == PLAIN { b.moves } else { a.moves }
+}
+
+/// `b - a` of two values that move together.
+fn GroupWalk.difference<S: render.Sink>(mut walk: GroupWalk<S>, op: ppc.Assign, a: Operand, b: Operand, carry: u32) -> Moves fails { ppc.Error } {
+    if a.moves.step != b.moves.step { return walk.no(.Moving)? }
+    if op.carry_out {
+        if carry != 1 { return walk.no(.Moving)? }
+        walk.compare(a, b, false)
+    }
+    walk.tie(a.moves.base, b.moves.base)
+    PLAIN
+}
+
+fn GroupWalk.compare<S: render.Sink>(mut walk: GroupWalk<S>, a: Operand, b: Operand, signed: bool) {
+    if a.moves == PLAIN && b.moves == PLAIN { return }
+    let order = order_of(widened(a.value, signed), widened(b.value, signed))
+    walk.checks.push(.Compare { a: walk.expression(a.value, a.moves), b: walk.expression(b.value, b.moves), signed, order })
+}
+
+/// What a load or store does to its operands before it runs.
+fn GroupWalk.transfer<S: render.Sink>(mut walk: GroupWalk<S>, transfer: ppc.Transfer, reads: u32) fails { ppc.Error } {
+    let address = address_bits(transfer.address)
+    walk.fix_registers(address)?
+    let register = transfer.register.to_u64()
+    if transfer.store {
+        if transfer.kind == .Unsigned(4) { walk.storing.push(walk.moves[register]) }
+        else if transfer.kind == .Multiple { for i in register..32u64 { walk.storing.push(walk.moves[i]) } }
+        else { walk.fix_registers(reads & ~address)? }
+    }
+    if transfer.kind is .Float(width) {
+        walk.used.fprs[0] |= 1u32 << transfer.register
+        if width != 8 { walk.used.fprs[1] |= 1u32 << transfer.register }
+    }
+}
+
+/// Runs the instruction at the program counter of the copy.
+fn GroupWalk.step<S: render.Sink>(mut walk: GroupWalk<S>, mut cpu: ppc.Cpu) fails { ppc.Error } {
+    let .Some(physical) = walk.machine.code_place(cpu, cpu.pc) else { return walk.no(.Instruction)? }
+    let .Some(op) = walk.machine.fetched_at(physical) else { return walk.no(.Instruction)? }
+    let line = physical & ~31
+    if walk.proves {
+        let known = false
+        for i in 0..walk.lines.len() { if walk.lines[i].physical == line { known = true } }
+        if !known { walk.lines.push(WalkedLine { physical: line, version: walk.machine.known.version(line) }) }
+    }
+    let .Some(registers) = general_registers(op) else { return walk.no(.Instruction)? }
+    let msr = cpu.msr
+    walk.used.cr |= condition_bits(op)
+    let result = PLAIN
+    walk.loaded = []
+    walk.storing = []
+    walk.stored = 0
+    match op {
+        .Branch(branch) => { if branch.options & 4 == 0 || branch.target == .Count { walk.used.ctr = true } }
+        .Assign(assign) => { result = walk.sum(cpu, assign)? }
+        .Compare { a, b, signed, .. } => walk.compare(walk.operand(cpu, a), walk.operand(cpu, b), signed)
+        .Memory(transfer) => walk.transfer(transfer, registers.reads)?
+        .Float(float) => {
+            let used = (1u32 << float.a) | (1u32 << float.b) | (1u32 << float.c)
+            if !(float.op is .Compare { .. }) { used |= 1u32 << float.dst }
+            walk.used.fprs[0] |= used
+            if !first_half_only(float) { walk.used.fprs[1] |= used }
+        }
+        _ => walk.fix_registers(registers.reads)?
+    }
+    let fpscr = cpu.fpscr
+    ppc.evaluate(mut walk, mut cpu, op)?
+    cpu.fpscr = fpscr
+    if cpu.msr != msr { return walk.no(.Msr)? }
+    if op is .Assign(assign) {
+        if assign.record && result != PLAIN {
+            walk.compare(Operand { value: cpu.gpr[assign.dst.to_u64()], moves: result }, Operand { value: 0, moves: PLAIN }, true)
+        }
+    }
+    walk.used.gprs |= registers.reads | registers.writes
+    for i in 0..32u64 { if registers.writes & (1u32 << i.to_u32()) != 0 { walk.moves[i] = result } }
+    walk.take_loaded(op)?
+    if op is .Special { reg, special: .Spr(268), write: false } { walk.moves[reg.to_u64()] = Moves { base: CLOCK, step: walk.ticks } }
+    walk.executed += 1
+}
+
+/// Gives the registers of a load what the words that it read are made of.
+fn GroupWalk.take_loaded<S: render.Sink>(mut walk: GroupWalk<S>, op: ppc.Op) fails { ppc.Error } {
+    if walk.loaded.is_empty() { return }
+    if op is .Memory(transfer) {
+        let register = transfer.register.to_u64()
+        if transfer.kind == .Unsigned(4) && walk.loaded.len() == 1 {
+            walk.moves[register] = walk.loaded[0]
+            return
+        }
+        if transfer.kind == .Multiple && walk.loaded.len() == 32 - register {
+            for i in register..32u64 { walk.moves[i] = walk.loaded[i - register] }
+            return
+        }
+    }
+    for i in 0..walk.loaded.len() { walk.fix(walk.loaded[i])? }
+}
+
+/// Runs `count` instructions, which must lead back to the start.
+fn GroupWalk.group<S: render.Sink>(mut walk: GroupWalk<S>, mut cpu: ppc.Cpu, start: ppc.Cpu, count: u32) fails { ppc.Error } {
+    while walk.executed < count { walk.step(mut cpu)? }
+    if cpu != start { return walk.no(.State)? }
+}
+
+fn GroupWalk.place<S: render.Sink>(mut walk: GroupWalk<S>, cpu: ppc.Cpu, access: ppc.Access, store: bool) -> u32 fails { ppc.Error } {
+    let key = touched_key(access, store)
+    if walk.access_at.get_cloned(key) is .Some(at) { return walk.accesses[at].physical }
+    let .Some(physical) = walk.machine.quiet_memory(cpu, access, store) else { return walk.no(.Device)? }
+    walk.access_at.insert(key, walk.accesses.len())
+    walk.accesses.push(Touched { access, physical, store })
+    physical
+}
+
+/// The start value of a word that nothing has written yet.
+fn GroupWalk.input<S: render.Sink>(mut walk: GroupWalk<S>, word: u32) -> Operand {
+    let at = walk.input_at.get_cloned(word) ?? walk.inputs.len()
+    if at == walk.inputs.len() {
+        walk.inputs.push(Input { word, value: walk.machine.ram_word(word), step: walk.steps.get_cloned(word) ?? 0, fixed: false })
+        walk.input_at.insert(word, at)
+    }
+    Operand { value: walk.inputs[at].value, moves: Moves { base: at + INPUT, step: walk.inputs[at].step } }
+}
+
+/// A word as the group sees it now.
+fn GroupWalk.current<S: render.Sink>(mut walk: GroupWalk<S>, word: u32) -> Operand fails { ppc.Error } {
+    let .Some(at) = walk.cell_at.get_cloned(word) else { return walk.input(word) }
+    let cell = walk.cells[at]
+    if cell.mask == EVERY { return Operand { value: cell.value, moves: cell.moves } }
+    let under = walk.input(word)
+    walk.fix(under.moves)?
+    Operand { value: (under.value & ~cell.mask) | cell.value, moves: PLAIN }
+}
+
+fn GroupWalk.put<S: render.Sink>(mut walk: GroupWalk<S>, cell: Cell) {
+    if walk.cell_at.get_cloned(cell.word) is .Some(at) { walk.cells[at] = cell } else {
+        walk.cell_at.insert(cell.word, walk.cells.len())
+        walk.cells.push(cell)
+    }
+}
+
+/// The end of the group is the start moved by a step: the words the next groups need, in order.
+fn GroupWalk.finish<S: render.Sink>(mut walk: GroupWalk<S>) -> Vec<WrittenWord> fails { ppc.Error } {
+    walk.fix_registers(walk.used.gprs)?
+    let cells = walk.cells.clone()
+    cells.sort_unstable_by { a, b => a.word.cmp(b.word) }
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        let .Some(at) = walk.input_at.get_cloned(cell.word) else { continue }
+        let input = walk.inputs[at]
+        let moved = input.value.wrapping_add(input.step)
+        if (moved ^ cell.value) & cell.mask != 0 || cell.moves.step != input.step || cell.mask != EVERY && input.step != 0 {
+            return walk.no(.State)?
+        }
+        if cell.moves.base == INPUT + at { continue }
+        if input.step == 0 {
+            walk.inputs[at].fixed = true
+            walk.fix(cell.moves)?
+        } else { walk.tie(INPUT + at, cell.moves.base) }
+    }
+    let words: Vec<WrittenWord> = []
+    for i in 0..cells.len() {
+        words.push(WrittenWord { word: cells[i].word, mask: cells[i].mask, end: walk.expression(cells[i].value, cells[i].moves) })
+    }
+    words
+}
+
+/// The bits of `width` bytes that end `past` bits before the end of a word, in that word.
+@inline
+priv fn in_word(value: u64, past: i64) -> u32 { low_word(aligned(value, past)) }
+
+impl<S: render.Sink> ppc.State for GroupWalk<S> {
+    fn load(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } {
+        let physical = s.place(cpu, access, false)?
+        if access.width == 4 && physical & 3 == 0 {
+            let found = s.current(physical)?
+            s.loaded.push(found.moves)
+            return found.value.to_u64()
+        }
+        let end = physical.to_i64() + access.width.to_i64()
+        let word = physical & ~3
+        let all: u64 = 0
+        while word.to_i64() < end {
+            let found = s.current(word)?
+            s.fix(found.moves)?
+            all |= aligned(found.value.to_u64(), 8 * (end - word.to_i64() - 4))
+            word += 4
+        }
+        all & all_bits(access.width)
+    }
+
+    fn store(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {
+        let physical = s.place(cpu, store.access, true)?
+        let moves = if s.stored < s.storing.len() { s.storing[s.stored] } else { PLAIN }
+        s.stored += 1
+        if store.access.width == 4 && physical & 3 == 0 {
+            s.put(Cell { word: physical, value: low_word(store.value), mask: EVERY, moves })
+            return
+        }
+        s.fix(moves)?
+        let ones = all_bits(store.access.width)
+        let end = physical.to_i64() + store.access.width.to_i64()
+        let word = physical & ~3
+        while word.to_i64() < end {
+            let past = 8 * (word.to_i64() + 4 - end)
+            let mask = in_word(ones, past)
+            let bits = in_word(store.value & ones, past)
+            let cell = Cell { word, value: bits, mask, moves: PLAIN }
+            // A word replaced as a whole is not used.
+            if mask != EVERY {
+                if s.cell_at.get_cloned(word) is .Some(at) {
+                    let old = s.cells[at]
+                    s.fix(old.moves)?
+                    cell.value = (old.value & ~mask) | bits
+                    cell.mask = old.mask | mask
+                }
+            }
+            s.put(cell)
+            word += 4
+        }
+    }
+
+    fn check(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {
+        let _ = s.place(cpu, access, write)?
+    }
+
+    fn check_cache_store_translation(s: GroupWalk<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_zero(s: GroupWalk<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn reserve_line(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn conditional_store(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } { fail .Fault(UNPROVEN) }
+
+    fn read_spr(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        if register == TIME_BASE_LOWER || register == TIME_BASE_UPPER {
+            let time = s.machine.flow.clock.time_base_after(s.executed.to_u64() * s.machine.cost())
+            if register == TIME_BASE_LOWER { return low_word(time) }
+            s.upper = true
+            return low_word(time >> 32)
+        }
+        if plain_register(s.machine.config.profile, register, cpu.msr).is_none() { return s.no(.Register)? }
+        if !s.sprs.contains(register) { s.sprs.push(register) }
+        match register { 1 => cpu.xer, 8 => cpu.lr, 9 => cpu.ctr, _ => cpu.spr[register.to_u64()] }
+    }
+
+    fn write_spr(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        let .Some(mask) = plain_register(s.machine.config.profile, register, cpu.msr) else { return s.no(.Register)? }
+        if !s.sprs.contains(register) { s.sprs.push(register) }
+        let value = value & mask
+        match register {
+            1 => { cpu.xer = value }
+            8 => { cpu.lr = value }
+            9 => { cpu.ctr = value }
+            _ => { cpu.spr[register.to_u64()] = value }
+        }
+    }
+
+    fn invalidate(mut s: GroupWalk<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn translation_changed(mut s: GroupWalk<S>, mut cpu: ppc.Cpu) {}
+}
+
+/// Whether the registers that the group uses are as they were.
+fn KeptGroup.has_registers(kept: KeptGroup, cpu: ppc.Cpu) -> bool {
+    let used = kept.used
+    if kept.cpu.lr != cpu.lr || kept.cpu.xer != cpu.xer || kept.cpu.msr != cpu.msr { return false }
+    if (kept.cpu.cr ^ cpu.cr) & used.cr != 0 || (kept.cpu.fpscr ^ cpu.fpscr) & ~LAST_RESULT != 0 { return false }
+    if used.ctr && kept.cpu.ctr != cpu.ctr { return false }
+    for i in 0..32u64 {
+        let bit = 1u32 << i.to_u32()
+        if used.gprs & bit != 0 && kept.cpu.gpr[i] != cpu.gpr[i] { return false }
+        for half in 0..2u64 { if used.fprs[half] & bit != 0 && kept.cpu.fpr[i][half] != cpu.fpr[i][half] { return false } }
+    }
+    for i in 0..kept.sprs.len() {
+        let register = kept.sprs[i].to_u64()
+        if kept.cpu.spr[register] != cpu.spr[register] { return false }
+    }
+    // Which floating-point instructions exist, and how they compute.
+    kept.cpu.spr[920] == cpu.spr[920]
+}
+
+/// The registers that keep a proof from holding.
+fn KeptGroup.changed_registers(kept: KeptGroup, cpu: ppc.Cpu) -> str {
+    let used = kept.used
+    let gprs = std.text.join(["$r" for r in 0..32u64 if used.gprs & (1u32 << r.to_u32()) != 0 && kept.cpu.gpr[r] != cpu.gpr[r]], ", ")
+    let halves: [str; 2] = ["", ""]
+    for half in 0..2u64 {
+        halves[half] = std.text.join(["$r" for r in 0..32u64 if used.fprs[half] & (1u32 << r.to_u32()) != 0 && kept.cpu.fpr[r][half] != cpu.fpr[r][half]], ", ")
+    }
+    "step idle stale: gpr [$gprs] fpr [[${halves[0]}], [${halves[1]}]] cr ${(kept.cpu.cr ^ cpu.cr) & used.cr != 0} lr ${kept.cpu.lr != cpu.lr} ctr ${used.ctr && kept.cpu.ctr != cpu.ctr} xer ${kept.cpu.xer != cpu.xer} fpscr ${hex((kept.cpu.fpscr ^ cpu.fpscr) & ~LAST_RESULT)} msr ${kept.cpu.msr != cpu.msr}"
+}
+
+/// Which part of a kept proof no longer holds.
+@derive(Copy, Eq)
+priv enum Stale { Code, Registers, Words }
+
+fn Stale.place(why: Stale) -> u64 { match why { .Code => 0, .Registers => 1, .Words => 2 } }
+
+/// The start values of the inputs.
+fn KeptGroup.start<S: render.Sink>(kept: KeptGroup, machine: Machine<S>, cpu: ppc.Cpu) -> Vec<u32> fails { Stale } {
+    if kept.mapping != machine.mapping_epoch { fail .Code }
+    for i in 0..kept.lines.len() { if machine.known.version(kept.lines[i].physical) != kept.lines[i].version { fail .Code } }
+    if !kept.has_registers(cpu) { fail .Registers }
+    let values: Vec<u32> = std.Vec.with_capacity(kept.inputs.len())
+    for i in 0..kept.inputs.len() {
+        let value = machine.ram_word(kept.inputs[i].word)
+        if kept.inputs[i].fixed && value != kept.inputs[i].value { fail .Words }
+        values.push(value)
+    }
+    values
+}
+
+@inline
+priv fn start_value(clock: Clock, inputs: Vec<u32>, base: u64) -> u32 {
+    if base == FIXED { return 0 }
+    if base == CLOCK { low_word(clock.time_base) } else { inputs[base - INPUT] }
+}
+
+/// How many groups from here end as proved.
+fn KeptGroup.groups<S: render.Sink>(kept: KeptGroup, machine: Machine<S>, cpu: ppc.Cpu, inputs: Vec<u32>) -> u64 {
+    let clock = machine.flow.clock
+    for i in 0..kept.ties.len() {
+        let tie = kept.ties[i]
+        if start_value(clock, inputs, tie.a).wrapping_sub(start_value(clock, inputs, tie.b)) != tie.apart { return 0 }
+    }
+    if kept.upper && clock.time_base >> 32 != kept.clock >> 32 { return 0 }
+    for i in 0..kept.accesses.len() {
+        let touched = kept.accesses[i]
+        if machine.quiet_memory(cpu, touched.access, touched.store) != .Some(touched.physical) { return 0 }
+    }
+    // The upper half stays while the lower one does not wrap.
+    let groups = if kept.upper { (0xffff_ffff - (clock.time_base & 0xffff_ffff)) / most(kept.ticks.to_u64(), 1) } else { NEVER }
+    for i in 0..kept.checks.len() {
+        groups = least(groups, kept.checks[i].holds { base => start_value(clock, inputs, base) })
+        if groups == 0 { return 0 }
+    }
+    groups
+}
+
+/// The words after `groups` groups, in order.
+fn KeptGroup.words(kept: KeptGroup, clock: Clock, inputs: Vec<u32>, groups: u64) -> Vec<Expected> {
+    let words: Vec<Expected> = std.Vec.with_capacity(kept.written.len())
+    for i in 0..kept.written.len() {
+        let WrittenWord { word, mask, end } = kept.written[i]
+        let start = start_value(clock, inputs, end.moves.base).wrapping_add(end.offset)
+        words.push(Expected { word, value: start.wrapping_add(end.moves.step.wrapping_mul(low_word(groups - 1))), mask })
+    }
+    words
+}
+
+/// A word of RAM at a physical address.
+@inline
+fn Machine.ram_word<S: render.Sink>(machine: Machine<S>, word: u32) -> u32 { machine.devices.cx.memory.load(word, 4).to_u32() }
+
+/// What of the machine is not as predicted. All of the state counts, also what the group does not use.
+fn Prediction.differs<S: render.Sink>(prediction: Prediction, machine: Machine<S>, cpu: ppc.Cpu) -> Option<str> {
+    if cpu != prediction.cpu { return .Some("registers") }
+    for i in 0..prediction.words.len() {
+        let Expected { word, value, mask } = prediction.words[i]
+        let now = machine.ram_word(word)
+        if (now ^ value) & mask != 0 { return .Some("word ${hex(word)}: ${hex(now)}, predicted ${hex(value)}") }
+    }
+    .None
+}
+
+/// Compiled code led back to a block at the program counter. Returns whether rounds were skipped: then what
+/// was looked up before no longer counts.
+@inline
+pub fn Machine.note_arrival<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> bool {
+    machine.flow.time >= machine.step.wake && machine.look_for_steps(mut cpu, deadline)
+}
+
+/// Whether the arrival is one of a row that repeats, and rounds were skipped for it.
+@inline(never)
+fn Machine.look_for_steps<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> bool {
+    let time = machine.flow.time
+    if machine.step.pc != cpu.pc {
+        // Keep to a place while it is still arrived at, except after a pause.
+        if machine.step.wake > machine.step.time || time.wrapping_sub(machine.step.time) > MAX_ROUND {
+            machine.step.pc = cpu.pc
+            machine.step.time = time
+            machine.step.streak = 0
+            machine.step.quiet = 0
+        }
+        machine.step.miss(time)
+        return false
+    }
+    let gap = time.wrapping_sub(machine.step.time)
+    machine.step.time = time
+    if gap != machine.step.gap || machine.step.gpr != cpu.gpr {
+        machine.step.gap = gap
+        machine.step.gpr = cpu.gpr
+        machine.step.streak = 0
+        machine.step.miss(time)
+        return false
+    }
+    machine.step.misses = 0
+    machine.step.streak = machine.step.streak.saturating_add(1)
+    let enough = if machine.step.known == cpu.pc { KNOWN_ARRIVALS } else { ARRIVALS }
+    if machine.step.streak >= enough && time >= machine.step.quiet { machine.use_arrival(mut cpu, deadline) }
+    machine.flow.time != time
+}
+
+@inline(never)
+fn Machine.use_arrival<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) {
+    if machine.step.off {
+        machine.step.quiet = NEVER
+        return
+    }
+    // Where proofs fail and none is kept there is nothing to look for yet.
+    let (pc, time) = (cpu.pc, machine.flow.time)
+    let refused = machine.step.refused_until(pc)
+    if time < refused && !machine.step.keeps(pc) {
+        machine.step.quiet = refused
+        return
+    }
+    machine.step.counts.arrivals += 1
+    if machine.coverage.on || machine.held_up() || machine.handler.is_some() || machine.resets || machine.schedule_dirty
+        || machine.report.sampling { return }
+    machine.sync_clock(mut cpu)
+    if machine.interrupt_waits() { return }
+    if !machine.compare_prediction(cpu) { return }
+
+    let until = least(least(machine.next_wait_event(), machine.decrementer_deadline(cpu)), deadline)
+    let room = until.saturating_sub(1).saturating_sub(time)
+    let stale: Option<(u64, Stale)> = .None
+    let due = NEVER
+    for at in 0..machine.step.kept.len() {
+        if machine.step.kept[at].pc != pc || machine.step.kept[at].round != machine.step.gap { continue }
+        let point = machine.step.kept[at].fraction
+        let now = machine.flow.clock.fraction
+        if point != now {
+            let away = most(point, now) - least(point, now)
+            if away % machine.step.kept[at].apart == 0 {
+                let wait = machine.flow.clock.rounds_to(point, machine.step.kept[at].round, machine.step.kept[at].cycles)
+                if wait < due {
+                    let holds = try { let _ = machine.step.kept[at].start(machine, cpu)?; true } catch { Stale.Code | Stale.Registers | Stale.Words => false }
+                    if holds { due = wait }
+                }
+            }
+            continue
+        }
+        let inputs = try { machine.step.kept[at].start(machine, cpu)? } catch {
+            why => {
+                stale = .Some((at, why))
+                continue
+            }
+        }
+        let limit = machine.step.kept[at].groups(machine, cpu, inputs)
+        let fit = room / machine.step.kept[at].cycles
+        let groups = least(limit, fit)
+        if groups == 0 {
+            if fit == 0 { machine.step.quiet = time + room }
+            return
+        }
+        machine.skip_groups(mut cpu, at, inputs, groups, fit <= limit, deadline)
+        return
+    }
+    // A kept proof may hold at another point between two ticks: go on until there.
+    if due != NEVER {
+        machine.step.quiet = time + due
+        return
+    }
+    if machine.step.streak < ARRIVALS || time < machine.step.refused_until(pc) { return }
+    if stale is .Some((at, why)) {
+        machine.step.counts.stale[why.place()] += 1
+        if why == .Registers && machine.step.checking { machine.diagnostics.push(machine.step.kept[at].changed_registers(cpu)) }
+        if why == .Code { machine.step.drop_kept(at) }
+    }
+    machine.prove_group(cpu, room)
+}
+
+/// Compares the arrival that a proof predicted. Returns false when nothing may be skipped at this one.
+fn Machine.compare_prediction<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) -> bool {
+    let (pc, time) = (cpu.pc, machine.flow.time)
+    if machine.step.prediction is .Some(coming) { if coming.pc == pc && time < coming.time { return false } }
+    let .Some(prediction) = std.mem.replace(mut machine.step.prediction, .None) else { return true }
+    let prediction = move prediction
+    if prediction.pc != pc || time != prediction.time {
+        if prediction.checking { machine.diagnostics.push("step idle check FAILED: the group did not end in time") }
+        return true
+    }
+    let .Some(what) = prediction.differs(machine, cpu) else {
+        machine.step.kept[prediction.kept].seen = true
+        machine.step.counts.checked += 1
+        return true
+    }
+    if prediction.checking { machine.diagnostics.push("step idle check FAILED: $what") }
+    machine.step.drop_kept(prediction.kept)
+    machine.step.refuse(pc, time, .Prediction)
+    false
+}
+
+/// Cycles until rounds of `round` cycles come by the point `fraction` between two ticks. They do within
+/// `cycles`.
+fn Clock.rounds_to(clock: Clock, fraction: u64, round: u64, cycles: u64) -> u64 {
+    let part = round * clock.bus_hz.to_u64() % clock.divisor()
+    let at = clock.fraction
+    let wait: u64 = 0
+    while at != fraction && wait < cycles {
+        at = (at + part) % clock.divisor()
+        wait += round
+    }
+    wait
+}
+
+fn Machine.prove_group<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, room: u64) {
+    let (pc, time) = (cpu.pc, machine.flow.time)
+    let cost = machine.cost()
+    let round = machine.step.gap
+    let bus = machine.flow.clock.bus_hz.to_u64()
+    let divisor = machine.flow.clock.divisor()
+    if round == 0 || round % cost != 0 || round / cost > MAX_ROUND || bus == 0 { return }
+    // How far apart the points between two ticks are that rounds come by.
+    let apart = divisor
+    let rest = round * bus % divisor
+    while rest != 0 {
+        let next = apart % rest
+        apart = rest
+        rest = next
+    }
+    let rounds = divisor / apart
+    // `rounds` is at most four times the core clock and a round is short, so this fits.
+    let cycles = rounds * round
+    if cycles / cost > MAX_GROUP { return machine.step.refuse(pc, time, .Length) }
+    // One group to run and one to skip.
+    if room / cycles < 3 {
+        machine.step.quiet = time + room
+        return
+    }
+    machine.step.counts.proofs += 1
+    let kept = try { machine.walk_group(cpu, (cycles / cost).to_u32(), low_word(cycles * bus / divisor), cycles, apart)? } catch {
+        NoProof { why, place } => {
+            if machine.step.checking && !place.is_empty() { machine.diagnostics.push(place) }
+            return machine.step.refuse(pc, time, why)
+        }
+    }
+    if machine.step.kept.len() == KEPT {
+        let oldest: u64 = 0
+        for i in 1..KEPT { if machine.step.kept[i].last_use < machine.step.kept[oldest].last_use { oldest = i } }
+        machine.step.drop_kept(oldest)
+    }
+    machine.step.kept.push(kept)
+    let at = machine.step.kept.len() - 1
+    let inputs = try { machine.step.kept[at].start(machine, cpu)? } catch { Stale.Code | Stale.Registers | Stale.Words => return }
+    if machine.step.kept[at].groups(machine, cpu, inputs) != 0 { machine.predict(cpu, at, inputs, 1, cycles, false) }
+}
+
+/// Why there is no proof, and in a checked run also where the walk ended.
+struct NoProof { why: Refusal, place: str }
+
+@inline(never)
+fn GroupWalk.no_proof<S: render.Sink>(walk: GroupWalk<S>, cpu: ppc.Cpu) -> NoProof {
+    if !walk.machine.step.checking { return NoProof { why: walk.refusal, place: "" } }
+    let moving = std.text.join(["r$i by ${walk.moves[i].step}" for i in 0..32u64 if walk.moves[i] != PLAIN], ", ")
+    NoProof {
+        why: walk.refusal
+        place: "step idle refused: ${walk.refusal} at ${hex(cpu.pc)} after ${walk.executed}, moving [$moving], ticks ${walk.ticks}"
+    }
+}
+
+/// Proves the group of `count` instructions that starts at the program counter.
+fn Machine.walk_group<S: render.Sink>(machine: Machine<S>, start: ppc.Cpu, count: u32, ticks: u32, cycles: u64, apart: u64) -> KeptGroup fails { NoProof } {
+    let first: GroupWalk<S> = GroupWalk.new(machine, 0, false, std.Map.new())
+    let cpu = start.clone()
+    try { first.group(mut cpu, start, count)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => fail first.no_proof(cpu) }
+    let steps: std.Map<u32, u32> = std.Map.new()
+    for i in 0..first.cells.len() {
+        let cell = first.cells[i]
+        let before = machine.ram_word(cell.word)
+        if cell.mask == EVERY { steps.insert(cell.word, cell.value.wrapping_sub(before)) }
+        else if (cell.value ^ before) & cell.mask != 0 && first.input_at.contains(cell.word) { fail NoProof { why: .State, place: "" } }
+    }
+    let walk: GroupWalk<S> = GroupWalk.new(machine, ticks, true, move steps)
+    cpu = start.clone()
+    let written = try {
+        walk.group(mut cpu, start, count)?
+        walk.finish()?
+    } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => fail walk.no_proof(cpu) }
+    let used = walk.used
+    if walk.sprs.contains(9) { used.ctr = true }
+    KeptGroup {
+        pc: start.pc, round: machine.step.gap, fraction: machine.flow.clock.fraction, apart, mapping: machine.mapping_epoch
+        lines: walk.lines.clone(), used, sprs: walk.sprs.clone(), cpu: start.clone(), inputs: walk.inputs.clone()
+        clock: machine.flow.clock.time_base, upper: walk.upper, ties: walk.ties.clone(), checks: walk.checks.clone()
+        accesses: walk.accesses.clone(), written, instructions: count, cycles, ticks, seen: false, last_use: machine.flow.time
+    }
+}
+
+fn Machine.predict<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, at: u64, inputs: Vec<u32>, groups: u64, cycles: u64, checking: bool) {
+    let words = machine.step.kept[at].words(machine.flow.clock, inputs, groups)
+    let after = cpu.clone()
+    // The decrementer, which the group does not read, goes on with the clock.
+    after.spr[22] = after.spr[22].wrapping_sub(machine.step.kept[at].ticks.wrapping_mul(low_word(groups)))
+    machine.step.prediction = .Some(Prediction { time: machine.flow.time + cycles, pc: cpu.pc, cpu: after, words, kept: at, checking })
+}
+
+/// Skips `groups` groups of the kept proof `at`, or looks first whether one ends as it says. `event` tells
+/// what they end before.
+fn Machine.skip_groups<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, at: u64, inputs: Vec<u32>, groups: u64, event: bool, deadline: u64) {
+    let cycles = machine.step.kept[at].cycles
+    if !machine.step.kept[at].seen { return machine.predict(cpu, at, inputs, 1, cycles, false) }
+    let instructions = groups * machine.step.kept[at].instructions.to_u64()
+    machine.step.counts.skips += 1
+    machine.step.counts.groups += groups
+    machine.step.counts.instructions += instructions
+    if event { machine.step.counts.at_event += 1 } else { machine.step.counts.at_limit += 1 }
+    machine.step.kept[at].last_use = machine.flow.time
+    machine.step.known = cpu.pc
+    if machine.step.checking { return machine.predict(cpu, at, inputs, groups, groups * cycles, true) }
+
+    let words = machine.step.kept[at].words(machine.flow.clock, inputs, groups)
+    let stores: Vec<ppc.Store> = []
+    for i in 0..machine.step.kept[at].accesses.len() {
+        let touched = machine.step.kept[at].accesses[i]
+        if touched.store { stores.push(ppc.Store { access: touched.access, value: expected_bytes(words, touched.physical, touched.access.width) }) }
+    }
+    for i in 0..stores.len() {
+        try { ppc.State.store(mut machine, mut cpu, stores[i])? } catch {
+            // `groups` found every one of them to be plain RAM.
+            ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return machine.set_stop(.Fatal("a checked store failed"))
+        }
+    }
+    machine.flow.time += groups * cycles
+    machine.flow.translated += instructions
+    machine.step.time = machine.flow.time
+    machine.advance_clock(mut cpu, groups * cycles)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// The `width` bytes at a physical address, whose words are all in `words`.
+priv fn expected_bytes(words: Vec<Expected>, physical: u32, width: u8) -> u64 {
+    let end = physical.to_i64() + width.to_i64()
+    let word = physical & ~3
+    let low: u64 = 0
+    let high = words.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if words[middle].word < word { low = middle + 1 } else { high = middle }
+    }
+    let all: u64 = 0
+    while word.to_i64() < end {
+        all |= aligned(words[low].value.to_u64(), 8 * (end - word.to_i64() - 4))
+        low += 1
+        word += 4
+    }
+    all & all_bits(width)
+}

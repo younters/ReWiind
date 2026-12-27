@@ -1,0 +1,171 @@
+/// Attachment diagnostics (spec 03c §2). Only the operations listed here enter the run report.
+namespace wii.bluetooth
+
+priv const SETUP_LIMIT: u64 = 512
+
+@derive(Copy)
+struct SetupEntry {
+    cycle: u64
+    remote: u8
+    event: SetupEvent
+}
+
+@derive(Copy, Eq)
+enum Port { Standard, Motion }
+
+@derive(Copy, Eq)
+enum Device {
+    Absent
+    PlainExtension
+    InactiveMotionPlus
+    ActiveMotionPlus { mode: u8 }
+}
+
+@derive(Copy, Eq)
+enum SetupPhase { Start, Complete }
+
+/// Earlier save states have entries without a device or initialization phase. Those stay absent
+/// when the history of a previous run comes back.
+@derive(Copy, Eq)
+enum SetupEvent {
+    StatusRequest
+    ModeRequest { report_id: u8, continuous: bool }
+    ReadIdentity { port: Port, device: Option<Device> }
+    ReadCalibration { port: Port, device: Option<Device> }
+    Initialize { port: Port, phase: Option<SetupPhase> }
+    MotionPlusMode { port: Port, mode: u8 }
+    StatusReport { extension_present: bool, delivered_cycle: Option<u64> }
+    DataReport { report_id: u8, delivered_cycle: Option<u64> }
+}
+
+priv fn device_at(remote: wii.remote.Remote, port: Port) -> Device {
+    if remote.motion_plus_activation_pending() { return .Absent }
+    let (kind, motion_plus) = remote.extension()
+    let active = remote.active_motion_plus_mode()
+    match port {
+        .Standard => {
+            if active is .Some(mode) { return .ActiveMotionPlus { mode: mode } }
+            if kind != .None { .PlainExtension } else { .Absent }
+        }
+        .Motion => if active.is_none() && motion_plus { .InactiveMotionPlus } else { .Absent }
+    }
+}
+
+priv fn request(remote: wii.remote.Remote, report: [u8]) -> Option<SetupEvent> {
+    let length = report.len()
+    if length < 2 { return .None }
+    let id = report[0]
+    let flags = report[1]
+    if id == 0x15 { return .Some(.StatusRequest) }
+    if id == 0x12 && length >= 3 { return .Some(.ModeRequest { report_id: report[2], continuous: flags & 4 != 0 }) }
+    if (id != 0x16 && id != 0x17) || length < 5 || (flags & 0x0C != 4 && flags & 0x0C != 8) { return .None }
+    let port: Port = match report[2] & 0xFE {
+        0xA4 => .Standard
+        0xA6 => .Motion
+        _ => return .None
+    }
+    let offset = report[4]
+    if id == 0x17 {
+        if length < 7 { return .None }
+        let end = offset.to_u64() + (report[5].to_u64() << 8 | report[6].to_u64())
+        // Both ends of the read must fall within the same documented area.
+        if end == offset.to_u64() { return .None }
+        if offset >= 0xFA && end <= 0x100 {
+            return .Some(.ReadIdentity { port: port, device: .Some(device_at(remote, port)) })
+        }
+        if offset >= 0x20 && end <= 0x40 {
+            return .Some(.ReadCalibration { port: port, device: .Some(device_at(remote, port)) })
+        }
+        return .None
+    }
+    if length < 22 || report[5] != 1 { return .None }
+    let value = report[6]
+    if offset == 0xF0 && value == 0x55 { return .Some(.Initialize { port: port, phase: .Some(.Start) }) }
+    if port == .Standard && offset == 0xFB && value == 0 {
+        return .Some(.Initialize { port: port, phase: .Some(.Complete) })
+    }
+    if port == .Motion && offset == 0xFE && (value == 4 || value == 5 || value == 7) {
+        return .Some(.MotionPlusMode { port: port, mode: value })
+    }
+    .None
+}
+
+/// A noted report on its way to the guest.
+@derive(Copy, Eq)
+struct Delivery {
+    /// The Remote's packets that go first.
+    ahead: u64
+    /// Its place in the list. Dropping another Remote's packets cannot move it.
+    slot: u64
+}
+
+/// Per link.
+struct SetupStream {
+    data_seen: bool = false
+    pending: Vec<Delivery> = []
+}
+
+fn SetupStream.empty(s: SetupStream) -> bool { !s.data_seen && s.pending.is_empty() }
+
+priv fn Adapter.record_setup(mut a: Adapter, cycle: u64, index: u64, event: SetupEvent) -> Option<u64> {
+    let slot = a.traffic.remote_setup.len()
+    if slot >= SETUP_LIMIT {
+        a.traffic.remote_setup_truncated = true
+        return .None
+    }
+    a.traffic.remote_setup.push(SetupEntry { cycle: cycle, remote: index.to_u8() + 1, event: event })
+    .Some(slot)
+}
+
+fn Adapter.note_remote_output(mut a: Adapter, cycle: u64, index: u64, report: [u8]) {
+    if !a.peers[index].remote.uses_emulated_port() { return }
+    let .Some(event) = request(a.peers[index].remote, report) else { return }
+    if event is .ModeRequest { .. } { a.peers[index].setup.data_seen = false }
+    let _ = a.record_setup(cycle, index, event)
+}
+
+/// Called immediately before this report goes into the bulk input queue.
+fn Adapter.note_remote_input(mut a: Adapter, cycle: u64, index: u64, report: [u8]) {
+    if !a.peers[index].remote.uses_emulated_port() || report.is_empty() { return }
+    let id = report[0]
+    let event: SetupEvent = .StatusRequest
+    if id == 0x20 && report.len() >= 4 {
+        a.peers[index].setup.data_seen = false
+        event = .StatusReport { extension_present: report[3] & 2 != 0, delivered_cycle: .None }
+    } else if (id >= 0x30 && id <= 0x37 || id >= 0x3D && id <= 0x3F) && !a.peers[index].setup.data_seen {
+        a.peers[index].setup.data_seen = true
+        event = .DataReport { report_id: id, delivered_cycle: .None }
+    } else {
+        return
+    }
+    let .Some(slot) = a.record_setup(cycle, index, event) else { return }
+    let ahead: u64 = 0
+    for i in 0..a.bulk.len() {
+        if a.bulk.get(i) is .Some(packet) { if packet[0] == handle_low(index) { ahead += 1 } }
+    }
+    a.peers[index].setup.pending.push(Delivery { ahead: ahead, slot: slot })
+}
+
+fn Adapter.note_bulk_delivery(mut a: Adapter, cycle: u64, number: u8) {
+    if number == 0 || number.to_u64() > PEERS { return }
+    let index = number.to_u64() - 1
+    if !a.peers[index].setup.pending.is_empty() && a.peers[index].setup.pending[0].ahead == 0 {
+        let slot = a.peers[index].setup.pending[0].slot
+        let _ = a.peers[index].setup.pending.try_remove(0)
+        if slot < a.traffic.remote_setup.len() {
+            let event = a.traffic.remote_setup[slot].event
+            a.traffic.remote_setup[slot].event = delivered(event, cycle)
+        }
+    }
+    for each in mut a.peers[index].setup.pending { each.ahead = each.ahead.saturating_sub(1) }
+}
+
+priv fn delivered(event: SetupEvent, cycle: u64) -> SetupEvent {
+    match event {
+        .StatusReport { extension_present, .. } => {
+            .StatusReport { extension_present: extension_present, delivered_cycle: .Some(cycle) }
+        }
+        .DataReport { report_id, .. } => .DataReport { report_id: report_id, delivered_cycle: .Some(cycle) }
+        _ => event
+    }
+}

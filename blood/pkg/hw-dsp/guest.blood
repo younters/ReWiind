@@ -1,0 +1,318 @@
+/// What the sound hardware needs from the rest of the machine: guest memory, the time, and a few
+/// hooks. The machine package builds a `Context` for each call and takes its memory back after it.
+namespace hw_dsp
+
+pub const PAGE: u64 = 4096
+const MEM2_BASE: u32 = 0x1000_0000
+
+@derive(Copy, Eq, Show)
+pub enum Profile { GameCube, Wii }
+
+@derive(Copy, Eq, Show)
+pub enum Bank { Mem1, Mem2, Aux }
+
+/// A changed range of one bank.
+@derive(Copy, Eq)
+pub struct Span {
+    pub bank: Bank
+    pub start: u64
+    pub end: u64
+}
+
+/// The pages changed since the last DSP quantum, one bit each.
+pub struct Dirty {
+    pub mem1: Vec<u64> = []
+    pub mem2: Vec<u64> = []
+    pub aux: Vec<u64> = []
+}
+
+pub fn Dirty.new(mem1: u64, mem2: u64, aux: u64) -> Dirty {
+    Dirty { mem1: page_words(mem1), mem2: page_words(mem2), aux: page_words(aux) }
+}
+
+priv fn page_words(bytes: u64) -> Vec<u64> { std.Vec.filled(div_ceil(bytes, PAGE * 64), 0u64) }
+
+@inline
+pub fn Dirty.mark(mut dirty: Dirty, bank: Bank, start: u64, len: u64) {
+    if len == 0 { return }
+    match bank {
+        .Mem1 => mark_pages(mut dirty.mem1, start, len)
+        .Mem2 => mark_pages(mut dirty.mem2, start, len)
+        .Aux => mark_pages(mut dirty.aux, start, len)
+    }
+}
+
+@inline
+fn mark_pages(mut words: Vec<u64>, start: u64, len: u64) {
+    for page in start / PAGE..=(start + len - 1) / PAGE { words[page / 64] |= 1u64 << (page % 64) }
+}
+
+pub fn Dirty.clear(mut dirty: Dirty) {
+    std.slice.fill(mut dirty.mem1, 0)
+    std.slice.fill(mut dirty.mem2, 0)
+    std.slice.fill(mut dirty.aux, 0)
+}
+
+/// Copies the marked pages of `bytes` to `copy` and unmarks them.
+priv fn take_pages(mut words: Vec<u64>, bytes: [u8], mut copy: [u8]) {
+    for index in 0..words.len() {
+        let marked = words[index]
+        words[index] = 0
+        while marked != 0 {
+            let start = (index * 64 + marked.trailing_zeros()) * PAGE
+            let end = std.num.min(start + PAGE, bytes.len())
+            std.slice.copy_bytes(mut copy[start..end], bytes[start..end])
+            marked &= marked - 1
+        }
+    }
+}
+
+/// How changes to guest and auxiliary memory are recorded.
+@derive(Copy, Eq)
+pub enum Recording { None, Pages, Spans }
+
+/// `Pages` suits a machine whose DSP runs on a worker; a worker records `Spans`.
+pub struct Changes {
+    pub recording: Recording = .None
+    pub pages: Dirty = Dirty {}
+    pub spans: Vec<Span> = []
+}
+
+@inline
+pub fn Changes.mark(mut changes: Changes, bank: Bank, start: u64, len: u64) {
+    match changes.recording {
+        .None => {}
+        .Pages => changes.pages.mark(bank, start, len)
+        .Spans => changes.add_span(bank, start, len)
+    }
+}
+
+/// Joins the range to the last one when they touch.
+fn Changes.add_span(mut changes: Changes, bank: Bank, start: u64, len: u64) {
+    if len == 0 { return }
+    let end = start + len
+    let count = changes.spans.len()
+    if count != 0 {
+        let last = changes.spans[count - 1]
+        if last.bank == bank && last.start <= end && start <= last.end {
+            changes.spans[count - 1] = Span { bank, start: std.num.min(last.start, start), end: std.num.max(last.end, end) }
+            return
+        }
+    }
+    changes.spans.push(Span { bank, start, end })
+}
+
+/// A page whose stores must be recorded for the DSP worker.
+pub const DSP_WATCH_BIT: u8 = 4
+
+/// The tables that compiled game code reads at each load and store. The graphics hardware sets and
+/// clears the marks. The tables must not move while compiled code holds their addresses.
+pub struct Marks {
+    /// A bit for each block of MEM1 whose writes must be noted, then a word that stays zero: a
+    /// store reads the bits of a block and the next one together.
+    pub mem1: Vec<u64> = []
+    /// The same for MEM2.
+    pub mem2: Vec<u64> = []
+    /// A byte for each copy line of MEM1, then of MEM2: 1 while a pending copy covers part of it.
+    /// The byte after them stays zero.
+    pub copy_lines: Vec<u8> = []
+    /// A byte for each page of MEM1, then of MEM2: bit 0 for a watched block in it, bit 1 for a
+    /// pending copy, bit 2 for DSP tracking. The last byte stays zero for paired loads.
+    pub pages: Vec<u8> = []
+}
+
+/// Guest main memory, with what goes with every write to it. The graphics hardware works on it in place:
+/// it would have to be moved to it and back for each burst otherwise. `mem2` is empty on the GameCube.
+pub struct Memory {
+    pub mem1: Ram = Ram {}
+    pub mem2: Ram = Ram {}
+    pub changes: Changes = Changes {}
+    /// What compiled code looks at. Used only with a render sink.
+    pub marks: Marks = Marks {}
+    /// The line that `lwarx` reserved. Writes to it drop it.
+    pub reservation: Option<u32> = .None
+    /// The cycle that a call of the graphics hardware happens at. Set for each.
+    pub time: u64 = 0
+    /// Whether the console's settings ask for 16:9, when it has such a setting. Set only while the shape
+    /// of the window is judged.
+    pub widescreen: Option<bool> = .None
+    /// Lines of the graphics hardware for the host's log.
+    pub log: Vec<str> = []
+}
+
+/// The bytes from a physical address to the end of its bank.
+@inline
+fn Memory.tail(memory: Memory, address: u32) -> Option<[u8]> from { memory } {
+    if address >= MEM2_BASE {
+        let start = (address - MEM2_BASE).to_u64()
+        if start > memory.mem2.len() { return .None }
+        return .Some(memory.mem2.all()[start..])
+    }
+    let start = address.to_u64()
+    if start > memory.mem1.len() { return .None }
+    .Some(memory.mem1.all()[start..])
+}
+
+@inline
+pub fn Memory.read(memory: Memory, address: u32, len: u64) -> Option<[u8]> from { memory } {
+    let .Some(tail) = memory.tail(address) else { return .None }
+    if len > tail.len() { return .None }
+    .Some(tail[..len])
+}
+
+/// The writable bytes of a range that `read` finds.
+@inline
+fn Memory.range_mut(mut memory: Memory, address: u32, len: u64) -> [u8] {
+    if address >= MEM2_BASE {
+        let start = (address - MEM2_BASE).to_u64()
+        return memory.mem2.slice_mut(start, start + len)
+    }
+    let start = address.to_u64()
+    memory.mem1.slice_mut(start, start + len)
+}
+
+@inline
+fn bank_of(address: u32) -> (Bank, u64) {
+    if address >= MEM2_BASE { (.Mem2, (address - MEM2_BASE).to_u64()) } else { (.Mem1, address.to_u64()) }
+}
+
+fn Span.address(span: Span) -> u32 {
+    (if span.bank == .Mem2 { MEM2_BASE } else { 0u32 }).wrapping_add(span.start.to_u32())
+}
+
+/// Stores a finished frame copy. Its write was announced when the copy was issued.
+pub fn Memory.write_copy(mut memory: Memory, address: u32, data: [u8]) {
+    if memory.read(address, data.len()) is .None { return }
+    let target = memory.range_mut(address, data.len())
+    std.slice.copy_bytes(mut target, data)
+    let (bank, start) = bank_of(address)
+    memory.changes.mark(bank, start, data.len())
+}
+
+/// Eight stereo samples that the audio DMA sends at `time`, at `rate` samples per second.
+@derive(Eq)
+pub struct AudioBlock {
+    pub time: u64
+    pub rate: u32
+    pub samples: [[i16; 2]; 8]
+}
+
+/// Whether a pending frame copy counts as overlapping when it only shares a cache line.
+@derive(Copy, Eq)
+pub enum Reach { Bytes, Lines }
+
+/// What the sound hardware asks of the machine around it. The defaults suit a machine without
+/// frame copies in flight, or a private one.
+pub trait Machine {
+    /// Takes a line for the log.
+    fn log_line(mut machine: Self, line: str) {}
+    /// Takes the samples of an audio DMA block.
+    fn play_audio_block(mut machine: Self, block: AudioBlock) {}
+    /// Tells when work of the DSP starts and ends, for the host's statistics.
+    fn note_dsp_work(mut machine: Self, busy: bool) {}
+    /// Whether the renderer still owes guest memory a frame copy in this range.
+    fn frame_copy_pending(machine: Self, memory: Memory, address: u32, len: u64, reach: Reach) -> bool { false }
+    /// Whether the renderer still owes any frame copy.
+    fn any_frame_copy_pending(machine: Self) -> bool { false }
+    /// Stores the pending frame copies of `range`, or all of them, with `Memory.write_copy`.
+    /// `overwrite` means that the range is about to be written.
+    fn finish_frame_copies(mut machine: Self, mut memory: Memory, time: u64, range: Option<(u32, u64)>, overwrite: bool) {}
+    /// Whether `finish_frame_copies` can only ask the renderer at first. Then `awaits_copies` is true until
+    /// it has answered, and the caller has to come back to the read after that.
+    fn defers_copies(machine: Self) -> bool { false }
+    fn awaits_copies(machine: Self) -> bool { false }
+    /// Notes a write to main memory: drops the CPU's reservation there, and tells the renderer.
+    /// Returns whether the renderer uses this memory and `finish_frame_copies` must follow.
+    fn note_memory_write(mut machine: Self, mut memory: Memory, address: u32, len: u64) -> bool { false }
+}
+
+/// A machine with nothing attached.
+pub struct Detached {}
+
+impl Machine for Detached {}
+
+/// The time and the parts of the machine that one call may use.
+pub struct Context<M> {
+    pub time: u64
+    /// CPU clock cycles per second. `time` counts them.
+    pub hz: u32
+    pub profile: Profile
+    pub memory: Memory
+    pub machine: M
+}
+
+priv fn private_context(hz: u32) -> Context<Detached> {
+    Context { time: 0, hz, profile: .GameCube, memory: Memory {}, machine: Detached {} }
+}
+
+/// Selects the address bits that reach main memory.
+@inline
+pub fn Context.address_mask<M>(cx: Context<M>) -> u32 {
+    if cx.memory.mem2.is_empty() { 0x03ff_ffff } else { 0x1fff_ffff }
+}
+
+/// The bytes between a physical address and the end of its bank.
+fn Context.room<M>(cx: Context<M>, address: u32) -> u64 {
+    if cx.memory.tail(address) is .Some(tail) { tail.len() } else { 0 }
+}
+
+@inline
+fn Context.read<M>(cx: Context<M>, address: u32, len: u64) -> Option<[u8]> from { cx } {
+    cx.memory.read(address, len)
+}
+
+/// `read`, or no bytes where that finds none.
+@inline
+fn Context.bytes<M>(cx: Context<M>, address: u32, len: u64) -> [u8] from { cx } {
+    if cx.memory.read(address, len) is .Some(bytes) { bytes } else { cx.memory.mem1.all()[0..0] }
+}
+
+/// Like `read`, but finds nothing where a frame copy is pending: a look ahead must leave
+/// pending inputs to the transfer that really reads them.
+pub fn Context.probe<M: Machine>(cx: Context<M>, address: u32, len: u64) -> Option<[u8]> from { cx } {
+    if Machine.frame_copy_pending(cx.machine, cx.memory, address, len, .Bytes) { return .None }
+    cx.memory.read(address, len)
+}
+
+/// Finishes the frame copies that a DMA from this range must see. Follow it with `read`.
+@inline
+pub fn Context.prepare_read<M: Machine>(mut cx: Context<M>, address: u32, len: u64) {
+    if Machine.frame_copy_pending(cx.machine, cx.memory, address, len, .Lines) && cx.memory.read(address, len) is .Some(_) {
+        Machine.finish_frame_copies(mut cx.machine, mut cx.memory, cx.time, .Some((address, len)), false)
+    }
+}
+
+/// Whether a read of this range has to wait for the renderer, which this asks. Only for a machine that defers.
+fn Context.must_wait<M: Machine>(mut cx: Context<M>, address: u32, len: u64) -> bool {
+    cx.prepare_read(address, len)
+    Machine.awaits_copies(cx.machine)
+}
+
+pub fn Context.resolve_copies<M: Machine>(mut cx: Context<M>, address: u32, len: u64) {
+    if Machine.frame_copy_pending(cx.machine, cx.memory, address, len, .Bytes) {
+        Machine.finish_frame_copies(mut cx.machine, mut cx.memory, cx.time, .Some((address, len)), false)
+    }
+}
+
+pub fn Context.resolve_all_copies<M: Machine>(mut cx: Context<M>) {
+    if Machine.any_frame_copy_pending(cx.machine) { Machine.finish_frame_copies(mut cx.machine, mut cx.memory, cx.time, .None, false) }
+}
+
+/// Announces a write. When it returns true, `cx.memory.range_mut` gives the bytes to fill.
+pub fn Context.prepare_write<M: Machine>(mut cx: Context<M>, address: u32, len: u64) -> bool {
+    if cx.memory.read(address, len) is .None { return false }
+    if Machine.note_memory_write(mut cx.machine, mut cx.memory, address, len) && Machine.frame_copy_pending(cx.machine, cx.memory, address, len, .Lines) {
+        Machine.finish_frame_copies(mut cx.machine, mut cx.memory, cx.time, .Some((address, len)), true)
+    }
+    let (bank, start) = bank_of(address)
+    cx.memory.changes.mark(bank, start, len)
+    true
+}
+
+/// Writes main memory as a DMA does. Returns false when the range is not mapped.
+pub fn Context.write<M: Machine>(mut cx: Context<M>, address: u32, data: [u8]) -> bool {
+    if !cx.prepare_write(address, data.len()) { return false }
+    let target = cx.memory.range_mut(address, data.len())
+    std.slice.copy_bytes(mut target, data)
+    true
+}

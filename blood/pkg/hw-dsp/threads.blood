@@ -1,0 +1,162 @@
+/// The only part of this package that knows of threads: hands quanta to a task and gets them back.
+/// All else runs wherever its caller does.
+namespace hw_dsp
+
+/// The worker's loop: runs each quantum until `jobs` closes, which also ends the one that it runs.
+/// Each queue holds the one quantum that can be in flight.
+pub fn serve_quanta(jobs: std.sync.Channel<Quantum>, results: std.sync.Channel<Quantum>) {
+    while true {
+        let next: Option<Quantum> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = move next else { return }
+        job.run({ => jobs.is_closed() })
+        if results.send(move job) is .Err(_) { return }
+    }
+}
+
+/// An `Executor` whose quanta run in the task that calls `serve_quanta`.
+pub struct Remote {
+    pub jobs: view std.sync.Channel<Quantum>
+    pub results: view std.sync.Channel<Quantum>
+}
+
+impl Executor for Remote {
+    fn submit_quantum(mut executor: Remote, move job: Quantum) -> Result<(), str> {
+        match executor.jobs.send(move job) {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err("the DSP's worker has stopped")
+        }
+    }
+
+    fn receive_quantum(mut executor: Remote) -> Result<Quantum, str> {
+        try { .Ok(executor.results.recv()?) } catch { std.sync.ChannelClosed { .. } => .Err("the DSP's worker has stopped") }
+    }
+}
+
+/// The machine of the tests: 8 KiB of memory with a program that counts in data memory at 0x200, and
+/// copies the count to main memory at 0x100.
+priv fn counting_machine() -> (Dsp, Context<Detached>) {
+    let words: [u16; 18] = [
+        0x00de, 0x0200, 0x7400, 0x00fe, 0x0200, 0x16ce, 0, 0x16cf, 0x0100, 0x16cd, 0x0200, 0x16c9, 1, 0x16cb, 4, 0x029f,
+        0, 0,
+    ]
+    let mem1 = Ram.new(0x2000)
+    let program = mem1.slice_mut(0x1000, 0x1000 + words.len() * 2)
+    for i in 0..words.len() { std.bytes.store_u16_be_slice(mut program, i * 2, words[i]) }
+    let cx = Context {
+        time: 0,
+        hz: 1_000_000,
+        profile: .GameCube,
+        memory: Memory { mem1: move mem1, changes: Changes { recording: .Pages, pages: Dirty.new(0x2000, 0, 0) } },
+        machine: Detached {},
+    }
+    // Without auxiliary RAM, which the program does not use: copies would not fit the test's memory.
+    let dsp = Dsp { unit: [Unit.new()] }
+    dsp.write(10, 2, SELECT.to_u32(), mut cx, 32_000)
+    cx.time = 100
+    dsp.service(2, mut cx, 32_000)
+    let mails: [u32; 8] = [0x80f3_a001, 0x1000, 0x80f3_a002, 36, 0x80f3_c002, 0, 0x80f3_d001, 0]
+    for mail in mails {
+        dsp.write(0, 4, mail, mut cx, 32_000)
+        cx.time += 10
+        dsp.service(3, mut cx, 32_000)
+    }
+    (move dsp, move cx)
+}
+
+priv fn run_quanta<E: Executor>(mut executor: E) -> Vec<u8> {
+    let (dsp, cx) = counting_machine()
+    dsp.start_quanta(600, 600, cx.time)
+    for _ in 0..4 {
+        assert dsp.advance_quantum(mut cx, mut executor, true, 32_000) is .Ok(_)
+        cx.time = dsp.poll_change() ?? cx.time
+        assert dsp.advance_quantum(mut cx, mut executor, false, 32_000) is .Ok(_)
+    }
+    cx.memory.mem1.all()[0x100..0x104].to_vec()
+}
+
+/// Runs each quantum when it is waited for.
+pub struct Inline { jobs: Vec<Quantum> = [] }
+
+impl Executor for Inline {
+    fn submit_quantum(mut executor: Inline, move job: Quantum) -> Result<(), str> {
+        executor.jobs.push(move job)
+        .Ok(())
+    }
+
+    fn receive_quantum(mut executor: Inline) -> Result<Quantum, str> {
+        let .Some(job) = executor.jobs.try_pop() else { return .Err("no quantum") }
+        job.run({ => false })
+        .Ok(move job)
+    }
+}
+
+test "a worker gives the same memory as one thread" {
+    let inline = Inline {}
+    let alone = run_quanta(mut inline)
+    assert !std.slice.all(alone, { byte => byte == 0 })
+    for seed in 0u64..3 {
+        provide { std.tasks.Tasks.Deterministic } {
+            std.tasks.fiber_seed(seed)
+            let jobs = std.sync.Channel.new<Quantum>(1)
+            let results = std.sync.Channel.new<Quantum>(1)
+            let together = scope {
+                let worker = fork { serve_quanta(jobs, results) }
+                let remote = Remote { jobs, results }
+                let bytes = run_quanta(mut remote)
+                jobs.close()
+                worker.join_ok()
+                move bytes
+            }
+            jobs.release()
+            results.release()
+            assert std.slice.eq(alone, together)
+        }
+    }
+}
+
+/// A renderer that still owes one frame copy.
+priv struct Renderer {
+    owes: Option<(u32, Vec<u8>)>
+    finished: u64 = 0
+}
+
+impl Machine for Renderer {
+    fn frame_copy_pending(machine: Renderer, memory: Memory, address: u32, len: u64, reach: Reach) -> bool {
+        let .Some(copy) = machine.owes else { return false }
+        let start = address.to_u64()
+        let at = copy.0.to_u64()
+        start < at + copy.1.len() && at < start + len
+    }
+
+    fn any_frame_copy_pending(machine: Renderer) -> bool { machine.owes.is_some() }
+
+    fn finish_frame_copies(mut machine: Renderer, mut memory: Memory, time: u64, range: Option<(u32, u64)>, overwrite: bool) {
+        let .Some(copy) = std.mem.take(mut machine.owes) else { return }
+        memory.write_copy(copy.0, copy.1)
+        machine.finished += 1
+    }
+
+    fn note_memory_write(mut machine: Renderer, mut memory: Memory, address: u32, len: u64) -> bool { true }
+}
+
+test "a DMA waits only for the frame copy that it reads" {
+    let cx = Context {
+        time: 0,
+        hz: 1_000_000,
+        profile: .GameCube,
+        memory: Memory { mem1: Ram.new(0x1000) },
+        machine: Renderer { owes: .Some((0x200, std.Vec.filled(32, 7u8))) },
+    }
+    let dsp = Dsp.new()
+    // From main memory to auxiliary memory: first beside the copy, then from it.
+    let sources: [u32; 2] = [0x100, 0x200]
+    for i in 0..2 {
+        dsp.write(0x20, 4, sources[i], mut cx, 32_000)
+        dsp.write(0x24, 4, 0x40, mut cx, 32_000)
+        dsp.write(0x28, 4, 32, mut cx, 32_000)
+        cx.time = dsp.deadlines()[4]
+        dsp.service(4, mut cx, 32_000)
+        assert cx.machine.finished == i
+        assert dsp.auxiliary_ram()[0x40] == (if i == 0 { 0u8 } else { 7 })
+    }
+}

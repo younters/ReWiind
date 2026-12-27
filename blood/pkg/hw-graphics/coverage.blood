@@ -1,0 +1,518 @@
+/// Which guest code writes the graphics commands (spec 05 sections 10.6.1 and 10.6.4).
+///
+/// Every byte written to the port is tagged with its writer: the function with the store, found
+/// from the store's address. Tags follow the bytes through the gather buffer, into the blocks
+/// written to RAM, and to the decoder, so each command is credited to the writer of its first byte.
+/// Commands from a display list are credited to the list, and each list to the writer that recorded
+/// its bytes into RAM through the port, if one did.
+namespace hw_graphics
+
+/// Bytes whose writer is not known, for example blocks written before tracing began.
+priv const UNTRACED: u32 = 0
+/// Bytes sent to the port by locked-cache DMA.
+priv const LOCKED_DMA: u32 = 1
+priv const FIRST_WRITER: u32 = 2
+/// Bounds the block map, which holds recorded display lists between uses.
+priv const MAX_BLOCKS: u64 = 0x10_0000
+priv const TOP_UNRECOGNISED: u64 = 40
+priv const TOP_LISTS: u64 = 24
+
+/// Where the processor is when it stores to the port.
+@derive(Copy)
+pub struct StoreSite {
+    pub pc: u32
+    pub lr: u32
+    /// The bases of the small data areas, r2 and r13.
+    pub bases: [u32; 2]
+    /// r3 to r10.
+    pub arguments: [u32; 8]
+}
+
+@derive(Copy)
+priv struct Traffic {
+    /// Bytes this writer stored to the port.
+    written_bytes: u64 = 0
+    /// Top-level commands whose first byte it wrote, without NOPs.
+    commands: u64 = 0
+    /// Bytes of those commands, with the vertices that other code may have written.
+    command_bytes: u64 = 0
+    draws: u64 = 0
+    vertices: u64 = 0
+    list_calls: u64 = 0
+}
+
+priv fn Traffic.add(mut t: Traffic, other: Traffic) {
+    t.written_bytes += other.written_bytes
+    t.commands += other.commands
+    t.command_bytes += other.command_bytes
+    t.draws += other.draws
+    t.vertices += other.vertices
+    t.list_calls += other.list_calls
+}
+
+priv struct PortWriter { entry: u32, source: EntrySource, shape: Shape, stores: u64 = 0, calls: u64 = 0, traffic: Traffic = Traffic {} }
+
+priv struct ListStats {
+    address: u32
+    length: u32 = 0
+    calls: u64 = 0
+    bytes: u64 = 0
+    commands: u64 = 0
+    draws: u64 = 0
+    vertices: u64 = 0
+    /// The writer that recorded most of the list through the port, when known.
+    builder: Option<u32> = .None
+    recorded_bytes: u32 = 0
+}
+
+/// Bytes in a row with the same tag.
+@derive(Copy)
+priv struct TagRun { tag: u32, bytes: u64 }
+
+priv struct TaggedBlock { runs: Vec<TagRun>, hash: u64 }
+
+/// The tag of the stream from a position on.
+@derive(Copy)
+priv struct StreamRun { start: u64, tag: u32 }
+
+/// The last store of the processor, to see a function's stores in a row.
+@derive(Copy)
+priv struct LastStore { tag: u32 = 0, pc: u32 = 0, time: u64 = 0 }
+
+struct Coverage {
+    priv writers: Vec<PortWriter> = []
+    priv by_entry: Map<u32, u32> = Map.new()
+    priv by_pc: Map<u32, u32> = Map.new()
+    priv last_pc: u32 = 0
+    priv last_tag: u32 = 0
+    priv last_store: LastStore = LastStore {}
+    /// Of bytes without a writer, by tag.
+    priv special: [Traffic; 2] = [Traffic {}; 2]
+    priv gather_runs: Vec<TagRun> = []
+    priv ram_gather_runs: Vec<TagRun> = []
+    priv burst_runs: Vec<TagRun> = []
+    priv blocks: Map<u32, TaggedBlock> = Map.new()
+    priv stream: Vec<StreamRun> = []
+    /// The list that runs, by index.
+    priv list: Option<u64> = .None
+    priv lists: Vec<ListStats> = []
+    priv list_at: Map<u32, u64> = Map.new()
+    priv consumed_bytes: u64 = 0
+    priv untagged_blocks: u64 = 0
+    priv pc_not_store: u64 = 0
+}
+
+priv fn add_run(mut runs: Vec<TagRun>, tag: u32, bytes: u64) {
+    if bytes == 0 { return }
+    let count = runs.len()
+    if count != 0 && runs[count - 1].tag == tag { runs[count - 1].bytes += bytes } else { runs.push(TagRun { tag, bytes }) }
+}
+
+/// The tag of the code that stores to the port now.
+priv fn Coverage.writer_at(mut c: Coverage, site: StoreSite, guest: hw_dsp.Memory) -> u32 {
+    if site.pc == c.last_pc && c.last_tag != UNTRACED { return c.last_tag }
+    let tag = match c.by_pc.lookup(site.pc) {
+        .Some(known) => known
+        .None => {
+            let stores = if code_word(guest, site.pc) is .Some(word) { is_store(word) } else { false }
+            if !stores { c.pc_not_store += 1 }
+            let found = c.find_writer(site, guest)
+            c.by_pc.insert(site.pc, found)
+            found
+        }
+    }
+    c.last_pc = site.pc
+    c.last_tag = tag
+    tag
+}
+
+priv fn Coverage.find_writer(mut c: Coverage, site: StoreSite, guest: hw_dsp.Memory) -> u32 {
+    let (entry, source) = find_entry(guest, site.pc, site.lr)
+    if c.by_entry.lookup(entry) is .Some(tag) { return tag }
+    let tag = FIRST_WRITER + c.writers.len().to_u32()
+    let port_arguments: u32 = 0
+    for i in 0..8u64 { if site.arguments[i].wrapping_sub(PORT) < 32 { port_arguments |= 8u32 << i.to_u32() } }
+    let shape = analyse(guest, entry, EntryState { bases: site.bases, port_arguments })
+    c.writers.push(PortWriter { entry, source, shape: move shape })
+    c.by_entry.insert(entry, tag)
+    tag
+}
+
+priv fn Coverage.change_traffic(mut c: Coverage, tag: u32, change: |mut Traffic| -> ()) {
+    if tag < FIRST_WRITER { change(mut c.special[tag.to_u64()]) } else { change(mut c.writers[(tag - FIRST_WRITER).to_u64()].traffic) }
+}
+
+/// Accounts for a store of the processor into the gather buffer, which holds `pending` bytes. The
+/// runs of a burst that it completes are left in `burst_runs`.
+fn Coverage.store(mut c: Coverage, site: StoreSite, bytes: u64, pending: u64, guest: hw_dsp.Memory) {
+    let tag = c.writer_at(site, guest)
+    c.record(tag, site.pc, guest.time, bytes, pending)
+}
+
+fn Coverage.store_dma(mut c: Coverage, bytes: u64, pending: u64) { c.record(LOCKED_DMA, 0, 0, bytes, pending) }
+
+/// Accounts for a store of compiled code, whose writer must be known: the first store from each
+/// address runs on the interpreter, which resolves its function.
+fn Coverage.region_store(mut c: Coverage, pc: u32, time: u64, bytes: u64, pending: u64) -> bool {
+    if pc != c.last_pc || c.last_tag == UNTRACED {
+        let .Some(tag) = c.by_pc.lookup(pc) else { return false }
+        c.last_pc = pc
+        c.last_tag = tag
+    }
+    c.record(c.last_tag, pc, time, bytes, pending)
+    true
+}
+
+priv fn Coverage.record(mut c: Coverage, tag: u32, pc: u32, time: u64, bytes: u64, pending: u64) {
+    if tag >= FIRST_WRITER {
+        let index = (tag - FIRST_WRITER).to_u64()
+        // A straight-line function starts a new call when its stores restart; a looping one is
+        // counted once per run of consecutive stores. One instruction can make several bus writes,
+        // at one time.
+        let last = c.last_store
+        let restarts = pc < last.pc || (pc == last.pc && time != last.time)
+        if last.tag != tag || (restarts && !c.writers[index].shape.looped) { c.writers[index].calls += 1 }
+        if pc != last.pc || time != last.time { c.writers[index].stores += 1 }
+        c.last_store = LastStore { tag, pc, time }
+    } else { c.last_store = LastStore { tag } }
+    c.change_traffic(tag) { mut traffic => traffic.written_bytes += bytes }
+    split_runs(mut c.gather_runs, mut c.burst_runs, tag, bytes, pending)
+}
+
+/// The same for the gather buffer redirected to RAM.
+fn Coverage.store_ram(mut c: Coverage, site: StoreSite, bytes: u64, pending: u64, guest: hw_dsp.Memory) {
+    let tag = c.writer_at(site, guest)
+    c.change_traffic(tag) { mut traffic => traffic.written_bytes += bytes }
+    split_runs(mut c.ram_gather_runs, mut c.burst_runs, tag, bytes, pending)
+}
+
+priv fn split_runs(mut runs: Vec<TagRun>, mut burst: Vec<TagRun>, tag: u32, bytes: u64, pending: u64) {
+    if pending + bytes < 32 {
+        add_run(mut runs, tag, bytes)
+        return
+    }
+    let head = 32 - pending
+    add_run(mut runs, tag, head)
+    std.mem.swap(mut runs, mut burst)
+    runs.clear()
+    add_run(mut runs, tag, bytes - head)
+}
+
+fn Coverage.discard_gather(mut c: Coverage) {
+    c.gather_runs.clear()
+    c.ram_gather_runs.clear()
+}
+
+/// The burst just completed was written to RAM at `address`.
+fn Coverage.burst_written(mut c: Coverage, address: u32, block: [u8; 32]) {
+    if c.blocks.len() >= MAX_BLOCKS { c.blocks.clear() }
+    c.blocks.insert(address & ~31u32, TaggedBlock { runs: std.mem.take(mut c.burst_runs), hash: hash_bytes(block) })
+}
+
+/// The command processor is about to decode `block`, read from `address`, at stream offset
+/// `position`.
+fn Coverage.consume(mut c: Coverage, address: u32, block: [u8; 32], position: u64) {
+    c.consumed_bytes += 32
+    let runs: Vec<TagRun> = [TagRun { tag: UNTRACED, bytes: 32 }]
+    let tagged = false
+    if c.blocks.remove(address) is .Some(found) && found.hash == hash_bytes(block) {
+        runs = found.runs.clone()
+        tagged = true
+    }
+    if !tagged { c.untagged_blocks += 1 }
+    let at = position
+    for run in runs {
+        let count = c.stream.len()
+        if count == 0 || c.stream[count - 1].tag != run.tag { c.stream.push(StreamRun { start: at, tag: run.tag }) }
+        at += run.bytes
+    }
+}
+
+/// Drops the stream runs that end before `position`, where the oldest command not yet executed
+/// starts.
+fn Coverage.trim(mut c: Coverage, position: u64) {
+    let past: u64 = 0
+    while past + 1 < c.stream.len() && c.stream[past + 1].start <= position { past += 1 }
+    if past != 0 { replace_range(mut c.stream, 0, past, []) }
+}
+
+priv fn Coverage.tag_at(c: Coverage, position: u64) -> u32 {
+    let after = c.stream.view_of().partition_point { run => run.start <= position }
+    if after == 0 { UNTRACED } else { c.stream[after - 1].tag }
+}
+
+fn Coverage.command(mut c: Coverage, command: [u8], position: u64, in_list: bool) {
+    let opcode = command[0]
+    let draws: u64 = if opcode & 0x80 != 0 && command.len() >= 3 { 1 } else { 0 }
+    let vertices: u64 = if draws != 0 { command[1].to_u64() << 8 | command[2].to_u64() } else { 0 }
+    if in_list {
+        if c.list is .Some(index) && opcode != 0 {
+            c.lists[index].commands += 1
+            c.lists[index].draws += draws
+            c.lists[index].vertices += vertices
+        }
+        return
+    }
+    c.list = .None
+    c.change_traffic(c.tag_at(position)) { mut traffic =>
+        traffic.command_bytes += command.len()
+        if opcode != 0 { traffic.commands += 1 }
+        traffic.draws += draws
+        traffic.vertices += vertices
+        if opcode & 0xf8 == 0x40 { traffic.list_calls += 1 }
+    }
+}
+
+/// The display list at a physical address is about to run.
+fn Coverage.display_list(mut c: Coverage, address: u32, length: u32, guest: hw_dsp.Memory) {
+    let index = match c.list_at.lookup(address) {
+        .Some(known) => known
+        .None => {
+            c.lists.push(ListStats { address })
+            c.list_at.insert(address, c.lists.len() - 1)
+            c.lists.len() - 1
+        }
+    }
+    c.list = .Some(index)
+    c.lists[index].calls += 1
+    c.lists[index].bytes += length.to_u64()
+    if c.lists[index].length == length && (c.lists[index].calls - 1) % 256 != 0 { return }
+    c.lists[index].length = length
+    // Who recorded the list's blocks, as far as they still hold those bytes.
+    let by_tag: Vec<TagRun> = []
+    let recorded: u64 = 0
+    for i in 0..div_ceil(length.to_u64(), BLOCK) {
+        let block = address.wrapping_add((i * BLOCK).to_u32())
+        if c.blocks.index_of_opt(block) is .Some(at) && guest.read(block, BLOCK) is .Some(bytes) {
+            let tagged = c.blocks.values_view()[at]
+            if tagged.hash == hash_bytes(bytes) {
+                recorded += BLOCK
+                for run in tagged.runs { count_tag(mut by_tag, run) }
+            }
+        }
+    }
+    c.lists[index].recorded_bytes = std.num.min(recorded, length.to_u64()).to_u32()
+    let most: Option<TagRun> = .None
+    for run in by_tag {
+        let better = if most is .Some(m) { run.bytes > m.bytes || (run.bytes == m.bytes && run.tag < m.tag) } else { true }
+        if better { most = .Some(run) }
+    }
+    c.lists[index].builder = if most is .Some(m) { .Some(m.tag) } else { .None }
+}
+
+priv fn count_tag(mut totals: Vec<TagRun>, run: TagRun) {
+    for i in 0..totals.len() {
+        if totals[i].tag == run.tag {
+            totals[i].bytes += run.bytes
+            return
+        }
+    }
+    totals.push(run)
+}
+
+// The report.
+
+/// The writers of one class, or those not recognised for one reason.
+priv struct WriterGroup { name: str, functions: u64 = 0, traffic: Traffic = Traffic {} }
+
+priv fn add_to_group(mut groups: Vec<WriterGroup>, writer: PortWriter) {
+    let at = groups.view_of().partition_point { group => group.name < writer.shape.class }
+    if at == groups.len() || groups[at].name != writer.shape.class { insert_group(mut groups, at, WriterGroup { name: writer.shape.class.clone() }) }
+    groups[at].functions += 1
+    groups[at].traffic.add(writer.traffic)
+}
+
+priv fn insert_group(mut groups: Vec<WriterGroup>, at: u64, move group: WriterGroup) {
+    groups.push(move group)
+    let last = groups.len() - 1
+    while last > at {
+        std.slice.swap(mut groups.slice_mut(0, groups.len()), last, last - 1)
+        last -= 1
+    }
+}
+
+/// The report as JSON.
+fn Coverage.report(c: Coverage) -> str {
+    let (library, unrecognised) = (Traffic {}, Traffic {})
+    let classes: Vec<WriterGroup> = []
+    let rejections: Vec<WriterGroup> = []
+    let functions: Vec<u64> = []
+    let others: Vec<u64> = []
+    for i in 0..c.writers.len() {
+        if c.writers[i].shape.recognised {
+            library.add(c.writers[i].traffic)
+            add_to_group(mut classes, c.writers[i])
+            functions.push(i)
+        } else {
+            unrecognised.add(c.writers[i].traffic)
+            add_to_group(mut rejections, c.writers[i])
+            others.push(i)
+        }
+    }
+    c.sort_busiest(mut functions)
+    c.sort_busiest(mut others)
+    let shown = std.num.min(others.len(), TOP_UNRECOGNISED)
+    let lists = ListStats { address: 0 }
+    for list in c.lists {
+        lists.bytes += list.bytes
+        lists.draws += list.draws
+    }
+    let (untraced, locked) = (c.special[0], c.special[1])
+    let other_draws = unrecognised.draws + untraced.draws + locked.draws
+    let other_bytes = unrecognised.written_bytes + locked.written_bytes + untraced.command_bytes
+    let w = saved.Writer.new()
+    w.open()
+    w.key("share")
+    w.open()
+    write_shares(mut w, "draws", "library_draws", "display_list_draws", "other_draws", [library.draws, lists.draws, other_draws])
+    write_shares(mut w, "bytes", "library_bytes", "display_list_bytes", "other_bytes", [library.written_bytes, lists.bytes, other_bytes])
+    w.close()
+    w.key("by_class")
+    w.open()
+    write_traffic_field(mut w, "library", library)
+    write_traffic_field(mut w, "unrecognised", unrecognised)
+    write_traffic_field(mut w, "locked_cache_dma", locked)
+    write_traffic_field(mut w, "untraced", untraced)
+    w.close()
+    w.num_field("consumed_bytes", c.consumed_bytes)
+    w.num_field("untraced_blocks", c.untagged_blocks)
+    w.num_field("writer_pc_not_a_store", c.pc_not_store)
+    w.num_field("recognised_functions", functions.len())
+    w.num_field("unrecognised_writers", others.len())
+    w.key("classes")
+    w.open()
+    for group in classes {
+        w.key(group.name)
+        w.open()
+        w.num_field("functions", group.functions)
+        write_traffic(mut w, group.traffic)
+        w.close()
+    }
+    w.close()
+    w.key("rejections")
+    w.open()
+    for group in rejections {
+        w.key(group.name)
+        w.open()
+        w.num_field("functions", group.functions)
+        w.num_field("written_bytes", group.traffic.written_bytes)
+        w.num_field("draws", group.traffic.draws)
+        w.close()
+    }
+    w.close()
+    w.key("functions")
+    w.list(functions) { mut w, index => write_writer(mut w, c.writers[index]) }
+    w.key("top_unrecognised")
+    w.list(others[..shown]) { mut w, index => write_writer(mut w, c.writers[index]) }
+    w.key("display_lists")
+    c.write_lists(mut w)
+    w.close()
+    std.text.from_utf8_lossy(w.view_of())
+}
+
+/// Sorts writers by the bytes they wrote, then by their draws, most first.
+priv fn Coverage.sort_busiest(c: Coverage, mut writers: Vec<u64>) {
+    writers.sort_by { a, b =>
+        let (x, y) = (c.writers[a].traffic, c.writers[b].traffic)
+        if x.written_bytes != y.written_bytes { std.Ord.cmp(y.written_bytes, x.written_bytes) } else if x.draws != y.draws { std.Ord.cmp(y.draws, x.draws) } else {
+            std.Ord.cmp(a, b)
+        }
+    }
+}
+
+priv fn write_shares(mut w: saved.Writer, total: str, first: str, second: str, third: str, parts: [u64; 3]) {
+    let whole = parts[0] + parts[1] + parts[2]
+    w.num_field(total, whole)
+    for i in 0..3u64 {
+        w.key(if i == 0 { first } else if i == 1 { second } else { third })
+        w.double(if whole == 0 { 0.0 } else { parts[i].to_f64() / whole.to_f64() })
+    }
+}
+
+priv fn write_traffic(mut w: saved.Writer, t: Traffic) {
+    w.num_field("written_bytes", t.written_bytes)
+    w.num_field("commands", t.commands)
+    w.num_field("command_bytes", t.command_bytes)
+    w.num_field("draws", t.draws)
+    w.num_field("vertices", t.vertices)
+    w.num_field("list_calls", t.list_calls)
+}
+
+priv fn write_traffic_field(mut w: saved.Writer, name: str, t: Traffic) {
+    w.key(name)
+    w.open()
+    write_traffic(mut w, t)
+    w.close()
+}
+
+priv fn hex_address(address: u32) -> str { "0x${std.text.fmt_hex_u64(address.to_u64(), 8)}" }
+
+priv fn write_writer(mut w: saved.Writer, writer: PortWriter) {
+    let shape = writer.shape
+    w.open()
+    w.text_field("entry", hex_address(writer.entry))
+    if shape.structural_id() is .Some(id) { w.text_field("structural_id", id) }
+    w.text_field(if shape.recognised { "class" } else { "rejection" }, shape.class)
+    w.text_field("entry_source", if writer.source == .Scan { "scan" } else { "link_register" })
+    w.num_field("words", shape.words.to_u64())
+    w.num_field("port_stores", shape.port_stores.to_u64())
+    w.num_field("callees", shape.calls.to_u64())
+    w.bool_field("looped", shape.looped)
+    w.num_field("stores", writer.stores)
+    w.num_field("calls", writer.calls)
+    write_traffic(mut w, writer.traffic)
+    w.close()
+}
+
+/// The entry of the function that recorded a list.
+priv fn Coverage.builder(c: Coverage, list: ListStats) -> Option<view PortWriter> from { c } {
+    let .Some(tag) = list.builder else { return .None }
+    if tag < FIRST_WRITER { return .None }
+    .Some(c.writers[(tag - FIRST_WRITER).to_u64()])
+}
+
+priv fn Coverage.write_lists(c: Coverage, mut w: saved.Writer) {
+    let total = ListStats { address: 0 }
+    let (by_library, by_other_code, not_recorded) = (0u64, 0u64, 0u64)
+    let order: Vec<u64> = []
+    for i in 0..c.lists.len() {
+        let list = c.lists[i]
+        order.push(i)
+        total.calls += list.calls
+        total.bytes += list.bytes
+        total.commands += list.commands
+        total.draws += list.draws
+        total.vertices += list.vertices
+        if c.builder(list) is .Some(writer) {
+            if writer.shape.recognised { by_library += list.bytes } else { by_other_code += list.bytes }
+        } else { not_recorded += list.bytes }
+    }
+    order.sort_by { a, b =>
+        if c.lists[a].bytes != c.lists[b].bytes { std.Ord.cmp(c.lists[b].bytes, c.lists[a].bytes) } else { std.Ord.cmp(c.lists[a].address, c.lists[b].address) }
+    }
+    w.open()
+    w.num_field("distinct", c.lists.len())
+    w.num_field("calls", total.calls)
+    w.num_field("bytes", total.bytes)
+    w.num_field("commands", total.commands)
+    w.num_field("draws", total.draws)
+    w.num_field("vertices", total.vertices)
+    w.num_field("bytes_recorded_by_library", by_library)
+    w.num_field("bytes_recorded_by_other_code", by_other_code)
+    w.num_field("bytes_not_recorded", not_recorded)
+    w.key("top")
+    w.list(order[..std.num.min(order.len(), TOP_LISTS)]) { mut w, index =>
+        let list = c.lists[index]
+        w.open()
+        w.text_field("address", hex_address(list.address))
+        w.text_field("memory", if in_mem2(list.address) { "mem2" } else { "mem1" })
+        w.num_field("length", list.length.to_u64())
+        w.num_field("calls", list.calls)
+        w.num_field("bytes", list.bytes)
+        w.num_field("draws", list.draws)
+        w.num_field("recorded_bytes", list.recorded_bytes.to_u64())
+        if c.builder(list) is .Some(writer) { w.text_field("builder", hex_address(writer.entry)) }
+        w.close()
+    }
+    w.close()
+}

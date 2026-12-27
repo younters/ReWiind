@@ -1,0 +1,181 @@
+/// Blocks that share one test of the budget, in Play v2 direct functions.
+///
+/// A block may run only if the budget holds all of its cycles, and every block used to test that. Here a block belongs to
+/// the group of those before it, if all ways in are from blocks of one group that do nothing but run on or branch to it. The first block of a
+/// group tests for the longest way through it, and the others test nothing. If the test fails the runtime does what it does
+/// for a block: it goes on with a new budget, or it interprets up to the event at its exact instruction. So the results
+/// are the same, and only more instructions are interpreted in front of an event.
+///
+/// Nothing within a group changes the budget: calls, writes of the machine state, loops' ways back and blocks of one slow
+/// instruction end it, and a device access that moves an event leaves the function.
+///
+/// The local `cd_next` holds for the whole group the budget at its start less the longest way. What is left at a block is
+/// a fixed distance from that, so only who needs it adds. Where ways of different lengths meet, those that end in a plain jump, if
+/// any, bring it to the distance of the others. A block within a group that is entered from outside, as after an event,
+/// tests at its own label for the rest of its group; the way from the group goes to the label behind that test.
+namespace recompiler
+
+/// The longest way through a group, in instructions: the runtime may interpret all of them when the budget ends.
+const GROUP_INSTRUCTIONS: u32 = 64
+
+@derive(std.Default)
+struct Groups {
+    /// Whether each block goes on in the group of the one before it.
+    inner: Vec<bool>
+    /// The instructions of the longest way from the start of the block to the end of its group.
+    rest: Vec<u32>
+    /// What the block's budget is above `cd_next`, in instructions.
+    above: Vec<u32>
+}
+
+fn groups_plan(blocks: [RegionBlock], loops: [Option<CopyLoopSite>]) -> Groups {
+    let count = blocks.len()
+    let ways: Vec<u32> = Vec.filled(count, 0)
+    for index in 0..count {
+        for to in direct_successors(blocks, index) { ways[to] += 1 }
+        if loops[index] is .Some(site) { ways[site.exit] += 1 }
+    }
+    let length: Vec<u32> = [block.insns.len().to_u32() for block in blocks]
+    let inner = Vec.filled(count, false)
+    // Of each block: the first of its group, the longest way to it, and which blocks go there so far.
+    let first: Vec<u64> = [index for index in 0..count]
+    let before: Vec<u32> = Vec.filled(count, 0)
+    let from: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for index in 0..count {
+        let start: u32 = 0
+        let together = from[index].len().to_u32() == ways[index] && ways[index] > 0 && uses_block_body(blocks[index]) && blocks[index].insns[0].moving.is_none()
+        for back in from[index] {
+            start = std.num.max(start, before[back] + length[back])
+            together = together && first[back] == first[from[index][0]]
+        }
+        if together && start + length[index] <= GROUP_INSTRUCTIONS {
+            inner[index] = true
+            before[index] = start
+            first[index] = first[from[index][0]]
+        }
+        for to in leads_on(blocks[index]) { if to > index { from[to].push(index) } }
+    }
+    let rest = length.clone()
+    for back in 0..count {
+        let index = count - 1 - back
+        if !inner[index] { continue }
+        for up in from[index] { rest[up] = std.num.max(rest[up], length[up] + rest[index]) }
+    }
+    let above = rest.clone()
+    for index in 0..count {
+        if !inner[index] { continue }
+        // A way that ends in a condition would need a jump more to change the local.
+        let chosen = from[index][0]
+        for back in from[index] { if leads_on(blocks[back]).len() == 2 { chosen = back } }
+        above[index] = above[chosen] - length[chosen]
+    }
+    Groups { inner, rest, above }
+}
+
+/// The blocks that this one goes to with nothing in between.
+priv fn leads_on(block: RegionBlock) -> Vec<u64> {
+    let next: Vec<u64> = []
+    if !uses_block_body(block) { return next }
+    let last = block.last_op()
+    if last is .Special { special: .Msr, write: true, .. } { return next }
+    if last is .Branch(branch) && branch.link { return next }
+    if block.fallthrough_target is .Some(to) { next.push(to.to_u64()) }
+    if block.branch_target is .Some(to) { next.push(to.to_u64()) }
+    next
+}
+
+fn Func.grouped(f: Func, index: u64) -> bool { index < f.groups.inner.len() && f.groups.inner[index] }
+
+/// Goes on to a block further on, at the end of a block or of one of its ways.
+fn Func.go_on(mut f: Func, cx: Cx, to: u64) {
+    if !f.grouped(to) {
+        f.br("b$to")
+        return
+    }
+    let (here, there) = (f.groups.above[cx.index] - cx.total.to_u32(), f.groups.above[to])
+    if here != there {
+        let left = f.get("i32", "cd_next")
+        let more = (here.to_i32() - there.to_i32()) * f.cost.to_i32()
+        let left = f.value("add i32 $left, $more")
+        f.set("i32", "cd_next", left)
+    }
+    f.br("g$to")
+}
+
+/// Goes back to a block that tests the budget, if this one can test for it: the budget `cd_next`, which has to be above 0
+/// at a way back, is then compared once. Leaves the way for a budget that is too small open.
+fn Func.go_back(mut f: Func, blocks: [RegionBlock], to: u64, cd_next: str) {
+    if f.groups.rest.is_empty() || !uses_block_body(blocks[to]) || blocks[to].insns[0].moving.is_some() { return }
+    let cycles = (f.groups.rest[to] * f.cost.to_u32()).to_i32()
+    let left = f.value("sub i32 $cd_next, $cycles")
+    f.set("i32", "cd_next", left)
+    let fits = f.value("icmp sge i32 $cd_next, $cycles")
+    let short = f.label("pshort")
+    f.br_if(fits, "h$to", short, LIKELY)
+    f.at(short)
+}
+
+/// Tests the budget where a group or a rest of it starts. Leaves what the block starts with in `cd` and returns it.
+fn Func.check_group_budget(mut f: Func, cx: Cx) -> str {
+    let index = cx.index
+    let instructions = f.groups.rest[index]
+    let cycles = (instructions * f.cost.to_u32()).to_i32()
+    let above = (f.groups.above[index] * f.cost.to_u32()).to_i32()
+    let budget = f.get("i32", "cd")
+    let left = f.value("sub i32 $budget, $cycles")
+    f.set("i32", "cd_next", left)
+    let fits = f.value("icmp sge i32 $budget, $cycles")
+    let (run, service) = ("h$index", f.label("pbservice"))
+    f.br_if(fits, run, service, LIKELY)
+    f.at(service)
+    f.play_service_in_place(budget, f.pc(cx.off), cycles, instructions << 16, .Service)
+    let fresh = f.get("i32", "cd")
+    let left = f.value("sub i32 $fresh, $cycles")
+    f.set("i32", "cd_next", left)
+    f.br(run)
+    f.at(run)
+    if f.grouped(index) {
+        if above != cycles {
+            let left = f.get("i32", "cd_next")
+            let left = f.value("sub i32 $left, ${above - cycles}")
+            f.set("i32", "cd_next", left)
+        }
+        f.br("g$index")
+        f.at("g$index")
+    }
+    let left = f.get("i32", "cd_next")
+    let start = f.value("add i32 $left, $above")
+    f.set("i32", "cd", start)
+    start
+}
+
+/// What the budget is behind the block.
+fn Func.budget_behind(mut f: Func, cx: Cx) -> str {
+    let above = ((f.groups.above[cx.index] - cx.total.to_u32()) * f.cost.to_u32()).to_i32()
+    let left = f.get("i32", "cd_next")
+    if above == 0 { left } else { f.value("add i32 $left, $above") }
+}
+
+
+test "blocks share the test of those before them, but not behind a call or at the head of a loop" {
+    // Nine blocks of 2, 3 and 4 instructions. 0: to 1 or 3; 1: to 2 or 4; 2: on to 3, where 0 comes too; 3: calls and goes on to 4;
+    // 4: to 5 or 7; 5: back to 4 or on to 6; 6 returns; 7 runs on to 8, too long for one group; 8 returns.
+    let (nop, beq, bl, blr) = (0x6000_0000u32, 0x4182_0008u32, 0x4800_0101u32, 0x4e80_0020u32)
+    let shapes: [(u32, u32, Option<u8>, Option<u8>)] = [
+        (2, beq, .Some(3), .Some(1)), (3, beq, .Some(4), .Some(2)), (4, nop, .None, .Some(3)), (2, bl, .None, .Some(4))
+        (3, beq, .Some(7), .Some(5)), (4, beq, .Some(4), .Some(6)), (2, blr, .None, .None), (40, nop, .None, .Some(8)), (30, blr, .None, .None)
+    ]
+    let blocks: Vec<RegionBlock> = []
+    let offset: u32 = 0
+    for (length, last, branch_target, fallthrough_target) in shapes {
+        let insns: Vec<Instruction> = [Instruction { op: ppc.lower(nop), word: nop } for _ in 1..length]
+        insns.push(Instruction { op: ppc.lower(last), word: last })
+        blocks.push(RegionBlock { split_branch: false, split_fallthrough: false, offset, insns, fast: true, branch_target, fallthrough_target })
+        offset += 4 * length
+    }
+    let loops: Vec<Option<CopyLoopSite>> = [.None for _ in blocks]
+    let plan = groups_plan(blocks, loops)
+    assert plan.inner == [false, true, true, true, false, true, true, true, false]
+    assert plan.rest == [11, 9, 6, 2, 43, 6, 2, 40, 30]
+    assert plan.above == [11, 9, 6, 9, 43, 40, 36, 40, 30]
+}

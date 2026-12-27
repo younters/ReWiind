@@ -1,0 +1,479 @@
+/// The emulated Remotes' side of the links: paging, pairing and when they report.
+namespace wii.bluetooth
+
+pub const REMOTE_NAME: str = "Nintendo RVL-CNT-01"
+
+pub fn remote_address(number: u8) -> [u8; 6] { [0, 0x17, 0xAB, 0x50, 0x4F, 0x50 + number] }
+
+/// The connection handle's low byte; the high one is 1.
+fn handle_low(index: u64) -> u8 { index.to_u8() + 1 }
+
+fn address_of(index: u64) -> [u8; 6] { reversed(remote_address(index.to_u8() + 1)) }
+
+/// The times are when the phase ends.
+@derive(Copy, Eq)
+enum Phase {
+    Idle
+    Requested
+    Paging(u64)
+    Accepting(u64)
+    Disconnecting(u64)
+    Connected
+}
+
+@derive(Copy, Eq)
+enum Authentication { None, Key, Pin }
+
+/// One of the four Remotes and its link.
+pub linear struct Peer {
+    pub remote: wii.remote.Remote
+    input: Option<wii.remote.Input>
+    phase: Phase
+    authentication: Authentication
+    page_at: Option<u64>
+    retry_at: Option<u64>
+    press_only: bool
+    connect_press: bool
+    open_at: Option<u64>
+    report_at: Option<u64>
+    channels: [Channel; 3]
+    fragment: Vec<u8>
+    identifier: u8
+    sniff: Option<u16>
+    first_report: bool
+    setup: SetupStream
+}
+
+fn Peer.new() -> Peer {
+    Peer {
+        remote: wii.remote.Remote.new()
+        input: .None
+        phase: .Idle
+        authentication: .None
+        page_at: .None
+        retry_at: .None
+        press_only: false
+        connect_press: false
+        open_at: .None
+        report_at: .None
+        channels: [Channel {}; 3]
+        fragment: []
+        identifier: 0
+        sniff: .None
+        first_report: false
+        setup: SetupStream {}
+    }
+}
+
+fn Peer.close(move p: Peer) {
+    let Peer { remote, .. } = move p
+    wii.remote.Remote.close(move remote)
+}
+
+fn Peer.reset_link(mut p: Peer) {
+    p.remote.disconnect()
+    p.phase = .Idle
+    p.authentication = .None
+    p.page_at = .None
+    p.retry_at = .None
+    p.press_only = false
+    p.connect_press = false
+    p.open_at = .None
+    p.report_at = .None
+    p.channels = [Channel {}; 3]
+    p.fragment = []
+    p.identifier = 0
+    p.sniff = .None
+    p.first_report = true
+    p.setup = SetupStream {}
+}
+
+priv fn Peer.page(mut p: Peer, now: u64, hz: u32, scanning: bool) {
+    if !scanning || p.input.is_none() || p.phase != .Idle {
+        p.page_at = .None
+    } else if p.connect_press {
+        p.page_at = .Some(std.num.max(p.retry_at ?? now, now))
+    } else if !p.press_only && p.page_at.is_none() {
+        p.page_at = .Some(std.num.max(after(now, hz, 500_000), p.retry_at ?? now))
+    }
+}
+
+priv fn Peer.connected(mut p: Peer, when: u64, hz: u32) {
+    p.phase = .Connected
+    p.first_report = true
+    p.open_at = .Some(after(when, hz, 2_000))
+    p.page_at = .None
+    p.connect_press = false
+}
+
+fn Peer.connected_now(p: Peer) -> bool { p.phase == .Connected }
+
+/// When the peer next does something, or the largest number.
+priv fn Peer.next_time(p: Peer) -> u64 {
+    let paging = match p.phase {
+        .Paging(at) | .Accepting(at) | .Disconnecting(at) => at
+        _ => std.u64.MAX
+    }
+    let opening = std.num.min(p.page_at ?? std.u64.MAX, p.open_at ?? std.u64.MAX)
+    let extension = p.remote.next_extension_deadline() ?? std.u64.MAX
+    std.num.min(std.num.min(paging, opening), std.num.min(p.report_at ?? std.u64.MAX, extension))
+}
+
+priv fn Peer.period(p: Peer) -> u64 { if (p.sniff ?? 0xFFFF) <= 8 { 5_000 } else { 10_000 } }
+
+fn Peer.update_reporting(mut p: Peer, now: u64, hz: u32) {
+    if !p.channels[0].open() || !p.channels[1].open() {
+        p.report_at = .None
+    } else if p.report_at.is_none() {
+        p.report_at = .Some(after(now, hz, p.period()))
+    }
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool {
+    match at {
+        .Some(time) => time <= now
+        .None => false
+    }
+}
+
+pub fn Adapter.has_present_remote(a: Adapter) -> bool {
+    for i in 0..PEERS { if a.peers[i].input.is_some() { return true } }
+    false
+}
+
+priv fn Adapter.scans(a: Adapter) -> bool { a.settings.scan_enable & 2 != 0 }
+
+/// Sets the clock of what is plugged into the Remotes.
+pub fn Adapter.set_time(mut a: Adapter, now: u64, hz: u32) {
+    for i in 0..PEERS { a.peers[i].remote.set_time_ticks(now, hz) }
+}
+
+/// What the player does with a Remote now; none when it is not there.
+pub fn Adapter.set_remote(mut a: Adapter, index: u64, input: Option<wii.remote.Input>, now: u64, hz: u32) {
+    a.peers[index].remote.set_time_ticks(now, hz)
+    let scans = a.scans()
+    if input is .Some(new) {
+        let old_buttons: u16 = match a.peers[index].input {
+            .Some(old) => old.buttons
+            .None => 0
+        }
+        if scans && new.buttons & ~old_buttons != 0 && a.peers[index].phase == .Idle {
+            a.peers[index].connect_press = true
+        }
+        a.peers[index].remote.set_input(new)
+    } else if a.peers[index].input.is_some() {
+        let old_phase = a.peers[index].phase
+        a.peers[index].reset_link()
+        match old_phase {
+            .Connected | .Disconnecting(_) => {
+                a.drop_bulk(index)
+                a.event(now, 5, [0, handle_low(index), 1, 0x15])
+            }
+            .Paging(_) | .Accepting(_) => a.event_connection(now, index, 4)
+            .Idle | .Requested => {}
+        }
+    }
+    a.peers[index].input = input.clone()
+    a.peers[index].page(now, hz, scans)
+}
+
+/// Which real Remote's own accessory the guest uses on this Remote, if any (spec 03f section 6).
+/// A change ends the guest's connection: the next one is to the new accessory.
+pub fn Adapter.set_remote_accessory(
+    mut a: Adapter,
+    index: u64,
+    move accessory: Option<wii.remote.Accessory>,
+    now: u64,
+    hz: u32,
+) {
+    if a.peers[index].remote.uses_accessory(accessory) {
+        if move accessory is .Some(same) { wii.remote.Accessory.release(move same) }
+        return
+    }
+    a.set_remote(index, .None, now, hz)
+    a.peers[index].remote.set_accessory(move accessory)
+}
+
+fn Adapter.update_page_scan(mut a: Adapter, now: u64, hz: u32) {
+    let scans = a.scans()
+    for i in 0..PEERS {
+        // A held button also qualifies when page scan first becomes enabled.
+        if scans && a.peers[i].phase == .Idle && !a.peers[i].press_only {
+            if a.peers[i].input is .Some(input) { if input.buttons != 0 { a.peers[i].connect_press = true } }
+        }
+        a.peers[i].page(now, hz, scans)
+    }
+}
+
+pub fn Adapter.link_deadline(a: Adapter) -> Option<u64> {
+    let first = std.u64.MAX
+    for i in 0..PEERS { first = std.num.min(first, a.peers[i].next_time()) }
+    if first == std.u64.MAX { .None } else { .Some(first) }
+}
+
+pub fn Adapter.service_link(mut a: Adapter, now: u64, hz: u32) {
+    a.service_link_with_picture_settings(now, hz) { => wii.remote.PictureSettings {} }
+}
+
+/// Does what is due. Asks for the settings only when a Remote needs them, and then once.
+pub fn Adapter.service_link_with_picture_settings(
+    mut a: Adapter,
+    now: u64,
+    hz: u32,
+    picture_settings: || -> wii.remote.PictureSettings,
+) {
+    a.set_time(now, hz)
+    let settings: Option<wii.remote.PictureSettings> = .None
+    for index in 0..PEERS {
+        if is_due(a.peers[index].page_at, now) {
+            a.peers[index].page_at = .None
+            a.peers[index].retry_at = .None
+            a.peers[index].phase = .Requested
+            a.peers[index].connect_press = false
+            let parameters: Vec<u8> = address_of(index).to_vec()
+            parameters.append_copy([0x04, 0x25, 0x00, 1])
+            a.event(now, 4, parameters)
+        }
+        match a.peers[index].phase {
+            .Disconnecting(at) => if at <= now { a.disconnect_remote(now, index, 0x16) }
+            .Paging(at) | .Accepting(at) => if at <= now {
+                a.peers[index].connected(now, hz)
+                a.event_connection(now, index, 0)
+            }
+            _ => {}
+        }
+        if is_due(a.peers[index].open_at, now) {
+            a.peers[index].open_at = .None
+            a.open_hid(now, index)
+        }
+        if is_due(a.peers[index].report_at, now) {
+            a.peers[index].report_at = .Some(after(now, hz, a.peers[index].period()))
+            let report: Option<Vec<u8>> = .None
+            if a.peers[index].first_report {
+                a.peers[index].first_report = false
+                report = a.peers[index].remote.initial_report()
+            } else {
+                if settings.is_none() && a.peers[index].remote.uses_picture() { settings = .Some(picture_settings()) }
+                report = a.peers[index].remote.poll_with_picture_settings(settings ?? wii.remote.PictureSettings {})
+            }
+            if report is .Some(bytes) { a.send_report(now, index, bytes) }
+        }
+    }
+}
+
+priv fn Adapter.send_report(mut a: Adapter, now: u64, index: u64, report: [u8]) {
+    a.note_remote_input(now, index, report)
+    let payload: Vec<u8> = [0xA1]
+    payload.append_copy(report.to_vec())
+    a.trace(now, "hid_in", payload[1].to_u16())
+    a.send_channel(index, 1, payload)
+}
+
+/// Handles a command about an emulated Remote. False when it is about none.
+fn Adapter.link_command(mut a: Adapter, now: u64, hz: u32, opcode: u16, p: [u8]) -> bool {
+    match opcode {
+        0x0405 | 0x0408 | 0x0409 | 0x040A | 0x040B | 0x040C | 0x040D | 0x040E | 0x0419 | 0x080B => {
+            for index in 0..PEERS {
+                let address: [u8] = address_of(index)
+                if a.peers[index].input.is_some() && p[..6] == address {
+                    a.address_command(now, hz, opcode, index, p)
+                    return true
+                }
+            }
+            if opcode == 0x080B { a.accept(now, opcode, 2) }
+            opcode == 0x080B
+        }
+        0x0406 | 0x040F | 0x0411 | 0x0413 | 0x041B | 0x041D | 0x041F | 0x0803 | 0x0804 | 0x0807
+        | 0x080D | 0x0C28 | 0x0C2D | 0x0C37 => {
+            for index in 0..PEERS {
+                if p[0] == handle_low(index) && p[1] == 1 && a.peers[index].connected_now() {
+                    a.handle_command(now, hz, opcode, index, p)
+                    return true
+                }
+            }
+            match opcode {
+                0x080D | 0x0C28 | 0x0C37 => a.complete(now, opcode, 2, p[..2])
+                0x0C2D => a.complete(now, opcode, 2, [p[0], p[1], 0])
+                _ => a.accept(now, opcode, 2)
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Adapter.address_command(mut a: Adapter, now: u64, hz: u32, opcode: u16, index: u64, p: [u8]) {
+    let later = after(now, hz, 1_000)
+    let address = address_of(index)
+    let phase = a.peers[index].phase
+    match opcode {
+        0x0405 => {
+            if phase == .Idle || phase == .Requested {
+                a.peers[index].page_at = .None
+                a.peers[index].phase = .Paging(after(now, hz, 20_000))
+                a.accept(now, opcode, 0)
+            } else {
+                a.accept(now, opcode, 0x0C)
+            }
+        }
+        0x0408 => {
+            if phase is .Paging(_) {
+                a.peers[index].phase = .Idle
+                a.peers[index].press_only = true
+                a.complete(now, opcode, 0, address)
+                a.event_connection(later, index, 2)
+            } else {
+                a.complete(now, opcode, 2, address)
+            }
+        }
+        0x0409 | 0x040A => {
+            if phase != .Requested {
+                a.accept(now, opcode, 2)
+                return
+            }
+            a.accept(now, opcode, 0)
+            if opcode == 0x040A {
+                let scans = a.scans()
+                a.peers[index].phase = .Idle
+                a.peers[index].retry_at = .Some(after(now, hz, 10_000_000))
+                a.peers[index].page(now, hz, scans)
+                a.event_connection(later, index, p[6])
+            } else if p[6] == 0 {
+                a.role_change(later, index, 0)
+                a.peers[index].phase = .Accepting(after(later, hz, 1_000))
+            } else {
+                a.peers[index].phase = .Accepting(later)
+            }
+        }
+        0x0419 => {
+            a.accept(now, opcode, 0)
+            a.schedule(later, remote_name_complete(0, p[..6], REMOTE_NAME))
+        }
+        0x080B => {
+            let connected = a.peers[index].connected_now()
+            a.accept(now, opcode, if connected { 0 } else { 2 })
+            if connected { a.role_change(later, index, p[6]) }
+        }
+        _ => {
+            a.complete(now, opcode, 0, address)
+            a.authentication_reply(later, hz, opcode, index)
+        }
+    }
+}
+
+/// The guest answers a request for the link key or the PIN.
+priv fn Adapter.authentication_reply(mut a: Adapter, later: u64, hz: u32, opcode: u16, index: u64) {
+    let address = address_of(index)
+    let step = a.peers[index].authentication
+    if opcode == 0x040B && step == .Key { a.authentication_complete(later, index, 0) }
+    if opcode == 0x040C && step == .Key {
+        a.peers[index].authentication = .Pin
+        a.event(later, 0x16, address)
+    }
+    if opcode == 0x040D && step == .Pin {
+        let parameters: Vec<u8> = address.to_vec()
+        for _ in 0..16 { parameters.push(index.to_u8() + 1) }
+        parameters.push(0)
+        a.event(later, 0x18, parameters)
+        a.authentication_complete(after(later, hz, 1_000), index, 0)
+    }
+    if opcode == 0x040E && step == .Pin { a.authentication_complete(later, index, 6) }
+}
+
+priv fn Adapter.handle_command(mut a: Adapter, now: u64, hz: u32, opcode: u16, index: u64, p: [u8]) {
+    let later = after(now, hz, 1_000)
+    let low = handle_low(index)
+    let parameters: Vec<u8> = [0, low, 1]
+    let event: u8 = match opcode {
+        0x0406 => {
+            a.accept(now, opcode, 0)
+            a.peers[index].phase = .Disconnecting(later)
+            a.peers[index].open_at = .None
+            a.peers[index].report_at = .None
+            return
+        }
+        0x0411 => {
+            a.accept(now, opcode, 0)
+            a.peers[index].authentication = .Key
+            a.event(later, 0x17, address_of(index))
+            return
+        }
+        0x0C2D => {
+            a.complete(now, opcode, 0, [low, 1, 0])
+            return
+        }
+        0x080D | 0x0C28 | 0x0C37 => {
+            a.complete(now, opcode, 0, [low, 1])
+            return
+        }
+        0x040F => {
+            parameters.append_copy(p[2..4].to_vec())
+            0x1D
+        }
+        0x0413 => {
+            parameters.push(p[2])
+            0x08
+        }
+        0x041B => {
+            parameters.append_copy([0xBC, 2, 4, 0x38, 8, 0, 0, 0])
+            0x0B
+        }
+        0x041D => {
+            parameters.append_copy([2, 0x0F, 0, 0x29, 2])
+            0x0C
+        }
+        0x041F => {
+            parameters.append_copy([0, 0])
+            0x1C
+        }
+        0x0807 => {
+            parameters.append_copy(p[2..20].to_vec())
+            0x0D
+        }
+        _ => {
+            let sniff = opcode == 0x0803
+            let interval: u16 = if sniff { word(p, 2) } else { 0 }
+            a.peers[index].sniff = if sniff { .Some(interval) } else { .None }
+            a.peers[index].report_at = .None
+            a.peers[index].update_reporting(later, hz)
+            parameters.append_copy([if sniff { 2 } else { 0 }, interval.to_u8(), (interval >> 8).to_u8()])
+            0x14
+        }
+    }
+    a.accept(now, opcode, 0)
+    a.event(later, event, parameters)
+}
+
+priv fn Adapter.authentication_complete(mut a: Adapter, at: u64, index: u64, status: u8) {
+    a.peers[index].authentication = .None
+    a.event(at, 6, [status, handle_low(index), 1])
+}
+
+priv fn Adapter.role_change(mut a: Adapter, at: u64, index: u64, role: u8) {
+    let parameters: Vec<u8> = [0]
+    parameters.append_copy(address_of(index).to_vec())
+    parameters.push(role)
+    a.event(at, 0x12, parameters)
+}
+
+priv fn Adapter.event_connection(mut a: Adapter, at: u64, index: u64, status: u8) {
+    let packet = connection_complete(status, address_of(index))
+    if status == 0 {
+        packet[3] = handle_low(index)
+        packet[4] = 1
+    }
+    a.schedule(at, packet)
+}
+
+fn Adapter.event(mut a: Adapter, at: u64, code: u8, parameters: [u8]) {
+    let packet: Vec<u8> = [code, parameters.len().to_u8()]
+    packet.append_copy(parameters.to_vec())
+    a.schedule(at, packet)
+}
+
+fn Adapter.disconnect_remote(mut a: Adapter, at: u64, index: u64, reason: u8) {
+    a.peers[index].reset_link()
+    a.peers[index].press_only = true
+    a.drop_bulk(index)
+    a.event(at, 5, [0, handle_low(index), 1, reason])
+}

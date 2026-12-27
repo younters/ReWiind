@@ -1,0 +1,309 @@
+/// Composites a ready picture into a host target without owning any guest rendering state.
+namespace gpu
+
+/// One filter's shader and its pipelines by target format.
+@derive(Copy)
+struct FilterPass { kind: shader.Utility, module: gfx.Shader, pipelines: [gfx.Pipeline; 4] }
+
+pub struct Presenter {
+    present_shader: gfx.Shader
+    weave_shader: gfx.Shader
+    // By target format; none until first used.
+    present: [gfx.Pipeline; 4]
+    weave: [gfx.Pipeline; 4]
+    /// The desktop interface drawn over the picture, made on first use.
+    overlay_shader: gfx.Shader
+    overlay: [gfx.Pipeline; 4]
+    filter: Option<render.display.Options>
+    filters: Vec<FilterPass>
+    // Passes' own targets, held once each, as large as the last picture that needed them.
+    assembled: Option<Image>
+    spatial_cells: Option<Image>
+    /// The enlarged picture FSR 1.0 sharpens, at the size of its place in the target.
+    enlarged: Option<Image>
+    /// Spatial is FSR 1.0 rather than the browser's shader (spec 04c section 5).
+    fsr1: bool
+    linear: gfx.Sampler
+    /// For 1:1 blits, where some GPUs (V3D) mix a little of a neighbour into a linear sample even
+    /// at a texel centre.
+    nearest: gfx.Sampler
+}
+
+pub fn Presenter.new(mut d: Device) -> Presenter needs { gfx.Gpu } {
+    let present_shader = utility_shader(.Present)
+    let weave_shader = utility_shader(.Weave)
+    let linear = gfx.Gpu.create_sampler(gfx.SamplerDesc { mag: .Linear, min: .Linear })
+    let nearest = gfx.Gpu.create_sampler(gfx.SamplerDesc {})
+    Presenter {
+        present_shader, weave_shader, present: [gfx.Pipeline {}; 4], weave: [gfx.Pipeline {}; 4], overlay_shader: gfx.Shader {}
+        overlay: [gfx.Pipeline {}; 4], filter: .None, filters: Vec.new(), assembled: .None, spatial_cells: .None, enlarged: .None
+        fsr1: d.kind.language == .Spirv, linear, nearest
+    }
+}
+
+priv fn drop_image(mut d: Device, mut image: Option<Image>) {
+    if image is .Some(old) { d.drop(old.id) }
+    image = .None
+}
+
+pub fn Presenter.close(mut p: Presenter, mut d: Device) needs { gfx.Gpu } {
+    for pipeline in p.present { gfx.Gpu.release_pipeline(pipeline) }
+    for pipeline in p.weave { gfx.Gpu.release_pipeline(pipeline) }
+    for pipeline in p.overlay { gfx.Gpu.release_pipeline(pipeline) }
+    for pass in p.filters {
+        for pipeline in pass.pipelines { gfx.Gpu.release_pipeline(pipeline) }
+        gfx.Gpu.destroy_shader(pass.module)
+    }
+    p.filters.clear()
+    drop_image(mut d, mut p.assembled)
+    drop_image(mut d, mut p.spatial_cells)
+    drop_image(mut d, mut p.enlarged)
+    gfx.Gpu.release_sampler(p.linear)
+    gfx.Gpu.release_sampler(p.nearest)
+    gfx.Gpu.destroy_shader(p.overlay_shader)
+    gfx.Gpu.destroy_shader(p.present_shader)
+    gfx.Gpu.destroy_shader(p.weave_shader)
+}
+
+/// Enables final-picture filtering for the host display. Recorded replays and picture reads keep
+/// using their original paths.
+pub fn Presenter.set_filter(mut p: Presenter, mut d: Device, options: render.display.Options) {
+    p.filter = .Some(options)
+    if options.filter != .Spatial || options.sharpness <= 0.0 { drop_image(mut d, mut p.enlarged) }
+}
+
+/// Runs the browser's Spatial shader on any back end, so native tests can check and time it.
+pub fn Presenter.use_browser_spatial(mut p: Presenter, d: Device, on: bool) {
+    p.fsr1 = !on && d.kind.language == .Spirv
+}
+
+/// Whether `viewport` shows a `size` picture 1:1 at a whole-pixel offset, so every target pixel
+/// centre lands on a texel centre and nearest sampling reads exactly what linear would ideally.
+priv fn one_to_one(size: [u32; 2], v: [f32; 4]) -> bool {
+    v[0] == v[0].trunc() && v[1] == v[1].trunc() && v[2] == size[0].to_f32() && v[3] == size[1].to_f32()
+}
+
+/// The sRGB conversion stays off: targets hold encoded colours.
+priv fn plain_constants() -> Vec<gfx.Constant> {
+    let constants = Vec.with_capacity<gfx.Constant>(1)
+    constants.push(gfx.Constant { name: "srgb", value: 0.0 })
+    constants
+}
+
+fn Presenter.present_pipeline(mut p: Presenter, mut d: Device, format: gfx.Format) -> gfx.Pipeline needs { gfx.Gpu } {
+    let at = format.index()
+    if p.present[at].is_none() {
+        let desc = utility_desc(.Blit, p.present_shader, image_and_sampler())
+        desc.format = format
+        desc.constants = plain_constants()
+        p.present[at] = gfx.Gpu.create_pipeline(desc)
+    }
+    p.present[at]
+}
+
+fn Presenter.weave_pipeline(mut p: Presenter, mut d: Device, format: gfx.Format) -> gfx.Pipeline needs { gfx.Gpu } {
+    let at = format.index()
+    if p.weave[at].is_none() {
+        let bindings = image_and_sampler()
+        bindings.push(gfx.Binding.image(2))
+        let desc = utility_desc(.Blit, p.weave_shader, move bindings)
+        desc.format = format
+        desc.constants = plain_constants()
+        p.weave[at] = gfx.Gpu.create_pipeline(desc)
+    }
+    p.weave[at]
+}
+
+/// The premultiplied interface over the whole target.
+priv fn Presenter.overlay_pipeline(mut p: Presenter, mut d: Device, format: gfx.Format) -> gfx.Pipeline needs { gfx.Gpu } {
+    let at = format.index()
+    if p.overlay_shader.is_none() { p.overlay_shader = utility_shader(.Overlay) }
+    if p.overlay[at].is_none() {
+        let desc = utility_desc(.Blit, p.overlay_shader, image_and_sampler())
+        let over = gfx.BlendComponent { src_factor: .One, dst_factor: .OneMinusSrcAlpha, operation: .Add }
+        desc.format = format
+        desc.blend = .Some(gfx.BlendState { color: over, alpha: over })
+        p.overlay[at] = gfx.Gpu.create_pipeline(desc)
+    }
+    p.overlay[at]
+}
+
+priv fn Presenter.filter_pipeline(mut p: Presenter, mut d: Device, kind: shader.Utility, format: gfx.Format) -> gfx.Pipeline needs { gfx.Gpu } {
+    let pass: u64 = 0
+    while pass < p.filters.len() && p.filters[pass].kind != kind { pass += 1 }
+    if pass == p.filters.len() {
+        let module = utility_shader(kind)
+        p.filters.push(FilterPass { kind, module, pipelines: [gfx.Pipeline {}; 4] })
+    }
+    let at = format.index()
+    if p.filters[pass].pipelines[at].is_none() {
+        let bindings = Vec.with_capacity<gfx.Binding>(3)
+        bindings.push(gfx.Binding.image(0))
+        if kind != .DisplayFlat {
+            bindings.push(gfx.Binding { binding: 1, ty: .Sampler })
+            bindings.push(gfx.Binding { binding: 2, ty: .Uniform { dynamic: false } })
+        }
+        let desc = utility_desc(.Blit, p.filters[pass].module, move bindings)
+        desc.format = format
+        p.filters[pass].pipelines[at] = gfx.Gpu.create_pipeline(desc)
+    }
+    p.filters[pass].pipelines[at]
+}
+
+/// Where a picture goes.
+@derive(Copy)
+pub struct Destination {
+    pub target: gfx.Texture
+    pub format: gfx.Format
+    /// x, y, width and height in target pixels. The rest of the target becomes black.
+    pub viewport: [f32; 4]
+}
+
+/// Draws the host picture, including any black bars, with `interface` (premultiplied RGBA of the
+/// target's size) over the whole target, and submits it. Returns the submission's serial. The
+/// overlay is for native presenters only.
+pub fn Presenter.present_display(mut p: Presenter, mut d: Device, picture: DisplayPicture, to: Destination, interface: Option<gfx.Texture>) -> u64 needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    p.display(mut d, mut list, picture, to)
+    if interface is .Some(over) {
+        list.overlay = .Some(gfx.Overlay { texture: over, pipeline: p.overlay_pipeline(mut d, to.format) })
+    }
+    submit_once(mut d, mut list)
+}
+
+/// Draws `interface` (premultiplied and opaque, the target's `size`) 1:1 over the whole target and
+/// submits it: a window that shows only the GUI.
+pub fn Presenter.present_interface(mut p: Presenter, mut d: Device, interface: gfx.Texture, target: gfx.Texture, format: gfx.Format, size: [u32; 2]) needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    list.present(gfx.Present {
+        target, pipeline: p.overlay_pipeline(mut d, format), sampler: p.nearest
+        viewport: [0.0, 0.0, size[0].to_f32(), size[1].to_f32()], top: interface
+    })
+    let _ = submit_once(mut d, mut list)
+}
+
+/// Draws any picture as the game's are drawn, and submits it.
+pub fn Presenter.present_image(mut p: Presenter, mut d: Device, image: Image, to: Destination) needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    p.encode(mut d, mut list, image, to)
+    let _ = submit_once(mut d, mut list)
+}
+
+/// Draws a guest picture's own image and submits it.
+pub fn Presenter.present_picture(mut p: Presenter, mut d: Device, picture: Picture, to: Destination) needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    p.encode(mut d, mut list, picture.image, to)
+    let _ = submit_once(mut d, mut list)
+}
+
+priv fn submit_once(mut d: Device, mut list: gfx.List) -> u64 needs { gfx.Gpu } {
+    let serial = gfx.Gpu.submit(list)
+    list.reset()
+    serial
+}
+
+fn Presenter.display(mut p: Presenter, mut d: Device, mut list: gfx.List, picture: DisplayPicture, to: Destination) needs { gfx.Gpu } {
+    if p.filter is .Some(options) && !one_to_one(picture.size(), to.viewport) {
+        p.filtered_display(mut d, mut list, picture, to, options)
+    } else if picture.bottom is .Some(bottom) {
+        p.weave_fields(mut d, mut list, picture.top, bottom, to)
+    } else {
+        p.encode(mut d, mut list, picture.top, to)
+    }
+}
+
+/// A target of `size` for one of the presenter's passes, the last one when it still fits.
+priv fn pass_target(mut d: Device, mut kept: Option<Image>, size: [u32; 2]) -> gfx.Texture needs { gfx.Gpu } {
+    if kept is .Some(image) && image.desc.width == size[0] && image.desc.height == size[1] { return image.id }
+    let made = d.create(gfx.TextureDesc { width: size[0], height: size[1], roles: gfx.TARGET | gfx.SAMPLED })
+    drop_image(mut d, mut kept)
+    kept = .Some(made)
+    made.id
+}
+
+priv fn Presenter.filtered_display(mut p: Presenter, mut d: Device, mut list: gfx.List, picture: DisplayPicture, to: Destination, options: render.display.Options) needs { gfx.Gpu } {
+    let size = picture.size()
+    let language = d.kind.language
+    let source = picture.top
+    if picture.bottom is .Some(bottom) {
+        let pipeline = p.weave_pipeline(mut d, .Rgba8)
+        let id = pass_target(mut d, mut p.assembled, size)
+        list.blit(id, 0, pipeline, .None
+            [gfx.Entry.texture(0, picture.top.id, 0, 0), gfx.Entry.sampler(1, p.nearest), gfx.Entry.texture(2, bottom.id, 0, 0)], [])
+        source = Image { id, desc: gfx.TextureDesc { width: size[0], height: size[1], roles: gfx.TARGET | gfx.SAMPLED } }
+    }
+
+    // On Metal, Spatial is Apple's MetalFX spatial upscaler, run by the presenter: the list draws
+    // Sharp bilinear and asks for MetalFX in the parameters' fourth word.
+    let metalfx = options.filter == .Spatial && language == .Msl
+    let filter: render.display.Filter = if metalfx { .SharpBilinear } else { options.filter }
+    let (w, h) = (to.viewport[2], to.viewport[3])
+    let (width, height) = (size[0].to_f32(), size[1].to_f32())
+    let enlarges = w >= width && h >= height
+    if p.fsr1 && filter == .Spatial && enlarges {
+        p.present_fsr1(mut d, mut list, source.id, to, options.sharpness)
+        return
+    }
+    let prepare = filter == .Spatial && language == .Wgsl && w >= 2.0 * width && h >= 2.0 * height
+    let whole = w.to_u32() % size[0] == 0 && h.to_u32() % size[1] == 0
+    let kind: shader.Utility = match filter {
+        .Nearest => .DisplayNearest
+        .SharpBilinear => if whole { .DisplayNearest } else { .DisplaySharp }
+        .Spatial if prepare => .DisplaySpatialPrepared
+        .Spatial if enlarges => .DisplaySpatial
+        .Spatial | .Bilinear => {
+            p.encode(mut d, mut list, source, to)
+            return
+        }
+    }
+    let top = source.id
+    if prepare {
+        let prepass = p.filter_pipeline(mut d, .DisplayFlat, .Rgba8)
+        let cells = pass_target(mut d, mut p.spatial_cells, size)
+        list.blit(cells, 0, prepass, .None, [gfx.Entry.texture(0, source.id, 0, 0)], [])
+        top = cells
+    }
+    list.present(gfx.Present {
+        target: to.target, pipeline: p.filter_pipeline(mut d, kind, to.format)
+        sampler: if kind == .DisplayNearest { p.nearest } else { p.linear }
+        viewport: to.viewport, top
+        params: .Some([w.to_bits(), h.to_bits(), options.sharpness.to_bits(), (if metalfx { 1.0f32 } else { 0.0f32 }).to_bits()])
+    })
+}
+
+/// AMD FSR 1.0: EASU enlarges `source` to the viewport, then RCAS sharpens that. With no
+/// sharpening EASU draws straight into the target.
+priv fn Presenter.present_fsr1(mut p: Presenter, mut d: Device, mut list: gfx.List, source: gfx.Texture, to: Destination, sharpness: f32) needs { gfx.Gpu } {
+    let (w, h) = (to.viewport[2], to.viewport[3])
+    let params: [u32; 4] = [w.to_bits(), h.to_bits(), sharpness.to_bits(), 0]
+    let top = source
+    let last: shader.Utility = .DisplayEasu
+    if sharpness > 0.0 {
+        let enlarged = pass_target(mut d, mut p.enlarged, [w.ceil().to_u32(), h.ceil().to_u32()])
+        let easu = p.filter_pipeline(mut d, .DisplayEasu, .Rgba8)
+        list.blit(enlarged, 0, easu, .None, [gfx.Entry.texture(0, source, 0, 0), gfx.Entry.sampler(1, p.linear), gfx.Entry.params(2)], params)
+        top = enlarged
+        last = .DisplayRcas
+    }
+    list.present(gfx.Present {
+        target: to.target, pipeline: p.filter_pipeline(mut d, last, to.format), sampler: p.linear, viewport: to.viewport, top
+        params: .Some(params)
+    })
+}
+
+priv fn Presenter.weave_fields(mut p: Presenter, mut d: Device, mut list: gfx.List, top: Image, bottom: Image, to: Destination) needs { gfx.Gpu } {
+    let pipeline = p.weave_pipeline(mut d, to.format)
+    // The woven picture is twice a field's height.
+    let exact = one_to_one([top.desc.width, 2 * top.desc.height], to.viewport)
+    list.present(gfx.Present {
+        target: to.target, pipeline, sampler: if exact { p.nearest } else { p.linear }, viewport: to.viewport, top: top.id, bottom: bottom.id
+    })
+}
+
+fn Presenter.encode(mut p: Presenter, mut d: Device, mut list: gfx.List, source: Image, to: Destination) needs { gfx.Gpu } {
+    let pipeline = p.present_pipeline(mut d, to.format)
+    let exact = one_to_one(source.size(), to.viewport)
+    list.present(gfx.Present {
+        target: to.target, pipeline, sampler: if exact { p.nearest } else { p.linear }, viewport: to.viewport, top: source.id
+    })
+}

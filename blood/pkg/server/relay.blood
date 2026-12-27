@@ -1,0 +1,134 @@
+/// Controllers of the network (DSU) for the pages of the site, which cannot speak UDP (spec 06c section 3).
+namespace server
+
+pub const DSU_PREFIX: str = "/__alchemii/dsu/"
+/// A kind and a report.
+priv const FRAME: u64 = 1 + dsu.PAD_BODY_BYTES
+priv const HEARTBEAT_NS: u64 = 1_000_000_000
+
+/// Which server the pages chose. Every choice has another number, by which streams notice it.
+pub struct Selection {
+    id: u64 = 0
+    address: Option<str> = .None
+    enabled: [bool; 4] = [false; 4]
+}
+
+@derive(Copy)
+pub struct Relay {
+    pub choice: view std.sync.Shared<std.sync.Mutex<Selection>>
+    pub client: view dsu.Client
+}
+
+priv const WRONG_BODY: str = "expected a DSU address and optional array of slot IDs"
+
+/// Does what the page asks in `body`, and gives the state then.
+fn Relay.connect(r: Relay, body: [u8]) -> str needs { std.sys.Clock } fails { Refused } {
+    let .Some(asked) = gui.json.Value.parse(body) else { fail Refused { reason: WRONG_BODY } }
+    let .Some(address) = asked.text_at("address") else { fail Refused { reason: WRONG_BODY } }
+    let enabled: [bool; 4] = [true; 4]
+    if asked.get("slots") is .Some(named) && !(named is .Null) {
+        let .Some(slots) = named.as_list() else { fail Refused { reason: WRONG_BODY } }
+        enabled = [false; 4]
+        for item in slots {
+            let .Some(slot) = item.as_u64() else { fail Refused { reason: WRONG_BODY } }
+            if slot >= 4 { fail Refused { reason: "DSU slot IDs must be 0–3" } }
+            if enabled[slot] { fail Refused { reason: "DSU slot IDs must be unique" } }
+            enabled[slot] = true
+        }
+    }
+    let text = address.trim()
+    let chosen: Option<str> = .None
+    let specs: Vec<dsu.EndpointSpec> = []
+    if text.is_empty() {
+        enabled = [false; 4]
+    } else {
+        let (host, port) = try { dsu.parse_host_port(text)? } catch { dsu.BadAddress { reason } => fail Refused { reason } }
+        let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+        if ip is .Some(own) {
+            if !dsu.is_local_or_loopback(own) { fail Refused { reason: "the DSU server must be on this computer or the local network" } }
+        }
+        chosen = .Some(text)
+        specs.push(dsu.EndpointSpec { host, port, enabled_slots: enabled })
+    }
+    r.choice.with_mutex { mut own =>
+        if chosen.is_none() || own.address != chosen || own.enabled != enabled {
+            own.id = own.id.wrapping_add(1)
+            own.address = chosen.clone()
+            own.enabled = enabled
+            r.client.set_endpoints(specs.clone())
+        }
+    }
+    r.status()
+}
+
+priv fn text_or_null(text: Option<str>) -> gui.json.Value { if text is .Some(own) { gui.json.Value.text(own) } else { .Null } }
+
+fn Relay.status(r: Relay) -> str needs { std.sys.Clock } {
+    let endpoints = r.client.status()
+    let (id, address, enabled) = r.choice.with_mutex { mut own => (own.id, own.address.clone(), own.enabled) }
+    let known = !endpoints.is_empty()
+    let slots: Vec<gui.json.Value> = []
+    for slot in 0..4u64 {
+        let status = if known { endpoints[0].slots[slot] } else { dsu.SlotStatus {} }
+        let o = gui.json.Object.new()
+        o.insert("battery", if known { text_or_null(status.battery.label()) } else { .Null })
+        o.insert("battery_raw", gui.json.Value.whole(if known { status.battery.raw().to_u64() } else { 0 }))
+        o.insert("enabled", .Bool(enabled[slot]))
+        o.insert("slot", gui.json.Value.whole(slot))
+        o.insert("state", gui.json.Value.text(match status.state {
+            .Disabled => "disabled"
+            .Waiting => "waiting"
+            .Receiving => "receiving"
+            .Disconnected => "disconnected"
+        }))
+        slots.push(.Object(o))
+    }
+    let o = gui.json.Object.new()
+    o.insert("address", text_or_null(address))
+    o.insert("error", if known { text_or_null(endpoints[0].error) } else { .Null })
+    o.insert("receiving", .Bool(known && endpoints[0].receiving))
+    o.insert("resolved", if known { text_or_null(endpoints[0].resolved) } else { .Null })
+    o.insert("selection_id", gui.json.Value.whole(id))
+    o.insert("slots", .List(slots))
+    gui.json.Value.Object(o).encode()
+}
+
+/// Sends every new report until the page goes or chooses another server. Reports that come while the page
+/// does not read give way to later ones of the same slot.
+fn Relay.stream(r: Relay, socket: std.os.Fd) needs { System, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = System.timeout(number_of(socket), 1, 2000)
+    let id = r.choice.with_mutex { mut own => own.id }
+    let head = "HTTP/1.1 200 OK\r\n${ANSWER_HEADERS}Cache-Control: no-store\r\nContent-Type: application/octet-stream\r\nAlchemii-DSU-Selection: $id\r\n\r\n"
+    std.sys.Net.send(socket, std.bytes.of_str(head))?
+    let sent: [Option<u64>; 4] = [.None; 4]
+    let heartbeat = std.sys.Clock.now() + HEARTBEAT_NS
+    while r.choice.with_mutex({ mut own => own.id }) == id {
+        let wake = heartbeat
+        let frames: Vec<u8> = []
+        let seen = r.client.change_seq()
+        if r.client.endpoint_snapshot(0) is .Some((count, slots)) {
+            seen = count
+            for slot in 0..4u64 {
+                let latest: Option<u64> = .None
+                if slots[slot] is .Some(report) {
+                    latest = .Some(report.generation)
+                    wake = std.num.min(wake, report.received_ns + dsu.SLOT_EXPIRY_NS)
+                    if latest != sent[slot] {
+                        frames.push(1)
+                        frames.push_bytes(report.report.raw_body)
+                    }
+                } else if sent[slot].is_some() {
+                    frames.push_bytes([2, slot.to_u8()])
+                    for _ in 2..FRAME { frames.push(0) }
+                }
+                sent[slot] = latest
+            }
+        }
+        if frames.is_empty() && std.sys.Clock.now() >= heartbeat { for _ in 0..FRAME { frames.push(0) } }
+        if !frames.is_empty() {
+            std.sys.Net.send(socket, frames)?
+            heartbeat = std.sys.Clock.now() + HEARTBEAT_NS
+        }
+        let _ = r.client.wait_for_change(seen, wake.saturating_sub(std.sys.Clock.now()))
+    }
+}

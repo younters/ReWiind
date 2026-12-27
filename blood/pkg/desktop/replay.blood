@@ -1,0 +1,178 @@
+/// Draws a recorded render stream again, and says how long each field took (`replay-render`).
+namespace desktop
+
+pub struct Replay {
+    pub path: str
+    pub scale: u32 = 1
+    /// Fields before this cycle warm the renderer up and are not counted.
+    pub from_cycle: u64 = 0
+    pub anisotropy: u32 = 1
+    pub msaa: u32 = 1
+}
+
+/// `api` names the back end behind `gfx.Gpu`.
+pub fn Replay.run(r: Replay, api: str) needs { gfx.Gpu, gpu.Workshop, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    let file = try { std.sys.Fs.open(r.path, .Read)? } catch { std.sys.IoError { kind, .. } => fail gpu.Refused { reason: os_text(kind) } }
+    defer std.sys.Fs.close_quiet(move file)
+    let start = std.bytes.Bytes.with_capacity(PART)
+    let _ = read_part(file, mut start, PART)?
+    let reader = try { render.Reader.new(start.view_of().to_vec())? } catch { broken => fail gpu.Refused { reason: stream_text(broken) } }
+    print_line("GPU $api, scale ${r.scale}")?
+    let d = gpu.Device.new()
+    let renderer = gpu.Renderer.create(mut d, gpu.Options { scale: r.scale, efb_readbacks: false })?
+    if !on_metal() { renderer.set_share_gradient_vertices(mut d) }
+    let failed: Option<str> = .None
+    try { r.draw(mut d, mut renderer, mut reader, file)? } catch { gpu.Refused { reason } => failed = .Some(reason.clone()) }
+    renderer.close(mut d)
+    d.destroy_retired()
+    if failed is .Some(reason) { fail gpu.Refused { reason: reason.clone() } }
+}
+
+priv fn stream_text(broken: render.Error) -> str {
+    match broken {
+        .Ended => "failed to fill whole buffer"
+        .Json => "a line of the stream is not a record"
+        .Invalid(reason) => reason.clone()
+    }
+}
+
+/// How much of a stream is read at a time. Most records are far smaller.
+priv const PART: u64 = 4194304
+
+/// Reads the next part of the file. Returns whether anything was left.
+priv fn read_part(file: std.os.Fd, mut part: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Fs } fails { gpu.Refused } {
+    part.clear()
+    try { while part.len() < most { if std.sys.Fs.read_some_max(file, mut part, most - part.len())? == 0 { break } } } catch {
+        std.sys.IoError { kind, .. } => fail gpu.Refused { reason: os_text(kind) }
+    }
+    part.len() != 0
+}
+
+/// The next command. Reads on in the file where the reader lacks the rest of a record.
+priv fn next_command(mut reader: render.Reader, file: std.os.Fd, mut part: std.bytes.Bytes, most: u64) -> Option<render.Command> needs { std.sys.Fs } fails { gpu.Refused } {
+    loop {
+        while !reader.has_line() {
+            if !read_part(file, mut part, most)? { break }
+            reader.append(part.view_of())
+        }
+        let cut: Option<render.Error> = try {
+            if reader.read()? is .Some(command) { return .Some(move command) }
+            .None
+        } catch {
+            render.Error.Ended => .Some(render.Error.Ended)
+            // Records before the command went by, and the line of the next one is not whole yet.
+            broken => if !reader.has_line() { .Some(broken) } else { fail gpu.Refused { reason: stream_text(broken) } }
+        }
+        let .Some(end) = cut else { return .None }
+        if !read_part(file, mut part, most)? { fail gpu.Refused { reason: stream_text(end) } }
+        reader.append(part.view_of())
+    }
+}
+
+/// Waits until everything submitted has been drawn.
+priv fn settle() needs { gfx.Gpu } {
+    let _ = gfx.Gpu.submit(gfx.List.new())
+    gfx.Gpu.poll(true)
+}
+
+priv fn Replay.draw(r: Replay, mut d: gpu.Device, mut renderer: gpu.Renderer, mut reader: render.Reader, file: std.os.Fd)
+    needs { gfx.Gpu, gpu.Workshop, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gpu.Refused } {
+    let enhanced = r.anisotropy != 1 || r.msaa != 1
+    if enhanced { renderer.configure_presentation(mut d, gpu.PresentationOptions { anisotropy: r.anisotropy, msaa: r.msaa })? }
+    let start = std.sys.Clock.now()
+    let times: Vec<u64> = Vec.new()
+    let part = std.bytes.Bytes.with_capacity(PART)
+    let warm = gpu.Statistics {}
+    let (warm_window, image_bytes, enhanced_fields): (u64, u64, u64) = (0, 0, 0)
+    loop {
+        let next = next_command(mut reader, file, mut part, PART)?
+        let .Some(command) = move next else { break }
+        let picture = renderer.push(mut d, move command, reader.images(), no_field())
+        for message in std.mem.take(mut d.messages) { std.sys.Stdio.eprintln(message) }
+        if move picture is .Some(shown) {
+            settle()
+            if shown.frame.time >= r.from_cycle {
+                times.push(std.sys.Clock.now() - start)
+                image_bytes = std.num.max(image_bytes, renderer.presentation_statistics(mut d).image_bytes)
+                if shown.has_enhanced_image() { enhanced_fields += 1 }
+            } else {
+                warm = renderer.statistics(d)
+                warm_window = if renderer.presentation_statistics(mut d).image is .Some(own) { own.draws } else { 0 }
+            }
+            shown.close(mut d)
+            start = std.sys.Clock.now()
+        }
+    }
+    renderer.flush(mut d)
+    settle()
+    let stats = renderer.statistics(d)
+    for at in 0..times.len() { print_line("frame ${at + 1} ${milliseconds(times[at].to_f64())} ms")? }
+    let total: u64 = 0
+    for time in times { total += time }
+    let mean = total.to_f64() / std.num.max(times.len(), 1).to_f64()
+    times.sort()
+    let place = times.len().saturating_sub(times.len() / 20 + 1)
+    let p95: u64 = if place < times.len() { times[place] } else { 0 }
+    let (draws, shaders, pipelines) = (stats.draws - warm.draws, stats.shaders - warm.shaders, stats.pipelines - warm.pipelines)
+    print_line("${times.len()} frames, $draws draws, $shaders shaders, $pipelines pipelines, ${milliseconds(mean)} ms mean, ${milliseconds(p95.to_f64())} ms p95")?
+    print_line("peak retained GPU image payload at measured fields: ${std.text.fmt_f64_fixed_ties_even(image_bytes.to_f64() / 1048576.0, 2)} MiB")?
+    if !enhanced { return }
+    let display = renderer.presentation_statistics(mut d)
+    let window = if display.image is .Some(own) { own } else { gpu.Statistics {} }
+    print_line("window image: $enhanced_fields/${times.len()} fields, ${display.samples} samples allocated, ${window.draws - warm_window} draws, ${window.shaders} shaders, ${window.pipelines} pipelines")?
+}
+
+priv fn milliseconds(nanoseconds: f64) -> str { std.text.fmt_f64_fixed_ties_even(nanoseconds / 1e6, 3) }
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { gpu.Refused } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch {
+        std.sys.IoError { kind, .. } => fail gpu.Refused { reason: "standard output: ${os_text(kind)}" }
+    }
+}
+
+test "a command is read on where the line of a record before it ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let found: u64 = std.r#test.with_temp_dir("alchemii-replay") { root =>
+            // A state comes before its draw, in a line of its own.
+            let writer = render.Writer.new()
+            let none: Vec<gx.Vertex> = []
+            for number in 0..8u32 {
+                let state = gx.State.new()
+                let changes: [(u16, u32)] = [(300, number)]
+                let _ = state.apply_register_delta(changes)
+                writer.push(.Draw(Box.new(render.Draw { state, primitive: .Triangles, vertices: .Decoded(none.clone()), inputs: render.Inputs {} })), render.Images.new())?
+            }
+            std.sys.Fs.write("$root/stream", writer.out)?
+            let file = std.sys.Fs.open("$root/stream", .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            let part = std.bytes.Bytes.new()
+            let _ = read_part(file, mut part, 21)?
+            let reader = render.Reader.new(part.view_of().to_vec())?
+            let count: u64 = 0
+            while next_command(mut reader, file, mut part, 50)? is .Some(command) { if command is .Draw(_) { count += 1 } }
+            count
+        }?
+        assert found == 8
+    }
+}
+
+test "a stream is read on where a part of the file ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let found: Vec<u32> = std.r#test.with_temp_dir("alchemii-replay") { root =>
+            let writer = render.Writer.new()
+            for address in 0..40u32 { writer.push(.ReleaseCopy(render.Range { address, bytes: 1u64 << (address % 30), generation: 1 }), render.Images.new())? }
+            std.sys.Fs.write("$root/stream", writer.out)?
+            let file = std.sys.Fs.open("$root/stream", .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            let part = std.bytes.Bytes.new()
+            let _ = read_part(file, mut part, 21)?
+            let reader = render.Reader.new(part.view_of().to_vec())?
+            let addresses: Vec<u32> = []
+            while next_command(mut reader, file, mut part, 7)? is .Some(command) {
+                if command is .ReleaseCopy(own) { addresses.push(own.address) }
+            }
+            addresses
+        }?
+        assert found == [own for own in 0..40u32]
+    }
+}

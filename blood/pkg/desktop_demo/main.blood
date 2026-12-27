@@ -1,0 +1,408 @@
+/// The demo program, and the example for programs that show a game: which layers and tasks there are,
+/// and in which order they start and end.
+///
+///     desktop_demo <folder> window|check|slot|surface|wait
+///
+/// `window` plays for 1.5 seconds. `check` plays six fields without a window or sound, and looks at
+/// the last picture. `slot` has a player save a state, and looks at its picture, which the graphics task
+/// shows off screen first. `surface` is like `slot`, but shows its pictures in a view that no window has, so nothing
+/// appears on the screen; only macOS has such a view. `wait` is like `check`, but it goes on where the last such run was, and ends on SIGTERM. Both write what controller 1 held to `input.txt` in the folder.
+namespace desktop_demo.main
+
+@repr(C)
+@derive(Copy)
+struct VirtualPad {
+    version: u32
+    kind: u16 = 1
+    padding: u16 = 0
+    vendor: u16 = 0
+    product: u16 = 0
+    axes: u16 = 6
+    buttons: u16 = 15
+    balls: u16 = 0
+    hats: u16 = 0
+    touchpads: u16 = 0
+    sensors: u16 = 0
+    more: [u16; 2] = [0; 2]
+    button_mask: u32 = 0
+    axis_mask: u32 = 0
+    /// Name, touchpads, sensors, user data and eight callbacks: all null.
+    pointers: [u64; 12] = [0; 12]
+}
+
+shareable extern service Virtual {
+    fn attach(pad: VirtualPad) -> u32 = "SDL_AttachVirtualJoystick"
+    fn press(stick: u64, button: i32, down: bool) -> bool = "SDL_SetJoystickVirtualButton"
+}
+
+/// A view of AppKit that belongs to no window.
+shareable extern service Views {
+    @objc_class("NSView") fn view_class() -> desktop.Cocoa
+    @objc("alloc") fn alloc(class: desktop.Cocoa) -> desktop.Cocoa
+    /// `initWithFrame:`
+    fn init_view(o: desktop.Cocoa, selector: desktop.Cocoa, x: f64, y: f64, width: f64, height: f64) -> u64 = "objc_msgSend"
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Starts SDL with one controller, which only exists here, and holds its A button.
+priv fn plug_pad() needs { desktop.Sdl, desktop.SdlVideo, desktop.Gamepads, Virtual, std.sys.Stdio } {
+    // With these SDL looks at the real devices.
+    for name in [c"SDL_JOYSTICK_HIDAPI", c"SDL_JOYSTICK_MFI", c"SDL_JOYSTICK_IOKIT"] { let _ = desktop.Sdl.set_hint(name, c"0") }
+    try { desktop.start_sdl()? } catch { desktop.PadError { reason } => {
+        say("pads: $reason")
+        return
+    } }
+    let id = Virtual.attach(VirtualPad { version: std.mem.size_of<VirtualPad>().to_u32() })
+    try {
+        let stick = desktop.Gamepads.open_joystick(id)?
+        let _ = Virtual.press(stick, 0, true)
+    } catch { desktop.PadError { reason } => say("pads: $reason") }
+}
+
+/// Asks for each field as it ends and keeps the last one.
+layer KeepPicture(link: desktop.GraphicsLink, last: view std.sync.Shared<std.sync.Mutex<Vec<render.Frame>>>): desktop.Picture needs { std.sys.Clock } {
+    fn resize_picture(area: [u32; 2]) {}
+    fn follow_fields() fails { desktop.SessionFailed } {
+        let done = try { link.finished_frames(0)? } catch { desktop.GraphicsStopped { reason } => fail desktop.SessionFailed { reason } }
+        if !done.is_empty() { last.with_mutex { mut l => l = move done } }
+    }
+    fn settle_picture() fails { desktop.SessionFailed } {}
+    fn restart_picture() fails { desktop.SessionFailed } {}
+    fn keep_picture(move picture: desktop.SlotPicture) {}
+    fn change_display(options: desktop.WindowOptions) fails { desktop.SessionFailed } {}
+}
+
+/// Without a window the sound is off, so nothing opens a device.
+layer NoSound: desktop.SoundOutput {
+    fn open_sound(o: desktop.SoundOptions, queue: std.sync.Shared<std.sync.Mutex<desktop.SoundQueue>>) -> desktop.SoundDevice fails { desktop.SoundError } { fail desktop.SoundError { reason: "no sound without a window" } }
+    fn close_sound(device: desktop.SoundDevice) {}
+}
+
+/// Whether a pixel is what the title wrote at `place`, within 1.
+priv fn is_pixel_right(rgb: [u8], place: u64) -> bool {
+    // Video levels, 16 to 235, become 0 to 255, as in render.display.
+    let level = (desktop_demo.luma_at(place).to_i32() - 16) * 255 / 219
+    let expected = std.num.clamp(level, 0, 255)
+    rgb.all { value => (value.to_i32() - expected).abs() <= 1 }
+}
+
+priv fn is_right(frame: render.Frame) -> bool {
+    if frame.width != 640 || frame.height != 240 || frame.rgb.len() != 640 * 240 * 3 { return false }
+    for pixel in 0u64..640 * 240 { if !is_pixel_right(frame.rgb[pixel * 3..pixel * 3 + 3], pixel) { return false } }
+    true
+}
+
+/// The PNG files under the folder of states.
+priv fn slot_pictures(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let states = std.path.join(folder, "states")
+    for game in std.sys.Fs.list(states)? {
+        let inner = std.path.join(states, game.name)
+        for file in std.sys.Fs.list(inner)? { if file.name.starts_with("slot-1-") && file.name.ends_with(".png") { out.push(std.path.join(inner, file.name)) } }
+    }
+    out
+}
+
+priv struct NoPicture { reason: str }
+
+priv fn unpack(packed: [u8], size: u64) -> Vec<u8> fails { NoPicture } {
+    try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size, size_hint: size })? } catch {
+        _ => fail NoPicture { reason: "the slot's picture is no PNG file" }
+    }
+}
+
+/// Whether the slot has one picture, with the title's lines at half their width: each of its pixels
+/// stands for two that are alike.
+priv fn is_slot_right(folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let found = slot_pictures(folder)?
+        if found.len() != 1 {
+            say("${found.len()} pictures")
+            return false
+        }
+        let file = std.sys.Fs.read(found[0])?
+        let size = [std.bytes.load_u32_be(file, 16), std.bytes.load_u32_be(file, 20)]
+        if size != [320u32, 240] {
+            say("the slot's picture is ${size[0]} x ${size[1]}")
+            return false
+        }
+        // One chunk of data follows the header, and ends before the empty last chunk.
+        let raw = unpack(file[41..file.len() - 16], 961 * 240)?
+        for y in 0u64..240 {
+            for x in 0u64..320 {
+                let at = y * 961 + 1 + x * 3
+                if !is_pixel_right(raw[at..at + 3], y * 640 + x * 2) {
+                    say("pixel $x, $y is ${raw[at]}")
+                    return false
+                }
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => { say("the slot's picture cannot be read"); false }
+        NoPicture { reason } => { say(reason); false }
+    }
+}
+
+/// Plays, and tells how it ended. The window and the tasks are there already.
+priv fn run_game(a: desktop.Arguments, wires: desktop.Wires) -> bool
+    needs {
+        desktop.Boot, desktop.Console, desktop.DiscDrive, desktop.Ending, desktop.GameMenu, desktop.Controllers, desktop.Picture, desktop.PointerFit, desktop.RealRemotes, desktop.Saves, desktop.Senders, desktop.SoundOutput, desktop.Tape, desktop.Window, desktop.WorkTime
+        machine.Addresses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+    } {
+    let start = std.sys.Clock.now()
+    try {
+        let desk = desktop.Desk.new(a, desktop.Kept {})?
+        let outcome = desktop.play_game(desktop_demo.demo_game(), a, mut desk, wires)?
+        say("played ${(std.sys.Clock.now() - start) / 1_000_000} ms, the picture is ${desktop.Window.area()[0]} x ${desktop.Window.area()[1]}")
+        outcome is .Some(.EnoughFields)
+    } catch {
+        desktop.SessionFailed { reason } => { say(reason); false }
+        desktop.Refused { reason } => { say(reason); false }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let words = std.os.args()
+    if words.len() != 2 || words[1] != "window" && words[1] != "check" && words[1] != "slot" && words[1] != "surface" && words[1] != "wait" {
+        say("usage: desktop_demo <folder> window|check|slot|surface|wait")
+        return 2
+    }
+    let shown = words[1] == "window"
+    let folder = words[0].clone()
+    let a = desktop.Arguments { frames: .Some(if shown { 90 } else { 6 }), storage: .Some(folder.clone()), record_input: .Some("$folder/input.txt"), sound: desktop.SoundOptions { disabled: !shown } }
+    let waits = words[1] == "wait"
+    let on_view = words[1] == "surface"
+    let saves_slot = words[1] == "slot" || on_view
+    if saves_slot { a.frames = .Some(if on_view { 130 } else { 30 }) }
+    if waits {
+        a.frames = .None
+        a.resume_on_quit = true
+        a.resume = .Automatic
+    }
+    if on_view && !(std.os.target() is .MacOs) {
+        say("surface needs a view of macOS")
+        return 2
+    }
+    let game = desktop_demo.demo_game()
+
+    // The queues between the tasks.
+    let jobs = std.sync.Channel.new<desktop.GraphicsJob>(desktop.GRAPHICS_QUEUE)
+    let spares = std.sync.Channel.unbounded<Vec<u8>>()
+    let replies = std.sync.Channel.unbounded<Vec<u8>>()
+    let (used, answers) = (spares.sink(), replies.sink())
+    let frames = std.sync.Channel.unbounded<Result<render.Frame, str>>()
+    let ready = std.sync.Channel.unbounded<Result<(), str>>()
+    let wake = std.sync.Channel.new<bool>(1)
+    let idle = std.sync.Channel.new<bool>(1)
+    // What they share.
+    let news = desktop.share_news(desktop.GraphicsNews {})
+    let sound = std.sync.Shared.new_mutex<desktop.SoundQueue>(desktop.SoundQueue.new(a.sound))
+    let saves = std.sync.Shared.new_mutex<desktop.SaveQueue>(desktop.SaveQueue.new())
+    let processor = desktop.share_processor(desktop.Processor.empty(game, a))
+
+    let front = try { desktop.Front.of(a)? } catch { desktop.Refused { .. } => desktop.Front {} }
+    // Only the Wii Menu asks for copies of saves.
+    let (asked, answered, copies) = desktop.open_copies()
+    asked.close()
+    let outside = desktop.Outside.connect(jobs, move spares, move replies, move copies, news, sound, move front)
+    let link = desktop.GraphicsLink { jobs, frames, ready, news }
+    let wires = desktop.Wires { link, sound, processor, outside }
+    let well = false
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { desktop.AppKit, desktop.GpuTrouble, desktop.CoreAudio, desktop.Sdl, desktop.SdlAudio, desktop.SdlVideo, desktop.Signals, desktop.ThreadClock, desktop.TrapCalls, metal.Sys, vulkan.Vk, Virtual, Views, desktop_demo.Kept, machine.Addresses, machine.Regions, jit.Blocks, jit.System, jit.SystemPages } { provide { desktop.TrapWait } {
+        desktop.hold_signals()
+        let api = desktop.GraphicsApi.chosen()
+        if shown {
+            if std.os.target() is .Linux {
+                provide { desktop.SdlGamepads } { plug_pad() }
+                let opened: Option<desktop.SdlWindow> = try { .Some(desktop.SdlWindow.open(desktop.Opening { title: game.name.clone(), size: [640.0, 480.0], centre: .None, active: false })?) } catch { desktop.PadError { reason } => {
+                    say("window: $reason")
+                    .None
+                } }
+                if opened is .Some(own) {
+                    let window = std.sync.Shared.new_mutex<desktop.SdlWindow>(own)
+                    let setup = desktop.GraphicsSetup.of(a, game.core_hz, own.area(), game.pipelines(a), .None)
+                    try {
+                        let .Some(handle) = own.vulkan_window() else { fail desktop.GraphicsStopped { reason: "the window is neither one of Wayland nor of X11" } }
+                        let back_end = desktop.BackEnd.open(api, setup.canvas, .Some(desktop.PictureWindow { handle, scale: own.scale() }))?
+                        let seat = std.sync.Shared.new_mutex<desktop.Seat>(desktop.Seat.new(own.area(), own.scale()))
+                        let bell = std.sync.Channel.new<bool>(1)
+                        scope {
+                            let drawing = fork {
+                                let open_end: view desktop.BackEnd = back_end
+                                if open_end is .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } {
+                                    provide { vulkan.VulkanGpu(gpu), desktop.VulkanSurface(gpu, canvas, shown, given) } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                                }
+                            }
+                            let presenting = fork {
+                                let open_end: view desktop.BackEnd = back_end
+                                match open_end {
+                                    .Metal { gpu, layer: .Some(layer), orders, .. } => desktop.serve_drawables(gpu, layer, orders, jobs)
+                                    .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } => desktop.serve_window_pictures(gpu, canvas, shown, given, jobs)
+                                    _ => {}
+                                }
+                            }
+                            let writing = fork { desktop.serve_saves(saves, wake, idle) }
+                            let session = fork {
+                                provide {
+                                    desktop.QueuedSaves(saves, wake, idle), desktop.MachineConsole(processor, news), desktop.LinkedPicture(jobs, frames, ready, news)
+                                    desktop.SeatWindow(seat, bell), desktop.SeatControllers(seat), desktop.ThreadWork, desktop.SdlSound, desktop.SignalEnding, desktop.NoMenu, desktop_demo.ToyBoot, gx.AtOnce, desktop.NoPointerFit, desktop.NoRealRemotes, desktop.NoSenders, desktop.NoTape, desktop_demo.EmptyDrive
+                                } {
+                                    let went = provide { std.sys.Env.Snapshot } { run_game(a, wires) }
+                                    desktop.leave_seat(seat)
+                                    went
+                                }
+                            }
+                            provide { desktop.SdlShown(window), desktop.SignalEnding, desktop.SdlGamepads, desktop.NoRealRemotes } { desktop.serve_window(seat, bell) }
+                            well = session.join_ok()
+                            wake.close()
+                            writing.join_ok()
+                            jobs.close()
+                            drawing.join_ok()
+                            presenting.join_ok()
+                        }
+                        bell.release()
+                        std.sync.Shared.release_mutex(move seat)
+                        desktop.BackEnd.close(move back_end)
+                    } catch { desktop.GraphicsStopped { reason } => say(reason) }
+                    window.with_mutex { mut w => w.close() }
+                    std.sync.Shared.release_mutex(move window)
+                }
+                desktop.stop_sdl()
+            } else {
+                provide { desktop.SdlGamepads } { plug_pad() }
+                let opened = desktop.CocoaWindow.open(desktop.Opening { title: game.name.clone(), size: [640.0, 480.0], centre: .None, active: false })
+                if (move opened) is .Some(own) {
+                    let window = std.sync.Shared.new_mutex<desktop.CocoaWindow>(move own)
+                    let (place, area) = window.with_mutex { mut w => (desktop.PictureWindow { handle: .AppKit { view: w.view_address() }, scale: w.scale() }, w.area()) }
+                    let setup = desktop.GraphicsSetup.of(a, game.core_hz, area, game.pipelines(a), .None)
+                    try {
+                        let back_end = desktop.BackEnd.open(api, setup.canvas, .Some(place))?
+                        let seat = std.sync.Shared.new_mutex<desktop.Seat>(desktop.Seat.new(area, place.scale))
+                        let bell = std.sync.Channel.new<bool>(1)
+                        scope {
+                            let drawing = fork {
+                                let open_end: view desktop.BackEnd = back_end
+                                match open_end {
+                                    .Metal { gpu, layer: .Some(layer), orders, .. } => provide { metal.MetalGpu(gpu), desktop.MetalSurface(gpu, layer, orders) } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                                    .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } => provide { vulkan.VulkanGpu(gpu), desktop.VulkanSurface(gpu, canvas, shown, given) } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                                    // Opened for a window, it has one of the two.
+                                    _ => assert false
+                                }
+                            }
+                            let presenting = fork {
+                                let open_end: view desktop.BackEnd = back_end
+                                match open_end {
+                                    .Metal { gpu, layer: .Some(layer), orders, .. } => desktop.serve_drawables(gpu, layer, orders, jobs)
+                                    .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } => desktop.serve_window_pictures(gpu, canvas, shown, given, jobs)
+                                    _ => {}
+                                }
+                            }
+                            let writing = fork { desktop.serve_saves(saves, wake, idle) }
+                            let session = fork {
+                                provide {
+                                    desktop.QueuedSaves(saves, wake, idle), desktop.MachineConsole(processor, news), desktop.LinkedPicture(jobs, frames, ready, news)
+                                    desktop.SeatWindow(seat, bell), desktop.SeatControllers(seat), desktop.ThreadWork, desktop.CoreSound, desktop.SignalEnding, desktop.NoMenu, desktop_demo.ToyBoot, gx.AtOnce, desktop.NoPointerFit, desktop.NoRealRemotes, desktop.NoSenders, desktop.NoTape, desktop_demo.EmptyDrive
+                                } {
+                                    let went = provide { std.sys.Env.Snapshot } { run_game(a, wires) }
+                                    desktop.leave_seat(seat)
+                                    went
+                                }
+                            }
+                            provide { desktop.MacWindow(window), desktop.SignalEnding, desktop.SdlGamepads, desktop.NoRealRemotes } { desktop.serve_window(seat, bell) }
+                            well = session.join_ok()
+                            wake.close()
+                            writing.join_ok()
+                            jobs.close()
+                            drawing.join_ok()
+                            presenting.join_ok()
+                        }
+                        bell.release()
+                        std.sync.Shared.release_mutex(move seat)
+                        desktop.BackEnd.close(move back_end)
+                    } catch { desktop.GraphicsStopped { reason } => say(reason) }
+                    window.with_mutex { mut w => w.close() }
+                    std.sync.Shared.release_mutex(move window)
+                }
+                desktop.stop_sdl()
+            }
+        } else {
+            let setup = desktop.GraphicsSetup.of(a, game.core_hz, [640, 480], .None, .None)
+            setup.pixels = if saves_slot { .Shown } else { .Captured }
+            // The player saves once some fields were shown.
+            let commands: Vec<Option<desktop.MenuCommand>> = []
+            for _ in 0u64..15 { commands.push(.None) }
+            commands.push(.Some(.SaveState(1)))
+            let menu = std.sync.Shared.new_mutex<desktop.MenuScript>(desktop.MenuScript { commands: if saves_slot { commands } else { [] } })
+            let script = std.sync.Shared.new_mutex<desktop.Script>(desktop.Script { events: [.KeyDown { code: 6, name: "z", again: false }] })
+            let last = std.sync.Shared.new_mutex<Vec<render.Frame>>(Vec.new())
+            let place: Option<desktop.PictureWindow> = if on_view && std.os.target() is .MacOs {
+                let view = Views.init_view(Views.alloc(Views.view_class()), desktop.AppKit.selector(c"initWithFrame:"), 0.0, 0.0, 640.0, 480.0)
+                .Some(desktop.PictureWindow { handle: .AppKit { view }, scale: 1.0 })
+            } else { .None }
+            try {
+                let back_end = desktop.BackEnd.open(api, setup.canvas, place)?
+                scope {
+                    let drawing = fork {
+                        let open_end: view desktop.BackEnd = back_end
+                        match open_end {
+                            // Only macOS links what shows its pictures.
+                            .Metal { gpu, layer: .Some(layer), orders, .. } => if std.os.target() is .MacOs { provide { metal.MetalGpu(gpu), desktop.MetalSurface(gpu, layer, orders) } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) } }
+                            .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } => provide { vulkan.VulkanGpu(gpu), desktop.VulkanSurface(gpu, canvas, shown, given) } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                            .Metal { gpu, .. } => provide { metal.MetalGpu(gpu), desktop.NoSurface } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                            .Vulkan { gpu, .. } => provide { vulkan.VulkanGpu(gpu), desktop.NoSurface } { desktop.serve_graphics(setup, jobs, used, answers, frames, ready, news) }
+                        }
+                    }
+                    let presenting = fork {
+                        let open_end: view desktop.BackEnd = back_end
+                        match open_end {
+                            .Metal { gpu, layer: .Some(layer), orders, .. } => desktop.serve_drawables(gpu, layer, orders, jobs)
+                            .Vulkan { gpu, canvas: .Some(canvas), news: shown, orders: given, .. } => desktop.serve_window_pictures(gpu, canvas, shown, given, jobs)
+                            _ => {}
+                        }
+                    }
+                    provide {
+                        desktop.DirectSaves(saves), desktop.MachineConsole(processor, news), desktop.ScriptedMenu(menu)
+                        desktop.ScriptedWindow(script), desktop.SignalEnding, desktop.NoControllers, desktop.NoWorkTime, desktop_demo.ToyBoot, gx.AtOnce, desktop.NoPointerFit, desktop.NoRealRemotes, desktop.NoSenders, desktop.NoTape, desktop_demo.EmptyDrive
+                    } {
+                        if saves_slot {
+                            provide { desktop.LinkedPicture(jobs, frames, ready, news), NoSound } { well = run_game(a, wires) }
+                        } else {
+                            provide { KeepPicture(link, last), NoSound } { well = run_game(a, wires) }
+                        }
+                    }
+                    jobs.close()
+                    drawing.join_ok()
+                    presenting.join_ok()
+                }
+                desktop.BackEnd.close(move back_end)
+            } catch { desktop.GraphicsStopped { reason } => say(reason) }
+            let told = menu.with_mutex { mut m => m.told.clone() }
+            for text in told { say(text) }
+            let right = if saves_slot { is_slot_right(folder) } else { last.with_mutex { mut l => !l.is_empty() && is_right(l[l.len() - 1]) } }
+            say("the ${if saves_slot { "slot's" } else { "last" }} picture is ${if right { "right" } else { "wrong" }}")
+            std.sync.Shared.release_mutex(move menu)
+            well = well && right
+            std.sync.Shared.release_mutex(move last)
+            std.sync.Shared.release_mutex(move script)
+        }
+    } } }
+    let left = desktop.disconnect(outside)
+    desktop.release_copies(move asked, move answered)
+    try { left.finish()? } catch { desktop.Refused { reason } => { say(reason); well = false } }
+    news.with_mutex { mut n => say("${n[0].fields()} fields went to the graphics task") }
+    used.release()
+    answers.release()
+    frames.release()
+    ready.release()
+    jobs.release()
+    wake.release()
+    idle.release()
+    std.sync.Shared.release_mutex(move processor)
+    std.sync.Shared.release_mutex(move saves)
+    std.sync.Shared.release_mutex(move sound)
+    std.sync.Shared.release_mutex(move news)
+    provide { std.Unsafe } { provide { desktop.Signals } { desktop.release_signals() } }
+    if well { 0 } else { 1 }
+}

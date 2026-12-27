@@ -1,0 +1,349 @@
+/// Turning a list into stream records.
+namespace webgpu
+
+/// The ring number that buffer places use for the parameter words of fills, blits and copies.
+priv const PARAMS_RING: u32 = 3
+
+/// The bindings kept between draws, and the pipeline whose layout the current group was made for.
+@derive(Copy)
+priv struct DrawState {
+    pipeline: gfx.Pipeline = gfx.Pipeline {}
+    entries: gfx.Entries
+    uniform_offset: u32 = 0
+    has_group: bool = false
+    has_uniform: bool = false
+}
+
+/// Where a full-target pass draws, and with what.
+@derive(Copy)
+priv struct BlitPass { target: gfx.Texture, mip: u32 = 0, pipeline: gfx.Pipeline, viewport: Option<[f32; 4]> = .None }
+
+/// Runs `list` and returns its serial. Uploads are queue writes: each lands before the list's
+/// encoded commands, so a list must not upload into a texture its earlier records used (the
+/// renderer uploads only into new textures). Every read starts to map after the submission, in
+/// record order.
+fn Browser.submit(mut b: Browser, list: gfx.List) -> u64 needs { Page } {
+    b.submitted += 1
+    let alignment = b.alignment()
+    b.write_list_buffer(list, alignment.to_u64())
+    let params_at: u64 = 0
+    let nothing: [u32; 0] = []
+    let draw = DrawState { entries: gfx.Entries { words: nothing } }
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        match record {
+            .Texture { id, desc } => {
+                assert b.texture_ids.valid(id)
+                b.make_texture(id, desc)
+            }
+            .Destroy { id } => {
+                b.check_texture(id)
+                b.stream.record(DESTROY_TEXTURE, [id.slot().to_u32()])
+                b.drop_texture(id)
+            }
+            .Upload(u) => {
+                b.check_texture(u.texture)
+                let bytes = list.host.range(.Upload, u.chunk, u.offset, gfx.upload_size(u.rect, u.bytes_per_row))
+                b.stream.record(WRITE_TEXTURE, [
+                    u.texture.slot().to_u32(), u.level, u.rect.x, u.rect.y, u.rect.width, u.rect.height, Page.address(bytes)
+                    u.bytes_per_row, bytes.len().to_u32()
+                ])
+            }
+            .Pass(p) => {
+                draw = DrawState { entries: gfx.Entries { words: nothing } }
+                b.check_texture(p.colour)
+                if !p.depth.is_none() { b.check_texture(p.depth) }
+                b.begin_pass(p.colour, p.colour_mip, p.depth, !(p.colour_start is .Load), !(p.depth_start is .Load), p.clear_colour, p.clear_depth)
+            }
+            .EndPass => {
+                b.stream.record(END_PASS, [])
+                draw = DrawState { entries: gfx.Entries { words: nothing } }
+            }
+            .Pipeline { id, .. } => b.set_pipeline(mut draw, id)
+            .Bind { entries } => {
+                draw.entries = entries
+                draw.has_group = false
+            }
+            .Uniforms { offset } => { draw.uniform_offset = offset }
+            .Geometry(g) => {
+                check_chunk(list, .Vertex, g.vertex_chunk)
+                b.stream.record(VERTEX_BUFFER, [g.vertex_chunk, g.vertex_offset, g.vertex_size])
+                if g.index_chunk != 0 {
+                    check_chunk(list, .Index, g.index_chunk - 1)
+                    b.stream.record(INDEX_BUFFER, [g.index_chunk - 1, g.index_offset, g.index_size])
+                }
+            }
+            .Scissor(s) => b.stream.record(SCISSOR, [s.x, s.y, s.width, s.height])
+            .Viewport { viewport } => b.viewport(viewport)
+            .Draw(d) => {
+                b.bind_group(list, mut draw)
+                b.stream.record(if d.indexed { DRAW_INDEXED } else { DRAW }, [d.count, d.first])
+            }
+            .DrawSplit(d) => b.draw_split(list, mut draw, d)
+            .CopyTexture(c) => {
+                b.check_texture(c.source)
+                b.check_texture(c.dest)
+                b.stream.record(COPY_TEXTURE, [
+                    c.source.slot().to_u32(), c.source_mip, c.dest.slot().to_u32(), c.dest_mip, c.width, c.height
+                ])
+            }
+            .Read(r) => {
+                b.check_texture(r.texture)
+                let slot = b.slot_of(r.slot)
+                b.stream.record(READ, [
+                    r.texture.slot().to_u32(), r.mip, r.aspect.index().to_u32(), r.rect.x, r.rect.y, slot.to_u32(), r.offset
+                    r.bytes_per_row, r.rect.width, r.rect.height
+                ])
+                b.reads.push(r.slot)
+            }
+            .Fill(f) => {
+                let offset = next_params(mut params_at, alignment, f.params.len())
+                b.stream.record(SCISSOR, [f.rect.x, f.rect.y, f.rect.width, f.rect.height])
+                let _ = b.pipeline_of(f.pipeline)
+                b.stream.record(SET_PIPELINE, [f.pipeline.slot().to_u32()])
+                let started = b.begin_group(f.pipeline, 1)
+                b.group_entry(list, gfx.Entry.params(0), offset, f.params.len())
+                b.stream.end(started)
+                b.stream.record(SET_GROUP, [0, 0])
+                b.stream.record(DRAW, [3, 0])
+                // The fill leaves its own pipeline and bindings set.
+                draw.pipeline = gfx.Pipeline {}
+                draw.has_group = false
+            }
+            .Blit(blit) => {
+                let count = blit.params.len()
+                let offset: u32 = if count != 0 { next_params(mut params_at, alignment, count) } else { 0 }
+                let pass = BlitPass { target: blit.target, mip: blit.target_mip, pipeline: blit.pipeline, viewport: blit.viewport }
+                b.check_blit(pass)
+                let started = b.begin_group(blit.pipeline, blit.entries.len())
+                for n in 0..blit.entries.len() { b.group_entry(list, blit.entries.at(n), offset, count) }
+                b.stream.end(started)
+                b.blit_pass(pass)
+            }
+            .Copy(c) => {
+                let offset = next_params(mut params_at, alignment, c.params.len())
+                let entries = [gfx.Entry.texture(0, c.colour, 0, 0), gfx.Entry.texture(1, c.depth, 0, 0), gfx.Entry.params(2)]
+                b.blit_with(list, BlitPass { target: c.dest, pipeline: c.pipeline }, entries, offset, c.params.len())
+            }
+            .Present(p) => {
+                let (entries, used) = p.bindings()
+                let count: u64 = if p.params is .Some(_) { 4 } else { 0 }
+                let offset: u32 = if count != 0 { next_params(mut params_at, alignment, count) } else { 0 }
+                let pass = BlitPass { target: p.target, pipeline: p.pipeline, viewport: .Some(p.viewport) }
+                b.blit_with(list, pass, entries[0..used], offset, count)
+            }
+        }
+    }
+    b.stream.record(SUBMIT, [])
+    if b.reads.is_empty() {
+        b.completion_target = b.submitted
+        if !b.watching {
+            let token = b.watch()
+            b.stream.record(WORK_DONE, [token])
+        }
+    } else {
+        for n in 0..b.reads.len() { b.start_read(b.reads[n]) }
+        b.reads.clear()
+    }
+    b.flush()
+    b.submitted
+}
+
+/// The offset of a record's `count` parameter words in the list's buffer. Records take their places
+/// in order, as `Browser.write_list_buffer` writes them.
+priv fn next_params(mut at: u64, alignment: u32, count: u64) -> u32 {
+    let offset = gfx.align_up(at, alignment.to_u64())
+    at = offset + count * 4
+    offset.to_u32()
+}
+
+priv fn align_buffer(mut host: Vec<u8>, alignment: u64) { host.resize_u8(gfx.align_up(host.len(), alignment), 0) }
+
+/// Writes everything the list reads from buffers with one queue write: first the parameter words of
+/// its fills, blits and copies, in record order at the uniform alignment, then each used vertex,
+/// index and uniform chunk at the next aligned base. The record names where each chunk landed, so
+/// the stream keeps naming chunks.
+priv fn Browser.write_list_buffer(mut b: Browser, list: gfx.List, alignment: u64) needs { Page } {
+    b.host.clear()
+    b.places.clear()
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        match record {
+            .Fill(f) => b.write_params(f.params, alignment)
+            .Copy(c) => b.write_params(c.params, alignment)
+            .Blit(blit) => { if blit.params.len() != 0 { b.write_params(blit.params, alignment) } }
+            .Present(p) => { if p.params is .Some(params) { b.write_params(params, alignment) } }
+            _ => {}
+        }
+    }
+    if !b.host.is_empty() { b.push_place(PARAMS_RING, 0, 0) }
+    for ring in [gfx.Ring.Vertex, gfx.Ring.Index, gfx.Ring.Uniform] {
+        for chunk in 0..list.host.chunks(ring) {
+            let bytes = list.host.written(ring, chunk)
+            if bytes.len() == 0 { continue }
+            align_buffer(mut b.host, alignment)
+            b.push_place(ring.index().to_u32(), chunk, b.host.len().to_u32())
+            b.host.push_bytes(bytes)
+        }
+    }
+    if b.host.is_empty() { return }
+    align_buffer(mut b.host, 4)
+    // The stream names these bytes until it runs; they stay put until the next list.
+    let started = b.stream.begin(WRITE_LIST_BUFFER)
+    b.stream.push_words([Page.address(b.host), b.host.len().to_u32(), (b.places.len() / 3).to_u32()])
+    b.stream.push_words(b.places)
+    b.stream.end(started)
+}
+
+priv fn Browser.write_params(mut b: Browser, words: [u32], alignment: u64) {
+    align_buffer(mut b.host, alignment)
+    for word in words { b.host.push_u32_le(word) }
+}
+
+priv fn Browser.push_place(mut b: Browser, ring: u32, chunk: u32, base: u32) {
+    b.places.push(ring)
+    b.places.push(chunk)
+    b.places.push(base)
+}
+
+/// A list naming ring memory it did not reserve is a bug.
+priv fn check_chunk(list: gfx.List, ring: gfx.Ring, chunk: u32) { assert list.host.written(ring, chunk).len() != 0 }
+
+priv fn Browser.begin_pass(
+    mut b: Browser, colour: gfx.Texture, mip: u32, depth: gfx.Texture, clears_colour: bool, clears_depth: bool,
+    clear_colour: [f64; 4], clear_depth: f32,
+) {
+    let started = b.stream.begin(BEGIN_PASS)
+    b.stream.push_words([
+        colour.slot().to_u32(), mip, if depth.is_none() { 0 } else { depth.slot().to_u32() }, if clears_colour { 1 } else { 0 }
+        if clears_depth { 1 } else { 0 }
+    ])
+    for value in clear_colour { b.stream.push_f64(value) }
+    b.stream.words.push(clear_depth.to_bits())
+    b.stream.end(started)
+}
+
+priv fn Browser.viewport(mut b: Browser, v: [f32; 6]) {
+    b.stream.record(VIEWPORT, [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits(), v[4].to_bits(), v[5].to_bits()])
+}
+
+priv fn Browser.set_pipeline(mut b: Browser, mut draw: DrawState, id: gfx.Pipeline) {
+    if draw.pipeline == id { return }
+    let next = b.pipeline_of(id)
+    b.stream.record(SET_PIPELINE, [id.slot().to_u32()])
+    if draw.pipeline.is_none() || b.pipeline_of(draw.pipeline).layout != next.layout { draw.has_group = false }
+    draw.pipeline = id
+}
+
+/// Makes the group of the current entries for the current pipeline when there is none.
+priv fn Browser.refresh_group(mut b: Browser, list: gfx.List, mut draw: DrawState) needs { Page } {
+    let count = draw.entries.len()
+    if count == 0 || draw.has_group { return }
+    // A draw needs a pipeline.
+    assert !draw.pipeline.is_none()
+    draw.has_uniform = false
+    let started = b.begin_group(draw.pipeline, count)
+    for n in 0..count {
+        let entry = draw.entries.at(n)
+        if entry.kind is .Uniform { draw.has_uniform = true }
+        b.group_entry(list, entry, 0, 0)
+    }
+    b.stream.end(started)
+    draw.has_group = true
+}
+
+/// Makes the group of the current entries when there is none, then sets it.
+priv fn Browser.bind_group(mut b: Browser, list: gfx.List, mut draw: DrawState) needs { Page } {
+    if draw.entries.len() == 0 { return }
+    b.refresh_group(list, mut draw)
+    b.stream.record(SET_GROUP, [if draw.has_uniform { 1 } else { 0 }, draw.uniform_offset])
+}
+
+/// The loop over triangles, which JavaScript runs when every pass's pipeline shares the current
+/// layout, and which is written out here otherwise.
+priv fn Browser.draw_split(mut b: Browser, list: gfx.List, mut draw: DrawState, split: gfx.DrawSplit) needs { Page } {
+    let first = split.draw.first
+    let count = split.draw.count
+    if count < 3 { return }
+    let passes = split.passes.to_u64()
+    let layout = b.pipeline_of(split.pipelines[0].pipeline).layout
+    let shared = true
+    for n in 1..passes { if b.pipeline_of(split.pipelines[n].pipeline).layout != layout { shared = false } }
+    if !shared {
+        for triangle in 0..count / 3 {
+            for n in 0..passes {
+                b.set_pipeline(mut draw, split.pipelines[n].pipeline)
+                b.bind_group(list, mut draw)
+                b.stream.record(if split.draw.indexed { DRAW_INDEXED } else { DRAW }, [3, first + triangle * 3])
+            }
+        }
+        return
+    }
+    // Bring the group up to date for the first pass's pipeline, as the first draw of the loop
+    // would, then let JavaScript repeat set pipeline, set group and draw.
+    b.set_pipeline(mut draw, split.pipelines[0].pipeline)
+    b.refresh_group(list, mut draw)
+    let started = b.stream.begin(DRAW_SPLIT)
+    b.stream.push_words([
+        first, count, if split.draw.indexed { 1 } else { 0 }, if draw.entries.len() != 0 { 1 } else { 0 }
+        if draw.has_uniform { 1 } else { 0 }, draw.uniform_offset, split.passes
+    ])
+    for n in 0..passes { b.stream.words.push(split.pipelines[n].pipeline.slot().to_u32()) }
+    b.stream.end(started)
+    draw.pipeline = split.pipelines[passes - 1].pipeline
+}
+
+/// Starts a group of `count` entries for `pipeline`'s layout, current until the next one.
+priv fn Browser.begin_group(mut b: Browser, pipeline: gfx.Pipeline, count: u64) -> u64 {
+    let started = b.stream.begin(BIND)
+    b.stream.push_words([pipeline.slot().to_u32(), count.to_u32()])
+    started
+}
+
+/// Five words: the binding, its kind, then a texture's slot, base mip and mip count (0 for all), a
+/// sampler's slot, a uniform's ring chunk, 0 and size, or 0 and the place of the parameter words in
+/// their buffer, in bytes.
+@inline
+priv fn Browser.group_entry(mut b: Browser, list: gfx.List, e: gfx.Entry, params_offset: u32, params_count: u64) {
+    match e.kind {
+        .Texture => {
+            let id = gfx.Texture { bits: e.id }
+            b.check_texture(id)
+            b.stream.push_words([e.binding, 0, id.slot().to_u32(), e.a, e.b])
+        }
+        .Sampler => {
+            let id = gfx.Sampler { bits: e.id }
+            assert b.sampler_ids.valid(id)
+            b.stream.push_words([e.binding, 1, id.slot().to_u32(), 0, 0])
+        }
+        .Uniform => {
+            check_chunk(list, .Uniform, e.a)
+            b.stream.push_words([e.binding, 2, e.a, 0, e.b])
+        }
+        .Params => b.stream.push_words([e.binding, 3, 0, params_offset, (params_count * 4).to_u32()])
+    }
+}
+
+priv fn Browser.check_blit(b: Browser, pass: BlitPass) {
+    b.check_texture(pass.target)
+    let _ = b.pipeline_of(pass.pipeline)
+}
+
+priv fn Browser.blit_with(mut b: Browser, list: gfx.List, pass: BlitPass, entries: [gfx.Entry], params_offset: u32, params_count: u64) {
+    b.check_blit(pass)
+    let started = b.begin_group(pass.pipeline, entries.len())
+    for entry in entries { b.group_entry(list, entry, params_offset, params_count) }
+    b.stream.end(started)
+    b.blit_pass(pass)
+}
+
+/// A full-target pass of its own, cleared to opaque black, drawing one triangle with the group just
+/// made.
+priv fn Browser.blit_pass(mut b: Browser, pass: BlitPass) {
+    b.begin_pass(pass.target, pass.mip, gfx.Texture {}, true, false, [0.0, 0.0, 0.0, 1.0], 0.0)
+    if pass.viewport is .Some(v) { b.viewport([v[0], v[1], v[2], v[3], 0.0, 1.0]) }
+    b.stream.record(SET_PIPELINE, [pass.pipeline.slot().to_u32()])
+    b.stream.record(SET_GROUP, [0, 0])
+    b.stream.record(DRAW, [3, 0])
+    b.stream.record(END_PASS, [])
+}

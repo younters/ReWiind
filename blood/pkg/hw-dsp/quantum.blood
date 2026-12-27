@@ -1,0 +1,326 @@
+/// Runs the DSP next to the CPU in play mode: for a stretch of guest time, a quantum, the DSP works
+/// on its own copy of memory. Both sides exchange their changes at its end.
+namespace hw_dsp
+
+/// Programs can pause for some milliseconds between groups of mails. Quanta stay short across that.
+const MAIL_BURST_GAP: u64 = 16
+const MAIL_BURST_REQUESTS: u8 = 3
+
+/// Runs quanta, on this thread or another. At most one is in flight.
+pub trait Executor {
+    /// Takes a quantum to run with `Quantum.run`. An error says why it can't.
+    fn submit_quantum(mut executor: Self, move job: Quantum) -> Result<(), str>
+    /// Waits for the quantum in flight, and gives it back after its run.
+    fn receive_quantum(mut executor: Self) -> Result<Quantum, str>
+}
+
+/// The machine around a quantum. It keeps the log lines for the real one.
+priv struct Logs { lines: Vec<str> = [] }
+
+impl Machine for Logs {
+    fn log_line(mut machine: Logs, line: str) { machine.lines.push(line.clone()) }
+}
+
+/// A stretch of the DSP's work, with its own copy of memory.
+pub struct Quantum {
+    /// One unit. Its auxiliary RAM is a copy too.
+    priv units: Vec<Unit>
+    priv memory: Memory
+    priv lines: Vec<str>
+    priv end: u64
+    /// The first mail in the unit was already sent when the quantum began.
+    priv old_mail: bool
+    priv interrupts_before: u64
+    priv switch_at: Option<u64>
+}
+
+fn Quantum.new() -> Quantum {
+    Quantum {
+        units: [Unit.new()],
+        memory: Memory { changes: Changes { recording: .Spans } },
+        lines: [],
+        end: 0,
+        old_mail: false,
+        interrupts_before: 0,
+        switch_at: .None,
+    }
+}
+
+/// Does the work. `cancelled` is asked now and then whether the machine has stopped.
+@inline
+pub fn Quantum.run(mut job: Quantum, cancelled: () -> bool) {
+    let cx = Context {
+        time: job.end,
+        // Nothing in a quantum plans a device event, which needs the clock rate.
+        hz: 0,
+        profile: if job.memory.mem2.is_empty() { .GameCube } else { .Wii },
+        memory: std.mem.replace(mut job.memory, Memory {}),
+        machine: Logs { lines: std.mem.take(mut job.lines) },
+    }
+    job.switch_at = sync_quantum(mut job.units, mut cx, { => cancelled() })
+    let Context { memory, machine, .. } = move cx
+    job.memory = move memory
+    job.lines = move machine.lines
+}
+
+/// A write of the CPU that waits for the end of the quantum.
+@derive(Copy)
+priv struct PendingWrite {
+    offset: u64
+    mask: u16
+    bits: u16
+}
+
+/// The exchange with the quantum in flight.
+struct FastDsp {
+    cycles: u64
+    mailbox_cycles: u64
+    /// The end of the last quantum with a mail from the CPU, and the recent count of those.
+    activity: Option<(u64, u8)> = .None
+    /// The end of the quantum in flight.
+    end: Option<u64> = .None
+    last_end: u64 = 0
+    /// The job while no executor has it.
+    exchange: Vec<Quantum>
+    /// The job's memory is not a copy of the machine's yet.
+    initialize: bool = true
+    consumed_mail: bool = false
+    /// The CPU's mail registers when the quantum began.
+    mail_latch: [u16; 2] = [0; 2]
+    pending_writes: Vec<PendingWrite> = []
+}
+
+fn FastDsp.new(cycles: u64, mailbox_cycles: u64) -> FastDsp {
+    FastDsp { cycles, mailbox_cycles: std.num.min(mailbox_cycles, cycles), exchange: [Quantum.new()] }
+}
+
+fn FastDsp.recent_requests(fast: FastDsp, time: u64) -> u8 {
+    let .Some(activity) = fast.activity else { return 0 }
+    if time.saturating_sub(activity.0) <= fast.cycles.saturating_mul(MAIL_BURST_GAP) { activity.1 } else { 0 }
+}
+
+fn FastDsp.quantum_cycles(fast: FastDsp, time: u64) -> u64 {
+    if fast.recent_requests(time) >= MAIL_BURST_REQUESTS { fast.mailbox_cycles } else { fast.cycles }
+}
+
+/// Ends the quantum in flight, or starts one when `launch` is set.
+fn Unit.advance_quantum<M: Machine, E: Executor>(
+    mut u: Unit,
+    mut cx: Context<M>,
+    mut executor: E,
+    launch: bool,
+    rate: u32,
+) -> Result<(), str> {
+    let .Some(fast) = u.fast.try_pop() else { return .Ok(()) }
+    let result: Result<(), str> = if launch {
+        if fast.end is .None && u.running_program() && u.next_step.is_some() {
+            u.start_quantum(mut fast, mut cx, mut executor)
+        } else {
+            .Ok(())
+        }
+    } else if fast.end.is_some() {
+        u.finish_quantum(mut fast, mut cx, mut executor, rate)
+    } else {
+        .Ok(())
+    }
+    u.fast.push(move fast)
+    if result is .Err(_) {
+        u.program = .Stopped
+        u.next_step = .None
+        u.clear_wait()
+    }
+    result
+}
+
+fn Unit.start_quantum<M: Machine, E: Executor>(
+    mut u: Unit,
+    mut fast: FastDsp,
+    mut cx: Context<M>,
+    mut executor: E,
+) -> Result<(), str> {
+    let start = std.num.max(cx.time, fast.last_end)
+    let .Some(step) = next_cycle(start) else { return .Ok(()) }
+    let length = fast.quantum_cycles(start) - PERIOD
+    if length >= u64.MAX - step { return .Ok(()) }
+    let end = step + length
+    let .Some(job) = fast.exchange.try_pop() else { return .Err("the DSP's job is missing") }
+    u.invalidate_horizon()
+    job.end = end
+    job.old_mail = !u.from_dsp.is_empty()
+    fast.mail_latch = [u.to_high, u.to_low]
+    u.lend_to(mut job.units[0])
+    job.interrupts_before = job.units[0].execution.dsp_interrupts_sent
+    fast.end = .Some(end)
+    if job.units[0].retire_quantum_wait(end) {
+        // The wait reads only registers, so the copy of memory can stay behind.
+        fast.exchange.push(move job)
+        return .Ok(())
+    }
+    cx.resolve_all_copies()
+    if fast.initialize {
+        fast.initialize = false
+        job.memory.mem1 = cx.memory.mem1.clone()
+        job.memory.mem2 = cx.memory.mem2.clone()
+        job.units[0].aux = u.aux.clone()
+        cx.memory.changes.pages.clear()
+    } else {
+        cx.memory.copy_changes(mut job.memory, u.aux, mut job.units[0].aux)
+    }
+    let sent = Executor.submit_quantum(mut executor, move job)
+    if sent is .Err(_) { fast.end = .None }
+    sent
+}
+
+/// Gives the worker's unit what the program runs on.
+fn Unit.lend_to(mut u: Unit, mut worker: Unit) {
+    worker.from_dsp.clear()
+    if !u.from_dsp.is_empty() { worker.from_dsp.push(u.from_dsp[0]) }
+    worker.last_mail = u.last_mail
+    worker.to_high = u.to_high
+    worker.to_low = u.to_low
+    worker.to_dsp = u.to_dsp
+    worker.control = u.control
+    worker.program = u.program
+    worker.core = std.mem.take(mut u.core)
+    worker.registers = std.mem.take(mut u.registers)
+    worker.execution = std.mem.take(mut u.execution)
+    worker.next_step = u.next_step
+    worker.wait_period = u.wait_period
+    worker.wait_counts_as_execution = u.wait_counts_as_execution
+}
+
+/// Copies the changed pages to a quantum's memory.
+fn Memory.copy_changes(mut memory: Memory, mut copy: Memory, aux: [u8], mut aux_copy: Vec<u8>) {
+    take_pages(mut memory.changes.pages.mem1, memory.mem1.all(), mut copy.mem1.slice_mut(0, copy.mem1.len()))
+    take_pages(mut memory.changes.pages.mem2, memory.mem2.all(), mut copy.mem2.slice_mut(0, copy.mem2.len()))
+    take_pages(mut memory.changes.pages.aux, aux, mut aux_copy.slice_mut(0, aux_copy.len()))
+}
+
+fn Unit.finish_quantum<M: Machine, E: Executor>(
+    mut u: Unit,
+    mut fast: FastDsp,
+    mut cx: Context<M>,
+    mut executor: E,
+    rate: u32,
+) -> Result<(), str> {
+    let end = fast.end ?? 0
+    fast.end = .None
+    let waiting = fast.exchange.try_pop()
+    if waiting is .None {
+        // The CPU ran until here at the same time.
+        Machine.note_dsp_work(mut cx.machine, true)
+        let received = Executor.receive_quantum(mut executor)
+        Machine.note_dsp_work(mut cx.machine, false)
+        match move received {
+            .Err(reason) => { return .Err(reason.clone()) }
+            .Ok(back) => { waiting = .Some(move back) }
+        }
+    }
+    let .Some(job) = move waiting else { return .Err("the DSP's job is missing") }
+    u.publish_writes(mut job, mut cx)
+    for line in job.lines { Machine.log_line(mut cx.machine, line) }
+    job.lines.clear()
+    u.take_back(mut job)
+    if std.mem.replace(mut fast.consumed_mail, false) {
+        u.clear_wait()
+    } else {
+        u.wait_period = job.units[0].wait_period
+        u.wait_counts_as_execution = job.units[0].wait_counts_as_execution
+    }
+    if job.switch_at is .Some(at) {
+        job.switch_at = .None
+        let time = std.mem.replace(mut cx.time, at)
+        let cores = std.mem.take(mut u.core)
+        if !cores.is_empty() {
+            let request = cores[0].program_switch()
+            u.load_switched_program(mut cores[0], request, mut cx)
+        }
+        u.core = move cores
+        cx.time = time
+        if u.play_program is .None { u.next_step = next_cycle(end) }
+    }
+    if u.program == .Loader { u.loader = Loader {} }
+    u.schedule_program(cx.time, cx.hz)
+    let sent = u.execution.cpu_mail_sent
+    let writes = std.mem.take(mut fast.pending_writes)
+    for write in writes {
+        let _ = u.write_half(write.offset, write.mask, write.bits, mut cx, rate)
+        u.clear_wait()
+    }
+    if u.execution.cpu_mail_sent > sent {
+        // Steady mail traffic waits for the quantum's end each time, so the next ones are shorter.
+        fast.activity = .Some((end, std.num.min(fast.recent_requests(end) + 1, MAIL_BURST_REQUESTS)))
+    }
+    fast.exchange.push(move job)
+    .Ok(())
+}
+
+/// Stores what the DSP wrote. The worker's copy has these bytes already, so they are no changes for
+/// it; where the CPU wrote the same page, that page still counts as changed.
+fn Unit.publish_writes<M: Machine>(mut u: Unit, mut job: Quantum, mut cx: Context<M>) {
+    let spans = std.mem.take(mut job.memory.changes.spans)
+    for span in spans {
+        if span.bank != .Aux { cx.resolve_copies(span.address(), span.end - span.start) }
+    }
+    let recording = std.mem.replace(mut cx.memory.changes.recording, .None)
+    for span in spans {
+        if span.bank == .Aux {
+            let target = u.aux.slice_mut(span.start, span.end)
+            std.slice.copy_bytes(mut target, job.units[0].aux[span.start..span.end])
+        } else {
+            let _ = cx.write(span.address(), job.memory.bytes_of(span))
+        }
+    }
+    cx.memory.changes.recording = recording
+}
+
+fn Memory.bytes_of(memory: Memory, span: Span) -> [u8] from { memory } {
+    if span.bank == .Mem2 { memory.mem2.all()[span.start..span.end] } else { memory.mem1.all()[span.start..span.end] }
+}
+
+/// Takes the program back from the worker's unit.
+fn Unit.take_back(mut u: Unit, mut job: Quantum) {
+    let sent = std.mem.take(mut job.units[0].from_dsp)
+    for i in (if job.old_mail { 1u64 } else { 0 })..sent.len() { u.from_dsp.push(sent[i]) }
+    u.to_high = job.units[0].to_high
+    u.to_low = job.units[0].to_low
+    u.to_dsp = job.units[0].to_dsp
+    if job.units[0].execution.dsp_interrupts_sent > job.interrupts_before { u.control |= DSP_IRQ }
+    u.control |= job.units[0].control & HALT
+    u.program = job.units[0].program
+    u.core = std.mem.take(mut job.units[0].core)
+    u.registers = std.mem.take(mut job.units[0].registers)
+    // The CPU's side counted these two meanwhile.
+    let (taken, cleared) = (u.execution.dsp_mail_taken, u.execution.dsp_interrupts_cleared)
+    u.execution = std.mem.take(mut job.units[0].execution)
+    u.execution.dsp_mail_taken += taken
+    u.execution.dsp_interrupts_cleared += cleared
+    u.next_step = job.units[0].next_step
+}
+
+/// The CPU took a mail while a quantum runs. The program may have waited for that.
+fn Unit.acknowledge_fast_mail(mut u: Unit) {
+    if !u.fast.is_empty() { u.fast[0].consumed_mail = u.fast[0].end.is_some() }
+}
+
+/// Keeps a write that the DSP could see for the end of the quantum in flight. Returns whether
+/// nothing of it is left to do now.
+fn Unit.defer_write(mut u: Unit, offset: u64, mask: u16, bits: u16) -> bool {
+    if u.fast.is_empty() || u.fast[0].end is .None { return false }
+    match offset {
+        0x00 | 0x02 => {
+            u.fast[0].pending_writes.push(PendingWrite { offset, mask, bits })
+            false
+        }
+        0x0a => {
+            // This clears the interrupts that the CPU has seen. One that the quantum raises comes
+            // when that ends.
+            let changes = (mask & (HALT | SELECT)) | (bits & (INTERRUPT_DSP | RESET))
+            if changes != 0 { u.fast[0].pending_writes.push(PendingWrite { offset, mask: changes, bits: bits & changes }) }
+            u.write_control_bits(mask & MASKS, bits & (STATUSES | MASKS))
+            true
+        }
+        0x04 | 0x06 | 0x3a => true
+        _ => false
+    }
+}

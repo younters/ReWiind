@@ -1,0 +1,512 @@
+/// Running blocks. A chain is one call of the entry code: blocks go on to each other by themselves
+/// until a limit, a missing block or an instruction for the interpreter ends it.
+///
+/// Helpers take the machine and the `Jit` while a chain runs, so the program that holds both runs it:
+///
+///     let run = Run.new()
+///     if with both { Jit.start } {
+///         loop {
+///             let .Some(call) = with both { Jit.next_chain } else { break }
+///             Blocks.enter(call.entry_code, mut run.chain, call.block)
+///             let settled = with both { Jit.settle }
+///             while settled is .Built(built) {
+///                 enter the recompiled region
+///                 settled = with both { Jit.after_built }
+///             }
+///             if settled == .Over { break }
+///         }
+///         with both { Jit.finish }
+///     }
+///
+/// `run` must stay where it is during a call. Recompiled code runs from here in place of a return to the
+/// dispatcher, which would do the same. It never calls blocks itself, so the host's stack stays as deep
+/// as it is.
+namespace jit
+
+pub shareable extern service Blocks {
+    @indirect fn enter(entry_code: u64, mut chain: Chain, block: u64)
+}
+
+/// The addresses that blocks use. The guest's MEM1 and the bits of its watched blocks, and where
+/// stores mark changed pages, or 0.
+@derive(Copy)
+pub struct Places {
+    pub record: u64
+    pub mem1: u64
+    pub watched1: u64
+    pub changed_pages: u64
+}
+
+const NO_CHAIN: Chain = Chain {
+    record: 0, mem1: 0, watched1: 0, changed_pages: 0, targets: 0, admitted: 0, unserviced: 0, executed: 0, loads: 0
+    stores: 0, indirect_hits: 0, msr_writes: 0, loop_turns: 0, lengths: [0; 6], mask: 0, quiet: 0, interval: 0
+    last_pc: 0, block: 0, ended: 0, completed: 0
+}
+
+/// Where a chain begins.
+@derive(Copy)
+struct Start {
+    length: u32
+    /// Past the check of the block's page, unless that is still to be made.
+    entry: u64
+}
+
+/// How a run goes on.
+@derive(Copy, Eq)
+pub enum Settled {
+    /// The dispatcher decides.
+    Over
+    /// With `next_chain`.
+    Blocks
+    /// With recompiled code, and then with `after_built`.
+    Built(Built)
+}
+
+/// The recompiled code that blocks called last, by address.
+struct BuiltCache {
+    addresses: Vec<u32>
+    /// `Built.entry` of each, and after them how often each may still be called before the `Jit` looks whether to
+    /// adopt it: 1 for now, 0 for never.
+    entries: Vec<u32>
+    /// What the program ran under when they were found.
+    keys: Option<Keys>
+}
+
+const BUILT_ENTRIES: u64 = 256
+
+@inline
+fn built_slot(address: u32) -> u64 { (address >> 2).to_u64() & (BUILT_ENTRIES - 1) }
+
+fn BuiltCache.new() -> BuiltCache {
+    BuiltCache {
+        addresses: std.Vec.filled(BUILT_ENTRIES, NO_ADDRESS), entries: std.Vec.filled(BUILT_ENTRIES * 2, 0u32)
+        keys: .None
+    }
+}
+
+/// A run of blocks, from the dispatcher and back to it.
+pub struct Run {
+    pub chain: Chain
+    deadline: u64
+    next: Start
+    executed: u64
+    calls: u64
+    fallbacks: u64
+    /// Chains that found the next block here, those where the last block knew it, and those that found
+    /// none.
+    hits: u64
+    known: u64
+    misses: u64
+    /// Recompiled code that blocks called, how often a block went on after it without the `Jit`, and the
+    /// stores before the last change of `chain.changed_pages`, which count apart.
+    built_calls: u64
+    built_returns: u64
+    stores_before: u64
+}
+
+@derive(Copy)
+pub struct Call {
+    pub entry_code: u64
+    pub block: u64
+}
+
+/// Whether a block may start at an address, before anything is taken out for a closer look.
+@inline
+pub fn Jit.may_start(mut j: Jit, address: u32) -> bool {
+    if address & 3 == 0 && j.addresses.may_have(address) { return true }
+    j.stats.outer_probe_misses += 1
+    j.stats.outer_probe_filtered += 1
+    false
+}
+
+/// The block to run at the program counter. `None` if there is none, or its page is not mapped as it was.
+fn Jit.enter<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu) -> Option<Start> {
+    let address = cpu.pc
+    if !j.may_start(address) { return .None }
+    let keys = m.code_keys(mut cpu)
+    let found: Option<u64> = if j.trampoline.is_some() { j.find(address, keys) } else { .None }
+    if found.is_some() { j.refresh_targets(keys) }
+    if found is .Some(block) { if j.is_mapped(mut m, mut cpu, block) { return .Some(j.start_of(block)) } }
+    j.stats.outer_probe_misses += 1
+    .None
+}
+
+@inline
+fn Jit.start_of(j: Jit, block: u64) -> Start { Start { length: j.blocks[block].length, entry: j.blocks[block].entry } }
+
+@inline
+fn Jit.targets_for(j: Jit, msr: u32) -> u64 needs { System } { System.of_targets(j.tables[table_for(msr)].targets) }
+
+/// `enter` after recompiled code, for the usual case: the table for indirect branches has the block, and
+/// was filled under what the program runs under now. As for an indirect branch, the entry checks the page
+/// of paged code, and leaves the chain before the block if that is not known to be mapped.
+fn Jit.reenter<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu) -> Option<Start> {
+    if !m.bats_are_current() || cpu.pc & 3 != 0 { return .None }
+    let keys = m.code_keys(mut cpu)
+    let which = table_for(keys.msr)
+    if j.tables[which].epoch != j.epoch || j.tables[which].keys != .Some(keys) { return .None }
+    let target = j.tables[which].targets[target_slot(cpu.pc, j.layout.target_bits)]
+    if target.address != cpu.pc { return .None }
+    j.stats.built_returns += 1
+    if j.trampoline.is_none() { return .None }
+    .Some(Start { length: target.length, entry: target.entry })
+}
+
+/// The recompiled code at `address` that the dispatcher would run there. Paged code is left to it.
+fn Jit.built_at<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32) -> Option<Built> {
+    if !m.bats_are_current() || address & 3 != 0 { return .None }
+    let keys = m.code_keys(mut cpu)
+    let slot = built_slot(address)
+    if j.built.addresses[slot] == address && j.built.keys == .Some(keys) { return .Some(Built { entry: j.built.entries[slot] }) }
+    let .Some(physical) = m.code_through_bat(cpu, address) else { return .None }
+    let .Some(built) = m.built_code(physical) else { return .None }
+    if (j.adoption.on || m.is_passed_over(physical)) && j.find(address, keys).is_some() { return .None }
+    if j.built.keys != .Some(keys) {
+        std.slice.fill(mut j.built.addresses, NO_ADDRESS)
+        j.built.keys = .Some(keys)
+    }
+    j.built.addresses[slot] = address
+    j.built.entries[slot] = built.entry
+    j.built.entries[BUILT_ENTRIES + slot] = if j.adoption.on { CALLS_TO_ADOPT } else { 0 }
+    .Some(built)
+}
+
+/// Where blocks wait for the recompiled code that they called to return, or an address that no code has. The
+/// driver of direct functions need not look for a region there: `after_built` looks for both kinds of code.
+@inline
+pub fn Jit.waiting_at(j: Jit) -> u32 { j.waits_at }
+
+/// Tells the `Jit` that address, which a `Trip` may have changed.
+@inline
+pub fn Jit.wait_at(mut j: Jit, address: u32) { j.waits_at = address }
+
+/// A run for `Jit.start` to begin. One is enough for all: they follow each other.
+pub fn Run.new() -> Run {
+    Run {
+        chain: NO_CHAIN, deadline: 0, next: Start { length: 0, entry: 0 }, executed: 0, calls: 0, fallbacks: 0, hits: 0, known: 0
+        misses: 0, built_calls: 0, built_returns: 0, stores_before: 0
+    }
+}
+
+/// Looks for a block at the program counter and begins a run there. False if the interpreter must run the
+/// instruction.
+pub fn Jit.start<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, mut run: Run, places: Places, deadline: u64) -> bool needs { System } {
+    let .Some(next) = j.enter(mut m, mut cpu) else { return false }
+    let targets = j.targets_for(cpu.msr)
+    m.renew_limits(mut cpu, deadline)
+    run = Run.new()
+    run.chain.record = places.record
+    run.chain.mem1 = places.mem1
+    run.chain.watched1 = places.watched1
+    run.chain.changed_pages = places.changed_pages
+    run.chain.targets = targets
+    run.deadline = deadline
+    run.next = next
+    true
+}
+
+/// What follows recompiled code: the block to go on with, more recompiled code, or the dispatcher.
+/// `changed_pages` is where stores mark the pages they change now, or 0.
+pub fn Jit.after_built<M: Console + ?Discard>(
+    mut j: Jit, mut m: M, mut cpu: ppc.Cpu, mut run: Run, changed_pages: u64,
+) -> Settled needs { System } {
+    j.waits_at = NO_ADDRESS
+    if m.block_limits().time >= run.deadline || m.wants_stop() { return .Over }
+    // No block starts where code is bound, so the order of the two does not matter.
+    let next = j.reenter(mut m, mut cpu)
+    if next.is_none() {
+        if j.built_at(mut m, mut cpu, cpu.pc) is .Some(built) {
+            j.waits_at = cpu.lr & ~3
+            return .Built(built)
+        }
+        // Anything may have changed meanwhile: enter as if for the first time.
+        let _ = m.note_step_arrival(mut cpu, run.deadline)
+        next = j.enter(mut m, mut cpu)
+    } else if m.note_step_arrival(mut cpu, run.deadline) { next = j.enter(mut m, mut cpu) }
+    let .Some(start) = next else { return .Over }
+    run.next = start
+    run.chain.targets = j.targets_for(cpu.msr)
+    m.renew_limits(mut cpu, run.deadline)
+    j.mark_pages(mut run, changed_pages)
+    .Blocks
+}
+
+/// Where stores of the next chain mark the pages they change, or 0. Stores count apart while they do.
+@inline
+pub fn Jit.mark_pages(mut j: Jit, mut run: Run, changed_pages: u64) {
+    if (run.chain.changed_pages != 0) != (changed_pages != 0) {
+        if run.chain.changed_pages != 0 { j.marking_stores += run.chain.stores - run.stores_before }
+        run.stores_before = run.chain.stores
+    }
+    run.chain.changed_pages = changed_pages
+}
+
+/// Prepares the next chain. `None` if its first block would run past something that is due.
+pub fn Jit.next_chain<M: Console + ?Discard>(mut j: Jit, m: M, cpu: ppc.Cpu, mut run: Run) -> Option<Call> {
+    let limits = m.block_limits()
+    match run.admit(limits, m.memory_mask(cpu), m.clears_interrupts_quietly()) {
+        .Deadline => {
+            j.stats.admit_fail_deadline += 1
+            j.split_at = std.num.min(run.deadline, limits.hardware_due)
+            return .None
+        }
+        .Hardware => {
+            j.stats.admit_fail_hardware += 1
+            j.split_at = std.num.min(run.deadline, limits.hardware_due)
+            return .None
+        }
+        .Interval => {
+            j.stats.admit_fail_interval += 1
+            return .None
+        }
+        .Runs => {}
+    }
+    let .Some(entry_code) = j.trampoline else { return .None }
+    .Some(Call { entry_code, block: run.next.entry })
+}
+
+/// Whether the next chain may run, or what its first block would run past.
+@derive(Copy, Eq)
+enum Admitted { Runs, Deadline, Hardware, Interval }
+
+/// Sets the limits of the next chain, unless it may not run. Nothing here can wrap, whatever the times are: each
+/// line relies on what the ones before it let through, and "admission at the ends of time" tests that.
+@inline
+@overflow(wrap)
+fn Run.admit(mut run: Run, limits: Limits, mask: u32, quiet: bool) -> Admitted {
+    let cost = limits.cycles_per_instruction
+    let length = run.next.length
+    let cycles = length.to_u64() * cost
+    if limits.time > run.deadline || cycles > run.deadline - limits.time { return .Deadline }
+    if limits.time + cycles - cost >= limits.hardware_due { return .Hardware }
+    if limits.interval + length > SERVICE { return .Interval }
+    // What ends by the deadline, and starts before the event.
+    let before_event = (limits.hardware_due - 1 - limits.time).saturating_add(cost)
+    run.chain.admitted = std.num.min(std.num.min(run.deadline - limits.time, before_event) / cost, 0xffff_ffff - LONGEST)
+    run.chain.unserviced = unserviced(limits, run.chain.changed_pages != 0)
+    run.chain.executed = 0
+    run.chain.mask = mask
+    run.chain.quiet = if quiet { 1 } else { 0 }
+    run.chain.interval = limits.interval
+    run.chain.ended = 0
+    run.chain.completed = 0
+    .Runs
+}
+
+// From blocks to recompiled code and back, without the `Jit` and the machine.
+
+/// What `settle` and `after_built` need of the `Jit` and the machine for the usual way: the recompiled code was
+/// called before, and leads back to a block. It holds only until one of the two is used again: then the
+/// program must clear it, or anything here may be old.
+@repr(C)
+@derive(Copy)
+pub struct Trip {
+    /// The code that enters blocks, or 0 while nothing else here holds.
+    pub entry_code: u64
+    /// The next event of the hardware, and when `note_step_arrival` wants to know of an arrival again.
+    hardware_due: u64
+    step_due: u64
+    cycles_per_instruction: u64
+    /// `BuiltCache`, or 0 if it was filled under something else.
+    built_addresses: u64
+    built_entries: u64
+    /// The blocks for indirect branches, or 0 likewise.
+    targets: u64
+    /// The epoch of these blocks.
+    epoch: u64
+    /// The bits of the MSR that select code.
+    msr: u32
+    /// 1 or 0: a `bool` would be checked at each exported call.
+    quiet: u8
+    /// `Layout.target_bits`.
+    target_bits: u8
+}
+
+pub const NO_TRIP: Trip = Trip {
+    entry_code: 0, hardware_due: 0, step_due: 0, cycles_per_instruction: 1, built_addresses: 0, built_entries: 0, targets: 0, epoch: 0, msr: 0
+    quiet: 0, target_bits: 0
+}
+
+/// A `Trip` for now. The machine must have nothing to do before the next block or recompiled code.
+pub fn Jit.trip<M: Console + ?Discard>(j: Jit, mut m: M, mut cpu: ppc.Cpu, step_due: u64) -> Trip needs { System } {
+    let .Some(entry_code) = j.trampoline else { return NO_TRIP }
+    if !m.bats_are_current() || m.wants_stop() { return NO_TRIP }
+    let keys = m.code_keys(mut cpu)
+    let limits = m.block_limits()
+    let which = table_for(keys.msr)
+    let built = j.built.keys == .Some(keys)
+    Trip {
+        entry_code, hardware_due: limits.hardware_due, step_due, cycles_per_instruction: limits.cycles_per_instruction
+        built_addresses: if built { System.of_words(j.built.addresses) } else { 0 }
+        built_entries: if built { System.of_words(j.built.entries) } else { 0 }
+        targets: if j.tables[which].epoch == j.epoch && j.tables[which].keys == .Some(keys) { System.of_targets(j.tables[which].targets) } else { 0 }
+        epoch: j.epoch, msr: keys.msr, quiet: if m.clears_interrupts_quietly() { 1 } else { 0 }, target_bits: j.layout.target_bits.to_u8()
+    }
+}
+
+/// Brings a `Trip` made earlier in this run to now, for a program whose code maps are current. False if it leads elsewhere
+/// now: then `Jit.trip` must make another.
+pub fn Jit.renew_trip<M: Console + ?Discard>(j: Jit, m: M, mut trip: Trip, bats: u64, code: u64, step_due: u64) -> bool {
+    if !m.bats_are_current() || m.wants_stop() || trip.epoch != j.epoch { return false }
+    let keys = Keys { msr: trip.msr, bats, code }
+    let table = table_for(keys.msr)
+    if trip.built_addresses != 0 && j.built.keys != .Some(keys) { return false }
+    if trip.targets != 0 && (j.tables[table].epoch != j.epoch || j.tables[table].keys != .Some(keys)) { return false }
+    trip.hardware_due = m.block_limits().hardware_due
+    trip.step_due = step_due
+    trip.quiet = if m.clears_interrupts_quietly() { 1 } else { 0 }
+    true
+}
+
+@inline
+fn Trip.selects(trip: Trip, cpu: ppc.Cpu) -> bool { cpu.pc & 3 == 0 && cpu.msr & (ppc.MSR_IR | ppc.MSR_PR) == trip.msr }
+
+/// `settle` for a chain that led to recompiled code. Gives its entry, and the instructions since the last
+/// service. The caller lets the time of the chain pass, and drops the limits if `chain.msr_writes` is not 0
+/// and may have changed them.
+/// `.None` if `settle` must look, with everything as it was. `time` and `back_limit` are those before the chain.
+@inline
+@overflow(wrap)
+pub fn Run.settle_to_built(mut run: Run, trip: Trip, cpu: ppc.Cpu, time: u64, back_limit: u64) -> Option<(Built, u32)> needs { std.Unsafe } {
+    if trip.built_addresses == 0 || run.chain.ended != 0 || !trip.selects(cpu) { return .None }
+    let now = time + run.chain.executed * trip.cycles_per_instruction
+    let backward = cpu.pc <= run.chain.last_pc
+    // `admit` keeps a chain before its deadline. If one ran on past the end of time, `settle` traps.
+    if now < time { return .None }
+    if now >= trip.hardware_due || run.chain.interval >= SERVICE || now >= run.deadline { return .None }
+    if backward && (now >= back_limit || run.chain.changed_pages != 0) { return .None }
+    let addresses: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(trip.built_addresses)
+    let entries: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(trip.built_entries)
+    let slot = built_slot(cpu.pc)
+    if addresses.read_at(slot) != cpu.pc { return .None }
+    let left = entries.read_at(BUILT_ENTRIES + slot)
+    if left != 0 {
+        if left == 1 { return .None }
+        entries.write_at(BUILT_ENTRIES + slot, left - 1)
+    }
+    run.calls += 1
+    run.executed += run.chain.executed
+    run.built_calls += 1
+    .Some((Built { entry: entries.read_at(slot) }, if backward { 0 } else { run.chain.interval }))
+}
+
+/// `after_built` and `next_chain` for recompiled code that led back to a block. `.None` if they must look.
+/// The limits of the machine must be current.
+@inline
+@overflow(wrap)
+pub fn Run.return_to_blocks(
+    mut run: Run, trip: Trip, cpu: ppc.Cpu, time: u64, back_limit: u64, interval: u32, mask: u32, changed_pages: u64
+) -> Option<Call> needs { std.Unsafe } {
+    if trip.targets == 0 || time >= run.deadline || time >= trip.step_due || run.chain.changed_pages != changed_pages || !trip.selects(cpu) {
+        return .None
+    }
+    let targets: std.ffi.Ptr<Target> = std.ffi.Ptr.from_raw(trip.targets)
+    let target = targets.read_at(target_slot(cpu.pc, trip.target_bits.to_u32()))
+    if target.address != cpu.pc { return .None }
+    run.next = Start { length: target.length, entry: target.entry }
+    run.chain.targets = trip.targets
+    let limits = Limits { time, hardware_due: trip.hardware_due, back_limit, cycles_per_instruction: trip.cycles_per_instruction, interval }
+    if run.admit(limits, mask, trip.quiet != 0) != .Runs { return .None }
+    run.built_returns += 1
+    .Some(Call { entry_code: trip.entry_code, block: target.entry })
+}
+
+/// What follows a chain: its time, a service if one is due, and the search for the code to go on with.
+pub fn Jit.settle<M: Console + ?Discard>(
+    mut j: Jit, mut m: M, mut cpu: ppc.Cpu, mut run: Run, follow: |mut M, mut ppc.Cpu, move Follow| -> bool
+) -> Settled needs { CodePages } {
+    run.calls += 1
+    run.executed += run.chain.executed
+    m.pass_block_time(run.chain.executed, run.chain.interval)
+    if run.chain.ended != 0 {
+        m.drop_limits()
+        if run.chain.ended == LEFT { follow(mut m, mut cpu, .PortStore(run.chain.last_pc)) }
+        j.settle_inside(cpu, mut run)
+        return .Over
+    }
+    let limits = m.block_limits()
+    let backward = cpu.pc <= run.chain.last_pc
+    let due = limits.time >= limits.hardware_due || limits.interval >= SERVICE
+        || backward && (limits.time >= limits.back_limit || run.chain.changed_pages != 0)
+    if due { if !follow(mut m, mut cpu, .Service(run.deadline)) { return .Over } }
+    else if backward { m.pass_block_time(0, 0) }
+    if m.block_limits().time >= run.deadline { return .Over }
+
+    let address = cpu.pc
+    if address & 3 == 0 {
+        // The clock may stay behind, as it does between two regions of recompiled code.
+        let adopted = j.adopts(mut m, mut cpu, address)
+        if !adopted && j.built_at(mut m, mut cpu, address) is .Some(built) {
+            if run.chain.msr_writes != 0 { m.drop_limits() }
+            run.built_calls += 1
+            j.waits_at = cpu.lr & ~3
+            return .Built(built)
+        }
+        let keys = m.code_keys(mut cpu)
+        let next = try { j.successor(run.chain.block, address, keys)? } catch { Dropped { .. } => return .Over }
+        if next is .Some(next) && j.is_mapped(mut m, mut cpu, next.block) {
+            run.hits += 1
+            if next.known { run.known += 1 }
+            run.next = j.start_of(next.block)
+            return .Blocks
+        }
+    }
+    run.misses += 1
+    .Over
+}
+
+/// After a chain that ended inside a block.
+fn Jit.settle_inside(mut j: Jit, cpu: ppc.Cpu, mut run: Run) {
+    let completed = run.chain.completed
+    if completed != 0 && j.live.get_cloned(run.chain.block) is .Some(block) {
+        let ran = NEVER >> (64 - completed)
+        run.chain.loads += (j.blocks[block].loads & ran).popcount()
+        run.chain.stores += (j.blocks[block].stores & ran).popcount()
+    }
+    if run.chain.ended == LEFT {
+        j.continues = cpu.pc
+    } else {
+        run.fallbacks += 1
+        j.continues = cpu.pc.wrapping_add(4)
+    }
+}
+
+/// Ends a run. False if nothing ran and nothing is due, so that the interpreter must run the
+/// instruction.
+pub fn Jit.finish<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, run: Run) -> bool {
+    if run.executed != 0 || run.fallbacks != 0 { m.finish_block_run(mut cpu) }
+    if run.chain.msr_writes != 0 { m.drop_limits() }
+    let blocks: u64 = 0
+    for i in 0..6 {
+        blocks += run.chain.lengths[i]
+        j.stats.retire_len_buckets[i] += run.chain.lengths[i]
+    }
+    let native = blocks.saturating_sub(run.calls)
+    j.stats.run_jit_entries += 1
+    j.stats.built_calls += run.built_calls
+    j.stats.built_returns += run.built_returns
+    j.stats.block_invocations += blocks
+    j.stats.successor_hits += native + run.hits
+    j.stats.successor_cache_hits += run.known
+    j.stats.native_link_hits += native
+    j.stats.native_indirect_hits += run.chain.indirect_hits
+    j.stats.pinned_loop_iters += run.chain.loop_turns
+    j.stats.op_mtmsr_inline += run.chain.msr_writes
+    j.stats.op_mtmsr_ok += run.chain.msr_writes
+    j.stats.successor_misses += run.misses
+    j.stats.instructions_executed += run.executed
+    j.stats.fallbacks += run.fallbacks
+    j.loads += run.chain.loads
+    j.stores += run.chain.stores
+    if run.chain.changed_pages != 0 { j.marking_stores += run.chain.stores - run.stores_before }
+    run.executed != 0 || m.block_limits().time >= run.deadline || m.wants_stop()
+}
+
+/// Takes back what `settle_to_built` or `return_to_blocks` counted. A test then does the same without a `Trip`.
+fn Run.forget_settle(mut run: Run) {
+    run.calls -= 1
+    run.executed -= run.chain.executed
+    run.built_calls -= 1
+}
+
+fn Run.forget_return(mut run: Run) { run.built_returns -= 1 }

@@ -1,0 +1,1104 @@
+/// The Metal executor of `gfx` command lists.
+///
+/// Objects are made by calls and named by `gfx` ids; lists are executed into one unretained
+/// command buffer per submission, signalled with its serial on the shared event. A list that ends
+/// in a present record into the window's surface hands its picture to the presenter.
+///
+/// A list's spans live in its host rings and are copied once into shared Metal chunks at
+/// submission.
+namespace metal
+
+/// How the executor is set up.
+pub struct Options {
+    /// The canvas the presentation viewport is given in.
+    pub width: u32
+    pub height: u32
+    /// Fields that may be in flight before `submit` waits.
+    pub frames_in_flight: u32 = 3
+    /// Take depth compare and write from each draw record instead of the pipeline. Off in the
+    /// reference profile, which bakes them into every pipeline.
+    pub separate_depth_state: bool = false
+    /// A binary archive file.
+    pub archive_path: Option<str> = .None
+    /// The window's layer; replay has none and reads offscreen targets.
+    pub layer: Option<Layer> = .None
+    /// Without a layer: draw presentations into exported surfaces for this sink.
+    pub export: Option<Sink> = .None
+}
+
+/// A presentation request: the target itself is made by the presenter.
+@derive(Copy)
+priv struct Surface { live: bool = false, width: u32 = 0, height: u32 = 0, presentation: u64 = 0, serial: u64 = 0 }
+
+@derive(Copy)
+priv enum Release { Texture(gfx.Texture), Sampler(gfx.Sampler), Pipeline(gfx.Pipeline) }
+
+/// An error scope. Command buffers submitted while it is open belong to it.
+priv struct Scope {
+    id: u64
+    filter: gfx.ErrorFilter
+    open: bool = true
+    /// The first and last serials submitted while it was open, or 0.
+    first: u64 = 0
+    last: u64 = 0
+    message: Option<str> = .None
+}
+
+@derive(Copy)
+priv enum Completion { Work, Read(gfx.ReadSlot), Scope(u64) }
+
+/// An asynchronous call that settles once `serial` completes.
+@derive(Copy)
+priv struct Job { serial: u64, ticket: u64, completion: Completion }
+
+@derive(Copy)
+priv struct Compile { compilation: Compilation, ticket: u64 }
+
+pub struct Metal {
+    device: Device
+    caps: DeviceCaps
+    queue: Queue
+    rings: Rings
+    /// The submitted list's chunks after the copy into Metal memory, ring after ring from
+    /// `ring_start`.
+    staged: Vec<Staged>
+    ring_start: [u64; 4]
+    texture_ids: gfx.Ids<gfx.Texture>
+    textures: Vec<Texture>
+    surfaces: Vec<Surface>
+    spares: Spares
+    sampler_ids: gfx.Ids<gfx.Sampler>
+    samplers: Vec<Obj>
+    shader_ids: gfx.Ids<gfx.Shader>
+    shaders: Vec<Obj>
+    pipeline_ids: gfx.Ids<gfx.Pipeline>
+    pipelines: Vec<Pipeline>
+    read_ids: gfx.Ids<gfx.ReadSlot>
+    slots: Vec<ReadSlot>
+    releases: Vec<Release>
+    compiles: Vec<Compile>
+    jobs: Vec<Job>
+    /// In the order they were pushed; a popped one stays until it settles.
+    scopes: Vec<Scope>
+    next_scope: u64
+    settled: std.VecDeque<gfx.Settlement>
+    depth_states: DepthStates
+    separate_depth_state: bool
+    archive: Option<Archive>
+    presenter: Presenter
+    /// The last submission's presentation, sent once the lock is let go.
+    handoff: u64
+    /// The drawable for the next presentation, and whether somebody waits for one.
+    drawable: Option<Drawable>
+    fetches: bool
+    /// Read the next presentation's drawable back too.
+    capture_next: bool
+    /// Clears of textures the list being encoded reads before anything wrote them, or nil.
+    early: Obj
+    frames: std.VecDeque<u64>
+    frame_limit: u32
+    width: u32
+    height: u32
+    /// The most fields in flight at once, and how often `submit` waited for one.
+    pub peak_in_flight: u64
+    pub throttle_waits: u64
+}
+
+pub fn Metal.new(device: Device, options: Options) -> Metal needs { Sys } fails { Error } {
+    if options.frames_in_flight == 0 { fail Error { kind: .Validation, message: "invalid fields in flight" } }
+    let (width, height) = (options.width, options.height)
+    if width == 0 || height == 0 || width > MAX_TEXTURE_SIZE || height > MAX_TEXTURE_SIZE {
+        fail Error { kind: .Validation, message: "invalid surface size" }
+    }
+    let queue = Queue.new(device)?
+    let presenter = Presenter.new(device, queue.event, options.layer, options.export, options.frames_in_flight)
+    let archive: Option<Archive> = match options.archive_path {
+        .Some(path) => Archive.open(device, path)
+        .None => .None
+    }
+    Metal {
+        device, caps: device.caps(), queue, rings: Rings.new(), staged: Vec.new(), ring_start: [0; 4]
+        texture_ids: gfx.Ids.new(), textures: Vec.new(), surfaces: Vec.new(), spares: Spares {}
+        sampler_ids: gfx.Ids.new(), samplers: table(NIL), shader_ids: gfx.Ids.new(), shaders: table(NIL)
+        pipeline_ids: gfx.Ids.new(), pipelines: table(Pipeline {}), read_ids: gfx.Ids.new(), slots: table(ReadSlot {})
+        releases: Vec.new(), compiles: Vec.new(), jobs: Vec.new(), scopes: Vec.new(), next_scope: 0
+        settled: std.VecDeque.new(), depth_states: DepthStates {}, separate_depth_state: options.separate_depth_state
+        archive, presenter, handoff: 0, drawable: .None, fetches: false, capture_next: false, early: NIL, frames: std.VecDeque.new()
+        frame_limit: options.frames_in_flight, width, height, peak_in_flight: 0, throttle_waits: 0
+    }
+}
+
+/// Finishes all submitted work and frees everything but the device.
+pub fn Metal.close(mut m: Metal) needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    m.presenter.close()
+    m.drop_drawable()
+    m.poll(true)
+    let serial = m.queue.submitted
+    m.queue.reap(serial)
+    m.release_deferred()
+    m.spares.clear(mut m.queue, serial)
+    for texture in m.textures { if !texture.object.is_nil() { texture.retire(mut m.queue, serial) } }
+    for surface in m.surfaces { if surface.presentation != 0 { m.queue.discard(.Presentation(surface.presentation), serial) } }
+    for sampler in m.samplers { let_go(sampler) }
+    for shader in m.shaders { let_go(shader) }
+    for pipeline in m.pipelines {
+        let_go(pipeline.state)
+        let_go(pipeline.depth)
+    }
+    for slot in m.slots { if slot.buffer is .Some(buffer) { let_go(buffer.object) } }
+    m.depth_states.close()
+    m.rings.close()
+    if std.mem.take(mut m.archive) is .Some(archive) { archive.close() }
+    m.queue.close()
+}
+
+/// The canvas size of later presentations (the window's owner resizes the layer).
+pub fn Metal.set_canvas(mut m: Metal, width: u32, height: u32) {
+    m.width = width
+    m.height = height
+}
+
+/// Reads the next presentation's drawable back as well, for `surface_pixels`. The window's layer
+/// must not be framebuffer-only.
+pub fn Metal.capture_next_present(mut m: Metal) { m.capture_next = true }
+
+/// The presented surface's BGRA rows: the offscreen target, or a captured drawable. Waits for the
+/// presentation.
+pub fn Metal.surface_pixels(mut m: Metal, id: gfx.Texture) -> Pixels needs { Sys } fails { Error } {
+    let surface = m.surfaces[m.surface(id)]
+    if surface.presentation == 0 { fail Error { kind: .Internal, message: "no presentation" } }
+    m.queue.wait(surface.serial)
+    presentation_pixels(surface.presentation, m.queue.failed(surface.serial))?
+}
+
+/// GPU duration of a pending offscreen submission, for pass timing. Call it right after `submit`,
+/// before polling or waiting can retire the timestamps.
+pub fn Metal.submission_gpu_seconds(m: Metal, serial: u64) -> Option<f64> needs { Sys } { m.queue.submission_gpu_seconds(serial) }
+
+// Tables.
+
+priv fn Metal.surface(m: Metal, id: gfx.Texture) -> u64 {
+    assert m.texture_ids.valid(id) && m.is_surface(id)
+    id.slot()
+}
+
+priv fn Metal.is_surface(m: Metal, id: gfx.Texture) -> bool { id.slot() < m.surfaces.len() && m.surfaces[id.slot()].live }
+
+/// The table index of a live object. Each traps on an unknown id.
+@inline
+priv fn Metal.texture(m: Metal, id: gfx.Texture) -> u64 {
+    let at = id.slot()
+    assert m.texture_ids.valid(id) && at < m.textures.len() && !m.textures[at].object.is_nil()
+    at
+}
+
+@inline
+priv fn Metal.sampler(m: Metal, id: gfx.Sampler) -> Obj {
+    assert m.sampler_ids.valid(id)
+    m.samplers[id.slot()]
+}
+
+@inline
+priv fn Metal.pipeline(m: Metal, id: gfx.Pipeline) -> Pipeline {
+    assert m.pipeline_ids.valid(id)
+    m.pipelines[id.slot()]
+}
+
+priv fn Metal.slot(m: Metal, id: gfx.ReadSlot) -> u64 {
+    assert m.read_ids.valid(id)
+    id.slot()
+}
+
+/// An object table. Ids start at slot 1, so slot 0 stays unused.
+priv fn table<T>(move unused: T) -> Vec<T> {
+    let objects = Vec.new<T>()
+    objects.push(move unused)
+    objects
+}
+
+/// Puts `object` at `at`, which is at most one past the end.
+priv fn put(mut table: Vec<Obj>, at: u64, object: Obj) { if at == table.len() { table.push(object) } else { table[at] = object } }
+
+// Errors.
+
+priv fn status_of(filter: gfx.ErrorFilter) -> gfx.Status {
+    match filter {
+        .Validation => .Validation
+        .OutOfMemory => .OutOfMemory
+        .Internal => .Internal
+    }
+}
+
+/// Gives `error` to the innermost scope that catches it, else prints it. The error of a command
+/// buffer belongs to the scopes open when `serial` was submitted; 0 is for the scopes open now.
+priv fn Metal.report(mut m: Metal, error: Error, serial: u64) needs { Sys } {
+    let at = m.scopes.len()
+    while at > 0 {
+        at -= 1
+        let (first, last) = (m.scopes[at].first, m.scopes[at].last)
+        let covers = if serial == 0 { m.scopes[at].open } else { first != 0 && first <= serial && serial <= last }
+        if !covers || m.scopes[at].filter != error.kind { continue }
+        if m.scopes[at].message is .None { m.scopes[at].message = .Some(error.message.clone()) }
+        return
+    }
+    report_line(error.text())
+}
+
+priv fn Metal.take_queue_errors(mut m: Metal) needs { Sys } {
+    for failure in m.queue.take_failures() { m.report(failure.error, failure.serial) }
+}
+
+// Textures.
+
+priv fn Metal.make_texture(mut m: Metal, id: gfx.Texture, desc: gfx.TextureDesc) needs { Sys } fails { Error } {
+    let at = id.slot()
+    assert m.texture_ids.valid(id)
+    while m.textures.len() <= at { m.textures.push(Texture {}) }
+    assert m.textures[at].object.is_nil()
+    let done = m.queue.completed()
+    let texture = match m.spares.take(desc, done) {
+        .Some(spare) => spare
+        .None => Texture.create(m.device, desc)?
+    }
+    texture.unwritten = 0xffffffffu32 >> (32 - desc.levels)
+    m.textures[at] = move texture
+}
+
+/// Before a use that keeps or reads what texture `at` holds, other than in the mips just written:
+/// clears the mips nothing has written, ahead of the list being encoded.
+@inline
+priv fn Metal.settle(mut m: Metal, at: u64) needs { Sys } { if m.textures[at].unwritten != 0 { m.clear_unwritten(at) } }
+
+priv fn Metal.clear_unwritten(mut m: Metal, at: u64) needs { Sys } {
+    let levels = std.mem.take(mut m.textures[at].unwritten)
+    if m.early.is_nil() { m.early = m.queue.command_buffer() }
+    let e = Encoder.new(m.device, m.early)
+    e.clear(m.textures[at], levels)
+}
+
+/// Commits the clears `settle` recorded for the submission `serial`, ahead of its own command
+/// buffer.
+priv fn Metal.commit_early(mut m: Metal, serial: u64) needs { Sys } {
+    if m.early.is_nil() { return }
+    Sys.commit(m.early)
+    let work = m.queue.work
+    m.queue.work = Work { kind: .Clear, passes: 1 }
+    m.queue.track(m.early, serial, .None)
+    m.queue.work = work
+    m.early = NIL
+}
+
+priv fn Metal.drop_texture(mut m: Metal, id: gfx.Texture, serial: u64) needs { Sys } {
+    let texture = std.mem.replace(mut m.textures[m.texture(id)], Texture {})
+    m.texture_ids.release(id)
+    m.spares.put(move texture, serial, mut m.queue)
+}
+
+// Encoding.
+
+@inline
+priv fn Metal.set_pipeline(mut m: Metal, mut e: Encoder, id: gfx.Pipeline, depth: Option<gfx.DepthState>) needs { Sys } {
+    let p = m.pipeline(id)
+    if m.separate_depth_state && !p.depth.is_nil() {
+        if depth is .Some(state) { p.depth = m.depth_states.get(m.device, state) }
+    }
+    e.set_pipeline(p.state, p.depth)
+}
+
+/// What a draw binds: fragment textures and samplers by address, and the uniform entry.
+@derive(Copy)
+priv struct Bound { textures: [u64; 17] = [0; 17], samplers: [u64; 16] = [0; 16], uniform: Option<gfx.Entry> = .None }
+
+@inline
+priv fn Metal.bind_entry(mut m: Metal, mut e: Encoder, mut bound: Bound, entry: gfx.Entry, params: [u32]) needs { Sys } {
+    match entry.kind {
+        .Texture => {
+            let slot = texture_slot(entry.binding)
+            assert slot is .Some(_)
+            let at = m.texture(gfx.Texture { bits: entry.id })
+            m.settle(at)
+            bound.textures[slot ?? 0] = m.textures[at].mips(m.device, entry.a, entry.b).address()
+        }
+        .Sampler => {
+            let slot = sampler_slot(entry.binding)
+            assert slot is .Some(_)
+            bound.samplers[slot ?? 0] = m.sampler(gfx.Sampler { bits: entry.id }).address()
+        }
+        .Uniform => {
+            assert entry.binding == 0 && (bound.uniform is .None)
+            bound.uniform = .Some(entry)
+        }
+        .Params => {
+            let slot = buffer_slot(entry.binding)
+            assert slot is .Some(_)
+            e.params(slot ?? 0, params)
+        }
+    }
+}
+
+/// One full-target draw with a utility pipeline, over black. `entries` are bound first.
+priv fn Metal.blit_pass(mut m: Metal, mut e: Encoder, target: gfx.Texture, mip: u32, pipeline: gfx.Pipeline, entries: [gfx.Entry], params: [u32], viewport: Option<[f32; 4]>)
+    needs { Sys } {
+    let at = m.texture(target)
+    let _ = m.textures[at].mark_written(mip)
+    let colour = ColourAttachment { texture: m.textures[at].object, level: mip, start: .Clear, clear: [0.0, 0.0, 0.0, 1.0] }
+    let started = e.begin(.Some(colour), .None, m.textures[at].extent(mip))
+    assert started
+    if viewport is .Some(v) { e.viewport([v[0], v[1], v[2], v[3], 0.0, 1.0]) }
+    m.draw_utility(mut e, pipeline, entries, params)
+    e.finish()
+}
+
+priv fn Metal.draw_utility(mut m: Metal, mut e: Encoder, pipeline: gfx.Pipeline, entries: [gfx.Entry], params: [u32]) needs { Sys } {
+    m.set_pipeline(mut e, pipeline, .None)
+    let bound = Bound {}
+    for entry in entries { m.bind_entry(mut e, mut bound, entry, params) }
+    e.bindings(bound.textures, bound.samplers)
+    e.draw(0, 3, false)
+}
+
+/// A present into an ordinary texture: the picture at the viewport over black, then the list's
+/// overlay over the whole target (the presenter's draws, inline).
+priv fn Metal.present_into(mut m: Metal, mut e: Encoder, p: gfx.Present, overlay: Option<gfx.Overlay>) needs { Sys } {
+    let (entries, used) = p.bindings()
+    let params = p.params ?? [0; 4]
+    let count: u64 = if p.params is .Some(_) { 4 } else { 0 }
+    m.blit_pass(mut e, p.target, 0, p.pipeline, entries[0..used], params[0..count], .Some(p.viewport))
+    if overlay is .Some(o) {
+        m.begin_pass(mut e, gfx.PassDesc { colour: p.target })
+        m.draw_utility(mut e, o.pipeline, [gfx.Entry.texture(0, o.texture, 0, 0), gfx.Entry.sampler(1, p.sampler)], [])
+        e.finish()
+    }
+}
+
+/// A pass that keeps what an attachment nothing has written holds starts from zero.
+priv fn Metal.begin_pass(mut m: Metal, mut e: Encoder, desc: gfx.PassDesc) needs { Sys } {
+    let colour: Option<ColourAttachment> = .None
+    let depth: Option<DepthAttachment> = .None
+    let size: Option<(u32, u32)> = .None
+    let area = desc.area
+    if !desc.depth.is_none() {
+        let at = m.texture(desc.depth)
+        let zero = m.textures[at].mark_written(0) && (desc.depth_start is .Load)
+        if zero { area = gfx.Rect { width: 0, height: 0 } }
+        let start: gfx.Start = if zero { .Clear } else { desc.depth_start }
+        depth = .Some(DepthAttachment { texture: m.textures[at].object, start, clear: if zero { 0.0 } else { desc.clear_depth } })
+        size = .Some(m.textures[at].extent(0))
+    }
+    if !desc.colour.is_none() {
+        let at = m.texture(desc.colour)
+        let zero = m.textures[at].mark_written(desc.colour_mip) && (desc.colour_start is .Load)
+        if zero { area = gfx.Rect { width: 0, height: 0 } }
+        let start: gfx.Start = if zero { .Clear } else { desc.colour_start }
+        colour = .Some(ColourAttachment {
+            texture: m.textures[at].object, level: desc.colour_mip, start, clear: if zero { [0.0; 4] } else { desc.clear_colour }
+        })
+        size = .Some(m.textures[at].extent(desc.colour_mip))
+    }
+    let .Some(extent) = size else {
+        assert false
+        return
+    }
+    let started = e.begin_area(colour, depth, extent, area)
+    assert started
+}
+
+/// Copies the list's written host ring chunks into shared Metal chunks.
+priv fn Metal.stage(mut m: Metal, list: gfx.List, serial: u64) needs { Sys } {
+    m.staged.clear()
+    for index in 0..4 {
+        let ring = gfx.Ring.of(index)
+        m.ring_start[index] = m.staged.len()
+        for chunk in 0..list.host.chunks(ring) {
+            let bytes = list.host.written(ring, chunk)
+            m.staged.push(if bytes.len() == 0 {
+                Staged { buffer: NIL, offset: 0, len: 0 }
+            } else {
+                m.rings.stage(m.device, mut m.queue, ring, bytes, serial)
+            })
+        }
+    }
+}
+
+/// The Metal buffer and offset of `size` staged bytes. Traps on bytes the list never wrote.
+@inline
+priv fn Metal.staged_at(m: Metal, ring: gfx.Ring, chunk: u32, offset: u32, size: u64) -> (Obj, u32) {
+    let index = ring.index()
+    let at = m.ring_start[index] + chunk.to_u64()
+    let end = if index == 3 { m.staged.len() } else { m.ring_start[index + 1] }
+    assert at < end
+    let s = m.staged[at]
+    assert !s.buffer.is_nil() && fits(s.len.to_u64(), offset.to_u64(), size)
+    (s.buffer, s.offset + offset)
+}
+
+/// The bytes a copy of `rect` touches with rows `pitch` bytes apart.
+priv fn bytes_in_rows(rect: gfx.Rect, pitch: u32) -> u64 {
+    let right = rect.width.to_u64() * 4
+    assert right <= pitch.to_u64() && pitch % 4 == 0
+    if rect.width == 0 || rect.height == 0 { 0 } else { (rect.height - 1).to_u64() * pitch.to_u64() + right }
+}
+
+@inline
+priv fn Metal.apply_uniform(m: Metal, mut e: Encoder, uniform: Option<gfx.Entry>, offset: u32) needs { Sys } {
+    if uniform is .Some(u) {
+        let (buffer, at) = m.staged_at(.Uniform, u.a, offset, u.b.to_u64())
+        e.uniform(buffer, at)
+    }
+}
+
+/// Runs the list's records. Gives its present into a window surface, and whether anything else was
+/// encoded.
+priv fn Metal.execute(mut m: Metal, list: gfx.List, serial: u64, mut e: Encoder) -> (Option<gfx.Present>, bool) needs { Sys } {
+    let present: Option<gfx.Present> = .None
+    let encoded = false
+    let uniform: Option<gfx.Entry> = .None
+    let offset: u32 = 0
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        // A present into a window surface is a list's last record.
+        assert present is .None
+        if record is .Present(p) {
+            // The presenter draws a window surface; any other target is drawn here, as on the
+            // other back ends.
+            if m.is_surface(p.target) {
+                present = .Some(p)
+                continue
+            }
+            m.present_into(mut e, p, list.overlay)
+        }
+        encoded = true
+        match record {
+            .Texture { id, desc } => {
+                try { m.make_texture(id, desc)? } catch {
+                    Error { message, .. } => {
+                        report_line("Metal texture record failed: $message")
+                        assert false
+                    }
+                }
+            }
+            .Destroy { id } => m.drop_texture(id, serial)
+            .Upload(u) => m.upload(mut e, u)
+            .Pass(p) => {
+                uniform = .None
+                offset = 0
+                m.begin_pass(mut e, p)
+            }
+            .EndPass => e.finish()
+            .Pipeline { id, depth } => m.set_pipeline(mut e, id, .Some(depth))
+            .Bind { entries } => {
+                let bound = Bound {}
+                for i in 0..entries.len() { m.bind_entry(mut e, mut bound, entries.at(i), []) }
+                e.bindings(bound.textures, bound.samplers)
+                uniform = bound.uniform
+            }
+            .Uniforms { offset: o } => { offset = o }
+            .Geometry(g) => {
+                let (vertices, vertex_at) = m.staged_at(.Vertex, g.vertex_chunk, g.vertex_offset, g.vertex_size.to_u64())
+                e.vertices(vertices, vertex_at)
+                if g.index_chunk != 0 {
+                    let (indices, index_at) = m.staged_at(.Index, g.index_chunk - 1, g.index_offset, g.index_size.to_u64())
+                    e.set_indices(indices, index_at, g.index_size / 4)
+                } else {
+                    e.clear_indices()
+                }
+            }
+            .Scissor(rect) => e.scissor(rect)
+            .Viewport { viewport } => e.viewport(viewport)
+            .Draw(d) => {
+                m.apply_uniform(mut e, uniform, offset)
+                e.draw(d.first, d.count, d.indexed)
+            }
+            .DrawSplit(split) => {
+                m.apply_uniform(mut e, uniform, offset)
+                let d = split.draw
+                assert d.count % 3 == 0 && d.first.to_u64() + d.count.to_u64() <= 0xffffffff
+                for triangle in 0..d.count / 3 {
+                    for pass in 0..split.passes.to_u64() {
+                        m.set_pipeline(mut e, split.pipelines[pass].pipeline, .Some(split.pipelines[pass].depth))
+                        e.draw(d.first + triangle * 3, 3, d.indexed)
+                    }
+                }
+            }
+            .CopyTexture(c) => m.copy_texture(mut e, c)
+            .Read(r) => m.read(mut e, r, serial)
+            .Fill(f) => {
+                e.scissor(f.rect)
+                m.set_pipeline(mut e, f.pipeline, .None)
+                e.params(0, f.params)
+                e.draw(0, 3, false)
+                e.forget_pipeline()
+            }
+            .Blit(b) => {
+                let entries = [gfx.Entry { binding: 0, kind: .Texture }; 4]
+                let used = b.entries.len()
+                for i in 0..used { entries[i] = b.entries.at(i) }
+                m.blit_pass(mut e, b.target, b.target_mip, b.pipeline, entries[0..used], b.params, b.viewport)
+            }
+            .Copy(c) => {
+                let entries = [gfx.Entry.texture(0, c.colour, 0, 0), gfx.Entry.texture(1, c.depth, 0, 0), gfx.Entry.params(2)]
+                m.blit_pass(mut e, c.dest, 0, c.pipeline, entries, c.params, .None)
+            }
+            .Present(_) => {}
+        }
+    }
+    assert !e.in_pass()
+    e.finish_blit()
+    (present, encoded)
+}
+
+priv fn Metal.upload(mut m: Metal, mut e: Encoder, u: gfx.Upload) needs { Sys } {
+    let at = m.texture(u.texture)
+    m.textures[at].check(u.level, u.rect)
+    let length = bytes_in_rows(u.rect, u.bytes_per_row)
+    if length == 0 { return }
+    if (u.rect.width, u.rect.height) == m.textures[at].extent(u.level) {
+        let _ = m.textures[at].mark_written(u.level)
+    } else {
+        m.settle(at)
+    }
+    let (buffer, offset) = m.staged_at(.Upload, u.chunk, u.offset, length)
+    e.upload(buffer, offset, u.bytes_per_row, m.textures[at].object, u.level, u.rect)
+}
+
+priv fn Metal.copy_texture(mut m: Metal, mut e: Encoder, c: gfx.TextureCopy) needs { Sys } {
+    let rect = gfx.Rect { width: c.width, height: c.height }
+    let source = m.texture(c.source)
+    let dest = m.texture(c.dest)
+    m.textures[source].check(c.source_mip, rect)
+    m.textures[dest].check(c.dest_mip, rect)
+    if c.width == 0 || c.height == 0 { return }
+    m.settle(source)
+    if (c.width, c.height) == m.textures[dest].extent(c.dest_mip) {
+        let _ = m.textures[dest].mark_written(c.dest_mip)
+    } else {
+        m.settle(dest)
+    }
+    e.copy_texture(m.textures[source].object, c.source_mip, m.textures[dest].object, c.dest_mip, rect)
+}
+
+priv fn Metal.read(mut m: Metal, mut e: Encoder, r: gfx.Read, serial: u64) needs { Sys } {
+    let at = m.texture(r.texture)
+    m.settle(at)
+    m.textures[at].check(r.mip, r.rect)
+    assert (r.aspect is .Depth) == (m.textures[at].desc.format is .Depth32f) && m.textures[at].desc.samples == 1
+    let length = bytes_in_rows(r.rect, r.bytes_per_row)
+    let slot = m.slot(r.slot)
+    assert fits(m.slots[slot].size.to_u64(), r.offset.to_u64(), length)
+    m.slots[slot].begin(serial, m.queue.done)
+    if length == 0 { return }
+    if m.slots[slot].buffer is .Some(buffer) { e.read(m.textures[at].object, r.mip, r.rect, buffer.object, r.offset, r.bytes_per_row) }
+}
+
+/// Counts the field submitted as `serial`, waiting for the oldest when too many are in flight.
+priv fn Metal.frame(mut m: Metal, serial: u64) needs { Sys } {
+    let done = m.queue.completed()
+    while m.frames.get(0) is .Some(oldest) {
+        let field = oldest.to_owned()
+        let full = m.frames.len() >= m.frame_limit.to_u64()
+        if field > done && !full { break }
+        if field > done {
+            m.throttle_waits += 1
+            m.queue.wait(field)
+        }
+        let _ = m.frames.pop_front()
+    }
+    m.frames.push_back(serial)
+    m.peak_in_flight = std.num.max(m.peak_in_flight, m.frames.len())
+}
+
+// The calls of `gfx.Gpu`, on the state.
+
+pub fn about() -> gfx.Kind {
+    gfx.Kind { language: .Msl, blocking_wait: true, mapped_rings: false, background_compile: true, presenter_thread: true }
+}
+
+pub fn Metal.features(m: Metal) -> gfx.Caps {
+    let c = m.caps
+    gfx.Caps {
+        separate_depth_state: m.separate_depth_state
+        framebuffer_fetch: c.apple
+        logic_op: c.apple
+        raster_order_groups: c.raster_order_groups
+        dual_source_blend: c.apple || c.mac2
+        early_fragment_tests: true
+        depthless_passes: false
+        frames_in_flight: m.frame_limit
+        uniform_alignment: UNIFORM_ALIGNMENT
+        copy_row_alignment: READ_ROW_ALIGNMENT
+        max_texture_size: c.max_texture_size
+        tiled: c.apple
+        pipeline_cache: m.archive is .Some(_)
+        sample_counts: c.sample_counts
+    }
+}
+
+pub fn limit(which: gfx.Limit) -> u32 {
+    match which {
+        .MaxTextureSize => MAX_TEXTURE_SIZE
+        .UniformAlignment => UNIFORM_ALIGNMENT
+    }
+}
+
+pub fn Metal.create_texture(mut m: Metal, desc: gfx.TextureDesc) -> gfx.Texture needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let id = m.texture_ids.alloc()
+    try {
+        m.make_texture(id, desc)?
+        id
+    } catch {
+        Error { kind, message } => {
+            m.texture_ids.release(id)
+            m.report(Error { kind, message }, 0)
+            gfx.Texture {}
+        }
+    }
+}
+
+pub fn Metal.release_texture(mut m: Metal, id: gfx.Texture) { if !id.is_none() { m.releases.push(.Texture(id)) } }
+
+pub fn Metal.surface_format(m: Metal) -> Option<gfx.Format> { if m.width != 0 { .Some(.Bgra8) } else { .None } }
+
+/// Whether a presentation can go to the presenter without waiting for an earlier one.
+pub fn Metal.can_present(mut m: Metal) -> bool needs { Sys } {
+    let done = m.queue.completed()
+    while (m.frames.get(0) is .Some(oldest)) && oldest.to_owned() <= done { let _ = m.frames.pop_front() }
+    m.frames.len() < m.frame_limit.to_u64()
+}
+
+/// Whether to call `Layer.next_drawable` now, for `keep_drawable`: none is kept, and nobody waits for one.
+pub fn Metal.start_fetch(mut m: Metal) -> bool {
+    let starts = !m.fetches && (m.drawable is .None)
+    if starts { m.fetches = true }
+    starts
+}
+
+/// The end of a fetch: what the display gave, for the next presentation. Whether it is of the surface's size.
+pub fn Metal.keep_drawable(mut m: Metal, drawable: Option<Drawable>) -> bool needs { Sys } {
+    m.fetches = false
+    m.drop_drawable()
+    m.drawable = drawable
+    match drawable { .Some(d) => d.width == m.width.to_u64() && d.height == m.height.to_u64(), .None => true }
+}
+
+pub fn Metal.has_drawable(m: Metal) -> bool { m.drawable is .Some(_) }
+
+/// Gives the kept drawable back, as when the surface has another size now.
+pub fn Metal.drop_drawable(mut m: Metal) needs { Sys } { if std.mem.replace(mut m.drawable, .None) is .Some(old) { old.close() } }
+
+pub fn Metal.acquire_surface(mut m: Metal) -> gfx.Texture {
+    let id = m.texture_ids.alloc()
+    while m.surfaces.len() <= id.slot() { m.surfaces.push(Surface {}) }
+    m.surfaces[id.slot()] = Surface { live: true, width: m.width, height: m.height }
+    id
+}
+
+pub fn Metal.release_surface(mut m: Metal, id: gfx.Texture) needs { Sys } {
+    let at = m.surface(id)
+    let surface = m.surfaces[at]
+    m.surfaces[at] = Surface {}
+    m.texture_ids.release(id)
+    if surface.presentation != 0 { m.queue.discard(.Presentation(surface.presentation), surface.serial) }
+}
+
+pub fn Metal.create_sampler(mut m: Metal, desc: gfx.SamplerDesc) -> gfx.Sampler needs { Sys } {
+    try {
+        let sampler = new_sampler(m.device, desc)?
+        let id = m.sampler_ids.alloc()
+        put(mut m.samplers, id.slot(), sampler)
+        id
+    } catch {
+        Error { kind, message } => {
+            m.report(Error { kind, message }, 0)
+            gfx.Sampler {}
+        }
+    }
+}
+
+pub fn Metal.release_sampler(mut m: Metal, id: gfx.Sampler) { if !id.is_none() { m.releases.push(.Sampler(id)) } }
+
+pub fn Metal.add_shader(mut m: Metal, compiled: Result<Obj, Error>) -> gfx.Shader needs { Sys } {
+    match compiled {
+        .Ok(library) => {
+            let id = m.shader_ids.alloc()
+            put(mut m.shaders, id.slot(), library)
+            id
+        }
+        .Err(error) => {
+            m.report(error, 0)
+            gfx.Shader {}
+        }
+    }
+}
+
+pub fn Metal.destroy_shader(mut m: Metal, id: gfx.Shader) needs { Sys } {
+    if id.is_none() { return }
+    assert m.shader_ids.valid(id)
+    let_go(m.shaders[id.slot()])
+    m.shaders[id.slot()] = NIL
+    m.shader_ids.release(id)
+}
+
+/// The library of a pipeline's shader, retained for the caller, or nil for an unknown id.
+fn Metal.library(m: Metal, id: gfx.Shader) -> Obj needs { Sys } {
+    if id.is_none() || !m.shader_ids.valid(id) { NIL } else { Sys.retain(m.shaders[id.slot()]) }
+}
+
+priv fn Metal.add_pipeline(mut m: Metal, p: Pipeline) -> gfx.Pipeline {
+    let id = m.pipeline_ids.alloc()
+    if id.slot() == m.pipelines.len() { m.pipelines.push(p) } else { m.pipelines[id.slot()] = p }
+    id
+}
+
+pub fn Metal.finish_pipeline(mut m: Metal, compiled: Result<Pipeline, Error>) -> gfx.Pipeline needs { Sys } {
+    match compiled {
+        .Ok(p) => m.add_pipeline(p)
+        .Err(error) => {
+            m.report(error, 0)
+            gfx.Pipeline {}
+        }
+    }
+}
+
+/// Compiles with the archive, which it writes, and the caller's reference to `library`, which it
+/// lets go of.
+fn Metal.compile_archived(mut m: Metal, library: Obj, desc: gfx.PipelineDesc) -> Result<Pipeline, Error> needs { Sys } {
+    defer let_go(library)
+    try { .Ok(compile(m.device, prepare(m.device, library, desc, m.archive)?, mut m.archive)?) } catch {
+        Error { kind, message } => .Err(Error { kind, message })
+    }
+}
+
+priv fn Metal.start_compile(mut m: Metal, desc: gfx.PipelineDesc) -> Compilation needs { Sys } fails { Error } {
+    let library = m.library(desc.shader)
+    defer let_go(library)
+    Compilation.start(m.device, prepare(m.device, library, desc, m.archive)?)
+}
+
+pub fn Metal.create_pipeline_async(mut m: Metal, desc: gfx.PipelineDesc, ticket: u64) needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    try { m.compiles.push(Compile { compilation: m.start_compile(desc)?, ticket }) } catch {
+        Error { kind, message } => m.settle_failed(Error { kind, message }, ticket)
+    }
+}
+
+/// As in WebGPU, an asynchronous failure reaches its ticket, outside scopes.
+priv fn Metal.settle_failed(mut m: Metal, error: Error, ticket: u64) needs { Sys } {
+    let message = error.text()
+    report_line(message)
+    m.settled.push_back(gfx.Settlement { ticket, status: .Failed, message })
+}
+
+pub fn Metal.release_pipeline(mut m: Metal, id: gfx.Pipeline) { if !id.is_none() { m.releases.push(.Pipeline(id)) } }
+
+pub fn Metal.push_error_scope(mut m: Metal, filter: gfx.ErrorFilter) {
+    m.next_scope += 1
+    m.scopes.push(Scope { id: m.next_scope, filter })
+}
+
+pub fn Metal.pop_error_scope(mut m: Metal, ticket: u64) needs { Sys } {
+    m.queue.reap(0)
+    let at = m.scopes.len()
+    let found = false
+    while at > 0 && !found {
+        at -= 1
+        found = m.scopes[at].open
+    }
+    assert found
+    m.scopes[at].open = false
+    m.jobs.push(Job { serial: m.scopes[at].last, ticket, completion: .Scope(m.scopes[at].id) })
+}
+
+pub fn Metal.on_submitted_work_done(mut m: Metal, ticket: u64) { m.jobs.push(Job { serial: m.queue.submitted, ticket, completion: .Work }) }
+
+pub fn Metal.next_settlement(mut m: Metal) -> Option<gfx.Settlement> { m.settled.pop_front() }
+
+pub fn Metal.release_deferred(mut m: Metal) needs { Sys } {
+    let serial = m.queue.submitted
+    let releases = std.mem.take(mut m.releases)
+    for release in releases {
+        match release {
+            .Texture(id) => m.drop_texture(id, serial)
+            .Sampler(id) => {
+                m.queue.retire(m.sampler(id), serial)
+                m.samplers[id.slot()] = NIL
+                m.sampler_ids.release(id)
+            }
+            .Pipeline(id) => {
+                let p = m.pipeline(id)
+                m.queue.retire(p.state, serial)
+                m.queue.retire(p.depth, serial)
+                m.pipelines[id.slot()] = Pipeline {}
+                m.pipeline_ids.release(id)
+            }
+        }
+    }
+}
+
+pub fn Metal.create_read_slot(mut m: Metal, size: u32) -> gfx.ReadSlot needs { Sys } {
+    let id = m.read_ids.alloc()
+    let slot = ReadSlot { buffer: Buffer.create(m.device, size.to_u64()), size }
+    if slot.buffer is .None { m.report(Error { kind: .OutOfMemory, message: "Metal readback buffer allocation failed" }, 0) }
+    if id.slot() == m.slots.len() { m.slots.push(slot) } else { m.slots[id.slot()] = slot }
+    id
+}
+
+pub fn Metal.destroy_read_slot(mut m: Metal, id: gfx.ReadSlot) needs { Sys } {
+    if id.is_none() { return }
+    let at = m.slot(id)
+    let slot = m.slots[at]
+    m.slots[at] = ReadSlot {}
+    m.read_ids.release(id)
+    if slot.buffer is .Some(buffer) { m.queue.retire(buffer.object, slot.serial) }
+}
+
+pub fn Metal.read_size(m: Metal, id: gfx.ReadSlot) -> u32 { m.slots[m.slot(id)].size }
+
+pub fn Metal.read_state(mut m: Metal, id: gfx.ReadSlot) -> gfx.ReadState needs { Sys } { m.slots[m.slot(id)].state(mut m.queue) }
+
+pub fn Metal.take_read(mut m: Metal, id: gfx.ReadSlot) -> Vec<u8> needs { Sys } {
+    let ready = m.read_state(id) is .Ready
+    let slot = m.slots[m.slot(id)]
+    m.slots[m.slot(id)].serial = 0
+    if !ready { return Vec.new() }
+    match slot.buffer {
+        .Some(buffer) => buffer.bytes()
+        .None => Vec.new()
+    }
+}
+
+pub fn Metal.on_read(mut m: Metal, id: gfx.ReadSlot, ticket: u64) needs { Sys } {
+    if m.read_state(id) is .Pending {
+        m.jobs.push(Job { serial: m.slots[m.slot(id)].serial, ticket, completion: .Read(id) })
+    } else {
+        m.settled.push_back(gfx.Settlement { ticket })
+    }
+}
+
+/// Runs `list`. A presentation it hands over is left in `handoff`.
+pub fn Metal.submit(mut m: Metal, list: gfx.List) -> u64 needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    m.queue.reap(0)
+    let serial = m.queue.next_serial()
+    for i in 0..m.scopes.len() {
+        if !m.scopes[i].open { continue }
+        if m.scopes[i].first == 0 { m.scopes[i].first = serial }
+        m.scopes[i].last = serial
+    }
+    m.stage(list, serial)
+    let command = m.queue.command_buffer()
+    let e = Encoder.new(m.device, command)
+    let (present, encoded) = m.execute(list, serial, mut e)
+    if m.queue.timing != 0 { m.queue.work = work_of(list) }
+    m.commit_early(serial)
+    let .Some(p) = present else {
+        m.queue.commit(command, serial)
+        return serial
+    }
+    m.frame(serial)
+    if encoded {
+        Sys.commit(command)
+        m.queue.track(command, serial, .None)
+        m.queue.work = Work { kind: .Present, passes: 1 }
+        command = m.queue.command_buffer()
+    }
+    m.present(list, p, command, serial)
+    serial
+}
+
+/// Hands the picture `p` names to the presenter, which commits `command`.
+priv fn Metal.present(mut m: Metal, list: gfx.List, p: gfx.Present, command: Obj, serial: u64) needs { Sys } {
+    let overlay = NIL
+    let overlay_pipeline = NIL
+    let bottom = NIL
+    let top = m.shown(p.top)
+    if !p.bottom.is_none() { bottom = m.shown(p.bottom) }
+    if list.overlay is .Some(o) {
+        overlay = m.shown(o.texture)
+        overlay_pipeline = m.pipeline(o.pipeline).state
+    }
+    m.commit_early(serial)
+    let at = m.surface(p.target)
+    let surface = m.surfaces[at]
+    assert surface.presentation == 0
+    let commit = Sys.group_create()
+    Sys.group_enter(commit)
+    let (drawable, wait_ns) = match std.mem.replace(mut m.drawable, .None) {
+        .Some(d) => (d.object, d.wait_ns)
+        .None => (NIL, 0u64)
+    }
+    let presentation = Presentation {
+        serial, worker: m.presenter.worker, command, commit, canvas_width: surface.width, canvas_height: surface.height, viewport: p.viewport
+        params: p.params ?? [0; 4], has_params: p.params is .Some(_), capture: m.capture_next, pipeline: m.pipeline(p.pipeline).state
+        sampler: m.sampler(p.sampler), top, bottom, overlay, overlay_pipeline, drawable, wait_ns
+    }.store()
+    m.capture_next = false
+    m.queue.track(command, serial, .Some(commit))
+    m.surfaces[at].presentation = presentation
+    m.surfaces[at].serial = serial
+    Sys.enqueue(command)
+    m.handoff = presentation
+}
+
+/// A texture about to be shown.
+priv fn Metal.shown(mut m: Metal, id: gfx.Texture) -> Obj needs { Sys } {
+    let at = m.texture(id)
+    m.settle(at)
+    m.textures[at].object
+}
+
+pub fn Metal.completed(mut m: Metal) -> u64 needs { Sys } { m.queue.completed() }
+
+/// Settles finished compiles and jobs; with `block`, waits for all of them.
+pub fn Metal.poll(mut m: Metal, block: bool) needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let kept: u64 = 0
+    for i in 0..m.compiles.len() {
+        let compile = m.compiles[i]
+        if !compile.compilation.ready(block) {
+            m.compiles[kept] = compile
+            kept += 1
+            continue
+        }
+        try {
+            let id = m.add_pipeline(compile.compilation.finish(m.device, mut m.archive)?)
+            m.settled.push_back(gfx.Settlement { ticket: compile.ticket, value: id.bits })
+        } catch {
+            Error { kind, message } => m.settle_failed(Error { kind, message }, compile.ticket)
+        }
+    }
+    m.compiles.truncate(kept)
+    kept = 0
+    for i in 0..m.jobs.len() {
+        let job = m.jobs[i]
+        m.queue.reap(if block { job.serial } else { 0 })
+        m.take_queue_errors()
+        if job.serial > m.queue.done {
+            m.jobs[kept] = job
+            kept += 1
+        } else {
+            m.settle_job(job)
+        }
+    }
+    m.jobs.truncate(kept)
+    m.queue.reap(0)
+    m.take_queue_errors()
+    m.rings.trim(m.queue.done)
+}
+
+priv fn Metal.settle_job(mut m: Metal, job: Job) needs { Sys } {
+    match job.completion {
+        .Work => {
+            let failed = job.serial != 0 && m.queue.failed(job.serial)
+            m.settled.push_back(gfx.Settlement { ticket: job.ticket, status: if failed { .Failed } else { .Ok } })
+        }
+        // A destroyed slot's ticket never settles.
+        .Read(id) => { if m.read_ids.valid(id) { m.settled.push_back(gfx.Settlement { ticket: job.ticket }) } }
+        .Scope(id) => {
+            let at: u64 = 0
+            while m.scopes[at].id != id { at += 1 }
+            let scope = m.scopes.remove(at) ?? Scope { id, filter: .Validation }
+            m.settled.push_back(match scope.message {
+                .Some(message) => gfx.Settlement { ticket: job.ticket, status: status_of(scope.filter), value: message.len().to_u32(), message }
+                .None => gfx.Settlement { ticket: job.ticket }
+            })
+        }
+    }
+}
+
+pub fn Metal.wait(mut m: Metal, serial: u64) needs { Sys } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    m.queue.wait(serial)
+}
+
+
+/// The Metal back end over a `Metal` the caller keeps and closes. Threads share it: shaders and
+/// pipelines compile, and waits block, without holding its lock.
+pub layer MetalGpu(metal: std.sync.Shared<std.sync.Mutex<Vec<Metal>>>): gfx.Gpu needs { Sys } {
+    fn about() -> gfx.Kind { about() }
+    fn caps() -> gfx.Caps { metal.with_mutex { mut m => m[0].features() } }
+    fn limit(which: gfx.Limit) -> u32 { limit(which) }
+    fn create_texture(desc: gfx.TextureDesc) -> gfx.Texture { metal.with_mutex { mut m => m[0].create_texture(desc) } }
+    fn release_texture(id: gfx.Texture, _destroy: bool) { metal.with_mutex { mut m => m[0].release_texture(id) } }
+    fn surface_format() -> Option<gfx.Format> { metal.with_mutex { mut m => m[0].surface_format() } }
+    fn acquire_surface() -> gfx.Texture { metal.with_mutex { mut m => m[0].acquire_surface() } }
+    fn release_surface(id: gfx.Texture) { metal.with_mutex { mut m => m[0].release_surface(id) } }
+    fn create_sampler(desc: gfx.SamplerDesc) -> gfx.Sampler { metal.with_mutex { mut m => m[0].create_sampler(desc) } }
+    fn release_sampler(id: gfx.Sampler) { metal.with_mutex { mut m => m[0].release_sampler(id) } }
+    fn create_shader(code: gfx.ShaderCode) -> gfx.Shader {
+        let device = metal.with_mutex { mut m => m[0].device }
+        let compiled = compile_shader(device, code)
+        metal.with_mutex { mut m => m[0].add_shader(compiled) }
+    }
+    fn destroy_shader(id: gfx.Shader) { metal.with_mutex { mut m => m[0].destroy_shader(id) } }
+    fn create_pipeline(desc: gfx.PipelineDesc) -> gfx.Pipeline {
+        let pool = Sys.pool_push()
+        defer Sys.pool_pop(pool)
+        // The archive is written under the lock.
+        let (device, library, archived) = metal.with_mutex { mut m => (m[0].device, m[0].library(desc.shader), m[0].archive is .Some(_)) }
+        let compiled = if archived {
+            metal.with_mutex { mut m => m[0].compile_archived(library, desc) }
+        } else {
+            compile_unarchived(device, library, desc)
+        }
+        metal.with_mutex { mut m => m[0].finish_pipeline(compiled) }
+    }
+    fn create_pipeline_async(desc: gfx.PipelineDesc, ticket: u64) { metal.with_mutex { mut m => m[0].create_pipeline_async(desc, ticket) } }
+    fn release_pipeline(id: gfx.Pipeline) { metal.with_mutex { mut m => m[0].release_pipeline(id) } }
+    fn push_error_scope(filter: gfx.ErrorFilter) { metal.with_mutex { mut m => m[0].push_error_scope(filter) } }
+    fn pop_error_scope(ticket: u64) { metal.with_mutex { mut m => m[0].pop_error_scope(ticket) } }
+    fn on_submitted_work_done(ticket: u64) { metal.with_mutex { mut m => m[0].on_submitted_work_done(ticket) } }
+    fn next_settlement() -> Option<gfx.Settlement> { metal.with_mutex { mut m => m[0].next_settlement() } }
+    fn release_deferred() { metal.with_mutex { mut m => m[0].release_deferred() } }
+    fn create_read_slot(size: u32) -> gfx.ReadSlot { metal.with_mutex { mut m => m[0].create_read_slot(size) } }
+    fn destroy_read_slot(id: gfx.ReadSlot) { metal.with_mutex { mut m => m[0].destroy_read_slot(id) } }
+    fn read_size(id: gfx.ReadSlot) -> u32 { metal.with_mutex { mut m => m[0].read_size(id) } }
+    fn read_state(id: gfx.ReadSlot) -> gfx.ReadState { metal.with_mutex { mut m => m[0].read_state(id) } }
+    fn take_read(id: gfx.ReadSlot) -> Vec<u8> { metal.with_mutex { mut m => m[0].take_read(id) } }
+    fn on_read(id: gfx.ReadSlot, ticket: u64) { metal.with_mutex { mut m => m[0].on_read(id, ticket) } }
+    fn submit(list: gfx.List) -> u64 {
+        let (serial, handoff, presenter) = metal.with_mutex { mut m => (m[0].submit(list), std.mem.take(mut m[0].handoff), m[0].presenter) }
+        if handoff != 0 { presenter.send(handoff) }
+        serial
+    }
+    fn completed() -> u64 { metal.with_mutex { mut m => m[0].completed() } }
+    fn give_way() { let _ = Sys.sched_yield() }
+    fn rest() { let _ = Sys.usleep(20) }
+    fn poll(block: bool) {
+        if block { wait_for(metal, metal.with_mutex { mut m => m[0].queue.submitted }) }
+        metal.with_mutex { mut m => m[0].poll(block) }
+    }
+    fn wait(serial: u64) { wait_for(metal, serial) }
+}
+
+/// Blocks outside the lock, so the presenter and other threads can still submit.
+priv fn wait_for(metal: std.sync.Shared<std.sync.Mutex<Vec<Metal>>>, serial: u64) needs { Sys } {
+    let pending = metal.with_mutex { mut m => m[0].queue.blocker(serial) }
+    if pending is .Some(blocker) { blocker.wait() }
+    metal.with_mutex { mut m => m[0].wait(serial) }
+}
+
+priv fn compile_shader(device: Device, code: gfx.ShaderCode) -> Result<Obj, Error> needs { Sys } {
+    match code {
+        .Text { text } => {
+            try { .Ok(compile_library(device, text)?) } catch { Error { kind, message } => .Err(Error { kind, message }) }
+        }
+        .SpirV { .. } => .Err(Error { kind: .Validation, message: "Metal takes MSL source" })
+    }
+}
+
+/// Compiles with the caller's reference to `library`, which it lets go of.
+priv fn compile_unarchived(device: Device, library: Obj, desc: gfx.PipelineDesc) -> Result<Pipeline, Error> needs { Sys } {
+    defer let_go(library)
+    let none: Option<Archive> = .None
+    try { .Ok(compile(device, prepare(device, library, desc, .None)?, mut none)?) } catch {
+        Error { kind, message } => .Err(Error { kind, message })
+    }
+}

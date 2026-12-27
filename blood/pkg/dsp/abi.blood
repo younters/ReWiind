@@ -1,0 +1,368 @@
+/// The C ABI that crates/dsp links under its `blood` feature: a script of calls for the
+/// differential test, whose Rust side is crates/dsp/tests/blood.rs, and a benchmark.
+namespace dsp.abi
+
+/// A bus whose registers change and raise exceptions at random, and which records every access.
+priv struct ScriptBus {
+    registers: [u16; 256]
+    seed: u64
+    log: u64
+}
+
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed
+}
+
+@overflow(wrap)
+priv fn note(mut log: u64, value: u64) { log = (log ^ value).rotate_left(23) * 0x9e37_79b9_7f4a_7c15 }
+
+impl dsp.Bus for ScriptBus {
+    fn read_register(mut bus: ScriptBus, address: u16) -> u16 {
+        let index = (address & 255).to_u64()
+        let value = bus.registers[index]
+        note(mut bus.log, address.to_u64() << 16 | value.to_u64())
+        if next(mut bus.seed) % 8 == 0 { bus.registers[index] = next(mut bus.seed).to_u16() }
+        value
+    }
+
+    fn write_register(mut bus: ScriptBus, address: u16, value: u16) {
+        note(mut bus.log, 1u64 << 32 | address.to_u64() << 16 | value.to_u64())
+        bus.registers[(address & 255).to_u64()] = value
+    }
+
+    fn dma(mut bus: ScriptBus, length: u16, mut instructions: [u16], mut data: [u16]) {
+        note(mut bus.log, 2u64 << 32 | length.to_u64())
+        let code = bus.seed & 1 != 0
+        for _ in 0..(length % 16).to_u64() {
+            let word = next(mut bus.seed)
+            data[(word >> 16) % 4096] = word.to_u16()
+            if code { instructions[(word >> 32) % 4096] = word.to_u16() }
+        }
+    }
+
+    fn dma_changes_instruction_memory(bus: ScriptBus) -> bool { bus.seed & 1 != 0 }
+
+    fn take_interrupts(mut bus: ScriptBus) -> u8 {
+        if next(mut bus.seed) % 16 == 0 { next(mut bus.seed).to_u8() } else { 0u8 }
+    }
+}
+
+/// Stops at every `period`th edge, or never for 0, and may announce the edges between.
+@derive(Copy)
+priv struct ScriptEdges {
+    period: u32
+    batches: bool
+    seen: u32 = 0
+    log: u64 = 0
+}
+
+impl dsp.EdgeFilter for ScriptEdges {
+    fn stop(mut edges: ScriptEdges, core: dsp.Core) -> bool {
+        edges.seen += 1
+        note(mut edges.log, core.pc().to_u64() << 16 | core.loop_counter().to_u64())
+        edges.period != 0 && edges.seen % edges.period == 0
+    }
+
+    fn passable(mut edges: ScriptEdges, core: dsp.Core, repeats: u32) -> u32 {
+        note(mut edges.log, core.loop_counter().to_u64() << 32 | repeats.to_u64())
+        if !edges.batches { return 0 }
+        if edges.period == 0 { return repeats }
+        std.num.min(repeats, edges.period - 1 - edges.seen % edges.period)
+    }
+
+    fn passed(mut edges: ScriptEdges, count: u32) { edges.seen += count }
+}
+
+priv struct Session {
+    core: dsp.Core
+    bus: ScriptBus
+    trial: Option<dsp.Trial> = .None
+    mark: Option<dsp.Mark> = .None
+    outcome: Option<dsp.Outcome> = .None
+    out: Vec<u8> = []
+}
+
+priv fn put(mut s: Session, value: u64) { s.out.push_u64_le(value) }
+
+priv fn put_event(mut s: Session, event: dsp.Event) {
+    put(mut s, match event {
+        .None => 0
+        .Halted => 1
+        .Rom { address } => 2u64 | address.to_u64() << 8
+        .Unassigned { address, word } => 3u64 | address.to_u64() << 8 | word.to_u64() << 24
+        .StackRange { register } => 4u64 | register.to_u64() << 8
+    })
+}
+
+priv fn put_optional(mut s: Session, value: Option<u16>) {
+    put(mut s, if value is .Some(known) { known.to_u64() } else { 0x10000u64 })
+}
+
+priv fn put_state(mut s: Session) {
+    for index in 0..33u8 { put(mut s, s.core.register(index).to_u64()) }
+    for index in 0..3u64 { put(mut s, s.core.accumulator(index).to_u64()) }
+    put(mut s, s.core.product().to_u64())
+    put(mut s, s.core.status().to_u64())
+    put(mut s, s.core.pc().to_u64())
+    put(mut s, s.core.loop_counter().to_u64())
+    for level in 0..9u8 { put(mut s, if s.core.pending(level) { 1 } else { 0 }) }
+    put_optional(mut s, s.core.instruction_address())
+    put_optional(mut s, s.core.caller())
+    let calls = s.core.call_stack()
+    put(mut s, calls.len())
+    for address in calls { put(mut s, address.to_u64()) }
+    put_flags(mut s)
+    put(mut s, s.bus.log)
+}
+
+priv fn put_flags(mut s: Session) {
+    let flags = [s.core.has_irom(), s.core.valid_state(), s.core.data_write_watch_overflowed(), s.core.watched_data_restored()]
+    for set in flags { put(mut s, if set { 1 } else { 0 }) }
+}
+
+priv fn poll(mut s: Session, branch: u16) {
+    let inputs = dsp.PollInputs {
+        cpu_mail_high: s.bus.registers[0xfe],
+        dsp_mail_high: s.bus.registers[0xfc],
+        dma_control: s.bus.registers[0xc9],
+        aram_dma_mask: s.bus.registers[0xef],
+    }
+    let asked = false
+    let period = s.core.poll_period(branch) { =>
+        asked = true
+        inputs
+    }
+    put(mut s, if asked { 1 } else { 0 })
+    put(mut s, match period {
+        .Some(p) => p.instructions.to_u64() * 2 + (if p.includes_clr { 1u64 } else { 0u64 })
+        .None => 0
+    })
+}
+
+priv fn steps(mut s: Session, count: u32) {
+    for _ in 0..count {
+        let event = s.core.step(mut s.bus)
+        put_event(mut s, event)
+        put(mut s, s.core.pc().to_u64() << 40 ^ s.core.product().to_u64() ^ s.core.accumulator(0).to_u64()
+            ^ s.core.accumulator(1).to_u64() << 8)
+    }
+}
+
+priv fn dry_steps(mut s: Session, count: u32) {
+    let marks: Vec<dsp.Mark> = []
+    for _ in 0..count {
+        let from = s.core.pc()
+        let (event, may_poll) = s.core.step_dry(mut s.bus, mut marks) { state, mut bus =>
+            note(mut bus.log, 3u64 << 32 | state.loop_counter().to_u64())
+        }
+        put_event(mut s, event)
+        put(mut s, if may_poll { 1 } else { 0 })
+        if may_poll && s.core.pc() <= from { poll(mut s, from) }
+    }
+}
+
+/// Runs a prefix as its callers do, stepping each slot that it cannot run.
+priv fn prefixes(mut s: Session, setting: u8, entry: u16, limit: u32) {
+    let edges = ScriptEdges { period: (setting >> 1).to_u32() % 32, batches: setting & 1 != 0 }
+    for _ in 0..4u8 {
+        let (ran, last, event, stopped) = s.core.run_iram_prefix(mut s.bus, limit, entry, mut edges)
+        put(mut s, ran.to_u64() << 32 | last.to_u64() << 8 | (if stopped { 1u64 } else { 0u64 }))
+        put_event(mut s, event)
+        put(mut s, edges.log)
+        put(mut s, edges.seen.to_u64())
+        if ran == 0 || stopped { steps(mut s, 1) }
+    }
+}
+
+priv fn trial_command(mut s: Session, op: u8) {
+    if op == 4 {
+        s.trial = .Some(s.core.begin_trial())
+        s.mark = .None
+        return
+    }
+    if s.trial is .None { return }
+    match op {
+        5 => { s.mark = .Some(s.core.trial_mark()) }
+        6 => {
+            if s.mark is .Some(mark) {
+                put(mut s, if s.core.trial_matches(mark) { 1 } else { 0 })
+                put(mut s, if s.core.state_matches(mark) { 1 } else { 0 })
+            }
+        }
+        7 => {
+            if s.mark is .Some(mark) { s.core.rewind(mark) }
+        }
+        8 => { s.outcome = .Some(s.core.trial_outcome()) }
+        9 => {
+            if s.trial is .Some(trial) { s.core.end_trial(trial) }
+            s.trial = .None
+        }
+        10 => {
+            s.core.commit_trial()
+            s.trial = .None
+        }
+        _ => {
+            // Ends the trial and does the same through its outcome.
+            let outcome = std.mem.take(mut s.outcome) ?? s.core.trial_outcome()
+            s.core.update_trial_outcome(mut outcome)
+            if s.trial is .Some(trial) { s.core.end_trial(trial) }
+            s.trial = .None
+            s.core.adopt(outcome)
+        }
+    }
+}
+
+priv fn rom_command(mut s: Session, choice: u16, entry: u16) {
+    let addresses: [u16; 7] = [0x8000, 0x80b5, 0x81f9, 0x80e7, 0x845d, 0x8282, 0x8001]
+    if dsp.RomRoutine.at(addresses[(choice % 7).to_u64()]) is .Some(routine) {
+        put(mut s, routine.instructions().to_u64())
+        s.core.mix(routine)
+        s.core.rom_return()
+    }
+    let request = s.core.program_switch()
+    put(mut s, request.instruction_source.to_u64() << 32 | request.data_source.to_u64())
+    put(mut s, request.instruction_destination.to_u64() << 48 | request.instruction_bytes.to_u64() << 32
+        | request.data_destination.to_u64() << 16 | request.data_bytes.to_u64())
+    put(mut s, request.start.to_u64())
+    if choice >= 0x8000 { s.core.resume_switched_program(entry) }
+}
+
+priv fn command(mut s: Session, op: u8, x: u8, y: u16, z: u32, memories: [u16]) {
+    match op {
+        0 => steps(mut s, z)
+        1 => dry_steps(mut s, z)
+        2 => prefixes(mut s, x, y, z)
+        3 => poll(mut s, y)
+        4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 => trial_command(mut s, op)
+        12 => { if s.trial is .None { s.core.watch_data_writes() } }
+        13 => { if s.trial is .None { s.core.stop_watching_data_writes() } }
+        14 => s.core.raise(x)
+        15 => s.core.set_register(x, y)
+        16 => s.core.set_accumulator(x.to_u64(), z.to_u64().to_i64() * 0x1_0001 - 0x8000_0000)
+        17 => s.core.set_status(y)
+        18 => s.core.set_pc(y)
+        19 => s.core.start(y)
+        20 => rom_command(mut s, y, z.to_u16())
+        21 => {
+            let words = s.core.instruction_memory_mut()
+            words[(y % 4096).to_u64()] = z.to_u16()
+        }
+        22 => {
+            let words = s.core.data_memory_mut()
+            words[(y % 4096).to_u64()] = z.to_u16()
+        }
+        23 => s.core.set_reference_prefix(x & 1 != 0)
+        24 => put(mut s, if s.core.load_irom(memories[8192..8192 + z.to_u64()]) { 1 } else { 0 })
+        25 => put(mut s, if s.core.load_coefficients(memories[12288..12288 + z.to_u64()]) { 1 } else { 0 })
+        _ => {
+            if s.trial is .None {
+                let text = std.json.encode(s.core)
+                let copy: dsp.Core = (std.json.decode(text) ?? dsp.Core.new())
+                copy.set_reference_prefix(false)
+                s.core.set_reference_prefix(false)
+                s.core.stop_watching_data_writes()
+                assert copy == s.core
+                s.core = move copy
+            }
+        }
+    }
+}
+
+priv fn copy_out(mut out: [u8], bytes: [u8]) -> u64 {
+    assert bytes.len() <= out.len()
+    std.slice.copy_bytes(mut out, bytes)
+    bytes.len()
+}
+
+/// Runs 8-byte commands on a new core and writes what they return, the state after each and the
+/// saved state at the end. `memories` holds IRAM, DMEM, IROM and coefficients. Returns the length.
+@export("alchemii_dsp_script")
+pub fn script(commands: [u8], memories: [u16], seed: u64, mut out: [u8]) -> u64 {
+    let s = Session { core: dsp.Core.new(), bus: ScriptBus { registers: [0; 256], seed, log: 0 } }
+    let instructions = s.core.instruction_memory_mut()
+    instructions.copy_from(memories[0..4096])
+    let data = s.core.data_memory_mut()
+    data.copy_from(memories[4096..8192])
+    let at: u64 = 0
+    while at < commands.len() {
+        let z = std.bytes.load_u32_le(commands, at + 4)
+        command(mut s, commands[at], commands[at + 1], std.bytes.load_u16_le(commands, at + 2), z, memories)
+        put_state(mut s)
+        at += 8
+    }
+    let sum: u64 = 0
+    for word in s.core.data_memory() { note(mut sum, word.to_u64()) }
+    for word in s.core.instruction_memory() { note(mut sum, word.to_u64()) }
+    for word in s.core.coefficients() { note(mut sum, word.to_u64()) }
+    put(mut s, sum)
+    s.out.push_str(std.json.encode(s.core))
+    copy_out(mut out, s.out)
+}
+
+/// Reads a saved state and writes it again. Returns the length, or -1 when it is refused.
+@export("alchemii_dsp_resave")
+pub fn resave(text: [u8], mut out: [u8]) -> i64 {
+    let core: dsp.Core = try { std.json.decode_bytes(text)? } catch { std.json.Bad { .. } => { return -1 } }
+    let saved = std.json.encode(core)
+    copy_out(mut out, std.bytes.of_str(saved)).to_i64()
+}
+
+priv struct BenchBus {
+    registers: [u16; 256]
+}
+
+impl dsp.Bus for BenchBus {
+    fn read_register(mut bus: BenchBus, address: u16) -> u16 { bus.registers[(address & 255).to_u64()] }
+    fn write_register(mut bus: BenchBus, address: u16, value: u16) { bus.registers[(address & 255).to_u64()] = value }
+}
+
+/// Sees every edge, or lets one-slot loops repeat in batches.
+@derive(Copy)
+priv struct BenchEdges {
+    batches: bool
+    seen: u64 = 0
+}
+
+impl dsp.EdgeFilter for BenchEdges {
+    fn stop(mut edges: BenchEdges, core: dsp.Core) -> bool {
+        edges.seen += 1
+        false
+    }
+    fn passable(mut edges: BenchEdges, core: dsp.Core, repeats: u32) -> u32 { if edges.batches { repeats } else { 0u32 } }
+    fn passed(mut edges: BenchEdges, count: u32) { edges.seen += count.to_u64() }
+}
+
+/// Runs a program from address 0 for `slots` slots: mode 0 by steps, 1 by prefixes of 128 slots,
+/// 2 by prefixes that batch one-slot loops. `registers` holds pairs of a register and its value.
+/// Returns a number that depends on the result.
+@export("alchemii_dsp_bench")
+pub fn bench(program: [u16], registers: [u16], mode: u32, slots: u64) -> u64 {
+    let core = dsp.Core.new()
+    let code = core.instruction_memory_mut()
+    code.copy_from(program)
+    core.start(0)
+    let pair: u64 = 0
+    while pair < registers.len() {
+        core.set_register(registers[pair].to_u8(), registers[pair + 1])
+        pair += 2
+    }
+    let data = core.data_memory_mut()
+    for index in 0..64u64 { data[index] = (index * 0x1234).to_u16() }
+    let bus = BenchBus { registers: [0; 256] }
+    let edges = BenchEdges { batches: mode == 2 }
+    let done: u64 = 0
+    while done < slots {
+        if mode != 0 {
+            let (ran, _, _, stopped) = core.run_iram_prefix(mut bus, 128, 0xffff, mut edges)
+            done += ran.to_u64()
+            if ran != 0 && !stopped { continue }
+        }
+        core.step(mut bus)
+        done += 1
+    }
+    core.accumulator(0).to_u64() ^ core.product().to_u64() ^ edges.seen
+}

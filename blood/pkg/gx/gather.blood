@@ -1,0 +1,271 @@
+/// Copying the indexed attributes of a draw next to its direct ones, in the layout's direct form.
+namespace gx
+
+/// Physical MEM1 and MEM2 available during a single draw.
+@derive(Copy)
+pub struct VertexMemory {
+    pub mem1: [u8]
+    pub mem2: [u8]
+}
+
+const MEM2_BASE: u32 = 0x1000_0000
+
+/// One copy into a gathered vertex. A `kind` of 1 copies from `offset` in the vertex; 2 and 3 read
+/// an 8- or 16-bit index there and copy from `array_offset` in that element of `array`.
+@derive(Copy)
+struct GatherStep {
+    kind: u8 = 0
+    array: u8 = 0
+    offset: u8 = 0
+    size: u8 = 0
+    array_offset: u8 = 0
+    /// Where the bytes go in the gathered vertex.
+    to: u8 = 0
+}
+
+/// Matrix indices, position, three parts of the normal, two colours, eight texture coordinates.
+const MAX_GATHER_STEPS: u64 = 16
+
+/// The copies that gather one vertex. Only the bases and strides are read for each draw.
+struct GatherPlan { steps: [GatherStep; 16], count: u64 }
+
+fn GatherPlan.empty() -> GatherPlan { GatherPlan { steps: [GatherStep {}; 16], count: 0 } }
+
+fn GatherPlan.new(layout: Layout) -> GatherPlan {
+    let plan = GatherPlan.empty()
+    let to: u8 = 0
+    if layout.matrix_bytes != 0 { plan.push(mut to, GatherStep { kind: 1, size: layout.matrix_bytes.to_u8() }) }
+    for attribute in 0..ATTRIBUTES {
+        let kind = layout.modes[attribute]
+        if kind == 0 { continue }
+        let array = attribute.to_u8()
+        let offset = layout.offsets[attribute]
+        let size = layout.sizes[attribute]
+        if attribute == NORMAL && layout.split_normals {
+            let part = size / 3
+            for n in 0..3u8 {
+                plan.push(mut to, GatherStep { kind, array, offset: offset + n * (kind - 1), size: part, array_offset: n * part })
+            }
+        } else {
+            plan.push(mut to, GatherStep { kind, array, offset, size })
+        }
+    }
+    plan
+}
+
+/// Direct bytes that follow each other in the vertex are one step.
+fn GatherPlan.push(mut p: GatherPlan, mut to: u8, step: GatherStep) {
+    if step.kind == 1 && p.count != 0 {
+        let last = p.steps[p.count - 1]
+        if last.kind == 1 && last.offset + last.size == step.offset {
+            p.steps[p.count - 1].size += step.size
+            to += step.size
+            return
+        }
+    }
+    p.steps[p.count] = GatherStep { to, ..step }
+    p.count += 1
+    to += step.size
+}
+
+@inline
+priv fn grow(mut out: Vec<u8>, bytes: u64) {
+    if out.len() < bytes { out.resize_u8(bytes, 0) }
+}
+
+@inline
+priv fn names_no_position(layout: Layout, vertex: [u8]) -> bool {
+    let at = layout.offsets[POSITION].to_u64()
+    match layout.modes[POSITION] {
+        2 => vertex[at] == 0xff
+        3 => std.bytes.load_u16_be(vertex, at) == 0xffff
+        _ => false
+    }
+}
+
+/// A step of the plan for one draw: where it reads, with its array's RAM bank, the address of element
+/// 0 in it and the stride, and where it writes.
+@derive(Copy)
+struct Source { ram: [u8], base: u32, stride: u32, from: u64, to: u64, length: u64, kind: u8 }
+
+@inline
+priv fn step_source(step: GatherStep, state: State, memory: VertexMemory) -> Source {
+    let (from, to, length, kind) = (step.offset.to_u64(), step.to.to_u64(), step.size.to_u64(), step.kind)
+    if kind < 2 { return Source { ram: memory.mem1, base: 0, stride: 0, from, to, length, kind } }
+    let array = step.array.to_u64()
+    let base = state.array_base(array).wrapping_add(step.array_offset.to_u32())
+    let stride = state.array_stride(array)
+    if base >= MEM2_BASE {
+        Source { ram: memory.mem2, base: base - MEM2_BASE, stride, from, to, length, kind }
+    } else {
+        Source { ram: memory.mem1, base, stride, from, to, length, kind }
+    }
+}
+
+/// The longest copy that is made as one 16-byte move. What it copies too much is overwritten by the
+/// next step or lies after the gathered vertices.
+const WIDE: u64 = 16
+
+/// More bytes than any gathered vertex has.
+const MAX_DIRECT: u64 = 1024
+/// `gather` has a loop for each number of steps up to this.
+const UNROLLED_STEPS: u64 = 4
+
+/// Gathers `count` vertices into the start of `out`. Returns how many there are without those that
+/// name no position, or none when an index reaches past its RAM bank.
+priv fn gather(layout: Layout, count: u64, bytes: [u8], state: State, memory: VertexMemory, mut out: Vec<u8>) -> Option<u64> {
+    let needed = count * layout.direct_size + WIDE
+    grow(mut out, needed)
+    assert count * layout.size <= bytes.len()
+    let packed = out.slice_mut(0, needed)
+    let steps = layout.plan.steps
+    let used = layout.plan.count
+    let first = step_source(steps[0], state, memory)
+    // The kind that all steps share, or 0.
+    let kind = layout.modes[POSITION]
+    if kind < 2 { kind = 0 }
+    for n in 0..used { if steps[n].kind != kind || steps[n].size.to_u64() > WIDE { kind = 0 } }
+    if used == 1 { return gather_kind(layout, 1, kind, [first], count, bytes, mut packed) }
+    let second = step_source(steps[1], state, memory)
+    if used == 2 { return gather_kind(layout, 2, kind, [first, second], count, bytes, mut packed) }
+    let third = step_source(steps[2], state, memory)
+    if used == 3 { return gather_kind(layout, 3, kind, [first, second, third], count, bytes, mut packed) }
+    let fourth = step_source(steps[3], state, memory)
+    if used == 4 { return gather_kind(layout, 4, kind, [first, second, third, fourth], count, bytes, mut packed) }
+    let sources: [Source; 16] = [first; 16]
+    for n in 1..used { sources[n] = step_source(steps[n], state, memory) }
+    gather_rows(layout, used, 0, sources, count, bytes, mut packed)
+}
+
+/// Makes the kind a constant in the loop.
+@inline(always)
+priv fn gather_kind(layout: Layout, steps: u64, kind: u8, sources: [Source], count: u64, bytes: [u8], mut out: [u8]) -> Option<u64> {
+    match kind {
+        2 => gather_rows(layout, steps, 2, sources, count, bytes, mut out)
+        3 => gather_rows(layout, steps, 3, sources, count, bytes, mut out)
+        _ => gather_rows(layout, steps, 0, sources, count, bytes, mut out)
+    }
+}
+
+/// Inlined for each small number of steps, so that the loop over them unrolls. `shared` is the kind
+/// of all steps when they are short and alike, or 0.
+@inline(always) @overflow(wrap)
+priv fn gather_rows(layout: Layout, steps: u64, shared: u8, sources: [Source], count: u64, bytes: [u8], mut out: [u8]) -> Option<u64> {
+    let (size, direct_size) = (layout.size, layout.direct_size)
+    let position = layout.offsets[POSITION].to_u64()
+    let position_mode = layout.modes[POSITION]
+    // Lets the compiler drop these checks from the loop.
+    assert direct_size <= MAX_DIRECT
+    if shared != 0 {
+        let width: u64 = if shared == 3 { 2 } else { 1 }
+        assert size >= width && position <= size - width
+        for n in 0..steps { assert sources[n].from <= size - width && sources[n].to <= direct_size }
+    }
+    let to: u64 = 0
+    let start: u64 = 0
+    for _ in 0..count {
+        let vertex = bytes[start..start + size]
+        start += size
+        let skipped = match (if shared == 0 { position_mode } else { shared }) {
+            2 => vertex[position] == 0xff
+            3 => std.bytes.load_u16_be(vertex, position) == 0xffff
+            _ => false
+        }
+        if skipped { continue }
+        if !gather_row(steps, shared, sources, vertex, mut out[to..to + direct_size + WIDE]) { return .None }
+        to += direct_size
+    }
+    .Some(if direct_size == 0 { count } else { to / direct_size })
+}
+
+/// Gathers one vertex into the start of `row`. False when an index reaches past its RAM bank.
+@inline(always) @overflow(wrap)
+priv fn gather_row(steps: u64, shared: u8, sources: [Source], vertex: [u8], mut row: [u8]) -> bool {
+    for n in 0..steps {
+        let source = sources[n]
+        let kind = if shared == 0 { source.kind } else { shared }
+        if kind == 1 {
+            copy_step(mut row, source.to, vertex, source.from, source.length)
+            continue
+        }
+        let index = read_index(vertex, source.from, kind == 3)
+        let at = (source.base + index * source.stride).to_u64()
+        if at + WIDE <= source.ram.len() && (shared != 0 || source.length <= WIDE) {
+            std.simd.u8x16.load(source.ram, at).store(mut row, source.to)
+        } else if at + source.length > source.ram.len() {
+            return false
+        } else if shared != 0 {
+            copy_exactly_at(mut row, source.to, source.ram, at, source.length)
+        } else {
+            copy_step(mut row, source.to, source.ram, at, source.length)
+        }
+    }
+    true
+}
+
+/// Copies `size` bytes, short ones with moves of fixed sizes.
+@inline(always)
+priv fn copy_step(mut out: [u8], to: u64, bytes: [u8], from: u64, size: u64) {
+    if size == 1 {
+        out[to] = bytes[from]
+    } else if size == 4 {
+        std.bytes.store_u32_le_slice(mut out, to, std.bytes.load_u32_le(bytes, from))
+    } else if from + WIDE <= bytes.len() && size <= WIDE {
+        std.simd.u8x16.load(bytes, from).store(mut out, to)
+    } else {
+        copy_exactly(mut out[to..to + size], bytes[from..from + size])
+    }
+}
+
+/// Close to the end of a RAM bank.
+@inline(never)
+priv fn copy_exactly_at(mut out: [u8], to: u64, bytes: [u8], from: u64, size: u64) {
+    copy_exactly(mut out[to..to + size], bytes[from..from + size])
+}
+
+@inline(never)
+priv fn copy_exactly(mut out: [u8], bytes: [u8]) { let _ = std.slice.copy_bytes(mut out, bytes) }
+
+/// How a decoder gathered indexed draws from borrowed RAM.
+@derive(Copy, Eq, Default)
+pub struct GatherStatistics {
+    pub planned_draws: u64 = 0
+    /// Of those, draws with few enough steps for a loop of their own.
+    pub unrolled_draws: u64 = 0
+    pub planned_vertices: u64 = 0
+}
+
+/// Gathers with a read for each index, a vertex at a time. Parts that cannot be read are zero, and
+/// the first is reported. Returns how many vertices name a position, and whether a read failed.
+@inline(never)
+priv fn gather_reads<H: Memory + Sink>(layout: Layout, count: u64, bytes: [u8], state: State, mut out: Vec<u8>, mut host: H) -> (u64, bool) needs { Answers } {
+    grow(mut out, count * layout.direct_size)
+    let (kept, failed): (u64, bool) = (0, false)
+    for n in 0..count {
+        let vertex = bytes[n * layout.size..(n + 1) * layout.size]
+        if names_no_position(layout, vertex) { continue }
+        for s in 0..layout.plan.count {
+            let step = layout.plan.steps[s]
+            let from = step.offset.to_u64()
+            let to = kept * layout.direct_size + step.to.to_u64()
+            let size = step.size.to_u64()
+            let target = out.slice_mut(to, to + size)
+            if step.kind == 1 {
+                let _ = std.slice.copy_bytes(mut target, vertex[from..from + size])
+                continue
+            }
+            let array = step.array.to_u64()
+            let index = read_index(vertex, from, step.kind == 3)
+            let address = state.array_base(array).wrapping_add(step.array_offset.to_u32()).wrapping_add(index.wrapping_mul(state.array_stride(array)))
+            while gx.Memory.awaits_bytes(mut host, address, size) { Answers.wait() }
+            if gx.Memory.read(mut host, address, mut target) { continue }
+            for byte in mut target { byte = 0 }
+            if !failed {
+                failed = true
+                gx.Sink.problem(mut host, .UnreadableMemory { address, length: size.to_u32() })
+            }
+        }
+        kept += 1
+    }
+    (kept, failed)
+}

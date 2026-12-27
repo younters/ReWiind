@@ -1,0 +1,403 @@
+/// The serial interface with the four controller ports (spec 02a section 11.5).
+namespace hw
+
+priv const READ_STATUS: u32 = 0x2020_2020
+priv const PORT_ERRORS: u32 = 0x0f0f_0f0f
+priv const COMPLETE: u32 = 0x8000_0000
+priv const COMMUNICATION_ERROR: u32 = 0x2000_0000
+
+@derive(Copy)
+priv struct Port {
+    output: u32 = 0
+    /// What the port sends until `output` is copied here.
+    latched_output: u32 = 0
+    /// Input that came while the CPU had read only half of `input`.
+    next_input: Option<[u32; 2]> = .None
+    input: [u32; 2] = [0; 2]
+    /// The halves of `input` that were read, one bit each.
+    read: u8 = 0
+    /// Whether the controller's origin was asked for since it was reset.
+    origin: bool = false
+}
+
+@derive(Copy)
+priv struct Transfer { time: u64, control: u32 }
+
+/// The polls of one field.
+@derive(Copy)
+priv struct Polls {
+    next: u64
+    remaining: u32
+    index: u32
+    start: u64
+    line_samples: u64
+    sample_hz: u32
+    /// Lines from one poll to the next.
+    spacing: u32
+    phase: u64
+    enables: u32
+    end: u64
+}
+
+pub struct Serial {
+    priv ports: [Port; 4] = [Port {}; 4]
+    priv poll: u32 = 0
+    priv control: u32 = 0
+    priv status: u32 = 0
+    priv lock: u32 = 0
+    /// 128 bytes.
+    priv buffer: Vec<u8>
+    priv transfer: Option<Transfer> = .None
+    /// What the transfer sends.
+    priv outgoing: Vec<u8> = []
+    priv polls: Option<Polls> = .None
+}
+
+pub fn Serial.new() -> Serial { Serial { buffer: std.Vec.filled(128, 0u8) } }
+
+fn Serial.is_valid(s: Serial) -> bool {
+    if s.buffer.len() != 128 { return false }
+    if s.polls is .Some(polls) { polls.remaining > 0 && polls.sample_hz > 0 } else { true }
+}
+
+/// The shift of a port's byte in the status register.
+@inline
+priv fn port_shift(port: u64) -> u32 { (3 - port.to_u32()) * 8 }
+
+priv fn Serial.control_word(s: Serial) -> u32 { s.control | (if s.status & READ_STATUS != 0 { 1u32 << 28 } else { 0 }) }
+
+fn Serial.interrupt(s: Serial) -> bool {
+    let control = s.control_word()
+    control & 0xc000_0000 == 0xc000_0000 || control & 0x1800_0000 == 0x1800_0000
+}
+
+fn Serial.transfer_deadline(s: Serial) -> u64 { if s.transfer is .Some(t) { t.time } else { u64.MAX } }
+
+fn Serial.poll_deadline(s: Serial) -> u64 { if s.polls is .Some(polls) { polls.next } else { u64.MAX } }
+
+/// Plans the polls of a field that starts.
+fn Serial.start_field(mut s: Serial, field: hw_graphics.FieldStart) {
+    let remaining = (s.poll >> 8) & 255
+    let enables = s.poll & 0xf0
+    s.polls = .None
+    if remaining == 0 || enables == 0 { return }
+    s.polls = .Some(Polls {
+        next: field.time, remaining, index: 0, start: field.time, line_samples: field.line, sample_hz: field.rate
+        spacing: (s.poll >> 16) & 1023, phase: field.phase, enables, end: field.time.saturating_add(field.cycles)
+    })
+}
+
+fn Serial.cancel_polls(mut s: Serial) { s.polls = .None }
+
+/// Reading both halves of a port's input takes it.
+fn Serial.read(mut s: Serial, offset: u32, width: u8) -> Option<u32> {
+    read_word(offset, width) { index => s.read_word_at(index) }
+}
+
+/// What `read` gives for an aligned access, where it changes nothing.
+fn Serial.look(s: Serial, offset: u32, width: u8) -> Option<u32> {
+    let index = (offset / 4).to_u64()
+    if index < 12 && index % 3 != 0 && !s.is_taken(index / 3, index % 3 - 1) { return .None }
+    read_word(offset, width) { index =>
+        if index >= 12 || index % 3 == 0 { s.register(index) } else { .Some(s.input_half(index / 3, index % 3 - 1)) }
+    }
+}
+
+/// Whether another read of this half of a port's input leaves everything as it is.
+priv fn Serial.is_taken(s: Serial, port: u64, half: u64) -> bool {
+    let read = s.ports[port].read
+    if (read >> half.to_u8()) & 1 == 0 { return false }
+    read != 3 || (s.status & (0x20u32 << port_shift(port)) == 0 && s.ports[port].next_input is .None)
+}
+
+priv fn Serial.input_half(s: Serial, port: u64, half: u64) -> u32 {
+    let failed = half == 0 && s.status & (15u32 << port_shift(port)) != 0
+    s.ports[port].input[half] | (if failed { 1u32 << 30 } else { 0 })
+}
+
+priv fn Serial.read_word_at(mut s: Serial, index: u64) -> Option<u32> {
+    if index < 12 {
+        let port = index / 3
+        return if index % 3 == 0 { s.register(index) } else { .Some(s.take_input(port, index % 3 - 1)) }
+    }
+    s.register(index)
+}
+
+/// Any register but the ports' inputs.
+priv fn Serial.register(s: Serial, index: u64) -> Option<u32> {
+    match index {
+        0 | 3 | 6 | 9 => .Some(s.ports[index / 3].output)
+        12 => .Some(s.poll)
+        13 => .Some(s.control_word())
+        14 => .Some(s.status)
+        15 => .Some(s.lock)
+        _ => if index >= 32 && index < 64 { .Some(word_at(s.buffer, index - 32)) } else { .None }
+    }
+}
+
+priv fn Serial.take_input(mut s: Serial, port: u64, half: u64) -> u32 {
+    let shift = port_shift(port)
+    s.ports[port].read |= 1u8 << half.to_u8()
+    let whole = s.ports[port].read == 3
+    if whole { s.status &= ~(0x20u32 << shift) }
+    let value = s.input_half(port, half)
+    if whole && s.ports[port].next_input is .Some(next) {
+        s.ports[port].input = next
+        s.ports[port].next_input = .None
+        s.ports[port].read = 0
+        s.status |= 0x20u32 << shift
+    }
+    value
+}
+
+/// Returns false when no register is there. `delay` is how long a transfer takes, in microseconds.
+fn Serial.write(mut s: Serial, offset: u32, width: u8, value: u32, time: u64, hz: u32, delay: u32) -> bool {
+    let (start, end) = (offset, offset + width.to_u32())
+    let found = false
+    while start != end {
+        let (store, next) = store_at(start, end, value)
+        start = next
+        if s.store_register(store, time, hz, delay) { found = true }
+    }
+    found
+}
+
+priv fn Serial.store_register(mut s: Serial, store: Store, time: u64, hz: u32, delay: u32) -> bool {
+    let (index, mask, bits) = (store.index, store.mask, store.bits)
+    if index < 12 {
+        if index % 3 != 0 { return true }
+        let port = index / 3
+        merge(mut s.ports[port].output, mask & 0x00ff_ffff, bits)
+        let busy = if s.transfer is .Some(t) { (t.control >> 1 & 3).to_u64() == port } else { false }
+        if busy { s.status |= 0x10u32 << port_shift(port) } else { s.copy_output(port) }
+        return true
+    }
+    if index >= 32 && index < 64 {
+        let word = word_at(s.buffer, index - 32)
+        merge(mut word, mask, bits)
+        let bytes = bytes_of(word)
+        for i in 0..4u64 { s.buffer[(index - 32) * 4 + i] = bytes[i] }
+        return true
+    }
+    match index {
+        12 => {
+            merge(mut s.poll, mask & 0x03ff_ffff, bits)
+            if s.polls is .Some(polls) { s.polls = .Some(Polls { enables: polls.enables & s.poll & 0xf0, ..polls }) }
+        }
+        13 => {
+            s.control &= ~(bits & COMPLETE)
+            merge(mut s.control, mask & (if s.transfer.is_some() { 0x4800_0000u32 } else { 0x487f_7f06 }), bits)
+            if s.transfer.is_none() && bits & 1 != 0 {
+                s.control = s.control & ~COMMUNICATION_ERROR | 1
+                s.outgoing = s.buffer[..packet_length(s.control >> 16)].to_vec()
+                s.transfer = .Some(Transfer { time: time.saturating_add(micros(hz, delay)), control: s.control })
+            }
+        }
+        14 => {
+            s.status &= ~(bits & PORT_ERRORS)
+            if bits & COMPLETE != 0 { for port in 0..4u64 { s.copy_output(port) } }
+        }
+        15 => merge(mut s.lock, mask, bits)
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Serial.copy_output(mut s: Serial, port: u64) {
+    s.ports[port].latched_output = s.ports[port].output
+    s.status &= ~(0x10u32 << port_shift(port))
+}
+
+/// Ends the transfer that is due at `time`. `field` counts the fields so far.
+fn Serial.finish_transfer(mut s: Serial, time: u64, field: u64) needs { Host } {
+    let .Some(transfer) = s.transfer else { return }
+    if transfer.time != time { return }
+    s.transfer = .None
+    let packet = std.mem.take(mut s.outgoing)
+    let port = (transfer.control >> 1 & 3).to_u64()
+    let count = packet_length(transfer.control >> 8)
+    let response = s.respond(port, packet, field, time)
+    if response.is_none() { s.control |= COMMUNICATION_ERROR }
+    let data = response ?? [0; 10]
+    for i in 0..count { s.buffer[i] = if i < 10 { data[i] } else { 0 } }
+    s.control = s.control & ~1 | COMPLETE
+    s.copy_output(port)
+}
+
+/// Asks the controllers that the poll due at `time` is for.
+fn Serial.run_poll(mut s: Serial, time: u64, hz: u32, field: u64) needs { Host } {
+    let .Some(polls) = s.polls else { return }
+    if polls.next != time { return }
+    for port in 0..4u64 {
+        if polls.enables & (0x80u32 >> port.to_u32()) == 0 { continue }
+        let packet = bytes_of(s.ports[port].latched_output)
+        let response = s.respond(port, packet[1..], field, time)
+        let input = response ?? [0; 10]
+        let next: [u32; 2] = [
+            std.bytes.load_u32_be(input, 0) & 0x3fff_ffff | number(response.is_none()) << 31,
+            std.bytes.load_u32_be(input, 4),
+        ]
+        if s.ports[port].read == 1 { s.ports[port].next_input = .Some(next) } else {
+            s.ports[port].input = next
+            s.ports[port].read = 0
+            s.status |= 0x20u32 << port_shift(port)
+        }
+    }
+    polls.index += 1
+    polls.remaining -= 1
+    let samples = (polls.index * polls.spacing).to_u64() * polls.line_samples
+    polls.next = polls.start.saturating_add(ceil_div((samples * hz.to_u64()).saturating_sub(polls.phase), polls.sample_hz.to_u64()))
+    s.polls = if polls.remaining != 0 && polls.next < polls.end { .Some(polls) } else { .None }
+}
+
+/// The controller's answer to a command, or `.None` when nobody answers.
+priv fn Serial.respond(mut s: Serial, port: u64, packet: [u8], field: u64, time: u64) -> Option<[u8; 10]> needs { Host } {
+    if Outlet.sample_controller(port, field, time) is .Some(state) {
+        let data: [u8; 10] = [0; 10]
+        let command = packet[0]
+        if command == 0 || command == 0xff {
+            if command == 0xff { s.ports[port].origin = false }
+            data[0] = 9
+            return .Some(data)
+        }
+        if command == 0x40 && packet.len() >= 3 {
+            let motor = packet[2] & 3
+            if motor <= 2 { Outlet.drive_rumble(port, motor) }
+            return .Some(controller_state(state, packet[1] & 7, s.ports[port].origin))
+        }
+        if command == 0x41 || (command == 0x42 && packet.len() >= 3 && packet[1] == 0 && packet[2] == 0) {
+            s.ports[port].origin = true
+            for i in 1..6u64 { data[i] = 128 }
+            return .Some(data)
+        }
+    }
+    s.status |= 8u32 << port_shift(port)
+    .None
+}
+
+/// Packs two values into one byte.
+@inline
+priv fn pair(first: u8, second: u8) -> u8 { first & 0xf0 | second >> 4 }
+
+/// `mode` says which values keep all their bits.
+priv fn controller_state(state: Controller, mode: u8, has_origin: bool) -> [u8; 10] {
+    let (cx, cy) = (state.c_stick[0], state.c_stick[1])
+    let (l, r) = (state.triggers[0], state.triggers[1])
+    let (a, b) = (state.analog_buttons[0], state.analog_buttons[1])
+    let analog: [u8; 4] = match mode {
+        1 => [pair(cx, cy), l, r, pair(a, b)]
+        2 => [pair(cx, cy), pair(l, r), a, b]
+        3 => [cx, cy, l, r]
+        4 => [cx, cy, a, b]
+        _ => [cx, cy, pair(l, r), pair(a, b)]
+    }
+    [
+        (state.buttons & 31).to_u8() | (if has_origin { 0u8 } else { 32 }), (state.buttons >> 5 & 127).to_u8() | 128, state.stick[0], state.stick[1],
+        analog[0], analog[1], analog[2], analog[3], 0, 0,
+    ]
+}
+
+/// A length of 0 stands for 128.
+priv fn packet_length(encoded: u32) -> u64 {
+    let length = (encoded & 127).to_u64()
+    if length == 0 { 128 } else { length }
+}
+
+// Saved states.
+
+priv fn Port.write_to(port: Port, mut w: saved.Writer) {
+    w.open()
+    w.num_field("output", port.output.to_u64())
+    w.num_field("latched_output", port.latched_output.to_u64())
+    if port.next_input is .Some(next) { write_words(mut w, "next_input", next) } else { write_maybe(mut w, "next_input", .None) }
+    write_words(mut w, "input", port.input)
+    w.num_field("read", port.read.to_u64())
+    w.bool_field("origin", port.origin)
+    w.close()
+}
+
+priv fn read_input_words(n: std.json.DocNode) -> [u32; 2] fails { saved.Bad } {
+    [saved.num32(item_of(n, 0, 2)?)?, saved.num32(item_of(n, 1, 2)?)?]
+}
+
+priv fn Port.read_from(n: std.json.DocNode) -> Port fails { saved.Bad } {
+    Port {
+        output: saved.num32_field(n, "output")?
+        latched_output: saved.num32_field(n, "latched_output")?
+        next_input: saved.maybe_field(n, "next_input") { v => read_input_words(v)? }?
+        input: read_input_words(saved.field(n, "input")?)?
+        read: saved.num8_field(n, "read")?
+        origin: saved.truth_field(n, "origin")?
+    }
+}
+
+priv fn Polls.write_to(polls: Polls, mut w: saved.Writer) {
+    w.open()
+    w.num_field("next", polls.next)
+    w.num_field("remaining", polls.remaining.to_u64())
+    w.num_field("index", polls.index.to_u64())
+    w.num_field("start", polls.start)
+    w.num_field("line_samples", polls.line_samples)
+    w.num_field("sample_hz", polls.sample_hz.to_u64())
+    w.num_field("spacing", polls.spacing.to_u64())
+    w.num_field("phase", polls.phase)
+    w.num_field("enables", polls.enables.to_u64())
+    w.num_field("end", polls.end)
+    w.close()
+}
+
+priv fn Polls.read_from(n: std.json.DocNode) -> Polls fails { saved.Bad } {
+    Polls {
+        next: saved.num_field(n, "next")?
+        remaining: saved.num32_field(n, "remaining")?
+        index: saved.num32_field(n, "index")?
+        start: saved.num_field(n, "start")?
+        line_samples: saved.num_field(n, "line_samples")?
+        sample_hz: saved.num32_field(n, "sample_hz")?
+        spacing: saved.num32_field(n, "spacing")?
+        phase: saved.num_field(n, "phase")?
+        enables: saved.num32_field(n, "enables")?
+        end: saved.num_field(n, "end")?
+    }
+}
+
+fn Serial.write_to(s: Serial, mut w: saved.Writer) {
+    w.open()
+    w.key("channels")
+    w.list(s.ports) { mut w, port => port.write_to(mut w) }
+    w.num_field("poll", s.poll.to_u64())
+    w.num_field("control", s.control.to_u64())
+    w.num_field("status", s.status.to_u64())
+    w.num_field("lock", s.lock.to_u64())
+    w.bytes_field("buffer", s.buffer)
+    w.key("transfer")
+    if s.transfer is .Some(transfer) {
+        w.open_list()
+        w.num(transfer.time)
+        w.num(transfer.control.to_u64())
+        w.bytes(s.outgoing)
+        w.close_list()
+    } else { w.null() }
+    w.key("polls")
+    if s.polls is .Some(polls) { polls.write_to(mut w) } else { w.null() }
+    w.close()
+}
+
+fn Serial.read_from(n: std.json.DocNode) -> Serial fails { saved.Bad } {
+    let s = Serial {
+        poll: saved.num32_field(n, "poll")?
+        control: saved.num32_field(n, "control")?
+        status: saved.num32_field(n, "status")?
+        lock: saved.num32_field(n, "lock")?
+        buffer: saved.bytes_field(n, "buffer")?
+        polls: saved.maybe_field(n, "polls") { v => Polls.read_from(v)? }?
+    }
+    saved.fill(saved.field(n, "channels")?, mut s.ports) { v => Port.read_from(v)? }?
+    if saved.optional(n, "transfer")? is .Some(v) {
+        if !v.is_null() {
+            s.transfer = .Some(Transfer { time: saved.num(item_of(v, 0, 3)?)?, control: saved.num32(item_of(v, 1, 3)?)? })
+            s.outgoing = saved.bytes(item_of(v, 2, 3)?)?
+        }
+    }
+    s
+}

@@ -1,0 +1,193 @@
+/// Steps of a native list that only read, done together with the visible step before them.
+///
+/// Between two steps that the CPU can see (a transfer to main memory, a mail or an interrupt) the early AX
+/// program reads a voice, its updates and its delay buffer, within some hundred cycles. A run for play takes
+/// them all at the first one's time, which saves an event for each. The next visible step keeps its time.
+///
+/// Only a CPU that changes these bytes in between could tell. What it does to the device in between, and a
+/// save, undo the early steps first (`settle`): then the list is where it is without this.
+namespace hw_dsp
+
+/// How many slots early a step may be done. The reads of a voice with a delay span 92.
+const AHEAD_SLOTS: u64 = 96
+
+/// What the early steps did, for the checks.
+@derive(Copy, Eq, Show)
+pub struct AheadCounts {
+    /// The groups of early steps, and those that were undone.
+    pub groups: u64 = 0
+    pub undone: u64 = 0
+    /// With `checking`: the transfers compared, and those that read something else at their own time.
+    pub compared: u64 = 0
+    pub changed: u64 = 0
+}
+
+/// The bytes that an early transfer read.
+priv struct EarlyRead {
+    address: u32
+    bytes: Vec<u8>
+}
+
+/// The list before its early steps.
+struct Ahead {
+    allowed: bool = false
+    /// Undo every group at once, and compare what its transfers read with the same at their own times.
+    checking: bool = false
+    counts: AheadCounts = AheadCounts {}
+    /// The times of the first early step and of the step after them. `.None` when nothing is early.
+    span: Option<Pair<u64, u64>> = .None
+    phase: Phase = .Seed
+    voice: Vec<u16> = []
+    planes: Vec<i32> = []
+    input: Vec<u8> = []
+    scratch: DelayScratch = DelayScratch { address: 0, words: [] }
+    uncovered: bool = false
+    delayed_voices: u64 = 0
+    source_range: Option<Pair<u64, u64>> = .None
+    /// The transfers in the record before them.
+    inputs: u64 = 0
+    /// The voice and the delay buffer that they added to the list's.
+    visited: Option<u32> = .None
+    buffer: Option<u32> = .None
+    expected: Vec<EarlyRead> = []
+}
+
+fn List.only_reads(list: List) -> bool {
+    match list.phase {
+        .Voice | .Updates | .DelayRead | .MonoHead | .MonoTail => true
+        _ => false
+    }
+}
+
+fn Ahead.keep(mut kept: Ahead, list: List) {
+    kept.phase = list.phase
+    replace_all(mut kept.voice, list.voice)
+    replace_all(mut kept.planes, list.planes)
+    if list.phase is .MonoHead | .MonoTail { replace_all(mut kept.input, list.input) } else { kept.input.clear() }
+    kept.scratch.address = list.scratch.address
+    replace_all(mut kept.scratch.words, list.scratch.words)
+    kept.uncovered = list.uncovered
+    kept.delayed_voices = list.delayed_voices
+    kept.visited = .None
+    kept.buffer = .None
+}
+
+priv fn replace_all<T: std.Copy + std.Clone>(mut target: Vec<T>, source: [T]) {
+    if target.len() == source.len() {
+        let _ = std.slice.copy_from(mut target, source)
+    } else {
+        target = source.to_vec()
+    }
+}
+
+fn Ahead.put_back(kept: Ahead, mut list: List) {
+    list.phase = kept.phase
+    let _ = std.slice.copy_from(mut list.voice, kept.voice)
+    let _ = std.slice.copy_from(mut list.planes, kept.planes)
+    let _ = std.slice.copy_from(mut list.input, kept.input)
+    list.scratch.address = kept.scratch.address
+    let _ = std.slice.copy_from(mut list.scratch.words, kept.scratch.words)
+    list.uncovered = kept.uncovered
+    list.delayed_voices = kept.delayed_voices
+    if kept.visited is .Some(voice) { remove_sorted(mut list.visited, voice) }
+    if kept.buffer is .Some(buffer) { remove_sorted(mut list.used_buffers, buffer) }
+}
+
+priv fn remove_sorted(mut list: Vec<u32>, value: u32) {
+    let at = std.slice.partition_point(list) { item => item < value }
+    if at < list.len() && list[at] == value { let _ = list.try_remove(at) }
+}
+
+/// Whether the renderer still owes bytes that the next step reads.
+priv fn List.input_pending<M: Machine>(list: List, cx: Context<M>, transfer: Transfer) -> bool {
+    let mask = cx.address_mask()
+    let address = transfer.address & mask
+    if Machine.frame_copy_pending(cx.machine, cx.memory, address, transfer.len, .Lines) { return true }
+    if !list.melee || !(list.phase is .Voice) { return false }
+    let .Some(voice) = cx.read(address, transfer.len) else { return false }
+    Machine.frame_copy_pending(cx.machine, cx.memory, std.bytes.load_u32_be(voice, 0x38) & mask, 64, .Lines)
+}
+
+/// Does the reading steps from `cycle` on, which comes after the present time. Returns the time of the step
+/// after them, or `cycle` when they are to be done at their own times.
+fn Unit.read_ahead<M: Machine>(mut u: Unit, mut cx: Context<M>, core: dsp.Core, cycle: u64) -> u64 {
+    if !u.ahead.allowed || !u.play_audio || u.native_list.is_empty() || u.inbox.is_some() || !u.ahead.expected.is_empty()
+        || !u.native_list[0].only_reads() || cycle > cx.time + AHEAD_SLOTS * PERIOD { return cycle }
+    let limit = std.num.min(cx.time + AHEAD_SLOTS * PERIOD, (u.aux_until ?? u64.MAX).saturating_sub(1))
+    u.ahead.keep(u.native_list[0])
+    u.ahead.source_range = std.mem.take(mut u.source_range)
+    u.ahead.inputs = if u.history.is_empty() { 0 } else { u.history[0].journal.inputs.len() }
+    let now = cx.time
+    let mask = cx.address_mask()
+    let at = cycle
+    while at <= limit && u.native_list[0].only_reads() {
+        let .Some(transfer) = u.native_list[0].transfer() else { break }
+        if u.native_list[0].input_pending(cx, transfer) { break }
+        let reads_voice = u.native_list[0].phase is .Voice
+        let visited = u.native_list[0].visited.len()
+        let buffers = u.native_list[0].used_buffers.len()
+        let done = u.transfer_step(mut cx, core)
+        // Even a refused voice may be in the lists by now.
+        if reads_voice {
+            if u.native_list[0].visited.len() != visited { u.ahead.visited = .Some(transfer.address & mask) }
+            if u.native_list[0].used_buffers.len() != buffers {
+                u.ahead.buffer = .Some(pair_at(u.native_list[0].voice, 0x1c) & mask)
+            }
+        }
+        let .Some(.Next(slots)) = done else {
+            // The step itself hands the list back, at its own time.
+            u.undo_early_steps()
+            u.ahead.expected.clear()
+            return cycle
+        }
+        if u.ahead.checking {
+            let address = transfer.address & mask
+            u.ahead.expected.push(EarlyRead { address, bytes: cx.bytes(address, transfer.len).to_vec() })
+        }
+        at += slots.to_u64() * PERIOD
+    }
+    assert cx.time == now
+    if at == cycle {
+        u.source_range = std.mem.take(mut u.ahead.source_range)
+        return cycle
+    }
+    u.ahead.counts.groups += 1
+    if u.ahead.checking {
+        u.undo_early_steps()
+        return cycle
+    }
+    u.ahead.span = .Some(Pair { first: cycle, second: at })
+    at
+}
+
+fn Unit.undo_early_steps(mut u: Unit) {
+    u.ahead.put_back(mut u.native_list[0])
+    u.source_range = std.mem.take(mut u.ahead.source_range)
+    if !u.history.is_empty() { u.history[0].journal.inputs.truncate(u.ahead.inputs) }
+}
+
+/// Undoes the early steps whose times are still to come, for something that looks at the list or changes what
+/// it reads. The steps up to `cx.time` are done again.
+fn Unit.settle<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    let .Some(span) = std.mem.replace(mut u.ahead.span, .None) else { return }
+    if u.native_list.is_empty() || u.next_step != .Some(span.second) || cx.time >= span.second { return }
+    u.ahead.counts.undone += 1
+    u.undo_early_steps()
+    let time = cx.time
+    let cores = std.mem.take(mut u.core)
+    let cycle = span.first
+    while cycle <= time && !u.native_list.is_empty() {
+        let .Some(next) = u.list_step(mut cx, mut cores, cycle, time) else { break }
+        cycle = next
+    }
+    if u.core.is_empty() { u.core = move cores }
+    u.next_step = .Some(cycle)
+    cx.time = time
+}
+
+/// Compares a transfer with what it read early.
+fn Unit.check_early_read<M: Machine>(mut u: Unit, cx: Context<M>, address: u32, len: u64) {
+    let .Some(early) = u.ahead.expected.try_remove(0) else { return }
+    u.ahead.counts.compared += 1
+    if early.address != address || !std.slice.eq(early.bytes.view_of(), cx.bytes(address, len)) { u.ahead.counts.changed += 1 }
+}

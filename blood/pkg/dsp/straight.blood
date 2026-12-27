@@ -1,0 +1,262 @@
+/// Runs IRAM in prefixes: many slots per call, with straight runs through specialized handlers.
+namespace dsp
+
+/// Runs IRAM slots without IFX accesses, halts or polling jumps. Stop at the first such slot, after
+/// an event, on reaching `entry`, or at a backward edge (a slot that leaves the PC at or before its
+/// own address) at which `edges` stops or that completes the limit. `edges` sees the state after the
+/// edge's slot; an edge it lets pass is the caller's to account for. Returns the slots run, the PC of
+/// the last executed slot, its event, and whether the run stopped before such a slot (or one outside
+/// decoded IRAM), so that another call would execute nothing until the caller steps that slot.
+pub fn Core.run_iram_prefix<B: Bus, E: EdgeFilter>(
+    mut core: Core,
+    mut bus: B,
+    limit: u32,
+    entry: u16,
+    mut edges: E,
+) -> (u32, u16, Event, bool) {
+    // No slot of a prefix reads the decoded instructions or changes IRAM, which only DMA does.
+    // Holding them apart lets the loop read them as immutable.
+    let decoded = move core.imem.decoded
+    core.imem.decoded = []
+    // Only an IFX access can raise an exception, and a prefix makes none. If none is pending at the
+    // start, none can be taken during the prefix.
+    let result = if core.pending == 0 && !core.reference_prefix {
+        straight_prefix(mut core, decoded, mut bus, limit, entry, mut edges)
+    } else {
+        decoded_prefix(mut core, decoded, mut bus, limit, entry, mut edges)
+    }
+    core.imem.decoded = move decoded
+    result
+}
+
+/// Makes `run_iram_prefix` step every slot through the interpreter instead of running straight runs
+/// in one pass. Both give the same results; the interpreter is the reference that tests compare
+/// straight runs with.
+pub fn Core.set_reference_prefix(mut core: Core, reference: bool) { core.reference_prefix = reference }
+
+priv fn decoded_prefix<B: Bus, E: EdgeFilter>(
+    mut core: Core,
+    decoded: [Instruction],
+    mut bus: B,
+    limit: u32,
+    entry: u16,
+    mut edges: E,
+) -> (u32, u16, Event, bool) {
+    let completed: u32 = 0
+    let previous = core.pc
+    while completed < limit {
+        let address = core.pc
+        if address >= decoded.len() { return (completed, previous, .None, true) }
+        let instruction = decoded[address.to_u64()]
+        if dry_may_stop(core, instruction.dry_flags) { return (completed, previous, .None, true) }
+        let event = if prepare_step(mut core) is .Some(taken) {
+            taken
+        } else {
+            execute_decoded(mut core, mut bus, address, instruction, { => {} })
+        }
+        completed += 1
+        previous = address
+        if !(event is .None) || core.pc == entry
+            || (core.pc <= address && (completed == limit || EdgeFilter.stop(mut edges, core))) {
+            return (completed, previous, event, false)
+        }
+    }
+    (completed, previous, .None, false)
+}
+
+/// `decoded_prefix` without a pending exception, running each straight run in one pass. Inside a run,
+/// no slot can raise an event, take an exception (none is pending and a prefix makes no IFX access
+/// that could raise one), change the PC other than to the next instruction, or change the loop
+/// stacks. So only the dynamic IFX check is made per slot. A run is cut where the interpreter could
+/// stop or leave the straight path: before the limit, after the slot whose next PC is `entry`, and
+/// after the slot at the end of the innermost loop. The last slot of each pass gets the
+/// interpreter's loop-end, entry and edge handling. When the loop repeats from the start of the run,
+/// the run is cut at the same place again: a repeat leaves the loop end, the entry and the
+/// instructions as they were.
+@overflow(wrap)
+priv fn straight_prefix<B: Bus, E: EdgeFilter>(
+    mut core: Core,
+    decoded: [Instruction],
+    mut bus: B,
+    limit: u32,
+    entry: u16,
+    mut edges: E,
+) -> (u32, u16, Event, bool) {
+    let completed: u32 = 0
+    let previous = core.pc
+    while completed < limit {
+        let address = core.pc
+        if address >= decoded.len() { return (completed, previous, .None, true) }
+        let run_end = decoded[address.to_u64()].run_end
+        if run_end <= address {
+            let instruction = decoded[address.to_u64()]
+            if dry_may_stop(core, instruction.dry_flags) { return (completed, previous, .None, true) }
+            // `prepare_step` without a pending exception.
+            core.range_event = .None
+            core.defer_exception = false
+            completed += 1
+            previous = address
+            let event = step_slot(mut core, mut bus, address, instruction)
+            if !(event is .None) || core.pc == entry
+                || (core.pc <= previous && (completed == limit || EdgeFilter.stop(mut edges, core))) {
+                return (completed, previous, event, false)
+            }
+            continue
+        }
+        let end = run_end
+        if entry > address && entry < end { end = entry }
+        if core.regs.stacks[LOOP_ENDS].len != 0 {
+            let loop_end = core.regs.stacks[LOOP_ENDS].words[0]
+            if loop_end >= address && loop_end < end { end = loop_end + 1 }
+        }
+        while true {
+            let budget = limit - completed
+            let ran: u32 = 0
+            let slot = address
+            let stopped = false
+            let length: u8 = 0
+            while slot < end && ran != budget {
+                if run_straight(mut core, decoded[slot.to_u64()], Once {}) == 0 {
+                    stopped = true
+                    break
+                }
+                ran += 1
+                previous = slot
+                length = decoded[slot.to_u64()].length
+                slot += length.to_u16()
+            }
+            core.pc = slot
+            if ran == 0 { return (completed, previous, .None, true) }
+            // `prepare_step` without a pending exception, for each slot of the run. Straight slots
+            // leave both alone.
+            core.range_event = .None
+            core.defer_exception = false
+            completed += ran
+            if stopped { return (completed, previous, .None, true) }
+            finish_slot(mut core, previous, length)
+            let event = range_result(core)
+            if !(event is .None) || core.pc == entry
+                || (core.pc <= previous && (completed == limit || EdgeFilter.stop(mut edges, core))) {
+                return (completed, previous, event, false)
+            }
+            if core.pc != address || completed == limit { break }
+            if previous == address {
+                let (more, done) = repeat_slot(mut core, decoded[address.to_u64()], address, limit - completed, entry, mut edges)
+                completed += more
+                if done is .Some(outcome) { return (completed, previous, outcome.event, outcome.stopped) }
+                break
+            }
+        }
+    }
+    (completed, previous, .None, false)
+}
+
+/// One slot that is not straight.
+@inline(never)
+priv fn step_slot<B: Bus>(mut core: Core, mut bus: B, address: u16, instruction: Instruction) -> Event {
+    execute_decoded(mut core, mut bus, address, instruction, { => {} })
+}
+
+/// How a prefix ended inside a loop of one slot.
+@derive(Copy)
+priv struct SlotLoopEnd {
+    event: Event
+    stopped: bool
+}
+
+/// Repeats a loop of the one straight slot at the PC, at most `budget` times. Only its count changes
+/// until the last repeat, which gets the interpreter's loop-end and entry handling. Returns the
+/// repeats and, unless the prefix goes on after the loop, how it ends.
+@inline
+@overflow(wrap)
+priv fn repeat_slot<E: EdgeFilter>(
+    mut core: Core,
+    instruction: Instruction,
+    address: u16,
+    budget: u32,
+    entry: u16,
+    mut edges: E,
+) -> (u32, Option<SlotLoopEnd>) {
+    let completed: u32 = 0
+    while true {
+        // Repeats before the last that the filter lets pass, as long as the limit is not reached at
+        // the end of one.
+        let before_last = (stack_top(core.regs.stacks[LOOP_COUNTS]) - 1).to_u32()
+        let before_limit = budget - completed - 1
+        let repeats = if before_last < before_limit { before_last } else { before_limit }
+        let passable = EdgeFilter.passable(mut edges, core, repeats)
+        if passable != 0 {
+            let ran = run_straight(mut core, instruction, UpTo { most: passable })
+            if ran != 0 {
+                let count = stack_top(core.regs.stacks[LOOP_COUNTS]) - ran.to_u16()
+                stack_replace(mut core.regs.stacks[LOOP_COUNTS], count)
+            }
+            completed += ran
+            EdgeFilter.passed(mut edges, ran)
+            if ran < passable { return (completed, .Some(SlotLoopEnd { event: .None, stopped: true })) }
+        }
+        if run_straight(mut core, instruction, Once {}) == 0 {
+            return (completed, .Some(SlotLoopEnd { event: .None, stopped: true }))
+        }
+        completed += 1
+        let count = stack_top(core.regs.stacks[LOOP_COUNTS]) - 1
+        if count == 0 {
+            core.pc = address + instruction.length.to_u16()
+            finish_slot(mut core, address, instruction.length)
+            let event = range_result(core)
+            if !(event is .None) || core.pc == entry {
+                return (completed, .Some(SlotLoopEnd { event, stopped: false }))
+            }
+            break
+        }
+        stack_replace(mut core.regs.stacks[LOOP_COUNTS], count)
+        if completed == budget || EdgeFilter.stop(mut edges, core) {
+            return (completed, .Some(SlotLoopEnd { event: .None, stopped: false }))
+        }
+    }
+    (completed, .None)
+}
+
+/// A bus for instructions in straight runs, which a check keeps away from IFX.
+@derive(Copy)
+priv struct NoBus {}
+
+impl Bus for NoBus {
+    fn read_register(mut bus: NoBus, address: u16) -> u16 { 0 }
+    fn write_register(mut bus: NoBus, address: u16, value: u16) {}
+}
+
+/// `dry_may_stop` for a straight instruction, testing only what its operands use.
+@inline(always)
+priv fn straight_stops(core: Core, main: MainOp, extension: Extension) -> bool {
+    let main_stops = match main {
+        .Indirect { address, .. } => ifx(core.regs.ar[one_of_four(address)])
+        .LoadShort { .. } | .StoreShort { .. } => core.regs.config == 0xff
+        _ => false
+    }
+    let last = core.regs.ar[3]
+    main_stops || match extension {
+        .None | .Address { .. } | .Move(_) => false
+        .Store { address, .. } => ifx(core.regs.ar[one_of_four(address)])
+        .Load { address, .. } => ifx(core.regs.ar[one_of_four(address)])
+        .LoadAccumulator { address, .. } => ifx(core.regs.ar[one_of_four(address)])
+        .LoadStore { .. } => ifx(core.regs.ar[0]) || ifx(last)
+        .Pair { address, .. } => ifx(core.regs.ar[one_of_four(address)]) || ifx(last)
+        .PairAx { address, .. } => ifx(core.regs.ar[index_of(address)]) || ifx(last)
+    }
+}
+
+/// Runs a straight instruction of known kinds up to `times` times, as many as precede an IFX access.
+/// `done` is for `execute_main`'s reason.
+@inline
+priv fn run_slots<T: Times>(mut core: Core, main: MainOp, operand: u16, extension: Extension, input: ParallelInput, times: T, done: () -> ()) -> u32 {
+    let ran: u32 = 0
+    let bus = NoBus {}
+    while ran < Times.count(times) {
+        if straight_stops(core, main, extension) { break }
+        execute_parts(mut core, mut bus, 0, main, operand, extension, input, { => {} })
+        ran = ran.wrapping_add(1)
+    }
+    done()
+    ran
+}

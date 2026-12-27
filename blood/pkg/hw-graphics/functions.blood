@@ -1,0 +1,452 @@
+/// Recognises, from their code alone, the guest functions that write the graphics port. It holds no
+/// guest code: it derives a function's extent, a fingerprint that does not depend on where the
+/// function was placed, and a coarse class (spec 05 sections 10.6.1 and 10.6.4).
+namespace hw_graphics
+
+const PORT: u32 = 0xcc00_8000
+const BLR: u32 = 0x4e80_0020
+const MAX_WORDS: u64 = 1024
+const MAX_SPAN: u32 = 0x4000
+
+const HASH_START: u64 = 0xcbf2_9ce4_8422_2325
+
+@inline
+fn hash_byte(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+
+@inline
+fn hash_bytes(bytes: [u8]) -> u64 {
+    let hash = HASH_START
+    for byte in bytes { hash = hash_byte(hash, byte) }
+    hash
+}
+
+priv fn hash_word(hash: u64, word: u32) -> u64 {
+    let hash = hash
+    for shift in [24u32, 16, 8, 0] { hash = hash_byte(hash, (word >> shift).to_u8()) }
+    hash
+}
+
+/// A word by its effective address. Cached and uncached views of both memories map to physical
+/// addresses; others read as absent.
+fn code_word(guest: hw_dsp.Memory, address: u32) -> Option<u32> {
+    let view = address >> 28
+    if !(view == 8 || view == 9 || view == 12 || view == 13) || address & 3 != 0 { return .None }
+    let physical = address & 0x1fff_ffff
+    if guest.spans(physical, 4) { .Some(std.bytes.load_u32_be(guest.bytes(physical, 4), 0)) } else { .None }
+}
+
+@inline
+priv fn field(word: u32, shift: u32) -> u64 { ((word >> shift) & 31).to_u64() }
+
+@inline
+priv fn is_store_op(op: u32) -> bool { (op >= 36 && op <= 39) || op == 44 || op == 45 || op == 47 || (op >= 52 && op <= 55) || op == 60 || op == 61 }
+
+/// Whether an extended opcode is an indexed store of a general or a floating-point register.
+priv fn is_indexed_store(xo: u32) -> bool {
+    match xo {
+        151 | 183 | 215 | 247 | 407 | 439 | 663 | 695 | 727 | 759 | 983 => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_paired_store(word: u32) -> bool { word >> 26 == 4 && ((word >> 1) & 63 == 7 || (word >> 1) & 63 == 39) }
+
+fn is_store(word: u32) -> bool {
+    if word >> 26 != 31 { return is_store_op(word >> 26) || is_paired_store(word) }
+    let xo = (word >> 1) & 1023
+    is_indexed_store(xo) || xo == 662 || xo == 918
+}
+
+/// How a writer's entry address was found.
+@derive(Copy, Eq)
+enum EntrySource {
+    /// The direct call before the link register targets it, and it encloses the store.
+    LinkRegister
+    /// Scanning backwards from the store to the previous return.
+    Scan
+}
+
+/// The entry of the function with the store at `pc`.
+fn find_entry(guest: hw_dsp.Memory, pc: u32, lr: u32) -> (u32, EntrySource) {
+    let call_at = lr.wrapping_sub(4)
+    if code_word(guest, call_at) is .Some(call) && call & 0xfc00_0003 == 0x4800_0001 {
+        let target = branch_target(call_at, call)
+        if target <= pc && pc - target < MAX_SPAN && !returns_between(guest, target, pc) { return (target, .LinkRegister) }
+    }
+    let entry = pc
+    for _ in 0..MAX_SPAN / 4 {
+        let word = code_word(guest, entry.wrapping_sub(4)) ?? 0
+        if word == BLR || word == 0 { break }
+        entry = entry.wrapping_sub(4)
+    }
+    (entry, .Scan)
+}
+
+/// Whether the code from `start` to `end` returns, or cannot be read.
+priv fn returns_between(guest: hw_dsp.Memory, start: u32, end: u32) -> bool {
+    let address = start
+    while address < end {
+        if (code_word(guest, address) ?? BLR) == BLR { return true }
+        address += 4
+    }
+    false
+}
+
+priv fn branch_target(address: u32, word: u32) -> u32 {
+    let offset = if word >> 26 == 18 { sign_extend(word & 0x03ff_fffc, 26) } else { sign_extend(word & 0xfffc, 16) }
+    if word & 2 != 0 { offset } else { address.wrapping_add(offset) }
+}
+
+@inline
+priv fn sign_extend(value: u32, bits: u32) -> u32 {
+    let sign = 1u32 << (bits - 1)
+    (value ^ sign).wrapping_sub(sign)
+}
+
+/// The targets of a `bctr` that dispatches through a table of code addresses: the table's address
+/// built by `lis` and `addi` in one register, its length from an earlier unsigned compare.
+priv fn jump_table(guest: hw_dsp.Memory, bctr: u32) -> Option<Vec<u32>> {
+    let table: Option<u32> = .None
+    let low: Option<(u64, u32)> = .None
+    for back in 1..=12u32 {
+        let .Some(word) = code_word(guest, bctr.wrapping_sub(4 * back)) else { continue }
+        let (op, rd, ra) = (word >> 26, field(word, 21), field(word, 16))
+        if op == 14 && low.is_none() && rd == ra && ra != 0 { low = .Some((rd, word & 0xffff)) }
+        if op == 15 && ra == 0 && low is .Some(part) && rd == part.0 {
+            table = .Some(((word & 0xffff) << 16).wrapping_add(sign_extend(part.1, 16)))
+            break
+        }
+    }
+    let .Some(start) = table else { return .None }
+    let count: Option<u32> = .None
+    for back in 1..=24u32 {
+        if code_word(guest, bctr.wrapping_sub(4 * back)) is .Some(word) && word >> 26 == 10 {
+            count = .Some(word & 0xffff)
+            break
+        }
+    }
+    let .Some(last) = count else { return .None }
+    if last >= 512 { return .None }
+    let targets: Vec<u32> = []
+    for i in 0..=last {
+        let .Some(target) = code_word(guest, start.wrapping_add(4 * i)) else { return .None }
+        targets.push(target)
+    }
+    .Some(targets)
+}
+
+/// What the recogniser derived from a function's code.
+struct Shape {
+    /// Of the masked code, when its extent was found.
+    fingerprint: Option<u64> = .None
+    recognised: bool = false
+    /// Its class, or why it has none.
+    class: str = "unreadable"
+    words: u32 = 0
+    port_stores: u32 = 0
+    calls: u32 = 0
+    looped: bool = false
+}
+
+fn Shape.structural_id(shape: Shape) -> Option<str> {
+    let .Some(fingerprint) = shape.fingerprint else { return .None }
+    let class = if shape.recognised { shape.class.clone() } else { "none" }
+    .Some("${class}:${std.text.fmt_hex_u64(fingerprint, 16)}")
+}
+
+/// The registers with which a function was entered, as far as they help to follow its stores.
+@derive(Copy)
+struct EntryState {
+    /// The bases of the small data areas, r2 and r13.
+    bases: [u32; 2]
+    /// The argument registers that hold the port's address, bit n for rn.
+    port_arguments: u32
+}
+
+/// A function's instructions.
+priv struct FunctionExtent {
+    /// In the order of their addresses.
+    code: Vec<(u32, u32)> = []
+    /// Which words from the entry on belong to it.
+    seen: Vec<bool>
+    /// Branches within the function: from and to.
+    internal: Vec<(u32, u32)> = []
+    /// To a known place, tail calls included.
+    calls: u32 = 0
+    indirect_calls: u32 = 0
+    indirect_jump: bool = false
+}
+
+priv enum ExtentProblem { Unreadable, Unbounded, TooLong }
+
+@inline
+priv fn within(entry: u32, target: u32) -> bool { target >= entry && target - entry < MAX_SPAN }
+
+/// Follows the code and the branches that stay inside the function.
+priv fn FunctionExtent.follow(mut e: FunctionExtent, guest: hw_dsp.Memory, entry: u32) -> () fails { ExtentProblem } {
+    let work: Vec<u32> = [entry]
+    let count: u64 = 0
+    while work.try_pop() is .Some(start) {
+        let address = start
+        while true {
+            // Table targets need not be aligned; the code there is unreadable then.
+            if within(entry, address) && (address - entry) % 4 == 0 && e.seen[((address - entry) / 4).to_u64()] { break }
+            if !within(entry, address) { fail ExtentProblem.Unbounded }
+            if count >= MAX_WORDS { fail ExtentProblem.TooLong }
+            let .Some(word) = code_word(guest, address) else { fail ExtentProblem.Unreadable }
+            e.seen[((address - entry) / 4).to_u64()] = true
+            count += 1
+            if e.ends_run(guest, entry, address, word, mut work) { break }
+            address = address.wrapping_add(4)
+        }
+    }
+    for i in 0..e.seen.len() {
+        if e.seen[i] {
+            let address = entry + i.to_u32() * 4
+            e.code.push((address, code_word(guest, address) ?? 0))
+        }
+    }
+}
+
+/// Notes a branch. Returns whether the code after it is not reached from here.
+priv fn FunctionExtent.ends_run(mut e: FunctionExtent, guest: hw_dsp.Memory, entry: u32, address: u32, word: u32, mut work: Vec<u32>) -> bool {
+    let link = word & 1 != 0
+    let always = (word >> 21) & 0x14 == 0x14
+    match word >> 26 {
+        18 => {
+            let target = branch_target(address, word)
+            if link {
+                e.calls += 1
+                return false
+            }
+            let before = code_word(guest, target.wrapping_sub(4)) ?? 1
+            if target == entry || (within(entry, target) && before != BLR && before != 0) {
+                e.internal.push((address, target))
+                work.push(target)
+            } else {
+                // A tail call.
+                e.calls += 1
+            }
+            true
+        }
+        16 => {
+            let target = branch_target(address, word)
+            if !link && within(entry, target) {
+                e.internal.push((address, target))
+                work.push(target)
+            } else { e.calls += 1 }
+            always && !link
+        }
+        19 => {
+            let xo = (word >> 1) & 1023
+            if xo == 50 { return true }
+            if xo != 16 && xo != 528 { return false }
+            if link {
+                e.indirect_calls += 1
+                return false
+            }
+            if always && xo == 528 {
+                if jump_table(guest, address) is .Some(targets) {
+                    for target in targets { if within(entry, target) { work.push(target) } }
+                } else { e.indirect_jump = true }
+            }
+            always
+        }
+        _ => false
+    }
+}
+
+/// A function's extent, fingerprint and class.
+fn analyse(guest: hw_dsp.Memory, entry: u32, state: EntryState) -> Shape {
+    let shape = Shape {}
+    let extent = FunctionExtent { seen: std.Vec.filled((MAX_SPAN / 4).to_u64(), false) }
+    let problem: Option<str> = .None
+    try { extent.follow(guest, entry)? } catch {
+        ExtentProblem.Unreadable => problem = .Some("unreadable")
+        ExtentProblem.Unbounded => problem = .Some("extent_unbounded")
+        ExtentProblem.TooLong => problem = .Some("too_long")
+    }
+    shape.calls = extent.calls
+    if problem is .Some(reason) {
+        shape.class = reason.clone()
+        return shape
+    }
+    shape.words = extent.code.len().to_u32()
+    shape.calls += extent.indirect_calls
+    for branch in extent.internal { if branch.1 <= branch.0 { shape.looped = true } }
+    shape.fingerprint = .Some(fingerprint(entry, extent))
+    let flow = Flow.new(state)
+    for at in extent.code { flow.step(guest, at.1) }
+    shape.port_stores = flow.port_stores
+    shape.classify(flow, extent.indirect_jump)
+    shape
+}
+
+priv fn Shape.classify(mut shape: Shape, flow: Flow, indirect_jump: bool) {
+    let (looped, calls, words) = (shape.looped, shape.calls, shape.words)
+    shape.recognised = shape.port_stores != 0 && !indirect_jump && (if looped {
+        (calls == 0 && words <= 160) || (calls <= 2 && words <= 128)
+    } else { calls <= 8 && words <= 160 })
+    shape.class = if shape.port_stores == 0 { "port_base_unresolved" } else if indirect_jump { "indirect_jump" } else if looped {
+        if calls == 0 && words <= 160 { "loop-command" } else if calls <= 2 && words <= 128 { "loop-with-calls" } else { "loop_with_calls_or_long" }
+    } else if calls == 0 && words <= 96 { flow.command_class() } else if shape.recognised { "command-with-calls" } else { "long_or_many_calls" }
+}
+
+/// A hash of the code without the bits that depend on where code and data were placed.
+priv fn fingerprint(entry: u32, extent: FunctionExtent) -> u64 {
+    let address_registers: u32 = 0
+    let hash = HASH_START
+    for at in extent.code {
+        let (address, word) = at
+        let op = word >> 26
+        let (rd, ra) = ((word >> 21) & 31, (word >> 16) & 31)
+        let masked = word
+        if op == 18 || op == 16 {
+            if !extent.internal.any({ branch => branch.0 == address }) { masked &= if op == 18 { 0xfc00_0003 } else { 0xffff_0003 } }
+        } else if op == 15 && ra == 0 {
+            let high = (word & 0xffff) >> 8
+            let placed = high == 0x80 || high == 0x81 || (high >= 0x90 && high <= 0x93) || high == 0xc0 || high == 0xc1 || (high >= 0xd0 && high <= 0xd3)
+            if placed {
+                masked &= 0xffff_0000
+                address_registers |= 1u32 << rd
+            } else { address_registers &= ~(1u32 << rd) }
+        } else if op == 14 || op == 24 || (op >= 32 && op <= 57) || op == 60 || op == 61 {
+            if ra == 2 || ra == 13 || address_registers & (1u32 << ra) != 0 { masked &= if op >= 56 { 0xffff_f000 } else { 0xffff_0000 } }
+            // A store leaves its base and source alone; anything else redefines rd (or ra for ori).
+            if !is_store_op(op) { address_registers &= ~(1u32 << (if op == 24 { ra } else { rd })) }
+        }
+        hash = hash_word(hash_word(hash, address - entry), masked)
+    }
+    hash
+}
+
+// Where a value came from, as bit flags.
+priv const ARG: u8 = 1
+priv const IMM: u8 = 2
+priv const MEM: u8 = 4
+priv const OTHER: u8 = 8
+/// Loaded through a pointer that arrived in an argument.
+priv const ARG_MEM: u8 = 16
+
+@derive(Copy)
+priv struct Value { flags: u8 = 0, constant: Option<u32> = .None }
+
+/// Which inputs feed each value stored to the port, following the code in the order of its
+/// addresses.
+priv struct Flow {
+    gpr: [Value; 32] = [Value { flags: OTHER }; 32]
+    fpr: [u8; 32] = [OTHER; 32]
+    port_stores: u32 = 0
+    port_values: u8 = 0
+    stores_immediate: bool = false
+}
+
+priv fn Flow.new(state: EntryState) -> Flow {
+    let f = Flow {}
+    for r in 3..=10u64 {
+        f.gpr[r] = if state.port_arguments & (1u32 << r.to_u32()) != 0 { Value { flags: ARG, constant: .Some(PORT) } } else { Value { flags: ARG } }
+    }
+    for r in 1..=8u64 { f.fpr[r] = ARG }
+    f.gpr[1] = Value {}
+    f.gpr[2] = Value { constant: .Some(state.bases[0]) }
+    f.gpr[13] = Value { constant: .Some(state.bases[1]) }
+    f
+}
+
+priv fn Flow.command_class(f: Flow) -> str {
+    if f.port_values & MEM != 0 { "state-command" } else if f.port_values & ARG_MEM != 0 { "memory-copy" } else if f.port_values & ARG == 0 {
+        "fixed-command"
+    } else if f.stores_immediate { "header-args" } else { "args-data" }
+}
+
+priv fn Flow.note_store(mut f: Flow, flags: u8, address: Option<u32>) {
+    let .Some(at) = address else { return }
+    if at.wrapping_sub(PORT) >= 32 { return }
+    f.port_stores += 1
+    f.port_values |= flags
+    if flags == IMM { f.stores_immediate = true }
+}
+
+/// The sum of a base register, where 0 means zero, and an offset.
+priv fn Flow.address(f: Flow, ra: u64, offset: Option<u32>) -> Option<u32> {
+    let .Some(offset) = offset else { return .None }
+    if ra == 0 { return .Some(offset) }
+    let .Some(base) = f.gpr[ra].constant else { return .None }
+    .Some(base.wrapping_add(offset))
+}
+
+priv fn Flow.loaded_from(f: Flow, ra: u64) -> u8 { if ra != 0 && f.gpr[ra].flags & ARG != 0 && f.gpr[ra].constant.is_none() { ARG_MEM } else { MEM } }
+
+priv fn Flow.step(mut f: Flow, guest: hw_dsp.Memory, word: u32) {
+    let op = word >> 26
+    let (rd, ra, rb) = (field(word, 21), field(word, 16), field(word, 11))
+    let simm = sign_extend(word & 0xffff, 16)
+    let uimm = word & 0xffff
+    if is_store_op(op) && op != 47 {
+        let address = f.address(ra, .Some(if op >= 60 { sign_extend(word & 0xfff, 12) } else { simm }))
+        f.note_store(if op >= 52 { f.fpr[rd] } else { f.gpr[rd].flags }, address)
+        if op & 1 == 1 && ra != 0 { f.gpr[ra].constant = address }
+        return
+    }
+    match op {
+        14 | 15 => {
+            let value = if op == 15 { simm << 16 } else { simm }
+            f.gpr[rd] = if ra == 0 { Value { flags: IMM, constant: .Some(value) } } else { Value { flags: f.gpr[ra].flags, constant: f.address(ra, .Some(value)) } }
+        }
+        24 | 25 | 26 | 28 => {
+            let from = f.gpr[rd]
+            let constant: Option<u32> = .None
+            if from.constant is .Some(c) {
+                constant = .Some(match op {
+                    24 => c | uimm
+                    25 => c | uimm << 16
+                    26 => c ^ uimm
+                    _ => c & uimm
+                })
+            }
+            f.gpr[ra] = Value { flags: from.flags | IMM, constant }
+        }
+        7 | 8 => f.gpr[rd] = Value { flags: f.gpr[ra].flags }
+        20 => f.gpr[ra] = Value { flags: f.gpr[ra].flags | f.gpr[rd].flags }
+        21 | 23 => f.gpr[ra] = Value { flags: f.gpr[rd].flags }
+        32 | 33 | 34 | 35 | 40 | 41 | 42 | 43 => {
+            let loads_port = false
+            if (op == 32 || op == 33) && f.address(ra, .Some(simm)) is .Some(address) { loads_port = code_word(guest, address) == .Some(PORT) }
+            f.gpr[rd] = if loads_port { Value { flags: MEM, constant: .Some(PORT) } } else { Value { flags: f.loaded_from(ra) } }
+        }
+        48 | 49 | 50 | 51 | 56 | 57 => f.fpr[rd] = f.loaded_from(ra)
+        31 => f.step_extended((word >> 1) & 1023, rd, ra, rb)
+        59 | 63 | 4 => {
+            if is_paired_store(word) { f.note_store(f.fpr[rd], f.address(ra, f.gpr[rb].constant)) } else {
+                f.fpr[rd] = f.fpr[ra] | f.fpr[rb] | f.fpr[field(word, 6)]
+            }
+        }
+        18 | 16 => {
+            if word & 1 != 0 {
+                for r in 3..=12u64 { f.gpr[r] = Value { flags: OTHER } }
+                for r in 0..=13u64 { f.fpr[r] = OTHER }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Flow.step_extended(mut f: Flow, xo: u32, rd: u64, ra: u64, rb: u64) {
+    if is_indexed_store(xo) {
+        f.note_store(if xo >= 663 { f.fpr[rd] } else { f.gpr[rd].flags }, f.address(ra, f.gpr[rb].constant))
+        return
+    }
+    match xo {
+        23 | 55 | 87 | 119 | 279 | 311 | 343 | 375 | 790 | 534 => f.gpr[rd] = Value { flags: MEM }
+        535 | 567 | 599 | 631 => f.fpr[rd] = MEM
+        // or, which includes mr.
+        444 => f.gpr[ra] = if rd == rb { f.gpr[rd] } else { Value { flags: f.gpr[rd].flags | f.gpr[rb].flags } }
+        // Other logical and shift forms write ra from rs and rb.
+        28 | 60 | 124 | 284 | 316 | 412 | 476 | 24 | 536 | 792 | 824 | 26 | 922 | 954 => f.gpr[ra] = Value { flags: f.gpr[rd].flags | f.gpr[rb].flags }
+        // Machine state.
+        339 | 371 | 83 | 19 => f.gpr[rd] = Value { flags: OTHER }
+        467 | 144 | 146 | 210 | 242 => {}
+        _ => f.gpr[rd] = Value { flags: f.gpr[ra].flags | f.gpr[rb].flags }
+    }
+}

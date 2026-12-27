@@ -1,0 +1,508 @@
+/// The machine: everything about the processor that is not in the flat record.
+///
+/// A function that holds the machine works on `machine.flow`, a copy of the record's times, limits
+/// and clock, and gets the registers beside it as `mut cpu`. `Machine.lend` takes that copy at
+/// the start and `Machine.settle` puts it back at the end. The shortcuts of Play v2 code are never
+/// copied: the machine notes in `flow.cancel` which of them no longer hold, and `settle` disarms
+/// them.
+namespace machine
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub profile: hw_dsp.Profile
+    pub pvr: u32
+    pub core_hz: u32
+    pub bus_hz: u32
+    pub cycles_per_instruction: u32
+    pub pal: bool
+}
+
+pub fn Config.new(profile: hw_dsp.Profile) -> Config {
+    match profile {
+        .GameCube => Config {
+            profile, pvr: 0x0008_3214, core_hz: 486_000_000, bus_hz: 162_000_000, cycles_per_instruction: 1
+            pal: false
+        }
+        .Wii => Config {
+            profile, pvr: 0x0008_7102, core_hz: 729_000_000, bus_hz: 243_000_000, cycles_per_instruction: 1
+            pal: false
+        }
+    }
+}
+
+/// Bits of `Flow.cancel`.
+/// A port store may no longer append in place, nor a `mtmsr` set EE.
+pub const GATHER: u32 = 1
+/// Stores to the locked cache may no longer go in place.
+pub const LOCKED: u32 = 2
+/// No `mtmsr` may change EE in place.
+pub const QUIET: u32 = 4
+/// A `mtmsr` may no longer set EE in place.
+pub const ENABLE: u32 = 8
+/// The time base may no longer be read in place.
+pub const TIME_BASE: u32 = 16
+/// Compiled code that was found before may no longer be right.
+pub const BINDINGS: u32 = 32
+
+/// The times and limits of the running code, on loan from the record.
+pub struct Flow {
+    pub time: u64
+    pub pending_cycles: u64
+    pub translated: u64
+    pub fast_limit: u64
+    pub back_limit: u64
+    pub call_epoch: u64
+    pub clock: Clock
+    pub interval: u16
+    pub entry_check_needed: bool
+    pub limits_dirty: bool
+    pub mask: u8
+    pub cancel: u32
+    /// `GATHER` and `LOCKED`, when they may go in place from now on.
+    pub arm: u32
+    /// Whether `play.mtmsr_due` may have changed since `settle`.
+    pub due_moved: bool
+    /// Whether the dispatcher found compiled code to go on with.
+    pub slice_follows: bool
+    /// Where blocks wait for compiled code to return, or an address that no code has.
+    pub blocks_wait: u32
+    /// `back_limit` as `refresh_limits` computed it, and EE then.
+    renewed_back: u64
+    renewed_enable: u32
+}
+
+fn Flow.new(clock: Clock) -> Flow {
+    Flow {
+        time: 0, pending_cycles: 0, translated: 0, fast_limit: 0, back_limit: 0, call_epoch: 0, clock, interval: 0
+        entry_check_needed: true, limits_dirty: true, mask: 0, cancel: 0, arm: 0, due_moved: false, slice_follows: false, blocks_wait: 0xffff_ffff, renewed_back: 0, renewed_enable: 0
+    }
+}
+
+/// An event from outside the console, at a cycle.
+@derive(Copy, Eq, Show)
+pub enum Event { External(bool), Reset }
+
+@derive(Copy)
+pub struct ScheduledEvent {
+    pub time: u64
+    pub id: u64
+    pub event: Event
+}
+
+/// The last exception, for diagnostics.
+@derive(Copy, Eq, Show)
+pub struct ExceptionRecord {
+    pub kind: ppc.Fault
+    pub time: u64
+    pub srr0: u32
+    pub srr1: u32
+}
+
+/// A handler that may never get to run, because its first instruction faults again.
+@derive(Copy)
+pub struct Handler {
+    pub first: ExceptionRecord
+    pub vector: u32
+    pub faults: u32
+}
+
+/// The buffer in front of the graphics port. It is in a `Vec` of its own, so that compiled code can
+/// keep its address.
+@repr(C)
+@derive(Copy)
+pub struct Port {
+    pub gather: Gather
+    /// All bytes ever stored to the port.
+    pub bytes: u64
+}
+
+pub const LOCKED_BASE: u32 = 0xe000_0000
+pub const LOCKED_BYTES: u64 = 0x4000
+
+pub linear struct Machine<S> {
+    pub config: Config
+    pub flow: Flow
+    /// All devices, with guest memory, the time of the call, the watch marks and the reservation.
+    pub devices: hw.Hardware<S>
+    /// Where compiled code sees that memory, on a Wii (`guest_ram.blood`).
+    pub views: Views
+    /// Runs the DSP's quanta, when it is set to run in them.
+    pub executor: hw_dsp.Inline
+    /// Nothing reads it. The compiler takes a struct out of its `Vec` for each inlined method, and puts it back,
+    /// unless there is a cell in it: 7 KiB each way for every call from compiled code.
+    in_place: std.cell.Cell<bool>
+    pub exchange: Exchange
+    pub locked: Vec<u8>
+    pub port: Vec<Port>
+
+    pub data: DataMap
+    pub instructions: CodeMap
+    pub tlb: Tlb
+    /// The bytes at 0x80000000 that surely map to MEM1 from its start, or 0.
+    pub boot_bytes: u32
+    /// Advances when an address may map differently.
+    pub mapping_epoch: u64
+    /// Advances when instructions may read differently.
+    pub visibility: u64
+
+    /// Device deadlines, `NEVER` for none, and the order in which they were set.
+    pub due: [u64; 18]
+    pub due_ids: [u64; 18]
+    /// The first of all, and of all but the DSP's processor. 18 for none.
+    pub first_due: u64
+    pub first_device: u64
+    /// In order.
+    pub events: Vec<ScheduledEvent>
+    pub next_id: u64
+    /// The external interrupt line as the host sets it, beside that of the devices.
+    pub external: bool
+    /// The devices' interrupt line as last seen.
+    pub line: bool
+    pub resets: bool
+    pub schedule_dirty: bool
+
+    pub stop: Option<Stop>
+    pub yielded: bool
+    pub renderer_full: bool
+    pub stop_pc: Option<u32>
+    pub last_exception: Option<ExceptionRecord>
+    /// The handler that the last exception entered, until an instruction of it has run.
+    pub handler: Option<Handler>
+
+    /// The store that compiled code is making through the runtime.
+    pub store_pc: u32
+    pub port_coverage: bool
+    /// Whether compiled code reads the registers of `hw.Hardware.look` itself, and goes on past instructions without a
+    /// region. The Rust program leaves both to dispatch, so tests that compare call by call turn this off.
+    pub looks_at_registers: bool
+    /// Whether blocks for the graphics port may wait in the record (`port_queue.blood`).
+    pub queues_port: bool
+    /// The library's code looks in the table of pages before it calls (`connect_pages`), for `--stats`.
+    pub library_looks_in_pages: bool
+    pub places: Places
+    pub diagnostics: Vec<str>
+    pub unclaimed: std.Map<u32, bool>
+    pub code: Code
+    pub lines: Lines
+    pub last_icbi: Option<LastIcbi>
+    pub memo: DispatchMemo
+    /// The addresses of the compiled regions, all and those that may run now.
+    pub original_calls: Vec<u64>
+    pub calls: Vec<u64>
+    /// The address of the function that stands in for a region that is not bound.
+    pub unbound_call: u64
+    /// Runs everything on the interpreter.
+    pub force_fallback: bool
+    /// The number of instructions in each compiled block, by dispatch id.
+    pub block_lengths: Vec<u8>
+    pub known: KnownLines
+    /// Whether the first run has begun.
+    pub started: bool
+    /// Whether the build runs floating-point code natively, and counts what does not.
+    pub fast_float: bool
+    /// The scan in a Wii's settings, once the start set it, for the report.
+    pub scan_setting: Option<u8> = .None
+    /// Whether the machine took a state that ran with settings that only approximate the console.
+    pub fast_state: bool
+    /// Whether this run has such settings.
+    pub fast_options: bool
+    pub play_run: Option<PlayRun>
+    /// What the next boundary run is counted as.
+    pub origin: Origin
+    pub counts: RunCounts
+    pub report: Report
+    pub coverage: Coverage
+    /// The library shortcuts, when they are on. A call takes them out while it runs.
+    pub library: Vec<Library>
+    pub shortcuts: bool
+    pub period: Period
+    pub step: StepIdle
+    pub waits: InterpretedWait
+    pub blocks: Blocks
+}
+
+/// Takes the times, limits and clock of the record.
+@inline
+pub fn Machine.lend<S: render.Sink>(mut machine: Machine<S>, record: Record) {
+    machine.flow.time = record.time
+    machine.flow.pending_cycles = record.pending_cycles
+    machine.flow.translated = record.translated
+    machine.flow.fast_limit = record.fast_limit
+    machine.flow.back_limit = record.back_limit
+    machine.flow.call_epoch = record.call_epoch
+    machine.flow.clock = record.own.clock
+    machine.flow.interval = record.interval
+    machine.flow.entry_check_needed = record.entry_check_needed != 0
+    machine.flow.limits_dirty = record.own.limits_dirty != 0
+    machine.flow.mask = record.own.mask
+    machine.flow.blocks_wait = record.own.blocks_wait
+    machine.store_pc = record.own.store_pc
+}
+
+/// Gives them back, and disarms the shortcuts that no longer hold.
+@inline
+pub fn Machine.settle<S: render.Sink>(mut machine: Machine<S>, mut record: Record) {
+    record.time = machine.flow.time
+    record.pending_cycles = machine.flow.pending_cycles
+    record.translated = machine.flow.translated
+    record.fast_limit = machine.flow.fast_limit
+    record.back_limit = machine.flow.back_limit
+    if record.call_epoch != machine.flow.call_epoch {
+        record.check_known_epoch(machine.flow.call_epoch)
+        record.call_epoch = machine.flow.call_epoch
+    }
+    record.own.clock = machine.flow.clock
+    record.interval = machine.flow.interval
+    record.entry_check_needed = truth(machine.flow.entry_check_needed)
+    record.own.limits_dirty = truth(machine.flow.limits_dirty)
+    record.own.blocks_wait = machine.flow.blocks_wait
+    record.own.renewed_back = machine.flow.renewed_back
+    record.own.renewed_enable = machine.flow.renewed_enable
+    if record.own.mask != machine.flow.mask {
+        record.own.mask = machine.flow.mask
+        record.fast_mem_mask = machine.flow.mask & ~UNTRANSLATED
+        record.play.load_view = machine.views.under(record.fast_mem_mask)
+    }
+    machine.settle_enable(mut record)
+    if machine.flow.arm == 0 { return }
+    if machine.flow.arm & GATHER != 0 {
+        record.play.gather = record.own.gather
+        record.play.gather_bytes = record.own.gather_bytes
+    }
+    if machine.flow.arm & LOCKED != 0 { record.play.locked_stores = record.own.locked }
+    machine.flow.arm = 0
+}
+
+/// Disarms what no longer holds, and takes over a new `play.mtmsr_due`.
+@inline
+priv fn Machine.settle_enable<S: render.Sink>(mut machine: Machine<S>, mut record: Record) {
+    machine.cancel_shortcuts(mut record.play)
+    record.own.lines = machine.lines.generation
+    if machine.flow.due_moved {
+        machine.flow.due_moved = false
+        record.own.enabled_until = record.play.mtmsr_due
+    }
+    // A slice follows, which then can start without the machine.
+    if machine.flow.slice_follows {
+        machine.flow.slice_follows = false
+        if record.own.enabled_until <= record.time { record.own.enabled_until = machine.enabled_until(record.cpu) }
+    }
+}
+
+/// What `settle` and `run_regions` do to the shortcuts between them.
+@inline
+fn Machine.disarm_for_regions<S: render.Sink>(mut machine: Machine<S>, mut record: Record) {
+    machine.settle_enable(mut record)
+    if record.call_epoch != machine.flow.call_epoch { record.check_known_epoch(machine.flow.call_epoch) }
+    machine.flow.arm &= ~GATHER
+    record.disarm_for_regions()
+}
+
+/// What ran outside compiled code may have changed what these shortcuts need.
+@inline
+fn Record.disarm_for_regions(mut record: Record) {
+    record.play.gather = 0
+    record.play.mtmsr_due = 0
+}
+
+/// Disarms what `flow.cancel` lists. Call it before arming or reading a shortcut.
+@inline
+pub fn Machine.cancel_shortcuts<S: render.Sink>(mut machine: Machine<S>, mut play: Play) {
+    let cancel = machine.flow.cancel
+    if cancel == 0 { return }
+    machine.flow.cancel = 0
+    if cancel & GATHER != 0 { play.gather = 0 }
+    if cancel & LOCKED != 0 { play.locked_stores = 0 }
+    if cancel & QUIET != 0 { play.mtmsr_quiet = 0 }
+    if cancel & (GATHER | QUIET | ENABLE) != 0 {
+        play.mtmsr_due = 0
+        machine.flow.due_moved = true
+    }
+    if cancel & TIME_BASE != 0 { play.tb_quot = 0 }
+    if cancel & BINDINGS != 0 {
+        play.code_dirty = play.code_dirty.wrapping_add(1)
+        play.stale = 1
+    }
+}
+
+@inline
+pub fn Machine.cancel<S: render.Sink>(mut machine: Machine<S>, shortcuts: u32) {
+    machine.flow.cancel |= shortcuts
+    machine.flow.arm &= ~shortcuts
+}
+
+/// Lets compiled code do the stores of `GATHER` or `LOCKED` in place, until they are cancelled.
+/// Everything that they skip must have been checked.
+@inline
+pub fn Machine.arm<S: render.Sink>(mut machine: Machine<S>, shortcut: u32) {
+    // Cancelling the port also cancelled the `mtmsr` that sets EE, and that stays.
+    if machine.flow.cancel & shortcut & GATHER != 0 { machine.flow.cancel |= ENABLE }
+    machine.flow.cancel &= ~shortcut
+    machine.flow.arm |= shortcut
+}
+
+// Limits and the clock.
+
+@inline
+pub fn Machine.sync_clock<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) {
+    let cycles = machine.flow.pending_cycles
+    if cycles == 0 { return }
+    machine.flow.pending_cycles = 0
+    machine.advance_clock(mut cpu, cycles)
+}
+
+@inline
+pub fn Machine.advance_clock<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, cycles: u64) {
+    machine.cancel(ENABLE | TIME_BASE)
+    machine.flow.clock.advance(mut cpu, cycles)
+}
+
+/// Makes compiled code return at its next check.
+@inline
+pub fn Machine.suspend<S: render.Sink>(mut machine: Machine<S>) {
+    machine.flow.fast_limit = 0
+    machine.flow.back_limit = 0
+}
+
+pub fn Machine.set_stop<S: render.Sink>(mut machine: Machine<S>, move stop: Stop) {
+    machine.stop = .Some(stop)
+    machine.suspend()
+}
+
+@inline
+pub fn Machine.held_up<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.yielded || machine.renderer_full || machine.stop.is_some() || machine.stop_pc.is_some()
+}
+
+/// Computes the limits after the host may have changed registers or the time.
+pub fn Machine.refresh_all_limits<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) {
+    machine.flow.clock.decrementer_deadline = 0
+    machine.cancel(QUIET | TIME_BASE)
+    machine.reclamp_processor(mut cpu)
+    machine.update_mask(cpu)
+    machine.refresh_entry_check(cpu)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// Computes until when compiled code may run without looking: `fast_limit` for its blocks, and
+/// `back_limit` for loops and calls, where an interrupt can be taken.
+pub fn Machine.refresh_limits<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) {
+    machine.flow.limits_dirty = false
+    machine.flow.renewed_back = 0
+    machine.flow.renewed_enable = cpu.msr & ppc.MSR_EE
+    machine.sync_clock(mut cpu)
+    if !machine.data.valid { machine.sync_data_map(cpu) }
+    if !machine.instructions.valid { machine.sync_code_map(cpu) }
+    if machine.held_up() || machine.handler.is_some() { return machine.suspend() }
+    let fast = least(deadline, machine.device_due())
+    if machine.report.sampling { fast = least(fast, next_sample(machine.flow.time)) }
+    let back = fast
+    if machine.resets { back = 0 } else {
+        if !machine.events.is_empty() { back = least(back, machine.events[0].time) }
+        if cpu.msr & ppc.MSR_EE != 0 {
+            back = if machine.interrupt_waits() { 0 } else { least(back, machine.decrementer_deadline(cpu)) }
+        }
+    }
+    machine.flow.fast_limit = fast
+    machine.flow.back_limit = back
+    machine.flow.renewed_back = back
+}
+
+/// Whether an interrupt will be taken as soon as EE is set.
+@inline
+pub fn Machine.interrupt_waits<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.external || machine.line || machine.flow.clock.decrementer_pending != 0
+}
+
+/// When the decrementer passes zero. The clock must be in sync. Advancing it uses up time and
+/// ticks together, so the cycle stays right until DEC is written or it has come.
+@inline
+pub fn Machine.decrementer_deadline<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) -> u64 {
+    if machine.flow.time >= machine.flow.clock.decrementer_deadline {
+        machine.flow.clock.decrementer_deadline =
+            machine.flow.time.saturating_add(machine.flow.clock.cycles_to_decrementer(cpu.spr[22]))
+    }
+    machine.flow.clock.decrementer_deadline
+}
+
+// The address maps.
+
+/// What compiled code found before may be somewhere else now.
+@inline
+pub fn Machine.bump_mapping<S: render.Sink>(mut machine: Machine<S>) {
+    machine.mapping_epoch = machine.mapping_epoch.wrapping_add(1)
+    machine.bump_call_epoch()
+}
+
+@inline
+pub fn Machine.bump_visibility<S: render.Sink>(mut machine: Machine<S>) {
+    machine.visibility = machine.visibility.wrapping_add(1)
+    machine.bump_call_epoch()
+}
+
+@inline
+fn Machine.bump_call_epoch<S: render.Sink>(mut machine: Machine<S>) {
+    machine.flow.call_epoch = machine.flow.call_epoch.wrapping_add(4)
+    machine.cancel(BINDINGS)
+}
+
+/// Changes when a compiled call must check its target again.
+@inline
+pub fn call_guard(epoch: u64, msr: u32) -> u64 {
+    epoch | (if msr & ppc.MSR_IR != 0 { 1u64 } else { 0u64 }) | (if msr & ppc.MSR_PR != 0 { 2u64 } else { 0u64 })
+}
+
+pub fn Machine.sync_data_map<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    if !machine.data.sync(cpu, machine.devices.cx.memory, machine.config.profile) { return }
+    machine.tlb.clear_direct()
+    machine.update_mask(cpu)
+}
+
+pub fn Machine.sync_code_map<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    if !machine.instructions.sync(cpu, machine.devices.cx.memory, machine.config.profile) { return }
+    machine.bump_mapping()
+    machine.update_entry_check(cpu)
+}
+
+/// Whether every region bound in memory is reached whole through each alias.
+@inline
+fn Machine.code_is_canonical<S: render.Sink>(machine: Machine<S>) -> bool {
+    if !machine.instructions.contiguous { return false }
+    if machine.instructions.mem2_cut is .Some(end) { return !machine.code.binding_spans(end) }
+    true
+}
+
+/// Decides what the instruction map and the bindings allow compiled code to skip.
+pub fn Machine.update_entry_check<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    machine.boot_bytes = if machine.instructions.read[0x4000] == 0 && machine.code_is_canonical() {
+        MEM1_BYTES.to_u32()
+    } else { 0 }
+    machine.refresh_entry_check(cpu)
+}
+
+pub fn Machine.refresh_entry_check<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    machine.flow.entry_check_needed = machine.code.requires_entry_check() || !machine.instructions.valid
+        || !machine.code_is_canonical() || cpu.msr & ppc.MSR_IR == 0
+}
+
+/// The mask while data accesses are not translated.
+@inline
+fn Machine.untranslated<S: render.Sink>(machine: Machine<S>) -> u8 {
+    let memory = machine.devices.cx.memory
+    if memory.reservation.is_none() && memory.mem1.len() == MEM1_BYTES { UNTRANSLATED } else { 0 }
+}
+
+/// Computes which memory compiled code may use at once.
+pub fn Machine.update_mask<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    machine.cancel(GATHER | LOCKED)
+    if cpu.msr & ppc.MSR_DR == 0 || !machine.data.valid {
+        machine.flow.mask = if cpu.msr & ppc.MSR_DR == 0 { machine.untranslated() } else { 0 }
+        return
+    }
+    let mask = machine.data.tables.mask
+    if mask & READ1 != 0 { mask |= CHECKED_READ1 }
+    if mask & READ2 != 0 { mask |= CHECKED_READ2 }
+    if machine.devices.copies_pending() { mask &= ~(READ1 | READ2) }
+    if machine.devices.cx.memory.reservation.is_some() { mask &= ~(WRITE1 | WRITE2) }
+    machine.flow.mask = mask
+}

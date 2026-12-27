@@ -1,0 +1,300 @@
+/// Reads the browser's machine waits for. JavaScript settles them, so each is a request that goes
+/// on with every `step`, and nothing here blocks.
+namespace gpu
+
+/// How far something is that takes several turns of the browser's event loop.
+pub enum Progress<T> { Waiting, Done(T), Failed(str) }
+
+/// Read slots for some images. WebGPU returns a handle even when an allocation fails, so an error
+/// scope is settled before the slots are used: no invalid handle reaches a list.
+struct SlotRequest {
+    images: Vec<Image>
+    aspects: Vec<gfx.Aspect>
+    slots: Vec<Transfer>
+    /// The ticket of the allocations' error scope while it is open, or 0.
+    scope: u64
+    retried: bool
+    /// How many of the images a second attempt allocates.
+    essential: u64
+    submitted: bool
+}
+
+/// Reads into `reuse` if it has slots, and otherwise into new ones.
+priv fn SlotRequest.start(mut d: Device, move images: Vec<Image>, move aspects: Vec<gfx.Aspect>, move reuse: Vec<Transfer>, essential: u64) -> SlotRequest needs { gfx.Gpu } {
+    let r = SlotRequest { images: move images, aspects: move aspects, slots: move reuse, scope: 0, retried: false, essential, submitted: false }
+    if r.slots.is_empty() { r.allocate(mut d, r.images.len()) } else { r.submit(mut d) }
+    r
+}
+
+priv fn SlotRequest.allocate(mut r: SlotRequest, mut d: Device, count: u64) needs { gfx.Gpu } {
+    gfx.Gpu.push_error_scope(.OutOfMemory)
+    for at in 0..count { r.slots.push(Transfer.new(mut d, r.images[at])) }
+    r.scope = d.ticket()
+    gfx.Gpu.pop_error_scope(r.scope)
+}
+
+priv fn SlotRequest.submit(mut r: SlotRequest, mut d: Device) needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    for at in 0..r.slots.len() { r.slots[at].record(mut list, r.images[at], r.aspects[at]) }
+    let _ = gfx.Gpu.submit(list)
+    list.reset()
+    r.submitted = true
+}
+
+priv fn SlotRequest.close(mut r: SlotRequest, mut d: Device) needs { gfx.Gpu } {
+    for slot in r.slots { slot.close(mut d) }
+    r.slots.clear()
+}
+
+/// Goes on until the reads are submitted.
+priv fn SlotRequest.step(mut r: SlotRequest, mut d: Device) -> Progress<bool> needs { gfx.Gpu } {
+    while !r.submitted {
+        d.collect_settlements()
+        let .Some(settled) = d.take_settled(r.scope) else { return .Waiting }
+        r.scope = 0
+        if settled.status == .Ok {
+            r.submit(mut d)
+            break
+        }
+        r.close(mut d)
+        if r.retried { return .Failed("GPU readback allocation failed after retry: ${settled.message}") }
+        r.retried = true
+        r.allocate(mut d, r.essential)
+    }
+    .Done(true)
+}
+
+/// A wait for one slot. The back end is asked once to settle a ticket when it is ready, which makes
+/// JavaScript come back here.
+@derive(Copy)
+struct SlotWait { ticket: u64 = 0 }
+
+priv fn SlotWait.step(mut w: SlotWait, mut d: Device, slot: Transfer) -> Progress<bool> needs { gfx.Gpu } {
+    match slot.state(mut d) {
+        .Ready => {
+            if w.ticket != 0 {
+                d.collect_settlements()
+                let _ = d.take_settled(w.ticket)
+            }
+            w.ticket = 0
+            .Done(true)
+        }
+        .Failed => .Failed("GPU read-back failed to map")
+        _ => {
+            if w.ticket == 0 {
+                w.ticket = d.ticket()
+                gfx.Gpu.on_read(slot.slot, w.ticket)
+            }
+            .Waiting
+        }
+    }
+}
+
+/// The pixels of a field.
+pub struct CaptureRequest { priv picture: Picture, priv reads: SlotRequest, priv wait: SlotWait }
+
+/// Starts to read a picture back. The slots serve the next capture, since the machine takes one
+/// field at a time.
+pub fn Renderer.request_capture(mut e: Renderer, mut d: Device, move picture: Picture) -> CaptureRequest needs { gfx.Gpu } {
+    let image = picture.image
+    let reuse: Vec<Transfer> = Vec.new()
+    if e.capture_slot is .Some(kept) {
+        let fresh = Transfer { slot: kept.slot, stride: row_pitch(image), height: image.desc.height }
+        if gfx.Gpu.read_size(kept.slot) == fresh.stride * fresh.height { reuse.push(fresh) } else { kept.close(mut d) }
+    }
+    e.capture_slot = .None
+    let reads = SlotRequest.start(mut d, one(image), one(gfx.Aspect.All), move reuse, 1)
+    CaptureRequest { picture: move picture, reads: move reads, wait: SlotWait {} }
+}
+
+priv fn one<T>(move x: T) -> Vec<T> {
+    let all = Vec.with_capacity<T>(1)
+    all.push(move x)
+    all
+}
+
+pub fn Renderer.step_capture(mut e: Renderer, mut d: Device, mut r: CaptureRequest) -> Progress<render.Frame> needs { gfx.Gpu } {
+    match r.reads.step(mut d) {
+        .Waiting => return .Waiting
+        .Failed(why) => {
+            r.picture.close(mut d)
+            return .Failed(why.clone())
+        }
+        .Done(_) => {}
+    }
+    let slot = r.reads.slots[0]
+    match r.wait.step(mut d, slot) {
+        .Waiting => .Waiting
+        .Failed(why) => {
+            r.reads.close(mut d)
+            r.picture.close(mut d)
+            .Failed(why.clone())
+        }
+        .Done(_) => {
+            let frame = slot.into_frame(mut d, r.picture.frame.clone(), r.picture.image)
+            e.capture_slot = .Some(slot)
+            r.picture.close(mut d)
+            .Done(move frame)
+        }
+    }
+}
+
+/// The EFB as every command so far left it.
+pub struct EfbRequest { priv reads: SlotRequest, priv colour: SlotWait, priv depth: SlotWait }
+
+pub fn Renderer.request_efb(mut e: Renderer, mut d: Device) -> EfbRequest needs { gfx.Gpu, Workshop } {
+    e.flush_for(mut d, .Readback)
+    d.finish_batch(mut e.submission)
+    let reuse: Vec<Transfer> = Vec.new()
+    if e.spare_read is .Some(read) {
+        reuse.push(read.colour)
+        reuse.push(read.depth)
+    }
+    e.spare_read = .None
+    let images = one(e.colour)
+    images.push(e.depth)
+    let aspects = one(gfx.Aspect.All)
+    aspects.push(.Depth)
+    EfbRequest { reads: SlotRequest.start(mut d, move images, move aspects, move reuse, 2), colour: SlotWait {}, depth: SlotWait {} }
+}
+
+pub fn Renderer.step_efb(mut e: Renderer, mut d: Device, mut r: EfbRequest) -> Progress<EfbSnapshot> needs { gfx.Gpu } {
+    match r.reads.step(mut d) {
+        .Waiting => return .Waiting
+        .Failed(why) => return .Failed(why.clone())
+        .Done(_) => {}
+    }
+    let read = EfbRead { colour: r.reads.slots[0], depth: r.reads.slots[1] }
+    let arrived = match r.colour.step(mut d, read.colour) {
+        .Done(_) => r.depth.step(mut d, read.depth)
+        other => move other
+    }
+    match arrived {
+        .Waiting => return .Waiting
+        .Failed(why) => {
+            read.close(mut d)
+            return .Failed(why.clone())
+        }
+        .Done(_) => {}
+    }
+    match read.completed(mut d, e.scale) {
+        .Ready(snapshot) => {
+            e.spare_read = .Some(read)
+            .Done(move snapshot)
+        }
+        _ => {
+            read.close(mut d)
+            .Failed("GPU EFB read-back did not complete")
+        }
+    }
+}
+
+/// Copies read together at most.
+priv const COPY_BURST: u64 = 7
+/// Successors of the requested copy are read with it only up to this many bytes per four rows.
+priv const SMALL_COPY_TEXELS: u32 = 256 * 1024
+
+/// The pixels of a retained copy.
+pub struct CopyRequest {
+    priv range: render.Range
+    /// A read that was already on its way.
+    priv started: Option<CopyRead>
+    priv ranges: Vec<render.Range>
+    priv sizes: Vec<[u32; 2]>
+    priv reads: Option<SlotRequest>
+    priv read: Option<CopyRead>
+    priv wait: SlotWait
+}
+
+pub fn Renderer.request_copy_pixels(mut e: Renderer, mut d: Device, range: render.Range) -> CopyRequest needs { gfx.Gpu } {
+    d.finish_batch(mut e.submission)
+    let started = e.copy_reads.remove(range)
+    CopyRequest { range, started, ranges: Vec.new(), sizes: Vec.new(), reads: .None, read: started, wait: SlotWait {} }
+}
+
+/// Whether the copy has every pixel at `scale`; the largest are cut by the texture size limit.
+fn PendingCopy.whole(c: PendingCopy, scale: u32) -> bool {
+    c.image.desc.width == c.game_size[0] * scale && c.image.desc.height == c.game_size[1] * scale
+}
+
+/// Chooses what to read. The machine makes room for new RAM copies by reading the oldest pending
+/// generation first, so during a burst its successors join the same submission. `ReleaseCopy` and
+/// `Reset` drop their reads before another generation can reuse the range.
+priv fn Renderer.choose_copies(e: Renderer, range: render.Range) -> Vec<PendingCopy> fails { Refused } {
+    let chosen: Vec<PendingCopy> = Vec.new()
+    let pending = e.blit.pending_copies()
+    if e.copy_reads.len() < COPY_BURST && !pending.is_empty() && pending[0].range == range && pending[0].whole(e.scale) {
+        chosen.push(pending[0])
+        for at in 1..std.num.min(pending.len(), COPY_BURST + 1 - e.copy_reads.len()) {
+            let copy = pending[at]
+            let texels = (copy.image.desc.width + 63) / 64 * 64 * copy.image.desc.height
+            if !e.copy_reads.contains(copy.range) && copy.whole(e.scale) && texels <= SMALL_COPY_TEXELS { chosen.push(copy) }
+        }
+        return chosen
+    }
+    let .Some(copy) = e.blit.retained_copy(range, true) else { fail Refused { reason: "GPU copy at ${hex_address(range.address)} is unavailable" } }
+    if !copy.whole(e.scale) { fail Refused { reason: "GPU copy was clipped by the texture size limit" } }
+    chosen.push(copy)
+    chosen
+}
+
+/// An address as `0x` and eight digits.
+priv fn hex_address(address: u32) -> str {
+    let digits = "0123456789abcdef"
+    let text = "0x"
+    for digit in 0..8u32 {
+        let at = ((address >> (28 - 4 * digit)) & 15).to_u64()
+        text = "${text}${digits[at..at + 1]}"
+    }
+    text
+}
+
+pub fn Renderer.step_copy_pixels(mut e: Renderer, mut d: Device, mut r: CopyRequest) -> Progress<render.CopyPixels> needs { gfx.Gpu } {
+    if r.read is .None {
+        if r.reads is .None {
+            let images: Vec<Image> = Vec.new()
+            let aspects: Vec<gfx.Aspect> = Vec.new()
+            try {
+                for copy in e.choose_copies(r.range)? {
+                    images.push(copy.image)
+                    aspects.push(.All)
+                    r.ranges.push(copy.range)
+                    r.sizes.push(copy.game_size)
+                }
+            } catch { Refused { reason } => return .Failed(reason.clone()) }
+            r.reads = .Some(SlotRequest.start(mut d, move images, move aspects, Vec.new(), 1))
+        }
+        let .Some(reads) = std.mem.replace(mut r.reads, .None) else { return .Waiting }
+        let batch = move reads
+        match batch.step(mut d) {
+            .Waiting => {
+                r.reads = .Some(move batch)
+                return .Waiting
+            }
+            .Failed(why) => return .Failed(why.clone())
+            .Done(_) => {}
+        }
+        r.read = .Some(CopyRead { transfer: batch.slots[0], size: r.sizes[0], scale: e.scale })
+        for at in 1..batch.slots.len() {
+            e.copy_reads.insert(r.ranges[at], CopyRead { transfer: batch.slots[at], size: r.sizes[at], scale: e.scale })
+        }
+    }
+    let .Some(read) = r.read else { return .Waiting }
+    let outcome = match r.wait.step(mut d, read.transfer) {
+        .Waiting => return .Waiting
+        .Failed(why) => .Failed(why.clone())
+        .Done(_) => match read.completed(mut d) {
+            .Ready(pixels) => .Done(move pixels)
+            _ => Progress<render.CopyPixels>.Failed("GPU copy read-back did not complete")
+        }
+    }
+    read.transfer.close(mut d)
+    if r.started is .Some(_) && outcome is .Failed(_) {
+        // The read on its way came to nothing: read the copy anew.
+        r.started = .None
+        r.read = .None
+        r.wait = SlotWait {}
+        return e.step_copy_pixels(mut d, mut r)
+    }
+    outcome
+}

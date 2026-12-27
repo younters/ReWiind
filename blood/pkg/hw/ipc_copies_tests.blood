@@ -1,0 +1,399 @@
+/// Requests to the Wii's system software while frame copies are pending: what a request reads must be what the
+/// copies hold, and copies that it does not touch must stay pending.
+namespace hw.ipc.tests
+
+priv const PAGE: u32 = 0x8000
+priv const PAGE_SIZE: u64 = 0x1000
+priv const COPY_SIZE: u64 = 0x200
+/// A copy that no request comes near.
+priv const FAR: u32 = 0x2_0000
+priv const FIFO: u32 = 0x10_0000
+
+/// A renderer whose picture turns into `bytes` when the machine reads the copy back.
+priv struct Keeper { bytes: Vec<u8> = [], reads: u64 = 0 }
+
+impl render.Sink for Keeper {
+    fn submit(mut k: Keeper, move command: render.Command, images: render.Images) {}
+    fn reads_frame_copies(k: Keeper) -> bool { true }
+    fn retains_overlapping_copies(k: Keeper, size: [u32; 2]) -> bool { true }
+    fn read_copy(mut k: Keeper, range: render.Range) -> Option<render.CopyPixels> {
+        k.reads += 1
+        let rgba: Vec<u8> = std.Vec.filled(16 * 16 * 4, 0u8)
+        for y in 0..16u64 {
+            for x in 0..16u64 {
+                // Four rows of four tiles of 32 bytes, each of four by four texels of two bytes.
+                let at = y / 4 * 128 + x / 4 * 32 + y % 4 * 8 + x % 4 * 2
+                let texel = if range.address == FAR { 0u32 } else { k.bytes[at].to_u32() << 8 | k.bytes[at + 1].to_u32() }
+                let pixel = (y * 16 + x) * 4
+                rgba[pixel] = (texel >> 11 << 3).to_u8()
+                rgba[pixel + 1] = (texel >> 5 << 2).to_u8()
+                rgba[pixel + 2] = (texel << 3).to_u8()
+            }
+        }
+        .Some(render.CopyPixels { size: [16, 16], rgba: move rgba })
+    }
+}
+
+priv fn console() -> hw.Hardware<Keeper> {
+    let (mem1, mem2) = (0x20_0000u64, 0x10_0000u64)
+    let memory = hw_dsp.Memory { mem1: hw_dsp.Ram.new(mem1), mem2: hw_dsp.Ram.new(mem2), marks: hw_graphics.new_marks() }
+    let graphics: Vec<hw_graphics.Graphics<Keeper>> = [hw_graphics.Graphics.new(.External, Keeper {}, mem1, mem2)]
+    let board = hw.Board { graphics: move graphics, checks_requests: true }
+    let cx = hw_dsp.Context { time: 0, hz: 729_000_000, profile: .Wii, memory: move memory, machine: move board }
+    let h = hw.Hardware.new(hw.Config {}, [], .None, move cx)
+    let _ = h.initialize_services(wii.services.DiscInfo.extracted([0; 32], 0x1_0000_0000, 58))
+    h
+}
+
+/// Starts the command processor on an empty buffer.
+priv fn start_fifo(mut h: hw.Hardware<Keeper>) needs { hw.Host } {
+    for (at, value) in [(0x0cu32, FIFO), (0x10, FIFO + 0xffe0), (0x14, FIFO)] { let _ = h.write(0x0c00_3000 + at, 4, value) }
+    for (at, value) in [(0x20u32, FIFO), (0x24, FIFO + 0xffe0), (0x30, 0), (0x34, FIFO), (0x38, FIFO)] {
+        let _ = h.write(0x0c00_0000 + at, 2, value & 0xffff)
+        let _ = h.write(0x0c00_0000 + at + 2, 2, value >> 16)
+    }
+    let _ = h.write(0x0c00_0002, 2, 0x11)
+}
+
+/// Copies 16 by 16 pixels to `address`, which is 512 bytes in this format.
+priv fn copy_to(mut h: hw.Hardware<Keeper>, address: u32) needs { hw.Host } {
+    for command in [0x4300_0000u32, 0x4900_0000, 0x4a00_3c0f, 0x4b00_0000 | address >> 5, 0x4d00_0004, 0x5200_0040] {
+        let _ = h.write(0x0c00_8000, 1, 0x61)
+        let _ = h.write(0x0c00_8000, 4, command)
+    }
+    for _ in 0..2u64 { let _ = h.write(0x0c00_8000, 1, 0) }
+}
+
+/// One request: what the page holds, and which of its bytes the request reads or answers into.
+priv struct Request { page: Vec<u8>, touched: Vec<(u64, u64)> }
+
+priv const BLOCK: u64 = 0x100
+priv const TABLE: u64 = 0x340
+priv const INPUT: u64 = 0x620
+priv const SECOND: u64 = 0x914
+priv const OUTPUT: u64 = 0xb04
+
+priv fn at(offset: u64) -> u32 { PAGE + offset.to_u32() }
+
+priv fn request(words: [u32]) -> Request {
+    let page: Vec<u8> = []
+    for i in 0..PAGE_SIZE { page.push((i * 7 + 3).to_u8()) }
+    for i in 0..16u64 { page.put_u32_be(BLOCK + i * 4, if i < words.len() { words[i] } else { 0 }) }
+    Request { page: move page, touched: [(BLOCK, 64)] }
+}
+
+priv fn Request.put(mut r: Request, offset: u64, bytes: [u8], size: u64) {
+    for i in 0..size { r.page[offset + i] = if i < bytes.len() { bytes[i] } else { 0 } }
+    r.touched.push((offset, size))
+}
+
+priv fn open(path: str, mode: u32) -> Request {
+    let r = request([1, 0, 0, at(INPUT), mode])
+    r.put(INPUT, std.bytes.of_str(path), path.len() + 1)
+    r
+}
+
+priv fn control(fd: u32, number: u32, input: [u8], input_size: u64, output_size: u64) -> Request {
+    let r = request([6, 0, fd, number, at(INPUT), input_size.to_u32(), at(OUTPUT), output_size.to_u32()])
+    r.put(INPUT, input, input_size)
+    r.touched.push((OUTPUT, output_size))
+    r
+}
+
+/// Lists a directory: how many names it has, or with `most` the names too.
+priv fn list(fd: u32, path: str, most: Option<u32>) -> Request {
+    let table: Vec<u32> = [at(INPUT), 0x40]
+    if most.is_some() { for word in [at(SECOND), 4u32, at(OUTPUT), 26] { table.push(word) } }
+    for word in [at(OUTPUT + 64), 4u32] { table.push(word) }
+    let side: u32 = if most.is_some() { 2 } else { 1 }
+    let r = request([7, 0, fd, 4, side, side, at(TABLE)])
+    let bytes: Vec<u8> = []
+    for word in table { bytes.push_u32_be(word) }
+    r.put(TABLE, bytes, bytes.len())
+    r.put(INPUT, std.bytes.of_str(path), 0x40)
+    if most is .Some(count) { r.put(SECOND, [0, 0, 0, count.to_u8()], 4) }
+    r.touched.push((OUTPUT, 68))
+    r
+}
+
+priv fn new_entry(fd: u32, number: u32, path: str) -> Request {
+    let input: Vec<u8> = [0, 0, 0, 0, 0, 0]
+    for byte in std.bytes.of_str(path) { input.push(byte) }
+    input.resize_u8(0x46, 0)
+    for access in [3u8, 3, 3, 0] { input.push(access) }
+    control(fd, number, input, 0x4a, 0)
+}
+
+priv const FILE_SIZE: u32 = 301
+
+/// Files, directories and the clock: each kind of request, and descriptors 0 to 2.
+priv fn requests() -> Vec<Request> {
+    let write = request([4, 0, 1, at(INPUT), FILE_SIZE])
+    write.touched.push((INPUT, FILE_SIZE.to_u64()))
+    let read = request([3, 0, 1, at(OUTPUT), FILE_SIZE])
+    read.touched.push((OUTPUT, FILE_SIZE.to_u64()))
+    [
+        open("/dev/fs", 0), new_entry(0, 3, "/work"), new_entry(0, 9, "/work/a"), open("/work/a", 3), move write
+        request([5, 0, 1, 0, 0]), move read, list(0, "/work", .None), list(0, "/work", .Some(2)), request([2, 0, 1])
+        open("/dev/net/kd/time", 0), control(1, 0x15, [0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0], 12, 4), control(1, 0x14, [], 0, 12)
+    ]
+}
+
+/// Hands the block over and waits for the answer.
+priv fn send(mut h: hw.Hardware<Keeper>) needs { hw.Host } {
+    let _ = h.write(0x0d00_0000, 4, at(BLOCK))
+    let _ = h.write(0x0d00_0004, 4, 1)
+    for _ in 0..8u64 {
+        if (h.read(0x0d00_0004, 4).value ?? 0) & 4 != 0 { break }
+        let times = h.next_events()
+        let next = 5u64
+        for event in 6..8u64 { if times[event] < times[next] { next = event } }
+        assert times[next] != u64.MAX
+        h.cx.time = std.num.max(h.cx.time, times[next])
+        let _ = h.run_event(next)
+    }
+    assert (h.read(0x0d00_0004, 4).value ?? 0) & 4 != 0
+    // The answer is taken, and the next may come.
+    let _ = h.write(0x0d00_0004, 4, 6)
+    let _ = h.write(0x0d00_0004, 4, 8)
+}
+
+priv fn page_of(h: hw.Hardware<Keeper>) -> Vec<u8> { (h.cx.memory.read(PAGE, PAGE_SIZE) ?? []).to_vec() }
+
+priv fn must(holds: bool) { assert holds }
+
+/// The page after each request, where the last has its copy at `place`. Then the copies read for it, before all are.
+priv fn play(all: Vec<Request>, last: u64, place: Option<u64>) -> (Vec<Vec<u8>>, u64) needs { hw.Host } {
+    let h = console()
+    start_fifo(mut h)
+    let pages: Vec<Vec<u8>> = []
+    let reads = 0u64
+    for index in 0..=last {
+        let page = all[index].page.clone()
+        if index == last {
+            if place is .Some(from) {
+                let kept = page[from..from + COPY_SIZE].to_vec()
+                h.cx.machine.graphics[0].change_sink({ mut sink => sink.bytes = kept.clone() })
+                for i in from..from + COPY_SIZE { page[i] = page[i] ^ 0xff }
+            }
+        }
+        must(h.cx.write(PAGE, page))
+        if index == last {
+            if place is .Some(from) {
+                copy_to(mut h, FAR)
+                copy_to(mut h, at(from))
+                must(h.cx.machine.graphics[0].output().missing_bytes().len() > 0)
+                must(h.cx.machine.graphics[0].output().copy_range_overlaps(at(from), COPY_SIZE))
+            }
+        }
+        send(mut h)
+        if index == last { reads = h.cx.machine.graphics[0].change_sink({ mut sink => sink.reads }) }
+        h.cx.resolve_all_copies()
+        pages.push(page_of(h))
+    }
+    hw.Hardware.release(move h)
+    (move pages, reads)
+}
+
+priv fn result_in(page: [u8]) -> u32 {
+    page[BLOCK + 4].to_u32() << 24 | page[BLOCK + 5].to_u32() << 16 | page[BLOCK + 6].to_u32() << 8 | page[BLOCK + 7].to_u32()
+}
+
+test "requests read what pending copies hold and leave the other copies alone" {
+    provide { hw.Nobody, gx.AtOnce } {
+        let all = requests()
+        let (right, none) = play(all, all.len() - 1, .None)
+        assert none == 0
+        let results: Vec<u32> = []
+        for page in right { results.push(result_in(page)) }
+        assert results == [0u32, 0, 0, 1, FILE_SIZE, 0, FILE_SIZE, 0, 0, 0, 1, 0, 0]
+        assert right[6][OUTPUT..OUTPUT + FILE_SIZE.to_u64()].to_vec() == right[4][INPUT..INPUT + FILE_SIZE.to_u64()].to_vec()
+        assert right[8][OUTPUT..OUTPUT + 2].to_vec() == [97u8, 0]
+        for index in 0..all.len() {
+            let from = 0u64
+            while from + COPY_SIZE <= PAGE_SIZE {
+                let (pages, reads) = play(all, index, .Some(from))
+                assert pages[index] == right[index]
+                // Rust reads both copies back for each of these requests.
+                assert reads <= 1
+                let touches = false
+                let near = false
+                for (start, size) in all[index].touched {
+                    if size > 0 && start < from + COPY_SIZE && from < start + size { touches = true }
+                    if start / 32 * 32 < from + COPY_SIZE && from < (start + std.num.max(size, 8) + 31) / 32 * 32 { near = true }
+                }
+                if touches { assert reads == 1 }
+                if !near { assert reads == 0 }
+                from += 0x60
+            }
+        }
+    }
+}
+
+priv const OWN: str = "/dev/net/own"
+
+/// A host with a service of its own.
+priv layer Service: hw.Outlet {
+    fn log_line(line: str) {}
+    fn log_request(line: str) {}
+    fn play_samples(block: hw_dsp.AudioBlock) {}
+    fn note_sound_work(busy: bool) {}
+    fn show_frame(frame: render.Frame) {}
+    fn shape_window(wide: bool) {}
+    fn sample_controller(port: u64, field: u64, time: u64) -> Option<hw.Controller> { .None }
+    fn drive_rumble(port: u64, mode: u8) {}
+    fn sample_remote(index: u64, field: u64, time: u64) -> Option<wii.remote.Input> { .None }
+    fn wanted_extension(index: u64, field: u64) -> Option<extension.Kind> { .None }
+    fn wanted_motion_plus(index: u64, field: u64) -> Option<bool> { .None }
+    fn shared_accessory(index: u64) -> Option<wii.remote.Accessory> { .None }
+    fn needs_picture(field: u64) -> bool { false }
+    fn take_picture(field: u64, view_of: wii.remote.PictureView) {}
+    fn note_mouse_remote(connected: bool) {}
+    fn light_remote(index: u64, leds: u8, rumble: bool) {}
+    fn keep_save(title: u64, save: [wii.storage.Change]) -> Result<(), str> { .Err("this host keeps no copies") }
+    fn read_switches() -> hw.Switches { hw.Switches {} }
+    fn read_signals() -> hw.ExternalSignals { hw.ExternalSignals {} }
+    fn wants_control() -> bool { false }
+    fn interrupts() -> bool { false }
+    fn has_radio() -> bool { false }
+    fn send_to_radio(command: bool, bytes: [u8]) -> i32 { 0 }
+    fn receive_from_radio(event: bool) -> Option<Vec<u8>> { .None }
+    fn note_radio_delivery(event: bool, bytes: [u8]) {}
+    fn clear_radio() {}
+    fn serves_path(path: str) -> bool { path == OWN }
+    fn answer_request(path: str, call: hw.Call) -> hw.Answer { if call is .Control { number, .. } { .Immediate(number.to_i32()) } else { .Immediate(0) } }
+}
+
+test "a service of the host finds no copy pending" {
+    provide { Service, gx.AtOnce } {
+        let all: Vec<Request> = [open(OWN, 0), control(0, 5, [1, 2, 3], 3, 40)]
+        let (right, _) = play(all, 1, .None)
+        assert result_in(right[0]) == 0 && result_in(right[1]) == 5
+        // The path shows whom the first is for. What the host reads for the second nobody knows, so both copies are read,
+        // also the one that no word of the request names.
+        for from in [0u64, 0x600, 0xa00] {
+            let (pages, reads) = play(all, 1, .Some(from))
+            assert reads == 2 && pages[1] == right[1]
+            assert play(all, 0, .Some(from)).1 == 2
+        }
+    }
+}
+
+/// Calls the display list at `PAGE`, and returns BP register 0x28 then.
+priv fn run_list(mut h: hw.Hardware<Keeper>) -> u32 needs { hw.Host } {
+    let _ = h.write(0x0c00_8000, 1, 0x40)
+    let _ = h.write(0x0c00_8000, 4, PAGE)
+    let _ = h.write(0x0c00_8000, 4, COPY_SIZE.to_u32())
+    for _ in 0..23u64 { let _ = h.write(0x0c00_8000, 1, 0) }
+    h.cx.machine.graphics[0].registers().bp(0x28)
+}
+
+/// `COPY_SIZE` bytes that set BP register 0x28 to `value` and do nothing else.
+priv fn list_of(value: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = std.Vec.filled(COPY_SIZE, 0u8)
+    bytes[300] = 0x61
+    std.bytes.store_u32_be_slice(mut bytes, 301, 0x2800_0000 | value)
+    bytes
+}
+
+test "a list that a picture was copied over is the picture's bytes, pending or not" {
+    provide { Service, gx.AtOnce } {
+        let h = console()
+        start_fifo(mut h)
+        must(h.cx.write(PAGE, list_of(0x1234)))
+        for value in [0x1234u32, 0x2345, 0x3456] {
+            for call in 0..4u64 {
+                let known = h.list_statistics().unwritten
+                assert run_list(mut h) == value
+                // From the third call on nothing is compared.
+                assert (h.list_statistics().unwritten != known) == (call > 1)
+            }
+            // The renderer keeps the picture until the next call of the list reads it.
+            let reads = h.cx.machine.graphics[0].change_sink({ mut sink => sink.reads })
+            h.cx.machine.graphics[0].change_sink({ mut sink => sink.bytes = list_of(value + 0x1111) })
+            copy_to(mut h, PAGE)
+            assert h.copies_pending() && h.cx.machine.graphics[0].change_sink({ mut sink => sink.reads }) == reads
+        }
+        assert run_list(mut h) == 0x4567 && !h.copies_pending()
+        hw.Hardware.release(move h)
+    }
+}
+
+test "the check of a request's reads finds pending copies" {
+    let bytes: Vec<u8> = std.Vec.filled(256, 0u8)
+    let regions = [wii.services.Region { start: 0, bytes }]
+    let missing: Vec<(u64, u64)> = [(64, 128)]
+    let compared = [std.cell.Cell.new(0u64)]
+    let memory = wii.services.RequestMemory { regions, missing, compared }
+    assert !memory.lacks(0, 64) && memory.lacks(0, 65) && memory.lacks(127, 1) && !memory.lacks(128, 8)
+    assert memory.holds(64, 64) && !memory.holds(200, 57)
+    assert memory.read(128, 8).is_some() && compared[0].get() == 1
+}
+
+/// A copy to the display: 2 bytes a pixel, and `stride` bytes from one row to the next.
+@derive(Copy)
+priv struct Picture { address: u32, width: u32, rows: u32, stride: u32 }
+
+/// Shows it, and looks at its memory. Returns whether that was known to be black.
+priv fn show(mut h: hw.Hardware<Keeper>, p: Picture) -> bool needs { hw.Host } {
+    let known = h.cx.machine.graphics[0].output().still_black()
+    let size = p.width - 1 | (p.rows - 1) << 10
+    for command in [0x4900_0000u32, 0x4a00_0000 | size, 0x4b00_0000 | p.address >> 5, 0x4d00_0000 | p.stride >> 5, 0x4e00_0100, 0x5200_4000] {
+        let _ = h.write(0x0c00_8000, 1, 0x61)
+        let _ = h.write(0x0c00_8000, 4, command)
+    }
+    for _ in 0..2u64 { let _ = h.write(0x0c00_8000, 1, 0) }
+    for row in 0..p.rows {
+        let start = (p.address + row * p.stride).to_u64()
+        for i in 0..p.width.to_u64() * 2 { assert h.cx.memory.mem1.all()[start + i] == [16u8, 128, 16, 128][i % 4] }
+    }
+    h.cx.machine.graphics[0].output().still_black() != known
+}
+
+test "memory behind a picture is black at each copy, whatever wrote there since" {
+    provide { Service, gx.AtOnce } {
+        let h = console()
+        start_fifo(mut h)
+        h.cx.machine.graphics[0].change_sink({ mut sink => sink.bytes = std.Vec.filled(COPY_SIZE, 0xeeu8) })
+        let first = Picture { address: PAGE, width: 16, rows: 16, stride: 32 }
+        let second = Picture { address: PAGE + 0x400, ..first }
+        assert !show(mut h, first) && show(mut h, first)
+        // Two buffers in turn.
+        assert !show(mut h, second)
+        for _ in 0..3 { assert show(mut h, first) && show(mut h, second) }
+        // A device writes the first byte, the last one, or beside the picture.
+        for (at, black) in [(PAGE, false), (PAGE + 511, false), (PAGE + 512, true), (PAGE - 1, true)] {
+            must(h.cx.write(at, [77]))
+            assert show(mut h, first) == black && show(mut h, first)
+        }
+        // Another size, another stride, and the first again each time.
+        let others = [
+            Picture { rows: 20, ..first }, Picture { width: 32, stride: 64, ..first }, Picture { stride: 64, ..first }
+            Picture { address: PAGE + 32, ..first }, Picture { width: 8, ..first }
+        ]
+        for other in others {
+            must(h.cx.write(PAGE + 600, [77]))
+            must(h.cx.write(PAGE + 520, [77]))
+            assert !show(mut h, other) && show(mut h, other)
+            let _ = show(mut h, first)
+            assert show(mut h, first)
+        }
+        // The renderer's picture goes to memory, as when the program reads it.
+        for _ in 0..2 {
+            h.finish_copies(.None)
+            assert !h.copies_pending() && h.cx.memory.mem1.all()[PAGE.to_u64()] != 16
+            assert !show(mut h, first) && show(mut h, first)
+        }
+        // A texture is copied there, and stays with the renderer or goes to memory.
+        for reads in [false, true] {
+            copy_to(mut h, PAGE + 0x100)
+            if reads { h.finish_copies(.Some((PAGE + 0x140, 4))) }
+            assert !show(mut h, first) && show(mut h, first)
+        }
+        // More pictures than are remembered.
+        for turn in 0..2u32 {
+            for n in 0..6u32 { assert !show(mut h, Picture { address: FAR + n * 0x400, ..first }) || turn == 1 }
+        }
+        hw.Hardware.release(move h)
+    }
+}

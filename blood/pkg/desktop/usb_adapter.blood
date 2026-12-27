@@ -1,0 +1,224 @@
+/// A Bluetooth adapter on USB that the program takes from the system, through usbfs of Linux.
+/// Ported from the part of crates/runtime/src/desktop/usb_radio.rs that speaks to the kernel.
+namespace desktop
+
+/// The adapter that a game has to itself.
+@derive(Copy)
+pub struct Adapter {
+    node: i32
+    /// The kernel's driver had to let go of it, and gets it back in the end.
+    detached: bool
+    /// The packet sizes of its two inputs: data, then events.
+    sizes: [u64; 2]
+}
+
+/// The transfers of an adapter. Each is one submission: after a failure the adapter may still have acted.
+pub shareable service AdapterBus {
+    fn claim_adapter(path: str, id: str) -> Adapter fails { NodeError }
+    fn release_adapter(a: Adapter)
+    /// How much of `into` came from the endpoint, or 0 when nothing did for a while.
+    fn read_adapter(a: Adapter, endpoint: u32, mut into: [u8]) -> u64 fails { NodeError }
+    fn send_data(a: Adapter, bytes: [u8]) -> u64 fails { NodeError }
+    fn send_command(a: Adapter, bytes: [u8]) -> u64 fails { NodeError }
+}
+
+pub shareable extern service UsbFs {
+    /// The argument is a struct of the kernel's as words.
+    fn ask(node: i32, request: u64, @ptr mut words: [u64]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn alloc(size: u64) -> u64 = "malloc"
+    fn free(address: u64) = "free"
+    fn copy_out(target: u64, @ptr bytes: [u8], size: u64) -> u64 = "memcpy"
+    fn copy_in(@ptr mut into: [u8], source: u64, size: u64) -> u64 = "memcpy"
+}
+
+/// Requests of <linux/usbdevice_fs.h>, with the sizes of their structs on 64-bit systems.
+priv const USB_CONTROL: u64 = 0xc018_5500
+priv const USB_BULK: u64 = 0xc018_5502
+priv const USB_CLAIM: u64 = 0x8004_550f
+priv const USB_RELEASE: u64 = 0x8004_5510
+priv const USB_DISCONNECT_CLAIM: u64 = 0x8108_551b
+priv const USB_IOCTL: u64 = 0xc010_5512
+priv const USB_CONNECT: u64 = 0x5517
+
+priv const INPUT_POLL_MS: u64 = 40
+priv const OUTPUT_TIMEOUT_MS: u64 = 3000
+
+/// The packet sizes of the inputs for data and events of interface 0, from the adapter's configuration. An
+/// input asks for one packet at a time, so that the end of a wait cannot throw away a complete one.
+priv fn packet_sizes(config: [u8]) -> [u64; 2] fails { NodeError } {
+    let sizes: [u64; 2] = [0; 2]
+    let output = false
+    let is_ours = false
+    let at = 0u64
+    while config.len() - at >= 2 {
+        let size = config[at].to_u64()
+        if size < 2 || size > config.len() - at { break }
+        let own = config[at..at + size]
+        at += size
+        if own[1] == 4 && size >= 4 { is_ours = own[2] == 0 && own[3] == 0 }
+        if own[1] != 5 || size < 6 || !is_ours { continue }
+        let most = own[4].to_u64() | own[5].to_u64() << 8
+        if most < 1 || most > 1024 { continue }
+        let kind = own[3] & 3
+        if own[2] == 0x81 && kind == 3 { sizes[1] = most }
+        if own[2] == 0x82 && kind == 2 { sizes[0] = most }
+        if own[2] == 2 && kind == 2 { output = true }
+    }
+    if !output || sizes[0] == 0 || sizes[1] == 0 { fail NodeError { reason: "missing standard Bluetooth USB endpoints on interface 0" } }
+    sizes
+}
+
+/// Reads exactly `count` bytes at `at`.
+priv fn read_descriptor(node: i32, at: u64, count: u64) -> Vec<u8> needs { std.os.Libc } fails { NodeError } {
+    let bytes = Vec.zeroed_u8(count)
+    let done = 0u64
+    while done < count {
+        let more = try { std.os.Libc.pread(node, mut bytes[done..], (at + done).to_i64())? } catch { std.os.Errno { code } => fail node_error(std.os.Errno { code }) }
+        if more <= 0 { fail NodeError { reason: "failed to fill whole buffer" } }
+        done += more.to_u64()
+    }
+    bytes
+}
+
+/// Checks the open device too, in case its number was used again, and claims its interface.
+priv fn claim_node(node: i32, id: str) -> Adapter needs { UsbFs, std.os.Libc } fails { NodeError } {
+    let device = read_descriptor(node, 0, 18)?
+    let own_id = "${std.text.fmt_hex_u64(device[8].to_u64() | device[9].to_u64() << 8, 4)}:${std.text.fmt_hex_u64(device[10].to_u64() | device[11].to_u64() << 8, 4)}"
+    if own_id != gui.text.lower(id) || device[4] != 0xe0 || device[5] != 1 || device[6] != 1 { fail NodeError { reason: "expected a USB Bluetooth class controller" } }
+    let header = read_descriptor(node, 18, 4)?
+    let sizes = packet_sizes(read_descriptor(node, 18, header[2].to_u64() | header[3].to_u64() << 8)?)?
+    let interface: [u64; 1] = [0]
+    let taken = try {
+        let _ = UsbFs.ask(node, USB_CLAIM, mut interface)?
+        true
+    } catch { std.os.Errno { code } => {
+        if code != std.os.EBUSY { fail node_error(std.os.Errno { code }) }
+        false
+    } }
+    if !taken {
+        // Only btusb is made to let go, never another driver or program: interface 0, then "if it is this driver", and
+        // its name in 256 bytes.
+        let claim: [u64; 33] = [0; 33]
+        claim[0] = 1 << 32
+        claim[1] = 0x62_7375_7462
+        try { let _ = UsbFs.ask(node, USB_DISCONNECT_CLAIM, mut claim)? } catch { std.os.Errno { code } => fail node_error(std.os.Errno { code }) }
+    }
+    Adapter { node, detached: !taken, sizes }
+}
+
+/// Moves `bytes` through a buffer that the kernel gets the address of. `words` has a place for it at the end.
+priv fn transfer(node: i32, request: u64, mut words: [u64; 3], mut bytes: [u8], incoming: bool) -> u64 needs { UsbFs } fails { std.os.Errno } {
+    let buffer = UsbFs.alloc(bytes.len() + 1)
+    if buffer == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    defer UsbFs.free(buffer)
+    if !incoming { let _ = UsbFs.copy_out(buffer, bytes, bytes.len()) }
+    words[2] = buffer
+    let count = UsbFs.ask(node, request, mut words)?.to_u64()
+    if incoming { let _ = UsbFs.copy_in(mut bytes, buffer, std.num.min(count, bytes.len())) }
+    count
+}
+
+/// The words of a bulk transfer: endpoint and length, then the timeout.
+priv fn bulk_words(endpoint: u32, length: u64, timeout_ms: u64) -> [u64; 3] { [endpoint.to_u64() | length << 32, timeout_ms, 0] }
+
+/// The words of the control transfer that carries an HCI command: a class request to the device.
+priv fn command_words(length: u64) -> [u64; 3] { [0x20 | length << 48, OUTPUT_TIMEOUT_MS, 0] }
+
+pub layer UsbAdapters: AdapterBus needs { UsbFs, std.os.Libc, std.sys.Stdio } {
+    fn claim_adapter(path: str, id: str) -> Adapter fails { NodeError } {
+        let node = try { std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { code } => fail node_error(std.os.Errno { code }) }
+        try { claim_node(node, id)? } catch { NodeError { reason } => {
+            let _ = try std.os.close(std.os.from_raw(node))
+            fail NodeError { reason: reason.clone() }
+        } }
+    }
+    fn release_adapter(a: Adapter) {
+        let interface: [u64; 1] = [0]
+        try { let _ = UsbFs.ask(a.node, USB_RELEASE, mut interface)? } catch { e => std.sys.Stdio.eprintln("USB Bluetooth release: ${node_error(e).reason}") }
+        if a.detached {
+            let connect: [u64; 2] = [USB_CONNECT << 32, 0]
+            try { let _ = UsbFs.ask(a.node, USB_IOCTL, mut connect)? } catch { e => std.sys.Stdio.eprintln("USB Bluetooth driver restore: ${node_error(e).reason}. Replug the adapter.") }
+        }
+        let _ = try std.os.close(std.os.from_raw(a.node))
+    }
+    fn read_adapter(a: Adapter, endpoint: u32, mut into: [u8]) -> u64 fails { NodeError } {
+        try { transfer(a.node, USB_BULK, mut bulk_words(endpoint, into.len(), INPUT_POLL_MS), mut into, true)? } catch { std.os.Errno { code } => {
+            if code == std.os.ETIMEDOUT || code == std.os.EINTR { return 0 }
+            fail node_error(std.os.Errno { code })
+        } }
+    }
+    fn send_data(a: Adapter, bytes: [u8]) -> u64 fails { NodeError } {
+        let own = bytes.to_vec()
+        try { transfer(a.node, USB_BULK, mut bulk_words(2, bytes.len(), OUTPUT_TIMEOUT_MS), mut own, false)? } catch { std.os.Errno { code } => fail node_error(std.os.Errno { code }) }
+    }
+    fn send_command(a: Adapter, bytes: [u8]) -> u64 fails { NodeError } {
+        let own = bytes.to_vec()
+        try { transfer(a.node, USB_CONTROL, mut command_words(bytes.len()), mut own, false)? } catch { std.os.Errno { code } => fail node_error(std.os.Errno { code }) }
+    }
+}
+
+/// Four hexadecimal digits.
+priv fn is_usb_number(text: str) -> bool {
+    if text.len() != 4 { return false }
+    for i in 0..4u64 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+/// The node of the one device under `root` with this `VID:PID`.
+fn find_adapter(root: str, id: str) -> str needs { std.sys.Fs } fails { NodeError } {
+    if id.len() != 9 || id.byte(4) != ':' || !is_usb_number(id[..4]) || !is_usb_number(id[5..]) { fail NodeError { reason: "ALCHEMII_WII_USB requires hexadecimal VID:PID, e.g. 0a12:0001" } }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { kind, .. } => fail NodeError { reason: os_text(kind) } }
+    let found: Option<str> = .None
+    for entry in entries {
+        let place = std.path.join(root, entry.name)
+        // Interfaces and hubs of the kernel have no such file.
+        let .Some(vendor) = read_system_file(std.path.join(place, "idVendor")) else { continue }
+        let product = read_system_file(std.path.join(place, "idProduct")) ?? ""
+        if gui.text.lower("${vendor.trim()}:${product.trim()}") != gui.text.lower(id) { continue }
+        if found.is_some() { fail NodeError { reason: "multiple USB devices match $id, unplug duplicates" } }
+        let numbers: [u64; 2] = [0; 2]
+        for (i, key) in [(0u64, "busnum"), (1u64, "devnum")] {
+            let .Some(number) = whole_number((read_system_file(std.path.join(place, key)) ?? "").trim(), 0xffff) else { fail NodeError { reason: "USB $key: no number" } }
+            numbers[i] = number
+        }
+        found = .Some("/dev/bus/usb/${padded(numbers[0])}/${padded(numbers[1])}")
+    }
+    let .Some(path) = move found else { fail NodeError { reason: "USB Bluetooth adapter $id not found" } }
+    path
+}
+
+priv fn padded(number: u64) -> str { if number < 10 { "00$number" } else if number < 100 { "0$number" } else { "$number" } }
+
+test "interface 0 needs all three endpoints" {
+    let config: Vec<u8> = [9, 4, 0, 0, 3, 224, 1, 1, 0, 7, 5, 0x81, 3, 16, 0, 1, 7, 5, 0x82, 2, 64, 0, 0]
+    assert (try packet_sizes(config)) is .Err(_)
+    for byte in [7u8, 5, 2, 2, 64, 0, 0] { config.push(byte) }
+    assert (try packet_sizes(config)) is .Ok(sizes) && sizes == [64, 16]
+    config[2] = 1
+    assert (try packet_sizes(config)) is .Err(_)
+}
+
+test "the kernel's structs have their fields in place" {
+    assert bulk_words(0x82, 64, 40) == [0x40_0000_0082, 40, 0] && command_words(3) == [0x0003_0000_0000_0020, 3000, 0]
+}
+
+/// A device in a list of the kernel's.
+priv fn add_device(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usb/$name")?
+    for (key, value) in [("idVendor", "0a12\n"), ("idProduct", "0001"), ("busnum", "2"), ("devnum", "17")] { std.sys.Fs.write("/usb/$name/$key", std.bytes.of_str(value))? }
+}
+
+test "an adapter is chosen when one device alone matches" {
+    provide { std.sys.MemFs } {
+        assert (try find_adapter("/usb", "")) is .Err(_)
+        assert (try std.sys.Fs.make_dir_all("/usb/1-0:1.0")) is .Ok(_)
+        assert (try find_adapter("/usb", "0a12:0001")) is .Err(_)
+        assert (try add_device("one")) is .Ok(_)
+        assert (try find_adapter("/usb", "0A12:0001")) is .Ok(path) && path == "/dev/bus/usb/002/017"
+        assert (try add_device("two")) is .Ok(_)
+        assert (try find_adapter("/usb", "0a12:0001")) is .Err(NodeError { reason }) && reason.starts_with("multiple")
+    }
+}

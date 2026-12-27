@@ -1,0 +1,521 @@
+/// The GX register file, and the words of it that change from draw to draw.
+namespace gx
+
+/// The snapshot holds every bank in turn, then the BP write mask. Banks: CP, XF position, normal
+/// and post-transform matrices, XF lights, XF registers from 0x1000, BP.
+pub const REGISTER_SNAPSHOT_WORDS: u64 = 1337
+
+pub const BANKS: u64 = 7
+
+/// Where each bank starts in the snapshot; the write mask follows the last.
+pub const BANK_STARTS: [u64; 8] = [0, 256, 512, 608, 864, 992, 1080, 1336]
+
+const CP_BANK: u64 = 0
+const XF_REGISTER_BANK: u64 = 5
+const BP_BANK: u64 = 6
+const XF_REGISTERS_START: u64 = 992
+const BP_START: u64 = 1080
+const BP_MASK_AT: u64 = 1336
+const MAX_BP_WORD: u32 = 0xff_ffff
+
+/// Hands out stamps that no other register write in the process is given. Two states with the same
+/// stamp for a bank hold the same words in it; stamps mean nothing else. A `Cell` keeps this, and
+/// so every decoder, from being cloned with stamps still to hand out.
+struct Stamps {
+    priv next: std.cell.Cell<u64>
+    priv end: std.cell.Cell<u64>
+}
+
+const STAMP_BLOCK_BITS: u64 = 16
+
+fn Stamps.new() -> Stamps { Stamps { next: std.cell.Cell.new(0), end: std.cell.Cell.new(0) } }
+
+@inline
+priv fn Stamps.take(s: Stamps) -> u64 {
+    let next = s.next.get()
+    if next == s.end.get() { return s.refill() }
+    s.next.set(next + 1)
+    next
+}
+
+@cold
+priv fn Stamps.refill(s: Stamps) -> u64 {
+    let first = fresh_stamp()
+    s.next.set(first + 1)
+    s.end.set(first + (1u64 << STAMP_BLOCK_BITS))
+    first
+}
+
+/// A stamp of its own, for changes made outside a decoder.
+priv fn fresh_stamp() -> u64 { std.sync.next_unique_id() << STAMP_BLOCK_BITS }
+
+/// GX register state: one flat snapshot, so keeping a state is one copy of its words. Equality and
+/// saved states ignore the stamps.
+pub struct State {
+    priv words: [u32; 1337]
+    priv banks: [u64; 7]
+    priv texture_version: u64
+    /// A stamp for each 64 words of each bank.
+    priv quarters: [[u64; 4]; 7]
+    /// A stamp for each 8 words of the snapshot, as every bank starts at a multiple of 8.
+    priv groups: [u64; 168]
+    /// The groups stamped last, each below the stamp it got: `RegisterMirror` looks only at those. As a stamp is given
+    /// once in a process, two states with the same entry in the same place have the same ones before it.
+    priv log: [u64; 64]
+    /// How many groups were ever stamped, and so where the next one goes. At least 1.
+    priv logged: u64
+}
+
+const LOG_ENTRIES: u64 = 64
+/// Groups in each bank. The write mask, behind the last bank, has no stamp.
+const BANK_GROUP_MASKS: [[u64; 3]; 7] = bank_group_masks()
+
+priv fn bank_group_masks() -> [[u64; 3]; 7] {
+    let masks: [[u64; 3]; 7] = [[0; 3]; 7]
+    for bank in 0..BANKS {
+        for group in BANK_STARTS[bank] >> 3..BANK_STARTS[bank + 1] >> 3 {
+            masks[bank][group >> 6] |= 1u64 << (group & 63)
+        }
+    }
+    masks
+}
+
+impl std.Eq for State {
+    fn eq(a: State, b: State) -> bool { std.slice.eq<u32>(a.words, b.words) }
+}
+
+fn State.stamped(words: [u32; 1337]) -> State {
+    let stamp = fresh_stamp()
+    State { words, banks: [stamp; 7], texture_version: stamp, quarters: [[stamp; 4]; 7], groups: [stamp; 168], log: [stamp << 8; 64], logged: 1 }
+}
+
+pub fn State.new() -> State {
+    let words: [u32; 1337] = [0; 1337]
+    words[BP_MASK_AT] = MAX_BP_WORD
+    State.stamped(words)
+}
+
+/// Rebuild a snapshot; none if a BP word is wider than 24 bits.
+pub fn State.from_register_words(words: [u32]) -> Option<State> {
+    if words.len() != REGISTER_SNAPSHOT_WORDS { return .None }
+    let own: [u32; 1337] = [0; 1337]
+    own.copy_from(words)
+    let state = State.stamped(own)
+    if state.is_valid() { .Some(move state) } else { .None }
+}
+
+pub fn State.is_valid(s: State) -> bool {
+    for word in s.words[BP_START..] {
+        if word > MAX_BP_WORD { return false }
+    }
+    true
+}
+
+/// A stamp for each bank, in snapshot order.
+@inline
+pub fn State.bank_versions(s: State) -> [u64; 7] { s.banks }
+
+/// A stamp for BP state used to decide which texture images to capture.
+@inline
+pub fn State.texture_version(s: State) -> u64 { s.texture_version }
+
+/// Whether a BP word that changed can affect texture capture.
+@inline
+priv fn texture_changed(register: u8, changed: u32) -> bool {
+    if register >= 0x40 {
+        // Seven families of four registers in each of the two texture register banks.
+        return register & 0xc0 == 0x80 && register & 0x1c != 0x1c
+    }
+    if register == 0 { return changed & 0x7_3c00 != 0 }
+    // Indirect matrices and commands, indirect orders and TEV orders.
+    let registers = 0x0000_ffe0_ffff_7fc0u64
+    registers & (1u64 << register.to_u64()) != 0
+}
+
+/// A stamp for each 64 words of each bank.
+@inline
+pub fn State.quarter_versions(s: State) -> [[u64; 4]; 7] { s.quarters }
+
+@inline
+pub fn State.register_words(s: State) -> [u32] { s.words }
+
+@inline
+pub fn State.register_bank(s: State, bank: u64) -> [u32] { s.words[BANK_STARTS[bank]..BANK_STARTS[bank + 1]] }
+
+@inline
+pub fn State.cp(s: State, register: u8) -> u32 {
+    match canonical_cp(register) {
+        .Some(r) => s.words[r.to_u64()]
+        .None => 0
+    }
+}
+
+@inline
+pub fn State.xf(s: State, address: u16) -> u32 {
+    match xf_place(address) {
+        .Some(at) => s.words[at.word]
+        .None => 0
+    }
+}
+
+@inline
+pub fn State.bp(s: State, register: u8) -> u32 {
+    if register == 0xfe { s.bp_mask() } else { s.words[BP_START + register.to_u64()] }
+}
+
+/// The 256 BP registers.
+@inline
+pub fn State.bp_words(s: State) -> [u32] { s.words[BP_START..BP_MASK_AT] }
+
+/// The mask for the next BP register write.
+@inline
+pub fn State.bp_mask(s: State) -> u32 { s.words[BP_MASK_AT] }
+
+/// Bases and strides of the vertex arrays, without the checks of `State.cp`.
+@inline
+fn State.array_base(s: State, array: u64) -> u32 { s.words[0xa0 + array] }
+@inline
+fn State.array_stride(s: State, array: u64) -> u32 { s.words[0xb0 + array] }
+
+/// Calls `change` with the snapshot index and new value of each word that differs from `before`.
+pub fn State.changed_register_words(s: State, before: State, change: |u64, u32| -> ()) {
+    for bank in 0..BANKS {
+        if s.banks[bank] != before.banks[bank] {
+            for at in BANK_STARTS[bank]..BANK_STARTS[bank + 1] {
+                if s.words[at] != before.words[at] { change(at, s.words[at]) }
+            }
+        }
+    }
+    if s.bp_mask() != before.bp_mask() { change(BP_MASK_AT, s.bp_mask()) }
+}
+
+/// Apply `(snapshot index, word)` changes in place. Rejects, leaving the state as it was, changes
+/// out of order or out of range and BP words wider than 24 bits.
+pub fn State.apply_register_delta(mut s: State, changes: [(u16, u32)]) -> bool {
+    let least: u64 = 0
+    for change in changes {
+        let at = change.0.to_u64()
+        if at < least || at >= REGISTER_SNAPSHOT_WORDS || (at >= BP_START && change.1 > MAX_BP_WORD) {
+            return false
+        }
+        least = at + 1
+    }
+    let stamp = fresh_stamp()
+    let bank: u64 = 0
+    for change in changes {
+        let at = change.0.to_u64()
+        if at >= BP_START && at < BP_MASK_AT && s.words[at] != change.1
+            && texture_changed((at - BP_START).to_u8(), s.words[at] ^ change.1) {
+            s.texture_version = stamp
+        }
+        s.words[at] = change.1
+        if at != BP_MASK_AT {
+            while at >= BANK_STARTS[bank + 1] { bank += 1 }
+            s.banks[bank] = stamp
+            s.quarters[bank][(at - BANK_STARTS[bank]) >> 6] = stamp
+            s.stamp_group(at >> 3, stamp)
+        }
+    }
+    true
+}
+
+/// A copy of the state with `changes`, as `State.apply_register_delta` takes them.
+pub fn State.with_register_changes(s: State, changes: [(u16, u32)]) -> Option<State> {
+    if !s.is_valid() { return .None }
+    let changed = s.clone()
+    if changed.apply_register_delta(changes) { .Some(move changed) } else { .None }
+}
+
+/// Register aliases share one word, and unknown registers have none.
+@inline
+priv fn canonical_cp(register: u8) -> Option<u8> {
+    match register >> 4 {
+        3 => .Some(0x30)
+        4 => .Some(0x40)
+        5 | 6 if register & 15 < 8 => .Some(register & 0xf0)
+        7 | 8 | 9 if register & 15 < 8 => .Some(register)
+        10 | 11 => .Some(register)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+struct XfPlace { bank: u64, word: u64 }
+
+/// Where an XF address lies in the snapshot. Addresses outside the banks read as zero and ignore
+/// writes.
+@inline
+priv fn xf_place(address: u16) -> Option<XfPlace> {
+    let a = address.to_u64()
+    if a < 0x100 { return .Some(XfPlace { bank: 1, word: 256 + a }) }
+    if a >= 0x400 && a < 0x460 { return .Some(XfPlace { bank: 2, word: 512 + (a - 0x400) }) }
+    if a >= 0x500 && a < 0x600 { return .Some(XfPlace { bank: 3, word: 608 + (a - 0x500) }) }
+    if a >= 0x600 && a < 0x680 { return .Some(XfPlace { bank: 4, word: 864 + (a - 0x600) }) }
+    if a >= 0x1000 && a < 0x1058 {
+        let r = a - 0x1000
+        let exists = r <= 0x12 || (r >= 0x18 && r <= 0x26) || (r >= 0x3f && r <= 0x47) || r >= 0x50
+        if exists { return .Some(XfPlace { bank: XF_REGISTER_BANK, word: XF_REGISTERS_START + r }) }
+    }
+    .None
+}
+
+/// Marks the words `first..=last` of the snapshot, all in `bank`, as changed.
+@inline
+priv fn State.stamp(mut s: State, bank: u64, first: u64, last: u64, stamps: Stamps) {
+    let stamp = stamps.take()
+    s.banks[bank] = stamp
+    let start = BANK_STARTS[bank]
+    for quarter in (first - start) >> 6..=(last - start) >> 6 { s.quarters[bank][quarter] = stamp }
+    for group in first >> 3..=last >> 3 { s.stamp_group(group, stamp) }
+}
+
+@inline(always)
+priv fn State.stamp_group(mut s: State, group: u64, stamp: u64) {
+    s.groups[group] = stamp
+    s.log[s.logged & (LOG_ENTRIES - 1)] = stamp << 8 | group
+    s.logged = s.logged.wrapping_add(1)
+}
+
+/// `State.stamp` for one word.
+@inline(always)
+priv fn State.stamp_word(mut s: State, bank: u64, at: u64, stamps: Stamps) {
+    let stamp = stamps.take()
+    s.banks[bank] = stamp
+    s.quarters[bank][(at - BANK_STARTS[bank]) >> 6] = stamp
+    s.stamp_group(at >> 3, stamp)
+}
+
+/// Returns the canonical register if the write changed it.
+@inline
+fn State.write_cp(mut s: State, alias: u8, value: u32, stamps: Stamps) -> Option<u8> {
+    let .Some(register) = canonical_cp(alias) else { return .None }
+    let word = if register >= 0xb0 { value & 0xff } else { value }
+    let at = register.to_u64()
+    if s.words[at] == word { return .None }
+    s.words[at] = word
+    s.stamp_word(CP_BANK, at, stamps)
+    .Some(register)
+}
+
+/// Copies the big-endian words of `bytes`, at most 32, and returns a bit for each that was another before.
+@inline
+priv fn take_words(mut words: [u32], bytes: [u8]) -> u32 {
+    let changed: u32 = 0
+    if bytes.len() < words.len() * 4 { return 0 }
+    for i in 0..words.len() {
+        let word = std.bytes.load_u32_be(bytes, i * 4)
+        changed |= (if words[i] != word { 1u32 } else { 0 }) << (i & 31).to_u32()
+        words[i] = word
+    }
+    changed
+}
+
+/// Loads the big-endian words `bytes` from XF address `first` on.
+@inline
+fn State.write_xf(mut s: State, first: u16, bytes: [u8], stamps: Stamps) {
+    let count = bytes.len() / 4
+    if count == 0 { return }
+    if xf_place(first) is .Some(place) && place.bank != XF_REGISTER_BANK
+        && place.word + count <= BANK_STARTS[place.bank + 1] {
+        let changed = take_words(mut s.words[place.word..place.word + count], bytes)
+        if changed != 0 {
+            let low = changed.trailing_zeros().to_u64()
+            let high = 31 - changed.leading_zeros().to_u64()
+            s.stamp(place.bank, place.word + low, place.word + high, stamps)
+        }
+        return
+    }
+    // The load crosses the edge of a bank or registers that do not exist.
+    for i in 0..count {
+        let address = first.to_u64() + i
+        if address > 0xffff { return }
+        if xf_place(address.to_u16()) is .Some(place) {
+            let word = std.bytes.load_u32_be(bytes, i * 4)
+            if s.words[place.word] != word {
+                s.words[place.word] = word
+                s.stamp_word(place.bank, place.word, stamps)
+            }
+        }
+    }
+}
+
+/// Returns the register's new value.
+@inline
+fn State.write_bp(mut s: State, register: u8, value: u32, stamps: Stamps) -> u32 {
+    if register == 0xfe {
+        s.words[BP_MASK_AT] = value
+        return value
+    }
+    let at = BP_START + register.to_u64()
+    let old = s.words[at]
+    let mask = s.words[BP_MASK_AT]
+    let new = value
+    if mask != MAX_BP_WORD {
+        new = (old & ~mask) | (value & mask)
+        s.words[BP_MASK_AT] = MAX_BP_WORD
+    }
+    if new != old {
+        s.words[at] = new
+        s.stamp_word(BP_BANK, at, stamps)
+        if texture_changed(register, old ^ new) { s.texture_version = s.banks[BP_BANK] }
+    }
+    new
+}
+
+/// The register words a consumer was last given, so that a later state goes to it as only the words
+/// that changed since (`State.apply_register_delta`). Only the words whose stamps moved are
+/// compared.
+pub struct RegisterMirror {
+    priv words: [u32; 1337]
+    priv banks: [u64; 7]
+    priv groups: [u64; 168]
+    /// How far the log of the state had come, and its entry before that.
+    priv logged: u64
+    priv newest: u64
+    /// Room for the changes of all words.
+    priv out: [u8; 8024]
+}
+
+/// A change in `RegisterMirror.changed_bytes`: the snapshot index and the word, both little-endian.
+pub const CHANGE_BYTES: u64 = 6
+
+/// How many states a `RegisterMirror` turned into changed words, and how many words.
+@derive(Copy, Eq, Default)
+pub struct DeltaStatistics {
+    /// States that changed at least one word.
+    pub deltas: u64 = 0
+    /// Words those states changed.
+    pub words: u64 = 0
+    /// 64-word quarters compared because their stamps moved.
+    pub quarters: u64 = 0
+}
+
+pub fn RegisterMirror.new(state: State) -> RegisterMirror {
+    RegisterMirror { words: state.words, banks: state.banks, groups: state.groups, logged: state.logged, newest: state.newest(), out: [0; 8024] }
+}
+
+/// The last entry of the log.
+@inline(always)
+priv fn State.newest(s: State) -> u64 { s.log[s.logged.wrapping_sub(1) & (LOG_ENTRIES - 1)] }
+
+/// Whether `state` carries the stamps the mirror last recorded, and so the same words.
+@inline
+pub fn RegisterMirror.same(m: RegisterMirror, state: State) -> bool {
+    m.logged == state.logged && m.newest == state.newest() && m.words[BP_MASK_AT] == state.bp_mask()
+}
+
+/// Append the words of `state` that differ from the mirror to `changes` as `(snapshot index, word)`,
+/// in order, and take them into the mirror.
+pub fn RegisterMirror.record_changes(mut m: RegisterMirror, state: State, mut changes: Vec<(u16, u32)>, mut statistics: DeltaStatistics) {
+    let bytes = m.changed_bytes(state, mut statistics)
+    for i in 0..bytes.len() / CHANGE_BYTES {
+        changes.push((std.bytes.load_u16_le(bytes, i * CHANGE_BYTES), std.bytes.load_u32_le(bytes, i * CHANGE_BYTES + 2)))
+    }
+}
+
+/// The same changes, `CHANGE_BYTES` for each, as the command stream has them.
+pub fn RegisterMirror.changed_bytes(mut m: RegisterMirror, state: State, mut statistics: DeltaStatistics) -> [u8] from { m } {
+    let distance = state.logged.wrapping_sub(m.logged)
+    let shares_log = distance < LOG_ENTRIES && state.log[m.logged.wrapping_sub(1) & (LOG_ENTRIES - 1)] == m.newest
+    let newest = state.newest()
+    let added: u64 = 0
+    if shares_log && distance == 1 {
+        // With one new entry, only the group in that entry has a different stamp.
+        let group = newest & 255
+        m.groups[group] = state.groups[group]
+        statistics.quarters += 1
+        added = m.compare_group(state, group, 0)
+        m.banks = state.banks
+    } else if !shares_log || distance != 0 {
+        added = m.changed_groups(state, shares_log, mut statistics)
+        m.banks = state.banks
+    }
+    m.logged = state.logged
+    m.newest = newest
+    if m.words[BP_MASK_AT] != state.bp_mask() {
+        m.words[BP_MASK_AT] = state.bp_mask()
+        added = m.put_change(BP_MASK_AT, state.bp_mask(), added)
+    }
+    if added != 0 {
+        statistics.deltas += 1
+        statistics.words += added
+    }
+    m.out[..added * CHANGE_BYTES]
+}
+
+/// Compares the groups with new stamps when more than one log entry may have changed.
+@inline(never)
+priv fn RegisterMirror.changed_groups(mut m: RegisterMirror, state: State, shares_log: bool, mut statistics: DeltaStatistics) -> u64 {
+    let added: u64 = 0
+    // A bit for each group that may have a new stamp.
+    let moved: [u64; 3] = [0; 3]
+    if shares_log {
+        let at = m.logged
+        while at != state.logged {
+            let group = state.log[at & (LOG_ENTRIES - 1)] & 255
+            moved[(group >> 6) & 3] |= 1u64 << (group & 63)
+            at = at.wrapping_add(1)
+        }
+    } else {
+        // The log can wrap while most banks still hold the same words.
+        for bank in 0..BANKS {
+            if m.banks[bank] != state.banks[bank] {
+                for part in 0..3u64 { moved[part] |= BANK_GROUP_MASKS[bank][part] }
+            }
+        }
+    }
+    let quarter: u8 = 255
+    for part in 0..3u64 {
+        let left = moved[part]
+        while left != 0 {
+            let group = part * 64 + left.trailing_zeros()
+            left &= left - 1
+            let stamp = state.groups[group]
+            if m.groups[group] == stamp { continue }
+            m.groups[group] = stamp
+            if QUARTER_OF[group] != quarter {
+                quarter = QUARTER_OF[group]
+                statistics.quarters += 1
+            }
+            added = m.compare_group(state, group, added)
+        }
+    }
+    added
+}
+
+@inline(always)
+priv fn RegisterMirror.put_change(mut m: RegisterMirror, at: u64, word: u32, count: u64) -> u64 {
+    std.bytes.store_u64_le_slice(mut m.out, count * CHANGE_BYTES, at | word.to_u64() << 16)
+    count + 1
+}
+
+/// The 64-word quarter of its bank in which each group lies, counted over all banks.
+const QUARTER_OF: [u8; 168] = quarters_of_groups()
+
+priv fn quarters_of_groups() -> [u8; 168] {
+    let all: [u8; 168] = [0; 168]
+    for bank in 0..BANKS {
+        for group in BANK_STARTS[bank] >> 3..BANK_STARTS[bank + 1] >> 3 {
+            all[group] = (bank * 4 + ((group * 8 - BANK_STARTS[bank]) >> 6)).to_u8()
+        }
+    }
+    all
+}
+
+@inline(always)
+priv fn RegisterMirror.compare_group(mut m: RegisterMirror, state: State, group: u64, before: u64) -> u64 {
+    let start = group * 8
+    let low = std.simd.u32x4.load_slice(state.words, start) == std.simd.u32x4.load_slice(m.words, start)
+    let high = std.simd.u32x4.load_slice(state.words, start + 4) == std.simd.u32x4.load_slice(m.words, start + 4)
+    let same = std.simd.boolx4.bitmask(low).to_u64() | std.simd.boolx4.bitmask(high).to_u64() << 4
+    let left = ~same & 255
+    let count = before
+    while left != 0 {
+        let at = start + left.trailing_zeros()
+        let word = state.words[at]
+        m.words[at] = word
+        count = m.put_change(at, word, count)
+        left &= left - 1
+    }
+    count
+}

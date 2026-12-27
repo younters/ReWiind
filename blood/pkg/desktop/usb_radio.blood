@@ -1,0 +1,432 @@
+/// A game with a Bluetooth adapter of its own instead of the emulated one (spec 03g): `ALCHEMII_WII_USB=VID:PID`
+/// on Linux. Two tasks wait for what comes in and a third sends, while the machine waits for its answer.
+/// Ported from crates/runtime/src/desktop/usb_radio.rs.
+namespace desktop
+
+/// What the tasks of the adapter share with the machine's thread.
+pub struct RadioState {
+    /// Data and events for the game.
+    data: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    events: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    /// Counts the times that the game closed its connection: a packet begun before that is thrown away.
+    generation: u64 = 0
+    stops: bool = false
+    /// A task of the inputs ended by itself.
+    failed: bool = false
+    trace: Option<RadioTrace> = .None
+}
+
+/// Packets that wait in either direction before the task holds back.
+priv const PACKETS_KEPT: u64 = 256
+/// The largest packet.
+priv const LARGEST: u64 = 4096
+/// What pressing SYNC on the console looks like to the game.
+priv const SYNC_EVENT: [u8; 3] = [0xff, 1, 8]
+
+/// ENODEV of <errno.h>.
+priv const NO_DEVICE: i32 = 19
+
+/// A transfer that the game asked for.
+pub struct RadioOrder { command: bool, bytes: Vec<u8> }
+
+/// The machine's end.
+pub linear struct RadioLine {
+    state: std.sync.Shared<std.sync.Mutex<RadioState>>
+    orders: std.sync.Sink<RadioOrder>
+    results: std.sync.Channel<i32>
+}
+
+fn RadioLine.release(move l: RadioLine) {
+    let RadioLine { state, orders, results } = move l
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Sink.release(move orders)
+    results.release()
+}
+
+/// Sends for the game, and waits for the result.
+fn RadioLine.send(l: RadioLine, command: bool, bytes: [u8]) -> i32 {
+    if l.orders.send(RadioOrder { command, bytes: bytes.to_vec() }).is_err() { return -4 }
+    try { l.results.recv()? } catch { std.sync.ChannelClosed { .. } => -4 }
+}
+
+fn RadioLine.receive(l: RadioLine, event: bool) -> Option<Vec<u8>> { l.state.with_mutex { mut s => if event { s.events.pop_front() } else { s.data.pop_front() } } }
+
+/// A line for the log about a packet that the game got.
+fn RadioLine.note(l: RadioLine, event: bool, bytes: [u8]) -> Option<str> {
+    l.state.with_mutex { mut s =>
+        let .Some(trace) = s.trace.take() else { return .None }
+        let line = if event { trace.event(bytes) } else { trace.data(true, bytes) }
+        s.trace = .Some(trace)
+        line
+    }
+}
+
+fn RadioLine.clear(l: RadioLine) {
+    l.state.with_mutex { mut s =>
+        if s.trace.take() is .Some(own) {
+            own.clear()
+            s.trace = .Some(own)
+        }
+        s.data.clear()
+        s.events.clear()
+        s.generation += 1
+    }
+}
+
+/// How long the packet is that `data` begins, once that can be told.
+priv fn packet_length(event: bool, data: [u8]) -> Option<u64> {
+    if event { return if data.len() < 2 { .None } else { .Some(2 + data[1].to_u64()) } }
+    if data.len() < 4 { .None } else { .Some(4 + (data[2].to_u64() | data[3].to_u64() << 8)) }
+}
+
+/// What an input does next.
+priv enum InputStep { Stop, Hold, Read, Again }
+
+/// Hands over the packet that `data` holds, if it is whole. Gives its first bytes for the log.
+priv fn RadioState.take_in(mut s: RadioState, event: bool, mut data: Vec<u8>, mut generation: u64) -> InputStep {
+    if s.stops { return .Stop }
+    if generation != s.generation {
+        generation = s.generation
+        data.clear()
+    }
+    if (if event { s.events.len() } else { s.data.len() }) >= PACKETS_KEPT { return .Hold }
+    let .Some(size) = packet_length(event, data) else { return .Read }
+    if size > LARGEST || data.len() < size { return .Read }
+    let packet = data[..size].to_vec()
+    data = data[size..].to_vec()
+    if event { s.events.push_back(packet) } else { s.data.push_back(packet) }
+    .Again
+}
+
+/// The task of one input, until the state says that it stops or the adapter is gone.
+pub fn serve_radio_input(adapter: Adapter, radio: std.sync.Shared<std.sync.Mutex<RadioState>>, event: bool) needs { AdapterBus, std.sys.Clock, std.sys.Stdio } {
+    let kind = if event { "interrupt HCI" } else { "bulk ACL" }
+    let verbose = radio.with_mutex { mut s => s.trace is .Some(_) }
+    let buffer = Vec.zeroed_u8(adapter.sizes[if event { 1 } else { 0 }])
+    let data: Vec<u8> = []
+    let generation = 0u64
+    let trouble: Option<str> = .None
+    while trouble is .None {
+        let (code, status): (u8, u8) = if event && data.len() >= 3 { (data[0], data[2]) } else { (0, 0) }
+        let step = radio.with_mutex { mut s => s.take_in(event, mut data, mut generation) }
+        match step {
+            .Stop => return
+            .Hold => std.sys.Clock.sleep(std.time.nanos(1_000_000))
+            .Again => if event && !verbose && status == 0 {
+                if code == 3 { std.sys.Stdio.eprintln("USB Bluetooth link connected") }
+                if code == 5 { std.sys.Stdio.eprintln("USB Bluetooth link disconnected") }
+            }
+            .Read => {
+                if packet_length(event, data) is .Some(size) && size > LARGEST {
+                    trouble = .Some("oversized packet")
+                    continue
+                }
+                try {
+                    let count = AdapterBus.read_adapter(adapter, if event { 0x81 } else { 0x82 }, mut buffer)?
+                    for i in 0..std.num.min(count, buffer.len()) { data.push(buffer[i]) }
+                } catch { NodeError { reason } => trouble = .Some(reason) }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("USB Bluetooth IN $kind failed: ${trouble ?? ""}")
+    radio.with_mutex { mut s => s.failed = true }
+}
+
+/// One transfer of the game's: exactly one submission, as the adapter may have acted before a timeout.
+priv fn send_order(adapter: Adapter, order: RadioOrder, failed: bool) -> i32 needs { AdapterBus } fails { NodeError } {
+    let count = order.bytes.len()
+    if count > LARGEST || order.command && count > 258 { fail NodeError { reason: "oversized transfer" } }
+    if failed { fail node_error(std.os.Errno { code: NO_DEVICE }) }
+    let sent = if order.command { AdapterBus.send_command(adapter, order.bytes)? } else { AdapterBus.send_data(adapter, order.bytes)? }
+    if sent != count { fail NodeError { reason: "partial transfer ($sent/$count bytes)" } }
+    sent.to_i32()
+}
+
+/// What a transfer is called in the log: never with its data, which can hold the key of a link.
+priv fn RadioOrder.name(o: RadioOrder) -> str {
+    if !o.command { return "bulk ACL" }
+    if o.bytes.len() < 2 { return "control HCI (missing opcode)" }
+    "control HCI opcode ${std.text.fmt_hex_u64(o.bytes[1].to_u64() << 8 | o.bytes[0].to_u64(), 4)}"
+}
+
+/// The task that sends, until `orders` is closed.
+pub fn serve_radio_output(adapter: Adapter, radio: std.sync.Shared<std.sync.Mutex<RadioState>>, orders: std.sync.Channel<RadioOrder>, results: std.sync.Sink<i32>)
+    needs { AdapterBus, std.sys.Stdio } {
+    let verbose = radio.with_mutex { mut s => s.trace is .Some(_) }
+    loop {
+        let order = try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let failed = radio.with_mutex { mut s => s.failed || s.stops }
+        if verbose && order.command && order.bytes.len() >= 2 { std.sys.Stdio.eprintln("USB ${order.name()[8..]}") }
+        let result = try { send_order(adapter, order, failed)? } catch { NodeError { reason } => {
+            std.sys.Stdio.eprintln("USB Bluetooth OUT ${order.name()} failed: $reason")
+            -4
+        } }
+        if result >= 0 {
+            if order.command {
+                if order.bytes.len() >= 2 && order.bytes[0] == 1 && order.bytes[1] == 4 { std.sys.Stdio.eprintln("USB Bluetooth game requested inquiry (0401)") }
+            } else { radio.with_mutex { mut s => s.note_sent(order.bytes) } }
+        }
+        let _ = results.send(result)
+    }
+}
+
+priv fn RadioState.note_sent(mut s: RadioState, bytes: [u8]) {
+    let .Some(trace) = s.trace.take() else { return }
+    let _ = trace.data(false, bytes)
+    s.trace = .Some(trace)
+}
+
+pub extern service Fifos {
+    fn make_fifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
+}
+
+/// A way to press SYNC from outside: writing `s` into a pipe in a folder that is only the user's. A pipe that
+/// is gone with its folder leaves no place where a late press would make a file.
+@derive(Copy)
+priv struct PipeEnd { node: i32 }
+
+pub struct SyncPipe { folder: str, path: str, end: PipeEnd }
+
+priv fn SyncPipe.create(root: str) -> SyncPipe needs { DeviceNodes, Fifos, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { NodeError } {
+    let folder = std.path.join(root, "alchemii-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}")
+    try { std.sys.Fs.create_dir_mode(folder, 0o700)? } catch { std.sys.IoError { kind, .. } => fail NodeError { reason: os_text(kind) } }
+    let path = std.path.join(folder, "sync")
+    let made = false
+    with_c_text(path) { text => made = Fifos.make_fifo(text, 0o600) == 0 }
+    let pipe = SyncPipe { folder, path, end: PipeEnd { node: -1 } }
+    try {
+        if !made { fail NodeError { reason: "the pipe could not be made" } }
+        // It is open for writing here too, so that it does not end with the first press.
+        pipe.end.node = DeviceNodes.open_node(pipe.path)?
+    } catch { NodeError { reason } => {
+        pipe.remove()
+        fail NodeError { reason: reason.clone() }
+    } }
+    pipe
+}
+
+priv fn SyncPipe.remove(p: SyncPipe) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(p.folder)
+}
+
+/// How often SYNC was pressed since the last look.
+priv fn presses_of(node: i32) -> u64 needs { DeviceNodes } fails { NodeError } {
+    let bytes: [u8; 32] = [0; 32]
+    let count = DeviceNodes.read_node(node, mut bytes)?
+    let presses = 0u64
+    for i in 0..count { if bytes[i] == 's' { presses += 1 } }
+    presses
+}
+
+/// An adapter that a game took, and the pipe that presses SYNC. `taken` is the handle of what must be given back.
+pub struct UsbRadio { pub adapter: Adapter, pipe: SyncPipe, taken: u64 }
+
+/// What must be given back however the program ends: without that the adapter has to be plugged in again. Whoever
+/// claims it first does so, the end of the game or `on_leave`, which any thread may run.
+priv struct Taken { adapter: Adapter, folder: str }
+
+priv const TAKEN: std.hot.BoxKey<Taken> = std.hot.box_key<Taken>()
+
+/// glibc's `atexit` with a word for the function.
+pub extern service Exits {
+    @c_symbol("alchemii_desktop_leave_adapter") fn leaver() -> std.ffi.CFn<fn(i32, u64) -> ()>
+    fn call_on_exit(leaver: u64, word: u64) -> i32 = "on_exit"
+}
+
+/// Some code called `exit` while a game had the adapter: a library, or the end of `main`.
+@target(os = "linux")
+@c_fn("alchemii_desktop_leave_adapter")
+pub fn on_leave(_status: i32, taken: u64) {
+    provide { UsbFs, std.sys.Host, std.os.Libc, std.os.FdAtSys } { provide { UsbAdapters } { give_back(taken) } }
+}
+
+priv fn give_back(taken: u64) needs { AdapterBus, std.sys.Fs } {
+    let claim: std.hot.BoxClaim<Taken> = std.hot.try_box_claim(taken)
+    match claim {
+        .Claimed { value } => {
+            let _ = try std.sys.Fs.remove_tree(value.folder)
+            AdapterBus.release_adapter(value.adapter)
+        }
+        // It was given back already.
+        .Invalid | .Busy => {}
+    }
+}
+
+/// Keeps the adapter for `give_back`, and has it called when the program exits.
+priv fn keep_for_exit(adapter: Adapter, pipe: SyncPipe) -> u64 needs { AdapterBus, Exits, std.sys.Fs } fails { SessionFailed } {
+    match std.hot.try_box_new_shared<Taken>(Taken { adapter, folder: pipe.folder.clone() }) {
+        .Ok(taken) => {
+            if std.os.target() is .Linux && Exits.call_on_exit(Exits.leaver().raw(), taken) != 0 {
+                give_back(taken)
+                fail SessionFailed { reason: "Could not register USB adapter cleanup" }
+            }
+            taken
+        }
+        .Err(own) => {
+            pipe.remove()
+            AdapterBus.release_adapter(own.adapter)
+            fail SessionFailed { reason: "Could not register USB adapter cleanup" }
+        }
+    }
+}
+
+/// The adapter that the player gives this game, if any.
+pub fn asked_adapter(game: Game, a: Arguments) -> Option<str> needs { std.sys.Env } fails { SessionFailed } {
+    if !(std.os.target() is .Linux) || !game.wii || a.headless { return .None }
+    let .Some(id) = std.sys.Env.var("ALCHEMII_WII_USB") else { return .None }
+    if a.record_input.is_some() || a.recording.is_some() { fail SessionFailed { reason: "USB Bluetooth cannot record replay input" } }
+    .Some(id)
+}
+
+/// Takes the adapter `id` from the system. Its tasks share `state`.
+pub fn UsbRadio.open(id: str, state: std.sync.Shared<std.sync.Mutex<RadioState>>) -> UsbRadio needs { AdapterBus, DeviceNodes, Exits, Fifos, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { SessionFailed } {
+    let path = try { find_adapter("/sys/bus/usb/devices", id)? } catch { NodeError { reason } => fail SessionFailed { reason } }
+    let adapter = try { AdapterBus.claim_adapter(path, id)? } catch { NodeError { reason } =>
+        fail SessionFailed { reason: "Cannot claim USB Bluetooth $id at $path: $reason. Check permissions and other users of this adapter." }
+    }
+    let pipe = try { SyncPipe.create("/tmp")? } catch { NodeError { reason } => {
+        AdapterBus.release_adapter(adapter)
+        fail SessionFailed { reason: "USB Bluetooth SYNC pipe: $reason" }
+    } }
+    let taken = keep_for_exit(adapter, pipe)?
+    std.sys.Stdio.eprintln("USB Bluetooth $id claimed. Press F8 for console SYNC.")
+    std.sys.Stdio.eprintln("USB Bluetooth console SYNC command: printf s > ${pipe.path}")
+    if std.sys.Env.var("ALCHEMII_WII_USB_TRACE").is_some() { state.with_mutex { mut s => s.trace = .Some(RadioTrace {}) } }
+    UsbRadio { adapter, pipe, taken }
+}
+
+/// Makes the tasks of the inputs return.
+pub fn stop_radio(radio: std.sync.Shared<std.sync.Mutex<RadioState>>) { radio.with_mutex { mut s => s.stops = true } }
+
+/// Gives the adapter back, once its tasks have ended.
+pub fn UsbRadio.close(r: UsbRadio) needs { AdapterBus, DeviceNodes, std.sys.Fs } {
+    DeviceNodes.close_node(r.pipe.end.node)
+    give_back(r.taken)
+}
+
+/// The node of the pipe, for `RadioRemotes`.
+pub fn UsbRadio.sync_node(r: UsbRadio) -> i32 { r.pipe.end.node }
+
+/// Why a session with an adapter of its own ends.
+priv const RADIO_STOPPED: str = "USB Bluetooth input stopped. Check the adapter and relaunch."
+
+/// The window's side of the adapter, whose Remotes speak to the game alone. Without one, `pipe` is None and all
+/// is as in the layer around it.
+pub layer RadioRemotes(radio: std.sync.Shared<std.sync.Mutex<RadioState>>, pipe: Option<i32>): RealRemotes needs { DeviceNodes, RealRemotes, std.sys.Stdio } {
+    fn poll_remotes(now_ms: u64) {
+        RealRemotes.poll_remotes(now_ms)
+        let .Some(node) = pipe else { return }
+        let presses = try { presses_of(node)? } catch { NodeError { reason } => {
+            std.sys.Stdio.eprintln("USB Bluetooth SYNC input: $reason")
+            0
+        } }
+        for _ in 0..presses { queue_sync(radio) }
+    }
+    fn remote_lines() -> Vec<str> { RealRemotes.remote_lines() }
+    fn wireless() -> Vec<Option<Wireless>> { RealRemotes.wireless() }
+    fn light_wireless(slot: u64, leds: u8, rumble: bool) { RealRemotes.light_wireless(slot, leds, rumble) }
+    fn lend_accessories(slots: [bool; 4]) { RealRemotes.lend_accessories(slots) }
+    fn wireless_accessory(slot: u64) -> Option<wii.remote.Accessory> { RealRemotes.wireless_accessory(slot) }
+    fn press_sync() { if pipe.is_some() { queue_sync(radio) } }
+    fn has_sync() -> bool { pipe.is_some() }
+    fn remotes_failure() -> Option<str> { if radio.with_mutex({ mut s => s.failed }) { .Some(RADIO_STOPPED) } else { RealRemotes.remotes_failure() } }
+}
+
+priv fn queue_sync(radio: std.sync.Shared<std.sync.Mutex<RadioState>>) needs { std.sys.Stdio } {
+    radio.with_mutex { mut s => s.events.push_back(SYNC_EVENT.to_vec()) }
+    std.sys.Stdio.eprintln("USB Bluetooth console SYNC queued")
+}
+
+/// An adapter that a test keeps.
+priv struct FakeAdapter { waiting: Vec<Vec<u8>> = [], attempts: u64 = 0, short_by: u64 = 0, gone: bool = false, released: u64 = 0 }
+
+priv layer ScriptedAdapter(own: std.sync.Shared<std.sync.Mutex<FakeAdapter>>): AdapterBus {
+    fn claim_adapter(path: str, id: str) -> Adapter fails { NodeError } { Adapter { node: 3, detached: false, sizes: [64, 16] } }
+    fn release_adapter(a: Adapter) { own.with_mutex { mut f => f.released += 1 } }
+    fn read_adapter(a: Adapter, endpoint: u32, mut into: [u8]) -> u64 fails { NodeError } {
+        let next = own.with_mutex { mut f => f.waiting.try_remove(0) }
+        let .Some(bytes) = next else { fail NodeError { reason: "unplugged" } }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        bytes.len()
+    }
+    fn send_data(a: Adapter, bytes: [u8]) -> u64 fails { NodeError } { take_attempt(own, bytes.len())? }
+    fn send_command(a: Adapter, bytes: [u8]) -> u64 fails { NodeError } { take_attempt(own, bytes.len())? }
+}
+
+priv fn take_attempt(own: std.sync.Shared<std.sync.Mutex<FakeAdapter>>, count: u64) -> u64 fails { NodeError } {
+    let (gone, short) = own.with_mutex { mut f =>
+        f.attempts += 1
+        (f.gone, f.short_by)
+    }
+    if gone { fail NodeError { reason: "timed out" } }
+    count - short
+}
+
+test "the headers of events and data have lengths of their own" {
+    assert packet_length(true, [1]) is .None && packet_length(true, [1, 255]) == .Some(257)
+    assert packet_length(false, [2, 0, 1]) is .None && packet_length(false, [2, 0, 1, 2]) == .Some(517)
+    assert packet_length(false, [2, 0, 255, 255]) is .Some(size) && size > LARGEST
+}
+
+test "a transfer is submitted once, and a short or failed one is an error" {
+    let own = std.sync.Shared.new_mutex<FakeAdapter>(FakeAdapter {})
+    let adapter = Adapter { node: 3, detached: false, sizes: [64, 16] }
+    let order = RadioOrder { command: true, bytes: [0x11, 0x0c, 1, 99] }
+    provide { ScriptedAdapter(own) } {
+        assert (try send_order(adapter, order, false)) is .Ok(4)
+        own.with_mutex { mut f => f.short_by = 2 }
+        assert (try send_order(adapter, RadioOrder { command: false, bytes: [1, 2, 3, 4] }, false)) is .Err(NodeError { reason }) && reason == "partial transfer (2/4 bytes)"
+        own.with_mutex { mut f => f.gone = true }
+        assert (try send_order(adapter, order, false)) is .Err(_)
+        // Neither of these gets to the adapter.
+        assert (try send_order(adapter, order, true)) is .Err(_) && (try send_order(adapter, RadioOrder { command: true, bytes: Vec.zeroed_u8(259) }, false)) is .Err(_)
+    }
+    assert own.with_mutex({ mut f => f.attempts }) == 3 && order.name() == "control HCI opcode 0c11"
+    std.sync.Shared.release_mutex(move own)
+}
+
+test "an adapter is given back once, by the game or by an exit" {
+    let own = std.sync.Shared.new_mutex<FakeAdapter>(FakeAdapter {})
+    defer std.sync.Shared.release_mutex(move own)
+    provide { std.sys.MemFs, ScriptedAdapter(own) } {
+        std.sys.Fs.make_dir_all("/tmp/alchemii-1")?
+        let made = std.hot.try_box_new_shared<Taken>(Taken { adapter: Adapter { node: 3, detached: false, sizes: [64, 16] }, folder: "/tmp/alchemii-1" })
+        let .Ok(taken) = made else {
+            assert false
+            return
+        }
+        give_back(taken)
+        assert own.with_mutex({ mut f => f.released }) == 1 && !std.sys.Fs.exists("/tmp/alchemii-1")?
+        give_back(taken)
+        assert own.with_mutex({ mut f => f.released }) == 1
+    }
+}
+
+test "packets come whole and in order, with SYNC between them" {
+    let own = std.sync.Shared.new_mutex<FakeAdapter>(FakeAdapter { waiting: [[1, 1], [0, 5, 4, 0, 77, 1, 0x16], [9]] })
+    let radio = std.sync.Shared.new_mutex<RadioState>(RadioState {})
+    provide { ScriptedAdapter(own), std.sys.Stdio.Null, std.sys.Clock.Test } {
+        queue_sync(radio)
+        // The input ends with the adapter.
+        serve_radio_input(Adapter { node: 3, detached: false, sizes: [64, 16] }, radio, true)
+    }
+    let failed = radio.with_mutex { mut s => s.failed }
+    let events: Vec<Vec<u8>> = []
+    while radio.with_mutex({ mut s => s.events.pop_front() }) is .Some(packet) { events.push(packet) }
+    assert failed && events == [[0xff, 1, 8], [1, 1, 0], [5, 4, 0, 77, 1, 0x16]]
+    std.sync.Shared.release_mutex(move radio)
+    std.sync.Shared.release_mutex(move own)
+}
+
+test "a closed connection throws away the packet that had begun" {
+    let state = RadioState {}
+    let data: Vec<u8> = [1, 3, 0]
+    let generation = 0u64
+    assert state.take_in(true, mut data, mut generation) is .Read && data.len() == 3
+    state.generation = 1
+    assert state.take_in(true, mut data, mut generation) is .Read && data.is_empty() && generation == 1
+    for _ in 0..PACKETS_KEPT { state.data.push_back([0]) }
+    assert state.take_in(false, mut data, mut generation) is .Hold && state.take_in(true, mut data, mut generation) is .Read
+    state.stops = true
+    assert state.take_in(true, mut data, mut generation) is .Stop
+}

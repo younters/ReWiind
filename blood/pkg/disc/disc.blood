@@ -1,0 +1,441 @@
+/// An open disc: what it is, its files, and reads of its parts.
+namespace disc
+
+pub struct Module { pub path: str, pub rel: Rel, pub bytes: Vec<u8> }
+
+pub struct Metadata {
+    pub identity: Identity
+    /// The file table as stored.
+    pub fst: Vec<u8>
+    pub files: Vec<FileEntry>
+    pub directories: Vec<str>
+    pub dol: Dol
+    pub dol_bytes: Vec<u8>
+    pub modules: Vec<Module>
+    /// Executables besides the main one, which a title may load over it (spec 01 section 1).
+    pub executables: Vec<Executable>
+    /// Files that looked like compressed modules but were not used, and why.
+    pub notes: Vec<str>
+}
+
+pub struct WiiPartition {
+    /// From the start of the disc.
+    pub offset: u64
+    /// Of the decrypted data.
+    pub size: u64
+    /// Where its data begins, from its own start.
+    pub data_offset: u64
+    /// The title metadata, when it could be read.
+    pub metadata: Vec<u8>
+}
+
+pub struct WiiImage {
+    /// Including the encryption and hash blocks of partitions.
+    pub raw_size: u64
+    pub identifier: [u8; 32]
+    /// The offset of the partition with the game.
+    pub game_partition: u64
+    pub partitions: Vec<WiiPartition>
+    pub ticket_version: u8
+    /// Empty if the image has none.
+    pub ticket: Vec<u8>
+    image: Image
+}
+
+/// Where the bytes of the main space come from.
+@derive(Copy)
+priv enum Storage {
+    /// An image that is the disc as it is.
+    File(FileId)
+    Image(Image)
+    /// A partition of the image, by its number.
+    Partition(Image, u64)
+    /// The game partition of a plain dump.
+    Sectors
+    /// The files of an extracted disc.
+    Files
+    /// A channel has no disc.
+    None
+}
+
+@derive(Copy)
+priv struct Extent { offset: u64, size: u64, file: FileId }
+
+pub struct Disc {
+    pub metadata: Metadata
+    /// The first 0x440 bytes.
+    pub boot: Vec<u8>
+    pub ios_number: Option<u16>
+    pub channel: Option<Wad>
+    pub wii_image: Option<WiiImage>
+    /// At most one: the disc in the drive while `channel` runs (spec 03h section 3.5).
+    pub inserted: Vec<Disc>
+    len: u64
+    storage: Storage
+    // At most one. An `Option` would not let its content change in place.
+    sectors: Vec<SectorReader>
+    /// The files of an extracted disc in the order of their offsets.
+    extents: Vec<Extent>
+}
+
+/// Opens an image, a WAD or the directory of an extracted disc.
+pub fn Disc.open(path: str) -> Disc needs { Reading } fails { Error } {
+    if Files.is_directory(path) { return Disc.open_directory(path)? }
+    if Wad.is_path(path) { return Disc.from_wad(Wad.open(path)?)? }
+    let file = open_file(path)?
+    let start: [u8; 32] = [0; 32]
+    let is_nfs = try {
+        Files.read_at(file, 0, mut start)?
+        Nod.is_nfs(start) != 0
+    } catch { Error { .. } => false }
+    if is_nfs { return Disc.from_container(Image.new(Nod.open_path(std.bytes.of_str(path)))?, .None)? }
+    Disc.open_image(file, false)?
+}
+
+priv fn open_file(path: str) -> FileId needs { Files } fails { Error } {
+    try { Files.open(path)? } catch {
+        e => fail Error { kind: e.kind, message: "$path: ${e.message}" }
+    }
+}
+
+/// Opens the image in `file`. With `as_dump`, whole-disc reads have the layout of an encrypted plain
+/// dump of a Wii disc.
+pub fn Disc.open_image(file: FileId, as_dump: bool) -> Disc needs { Reading } fails { Error } {
+    let start: [u8; 32] = [0; 32]
+    try { Files.read_at(file, 0, mut start)? } catch {
+        e => fail Error { kind: e.kind, message: "disc header at 0, size 0x20: ${e.message}" }
+    }
+    let identity = try { Option.Some(Identity.parse(start)?) } catch { Error { .. } => .None }
+    if identity is .Some(found) && found.console == .GameCube {
+        return Disc.new(.File(file), Files.size(file)?, found).load(.None)?
+    }
+    Disc.from_container(Image.new(Files.open_image(file, as_dump))?, .Some(file))?
+}
+
+pub fn Disc.from_wad(move wad: Wad) -> Disc fails { Error } {
+    let main = wad.executable()?
+    let identity = Identity {
+        identifier: std.text.fmt_hex_u64(wad.title, 16), disc_number: 0, revision: 0, console: .Wii,
+    }
+    let disc = Disc.new(.None, 0, identity)
+    disc.metadata.dol = main.dol
+    disc.metadata.dol_bytes = main.bytes
+    disc.boot = Vec.zeroed_u8(BOOT_SIZE)
+    std.bytes.store_u32_be_slice(mut disc.boot, 0, wad.title.to_u32())
+    disc.boot[4] = wad.group[0]
+    disc.boot[5] = wad.group[1]
+    disc.ios_number = .Some(wad.ios_number)
+    disc.channel = .Some(wad)
+    disc
+}
+
+priv fn Disc.new(storage: Storage, len: u64, move identity: Identity) -> Disc {
+    Disc {
+        metadata: Metadata {
+            identity, fst: [], files: [], directories: [],
+            dol: Dol { entry: 0, bss_address: 0, bss_size: 0, sections: [] }, dol_bytes: [], modules: [], executables: [],
+            notes: [],
+        },
+        boot: [], ios_number: .None, channel: .None, wii_image: .None, inserted: [], len, storage, sectors: [], extents: [],
+    }
+}
+
+/// `file` holds the whole image, when a single file does.
+priv fn Disc.from_container(image: Image, file: Option<FileId>) -> Disc needs { Reading } fails { Error } {
+    let start: [u8; 32] = [0; 32]
+    image.read(0, mut start)?
+    let identity = Identity.parse(start)?
+    let raw_size = Nod.size(image.handle)
+    if identity.console == .GameCube { return Disc.new(.Image(image), raw_size, identity).load(.None)? }
+
+    let found = image.partitions()?
+    let .Some(game) = found.find_index({ partition => partition.kind == 0 }) else {
+        fail invalid("Wii disc has no game data partition")
+    }
+    let partitions: Vec<WiiPartition> = []
+    for partition in found {
+        partitions.push(WiiPartition {
+            offset: partition.start * SECTOR, size: partition.size()?,
+            data_offset: partition.data_start.saturating_sub(partition.start) * SECTOR, metadata: [],
+        })
+    }
+    nod_check(Nod.open_game(image.handle, game))?
+    let none: [u8; 0] = []
+    let metadata: Vec<u8> = Vec.zeroed_u8(Nod.game_metadata(image.handle, mut none).to_u64())
+    let _ = Nod.game_metadata(image.handle, mut metadata)
+    let ticket: Vec<u8> = Vec.zeroed_u8(Nod.game_ticket(image.handle, mut none).to_u64())
+    let _ = Nod.game_ticket(image.handle, mut ticket)
+    let ios_number: Option<u16> = .None
+    if !metadata.is_empty() {
+        let number = word(metadata, 0x188)?
+        if number < 0x10000 { ios_number = .Some(number.to_u16()) }
+    }
+    for i in 0..found.len() {
+        partitions[i].metadata = if i == game { metadata.clone() } else {
+            other_metadata(image, partitions[i].offset + found[i].metadata, found[i].metadata_size)
+        }
+    }
+    let len = partitions[game].size
+    let wii_image = WiiImage {
+        raw_size, identifier: start, game_partition: partitions[game].offset, partitions,
+        ticket_version: if ticket.len() > TICKET_VERSION { ticket[TICKET_VERSION] } else { 0 }, ticket, image,
+    }
+    let disc = Disc.new(.Partition(image, game), len, identity)
+    // The sector reader serves plain dumps when it gives the same start as the image.
+    if file is .Some(number) && Nod.is_plain(image.handle) != 0 && found[game].is_encrypted && found[game].has_hashes {
+        let sectors = SectorReader.new(number, image, game, found[game], len)
+        let boot: Vec<u8> = Vec.zeroed_u8(BOOT_SIZE)
+        let expected: Vec<u8> = Vec.zeroed_u8(BOOT_SIZE)
+        let _ = Nod.partition_boot(image.handle, game, mut expected)
+        let agrees = try {
+            sectors.read(0, mut boot)?
+            boot == expected
+        } catch { Error { .. } => false }
+        if agrees {
+            Nod.close_game(image.handle)
+            disc.storage = .Sectors
+            disc.sectors.push(sectors)
+        }
+    }
+    disc = disc.load(.None)?
+    disc.ios_number = ios_number
+    disc.wii_image = .Some(wii_image)
+    disc.release_image()
+    disc
+}
+
+priv const TICKET_VERSION: u64 = 0x1bc
+/// More than the metadata of any title.
+priv const LARGEST_TITLE_METADATA: u64 = 0x49e4
+
+priv fn other_metadata(image: Image, offset: u64, size: u64) -> Vec<u8> needs { Nod } {
+    if size > LARGEST_TITLE_METADATA { return [] }
+    let bytes: Vec<u8> = Vec.zeroed_u8(size)
+    try { image.read(offset, mut bytes)? } catch { Error { .. } => return [] }
+    bytes
+}
+
+/// Opens the files of an extracted disc.
+pub fn Disc.open_directory(root: str) -> Disc needs { Reading } fails { Error } {
+    let boot_file = open_part(root, "sys/boot.bin")?
+    if Files.size(boot_file)? != BOOT_SIZE { fail invalid("boot.bin length must be 0x440") }
+    let boot: Vec<u8> = Vec.zeroed_u8(BOOT_SIZE)
+    Files.read_at(boot_file, 0, mut boot)?
+    let identity = Identity.parse(boot)?
+    let console = identity.console
+    let table_offset = console.offset(word(boot, 0x424)?)
+    let table_size = console.offset(word(boot, 0x428)?)
+    let dol = open_part(root, "sys/main.dol")?
+    let dol_size = Files.size(dol)?
+    let loader = open_part(root, "sys/apploader.img")?
+    let loader_size = Files.size(loader)?
+    let table_file = open_part(root, "sys/fst.bin")?
+    if Files.size(table_file)? != table_size {
+        fail invalid("fst.bin length must be ${hex(table_size)}")
+    }
+    let table: Vec<u8> = Vec.zeroed_u8(table_size)
+    Files.read_at(table_file, 0, mut table)?
+
+    let extents: Vec<Extent> = [extent(boot_file, 0, BOOT_SIZE)?]
+    extents.push(extent(open_part(root, "sys/bi2.bin")?, 0x440, 0x2000)?)
+    extents.push(extent(loader, 0x2440, loader_size)?)
+    extents.push(extent(dol, console.offset(word(boot, 0x420)?), dol_size)?)
+    extents.push(extent(table_file, table_offset, table_size)?)
+    for file in FileTable.parse(table, console)?.files {
+        extents.push(extent(open_part(root, "files/${file.path}")?, file.offset, file.size.to_u64())?)
+    }
+    let used: Vec<Extent> = []
+    for e in extents { if e.size != 0 { used.push(e) } }
+    used.sort_by_key({ e => e.offset })
+    let len: u64 = 0
+    for e in used {
+        if e.offset < len {
+            fail invalid("extracted extent at ${hex(e.offset)} overlaps earlier extent ending at ${hex(len)}")
+        }
+        len = e.offset + e.size
+    }
+    let disc = Disc.new(.Files, len, identity)
+    disc.extents = used
+    disc.load(.Some(dol_size))?
+}
+
+priv fn open_part(root: str, name: str) -> FileId needs { Files } fails { Error } {
+    open_file(if root.is_empty() || std.text.ends_with(root, "/") { "$root$name" } else { "$root/$name" })?
+}
+
+priv fn extent(file: FileId, offset: u64, size: u64) -> Extent needs { Files } fails { Error } {
+    let _ = end_offset(0, size, Files.size(file)?)?
+    let _ = end_offset(offset, size, std.u64.MAX)?
+    Extent { offset, size, file }
+}
+
+/// Reads what every disc must have. An extracted disc has `dol_size`.
+priv fn Disc.load(
+    move disc: Disc, dol_size: Option<u64>,
+) -> Disc needs { Reading } fails { Error } {
+    let console = disc.metadata.identity.console
+    let len = disc.len
+    disc.boot = disc.read_part(0, BOOT_SIZE)?
+    let table_offset = console.offset(word(disc.boot, 0x424)?)
+    let fst = disc.read_part(table_offset, console.offset(word(disc.boot, 0x428)?))?
+    let table = FileTable.parse(fst, console)?
+    let loader = disc.read_part(0x2440, 0x20)?
+    let _ = end_offset(0x2440, 0x20 + word(loader, 0x14)?.to_u64() + word(loader, 0x18)?.to_u64(), len)?
+
+    let dol_offset = console.offset(word(disc.boot, 0x420)?)
+    let dol = Dol.header(disc.read_part(dol_offset, 0x100)?, console)?
+    let used: u64 = if dol.sections.is_empty() { 0x100 } else { 0 }
+    for section in dol.sections { used = std.num.max(used, section.file_offset.to_u64() + section.size.to_u64()) }
+    if dol_size is .Some(size) {
+        let _ = end_offset(0, used, size)?
+    } else {
+        // Images do not tell the size of the executable. What follows it limits it.
+        let following = len
+        if table_offset > dol_offset { following = std.num.min(following, table_offset) }
+        for file in table.files { if file.offset > dol_offset { following = std.num.min(following, file.offset) } }
+        let _ = end_offset(dol_offset, used, following)?
+    }
+    disc.metadata.dol_bytes = disc.read_part(dol_offset, used)?
+    disc.metadata.dol = dol
+    disc.metadata.fst = fst
+
+    let ids: Set<u32> = Set.new()
+    for file in table.files {
+        let _ = end_offset(file.offset, file.size.to_u64(), len)?
+        if !is_module(file.path) { continue }
+        let bytes = disc.read_part(file.offset, file.size.to_u64())?
+        let rel = try { Rel.parse(bytes)? } catch { e => fail invalid("${file.path}: ${e.message}") }
+        if !ids.insert(rel.id) { fail invalid("${file.path} repeats REL module ID ${rel.id}") }
+        disc.metadata.modules.push(Module { path: file.path.clone(), rel, bytes })
+    }
+    disc.metadata.files = table.files
+    disc.metadata.directories = table.directories
+    disc
+}
+
+/// The size of the main space, which `read` reads: the disc, or the game partition of a Wii disc.
+pub fn Disc.logical_size(d: Disc) -> u64 { d.len }
+
+/// The size of the whole image, including the encryption and hash blocks of Wii partitions.
+pub fn Disc.image_size(d: Disc) -> u64 { if d.wii_image is .Some(image) { image.raw_size } else { d.len } }
+
+/// Whether it comes from one image, not from the files of an extracted disc or from a channel's package.
+pub fn Disc.is_image(d: Disc) -> bool {
+    match d.storage {
+        .Files | .None => false
+        _ => true
+    }
+}
+
+pub fn Disc.read(mut d: Disc, offset: u64, mut out: [u8]) -> () needs { Reading } fails { Error } {
+    let _ = end_offset(offset, out.len, d.len)?
+    try { d.read_storage(offset, mut out)? } catch {
+        e => fail Error {
+            kind: e.kind,
+            message: "disc read at ${hex(offset)}, size ${hex(out.len)}: ${e.message}",
+        }
+    }
+}
+
+priv fn Disc.read_storage(mut d: Disc, offset: u64, mut out: [u8]) -> () needs { Reading } fails { Error } {
+    match d.storage {
+        .File(file) => Files.read_at(file, offset, mut out)?
+        .Sectors => d.sectors[0].read(offset, mut out)?
+        .Files => read_extents(d.extents, offset, mut out)?
+        .Image(image) => image.read(offset, mut out)?
+        .Partition(image, index) => image.read_partition(index, offset, mut out)?
+        .None => {}
+    }
+}
+
+/// The space between files reads as zeros.
+priv fn read_extents(extents: [Extent], offset: u64, mut out: [u8]) -> () needs { Files } fails { Error } {
+    std.slice.fill(mut out, 0)
+    let end = offset + out.len
+    let low: u64 = 0
+    let high = extents.len
+    while low < high {
+        let middle = (low + high) / 2
+        if extents[middle].offset + extents[middle].size <= offset { low = middle + 1 } else { high = middle }
+    }
+    for i in low..extents.len {
+        let e = extents[i]
+        if e.offset >= end { break }
+        let from = std.num.max(e.offset, offset)
+        let to = std.num.min(e.offset + e.size, end)
+        Files.read_at(e.file, from - e.offset, mut out[from - offset..to - offset])?
+    }
+}
+
+/// Large parts grow as they are read, so a false size does not claim memory.
+priv const READ_STEP: u64 = 64 << 20
+
+fn Disc.read_part(mut d: Disc, offset: u64, size: u64) -> Vec<u8> needs { Reading } fails { Error } {
+    let _ = end_offset(offset, size, d.len)?
+    let bytes: Vec<u8> = []
+    while bytes.len() < size {
+        let start = bytes.len()
+        bytes.resize_u8(std.num.min(size, start + READ_STEP), 0)
+        d.read(offset + start, mut bytes[start..])?
+    }
+    bytes
+}
+
+/// Reads from the whole image in the layout of a plain dump.
+pub fn Disc.read_image(mut d: Disc, offset: u64, mut out: [u8]) -> () needs { Reading } fails { Error } {
+    let .Some(wii) = d.wii_image else { return d.read(offset, mut out)? }
+    let _ = end_offset(offset, out.len, wii.raw_size)?
+    wii.image.read(offset, mut out)?
+}
+
+/// Drops the parts of the image kept for later reads.
+pub fn Disc.release_image(d: Disc) needs { Nod } { if d.wii_image is .Some(wii) { Nod.release(wii.image.handle) } }
+
+/// Whether this is the Wii Menu, which starts in its own way (spec 03h section 3).
+pub fn Disc.is_menu(d: Disc) -> bool { d.channel is .Some(wad) && wad.title == WII_MENU }
+
+/// Puts `disc` in the drive while an installed title runs.
+pub fn Disc.insert(mut d: Disc, move disc: Disc) { d.inserted = [disc] }
+
+/// Reads the decrypted data of the Wii partition at `partition` on the disc.
+pub fn Disc.read_wii_partition(
+    mut d: Disc, partition: u64, offset: u64, mut out: [u8],
+) -> () needs { Reading } fails { Error } {
+    if !d.inserted.is_empty() { return d.inserted[0].read_wii_partition(partition, offset, mut out)? }
+    let missing = "no such Wii partition"
+    if d.wii_image is .Some(wii) {
+        if partition == wii.game_partition { return d.read(offset, mut out)? }
+        let .Some(found) = wii.partitions.find_index({ info => info.offset == partition }) else {
+            fail invalid(missing)
+        }
+        let size = wii.partitions[found].size
+        if offset > size || out.len > size - offset { fail invalid("read exceeds Wii partition") }
+        return wii.image.read_partition(found, offset, mut out)?
+    }
+    if partition != 0 { fail invalid(missing) }
+    d.read(offset, mut out)?
+}
+
+/// Reads the disc as stored. What it cannot supply is zero.
+pub fn Disc.read_wii_unencrypted(mut d: Disc, offset: u64, mut out: [u8]) needs { Reading } {
+    if !d.inserted.is_empty() { return d.inserted[0].read_wii_unencrypted(offset, mut out) }
+    std.slice.fill(mut out, 0)
+    if d.wii_image is .Some(wii) {
+        Nod.read_available(wii.image.handle, offset, mut out)
+    } else if d.metadata.identity.console == .GameCube {
+        try { d.read(offset, mut out)? } catch { Error { .. } => std.slice.fill(mut out, 0) }
+    } else if offset < 0x20 {
+        let count = std.num.min(out.len, 0x20 - offset)
+        let _ = std.slice.copy_bytes(mut out[..count], d.boot.view_range(offset, offset + count))
+    }
+}
+
+pub fn Disc.read_file(
+    mut d: Disc, path: str, offset: u64, mut out: [u8],
+) -> () needs { Reading } fails { Error } {
+    let .Some(n) = d.metadata.files.find_index({ file => file.path == path }) else {
+        fail Error { kind: .NotFound, message: "disc file ${quoted(path)}" }
+    }
+    let _ = end_offset(offset, out.len, d.metadata.files[n].size.to_u64())?
+    d.read(d.metadata.files[n].offset + offset, mut out)?
+}

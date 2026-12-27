@@ -1,0 +1,737 @@
+/// The Vulkan executor of `gfx` command lists: one list encodes one primary command buffer.
+///
+/// Three frames are in flight. Each owns a command pool, descriptor pools, its copies of the
+/// list's rings in mapped buffers and a parameter buffer. A frame waits for its previous serial
+/// before it resets. Objects released while frames may still use them go to a graveyard tagged
+/// with the serial after which they are free.
+///
+/// A read slot shows its bytes after its serial completes, invalidated first.
+namespace vulkan
+
+/// Command frames in flight, shared by every thread that submits (the guest's renderer and the
+/// window's presenter). A submission waits for the one `FLIGHT` back on its frame. With two, a
+/// field's submission waited for the previous field's GPU work, because the presenter's blit took
+/// the other frame. That tied field handoff to GPU completion.
+const FLIGHT: u64 = 3
+const SETS_PER_POOL: u32 = 128
+/// The released surface textures kept for the next pictures.
+priv const SPARE_SURFACES: u64 = 2
+
+@derive(std.Default)
+struct ReadSlot {
+    buffer: Buffer = Buffer {}
+    size: u32 = 0
+    serial: u64 = 0
+    state: gfx.ReadState = .Idle
+    /// The ticket of the last `on_read` that found the slot pending.
+    waiter: Option<u64> = .None
+    taken: bool = false
+    /// The bytes of a ready slot in uncached memory, copied out once in bulk: byte-wise reads of
+    /// uncached mappings (V3DV) are many times slower than one wide copy.
+    copy: Vec<u8> = Vec.new()
+}
+
+enum Remains { Image(Image), Sampler(u64), Pipeline(u64), Buffer(Buffer) }
+
+/// An object to destroy once `serial` completes.
+struct Grave { serial: u64, remains: Remains }
+
+@derive(Copy)
+struct Bound { set: u64, dynamic: bool }
+
+struct Frame {
+    pool: u64 = 0
+    command: u64 = 0
+    serial: u64 = 0
+    /// The buffer of each written chunk, by ring.
+    rings: Vec<Vec<Buffer>> = Vec.new()
+    params: Buffer = Buffer {}
+    params_at: u64 = 0
+    pools: Vec<u64> = Vec.new()
+    sets: u32 = 0
+    /// Draw descriptor sets written for this submission, by the words of their entries and their
+    /// layout: a set is allocated and written once per distinct binding, not per `bind` record.
+    written: std.Map<Vec<u32>, Bound> = std.Map.new()
+    reads: Vec<gfx.ReadSlot> = Vec.new()
+    /// Objects freed by records of the list being encoded; free after its serial.
+    garbage: Vec<Remains> = Vec.new()
+}
+
+@derive(Copy)
+priv enum Release { Texture(gfx.Texture), Sampler(gfx.Sampler), Pipeline(gfx.Pipeline) }
+
+/// Catches the errors of the thread that opened it. The presentation thread shares the back end, and an
+/// object it could not make must end the run rather than settle a scope the graphics thread has open:
+/// nobody would tell the presentation thread that it is missing.
+priv struct Scope { thread: u64, filter: gfx.ErrorFilter, status: gfx.Status = .Ok, message: str = "" }
+
+priv struct KnownLayout { bindings: Vec<gfx.Binding>, layout: Layout }
+
+/// A work-done ticket and the serial it waits for.
+@derive(Copy)
+priv struct Notice { serial: u64, ticket: u64 }
+
+pub struct Vulkan {
+    core: Core
+    texture_ids: gfx.Ids<gfx.Texture>
+    images: Vec<Image>
+    sampler_ids: gfx.Ids<gfx.Sampler>
+    samplers: Vec<u64>
+    shader_ids: gfx.Ids<gfx.Shader>
+    modules: Vec<ShaderModule>
+    pipeline_ids: gfx.Ids<gfx.Pipeline>
+    pipelines: Vec<Pipeline>
+    read_ids: gfx.Ids<gfx.ReadSlot>
+    reads: Vec<ReadSlot>
+    layouts: Vec<KnownLayout>
+    frames: Vec<Frame>
+    next_frame: u64
+    last_serial: u64
+    releases: Vec<Release>
+    graveyard: Vec<Grave>
+    notices: std.VecDeque<Notice>
+    /// Finished calls, handed out from the next poll or wait on.
+    ready: Vec<gfx.Settlement>
+    settled: std.VecDeque<gfx.Settlement>
+    scopes: Vec<Scope>
+    surface: Extent2D
+    /// Released surface textures of that size, each free after its serial. One is made for every
+    /// shown picture otherwise, and each is as large as the window.
+    spare_surfaces: Vec<Grave>
+    dump_spirv: Option<str>
+}
+
+pub fn Vulkan.new(device: Device) -> Vulkan needs { Vk, std.Unsafe } {
+    let frames = Vec.with_capacity<Frame>(FLIGHT)
+    for _ in 0..FLIGHT {
+        let frame = Frame {}
+        for _ in 0..4 { frame.rings.push(Vec.new()) }
+        frames.push(move frame)
+    }
+    Vulkan {
+        core: Core.new(device), texture_ids: gfx.Ids.new(), images: Vec.new(), sampler_ids: gfx.Ids.new(), samplers: Vec.new()
+        shader_ids: gfx.Ids.new(), modules: Vec.new(), pipeline_ids: gfx.Ids.new(), pipelines: Vec.new(), read_ids: gfx.Ids.new()
+        reads: Vec.new(), layouts: Vec.new(), frames, next_frame: 0, last_serial: 0, releases: Vec.new(), graveyard: Vec.new()
+        notices: std.VecDeque.new(), ready: Vec.new(), settled: std.VecDeque.new(), scopes: Vec.new(), surface: Extent2D {}
+        spare_surfaces: Vec.new(), dump_spirv: .None
+    }
+}
+
+/// Finishes all submitted work and frees everything but the device.
+pub fn Vulkan.close(mut v: Vulkan) needs { Vk, std.Unsafe } {
+    let d = v.core.device
+    d.wait_idle()
+    for frame in v.frames {
+        if frame.pool != 0 { d.destroy(d.procs.destroy_command_pool, frame.pool) }
+        for pool in frame.pools { d.destroy(d.procs.destroy_descriptor_pool, pool) }
+        for ring in frame.rings { for buffer in ring { v.core.destroy_buffer(buffer) } }
+        v.core.destroy_buffer(frame.params)
+        for remains in frame.garbage { v.core.destroy_remains(remains) }
+    }
+    v.release_deferred()
+    for grave in v.spare_surfaces { v.core.destroy_remains(grave.remains) }
+    for grave in v.graveyard { v.core.destroy_remains(grave.remains) }
+    for image in v.images { v.core.destroy_image(image) }
+    for sampler in v.samplers { d.destroy(d.procs.destroy_sampler, sampler) }
+    for module in v.modules { d.destroy(d.procs.destroy_module, module.handle) }
+    for pipeline in v.pipelines { d.destroy(d.procs.destroy_pipeline, pipeline.handle) }
+    for read in v.reads { v.core.destroy_buffer(read.buffer) }
+    for known in v.layouts { known.layout.destroy(d) }
+    v.core.close()
+}
+
+priv fn Core.destroy_remains(mut c: Core, remains: Remains) needs { Vk } {
+    match remains {
+        .Image(image) => c.destroy_image(image)
+        .Sampler(sampler) => c.device.destroy(c.device.procs.destroy_sampler, sampler)
+        .Pipeline(pipeline) => c.device.destroy(c.device.procs.destroy_pipeline, pipeline)
+        .Buffer(buffer) => c.destroy_buffer(buffer)
+    }
+}
+
+/// Writes every shader module created from now on into `directory` (replay `--dump-spirv`).
+pub fn Vulkan.set_dump_directory(mut v: Vulkan, directory: str) { v.dump_spirv = .Some(directory.clone()) }
+
+/// Sets the size of the offscreen surface texture (`acquire_surface`).
+pub fn Vulkan.configure_surface(mut v: Vulkan, width: u32, height: u32) {
+    if v.surface.width == width && v.surface.height == height { return }
+    v.surface = Extent2D { width, height }
+    v.graveyard.append_move(std.mem.take(mut v.spare_surfaces))
+}
+
+pub fn Vulkan.memory_usage(v: Vulkan) -> MemoryUsage { v.core.memory.usage() }
+
+/// Ends the program after `error`: without memory or a device with one message, else as a failed
+/// check, because lists are trusted.
+fn stop(device: Device, error: Error) needs { Vk, std.Unsafe } {
+    end_run(device, error)
+    let text = error.text()
+    report_line("Vulkan gfx: $text")
+    assert false
+}
+
+/// Running out of memory or losing the device ends the run with one message rather than a trap on
+/// this thread and errors on the others.
+priv fn end_run(device: Device, error: Error) needs { Vk, std.Unsafe } {
+    if error.kind == .OutOfMemory || error.kind == .DeviceLost {
+        let is_full = error.kind == .OutOfMemory
+        let text = if is_full { NO_MEMORY.clone() } else { error.text() }
+        report_line(if is_full { "alchemii: $text" } else { "Vulkan: $text; the run cannot continue" })
+        let tell = device.listeners().fatal
+        if tell != 0 { Vk.tell_text(tell, std.bytes.of_str(text), text.len()) }
+        Vk.exit(1)
+    }
+}
+
+// Tables. Each lookup traps on an id that names nothing.
+
+/// Puts `item` at `at`, after unused places when the table is shorter.
+priv fn put<T: std.Default>(mut table: Vec<T>, at: u64, move item: T) {
+    while table.len() <= at { table.push(T.default()) }
+    table[at] = move item
+}
+
+@inline
+fn Vulkan.image(v: Vulkan, id: gfx.Texture) -> u64 {
+    let at = id.slot()
+    assert v.texture_ids.valid(id) && at < v.images.len() && v.images[at].handle != 0
+    at
+}
+
+@inline
+fn Vulkan.sampler(v: Vulkan, id: gfx.Sampler) -> u64 {
+    assert v.sampler_ids.valid(id)
+    v.samplers[id.slot()]
+}
+
+@inline
+fn Vulkan.pipeline(v: Vulkan, id: gfx.Pipeline) -> Pipeline {
+    assert v.pipeline_ids.valid(id)
+    v.pipelines[id.slot()]
+}
+
+@inline
+fn Vulkan.read_slot(v: Vulkan, id: gfx.ReadSlot) -> u64 {
+    assert v.read_ids.valid(id)
+    id.slot()
+}
+
+/// Takes the image out of the table and lets go of its id.
+fn Vulkan.take_texture(mut v: Vulkan, id: gfx.Texture) -> Image {
+    let image = std.mem.replace(mut v.images[v.image(id)], Image {})
+    v.texture_ids.release(id)
+    image
+}
+
+/// Whether a scope of `thread` takes the error. Each keeps its first.
+priv fn catch_in(mut scopes: Vec<Scope>, thread: u64, filter: gfx.ErrorFilter, status: gfx.Status, message: str) -> bool {
+    for back in 0..scopes.len() {
+        let at = scopes.len() - 1 - back
+        if scopes[at].thread != thread || scopes[at].filter != filter { continue }
+        if scopes[at].status is .Ok {
+            scopes[at].status = status
+            scopes[at].message = message.clone()
+        }
+        return true
+    }
+    false
+}
+
+/// Takes out the innermost scope of `thread`.
+priv fn pop_scope(mut scopes: Vec<Scope>, thread: u64) -> Option<Scope> {
+    for back in 0..scopes.len() {
+        let at = scopes.len() - 1 - back
+        if scopes[at].thread == thread { return try { .Some(scopes.remove(at)?) } catch { std.NotFound => .None } }
+    }
+    .None
+}
+
+/// Gives `error` to the innermost scope of this thread that catches it, else ends the run.
+priv fn Vulkan.report(mut v: Vulkan, error: Error) needs { Vk, std.Unsafe } {
+    let (filter, status): (gfx.ErrorFilter, gfx.Status) = match error.kind {
+        .OutOfMemory => (.OutOfMemory, .OutOfMemory)
+        .Invalid | .Unsupported => (.Validation, .Validation)
+        _ => (.Internal, .Internal)
+    }
+    let message = error.text()
+    if catch_in(mut v.scopes, std.perf.thread_id(), filter, status, message) { return }
+    end_run(v.core.device, error)
+    report_line("Vulkan gfx: $message")
+}
+
+/// Destroys the graveyard's objects whose last use completed by `done`. Runs on every submission
+/// as well as on polls, so a run that never polls (a window showing fields with no guest reads)
+/// still frees each field's surface texture.
+fn Vulkan.bury(mut v: Vulkan, done: u64) needs { Vk } {
+    let kept: u64 = 0
+    for i in 0..v.graveyard.len() {
+        if v.graveyard[i].serial <= done {
+            v.core.destroy_remains(v.graveyard[i].remains)
+        } else {
+            if kept != i { v.graveyard.swap(kept, i) }
+            kept += 1
+        }
+    }
+    v.graveyard.truncate(kept)
+}
+
+/// Settles the reads and notices whose serials completed by `done`.
+priv fn Vulkan.deliver(mut v: Vulkan, done: u64) needs { Vk, std.Unsafe } {
+    for at in 0..v.reads.len() {
+        if !(v.reads[at].state is .Pending) || v.reads[at].serial > done { continue }
+        v.reads[at].state = v.finish_read(at)
+        if std.mem.take(mut v.reads[at].waiter) is .Some(ticket) { v.ready.push(gfx.Settlement { ticket }) }
+    }
+    while v.notices.get(0) is .Some(first) {
+        let notice = first.to_owned()
+        if notice.serial > done { break }
+        v.ready.push(gfx.Settlement { ticket: notice.ticket })
+        let _ = v.notices.pop_front()
+    }
+    v.bury(done)
+}
+
+priv fn Vulkan.finish_read(mut v: Vulkan, at: u64) -> gfx.ReadState needs { Vk, std.Unsafe } {
+    let (buffer, size) = (v.reads[at].buffer, v.reads[at].size.to_u64())
+    try {
+        buffer.allocation.invalidate(v.core.device, 0, size)?
+        if !buffer.allocation.cached { v.reads[at].copy = buffer.read_bytes(size) }
+        .Ready
+    } catch {
+        Error { kind, what, code } => {
+            let text = Error { kind, what, code }.text()
+            report_line("Vulkan gfx: $text")
+            .Failed
+        }
+    }
+}
+
+// The calls of `gfx.Gpu`, on the state.
+
+pub fn about() -> gfx.Kind {
+    gfx.Kind { language: .Spirv, blocking_wait: true, mapped_rings: false, background_compile: false, presenter_thread: false }
+}
+
+pub fn Vulkan.caps(v: Vulkan) -> gfx.Caps {
+    let limits = v.core.device.limits
+    let features = v.core.device.features
+    gfx.Caps {
+        sample_counts: if features.sample_rate_shading { limits.sample_counts & 15 } else { 1 }
+        logic_op: features.logic_op
+        dual_source_blend: features.dual_source_blend
+        early_fragment_tests: true
+        // Pipelines carry their depth state: a pipeline description has no dynamic-depth switch yet.
+        separate_depth_state: false
+        depthless_passes: false
+        frames_in_flight: FLIGHT.to_u32()
+        uniform_alignment: v.limit(.UniformAlignment)
+        max_texture_size: limits.max_texture_size
+        sample_rate_shading: features.sample_rate_shading
+        slow_general_draws: !v.core.device.is_discrete
+    }
+}
+
+pub fn Vulkan.limit(v: Vulkan, which: gfx.Limit) -> u32 {
+    match which {
+        .MaxTextureSize => v.core.device.limits.max_texture_size
+        .UniformAlignment => v.core.device.limits.uniform_alignment.to_u32()
+    }
+}
+
+pub fn Vulkan.create_texture(mut v: Vulkan, desc: gfx.TextureDesc) -> gfx.Texture needs { Vk, std.Unsafe } {
+    try {
+        let image = v.core.create_image(desc)?
+        let id = v.texture_ids.alloc()
+        put(mut v.images, id.slot(), move image)
+        id
+    } catch {
+        Error { kind, what, code } => {
+            v.report(Error { kind, what, code })
+            gfx.Texture {}
+        }
+    }
+}
+
+pub fn Vulkan.release_texture(mut v: Vulkan, id: gfx.Texture) { if !id.is_none() { v.releases.push(.Texture(id)) } }
+
+pub fn Vulkan.surface_format(v: Vulkan) -> Option<gfx.Format> {
+    if v.surface.width != 0 && v.surface.height != 0 { .Some(.Bgra8) } else { .None }
+}
+
+pub fn Vulkan.acquire_surface(mut v: Vulkan) -> gfx.Texture needs { Vk, std.Unsafe } {
+    assert v.surface_format() is .Some(_)
+    let done = v.finished()
+    for at in 0..v.spare_surfaces.len() {
+        if v.spare_surfaces[at].serial > done { continue }
+        let spare = v.spare_surfaces.swap_remove(at) ?? Grave { serial: 0, remains: .Sampler(0) }
+        if move spare.remains is .Image(image) {
+            let id = v.texture_ids.alloc()
+            put(mut v.images, id.slot(), move image)
+            return id
+        }
+        break
+    }
+    let id = v.create_texture(gfx.TextureDesc {
+        width: v.surface.width, height: v.surface.height, format: .Bgra8, roles: gfx.TARGET | gfx.COPY_SOURCE
+    })
+    assert !id.is_none()
+    id
+}
+
+pub fn Vulkan.release_surface(mut v: Vulkan, id: gfx.Texture) {
+    let image = v.take_texture(id)
+    let fits = image.width == v.surface.width && image.height == v.surface.height
+    let grave = Grave { serial: v.last_serial, remains: .Image(move image) }
+    if fits && v.spare_surfaces.len() < SPARE_SURFACES { v.spare_surfaces.push(move grave) } else { v.graveyard.push(move grave) }
+}
+
+pub fn Vulkan.create_sampler(mut v: Vulkan, desc: gfx.SamplerDesc) -> gfx.Sampler needs { Vk, std.Unsafe } {
+    try {
+        let sampler = v.core.create_sampler(desc)?
+        let id = v.sampler_ids.alloc()
+        put(mut v.samplers, id.slot(), sampler)
+        id
+    } catch {
+        Error { kind, what, code } => {
+            v.report(Error { kind, what, code })
+            gfx.Sampler {}
+        }
+    }
+}
+
+pub fn Vulkan.release_sampler(mut v: Vulkan, id: gfx.Sampler) { if !id.is_none() { v.releases.push(.Sampler(id)) } }
+
+pub fn Vulkan.create_shader(mut v: Vulkan, code: gfx.ShaderCode) -> gfx.Shader needs { Vk, std.Unsafe } {
+    try {
+        let module = match code {
+            .SpirV { words } => {
+                if v.dump_spirv is .Some(directory) { dump(directory, words) }
+                v.core.create_module(words)?
+            }
+            .Text { .. } => fail invalid("the Vulkan back end takes SPIR-V")
+        }
+        let id = v.shader_ids.alloc()
+        put(mut v.modules, id.slot(), move module)
+        id
+    } catch {
+        Error { kind, what, code: result } => {
+            v.report(Error { kind, what, code: result })
+            gfx.Shader {}
+        }
+    }
+}
+
+pub fn Vulkan.destroy_shader(mut v: Vulkan, id: gfx.Shader) needs { Vk } {
+    if id.is_none() { return }
+    assert v.shader_ids.valid(id)
+    v.core.device.destroy(v.core.device.procs.destroy_module, v.modules[id.slot()].handle)
+    v.modules[id.slot()] = ShaderModule {}
+    v.shader_ids.release(id)
+}
+
+priv fn Vulkan.layout(mut v: Vulkan, bindings: [gfx.Binding]) -> Layout needs { Vk, std.Unsafe } fails { Error } {
+    for known in v.layouts { if known.bindings == bindings { return known.layout } }
+    let layout = v.core.create_layout(bindings)?
+    v.layouts.push(KnownLayout { bindings: bindings.to_vec(), layout })
+    layout
+}
+
+/// What a pipeline is made of besides its description, so that it compiles without the lock.
+pub struct Parts { device: Device, module: ShaderModule, layout: Layout }
+
+fn Vulkan.parts(mut v: Vulkan, desc: gfx.PipelineDesc) -> Result<Parts, Error> needs { Vk, std.Unsafe } {
+    assert v.shader_ids.valid(desc.shader)
+    try {
+        let layout = v.layout(desc.bindings)?
+        let module = v.modules[desc.shader.slot()]
+        .Ok(Parts { device: v.core.device, module: ShaderModule { handle: module.handle, words: module.words.clone() }, layout })
+    } catch {
+        Error { kind, what, code } => .Err(Error { kind, what, code })
+    }
+}
+
+fn compile_parts(parts: Result<Parts, Error>, desc: gfx.PipelineDesc) -> Result<Pipeline, Error> needs { Vk, std.Unsafe } {
+    match parts {
+        .Ok(p) => {
+            try { .Ok(compile(p.device, p.module, p.layout, desc)?) } catch { Error { kind, what, code } => .Err(Error { kind, what, code }) }
+        }
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+fn Vulkan.finish_pipeline(mut v: Vulkan, compiled: Result<Pipeline, Error>) -> gfx.Pipeline needs { Vk, std.Unsafe } {
+    match compiled {
+        .Ok(pipeline) => {
+            let id = v.pipeline_ids.alloc()
+            put(mut v.pipelines, id.slot(), pipeline)
+            id
+        }
+        .Err(error) => {
+            v.report(error)
+            gfx.Pipeline {}
+        }
+    }
+}
+
+pub fn Vulkan.create_pipeline_async(mut v: Vulkan, desc: gfx.PipelineDesc, ticket: u64) needs { Vk, std.Unsafe } {
+    let id = v.finish_pipeline(compile_parts(v.parts(desc), desc))
+    v.ready.push(gfx.Settlement { ticket, status: if id.is_none() { .Failed } else { .Ok }, value: id.bits })
+}
+
+pub fn Vulkan.release_pipeline(mut v: Vulkan, id: gfx.Pipeline) { if !id.is_none() { v.releases.push(.Pipeline(id)) } }
+
+pub fn Vulkan.push_error_scope(mut v: Vulkan, filter: gfx.ErrorFilter) { v.scopes.push(Scope { thread: std.perf.thread_id(), filter }) }
+
+pub fn Vulkan.pop_error_scope(mut v: Vulkan, ticket: u64) {
+    let .Some(scope) = pop_scope(mut v.scopes, std.perf.thread_id()) else {
+        v.ready.push(gfx.Settlement { ticket, status: .Failed })
+        return
+    }
+    v.ready.push(gfx.Settlement { ticket, status: scope.status, value: scope.message.len().to_u32(), message: scope.message })
+}
+
+pub fn Vulkan.on_submitted_work_done(mut v: Vulkan, ticket: u64) { v.notices.push_back(Notice { serial: v.last_serial, ticket }) }
+
+pub fn Vulkan.next_settlement(mut v: Vulkan) -> Option<gfx.Settlement> { v.settled.pop_front() }
+
+pub fn Vulkan.release_deferred(mut v: Vulkan) {
+    let releases = std.mem.take(mut v.releases)
+    for release in releases {
+        let remains: Remains = match release {
+            .Texture(id) => .Image(v.take_texture(id))
+            .Sampler(id) => {
+                let sampler = v.sampler(id)
+                v.samplers[id.slot()] = 0
+                v.sampler_ids.release(id)
+                .Sampler(sampler)
+            }
+            .Pipeline(id) => {
+                let pipeline = v.pipeline(id)
+                v.pipelines[id.slot()] = Pipeline {}
+                v.pipeline_ids.release(id)
+                .Pipeline(pipeline.handle)
+            }
+        }
+        // Every list that may name the object has been submitted.
+        v.graveyard.push(Grave { serial: v.last_serial, remains })
+    }
+}
+
+pub fn Vulkan.create_read_slot(mut v: Vulkan, size: u32) -> gfx.ReadSlot needs { Vk, std.Unsafe } {
+    let slot = ReadSlot { size }
+    try { slot.buffer = v.core.create_buffer(size.to_u64(), BUFFER_COPY_DEST, .Read)? } catch {
+        Error { kind, what, code } => {
+            v.report(Error { kind, what, code })
+            slot.state = .Failed
+        }
+    }
+    let id = v.read_ids.alloc()
+    put(mut v.reads, id.slot(), move slot)
+    id
+}
+
+pub fn Vulkan.destroy_read_slot(mut v: Vulkan, id: gfx.ReadSlot) {
+    let at = v.read_slot(id)
+    let buffer = v.reads[at].buffer
+    v.reads[at] = ReadSlot {}
+    if buffer.handle != 0 { v.graveyard.push(Grave { serial: v.last_serial, remains: .Buffer(buffer) }) }
+    v.read_ids.release(id)
+}
+
+pub fn Vulkan.read_size(v: Vulkan, id: gfx.ReadSlot) -> u32 { v.reads[v.read_slot(id)].size }
+
+pub fn Vulkan.read_state(v: Vulkan, id: gfx.ReadSlot) -> gfx.ReadState { v.reads[v.read_slot(id)].state }
+
+pub fn Vulkan.take_read(mut v: Vulkan, id: gfx.ReadSlot) -> Vec<u8> needs { Vk } {
+    let at = v.read_slot(id)
+    let had = v.reads[at].taken
+    v.reads[at].taken = true
+    if had || !(v.reads[at].state is .Ready) { return Vec.new() }
+    let buffer = v.reads[at].buffer
+    if buffer.allocation.cached { buffer.read_bytes(v.reads[at].size.to_u64()) } else { std.mem.take(mut v.reads[at].copy) }
+}
+
+pub fn Vulkan.on_read(mut v: Vulkan, id: gfx.ReadSlot, ticket: u64) {
+    let at = v.read_slot(id)
+    if v.reads[at].state is .Pending { v.reads[at].waiter = .Some(ticket) } else { v.settled.push_back(gfx.Settlement { ticket }) }
+}
+
+pub fn Vulkan.completed(v: Vulkan) -> u64 needs { Vk, std.Unsafe } fails { Error } { v.core.device.completed()? }
+
+/// `Vulkan.completed` where a lost device ends the run.
+priv fn Vulkan.finished(v: Vulkan) -> u64 needs { Vk, std.Unsafe } {
+    try { v.completed()? } catch {
+        Error { kind, what, code } => {
+            stop(v.core.device, Error { kind, what, code })
+            0
+        }
+    }
+}
+
+/// Hands out finished work.
+fn Vulkan.drain(mut v: Vulkan) needs { Vk, std.Unsafe } fails { Error } {
+    v.deliver(v.completed()?)
+    let ready = std.mem.take(mut v.ready)
+    for settlement in ready { v.settled.push_back(settlement.clone()) }
+}
+
+/// Runs the presenter's copy of the surface texture `id`, drawn by a list already submitted.
+fn Vulkan.copy_to_window(mut v: Vulkan, mut presenter: Presenter, id: gfx.Texture) needs { Vk, std.Unsafe } fails { Error } {
+    let at = v.image(id)
+    // The copy reads the surface until its serial: a release after this waits for it. It may have
+    // been submitted even when that failed.
+    let failed: Option<Error> = .None
+    try { let _ = presenter.fill(mut v.images[at])? } catch { Error { kind, what, code } => { failed = .Some(Error { kind, what, code }) } }
+    v.last_serial = v.core.device.submitted()
+    if failed is .Some(error) { fail error.clone() }
+}
+
+/// Shows the surface texture `id` in `presenter`'s window: acquires a swapchain image, copies the
+/// picture in and presents. Runs on the presenting thread. False means the window has no image now
+/// (minimised, resizing, or both slots still busy): skip the field.
+pub fn present_surface(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>, mut presenter: Presenter, id: gfx.Texture) -> bool
+    needs { Vk, std.Unsafe } fails { Error } {
+    let (width, height) = vulkan.with_mutex { mut v => (v[0].images[v[0].image(id)].width, v[0].images[v[0].image(id)].height) }
+    // A waiting presenter blocks here and in `Presenter.show`: not under the lock, so recording goes on.
+    if !presenter.acquire(width, height)? { return false }
+    vulkan.with_mutex { mut v => v[0].copy_to_window(mut presenter, id)? }
+    presenter.show()?
+    true
+}
+
+/// The Vulkan back end over a `Vulkan` the caller keeps and closes. Threads share it: pipelines
+/// compile and waits block without holding its lock.
+pub layer VulkanGpu(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>): gfx.Gpu needs { Vk, std.Unsafe } {
+    fn about() -> gfx.Kind { about() }
+    fn caps() -> gfx.Caps { vulkan.with_mutex { mut v => v[0].caps() } }
+    fn limit(which: gfx.Limit) -> u32 { vulkan.with_mutex { mut v => v[0].limit(which) } }
+    fn create_texture(desc: gfx.TextureDesc) -> gfx.Texture { vulkan.with_mutex { mut v => v[0].create_texture(desc) } }
+    fn release_texture(id: gfx.Texture, _destroy: bool) { vulkan.with_mutex { mut v => v[0].release_texture(id) } }
+    fn surface_format() -> Option<gfx.Format> { vulkan.with_mutex { mut v => v[0].surface_format() } }
+    fn acquire_surface() -> gfx.Texture { vulkan.with_mutex { mut v => v[0].acquire_surface() } }
+    fn release_surface(id: gfx.Texture) { vulkan.with_mutex { mut v => v[0].release_surface(id) } }
+    fn create_sampler(desc: gfx.SamplerDesc) -> gfx.Sampler { vulkan.with_mutex { mut v => v[0].create_sampler(desc) } }
+    fn release_sampler(id: gfx.Sampler) { vulkan.with_mutex { mut v => v[0].release_sampler(id) } }
+    fn create_shader(code: gfx.ShaderCode) -> gfx.Shader { vulkan.with_mutex { mut v => v[0].create_shader(code) } }
+    fn destroy_shader(id: gfx.Shader) { vulkan.with_mutex { mut v => v[0].destroy_shader(id) } }
+    fn create_pipeline(desc: gfx.PipelineDesc) -> gfx.Pipeline {
+        let parts = vulkan.with_mutex { mut v => v[0].parts(desc) }
+        let compiled = compile_parts(parts, desc)
+        vulkan.with_mutex { mut v => v[0].finish_pipeline(compiled) }
+    }
+    fn create_pipeline_async(desc: gfx.PipelineDesc, ticket: u64) { vulkan.with_mutex { mut v => v[0].create_pipeline_async(desc, ticket) } }
+    fn release_pipeline(id: gfx.Pipeline) { vulkan.with_mutex { mut v => v[0].release_pipeline(id) } }
+    fn push_error_scope(filter: gfx.ErrorFilter) { vulkan.with_mutex { mut v => v[0].push_error_scope(filter) } }
+    fn pop_error_scope(ticket: u64) { vulkan.with_mutex { mut v => v[0].pop_error_scope(ticket) } }
+    fn on_submitted_work_done(ticket: u64) { vulkan.with_mutex { mut v => v[0].on_submitted_work_done(ticket) } }
+    fn next_settlement() -> Option<gfx.Settlement> { vulkan.with_mutex { mut v => v[0].next_settlement() } }
+    fn release_deferred() { vulkan.with_mutex { mut v => v[0].release_deferred() } }
+    fn create_read_slot(size: u32) -> gfx.ReadSlot { vulkan.with_mutex { mut v => v[0].create_read_slot(size) } }
+    fn destroy_read_slot(id: gfx.ReadSlot) { vulkan.with_mutex { mut v => v[0].destroy_read_slot(id) } }
+    fn read_size(id: gfx.ReadSlot) -> u32 { vulkan.with_mutex { mut v => v[0].read_size(id) } }
+    fn read_state(id: gfx.ReadSlot) -> gfx.ReadState { vulkan.with_mutex { mut v => v[0].read_state(id) } }
+    fn take_read(id: gfx.ReadSlot) -> Vec<u8> { vulkan.with_mutex { mut v => v[0].take_read(id) } }
+    fn on_read(id: gfx.ReadSlot, ticket: u64) { vulkan.with_mutex { mut v => v[0].on_read(id, ticket) } }
+    fn submit(list: gfx.List) -> u64 {
+        try { vulkan.with_mutex { mut v => v[0].submit(list)? } } catch {
+            Error { kind, what, code } => {
+                stop(vulkan.with_mutex { mut v => v[0].core.device }, Error { kind, what, code })
+                0
+            }
+        }
+    }
+    fn give_way() { let _ = Vk.sched_yield() }
+    fn rest() { let _ = Vk.pause(20) }
+    fn completed() -> u64 {
+        try { vulkan.with_mutex { mut v => v[0].completed()? } } catch {
+            Error { kind, what, code } => {
+                stop(vulkan.with_mutex { mut v => v[0].core.device }, Error { kind, what, code })
+                0
+            }
+        }
+    }
+    fn poll(block: bool) {
+        let (device, serial) = vulkan.with_mutex { mut v => (v[0].core.device, v[0].last_serial) }
+        finish(vulkan, device, if block { serial } else { 0 })
+    }
+    fn wait(serial: u64) { finish(vulkan, vulkan.with_mutex { mut v => v[0].core.device }, serial) }
+}
+
+/// Waits for `serial` outside the lock, so other threads go on recording and presenting, then
+/// hands out finished work.
+priv fn finish(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>, device: Device, serial: u64) needs { Vk, std.Unsafe } {
+    try {
+        device.wait(serial)?
+        vulkan.with_mutex { mut v => v[0].drain()? }
+    } catch {
+        Error { kind, what, code } => stop(device, Error { kind, what, code })
+    }
+}
+
+/// Writes a module into `directory`, named by its hash.
+priv fn dump(directory: str, words: [u32]) needs { Vk } {
+    let name = std.text.from_utf8_lossy(hex16(module_hash(words)))
+    let path: str = "$directory/$name.spv"
+    let bytes = Vec.new<u8>()
+    let characters: [u8] = path
+    for byte in characters { bytes.push_byte(byte) }
+    bytes.push_byte(0)
+    let file = Vk.fopen(bytes, c"wb")
+    let whole = file != 0 && Vk.fwrite(words, 4, words.len(), file) == words.len()
+    let closed = file != 0 && Vk.fclose(file) == 0
+    if !whole || !closed { report_line("Vulkan gfx: cannot write $path") }
+}
+
+priv fn hex16(value: u64) -> Vec<u8> {
+    let digits = Vec.new<u8>()
+    digits.push_hex(value, 16, .Lower)
+    digits
+}
+
+/// Rust's default hash of a `[u32]`, which names the dumped files the same: SipHash-1-3 with a zero
+/// key over the length (eight bytes) and the words.
+priv fn module_hash(words: [u32]) -> u64 {
+    let state: [u64; 4] = [0x736f6d6570736575, 0x646f72616e646f6d, 0x6c7967656e657261, 0x7465646279746573]
+    sip_word(mut state, words.len())
+    let pairs = words.len() / 2
+    for i in 0..pairs { sip_word(mut state, words[i * 2].to_u64() | words[i * 2 + 1].to_u64() << 32) }
+    let last: u64 = if words.len() % 2 != 0 { words[words.len() - 1].to_u64() } else { 0 }
+    sip_word(mut state, last | ((words.len() * 4 + 8) & 0xff) << 56)
+    state[2] ^= 0xff
+    for _ in 0..3 { sip_round(mut state) }
+    state[0] ^ state[1] ^ state[2] ^ state[3]
+}
+
+priv fn sip_word(mut s: [u64; 4], word: u64) {
+    s[3] ^= word
+    sip_round(mut s)
+    s[0] ^= word
+}
+
+priv fn sip_round(mut s: [u64; 4]) {
+    s[0] = s[0].wrapping_add(s[1])
+    s[2] = s[2].wrapping_add(s[3])
+    s[1] = s[1].rotate_left(13) ^ s[0]
+    s[3] = s[3].rotate_left(16) ^ s[2]
+    s[0] = s[0].rotate_left(32)
+    s[2] = s[2].wrapping_add(s[1])
+    s[0] = s[0].wrapping_add(s[3])
+    s[1] = s[1].rotate_left(17) ^ s[2]
+    s[3] = s[3].rotate_left(21) ^ s[0]
+    s[2] = s[2].rotate_left(32)
+}
+
+test "an error scope catches the errors of its own thread" {
+    let scopes: Vec<Scope> = [Scope { thread: 1, filter: .OutOfMemory }]
+    // The other thread's failure stays uncaught, which ends the run.
+    assert !catch_in(mut scopes, 2, .OutOfMemory, .OutOfMemory, "theirs")
+    assert !catch_in(mut scopes, 1, .Validation, .Validation, "another kind")
+    scopes.push(Scope { thread: 2, filter: .OutOfMemory })
+    assert catch_in(mut scopes, 1, .OutOfMemory, .OutOfMemory, "first")
+    assert catch_in(mut scopes, 1, .OutOfMemory, .OutOfMemory, "second")
+    let .Some(own) = pop_scope(mut scopes, 1) else { assert false }
+    assert own.status is .OutOfMemory && own.message == "first"
+    assert pop_scope(mut scopes, 1).is_none()
+    let .Some(other) = pop_scope(mut scopes, 2) else { assert false }
+    assert other.status is .Ok
+}

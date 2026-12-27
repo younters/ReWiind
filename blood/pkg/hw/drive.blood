@@ -1,0 +1,317 @@
+/// The GameCube's disc interface (spec 02a section 11.4).
+namespace hw
+
+priv const DRIVE_ADDRESS: u32 = 0x03ff_ffe0
+priv const DRIVE_CAUSES: u32 = 0x54
+priv const DRIVE_MASKS: u32 = 0x2a
+priv const COVER_OPEN_ERROR: u32 = 0x0102_3a00
+priv const NO_DISC: u32 = 0x0302_3a00
+priv const OUT_OF_RANGE: u32 = 0x0005_2100
+priv const PROTOCOL: u32 = 0x0004_0800
+priv const UNKNOWN_COMMAND: u32 = 0x0005_2000
+
+@derive(Copy)
+priv enum DriveCommand {
+    Read(ReadRequest)
+    Inquiry { address: u32 }
+    Seek(u64)
+    RequestError
+    AudioStatus
+    NoData
+    Break
+    Error(u32)
+}
+
+@derive(Copy)
+priv struct DuePending { time: u64, command: DriveCommand }
+
+pub struct Drive {
+    priv regs: [u32; 9] = [0; 9]
+    priv disc_size: Option<u64> = .None
+    /// Where the last read, or seek, left the head.
+    priv last_read_end: Option<u64> = .None
+    priv error: u32 = 0
+    priv pending: Option<DuePending> = .None
+    /// The read that the host does.
+    priv waiting: Option<ReadRequest> = .None
+}
+
+pub fn Drive.new(disc_size: Option<u64>) -> Drive { Drive { disc_size } }
+
+fn Drive.set_cover(mut d: Drive, open: bool) {
+    if open == (d.regs[1] & 1 != 0) { return }
+    d.regs[1] = d.regs[1] & ~1 | number(open) | 4
+    d.last_read_end = .None
+}
+
+fn Drive.deadline(d: Drive) -> u64 { if d.pending is .Some(p) { p.time } else { u64.MAX } }
+
+fn Drive.interrupt(d: Drive) -> bool { d.regs[0] & (d.regs[0] << 1) & DRIVE_CAUSES != 0 || d.regs[1] & 6 == 6 }
+
+fn Drive.read(d: Drive, offset: u32, width: u8) -> Option<u32> {
+    read_word(offset, width) { index => if index < 9 { .Some(d.regs[index]) } else if index == 9 { .Some(0) } else { .None } }
+}
+
+/// Returns false when no register is there.
+fn Drive.write<M: hw_dsp.Machine>(mut d: Drive, offset: u32, width: u8, value: u32, cx: hw_dsp.Context<M>, config: Config) -> bool {
+    let (start, end) = (offset, offset + width.to_u32())
+    let found = false
+    while start != end {
+        let (store, next) = store_at(start, end, value)
+        start = next
+        if store.index <= 9 {
+            found = true
+            d.store_register(store, cx, config)
+        }
+    }
+    found
+}
+
+priv fn Drive.store_register<M: hw_dsp.Machine>(mut d: Drive, store: Store, cx: hw_dsp.Context<M>, config: Config) {
+    let (index, mask, bits) = (store.index, store.mask, store.bits)
+    match index {
+        0 => {
+            d.regs[0] &= ~(bits & DRIVE_CAUSES)
+            merge(mut d.regs[0], mask & DRIVE_MASKS, bits)
+            if bits & 1 != 0 {
+                d.regs[0] |= 1
+                d.pending = .Some(DuePending { time: cx.time.saturating_add(micros(cx.hz, 1_000)), command: .Break })
+            }
+        }
+        1 => {
+            d.regs[1] &= ~(bits & 4)
+            merge(mut d.regs[1], mask & 2, bits)
+        }
+        2 | 3 | 4 | 8 => merge(mut d.regs[index], mask, bits)
+        5 => merge(mut d.regs[5], mask & cx.address_mask() & ~31, bits)
+        6 => merge(mut d.regs[6], mask & DRIVE_ADDRESS, bits)
+        7 => {
+            // A command that runs keeps the register.
+            if d.regs[7] & 1 != 0 || d.regs[0] & 1 != 0 { return }
+            merge(mut d.regs[7], mask & 7, bits)
+            if bits & 1 != 0 { d.start(cx, config) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Drive.positioning(d: Drive, offset: u64, hz: u32, config: Config) -> u64 {
+    micros(hz, wii.disc_timing.positioning_us(d.last_read_end, offset, config.disc_seek_us, config.disc_bytes_per_second))
+}
+
+/// Whether the registers ask for a DMA of `size` bytes to main memory.
+priv fn Drive.has_dma<M: hw_dsp.Machine>(d: Drive, size: u32, cx: hw_dsp.Context<M>) -> bool {
+    d.regs[7] & 6 == 2 && d.regs[6] == size && cx.memory.read(d.regs[5], size.to_u64()).is_some()
+}
+
+priv fn Drive.start<M: hw_dsp.Machine>(mut d: Drive, cx: hw_dsp.Context<M>, config: Config) {
+    let (word, address) = (d.regs[2], d.regs[5])
+    let offset = d.regs[3].to_u64() * 4
+    let delay = micros(cx.hz, 1_000)
+    let command: DriveCommand = match word >> 24 {
+        0x12 => if d.has_dma(32, cx) { .Inquiry { address } } else { .Error(PROTOCOL) }
+        0xa8 => {
+            let size = d.regs[4]
+            // The disc's identifier.
+            if word & 0xff == 0x40 {
+                offset = 0
+                size = 32
+            }
+            let rate = std.num.max(config.disc_bytes_per_second, 1).to_u64()
+            delay = ceil_div(size.to_u64() * cx.hz.to_u64(), rate).saturating_add(d.positioning(offset, cx.hz, config))
+            if d.has_dma(size, cx) { .Read(ReadRequest { offset, address, size }) } else { .Error(PROTOCOL) }
+        }
+        0xab => {
+            delay = d.positioning(offset, cx.hz, config)
+            .Seek(offset)
+        }
+        0xe0 => .RequestError
+        0xe2 => .AudioStatus
+        0xe1 | 0xe3 | 0xe4 => .NoData
+        _ => .Error(UNKNOWN_COMMAND)
+    }
+    d.pending = .Some(DuePending { time: cx.time.saturating_add(delay), command })
+}
+
+/// Does the command that is due. Returns the read that the host must do.
+fn Drive.service<M: hw_dsp.Machine>(mut d: Drive, mut cx: hw_dsp.Context<M>, disc_present: bool) -> Option<ReadRequest> {
+    let .Some(due) = d.pending else { return .None }
+    if due.time > cx.time { return .None }
+    d.pending = .None
+    let size = d.disc_size ?? 0
+    let fault: Option<u32> = if d.regs[1] & 1 != 0 { .Some(COVER_OPEN_ERROR) } else if !disc_present || d.disc_size.is_none() { .Some(NO_DISC) } else { .None }
+    match due.command {
+        .Read(request) => {
+            if fault is .Some(error) { d.refuse(error) } else if request.offset + request.size.to_u64() > size { d.refuse(OUT_OF_RANGE) } else {
+                d.waiting = .Some(request)
+                return .Some(request)
+            }
+        }
+        .Inquiry { address } => {
+            let data: [u8; 32] = [0; 32]
+            std.bytes.store_u32_be_slice(mut data, 4, 0x2002_0402)
+            if cx.write(address, data) { d.finish_transfer(address, 32, cx.address_mask()) } else { d.refuse(PROTOCOL) }
+        }
+        .Seek(offset) => {
+            if fault is .Some(error) { d.refuse(error) } else if offset >= size { d.refuse(OUT_OF_RANGE) } else {
+                d.last_read_end = .Some(offset)
+                d.finish()
+            }
+        }
+        .RequestError => {
+            d.regs[8] = d.error
+            d.error = 0
+            d.finish()
+        }
+        .AudioStatus => {
+            d.regs[8] = 0
+            d.finish()
+        }
+        .NoData => d.finish()
+        .Break => {
+            d.regs[0] = d.regs[0] & ~1 | 0x40
+            d.regs[7] &= ~1
+        }
+        .Error(error) => d.refuse(error)
+    }
+    .None
+}
+
+fn Drive.is_waiting(d: Drive) -> bool { d.waiting.is_some() }
+
+/// The host's read is done.
+fn Drive.complete_read(mut d: Drive, success: bool, address_mask: u32) {
+    let .Some(request) = d.waiting else { return }
+    d.waiting = .None
+    if !success { return d.refuse(OUT_OF_RANGE) }
+    d.last_read_end = .Some(request.offset + request.size.to_u64())
+    d.finish_transfer(request.address, request.size, address_mask)
+}
+
+priv fn Drive.finish_transfer(mut d: Drive, address: u32, size: u32, address_mask: u32) {
+    d.regs[5] = address.wrapping_add(size) & address_mask & ~31
+    d.regs[6] = 0
+    d.finish()
+}
+
+priv fn Drive.finish(mut d: Drive) {
+    d.regs[7] &= ~1
+    d.regs[0] |= 0x10
+}
+
+priv fn Drive.refuse(mut d: Drive, error: u32) {
+    d.error = error
+    d.regs[7] &= ~1
+    d.regs[0] |= 4
+}
+
+// Saved states.
+
+fn Drive.write_to(d: Drive, mut w: saved.Writer) {
+    w.open()
+    write_words(mut w, "regs", d.regs)
+    write_maybe(mut w, "disc_size", d.disc_size)
+    write_maybe(mut w, "last_read_end", d.last_read_end)
+    w.num_field("error", d.error.to_u64())
+    w.key("pending")
+    if d.pending is .Some(due) {
+        w.open_list()
+        w.num(due.time)
+        due.command.write_to(mut w)
+        w.close_list()
+    } else { w.null() }
+    w.key("waiting")
+    if d.waiting is .Some(request) {
+        w.open_list()
+        w.num(request.offset)
+        w.num(request.address.to_u64())
+        w.num(request.size.to_u64())
+        w.close_list()
+    } else { w.null() }
+    w.close()
+}
+
+priv fn DriveCommand.write_to(command: DriveCommand, mut w: saved.Writer) {
+    match command {
+        .RequestError => w.text("RequestError")
+        .AudioStatus => w.text("AudioStatus")
+        .NoData => w.text("NoData")
+        .Break => w.text("Break")
+        .Seek(offset) => {
+            w.open()
+            w.num_field("Seek", offset)
+            w.close()
+        }
+        .Error(error) => {
+            w.open()
+            w.num_field("Error", error.to_u64())
+            w.close()
+        }
+        .Inquiry { address } => {
+            w.open()
+            w.key("Inquiry")
+            w.open()
+            w.num_field("address", address.to_u64())
+            w.close()
+            w.close()
+        }
+        .Read(request) => {
+            w.open()
+            w.key("Read")
+            request.write_to(mut w)
+            w.close()
+        }
+    }
+}
+
+fn ReadRequest.write_to(request: ReadRequest, mut w: saved.Writer) {
+    w.open()
+    w.num_field("offset", request.offset)
+    w.num_field("address", request.address.to_u64())
+    w.num_field("size", request.size.to_u64())
+    w.close()
+}
+
+fn ReadRequest.read_from(n: std.json.DocNode) -> ReadRequest fails { saved.Bad } {
+    ReadRequest { offset: saved.num_field(n, "offset")?, address: saved.num32_field(n, "address")?, size: saved.num32_field(n, "size")? }
+}
+
+priv fn DriveCommand.read_from(n: std.json.DocNode) -> DriveCommand fails { saved.Bad } {
+    if n.as_str() is .Some(name) {
+        if name == "RequestError" { return .RequestError }
+        if name == "AudioStatus" { return .AudioStatus }
+        if name == "NoData" { return .NoData }
+        if name == "Break" { return .Break }
+        fail saved.Bad {}
+    }
+    let (name, x) = saved.variant(n)?
+    if name == "Seek" { return .Seek(saved.num(x)?) }
+    if name == "Error" { return .Error(saved.num32(x)?) }
+    if name == "Inquiry" { return .Inquiry { address: saved.num32_field(x, "address")? } }
+    if name == "Read" { return .Read(ReadRequest.read_from(x)?) }
+    fail saved.Bad {}
+}
+
+priv fn read_due(n: std.json.DocNode) -> DuePending fails { saved.Bad } {
+    DuePending { time: saved.num(item_of(n, 0, 2)?)?, command: DriveCommand.read_from(item_of(n, 1, 2)?)? }
+}
+
+priv fn read_waiting(n: std.json.DocNode) -> ReadRequest fails { saved.Bad } {
+    ReadRequest {
+        offset: saved.num(item_of(n, 0, 3)?)?
+        address: saved.num32(item_of(n, 1, 3)?)?
+        size: saved.num32(item_of(n, 2, 3)?)?
+    }
+}
+
+fn Drive.read_from(n: std.json.DocNode) -> Drive fails { saved.Bad } {
+    let d = Drive {
+        disc_size: saved.maybe_field(n, "disc_size") { v => saved.num(v)? }?
+        last_read_end: saved.maybe_field(n, "last_read_end") { v => saved.num(v)? }?
+        error: saved.num32_field(n, "error")?
+        pending: saved.maybe_field(n, "pending") { v => read_due(v)? }?
+        waiting: saved.maybe_field(n, "waiting") { v => read_waiting(v)? }?
+    }
+    saved.fill(saved.field(n, "regs")?, mut d.regs) { v => saved.num32(v)? }?
+    d
+}

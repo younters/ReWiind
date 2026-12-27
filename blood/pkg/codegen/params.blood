@@ -1,0 +1,272 @@
+/// Better types for block parameters, and stores to the machine that nothing reads.
+namespace codegen
+
+/// Carries a 64-bit block parameter as 32 bits where every reader truncates it.
+priv fn narrow_params(mut f: Func) -> bool {
+    let rpo = f.rpo()
+    // Read some other way.
+    let wide = Vec.filled(f.insts.len(), false)
+    for b in rpo {
+        for v in f.blocks[b.to_u64()].insts {
+            let i = f.at(v)
+            if !(i.op is .Trunc) || i.ty != .I32 { f.for_each_use(v, { a => mark_true(mut wide, a) }) }
+        }
+        f.for_each_term_use(b, { a => mark_true(mut wide, a) })
+    }
+    // The narrow parameter in place of each wide one.
+    let chosen = Vec.filled(f.insts.len(), NONE)
+    let picks: Vec<Vec<u64>> = Vec.from_fn(f.blocks.len(), { _ => [] })
+    let any = false
+    for n in 1..rpo.len() {
+        let b = rpo[n].to_u64()
+        for i in 0..f.blocks[b].params.len() {
+            let p = f.blocks[b].params[i]
+            if f.ty(p) != .I64 || wide[p.to_u64()] { continue }
+            let new = f.push(Inst.leaf(.Param, .I32, i.to_i64()))
+            f.blocks[b].params[i] = new
+            chosen[p.to_u64()] = new
+            picks[b].push(i)
+            any = true
+        }
+    }
+    if !any { return false }
+    for block in rpo {
+        let b = block.to_u64()
+        for v in f.blocks[b].insts {
+            let inst = f.at(v)
+            if !(inst.op is .Trunc) || inst.args[0].to_u64() >= chosen.len() { continue }
+            let new = chosen[inst.args[0].to_u64()]
+            if new != NONE { f.insts[v.to_u64()] = Inst.one(.Bitcast, .I32, new) }
+        }
+        for way in 0..f.blocks[b].edges.len() {
+            for i in picks[f.blocks[b].edges[way].to.to_u64()] {
+                let v = f.push(Inst.one(.Trunc, .I32, f.blocks[b].edges[way].args[i]))
+                f.blocks[b].insts.push(v)
+                f.blocks[b].edges[way].args[i] = v
+            }
+        }
+    }
+    true
+}
+
+priv fn mark_true(mut marks: Vec<bool>, v: u32) { marks[v.to_u64()] = true }
+
+/// The representative of `v`'s group.
+pub fn find_group(mut group: [u32], v: u32) -> u32 {
+    let at = v.to_u64()
+    while group[at].to_u64() != at {
+        group[at] = group[group[at].to_u64()]
+        at = group[at].to_u64()
+    }
+    at.to_u32()
+}
+
+/// How much each group of joined 64-bit parameters would gain as doubles, at its representative.
+priv fn double_scores(f: Func, rpo: [u32], is_param: [bool], mut group: [u32]) -> Vec<i32> {
+    let score = Vec.filled(f.insts.len(), 0i32)
+    for b in rpo {
+        let block: view Block = f.blocks[b.to_u64()]
+        for v in block.insts {
+            let i = f.at(v)
+            let n: i32 = match i.op {
+                .Bitcast if i.ty == .F64 => 1
+                .SetLane | .Splat | .Pack => 1
+                // Either side does.
+                .Store => 0
+                _ => -1
+            }
+            f.for_each_use(v, { a => if is_param[a.to_u64()] { add_score(mut score, a, n) } })
+        }
+        // Returned, or passed on.
+        if block.edges.is_empty() { f.for_each_term_use(b, { a => add_score(mut score, a, -1) }) }
+        for e in block.edges {
+            let params: view Vec<u32> = f.blocks[e.to.to_u64()].params
+            for n in 0..std.num.min(params.len(), e.args.len()) {
+                let (p, a) = (params[n], e.args[n])
+                if !is_param[p.to_u64()] { continue }
+                if is_param[a.to_u64()] {
+                    let (x, y) = (find_group(mut group, p), find_group(mut group, a))
+                    group[x.to_u64()] = y
+                    continue
+                }
+                let i = f.at(a)
+                add_score(mut score, p, match i.op {
+                    .Bitcast if f.ty(i.args[0]) == .F64 => 1
+                    .Lane => 1
+                    .Const | .Undef | .Load => 0
+                    _ => -1
+                })
+            }
+        }
+    }
+    for v in 0..is_param.len() {
+        let g = find_group(mut group, v.to_u32())
+        if is_param[v] && g.to_u64() != v {
+            add_score(mut score, g, score[v])
+            score[v] = 0
+        }
+    }
+    score
+}
+
+priv fn add_score(mut score: Vec<i32>, v: u32, n: i32) { score[v.to_u64()] += n }
+
+/// Carries 64-bit block parameters as doubles where that is what most of their readers and
+/// makers have.
+priv fn double_params(mut f: Func) -> bool {
+    let rpo = f.rpo()
+    let group = identity(f)
+    let is_param = Vec.filled(f.insts.len(), false)
+    for n in 1..rpo.len() {
+        for p in f.blocks[rpo[n].to_u64()].params { is_param[p.to_u64()] = f.ty(p) == .I64 }
+    }
+    let score = double_scores(f, rpo, is_param, mut group)
+    // The double in place of each changed parameter. Its other readers get its bits.
+    let doubles = Vec.filled(f.insts.len(), NONE)
+    let changed = false
+    for n in 1..rpo.len() {
+        let b = rpo[n].to_u64()
+        let made: Vec<u32> = []
+        for i in 0..f.blocks[b].params.len() {
+            let p = f.blocks[b].params[i]
+            if !is_param[p.to_u64()] || score[find_group(mut group, p).to_u64()] <= 0 { continue }
+            let new = f.push(Inst.leaf(.Param, .F64, i.to_i64()))
+            f.blocks[b].params[i] = new
+            f.insts[p.to_u64()] = Inst.one(.Bitcast, .I64, new)
+            doubles[p.to_u64()] = new
+            made.push(p)
+            changed = true
+        }
+        if !made.is_empty() {
+            made.append_copy(f.blocks[b].insts)
+            f.blocks[b].insts = made
+        }
+    }
+    if !changed { return false }
+    for block in rpo {
+        let b = block.to_u64()
+        for way in 0..f.blocks[b].edges.len() {
+            let to = f.blocks[b].edges[way].to.to_u64()
+            for n in 0..f.blocks[b].edges[way].args.len() {
+                let a = f.blocks[b].edges[way].args[n]
+                if f.ty(f.blocks[to].params[n]) != .F64 || f.ty(a) == .F64 { continue }
+                let new = if a.to_u64() < doubles.len() { doubles[a.to_u64()] } else { NONE }
+                if new == NONE {
+                    new = f.push(Inst.one(.Bitcast, .F64, a))
+                    f.blocks[b].insts.push(new)
+                }
+                f.blocks[b].edges[way].args[n] = new
+            }
+        }
+    }
+    true
+}
+
+/// The 4-byte words of the machine that the function stores at constant offsets, each with a
+/// number, and the first value of the function: the machine.
+priv struct Stored { machine: u32, numbers: Map<i64, u64> }
+
+priv fn floor_div_4(n: i64) -> i64 { n >> 2 }
+
+/// Whether every word the store writes is one of the stored ones, whole.
+priv fn Stored.covers(s: Stored, i: Inst) -> bool {
+    if i.imm % 4 != 0 || i.ty.bytes() < 4 { return false }
+    let last = floor_div_4(i.imm + i.ty.bytes().to_i64() - 1)
+    for w in floor_div_4(i.imm)..=last {
+        if !s.numbers.contains(w) { return false }
+    }
+    // Of a size that is not whole words, the last is stored only in part.
+    (last - floor_div_4(i.imm) + 1).to_u64() == (i.ty.bytes() / 4).to_u64()
+}
+
+/// Whether all the words `i` touches are in `dead`.
+priv fn Stored.all_dead(s: Stored, i: Inst, dead: [u64]) -> bool {
+    for w in floor_div_4(i.imm)..=floor_div_4(i.imm + i.ty.bytes().to_i64() - 1) {
+        if s.numbers.lookup(w) is .Some(n) && dead[n / 64] & (1u64 << (n % 64)) == 0 { return false }
+    }
+    true
+}
+
+/// Puts the words `i` touches in `dead`, or takes them out.
+priv fn Stored.set(s: Stored, i: Inst, mut dead: [u64], overwritten: bool) {
+    for w in floor_div_4(i.imm)..=floor_div_4(i.imm + i.ty.bytes().to_i64() - 1) {
+        let .Some(n) = s.numbers.lookup(w) else { continue }
+        let bit = 1u64 << (n % 64)
+        if overwritten { dead[n / 64] |= bit } else { dead[n / 64] &= ~bit }
+    }
+}
+
+/// Walks `block` backwards from `dead`, the words overwritten after it. Fills `drop` with stores
+/// that write nothing else, and leaves those words as they are, if it is given to keep them.
+priv fn Stored.walk(s: Stored, f: Func, block: Block, mut dead: [u64], dropping: bool, mut drop: Vec<bool>) {
+    for n in 1..=block.insts.len() {
+        let at = block.insts.len() - n
+        let i = f.at(block.insts[at])
+        match i.op {
+            .Call => std.slice.fill(mut dead, 0)
+            .Store if i.mem == .Check => s.set(i, mut dead, false)
+            .Store if i.args[0] == s.machine => if s.covers(i) {
+                if dropping && s.all_dead(i, dead) {
+                    drop[at] = true
+                } else {
+                    s.set(i, mut dead, true)
+                }
+            }
+            .Load if i.args[0] == s.machine => s.set(i, mut dead, false)
+            // Somewhere else in the machine, perhaps.
+            .Load if i.mem != .Guest && i.mem != .Const => {
+                if !(f.at(i.args[0]).op is .Load | .SymAddr) { std.slice.fill(mut dead, 0) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drops stores to the machine that a later store always overwrites before anything reads
+/// them. Works backwards over the whole function.
+priv fn dead_stores(mut f: Func) {
+    if f.blocks[0].params.is_empty() { return }
+    let s = Stored { machine: f.blocks[0].params[0], numbers: Map.new() }
+    let rpo = f.rpo()
+    for b in rpo {
+        for v in f.blocks[b.to_u64()].insts {
+            let i = f.at(v)
+            if !(i.op is .Store) || i.args[0] != s.machine || i.imm % 4 != 0 { continue }
+            for w in 0..(i.ty.bytes() / 4).to_i64() {
+                if !s.numbers.contains(i.imm / 4 + w) { s.numbers.insert(i.imm / 4 + w, s.numbers.len()) }
+            }
+        }
+    }
+    if s.numbers.is_empty() { return }
+    let size = (s.numbers.len() + 63) / 64
+    // Set: overwritten later on every path, before a read.
+    let dead_in = Vec.filled(f.blocks.len() * size, std.u64.MAX)
+    let dead = Vec.filled(size, 0u64)
+    let dropping = false
+    while true {
+        let changed = false
+        for n in 1..=rpo.len() {
+            let b = rpo[rpo.len() - n].to_u64()
+            let edges: view Vec<Edge> = f.blocks[b].edges
+            std.slice.fill(mut dead, if edges.is_empty() { 0 } else { std.u64.MAX })
+            for way in 0..edges.len() {
+                for w in 0..size { dead[w] &= dead_in[edges[way].to.to_u64() * size + w] }
+            }
+            let drop = Vec.filled(if dropping { f.blocks[b].insts.len() } else { 0 }, false)
+            s.walk(f, f.blocks[b], mut dead, dropping, mut drop)
+            if dropping {
+                for gone in mut drop { gone = !gone }
+                keep_marked(mut f.blocks[b].insts, drop)
+                continue
+            }
+            for w in 0..size {
+                if dead_in[b * size + w] != dead[w] {
+                    dead_in[b * size + w] = dead[w]
+                    changed = true
+                }
+            }
+        }
+        if dropping { break }
+        dropping = !changed
+    }
+}

@@ -1,0 +1,596 @@
+/// Groups the code that discovery found into blocks, and the blocks into regions that are
+/// translated together.
+namespace recompiler
+
+/// Bits of a block's number in an entry of a program's table.
+pub const REGION_BLOCK_BITS: u32 = 5
+pub const PLAY_REGION_BLOCK_BITS: u32 = 6
+/// A bounded neighborhood keeps local switch lowering independent of distant functions.
+pub const PLAY_SWITCH_WORDS: u64 = 32
+
+pub fn region_bits(play: bool) -> u32 { if play { PLAY_REGION_BLOCK_BITS } else { REGION_BLOCK_BITS } }
+
+priv const MAX_BLOCK_INSNS: u64 = 64
+priv const MAX_INSNS_PER_REGION: u64 = 256
+priv const MAX_PLAY_INSNS_PER_REGION: u64 = 1500
+/// Spec 06 §4: keep Wasm Play v2 regions bounded so browser optimising tiers compile
+/// every hot function and Liftoff host frames stay small. A loop cut between two regions
+/// pays a tail call on every pass, so blocks are as many as native allows.
+priv const MAX_WASM_PLAY_INSNS_PER_REGION: u64 = 512
+priv const MAX_SPAN_SLOTS: u64 = 0x7fff
+
+@derive(std.Default)
+pub struct Stats {
+    pub discovered_instructions: u64
+    pub invalid_encodings: u64
+    pub unsupported_instructions: u64
+    /// Sorted by name.
+    pub unsupported_mnemonics: Vec<(str, u64)>
+    pub executable_bytes: u64
+    pub uncovered_executable_bytes: u64
+    pub decoded_instructions: u64
+    pub entry: u64
+    pub branch: u64
+    pub relocation: u64
+    pub data_pointer: u64
+    pub jump_table: u64
+    pub constructed: u64
+    pub swept: u64
+    pub invalid: Vec<Diagnostic>
+    pub unsupported: Vec<Diagnostic>
+}
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub module: u32
+    pub section: u64
+    pub address: u32
+    pub word: u32
+    pub instruction: Option<str>
+}
+
+@derive(Eq, Hash, std.Json)
+pub struct Instruction {
+    pub op: ppc.Op
+    pub word: u32
+    /// Where `ppc.Value.Moving` in `op` comes from. `word` has 0 in its field.
+    @std.Json(omit_empty)
+    pub moving: Option<Moving> = .None
+}
+
+@derive(Eq, Hash)
+pub struct RegionBlock {
+    /// Region capacity alone prevented including this successor.
+    pub split_branch: bool
+    pub split_fallthrough: bool
+    /// Byte offset from the first block of the enclosing `CompiledRegion`.
+    pub offset: u32
+    pub insns: Vec<Instruction>
+    /// Whether all instructions, except possibly the trailing branch, can be batched.
+    pub fast: bool
+    /// The block a direct branch without link goes to, within the region.
+    pub branch_target: Option<u8>
+    /// The next block, when it is within the region.
+    pub fallthrough_target: Option<u8>
+}
+
+pub fn RegionBlock.last_op(b: RegionBlock) -> ppc.Op {
+    let n = b.insns.len()
+    if n == 0 { .Illegal } else { b.insns[n - 1].op }
+}
+
+@derive(Eq, Hash)
+pub struct CompiledRegion {
+    pub blocks: Vec<RegionBlock>
+    /// Validated reducible loops, header block and tail block, inclusive.
+    pub loops: Vec<(u8, u8)>
+    /// Bytes from the start of block 0 to the end of the last block.
+    pub span_bytes: u32
+}
+
+pub fn CompiledRegion.instruction_count(c: CompiledRegion) -> u64 {
+    let sum: u64 = 0
+    for b in c.blocks { sum += b.insns.len() }
+    sum
+}
+
+pub struct Program {
+    pub region_bits: u32
+    /// For each section, what each of its words is: 0 no code, 1 interpreted, 2 inside a
+    /// block, or a region's number from 1 and the block in it.
+    pub regions: Vec<Vec<u32>>
+    pub compiled: Vec<CompiledRegion>
+    pub stats: Stats
+    /// The places that `Moving.place` counts, in the code of sections that move.
+    pub places: Vec<ModulePlace> = []
+}
+
+pub fn can_batch_op(op: ppc.Op) -> bool {
+    match op {
+        .Noop { supervisor: false } | .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. }
+            | .CrField { .. } | .Float(_) => true
+        .Special { special: .Spr(268 | 269), write: false, .. } => true
+        .Special { special, .. } => special is .Spr(1 | 8 | 9) | .Cr | .CrMask(_) | .XerToCr(_) | .Msr
+        .Memory(m) => match m.kind {
+            .Unsigned(_) | .Reverse(_) | .SignedHalf | .Float(_) | .FloatInteger | .Quantized { .. } => true
+            .Multiple => m.store || !(m.address.base is .Some(base) && base >= m.register)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn is_control_exit(op: ppc.Op) -> bool {
+    match op {
+        .ReturnFromInterrupt | .InstructionSync | .Trap { .. } | .Cache { kind: .InvalidateInstruction, .. }
+            | .Special { write: true, special: .Msr, .. } | .SystemCall | .Illegal | .Unsupported(_) => true
+        .Special { write: true, special: .Spr(register), .. } => !(register is 1 | 8 | 9)
+        _ => false
+    }
+}
+
+priv struct RawBlock {
+    start_slot: u64
+    insns: Vec<Instruction>
+    fast: bool
+    is_func_entry: bool
+    falls_through: bool
+    direct_branch_slot: Option<u64>
+    is_call: bool
+    is_bl_next: bool
+}
+
+priv fn RawBlock.end_slot(r: RawBlock) -> u64 { r.start_slot + r.insns.len() }
+
+priv fn raw_block_ends_control(op: ppc.Op) -> bool { op is .Branch(_) || is_control_exit(op) || op is .Cache { .. } }
+
+/// Closes the batchable block that is being collected, if it has instructions.
+priv fn flush_fast(mut blocks: Vec<RawBlock>, start: u64, mark: u16, mut collected: Vec<Instruction>, slots: u64) {
+    if collected.is_empty() { return }
+    let insns = std.mem.replace(mut collected, [])
+    let end = start + insns.len()
+    let block = RawBlock {
+        start_slot: start, insns: [], fast: true, is_func_entry: starts_function(mark), falls_through: true
+        direct_branch_slot: .None, is_call: false, is_bl_next: false
+    }
+    match insns[insns.len() - 1].op {
+        .Branch(branch) => {
+            block.falls_through = branch.link || branch.options & 20 != 20
+            if branch.link && branch.target is .Relative(4) {
+                block.is_bl_next = true
+            } else {
+                block.is_call = branch.link
+                if branch.target is .Relative(delta) {
+                    let target = (end - 1).to_i64() + delta.to_i64() / 4
+                    if target >= 0 && target.to_u64() < slots { block.direct_branch_slot = .Some(target.to_u64()) }
+                }
+            }
+        }
+        .ReturnFromInterrupt | .Illegal | .Unsupported(_) => block.falls_through = false
+        _ => {}
+    }
+    block.insns = move insns
+    blocks.push(move block)
+}
+
+priv const BOUNDARY: u16 = ENTRY | BRANCH | RELOCATION | POINTER | TABLE | CONSTRUCTED | SWEPT | EXTRA
+
+priv fn one(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn Stats.count_mark(mut s: Stats, mark: u16) {
+    s.entry += one(mark & ENTRY != 0)
+    s.branch += one(mark & BRANCH != 0)
+    s.relocation += one(mark & RELOCATION != 0)
+    s.data_pointer += one(mark & POINTER != 0)
+    s.jump_table += one(mark & TABLE != 0)
+    s.constructed += one(mark & CONSTRUCTED != 0)
+    s.swept += one(mark & SWEPT != 0)
+}
+
+priv fn Stats.count_unsupported(mut s: Stats, name: str) {
+    let at = std.slice.partition_point(s.unsupported_mnemonics.view_of(), { e => e.0 < name })
+    if at < s.unsupported_mnemonics.len() && s.unsupported_mnemonics[at].0 == name {
+        s.unsupported_mnemonics[at].1 += 1
+    } else {
+        s.unsupported_mnemonics.push((name.clone(), 1))
+        s.unsupported_mnemonics.sort()
+    }
+}
+
+/// What the game's linker makes of an instruction, if the disc tells.
+priv enum Linked {
+    /// It has no relocation.
+    Same
+    /// The result depends on where a module is loaded, or a relocation is not one of the usual fields.
+    Unknown
+    Known(Instruction)
+    /// It has a half of an address in this section of a module.
+    Moves { module: u32, section: u8, instruction: Instruction }
+}
+
+priv fn width_of(relocation: disc.Relocation) -> u32 { if relocation.kind >= 3 && relocation.kind <= 6 { 2 } else { 4 } }
+
+priv fn linked(relocations: [disc.Relocation], word: u32, offset: u32) -> Linked {
+    let i = std.slice.partition_point(relocations) { r => r.offset.saturating_add(4) <= offset }
+    let found: Option<disc.Relocation> = .None
+    while i < relocations.len && relocations[i].offset < offset + 4 {
+        let relocation = relocations[i]
+        i += 1
+        if relocation.offset + width_of(relocation) <= offset { continue }
+        if found is .Some(_) { return .Unknown }
+        found = .Some(relocation)
+    }
+    let .Some(relocation) = found else { return .Same }
+    let kind = relocation.kind
+    let address = relocation.addend
+    let op = ppc.lower(word)
+    if relocation.target_module != 0 {
+        if kind < 3 || kind > 6 || relocation.offset != offset + 2 { return .Unknown }
+        let .Some(instruction) = moving_instruction(word, kind, address) else { return .Unknown }
+        return .Moves { module: relocation.target_module, section: relocation.target_section, instruction }
+    }
+    if kind >= 3 && kind <= 6 {
+        if op is .Branch(_) || relocation.offset != offset + 2 { return .Unknown }
+        let half = match kind {
+            5 => address >> 16
+            6 => address.wrapping_add(0x8000) >> 16
+            _ => address & 0xffff
+        }
+        let full = (word & 0xffff_0000) | half
+        return .Known(Instruction { op: ppc.lower(full), word: full })
+    }
+    // The word depends on where the module is loaded, but the target does not. A section with a branch
+    // out of reach does not bind.
+    let .Branch(branch) = op else { return .Unknown }
+    let far = kind == 2 || kind == 10
+    if !(far || (kind >= 7 && kind <= 13)) || relocation.offset != offset || address & 3 != 0 || (word >> 26 == 18) != far {
+        return .Unknown
+    }
+    let fits = match branch.target {
+        .Absolute(_) => kind < 10
+        .Relative(_) => kind >= 10
+        .Link | .Count => false
+    }
+    if !fits { return .Unknown }
+    let field: u32 = match kind {
+        2 | 10 => 0x03ff_fffc
+        8 | 9 | 12 | 13 => 0x0020_fffc
+        _ => 0xfffc
+    }
+    .Known(Instruction { op: .Branch(ppc.Branch { target: .Absolute(address), ..branch }), word: word & ~field })
+}
+
+/// `play` also lifts the relocated instructions whose final form the disc tells (spec 05h). The others are
+/// left to the interpreter, with the id 1.
+///
+/// With `moving`, one that has an address in a module becomes a block of its own, whose slot keeps the id 1: only
+/// the code before and after it goes there, and only while the machine knows the place (`moving.blood`).
+priv fn build_section_blocks(r: Region, at: u64, marks: [u16], play: bool, moving: bool, mut places: Vec<ModulePlace>, mut stats: Stats) -> (Vec<RawBlock>, Vec<u32>) {
+    let blocks: Vec<RawBlock> = []
+    let slots: Vec<u32> = Vec.filled(marks.len, 0)
+    let start: u64 = 0
+    let start_mark: u16 = 0
+    let insns: Vec<Instruction> = []
+    let total = r.slots()
+
+    stats.executable_bytes += r.bytes.len()
+    stats.uncovered_executable_bytes += r.bytes.len() % 4
+
+    for slot in 0..marks.len {
+        let mark = marks[slot]
+        let offset = (slot * 4).to_u32()
+        if mark == 0 {
+            flush_fast(mut blocks, start, start_mark, mut insns, total)
+            stats.uncovered_executable_bytes += 4
+            continue
+        }
+        if mark & BOUNDARY != 0 { flush_fast(mut blocks, start, start_mark, mut insns, total) }
+        stats.count_mark(mark)
+        let word = r.word(slot)
+        let op = ppc.lower(word)
+        stats.discovered_instructions += 1
+        let diagnostic = Diagnostic {
+            module: r.module, section: r.section.index, address: r.base().wrapping_add(offset), word, instruction: .None
+        }
+        match op {
+            .Illegal => {
+                stats.invalid_encodings += 1
+                stats.invalid.push(move diagnostic)
+            }
+            .Unsupported(external) => {
+                let name = external.name()
+                stats.unsupported_instructions += 1
+                stats.count_unsupported(name)
+                stats.unsupported.push(Diagnostic { instruction: .Some(name), ..diagnostic })
+            }
+            _ => stats.decoded_instructions += 1
+        }
+        let left = false
+        let moved: Option<Instruction> = .None
+        match linked(r.relocs, word, offset) {
+            .Same => {}
+            .Unknown => left = true
+            .Known(instruction) => if play {
+                op = instruction.op
+                word = instruction.word
+            } else { left = true }
+            .Moves { module, section, instruction } => {
+                left = true
+                if moving {
+                    let found = module_place(mut places, ModulePlace { source: at.to_u32(), module, section })
+                    moved = .Some(Instruction { moving: instruction.moving.map({ move m => Moving { place: found, ..m } }), ..instruction })
+                }
+            }
+        }
+        if left {
+            flush_fast(mut blocks, start, start_mark, mut insns, total)
+            slots[slot] = 1
+            if moved is .Some(instruction) {
+                blocks.push(RawBlock {
+                    start_slot: slot, insns: [instruction], fast: true, is_func_entry: starts_function(mark), falls_through: true
+                    direct_branch_slot: .None, is_call: false, is_bl_next: false
+                })
+            }
+            continue
+        }
+        if !can_batch_op(op) && !(op is .Branch(_)) {
+            flush_fast(mut blocks, start, start_mark, mut insns, total)
+            let falls_through = !is_control_exit(op)
+            blocks.push(RawBlock {
+                start_slot: slot
+                insns: [Instruction { op: move op, word }]
+                fast: false
+                is_func_entry: starts_function(mark)
+                falls_through
+                direct_branch_slot: .None
+                is_call: false
+                is_bl_next: false
+            })
+            continue
+        }
+        if insns.is_empty() {
+            start = slot
+            start_mark = mark
+        }
+        let ends = raw_block_ends_control(op)
+        insns.push(Instruction { op: move op, word })
+        if ends || insns.len() == MAX_BLOCK_INSNS { flush_fast(mut blocks, start, start_mark, mut insns, total) }
+    }
+    flush_fast(mut blocks, start, start_mark, mut insns, total)
+    (move blocks, move slots)
+}
+
+/// Equal keys share one translation. The targets are section, block and slot.
+@derive(Eq, Hash)
+priv struct RegionKey {
+    compiled: CompiledRegion
+    external_targets: Vec<(u64, u8, u64)>
+}
+
+priv fn validate_loops(mut blocks: Vec<RegionBlock>) -> Vec<(u8, u8)> {
+    let n = blocks.len()
+    let tails: Vec<Option<u64>> = Vec.filled(n, .None)
+    for u in 0..n {
+        // The last branch back to a header is the greatest.
+        if blocks[u].branch_target is .Some(v) && v.to_u64() <= u { tails[v.to_u64()] = .Some(u) }
+    }
+    let accepted: Vec<(u8, u8)> = []
+    let rejected: Vec<bool> = Vec.filled(n, false)
+    for h in 0..n {
+        let .Some(tail) = tails[h] else { continue }
+        // Must not partially overlap any already-accepted loop.
+        // Forward jumps into the middle of a loop (e.g. bottom-tested while loops)
+        // are supported via the loop's entry dispatcher.
+        let fits = accepted.all({ pair =>
+            let (ah, at) = (pair.0.to_u64(), pair.1.to_u64())
+            tail < ah || h > at || (h >= ah && tail <= at) || (h <= ah && tail >= at)
+        })
+        if fits { accepted.push((h.to_u8(), tail.to_u8())) } else { rejected[h] = true }
+    }
+    for u in 0..n {
+        if blocks[u].branch_target is .Some(v) && v.to_u64() <= u && rejected[v.to_u64()] {
+            blocks[u].branch_target = .None
+        }
+    }
+    accepted
+}
+
+pub fn lower_regions(regions: [Region], marks: [Vec<u16>]) -> Program {
+    lower_regions_with_limit(regions, marks, MAX_INSNS_PER_REGION, REGION_BLOCK_BITS, false, false)
+}
+
+/// Whole-function lifting for Play builds (spec 05 §10.3): raises per-region instruction
+/// budget so complete functions stay in one LLVM function for SSA promotion and hoisting.
+/// WebAssembly keeps smaller regions (spec 06 §4) so browser compilers optimize every hot
+/// function and keep Liftoff stack frames compact.
+/// With `moving`, instructions with an address in a module are part of the code (`moving.blood`). With `tails`, a function that
+/// runs into the next one has a copy of what is left to do there (`Raw.short_tail`).
+pub fn lower_regions_play(regions: [Region], marks: [Vec<u16>], wasm: bool, moving: bool, tails: bool) -> Program {
+    lower_regions_with_limit(
+        regions, marks, if wasm { MAX_WASM_PLAY_INSNS_PER_REGION } else { MAX_PLAY_INSNS_PER_REGION }
+        PLAY_REGION_BLOCK_BITS, moving, tails && !wasm
+    )
+}
+
+/// Blocks chosen for one region, and the edges its size cut off.
+priv struct Members {
+    blocks: Vec<u64>
+    cut: Vec<(u64, u64)>
+    /// How many of the blocks are entered here. The others, at the end, are copies.
+    own: u64
+}
+
+/// The raw blocks of a section, and no block for a slot where none starts.
+priv struct Raw {
+    blocks: Vec<RawBlock>
+    at: Vec<u32>
+}
+
+priv const NO_BLOCK: u32 = 0xffff_ffff
+
+priv fn Raw.starting_at(raw: Raw, slot: u64) -> Option<u64> {
+    if slot >= raw.at.len() || raw.at[slot] == NO_BLOCK { return .None }
+    .Some(raw.at[slot].to_u64())
+}
+
+/// The most instructions of a tail that is copied.
+priv const SHORT_TAIL: u64 = 20
+
+/// What follows `last`, the last block of a region, if that runs into a function which only goes straight on to its return, as the
+/// entries of a compiler's routines for saving registers do. Each of them is a function, so without copies the first would be a
+/// chain of them. Nobody enters the copies: a slice that ends there goes on in the function that has the block.
+priv fn Raw.short_tail(raw: Raw, last: u64) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let size: u64 = 0
+    let at = last
+    while raw.blocks[at].falls_through && !raw.blocks[at].is_call && !raw.blocks[at].is_bl_next {
+        let .Some(next) = raw.starting_at(raw.blocks[at].end_slot()) else { return [] }
+        let block: view RawBlock = raw.blocks[next]
+        size += block.insns.len()
+        if size > SHORT_TAIL || !block.fast || block.insns.any({ i => i.moving is .Some(_) }) { return [] }
+        list.push(next)
+        at = next
+        if block.insns[block.insns.len() - 1].word == 0x4e80_0020 { return list }
+        if block.direct_branch_slot is .Some(_) || block.insns[block.insns.len() - 1].op is .Branch(_) { return [] }
+    }
+    []
+}
+
+/// Collects blocks that `seed` reaches without a call, nearest first.
+priv fn grow(raw: Raw, marks: [u16], seed: u64, mut claimed: Vec<bool>, max_insns: u64, bits: u32) -> Members {
+    let play = bits == PLAY_REGION_BLOCK_BITS
+    let max_blocks = 1u64 << bits.to_u64()
+    let members: Vec<u64> = [seed]
+    let cut: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    let first = raw.blocks[seed].start_slot
+    let end = raw.blocks[seed].end_slot()
+    let total = raw.blocks[seed].insns.len()
+    claimed[seed] = true
+    // Members are visited in the order they join, so the list is its own queue.
+    while next < members.len() {
+        let from = members[next]
+        next += 1
+        let after = raw.blocks[from].end_slot()
+        let candidates: Vec<u64> = []
+        if raw.blocks[from].falls_through && raw.starting_at(after) is .Some(i) { candidates.push(i) }
+        if !raw.blocks[from].is_call && !raw.blocks[from].is_bl_next
+            && raw.blocks[from].direct_branch_slot is .Some(slot) && raw.starting_at(slot) is .Some(i) {
+            candidates.push(i)
+        }
+        let count = raw.blocks[from].insns.len()
+        if play && raw.blocks[from].insns[count - 1].op is .Branch(branch) && branch.target is .Count && !branch.link {
+            for i in from + 1..raw.blocks.len() {
+                let start = raw.blocks[i].start_slot
+                if start >= after + PLAY_SWITCH_WORDS || raw.blocks[i].is_func_entry { break }
+                if marks[start] & TABLE != 0 { candidates.push(i) }
+            }
+        }
+        for i in candidates {
+            if claimed[i] || raw.blocks[i].is_func_entry { continue }
+            let start = raw.blocks[i].start_slot
+            let size = raw.blocks[i].insns.len()
+            let new_first = std.num.min(first, start)
+            let new_end = std.num.max(end, start + size)
+            if total + size > max_insns || new_end - new_first > MAX_SPAN_SLOTS || members.len() >= max_blocks {
+                if play { cut.push((from, start)) }
+                continue
+            }
+            claimed[i] = true
+            first = new_first
+            end = new_end
+            total += size
+            members.push(i)
+        }
+    }
+    members.sort_unstable()
+    let own = members.len()
+    Members { blocks: members, cut, own }
+}
+
+priv fn lower_regions_with_limit(regions: [Region], marks: [Vec<u16>], max_insns: u64, bits: u32, moving: bool, tails: bool) -> Program {
+    let program = Program { region_bits: bits, regions: [], compiled: [], stats: Stats.default() }
+    let known: std.Map<RegionKey, u32> = std.Map.new()
+    for at in 0..std.num.min(regions.len, marks.len) {
+        let (blocks, slots) = build_section_blocks(regions[at], at, marks[at], bits == PLAY_REGION_BLOCK_BITS, moving, mut program.places, mut program.stats)
+        let raw = Raw { blocks: move blocks, at: Vec.filled(marks[at].len(), NO_BLOCK) }
+        let order: Vec<u64> = []
+        for i in 0..raw.blocks.len() {
+            raw.at[raw.blocks[i].start_slot] = i.to_u32()
+            if raw.blocks[i].is_func_entry { order.push(i) }
+        }
+        for i in 0..raw.blocks.len() { if !raw.blocks[i].is_func_entry { order.push(i) } }
+        let claimed: Vec<bool> = Vec.filled(raw.blocks.len(), false)
+        for seed in order {
+            if claimed[seed] { continue }
+            let members = grow(raw, marks[at], seed, mut claimed, max_insns, bits)
+            if tails && members.own + SHORT_TAIL <= 1u64 << bits.to_u64() { members.blocks.append_copy(raw.short_tail(members.blocks[members.own - 1])) }
+            let key = connect(raw, members, at)
+            let id: u32 = if known.lookup(key) is .Some(id) { id } else {
+                program.compiled.push(key.compiled.clone())
+                let id = program.compiled.len().to_u32()
+                let _ = known.ensure(move key, id)
+                id
+            }
+            for n in 0..members.own {
+                let start = raw.blocks[members.blocks[n]].start_slot
+                if raw.blocks[members.blocks[n]].insns[0].moving is .None { slots[start] = (id << bits) | n.to_u32() }
+                for k in 1..raw.blocks[members.blocks[n]].insns.len() { slots[start + k] = 2 }
+            }
+        }
+        program.regions.push(move slots)
+    }
+    program
+}
+
+/// The region of `members`, and where it goes from there.
+priv fn connect(raw: Raw, members: Members, section: u64) -> RegionKey {
+    let base = raw.blocks[members.blocks[0]].start_slot
+    let external: Vec<(u64, u8, u64)> = []
+    let blocks: Vec<RegionBlock> = []
+    for n in 0..members.blocks.len() {
+        let from = members.blocks[n]
+        let rb = raw.blocks[from]
+        let end = rb.end_slot()
+        let branches = !rb.is_call && !rb.is_bl_next
+        let branch_target: Option<u8> = .None
+        let split_branch = false
+        if rb.direct_branch_slot is .Some(slot) {
+            if branches {
+                branch_target = member_at(raw, members, slot)
+            }
+            if branch_target is .None && !rb.is_bl_next { external.push((section, n.to_u8(), slot)) }
+            split_branch = !rb.is_call && members.cut.contains((from, slot))
+        }
+        let fallthrough_target: Option<u8> = if rb.falls_through { member_at(raw, members, end) } else { .None }
+        if rb.falls_through && fallthrough_target is .None { external.push((section, n.to_u8() | 0x80, end)) }
+        blocks.push(RegionBlock {
+            split_fallthrough: rb.falls_through && members.cut.contains((from, end))
+            split_branch
+            offset: ((rb.start_slot - base) * 4).to_u32()
+            insns: rb.insns.clone()
+            fast: rb.fast
+            branch_target
+            fallthrough_target
+        })
+    }
+    let loops = validate_loops(mut blocks)
+    // A backward branch that was rejected as irreducible leaves the region too.
+    for n in 0..members.blocks.len() {
+        let rb = raw.blocks[members.blocks[n]]
+        if !rb.is_call && !rb.is_bl_next && blocks[n].branch_target is .None
+            && rb.direct_branch_slot is .Some(slot) && member_at(raw, members, slot) is .Some(_) {
+            external.push((section, n.to_u8() | 0x40, slot))
+        }
+    }
+    let last = blocks.len() - 1
+    let span_bytes = blocks[last].offset + blocks[last].insns.len().to_u32() * 4
+    RegionKey { compiled: CompiledRegion { blocks, loops, span_bytes }, external_targets: external }
+}
+
+/// The place among the members of the block that starts at `slot`.
+priv fn member_at(raw: Raw, members: Members, slot: u64) -> Option<u8> {
+    let .Some(block) = raw.starting_at(slot) else { return .None }
+    let at = std.slice.partition_point(members.blocks.view_of(), { b => b < block })
+    if at < members.blocks.len() && members.blocks[at] == block { .Some(at.to_u8()) } else { .None }
+}

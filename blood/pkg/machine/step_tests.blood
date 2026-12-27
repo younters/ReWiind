@@ -1,0 +1,225 @@
+/// Waits that move by a fixed step: the machine that skips them ends as one that runs every round.
+namespace machine.abi
+
+/// Adds four times the time since the last round to a counter of 64 bits, compares its low word with a limit
+/// and starts again. No round leaves the machine as it was.
+const CLOCK_ROUND: [u32; 26] = [
+    0x7c6c_42e6 // mftb r3
+    0x809f_0004 // lwz r4, 4(r31)
+    0x7ca4_1850 // subf r5, r4, r3
+    0x54a5_103e // rlwinm r5, r5, 2, 0, 31
+    0x80df_000c // lwz r6, 12(r31)
+    0x7cc6_2814 // addc r6, r6, r5
+    0x90df_000c // stw r6, 12(r31)
+    0x80ff_0008 // lwz r7, 8(r31)
+    0x7ce7_0194 // addze r7, r7
+    0x90ff_0008 // stw r7, 8(r31)
+    0x811f_0010 // lwz r8, 16(r31)
+    0x7c6c_42e6 // mftb r3
+    0x907f_0004 // stw r3, 4(r31)
+    0x7c06_4040 // cmplw r6, r8
+    0x3860_0000, 0x3880_0000, 0x38a0_0000, 0x38c0_0000, 0x38e0_0000 // li r3 to r12, 0
+    0x3900_0000, 0x3920_0000, 0x3940_0000, 0x3960_0000, 0x3980_0000
+    0x4180_ffa0 // blt to the first
+    0x4bff_ff9c // b to the first
+]
+
+/// What a run leaves: the registers, the time, the counter's words, and how many instructions ran one by one.
+struct Waited { cpu: ppc.Cpu, time: u64, words: [u64; 5], ran: u64, counts: machine.StepCounts }
+
+fn wait_until(end: u64, limit: u64, off: bool) -> Waited needs { hw.Host } {
+    let m = test_machine(.Software)
+    let cpu = machine.boot_registers(.GameCube)
+    cpu.msr = ppc.MSR_RI
+    cpu.pc = PROGRAM
+    cpu.gpr[31] = DATA
+    cpu.spr[22] = 0x7fff_ffff
+    for i in 0..CLOCK_ROUND.len() { let _ = m.devices.cx.memory.store(PROGRAM + i.to_u32() * 4, 4, CLOCK_ROUND[i].to_u64()) }
+    let _ = m.devices.cx.memory.store(DATA + 16, 4, limit)
+    m.step.off = off
+    let ran = 0u64
+    while m.flow.time < end {
+        if cpu.pc == PROGRAM && m.note_arrival(mut cpu, end) { continue }
+        if !m.boundary_step(mut cpu, end, false) { break }
+        ran += 1
+    }
+    m.sync_clock(mut cpu)
+    let words: [u64; 5] = [0; 5]
+    for i in 0..5u64 { words[i] = m.devices.cx.memory.load(DATA + i.to_u32() * 4, 4) }
+    let left = Waited { cpu, time: m.flow.time, words, ran, counts: m.step.counts }
+    machine.Machine.release(move m)
+    left
+}
+
+test "a wait that keeps a clock is skipped, and ends as if every round had run" {
+    provide { hw.Outlet = hw.Nobody, gx.Answers = gx.AtOnce, machine.Addresses } {
+        // The counter passes the limit on the way, or the end comes first.
+        for limit in [50_003u64, 0x7fff_ffff] {
+            let whole = wait_until(300_000, limit, true)
+            let skipped = wait_until(300_000, limit, false)
+            assert whole.counts.skips == 0 && skipped.counts.skips > 0 && skipped.counts.checked > 0
+            assert (skipped.counts.at_limit > 0) == (limit == 50_003)
+            assert whole.time >= 299_990 && skipped.cpu == whole.cpu && skipped.time == whole.time && skipped.words == whole.words
+            assert skipped.ran + skipped.counts.instructions == whole.ran && skipped.ran < whole.ran / 4
+        }
+    }
+}
+
+/// Reads the clock, counts in RAM, and changes an instruction of its first and one of its last line. They run as
+/// they were until an `icbi`, one in sixteen rounds.
+const CHANGING_ROUND: [u32; 23] = [
+    0x7c6c_42e6 // mftb r3
+    0x7d4a_1a14 // add r10, r10, r3
+    0x809f_0000 // lwz r4, 0(r31)
+    0x3884_0001 // addi r4, r4, 1
+    0x909f_0000 // stw r4, 0(r31)
+    0x913e_001c // stw r9, 28(r30)
+    0x7d29_4278 // xor r9, r9, r8
+    0x38a5_0001 // addi r5, r5, 1, and 2 after some rounds
+    0x38e7_0001 // addi r7, r7, 1
+    0x70e0_0003 // andi. r0, r7, 3
+    0x4082_ffd8 // bne to the first
+    0x6000_0000 // nop
+    0x4c00_012c // isync
+    0x7d8c_4278 // xor r12, r12, r8
+    0x4800_0009 // bl to the mflr
+    0x4bff_ffc4 // b to the first
+    0x7cc8_02a6 // mflr r6
+    0x919e_0054 // stw r12, 84(r30), the instruction after the icbi
+    0x70e0_000c // andi. r0, r7, 12
+    0x4082_0008 // bne over the next
+    0x7c00_efac // icbi 0, r29, its own line. All changed ones of the page go with it
+    0x396b_0001 // addi r11, r11, 1, or 2
+    0x4e80_0020 // blr
+]
+
+/// What such a run leaves. `interval` counts the instructions since the last service, `behind` the cycles that the
+/// guest's clock lacks.
+@derive(Eq)
+struct Changed { cpu: ppc.Cpu, time: u64, count: u64, ran: u64, interval: u16, behind: u64 }
+
+/// Runs those rounds until `end`, whole lines at once or one instruction after the other. At `soon` the count since the
+/// last service is moved close to the next one, which otherwise never comes in the middle of a line.
+fn change_until(soon: u64, end: u64, lines: bool) -> Changed needs { hw.Host, jit.System } {
+    let m = test_machine(.Software)
+    let cpu = machine.boot_registers(.GameCube)
+    cpu.msr = ppc.MSR_RI
+    cpu.pc = PROGRAM
+    for (register, value) in [(8u64, 3u32), (9, 0x38a5_0002), (12, 0x396b_0002), (29, PROGRAM + 64), (30, PROGRAM), (31, DATA)] { cpu.gpr[register] = value }
+    cpu.spr[22] = 0x7fff_ffff
+    for i in 0..CHANGING_ROUND.len() { let _ = m.devices.cx.memory.store(PROGRAM + i.to_u32() * 4, 4, CHANGING_ROUND[i].to_u64()) }
+    m.begin_run(mut cpu, end)
+    let ran = 0u64
+    for stop in [soon, end] {
+        if stop > soon { m.flow.interval = 2045 }
+        if lines {
+            // Nothing but the end ends it.
+            provide { NoPages } { let _ = m.run_until_entry(mut cpu, mut jit.Run.new(), stop) }
+        } else { while m.flow.time < stop && m.boundary_step(mut cpu, stop, false) { ran += 1 } }
+    }
+    if lines { ran = m.counts.interpreted }
+    let behind = m.flow.pending_cycles
+    m.sync_clock(mut cpu)
+    let left = Changed { cpu, time: m.flow.time, count: m.devices.cx.memory.load(DATA, 4), ran, interval: m.flow.interval, behind }
+    machine.Machine.release(move m)
+    left
+}
+
+test "instructions of a line without compiled code run as one by one" {
+    provide { hw.Outlet = hw.Nobody, gx.Answers = gx.AtOnce, machine.Addresses, jit.System } {
+        for soon in 600..624u64 {
+            // Ends at each instruction behind it, and in some later round.
+            for behind in 1..12u64 {
+                let end = soon + (if behind == 11 { 3_000 } else { behind })
+                let whole = change_until(soon, end, true)
+                assert whole.behind == 0 && whole.ran > 40
+                let single = change_until(soon, end, false)
+                single.behind = 0
+                assert whole == single
+            }
+        }
+    }
+}
+
+extern service PassPlaces {
+    fn of_bytes(items: [u8]) -> u64 = "alchemii_machine_test_place"
+    fn of_words(items: [u32]) -> u64 = "alchemii_machine_test_place"
+    fn of_pages(items: [machine.DirectPage]) -> u64 = "alchemii_machine_test_place"
+}
+
+test "the record passes over an addition or a plain load as the interpreter runs it" {
+    provide { hw.Outlet = hw.Nobody, gx.Answers = gx.AtOnce, machine.Addresses, jit.System, PassPlaces } {
+        let m = test_machine(.Software)
+        let record = machine.Record.new(m.flow.clock)
+        record.cpu = machine.boot_registers(.GameCube)
+        machine.map_boot_memory(mut record.cpu, .GameCube)
+        record.cpu.msr = ppc.MSR_FP | ppc.MSR_IR | ppc.MSR_DR | ppc.MSR_RI
+        let limit = 1_000_000u64
+        m.begin_run(mut record.cpu, limit)
+        // All that a load of plain memory looks at.
+        record.pointers.mem1 = PassPlaces.of_bytes(m.devices.cx.memory.mem1.all())
+        record.pointers.copy_lines = PassPlaces.of_bytes(m.devices.cx.memory.marks.copy_lines)
+        record.own.tables = PassPlaces.of_pages(m.tlb.direct)
+        for i in 0..32u64 { record.cpu.gpr[i] = 0x1111_1111 * (i & 7).to_u32() }
+        record.cpu.gpr[3] = DATA | 0x8000_0000
+        record.cpu.gpr[5] = 0xcc00_3000
+        let base = record.cpu.clone()
+        for (at, value) in [(0u32, 0x8181_c3f5u64), (4, 0x7f80_0001), (8, 0x4048_f5c3), (12, 0x0000_0001)] { let _ = m.devices.cx.memory.store(DATA + at, 4, value) }
+        for (word, runs) in [
+            (0x3884_fff0u32, true) // addi r4, r4, -16
+            (0x3880_8000, true) // li r4, -32768
+            (0x3c63_8001, true) // addis r3, r3, 0x8001
+            (0x3cc0_1234, true) // lis r6, 0x1234
+            (0x8063_0004, true) // lwz r3, 4(r3)
+            (0x8883_0001, true) // lbz r4, 1(r3)
+            (0xa083_0002, true) // lhz r4, 2(r3)
+            (0xa883_0002, true) // lha r4, 2(r3)
+            (0xa883_000e, true) // lha r4, 14(r3)
+            (0xc023_0000, true) // lfs f1, 0(r3)
+            (0xc023_0004, true) // lfs f1, 4(r3)
+            (0xc023_000c, true) // lfs f1, 12(r3)
+            (0xc823_0004, true) // lfd f1, 4(r3)
+            (0xc023_0002, false) // lfs f1, 2(r3)
+            (0x8085_0000, false) // lwz r4, 0(r5), a hardware register
+            (0x9083_0000, false) // stw r4, 0(r3)
+            (0x8483_0004, false) // lwzu r4, 4(r3)
+        ] {
+            let _ = m.devices.cx.memory.store(PROGRAM, 4, word.to_u64())
+            m.forget_line(record.cpu, PROGRAM)
+            for case in 0..8u32 {
+                record.cpu = base.clone()
+                let pc = PROGRAM | 0x8000_0000
+                record.cpu.pc = pc
+                if case == 1 { record.cpu.msr &= ~ppc.MSR_FP }
+                m.sync_data_map(record.cpu)
+                m.sync_code_map(record.cpu)
+                m.flow.time = 5000
+                m.flow.interval = if case == 2 { 2047 } else { 2046 }
+                m.handler = .None
+                m.refresh_limits(mut record.cpu, limit)
+                m.settle(mut record)
+                let float = word >> 26 >= 48
+                record.own.passes[machine.pass_slot(pc)] = machine.KnownPass { pc, word, lines: if case == 3 { record.own.lines.wrapping_sub(1) } else { record.own.lines } }
+                if case == 4 { record.own.renewed_back = 1 }
+                if case == 5 { record.entry_check_needed = 1 } else { record.entry_check_needed = 0 }
+                let end = if case == 6 { 5000 + m.cost() } else { record.fast_limit }
+                let before = record.cpu.clone()
+                let ran = provide { std.Unsafe } { record.pass(pc, end) }
+                assert(ran == (runs && (case == 0 || case == 7 || case == 1 && !float)))
+                if !ran {
+                    assert(record.cpu == before && record.time == 5000)
+                    continue
+                }
+                let alone = before.clone()
+                assert(m.boundary_step(mut alone, limit, true))
+                m.sync_clock(mut alone)
+                record.own.clock.advance(mut record.cpu, record.pending_cycles)
+                record.pending_cycles = 0
+                assert(record.cpu == alone && record.time == m.flow.time && record.interval == m.flow.interval && record.translated == m.flow.translated)
+            }
+        }
+        // `passed` counts what the machine's own counts lack.
+        assert(record.passed_over() == 13 * 2 + 9)
+        machine.Machine.release(move m)
+    }
+}

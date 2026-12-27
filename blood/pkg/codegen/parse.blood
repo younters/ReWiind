@@ -1,0 +1,913 @@
+/// Reads the IR text the native emitter prints (`emit/llvm`) into the SSA form. It knows the
+/// instructions that emitter uses, not LLVM's language: anything else is refused with a reason
+/// that names the line, and the caller falls back.
+namespace codegen
+
+/// Where a function's text is and what its header and attributes say.
+@derive(Copy)
+pub struct Source {
+    pub sym: u32
+    pub header: (u64, u64)
+    pub body: (u64, u64)
+    pub always_inline: bool
+    pub cold: bool
+    /// A copy of another object's function, for inlining only.
+    pub copy: bool
+}
+
+/// A module split into its items, with functions still as text.
+pub struct Parsed {
+    pub module: Module
+    pub functions: Vec<Source>
+    /// By metadata number.
+    weights: Map<u32, u16>
+    mem: Map<u32, Mem>
+    /// The words of the machine that no call marked `!keeps` may change, if the code is to check that and `read_from_homes`.
+    pub checked: Vec<i64>
+    /// The call to stop at, if a value is read from the machine behind it.
+    pub reached: str
+}
+
+@derive(Copy)
+priv struct Attributes { always_inline: bool = false, cold: bool = false }
+
+/// The attributes a header or declaration names after its parameters.
+priv fn attributes_of(line: str, groups: Map<u32, Attributes>) -> Attributes {
+    let start = (try line.rfind(")")).ok() ?? line.len
+    let tail: view str = line[start..]
+    let at = tail.find_byte_in(0, tail.len, '#')
+    let group = Attributes {}
+    if at < tail.len {
+        at += 1
+        if integer(next_word(tail, mut at)) is .Some(id) { group = groups.lookup(id.to_u32()) ?? Attributes {} }
+    }
+    Attributes {
+        always_inline: group.always_inline || tail.contains("alwaysinline")
+        cold: group.cold || tail.contains(" cold")
+    }
+}
+
+/// Splits a module into its items.
+pub fn parse_module(text: str) -> Parsed fails { Refused } {
+    let module = Module.new()
+    let groups: Map<u32, Attributes> = Map.new()
+    let weights: Map<u32, u16> = Map.new()
+    let names: Map<u32, Mem> = Map.new()
+    let checked: Vec<i64> = []
+    let reached = ""
+    let tags: Vec<(u32, u32)> = []
+    let raw: Vec<((u64, u64), (u64, u64))> = []
+    let declared: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len {
+        let end = text.find_byte_in(at, text.len, '\n')
+        let line: view str = text[at..end]
+        let next = std.num.min(end + 1, text.len)
+        let c: u64 = 1
+        match if line.is_empty() { '\n' } else { line.byte(0) } {
+            'd' => {
+                if line.starts_with("define") {
+                    let close = text.find_sub_in(next, text.len, "\n}") ?? fail refuse("a function without an end")
+                    raw.push(((at, end), (next, close + 1)))
+                    at = std.num.min(close + 3, text.len)
+                    continue
+                }
+                declared.push((at, end))
+            }
+            '@' => read_data(mut module, line)?
+            'a' => if line.starts_with("attributes #") {
+                c = 12
+                let id = next_number(line, mut c)?.to_u32()
+                groups.insert(id, Attributes { always_inline: line.contains("alwaysinline"), cold: line.contains(" cold") })
+            }
+            '!' => {
+                let id = next_number(line, mut c)?.to_u32()
+                expect(line, mut c, "=")?
+                expect(line, mut c, "!{")?
+                if eat(line, mut c, "!\"branch_weights\", i32") {
+                    let a = next_number(line, mut c)?
+                    expect(line, mut c, ",")?
+                    expect(line, mut c, "i32")?
+                    let b = next_number(line, mut c)?
+                    weights.insert(id, std.num.clamp(a * 4096 / (a + b), 1, 4095).to_u16())
+                } else if line.matches_at(c, "!\"") {
+                    let name: view str = line[c + 2..line.find_byte_in(c + 2, line.len, '"')]
+                    match name {
+                        "machine" => names.insert(id, .Machine)
+                        "guest" => names.insert(id, .Guest)
+                        "fixed" => names.insert(id, .Fixed)
+                        "register" => names.insert(id, .Register)
+                        "check" => {
+                            names.insert(id, .Check)
+                            c = line.find_byte_in(c + 2, line.len, '"') + 1
+                            while eat(line, mut c, ", i64") { checked.push(next_number(line, mut c)?) }
+                            if eat(line, mut c, ", !\"") { reached = "${line[c..line.find_byte_in(c, line.len, '"')]}" }
+                        }
+                        _ => {}
+                    }
+                } else if eat(line, mut c, "!") { tags.push((id, next_number(line, mut c)?.to_u32())) }
+            }
+            _ => {}
+        }
+        at = next
+    }
+    let mem: Map<u32, Mem> = Map.new()
+    for (id, base) in tags {
+        if names.lookup(base) is .Some(kind) { mem.insert(id, kind) }
+    }
+    for (from, to) in declared {
+        let line: view str = text[from..to]
+        let c = line.find_byte_in(0, line.len, '@') + 1
+        if c > line.len { continue }
+        let sym = module.symbol(next_name(line, mut c)).to_u64()
+        module.symbols[sym].cold = attributes_of(line, groups).cold
+    }
+    let functions: Vec<Source> = Vec.with_capacity(raw.len())
+    for (header, body) in raw {
+        let line: view str = text[header.0..header.1]
+        let n = line.find_byte_in(0, line.len, '@')
+        if n == line.len { fail refuse("a function without a name") }
+        let before: view str = line[0..n]
+        let c = n + 1
+        let sym = module.symbol(next_name(line, mut c))
+        let attributes = attributes_of(line, groups)
+        let copy = before.contains("available_externally")
+        module.symbols[sym.to_u64()].cold = attributes.cold
+        if !copy {
+            module.symbols[sym.to_u64()].linkage = if before.contains("internal") { .Local }
+                else if before.contains("hidden") { .Hidden } else { .Global }
+        }
+        functions.push(Source { sym, header, body, always_inline: attributes.always_inline, cold: attributes.cold, copy })
+    }
+    Parsed { module: move module, functions: move functions, weights: move weights, mem: move mem, checked: move checked, reached: move reached }
+}
+
+priv fn read_data(mut module: Module, line: str) fails { Refused } {
+    let c: u64 = 1
+    let sym = module.symbol(next_name(line, mut c))
+    expect(line, mut c, "=")?
+    if eat(line, mut c, "external") { return }
+    let linkage: Linkage = .Global
+    loop {
+        if eat(line, mut c, "private") || eat(line, mut c, "internal") { linkage = .Local }
+        else if eat(line, mut c, "hidden") { linkage = .Hidden }
+        else if !(eat(line, mut c, "unnamed_addr") || eat(line, mut c, "constant")) { break }
+    }
+    module.symbols[sym.to_u64()].linkage = linkage
+    expect(line, mut c, "[")?
+    let count = next_number(line, mut c)?.to_u64()
+    expect(line, mut c, "x")?
+    let kind = next_word(line, mut c)
+    expect(line, mut c, "]")?
+    let zero: Datum = match kind {
+        "ptr" => .Null
+        "i64" => .I64(0)
+        "i32" => .I32(0)
+        "i8" => .I8(0)
+        _ => fail refuse("data of $kind")
+    }
+    let items: Vec<Datum> = Vec.with_capacity(count)
+    if eat(line, mut c, "zeroinitializer") {
+        for _ in 0..count { items.push(zero) }
+    } else {
+        expect(line, mut c, "[")?
+        while !eat(line, mut c, "]") {
+            let _ = next_word(line, mut c)
+            skip_space(line, mut c)
+            if starts(line, c, '@') {
+                c += 1
+                items.push(.Ptr(module.symbol(next_name(line, mut c))))
+            } else if eat(line, mut c, "null") { items.push(.Null) } else if eat(line, mut c, "inttoptr") {
+                // A number that shares a table with addresses.
+                expect(line, mut c, "(")?
+                expect(line, mut c, "i64")?
+                items.push(.I64(next_number(line, mut c)?.to_u64()))
+                expect(line, mut c, "to")?
+                expect(line, mut c, "ptr")?
+                expect(line, mut c, ")")?
+            } else {
+                let n = next_number(line, mut c)?
+                items.push(match zero {
+                    .I32(_) => .I32(n.to_u32())
+                    .I8(_) => .I8(n.to_u8())
+                    _ => .I64(n.to_u64())
+                })
+            }
+            let _ = eat(line, mut c, ",")
+        }
+    }
+    module.data.push(Data { sym, items: move items })
+}
+
+/// The value a predecessor gives a block's parameter.
+@derive(Copy)
+priv struct Incoming { to: u32, position: u32, from: u32, value: u32 }
+
+priv struct Reader {
+    f: Func
+    names: Map<str, u32>
+    /// Names that were used before their definition.
+    awaited: Vec<str>
+    labels: Map<str, u32>
+    /// Whether the block's label has come.
+    defined: Vec<bool>
+    block: u32
+    incoming: Vec<Incoming>
+}
+
+/// Reads one function into SSA form, its `alloca`s still in memory.
+pub fn parse_function(text: str, parsed: Parsed, source: Source) -> Func fails { Refused } {
+    let r = Reader {
+        f: Func.new(source.sym)
+        names: Map.new()
+        awaited: []
+        labels: Map.new()
+        defined: []
+        block: 0
+        incoming: []
+    }
+    r.header(text[source.header.0..source.header.1])?
+    let body: view str = text[source.body.0..source.body.1]
+    let at: u64 = 0
+    while at < body.len {
+        let end = body.find_byte_in(at, body.len, '\n')
+        let line = body[at..end].trim_view()
+        at = end + 1
+        if line.is_empty() || line.byte(0) == ';' { continue }
+        if line.byte(line.len - 1) == ':' {
+            let name = line[0..line.len - 1]
+            r.block = r.label(name)
+            if r.defined[r.block.to_u64()] { fail refuse("two blocks named $name") }
+            r.defined[r.block.to_u64()] = true
+            continue
+        }
+        r.line(parsed, line) catch { Refused { why } => fail refuse("$why in `$line`") }
+    }
+    // Rust compiles such a function, with any value there.
+    let awaited: Vec<u32> = []
+    for name in r.awaited {
+        if r.names.lookup_str(name) is .Some(v) && r.f.at(v).op is .Undef { fail refuse("undefined value $name") }
+    }
+    for name in r.awaited {
+        if r.names.lookup_str(name) is .Some(v) && !awaited.contains(v) { awaited.push(v) }
+    }
+    if needs_itself(r.f, move awaited) { fail refuse("a value needs itself") }
+    let Reader { f, labels, defined, incoming, .. } = move r
+    for n in 0..defined.len() {
+        if !defined[n] { fail refuse("undefined label ${labels.keys_view()[n]}") }
+    }
+    connect(mut f, move incoming)?
+    f
+}
+
+/// Whether one of these values is made from itself with no phi between, which would send later steps in circles. Phis
+/// are parameters of their blocks here, and those name no values.
+priv fn needs_itself(f: Func, move from: Vec<u32>) -> bool {
+    if from.is_empty() { return false }
+    // 1 while the values that one is made from are being looked at, 2 after that.
+    let state: Vec<u8> = std.Vec.filled(f.insts.len(), 0u8)
+    let found = false
+    while !found && !from.is_empty() {
+        let v = from.pop() ?? NONE
+        let at = v.to_u64()
+        if state[at] != 0 {
+            state[at] = 2
+            continue
+        }
+        state[at] = 1
+        from.push(v)
+        f.for_each_use(v) { used =>
+            if state[used.to_u64()] == 0 { from.push(used) } else if state[used.to_u64()] == 1 { found = true }
+        }
+    }
+    found
+}
+
+/// Whether the mark of `Func.own` comes next.
+priv fn Reader.reads_own(mut r: Reader, text: str, mut c: u64) -> bool {
+    if !eat(text, mut c, "preserve_nonecc") { return false }
+    r.f.own = true
+    true
+}
+
+priv fn Reader.header(mut r: Reader, text: str) fails { Refused } {
+    let c: u64 = 0
+    expect(text, mut c, "define")?
+    while eat(text, mut c, "internal") || eat(text, mut c, "hidden") || eat(text, mut c, "available_externally")
+        || eat(text, mut c, "fastcc") || eat(text, mut c, "private") || r.reads_own(text, mut c) {}
+    r.f.ret = next_ty(text, mut c)?
+    c = text.find_byte_in(c, text.len, '(') + 1
+    if c > text.len { fail refuse("no parameters") }
+    // Block 0 is the first label. Its name is known only when the body starts, so the first
+    // `label` call makes it.
+    r.f.blocks.push(Block.new())
+    let index: i64 = 0
+    while !eat(text, mut c, ")") {
+        let ty = next_ty(text, mut c)?
+        while eat(text, mut c, "noalias") || eat(text, mut c, "noundef") || eat(text, mut c, "nonnull") {}
+        expect_local(text, mut c)?
+        let name = next_name(text, mut c)
+        let v = r.f.push(Inst.leaf(.Param, ty, index))
+        r.f.blocks[0].params.push(v)
+        r.names.insert_str_view(name, v)
+        index += 1
+        let _ = eat(text, mut c, ",")
+    }
+}
+
+priv fn Reader.label(mut r: Reader, name: str) -> u32 {
+    if r.labels.lookup_str(name) is .Some(b) { return b }
+    if !r.labels.is_empty() { r.f.blocks.push(Block.new()) }
+    let b = (r.f.blocks.len() - 1).to_u32()
+    while r.defined.len() < r.f.blocks.len() { r.defined.push(false) }
+    r.labels.insert_str_view(name, b)
+    b
+}
+
+priv fn Module.known(m: Module, name: str) -> u32 fails { Refused } {
+    m.names.lookup_str(name) ?? fail refuse("unknown symbol $name")
+}
+
+priv fn Reader.add(mut r: Reader, inst: Inst) -> u32 {
+    let v = r.f.push(inst)
+    r.f.blocks[r.block.to_u64()].insts.push(v)
+    v
+}
+
+/// Gives `name` the result of `inst`.
+priv fn Reader.define(mut r: Reader, name: str, inst: Inst) {
+    if r.names.lookup_str(name) is .Some(v) {
+        r.f.insts[v.to_u64()] = inst
+        r.f.blocks[r.block.to_u64()].insts.push(v)
+    } else {
+        let v = r.add(inst)
+        r.names.insert_str_view(name, v)
+    }
+}
+
+priv fn Reader.operand(mut r: Reader, p: Parsed, text: str, mut at: u64, ty: Ty) -> u32 fails { Refused } {
+    skip_space(text, mut at)
+    match if at < text.len { text.byte(at) } else { ' ' } {
+        '%' => {
+            expect_local(text, mut at)?
+            let name = next_name(text, mut at)
+            if r.names.lookup_str(name) is .Some(v) { return v }
+            // Defined further on: its definition fills this record in.
+            let v = r.f.undef(ty)
+            r.names.insert_str_view(name, v)
+            r.awaited.push(name.to_owned())
+            v
+        }
+        '@' => {
+            at += 1
+            let sym = p.module.known(next_name(text, mut at))?
+            r.add(Inst.leaf(.SymAddr, .I64, sym.to_i64()))
+        }
+        '<' => {
+            at += 1
+            let lanes = [0u64, 0u64]
+            for n in 0..2u64 {
+                let lane = next_ty(text, mut at)?
+                let v = r.operand(p, text, mut at, lane)?
+                lanes[n] = r.f.as_const(v) ?? fail refuse("a vector that is not constant")
+                let _ = eat(text, mut at, ",")
+            }
+            expect(text, mut at, ">")?
+            if ty.bits() == 64 { r.f.vconst(ty, lanes[0] | lanes[1] << 32, 0) } else { r.f.vconst(ty, lanes[0], lanes[1]) }
+        }
+        '{' => {
+            at += 1
+            let first = next_ty(text, mut at)?
+            let a = r.operand(p, text, mut at, first)?
+            expect(text, mut at, ",")?
+            let second = next_ty(text, mut at)?
+            let b = r.operand(p, text, mut at, second)?
+            expect(text, mut at, "}")?
+            r.add(Inst.two(.MkPair, .Pair, a, b))
+        }
+        _ => {
+            let word = next_word(text, mut at)
+            match word {
+                "true" => r.f.iconst(ty, 1)
+                "false" | "null" => r.f.iconst(ty, 0)
+                "zeroinitializer" => r.f.vconst(ty, 0, 0)
+                "poison" | "undef" => r.f.undef(ty)
+                _ => {
+                    if ty.is_int() {
+                        let n = integer(word) ?? fail refuse("operand `$word`")
+                        return r.f.iconst(ty, n.to_u64())
+                    }
+                    let bits = float_bits(word) ?? fail refuse("float constant")
+                    if ty is .F32 { bits = std.f64.from_bits(bits).to_f32().to_bits().to_u64() }
+                    r.f.vconst(ty, bits, 0)
+                }
+            }
+        }
+    }
+}
+
+/// The bits of a double written in decimal or as `0x` and its bits.
+priv fn float_bits(word: str) -> Option<u64> {
+    if word.starts_with("0x") { return (try std.num.parse_u64_radix(word[2..], 16)).ok() }
+    if (try std.num.parse_f64(word)).ok() is .Some(value) { .Some(value.to_bits()) } else { .None }
+}
+
+/// A type and an operand of it.
+priv fn Reader.typed(mut r: Reader, p: Parsed, text: str, mut at: u64) -> (Ty, u32) fails { Refused } {
+    let ty = next_ty(text, mut at)?
+    if ty is .Void {
+        // A `<2 x i1>`: the operand was defined above and knows its width.
+        skip_space(text, mut at)
+        ty = .V2I64
+        if starts(text, at, '%') {
+            let name = at + 1
+            if r.names.lookup_str(next_name(text, mut name)) is .Some(v) { ty = r.f.ty(v) }
+        }
+    }
+    let v = r.operand(p, text, mut at, ty)?
+    (ty, v)
+}
+
+/// The number after `mark` in the rest of a line.
+priv fn tag(text: str, at: u64, mark: str) -> Option<u32> {
+    let found = text.find_sub_in(at, text.len, mark)?
+    found += mark.len
+    let id = integer(next_word(text, mut found))?
+    .Some(id.to_u32())
+}
+
+/// What the access at the start of `, align n, !tbaa !n` touches.
+priv fn access_kind(p: Parsed, text: str, at: u64) -> Mem {
+    if tag(text, at, "!tbaa !") is .Some(id) { p.mem.lookup(id) ?? .Any } else { .Any }
+}
+
+priv fn Reader.target(mut r: Reader, text: str, mut at: u64) -> Edge fails { Refused } {
+    expect(text, mut at, "label")?
+    expect_local(text, mut at)?
+    let name = next_name(text, mut at)
+    Edge { to: r.label(name), args: [] }
+}
+
+priv fn Reader.end(mut r: Reader, term: Term, move edges: Vec<Edge>, move cases: Vec<u64>) {
+    let b = r.block.to_u64()
+    r.f.blocks[b].term = term
+    r.f.blocks[b].edges = move edges
+    r.f.blocks[b].cases = move cases
+}
+
+priv fn Reader.line(mut r: Reader, p: Parsed, text: str) fails { Refused } {
+    let c: u64 = 0
+    if starts(text, 0, '%') {
+        expect_local(text, mut c)?
+        let name = next_name(text, mut c)
+        expect(text, mut c, "=")?
+        return r.value(p, name, text, mut c)?
+    }
+    let word = next_word(text, mut c)
+    match word {
+        "store" => {
+            if eat(text, mut c, "<32 x i8> zeroinitializer,") {
+                expect(text, mut c, "ptr")?
+                let address = r.operand(p, text, mut c, .I64)?
+                let zero = r.f.vconst(.V2I64, 0, 0)
+                let mem = access_kind(p, text, c)
+                for offset in [0i64, 16i64] {
+                    let _ = r.add(Inst { op: .Store, ty: .V2I64, mem, args: [address, zero, NONE], imm: offset })
+                }
+                return
+            }
+            let (ty, v) = r.typed(p, text, mut c)?
+            expect(text, mut c, ",")?
+            expect(text, mut c, "ptr")?
+            let address = r.operand(p, text, mut c, .I64)?
+            let _ = r.add(Inst { op: .Store, ty, mem: access_kind(p, text, c), args: [address, v, NONE] })
+        }
+        "br" => {
+            if !eat(text, mut c, "i1") {
+                let to = r.target(text, mut c)?
+                r.end(.Jump, [move to], [])
+                return
+            }
+            let v = r.operand(p, text, mut c, .I1)?
+            expect(text, mut c, ",")?
+            let yes = r.target(text, mut c)?
+            expect(text, mut c, ",")?
+            let no = r.target(text, mut c)?
+            let weight = if tag(text, c, "!prof !") is .Some(id) { p.weights.lookup(id) ?? EVEN } else { EVEN }
+            r.end(.If(v, weight), [move yes, move no], [])
+        }
+        "switch" => {
+            let (ty, v) = r.typed(p, text, mut c)?
+            expect(text, mut c, ",")?
+            let edges: Vec<Edge> = [r.target(text, mut c)?]
+            expect(text, mut c, "[")?
+            let cases: Vec<u64> = []
+            while !eat(text, mut c, "]") {
+                let _ = next_ty(text, mut c)?
+                cases.push(next_number(text, mut c)?.to_u64() & ty.mask())
+                expect(text, mut c, ",")?
+                edges.push(r.target(text, mut c)?)
+            }
+            r.end(.Switch(v), move edges, move cases)
+        }
+        "ret" => {
+            let ty = next_ty(text, mut c)?
+            let v = if ty is .Void { NONE } else { r.operand(p, text, mut c, ty)? }
+            // The value of a `musttail call` leaves with it.
+            let b = r.block.to_u64()
+            let count = r.f.blocks[b].insts.len()
+            if v != NONE && count > 0 && r.f.blocks[b].insts[count - 1] == v {
+                let last = r.f.at(v)
+                if last.op is .Call && last.args[0] == 1 {
+                    r.f.blocks[b].insts.truncate(count - 1)
+                    r.end(.Tail(last.imm.to_u32()), [], [])
+                    return
+                }
+            }
+            r.end(.Ret(v), [], [])
+        }
+        "unreachable" => {}
+        "call" => {
+            let inst = r.call(p, text, mut c, false)?
+            let _ = r.add(inst)
+        }
+        _ => fail refuse("instruction $word")
+    }
+}
+
+priv fn Reader.arguments(mut r: Reader, p: Parsed, text: str, mut at: u64) -> Vec<u32> fails { Refused } {
+    expect(text, mut at, "(")?
+    let args: Vec<u32> = []
+    while !eat(text, mut at, ")") {
+        args.push(r.typed(p, text, mut at)?.1)
+        let _ = eat(text, mut at, ",")
+    }
+    args
+}
+
+priv fn Reader.call(mut r: Reader, p: Parsed, text: str, mut at: u64, tail: bool) -> Inst fails { Refused } {
+    let own = eat(text, mut at, "preserve_nonecc")
+    let _ = eat(text, mut at, "fastcc")
+    let ret = next_ty(text, mut at)?
+    skip_space(text, mut at)
+    let callee: Callee = .Value(NONE)
+    let cold = false
+    if starts(text, at, '@') {
+        at += 1
+        let name = next_name(text, mut at)
+        if name.starts_with("llvm.") {
+            let args = r.arguments(p, text, mut at)?
+            return intrinsic(name[5..], ret, args)?
+        }
+        let sym = p.module.known(name)?
+        callee = .Sym(sym)
+        cold = p.module.symbols[sym.to_u64()].cold
+    } else { callee = .Value(r.operand(p, text, mut at, .I64)?) }
+    let args = r.arguments(p, text, mut at)?
+    let keeps = eat(text, mut at, ", !keeps")
+    r.f.calls.push(CallInfo { callee, args: move args, cold, own, keeps })
+    // `ret` reads the mark of a tail call above; calls keep their operands in `calls`.
+    Inst { op: .Call, ty: ret, args: [if tail { 1 } else { 0 }, NONE, NONE], imm: r.f.calls.len().to_i64() - 1 }
+}
+
+priv fn intrinsic(name: str, ret: Ty, args: Vec<u32>) -> Inst fails { Refused } {
+    let kind: view str = name[0..name.find_byte_in(0, name.len, '.')]
+    let op: Op = match kind {
+        "bswap" => .Bswap
+        "umin" => .Umin
+        "umax" => .Umax
+        "smin" => .Smin
+        "smax" => .Smax
+        "fma" => .Fma
+        // Nothing here reorders arithmetic: the same value.
+        "arithmetic" if name.starts_with("arithmetic.fence") => .Bitcast
+        "fabs" => .Fabs
+        "ctlz" => .Clz
+        "cttz" => .Ctz
+        "fptosi" => .FptosiSat
+        "fshl" => {
+            if args[0] == args[1] { return Inst.two(.Rotl, ret, args[0], args[2]) }
+            fail refuse("intrinsic $name")
+        }
+        "fshr" => if ret is .I64 { .Fshr } else { fail refuse("intrinsic $name") }
+        "vector" => if name.contains("reduce.and") { .AllOf } else if name.contains("reduce.or") { .AnyOf } else {
+            fail refuse("intrinsic $name")
+        }
+        _ => fail refuse("intrinsic $name")
+    }
+    let inst = Inst.leaf(op, ret, 0)
+    for n in 0..op.arg_count() { inst.args[n] = args[n] }
+    inst
+}
+
+priv fn binary(word: str) -> Option<Op> {
+    match word {
+        "add" => .Some(.Add)
+        "sub" => .Some(.Sub)
+        "mul" => .Some(.Mul)
+        "udiv" => .Some(.Udiv)
+        "sdiv" => .Some(.Sdiv)
+        "and" => .Some(.And)
+        "or" => .Some(.Or)
+        "xor" => .Some(.Xor)
+        "shl" => .Some(.Shl)
+        "lshr" => .Some(.Lshr)
+        "ashr" => .Some(.Ashr)
+        "fadd" => .Some(.Fadd)
+        "fsub" => .Some(.Fsub)
+        "fmul" => .Some(.Fmul)
+        "fdiv" => .Some(.Fdiv)
+        _ => .None
+    }
+}
+
+/// The line `%name = ...` from after its `=`.
+priv fn Reader.value(mut r: Reader, p: Parsed, name: str, text: str, mut at: u64) fails { Refused } {
+    let word = next_word(text, mut at)
+    if binary(word) is .Some(op) {
+        while eat(text, mut at, "nuw") || eat(text, mut at, "nsw") || eat(text, mut at, "exact") || eat(text, mut at, "disjoint") {}
+        let (ty, a) = r.typed(p, text, mut at)?
+        expect(text, mut at, ",")?
+        let b = r.operand(p, text, mut at, ty)?
+        r.define(name, Inst.two(op, ty, a, b))
+        return
+    }
+    if word == "phi" { return r.phi(p, name, text, mut at)? }
+    let inst = match word {
+        "alloca" => {
+            let count: u32 = 1
+            if eat(text, mut at, "[") {
+                count = next_number(text, mut at)?.to_u32()
+                expect(text, mut at, "x")?
+            }
+            let ty = next_ty(text, mut at)?
+            r.f.slots.push(std.num.max(ty.bytes(), 1) * count)
+            Inst.leaf(.SlotAddr, .I64, r.f.slots.len().to_i64() - 1)
+        }
+        "load" => {
+            let ty = next_ty(text, mut at)?
+            expect(text, mut at, ",")?
+            expect(text, mut at, "ptr")?
+            let address = r.operand(p, text, mut at, .I64)?
+            Inst { op: .Load, ty, mem: access_kind(p, text, at), args: [address, NONE, NONE] }
+        }
+        "getelementptr" => r.element(p, text, mut at)?
+        "icmp" => {
+            let condition = next_word(text, mut at)
+            let cc: Cc = match condition {
+                "eq" => .Eq
+                "ne" => .Ne
+                "ult" => .Ult
+                "ule" => .Ule
+                "ugt" => .Ugt
+                "uge" => .Uge
+                "slt" => .Slt
+                "sle" => .Sle
+                "sgt" => .Sgt
+                "sge" => .Sge
+                _ => fail refuse("icmp $condition")
+            }
+            let (ty, a) = r.typed(p, text, mut at)?
+            expect(text, mut at, ",")?
+            let b = r.operand(p, text, mut at, ty)?
+            Inst.two(.Icmp(cc), if ty.is_vector() { ty } else { .I1 }, a, b)
+        }
+        "fcmp" => {
+            let cc = float_condition(next_word(text, mut at))?
+            let (ty, a) = r.typed(p, text, mut at)?
+            expect(text, mut at, ",")?
+            let b = r.operand(p, text, mut at, ty)?
+            let ret: Ty = match ty {
+                .V2F32 => .V2I32
+                .V2F64 => .V2I64
+                .F32 | .F64 => .I1
+                _ => fail refuse("fcmp of ${ty.name()}")
+            }
+            Inst.two(.Fcmp(cc), ret, a, b)
+        }
+        "select" => {
+            let condition = r.typed(p, text, mut at)?.1
+            expect(text, mut at, ",")?
+            let (ty, a) = r.typed(p, text, mut at)?
+            expect(text, mut at, ",")?
+            let b = r.typed(p, text, mut at)?.1
+            Inst.three(.Select, ty, condition, a, b)
+        }
+        "zext" | "sext" | "trunc" | "bitcast" | "inttoptr" | "ptrtoint" | "fpext" | "fptrunc" | "sitofp" | "fptosi" => {
+            let (from, a) = r.typed(p, text, mut at)?
+            expect(text, mut at, "to")?
+            let ty = next_ty(text, mut at)?
+            let op: Op = match word {
+                "zext" => .Zext
+                "sext" => .Sext
+                "trunc" => .Trunc
+                "fpext" => .Fpext
+                "fptrunc" => .Fptrunc
+                "sitofp" => .Sitofp
+                // Where the result does not fit, any will do.
+                "fptosi" => .FptosiSat
+                "bitcast" | "inttoptr" | "ptrtoint" => .Bitcast
+                _ => fail refuse("instruction $word")
+            }
+            if op is .Bitcast && from.bits() != ty.bits() { fail refuse("bitcast width") }
+            Inst.one(op, ty, a)
+        }
+        "fneg" => {
+            let (ty, a) = r.typed(p, text, mut at)?
+            Inst.one(.Fneg, ty, a)
+        }
+        "insertelement" => {
+            let (ty, a) = r.typed(p, text, mut at)?
+            expect(text, mut at, ",")?
+            let v = r.typed(p, text, mut at)?.1
+            Inst { op: .SetLane, ty, args: [a, v, NONE], imm: lane_index(text, mut at)? }
+        }
+        "extractelement" => {
+            let (ty, a) = r.typed(p, text, mut at)?
+            Inst { op: .Lane, ty: ty.lane(), args: [a, NONE, NONE], imm: lane_index(text, mut at)? }
+        }
+        "shufflevector" => r.shuffle(p, text, mut at)?
+        "extractvalue" => {
+            expect(text, mut at, "{")?
+            let second = pair_second(text, mut at)?
+            let pair = r.operand(p, text, mut at, .Pair)?
+            expect(text, mut at, ",")?
+            let part = next_number(text, mut at)?
+            Inst { op: .Part, ty: if part == 0 { .I64 } else { second }, args: [pair, NONE, NONE], imm: part }
+        }
+        "insertvalue" => {
+            expect(text, mut at, "{")?
+            let second = pair_second(text, mut at)?
+            let pair = r.operand(p, text, mut at, .Pair)?
+            expect(text, mut at, ",")?
+            let v = r.typed(p, text, mut at)?.1
+            expect(text, mut at, ",")?
+            let first = next_number(text, mut at)? == 0
+            let other = r.f.undef(if first { second } else { .I64 })
+            let old = r.f.at(pair)
+            if old.op is .MkPair { other = old.args[if first { 1u64 } else { 0u64 }] }
+            if first { Inst.two(.MkPair, .Pair, v, other) } else { Inst.two(.MkPair, .Pair, other, v) }
+        }
+        "call" => r.call(p, text, mut at, false)?
+        "tail" | "musttail" => {
+            expect(text, mut at, "call")?
+            r.call(p, text, mut at, true)?
+        }
+        _ => fail refuse("instruction $word")
+    }
+    r.define(name, inst)
+}
+
+/// The lane after `, i32`.
+priv fn lane_index(text: str, mut at: u64) -> i64 fails { Refused } {
+    expect(text, mut at, ",")?
+    let _ = next_ty(text, mut at)?
+    next_number(text, mut at)?
+}
+
+priv fn float_condition(word: str) -> Fcc fails { Refused } {
+    let kind: view str = word[std.num.min(1u64, word.len)..]
+    let bits: u8 = match kind {
+        "eq" => EQ
+        "gt" => GT
+        "ge" => GT | EQ
+        "lt" => LT
+        "le" => LT | EQ
+        "ne" => LT | GT
+        "rd" => LT | GT | EQ
+        "no" => 0
+        _ => fail refuse("fcmp $kind")
+    }
+    Fcc { bits: if word.byte(0) == 'u' { bits | UN } else { bits } }
+}
+
+/// The address a `getelementptr` computes. Its last index scales by an element; an array index
+/// before it is zero.
+priv fn Reader.element(mut r: Reader, p: Parsed, text: str, mut at: u64) -> Inst fails { Refused } {
+    let _ = eat(text, mut at, "inbounds")
+    let array = eat(text, mut at, "[")
+    if array {
+        let _ = next_number(text, mut at)?
+        expect(text, mut at, "x")?
+    }
+    let scale = next_ty(text, mut at)?.bytes()
+    if array { expect(text, mut at, "]")? }
+    expect(text, mut at, ",")?
+    expect(text, mut at, "ptr")?
+    let base = r.operand(p, text, mut at, .I64)?
+    if array && lane_index(text, mut at)? != 0 { fail refuse("array index") }
+    expect(text, mut at, ",")?
+    let (ty, index) = r.typed(p, text, mut at)?
+    if !(ty is .I64) { index = r.add(Inst.one(.Sext, .I64, index)) }
+    if scale != 1 {
+        let shift = r.f.iconst(.I64, scale.trailing_zeros().to_u64())
+        index = r.add(Inst.two(.Shl, .I64, index, shift))
+    }
+    Inst.two(.Add, .I64, base, index)
+}
+
+priv fn Reader.shuffle(mut r: Reader, p: Parsed, text: str, mut at: u64) -> Inst fails { Refused } {
+    let (ty, a) = r.typed(p, text, mut at)?
+    expect(text, mut at, ",")?
+    let b = r.typed(p, text, mut at)?.1
+    expect(text, mut at, ",")?
+    expect(text, mut at, "<2 x i32>")?
+    let lanes = [0i64, 0i64]
+    if !eat(text, mut at, "zeroinitializer") {
+        expect(text, mut at, "<")?
+        for n in 0..2u64 {
+            let _ = next_ty(text, mut at)?
+            lanes[n] = next_number(text, mut at)?
+            let _ = eat(text, mut at, ",")
+        }
+    }
+    Inst {
+        op: .Shuffle
+        ty
+        args: [if lanes[0] < 2 { a } else { b }, if lanes[1] < 2 { a } else { b }, NONE]
+        imm: (lanes[0] & 1) | (lanes[1] & 1) << 1
+    }
+}
+
+priv fn Reader.phi(mut r: Reader, p: Parsed, name: str, text: str, mut at: u64) fails { Refused } {
+    let ty = next_ty(text, mut at)?
+    let to = r.block
+    let b = to.to_u64()
+    let position = r.f.blocks[b].params.len().to_u32()
+    r.define(name, Inst.leaf(.Param, ty, position.to_i64()))
+    let last = r.f.blocks[b].insts.len() - 1
+    r.f.blocks[b].params.push(r.f.blocks[b].insts[last])
+    r.f.blocks[b].insts.truncate(last)
+    loop {
+        expect(text, mut at, "[")?
+        let value = r.operand(p, text, mut at, ty)?
+        expect(text, mut at, ",")?
+        expect_local(text, mut at)?
+        let from = r.label(next_name(text, mut at))
+        expect(text, mut at, "]")?
+        r.incoming.push(Incoming { to, position, from, value })
+        if !eat(text, mut at, ",") { return }
+    }
+}
+
+/// Moves what the phis said onto the edges.
+priv fn connect(mut f: Func, move incoming: Vec<Incoming>) fails { Refused } {
+    incoming.sort_by_key { i => (i.to, i.position) }
+    // Two edges between the same blocks appear twice, with the same value.
+    for i in incoming {
+        let from = i.from.to_u64()
+        for e in 0..f.blocks[from].edges.len() {
+            if f.blocks[from].edges[e].to == i.to { f.blocks[from].edges[e].args.push(i.value) }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for e in 0..f.blocks[b].edges.len() {
+            let want = f.blocks[f.blocks[b].edges[e].to.to_u64()].params.len()
+            if f.blocks[b].edges[e].args.len() < want { fail refuse("a phi misses a source") }
+        }
+    }
+    // A source that names a block twice pushed each value twice: keep one of each.
+    for b in 0..f.blocks.len() {
+        for e in 0..f.blocks[b].edges.len() {
+            let want = f.blocks[f.blocks[b].edges[e].to.to_u64()].params.len()
+            let given = f.blocks[b].edges[e].args.len()
+            if want == 0 || given <= want { continue }
+            let step = given / want
+            let kept = (given + step - 1) / step
+            for n in 0..kept {
+                f.blocks[b].edges[e].args[n] = f.blocks[b].edges[e].args[n * step]
+            }
+            f.blocks[b].edges[e].args.truncate(kept)
+        }
+    }
+}
+
+test "a value without a definition is refused" {
+    // The sum is used by the phi above it, as in any loop.
+    let text = "define i32 @f(i32 %a) {\nstart:\n  br label %again\nagain:\n  %n = phi i32 [ 0, %start ], [ %sum, %again ]\n  %sum = add i32 %n, 1\n  %more = icmp ult i32 %sum, %a\n  br i1 %more, label %again, label %done\ndone:\n  ret i32 %sum\n}\n"
+    let said: Vec<str> = []
+    for one in [text, text.replace("ret i32 %sum", "ret i32 %c"), text.replace("[ %sum,", "[ %d,")] {
+        try {
+            let out = compile(one, .MacosArm64)?
+            said.push(if out.complete() { "taken" } else { out.rejected[0].1.clone() })
+        } catch { Refused { why } => { said.push(why.clone()) } }
+    }
+    assert said == ["taken", "undefined value c", "undefined value d"]
+}
+
+test "a value made from itself is refused" {
+    // Only a phi may name a value that comes after it and depends on it.
+    let head = "define i32 @f(i32 %p) {\nstart:\n"
+    let bodies = [
+        "  %a = add i32 %b, 1\n  %b = add i32 %a, 2\n  ret i32 %a\n}\n"
+        "  %a = add i32 %a, 1\n  ret i32 %p\n}\n"
+        "  %c = icmp eq i32 %p, 0\n  br i1 %c, label %one, label %two\none:\n  %a = xor i32 %b, 1\n  br label %two\ntwo:\n  %b = call i32 @f(i32 %a)\n  ret i32 %b\n}\n"
+    ]
+    for body in bodies {
+        let said = try {
+            let out = compile("$head$body", .MacosArm64)?
+            if out.complete() { "taken" } else { out.rejected[0].1.clone() }
+        } catch { Refused { why } => why.clone() }
+        assert said == "a value needs itself"
+    }
+}

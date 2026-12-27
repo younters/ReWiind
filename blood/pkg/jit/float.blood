@@ -1,0 +1,660 @@
+/// Floating point without a call, in the state games run in: rounding to nearest, no exceptions
+/// enabled, and FX and XX of FPSCR set. Results and FPSCR are those of the `ppc` package, which
+/// does what the code here cannot decide.
+///
+/// Single and paired results are computed as doubles and then rounded to single. That gives the
+/// right result, and tells FR and FI, unless the low bits of the double are zero or halfway between
+/// two singles. Then `ExactFloat` looks whether the double was exact.
+namespace jit
+
+const VA: u32 = 0
+const VB: u32 = 1
+const VC: u32 = 2
+/// The result as a double, in both lanes.
+const WIDE: u32 = 3
+/// `WIDE` rounded to single and widened again.
+const ROUNDED: u32 = 4
+const V5: u32 = 5
+const V6: u32 = 6
+/// Constants that stay until the next call: the magnitudes between which every single and its
+/// neighbours are normal, and the sign bit.
+const V_MIN: u32 = 16
+const V_MAX: u32 = 17
+const V_SIGN: u32 = 18
+const EXACT: u32 = 19
+const V20: u32 = 20
+const V21: u32 = 21
+const V22: u32 = 22
+const V23: u32 = 23
+
+/// Two to the power of -125, 127 and -900. Products and dividends above the last leave a remainder
+/// that a double holds exactly.
+const MIN_NORMAL: u64 = 0x3820_0000_0000_0000
+const MAX_NORMAL: u64 = 0x47e0_0000_0000_0000
+const TINY: u64 = 0x07b0_0000_0000_0000
+const TWO_31: u64 = 0x41e0_0000_0000_0000
+
+const FX_XX: u32 = 0x8200_0000
+/// FX, FEX, XX, the exception enables and the rounding mode.
+const STATE_MASK: u32 = 0xc200_00fb
+/// FR, FI and FPRF in FPSCR.
+const RESULT_AT: u32 = 12
+const RESULT_BITS: u32 = 7
+const FI_BIT: u32 = 5
+const FR_BIT: u32 = 6
+
+const HID2: u16 = 920
+
+/// The helper's operation behind an inline one, for another state than the usual one or a result
+/// that the inline code cannot decide.
+@derive(Copy)
+struct FloatCall {
+    label: Label
+    resume: Label
+    abort: Label
+    /// For the operation that checks the state for the rest of the block: where to leave after it
+    /// if the state is still another.
+    recheck: Option<Label>
+    op: ppc.Float
+    constants: bool
+    live: u32
+}
+
+/// A result whose double may be exact.
+@derive(Copy)
+struct ExactFloat {
+    label: Label
+    resume: Label
+    call: Label
+    op: ppc.Float
+    /// Whether nothing can see the operation's FPSCR bits.
+    dead: bool
+}
+
+/// A sum or product of doubles that is no normal number, or not exact.
+@derive(Copy)
+struct OddDouble {
+    odd: Label
+    inexact: Label
+    /// Goes on with the result in `T5` and its FR, FI and FPRF in `T6`.
+    store: Label
+    call: Label
+    sum: bool
+}
+
+/// Whether the arithmetic works on both lanes.
+fn is_paired(f: ppc.Float) -> bool { f.precision == .Pair && !(f.op is .Sum(_)) }
+
+fn is_arithmetic(op: ppc.FloatOp) -> bool {
+    op is .Add | .Sub | .Mul | .Div | .Madd | .Msub | .Nmadd | .Nmsub | .Round | .Reciprocal | .ReciprocalSqrt
+        | .Sum(_) | .MulScalar(_) | .MaddScalar(_)
+}
+
+fn is_inline(f: ppc.Float) -> bool {
+    if f.record { return false }
+    let pair = f.precision == .Pair
+    match f.op {
+        .Add | .Sub | .Mul | .Div | .Madd | .Msub | .Nmadd | .Nmsub => f.precision != .Double
+        .Round => f.precision == .Single
+        .Sum(lane) | .MulScalar(lane) | .MaddScalar(lane) => pair && lane < 2
+        .Merge(a, b) => pair && a < 2 && b < 2
+        .Move | .Neg | .Abs | .Nabs | .Select | .Compare { .. } => true
+        .Convert(to_zero) => to_zero && !pair
+        _ => false
+    }
+}
+
+fn writes_state(op: ppc.FloatOp) -> bool { op is .WriteStatus(_) | .SetStatusBit(_) | .MoveStatusField | .StatusImmediate }
+
+/// Whether arithmetic overwrites FR, FI and FPRF before the block can end or anything can read
+/// them.
+fn result_is_dead(insns: [Insn], after: u64) -> bool {
+    for i in after + 1..insns.len() {
+        match insns[i].op {
+            .Float(next) => {
+                if is_arithmetic(next.op) { return true }
+                let keeps = next.op is .Merge(_, _) | .Move | .Neg | .Abs | .Nabs | .Select | .Compare { .. } | .Convert(_)
+                if !keeps || next.record { return false }
+            }
+            .Noop { supervisor } => { if supervisor { return false } }
+            .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. } | .CrField { .. } => {}
+            _ => return false
+        }
+    }
+    false
+}
+
+/// The operation as the argument of the helper.
+pub fn pack_float(f: ppc.Float) -> u64 {
+    let first: u8 = 0
+    let second: u8 = 0
+    let tag: u64 = match f.op {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .Div => 3
+        .Madd => 4
+        .Msub => 5
+        .Nmadd => 6
+        .Nmsub => 7
+        .Reciprocal => 8
+        .ReciprocalSqrt => 9
+        .Abs => 10
+        .Neg => 11
+        .Nabs => 12
+        .Move => 13
+        .Select => 14
+        .Round => 15
+        .Convert(to_zero) => {
+            first = if to_zero { 1 } else { 0 }
+            16
+        }
+        .Compare { ordered, lane } => {
+            first = if ordered { 1 } else { 0 }
+            second = lane
+            17
+        }
+        .Merge(a, b) => {
+            first = a
+            second = b
+            18
+        }
+        .Sum(lane) => {
+            first = lane
+            19
+        }
+        .MulScalar(lane) => {
+            first = lane
+            20
+        }
+        .MaddScalar(lane) => {
+            first = lane
+            21
+        }
+        .ReadStatus => 22
+        .WriteStatus(mask) => {
+            first = mask
+            23
+        }
+        .SetStatusBit(value) => {
+            first = if value { 1 } else { 0 }
+            24
+        }
+        .MoveStatusField => 25
+        .StatusImmediate => 26
+    }
+    let precision: u64 = match f.precision {
+        .Double => 0
+        .Single => 1
+        .Pair => 2
+    }
+    tag | (precision << 6) | (first.to_u64() << 8) | (second.to_u64() << 16) | (f.dst.to_u64() << 24)
+        | (f.a.to_u64() << 32) | (f.b.to_u64() << 40) | (f.c.to_u64() << 48) | (if f.record { 1 } else { 0 } << 56)
+}
+
+@inline
+fn Lowering.fpr(c: Lowering, reg: u8, lane: u8) -> u32 { c.at.fpr + 16 * reg.to_u32() + 8 * lane.to_u32() }
+
+fn Lowering.load_pair(mut c: Lowering, vd: u32, reg: u8) { c.a.simd_memory(V_LDR_Q, vd, R_RECORD, c.fpr(reg, 0), 16) }
+fn Lowering.store_pair(mut c: Lowering, vd: u32, reg: u8) { c.a.simd_memory(V_STR_Q, vd, R_RECORD, c.fpr(reg, 0), 16) }
+fn Lowering.load_lane(mut c: Lowering, vd: u32, reg: u8, lane: u8) {
+    c.a.simd_memory(V_LDR_D, vd, R_RECORD, c.fpr(reg, lane), 8)
+}
+
+/// Puts a double into both lanes.
+fn Assembler.fill(mut a: Assembler, vd: u32, bits: u64) {
+    a.mov_imm64(T0, bits)
+    a.simd(V_DUP_2D_X, vd, T0, 0)
+}
+
+fn Lowering.load_float_constants(mut c: Lowering) {
+    c.a.fill(V_MIN, MIN_NORMAL)
+    c.a.fill(V_MAX, MAX_NORMAL)
+    c.a.fill(V_SIGN, 1u64 << 63)
+}
+
+/// Goes to `other` unless floating point and paired singles are on and FPSCR is in the usual state.
+fn Lowering.check_float_state(mut c: Lowering, other: Label) {
+    c.a.ldr32(T0, R_RECORD, c.at.msr)
+    c.a.tst32_imm(T0, ppc.MSR_FP)
+    c.a.b_if(.Eq, other)
+    c.a.ldr32(T0, R_RECORD, c.spr(HID2))
+    c.a.tst32_imm(T0, ppc.HID2_PSE)
+    c.a.b_if(.Eq, other)
+    c.a.ldr32(T0, R_RECORD, c.at.fpscr)
+    c.a.mov_imm32(T1, STATE_MASK)
+    c.a.and32(T0, T0, T1)
+    c.a.mov_imm32(T1, FX_XX)
+    c.a.cmp32(T0, T1)
+    c.a.b_if(.Ne, other)
+}
+
+fn Lowering.float(mut c: Lowering, f: ppc.Float, insns: [Insn], index: u64, done: Count) {
+    let pc = insns[index].pc
+    let ran = index.to_u32()
+    assert c.deferred.is_none()
+    c.flags = .None
+    let doubles: Option<u32> = if !f.record && f.precision == .Double && f.op is .Add | .Sub | .Mul && c.setting.layout.enable is .Some(at) { .Some(at.float_ops) } else { .None }
+    if !is_inline(f) && doubles.is_none() {
+        let live = c.guests.live()
+        let changed = c.guests.changed()
+        let abort = c.a.label()
+        c.call_float(f, live, abort)
+        c.push_abort(abort, pc, ran, changed)
+        if writes_state(f.op) { c.float_ready = false }
+        c.float_constants = false
+        return
+    }
+    let (call, resume, abort) = (c.a.label(), c.a.label(), c.a.label())
+    let changed = c.guests.changed()
+    let recheck: Option<Label> = .None
+    if !c.float_ready { c.check_float_state(call) }
+    // In another state a block of doubles goes on with calls, as Rust's does.
+    if !c.float_ready && doubles.is_none() {
+        let label = c.a.label()
+        c.stubs.push(.SideExit(SideExit {
+            label, branch: pc, ran: ran + 1, done, target: .Some(pc.wrapping_add(4)), changed, deferred: .None
+        }))
+        recheck = .Some(label)
+        c.float_ready = true
+    }
+    match f.op {
+        .Move | .Neg | .Abs | .Nabs | .Select => c.float_bits(f)
+        .Merge(first, second) => c.merge(f, first, second)
+        .Compare { lane, .. } => c.float_compare(f, lane, call)
+        .Convert(_) => c.truncate(f, call)
+        _ => {
+            let dead = result_is_dead(insns, index)
+            if doubles is .Some(counts) { c.double_arithmetic(f, dead, counts, call) } else { c.arithmetic(f, dead, resume, call) }
+        }
+    }
+    c.a.bind(resume)
+    let live = c.guests.live()
+    c.stubs.push(.FloatCall(FloatCall { label: call, resume, abort, recheck, op: f, constants: c.float_constants, live }))
+    c.push_abort(abort, pc, ran, changed)
+}
+
+fn Lowering.merge(mut c: Lowering, f: ppc.Float, first: u8, second: u8) {
+    c.a.ldr64(T0, R_RECORD, c.fpr(f.a, first))
+    c.a.ldr64(T1, R_RECORD, c.fpr(f.b, second))
+    c.a.str64(T0, R_RECORD, c.fpr(f.dst, 0))
+    c.a.str64(T1, R_RECORD, c.fpr(f.dst, 1))
+}
+
+/// Operations that round nothing.
+fn Lowering.float_bits(mut c: Lowering, f: ppc.Float) {
+    if f.op == .Select {
+        c.load_operand(VA, f.a, f.precision)
+        c.load_operand(VB, f.b, f.precision)
+        c.load_operand(VC, f.c, f.precision)
+        c.a.simd(V_FCMGE0_2D, VA, VA, 0)
+        c.a.simd(V_BSL, VA, VC, VB)
+    } else {
+        c.load_operand(VA, f.b, f.precision)
+        if f.op is .Abs | .Nabs { c.a.simd(V_FABS_2D, VA, VA, 0) }
+        if f.op is .Neg | .Nabs { c.a.simd(V_FNEG_2D, VA, VA, 0) }
+    }
+    if f.precision == .Pair { c.store_pair(VA, f.dst) }
+    else { c.a.simd_memory(V_STR_D, VA, R_RECORD, c.fpr(f.dst, 0), 8) }
+}
+
+fn Lowering.load_operand(mut c: Lowering, vd: u32, reg: u8, precision: ppc.Precision) {
+    if precision == .Pair { c.load_pair(vd, reg) } else { c.load_lane(vd, reg, 0) }
+}
+
+fn Lowering.float_compare(mut c: Lowering, f: ppc.Float, lane: u8, call: Label) {
+    c.load_lane(VA, f.a, lane)
+    c.load_lane(VB, f.b, lane)
+    c.a.simd(V_FCMP_D, 0, VA, VB)
+    c.a.b_if(.Vs, call)
+    c.a.mov_imm32(T5, 8)
+    c.a.mov_imm32(T6, 4)
+    c.a.csel32(T5, T5, T6, .Lt)
+    c.a.mov_imm32(T6, 2)
+    c.a.csel32(T5, T6, T5, .Eq)
+    c.a.ldr32(T7, R_RECORD, c.at.cr)
+    c.a.bfi32(T7, T5, 28 - (f.dst >> 2).to_u32() * 4, 4)
+    c.a.str32(T7, R_RECORD, c.at.cr)
+    c.replace_status(T7, T5, RESULT_AT, 4)
+}
+
+/// `fctiwz` of a value whose magnitude is below 2^31.
+fn Lowering.truncate(mut c: Lowering, f: ppc.Float, call: Label) {
+    c.load_lane(VA, f.b, 0)
+    c.a.simd(V_FABS_D, VB, VA, 0)
+    c.a.simd(V_FMOV_X_D, T5, VB, 0)
+    c.a.mov_imm64(T6, TWO_31)
+    c.a.cmp64(T5, T6)
+    c.a.b_if(.Cs, call)
+    c.a.simd(V_FCVTZS_W_D, T5, VA, 0)
+    c.a.simd(V_FRINTZ_D, VB, VA, 0)
+    c.a.simd(V_FCMP_D, 0, VB, VA)
+    c.a.cset32(T6, .Ne)
+    c.replace_status(T7, T6, RESULT_AT + FI_BIT, 2)
+    c.a.mov_imm64(T6, 0xfff8_0000_0000_0000)
+    c.a.orr64(T5, T5, T6)
+    c.a.str64(T5, R_RECORD, c.fpr(f.dst, 0))
+}
+
+/// Puts bits of `from` into FPSCR.
+fn Lowering.replace_status(mut c: Lowering, scratch: u32, from: u32, low: u32, width: u32) {
+    c.a.ldr32(scratch, R_RECORD, c.at.fpscr)
+    c.a.bfi32(scratch, from, low, width)
+    c.a.str32(scratch, R_RECORD, c.at.fpscr)
+}
+
+fn Lowering.arithmetic(mut c: Lowering, f: ppc.Float, dead: bool, resume: Label, call: Label) {
+    if !c.float_constants {
+        c.load_float_constants()
+        c.float_constants = true
+    }
+    c.wide_result(f)
+    c.a.simd(V_FCVTN_2S, ROUNDED, WIDE, 0)
+    c.a.simd(V_FCVTL_2D, ROUNDED, ROUNDED, 0)
+    c.a.lanes_in_range()
+    // Move the bits that a single drops to the top.
+    if dead {
+        c.a.simd(V_SHL_2D_35, V6, WIDE, 0)
+        c.a.simd(V_CMEQ_2D, V6, V6, V_SIGN)
+    } else {
+        c.a.simd(V_SHL_2D_36, V6, WIDE, 0)
+        c.a.simd(V_CMEQ0_2D, V6, V6, 0)
+    }
+    c.a.simd(V_BIC, V5, V5, V6)
+    let exact = c.a.label()
+    if dead { c.a.need_both_lanes(exact) } else {
+        c.a.simd(V_FACGT_2D, V6, ROUNDED, WIDE)
+        c.a.simd(V_UZP1_4S, V5, V5, V6)
+        c.a.simd(V_XTN_4H, V5, V5, 0)
+        c.a.simd(V_FMOV_X_D, T7, V5, 0)
+        c.a.cmn32_imm(T7, 1)
+        c.a.b_if(.Ne, exact)
+    }
+    c.store_rounded(f)
+    if !dead {
+        // Inexact in every lane, and FR if any lane was rounded up. The result is normal.
+        c.a.lsr64_imm(T7, T7, 32)
+        c.a.cmp32_imm(T7, 0)
+        c.a.cset32(T7, .Ne)
+        c.a.simd(V_FMOV_X_D, T6, ROUNDED, 0)
+        c.a.lsr64_imm(T6, T6, 63)
+        c.a.orr32_shifted(T6, T6, T7, .Left, FR_BIT - 2)
+        c.a.lsl32_imm(T6, T6, 2)
+        c.a.add32_imm(T6, T6, (1 << FI_BIT) + 4)
+        c.replace_status(T5, T6, RESULT_AT, RESULT_BITS)
+    }
+    c.stubs.push(.ExactFloat(ExactFloat { label: exact, resume, call, op: f, dead }))
+}
+
+/// The least exponent of a product whose remainder a double holds exactly: that of `TINY`.
+const LEAST_PRODUCT: u32 = 123
+
+/// A sum or product of doubles. It is rounded once, so what rounding dropped is all that FR and FI need, and the host has
+/// instructions that give it. Conversions of integers end in such a sum, which is exact.
+fn Lowering.double_arithmetic(mut c: Lowering, f: ppc.Float, dead: bool, counts: u32, call: Label) {
+    let sum = f.op != .Mul
+    let (odd, inexact, store) = (c.a.label(), c.a.label(), c.a.label())
+    let least = if sum { 1u32 } else { LEAST_PRODUCT }
+    c.load_lane(VA, f.a, 0)
+    if sum { c.load_lane(VB, f.b, 0) } else { c.load_lane(VC, f.c, 0) }
+    c.a.simd(if f.op == .Add { V_FADD_D } else if sum { V_FSUB_D } else { V_FMUL_D }, WIDE, VA, if sum { VB } else { VC })
+    c.a.simd(V_FMOV_X_D, T5, WIDE, 0)
+    // Neither the least exponent nor the greatest. The greatest is that of NaN and infinity. The one below it is refused
+    // too, as a step of TwoSum could overflow beside such a result; that is caution, no known input needs it.
+    c.a.add64(T6, T5, T5)
+    c.a.lsr64_imm(T6, T6, 53)
+    c.a.sub32_imm(T6, T6, least)
+    c.a.cmp32_imm(T6, 2046 - least)
+    c.a.b_if(.Cs, odd)
+    if !dead {
+        if sum {
+            // Knuth's TwoSum.
+            c.a.simd(V_FSUB_D, V22, WIDE, VA)
+            c.a.simd(V_FSUB_D, V23, WIDE, V22)
+            c.a.simd(V_FSUB_D, V23, VA, V23)
+            if f.op == .Add {
+                c.a.simd(V_FSUB_D, V22, VB, V22)
+                c.a.simd(V_FADD_D, EXACT, V23, V22)
+            } else {
+                c.a.simd(V_FADD_D, V22, VB, V22)
+                c.a.simd(V_FSUB_D, EXACT, V23, V22)
+            }
+        } else { c.a.simd(V_FNMSUB_D | (WIDE << 10), EXACT, VA, VC) }
+        c.a.simd(V_FCMP_ZERO_D, 0, EXACT, 0)
+        c.a.b_if(.Ne, inexact)
+        c.a.lsr64_imm(T6, T5, 63)
+        c.a.lsl32_imm(T6, T6, 2)
+        c.a.add32_imm(T6, T6, 4)
+    }
+    c.a.bind(store)
+    c.a.str64(T5, R_RECORD, c.fpr(f.dst, 0))
+    if !dead { c.replace_status(T7, T6, RESULT_AT, RESULT_BITS) }
+    c.a.ldr64(T7, R_RECORD, counts)
+    c.a.add64_imm(T7, T7, 1)
+    c.a.str64(T7, R_RECORD, counts)
+    c.stubs.push(.OddDouble(OddDouble { odd, inexact, store, call, sum }))
+}
+
+fn Lowering.finish_double(mut c: Lowering, s: OddDouble) {
+    // A sum of zero is exact.
+    c.a.bind(s.odd)
+    if s.sum {
+        c.a.add64(T6, T5, T5)
+        c.a.cmp64(T6, ZR)
+        c.a.b_if(.Ne, s.call)
+        c.a.lsr64_imm(T6, T5, 63)
+        c.a.lsl32_imm(T6, T6, 4)
+        c.a.add32_imm(T6, T6, 2)
+        c.a.b(s.store)
+    } else { c.a.b(s.call) }
+    // FR if the exact value lies nearer to zero. What was dropped is less than the result, unless something above
+    // overflowed.
+    c.a.bind(s.inexact)
+    c.a.simd(V_FACGT_2D, V6, WIDE, EXACT)
+    c.a.simd(V_FMOV_X_D, T7, V6, 0)
+    c.a.cmp64(T7, ZR)
+    c.a.b_if(.Eq, s.call)
+    c.a.simd(V_FMOV_X_D, T7, EXACT, 0)
+    c.a.lsr64_imm(T7, T7, 63)
+    c.a.lsr64_imm(T6, T5, 63)
+    c.a.eor32(T7, T7, T6)
+    c.a.orr32_shifted(T6, T6, T7, .Left, FR_BIT - 2)
+    c.a.lsl32_imm(T6, T6, 2)
+    c.a.add32_imm(T6, T6, (1 << FI_BIT) + 4)
+    c.a.b(s.store)
+}
+
+/// The operation on doubles, before the negation of `fnmadd` and `fnmsub`. Leaves the operands in
+/// `VA`, `VB` and `VC`, those of a scalar operation in lane 0.
+fn Lowering.wide_result(mut c: Lowering, f: ppc.Float) {
+    let uses_a = f.op != .Round
+    let uses_b = !(f.op is .Mul | .MulScalar(_))
+    let uses_c = f.op is .Mul | .MulScalar(_) | .Madd | .Msub | .Nmadd | .Nmsub | .MaddScalar(_)
+    if is_paired(f) {
+        if uses_a { c.load_pair(VA, f.a) }
+        if uses_b { c.load_pair(VB, f.b) }
+        if uses_c { c.load_pair(VC, f.c) }
+        return c.a.wide_pair(f.op)
+    }
+    if uses_a { c.load_lane(VA, f.a, 0) }
+    if uses_b { c.load_lane(VB, f.b, if f.op is .Sum(_) { 1 } else { 0 }) }
+    if uses_c { c.load_lane(VC, f.c, 0) }
+    c.a.wide_scalar(f.op)
+}
+
+fn Assembler.wide_pair(mut a: Assembler, op: ppc.FloatOp) {
+    match op {
+        .Add => a.simd(V_FADD_2D, WIDE, VA, VB)
+        .Sub => a.simd(V_FSUB_2D, WIDE, VA, VB)
+        .Div => a.simd(V_FDIV_2D, WIDE, VA, VB)
+        .Mul => a.simd(V_FMUL_2D, WIDE, VA, VC)
+        .MulScalar(lane) => a.simd(if lane == 0 { V_FMUL_2D_LANE0 } else { V_FMUL_2D_LANE1 }, WIDE, VA, VC)
+        _ => {
+            if op is .Msub | .Nmsub { a.simd(V_FNEG_2D, WIDE, VB, 0) } else { a.simd(V_ORR, WIDE, VB, VB) }
+            let word = if op is .MaddScalar(lane) { if lane == 0 { V_FMLA_2D_LANE0 } else { V_FMLA_2D_LANE1 } } else { V_FMLA_2D }
+            a.simd(word, WIDE, VA, VC)
+        }
+    }
+}
+
+fn Assembler.wide_scalar(mut a: Assembler, op: ppc.FloatOp) {
+    match op {
+        .Add | .Sum(_) => a.simd(V_FADD_D, WIDE, VA, VB)
+        .Sub => a.simd(V_FSUB_D, WIDE, VA, VB)
+        .Div => a.simd(V_FDIV_D, WIDE, VA, VB)
+        .Mul => a.simd(V_FMUL_D, WIDE, VA, VC)
+        .Round => return a.simd(V_DUP_2D_LANE0, WIDE, VB, 0)
+        _ => a.simd(if op is .Msub | .Nmsub { V_FNMSUB_D } else { V_FMADD_D } | (VB << 10), WIDE, VA, VC)
+    }
+    a.simd(V_DUP_2D_LANE0, WIDE, WIDE, 0)
+}
+
+/// Sets the lanes of `V5` whose result is a normal single away from both ends of the range.
+fn Assembler.lanes_in_range(mut a: Assembler) {
+    a.simd(V_FACGE_2D, V5, ROUNDED, V_MIN)
+    a.simd(V_FACGT_2D, V6, V_MAX, ROUNDED)
+    a.simd(V_AND, V5, V5, V6)
+}
+
+/// Goes to `other` unless both lanes of `V5` are set.
+fn Assembler.need_both_lanes(mut a: Assembler, other: Label) {
+    a.simd(V_UMINP_4S, V5, V5, V5)
+    a.simd(V_FMOV_X_D, T7, V5, 0)
+    a.cmn64_imm(T7, 1)
+    a.b_if(.Ne, other)
+}
+
+fn Lowering.store_rounded(mut c: Lowering, f: ppc.Float) {
+    if f.op is .Nmadd | .Nmsub { c.a.simd(V_FNEG_2D, ROUNDED, ROUNDED, 0) }
+    if f.op is .Sum(lane) {
+        // The other lane is a copy of C's.
+        c.load_pair(VC, f.c)
+        c.a.simd(if lane == 0 { V_INS_D0_D0 } else { V_INS_D1_D1 }, VC, ROUNDED, 0)
+        c.store_pair(VC, f.dst)
+    } else { c.store_pair(ROUNDED, f.dst) }
+}
+
+/// Sets the lanes of `EXACT` where `WIDE` is exactly `x` + `y` (Knuth's TwoSum).
+fn Assembler.sum_is_exact(mut a: Assembler, x: u32, y: u32) {
+    a.simd(V_FSUB_2D, V22, WIDE, x)
+    a.simd(V_FSUB_2D, V23, WIDE, V22)
+    a.simd(V_FSUB_2D, V23, x, V23)
+    a.simd(V_FSUB_2D, V22, y, V22)
+    a.simd(V_FADD_2D, EXACT, V22, V23)
+    a.simd(V_FCMEQ0_2D, EXACT, EXACT, 0)
+}
+
+/// Sets the lanes of `vd` where `product` is exactly `x` * `y`.
+fn Assembler.product_is_exact(mut a: Assembler, vd: u32, product: u32, x: u32, y: u32) {
+    a.simd(V_ORR, vd, product, product)
+    a.simd(V_FMLS_2D, vd, x, y)
+    a.simd(V_FCMEQ0_2D, vd, vd, 0)
+}
+
+/// Clears the lanes of `EXACT` where `magnitude` is too small for its remainder to tell. That does
+/// not matter where a factor is zero: `VA`, and `VC` if `both`.
+fn Assembler.trust_remainder(mut a: Assembler, magnitude: u32, both: bool) {
+    a.fill(V20, TINY)
+    a.simd(V_FACGT_2D, V20, V20, magnitude)
+    a.simd(V_FCMEQ0_2D, V22, VA, 0)
+    a.simd(V_BIC, V20, V20, V22)
+    if both {
+        a.simd(V_FCMEQ0_2D, V22, VC, 0)
+        a.simd(V_BIC, V20, V20, V22)
+    }
+    a.simd(V_BIC, EXACT, EXACT, V20)
+}
+
+fn Assembler.result_is_exact(mut a: Assembler, op: ppc.FloatOp) {
+    match op {
+        .Add | .Sub | .Sum(_) => a.sum_is_exact(VA, VB)
+        .Mul | .MulScalar(_) => {
+            a.product_is_exact(EXACT, WIDE, VA, VC)
+            a.trust_remainder(WIDE, true)
+        }
+        .Div => {
+            a.product_is_exact(EXACT, VA, WIDE, VB)
+            a.trust_remainder(VA, false)
+        }
+        .Round => a.simd(V_FCMEQ_2D, EXACT, WIDE, WIDE)
+        _ => {
+            // The product first, then its sum with B.
+            a.simd(V_FMUL_2D, V21, VA, VC)
+            a.sum_is_exact(V21, VB)
+            a.product_is_exact(V22, V21, VA, VC)
+            a.simd(V_AND, EXACT, EXACT, V22)
+            a.trust_remainder(V21, true)
+        }
+    }
+}
+
+fn Lowering.finish_exact(mut c: Lowering, s: ExactFloat) {
+    let op = s.op.op
+    c.a.bind(s.label)
+    if !is_paired(s.op) { for v in VA..VC + 1 { c.a.simd(V_DUP_2D_LANE0, v, v, 0) } }
+    match op {
+        .MulScalar(lane) | .MaddScalar(lane) => c.a.simd(if lane == 0 { V_DUP_2D_LANE0 } else { V_DUP_2D_LANE1 }, VC, VC, 0)
+        .Sub | .Msub | .Nmsub => c.a.simd(V_FNEG_2D, VB, VB, 0)
+        _ => {}
+    }
+    c.a.result_is_exact(op)
+    // Every lane needs a normal or zero result, and its dropped bits must tell how it was rounded
+    // or its double must be exact.
+    c.a.lanes_in_range()
+    c.a.simd(V_FCMEQ0_2D, V6, WIDE, 0)
+    c.a.simd(V_ORR, V5, V5, V6)
+    c.a.simd(V_SHL_2D_36, V6, WIDE, 0)
+    c.a.simd(V_CMEQ0_2D, V6, V6, 0)
+    c.a.simd(V_BIC, V6, V6, EXACT)
+    c.a.simd(V_BIC, V5, V5, V6)
+    c.a.need_both_lanes(s.call)
+    if !s.dead {
+        c.a.simd(V_FCMEQ_2D, V5, ROUNDED, WIDE)
+        c.a.simd(V_FACGT_2D, V6, ROUNDED, WIDE)
+        c.a.simd(V_UZP1_4S, V5, V5, V6)
+        c.a.simd(V_XTN_4H, V5, V5, 0)
+    }
+    c.store_rounded(s.op)
+    if !s.dead { c.exact_status() }
+    c.a.b(s.resume)
+}
+
+/// FPRF by the sign, for a zero and for a normal result, and FR and FI from `V5`.
+fn Lowering.exact_status(mut c: Lowering) {
+    c.a.simd(V_FMOV_X_D, T5, ROUNDED, 0)
+    c.a.lsr64_imm(T6, T5, 63)
+    c.a.lsl32_imm(T0, T6, 4)
+    c.a.add32_imm(T0, T0, 2)
+    c.a.lsl32_imm(T6, T6, 2)
+    c.a.add32_imm(T6, T6, 4)
+    c.a.add64(T5, T5, T5)
+    c.a.cmp64(T5, ZR)
+    c.a.csel32(T6, T0, T6, .Eq)
+    c.a.simd(V_FMOV_X_D, T7, V5, 0)
+    c.a.cmn32_imm(T7, 1)
+    c.a.cset32(T0, .Ne)
+    c.a.orr32_shifted(T6, T6, T0, .Left, FI_BIT)
+    c.a.lsr64_imm(T7, T7, 32)
+    c.a.cmp32_imm(T7, 0)
+    c.a.cset32(T0, .Ne)
+    c.a.orr32_shifted(T6, T6, T0, .Left, FR_BIT)
+    c.replace_status(T5, T6, RESULT_AT, RESULT_BITS)
+}
+
+fn Lowering.call_float(mut c: Lowering, f: ppc.Float, live: u32, abort: Label) {
+    c.before_call(live)
+    c.a.mov64(X0, R_RECORD)
+    c.a.mov_imm64(X1, pack_float(f))
+    c.call(c.setting.helpers.float_op)
+    c.a.mov32(T5, X0)
+    c.after_call(live)
+    c.a.cbz32(T5, abort)
+}
+
+fn Lowering.finish_float_call(mut c: Lowering, s: FloatCall) {
+    c.a.bind(s.label)
+    c.call_float(s.op, s.live, s.abort)
+    if s.recheck is .Some(leave) { c.check_float_state(leave) }
+    if s.constants { c.load_float_constants() }
+    c.a.b(s.resume)
+}

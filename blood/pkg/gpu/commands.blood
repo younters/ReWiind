@@ -1,0 +1,242 @@
+/// What a host calls: the machine's commands, reads of what the GPU made, and presentation.
+namespace gpu
+
+/// The machine's renderer. Its device can serve others too.
+pub fn Renderer.create(mut d: Device, options: Options) -> Renderer needs { gfx.Gpu } fails { Refused } {
+    let width = render.WIDTH.saturating_mul(options.scale)
+    let e = Renderer.new(mut d, options.scale, ImageConfig { anisotropy: 1, samples: 1, width, replacements: false })?
+    e.reads_efb = options.efb_readbacks
+    e.reports = true
+    e
+}
+
+/// Runs a command. `images` has the images its draws name; those of a draw must stay in it until
+/// the next reset, because a wide picture draws them again. `field` describes the field a
+/// `Present` shows (04c sections 2.1 to 2.3), whose picture is returned.
+pub fn Renderer.push(mut e: Renderer, mut d: Device, move command: render.Command, images: render.Images, field: render.WindowField) -> Option<Picture> needs { gfx.Gpu, Workshop } {
+    match command.decoded() {
+        .LiveCopyGenerations(generations) => {
+            for wide in mut e.wide { wide.eligibility.retain_live_producers(generations.clone()) }
+        }
+        .Reset => e.reset(mut d)
+        .Draw(draw) => e.draw(mut d, draw.view(), images, .None)
+        .Copy(copy) => e.copy_efb(mut d, copy.view(), images)
+        .ReleaseCopy(range) => e.release_copy(mut d, range)
+        .Clear(clear) => e.clear(mut d, clear)
+        .Write { state, pe, address, value } => e.write(mut d, state.view().bp(0x43) & 7, EfbWrite { pe, address, value })
+        .Present(present) => {
+            // The picture comes from EFB copies, which flushed the draws before them, so the draws
+            // since stay in the batch and share the next field's render pass.
+            let picture = e.picture(mut d, move present, field)
+            // The picture's textures go to the GPU before a host thread presents them.
+            e.submit_batch(mut d)
+            return .Some(move picture)
+        }
+    }
+    .None
+}
+
+/// Defers this renderer's lists to `Renderer.submit_field` (the browser).
+pub fn Renderer.defer_submissions(mut e: Renderer) { e.submission.deferred = true }
+
+pub fn Renderer.submit_field(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
+    d.finish_batch(mut e.submission)
+    // Other renderers of the worker submit as they record, so nothing is left unsubmitted.
+    d.destroy_retired()
+}
+
+/// Presents into the whole of `target`.
+pub fn Renderer.present_to(mut e: Renderer, mut d: Device, picture: Picture, target: Image) needs { gfx.Gpu } {
+    let viewport: [f32; 4] = [0.0, 0.0, target.desc.width.to_f32(), target.desc.height.to_f32()]
+    e.present_in(mut d, picture, Destination { target: target.id, format: target.desc.format, viewport })
+}
+
+/// Presents a guest picture in its place in the target.
+pub fn Renderer.present_in(mut e: Renderer, mut d: Device, picture: Picture, to: Destination) needs { gfx.Gpu } {
+    d.begin_work(mut e.submission)
+    e.blit.presenter.encode(mut d, mut e.submission.list, picture.shown(), to)
+    d.push_work(mut e.submission)
+    e.submit_batch(mut d)
+}
+
+/// Queues host display work alongside the commands that produced the field's textures. A batched
+/// field is submitted with it, before the caller presents the target.
+pub fn Renderer.present_display(mut e: Renderer, mut d: Device, picture: DisplayPicture, to: Destination) needs { gfx.Gpu } {
+    d.begin_work(mut e.submission)
+    e.blit.presenter.display(mut d, mut e.submission.list, picture, to)
+    d.push_work(mut e.submission)
+    e.submit_batch(mut d)
+}
+
+/// The machine's picture as pixels, waiting for the GPU. Closes the picture.
+pub fn Renderer.capture(e: Renderer, mut d: Device, move picture: Picture) -> render.Frame needs { gfx.Gpu } fails { Refused } {
+    let (transfer, serial) = read_now(mut d, picture.image)
+    let _ = wait_for_serial(mut d, serial)
+    gfx.Gpu.poll(false)
+    let state = transfer.state(mut d)
+    if state != .Ready {
+        transfer.close(mut d)
+        picture.close(mut d)
+        fail Refused { reason: if state == .Failed { "GPU read-back failed to map" } else { "GPU capture did not complete" } }
+    }
+    let frame = transfer.into_frame(mut d, picture.frame.clone(), picture.image)
+    transfer.close(mut d)
+    picture.close(mut d)
+    frame
+}
+
+/// Finishes a field for runs that never look at the pixels, and closes its picture. The frame keeps
+/// its numbers and size; its `rgb` is empty. By default this waits until the GPU has finished the
+/// field, and after `Renderer.lag_unread_fields` only for the one before it.
+pub fn Renderer.finish_without_pixels(mut e: Renderer, mut d: Device, move picture: Picture) -> render.Frame needs { gfx.Gpu } {
+    let submitted: Option<u64> = if e.lag.on { d.take_submitted(mut e.submission) } else { .None }
+    e.lag.finish(mut d, submitted, mut e.stats.field_waits)
+    let frame = picture.frame.clone()
+    frame.width = picture.image.desc.width.to_u64()
+    frame.height = picture.image.desc.height.to_u64()
+    frame.rgb.clear()
+    picture.close(mut d)
+    frame
+}
+
+/// Lets `Renderer.finish_without_pixels` return while the GPU still renders the field, so the GPU
+/// works on one field while the caller encodes the next. Call `Renderer.finish_unread_fields`
+/// before the device goes away.
+pub fn Renderer.lag_unread_fields(mut e: Renderer) { e.lag.on = true }
+
+/// Waits until the GPU has finished every field given to `Renderer.finish_without_pixels`.
+pub fn Renderer.finish_unread_fields(mut e: Renderer, mut d: Device) needs { gfx.Gpu } { e.lag.drain(mut d, mut e.stats.field_waits) }
+
+/// Asks for a snapshot of the EFB if the previous request has finished.
+pub fn Renderer.request_readback(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu, Workshop } {
+    e.flush_for(mut d, .Readback)
+    d.finish_batch(mut e.submission)
+    e.poll_readback(mut d)
+    if e.pending_read is .Some(_) { return false }
+    if e.spare_read is .Some(kept) {
+        let read = kept
+        read.again(mut d, e.colour, e.depth)
+        e.spare_read = .None
+        e.pending_read = .Some(read)
+    } else {
+        e.pending_read = .Some(EfbRead.new(mut d, e.colour, e.depth))
+    }
+    true
+}
+
+pub fn Renderer.poll_readback(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
+    let .Some(read) = e.pending_read else { return }
+    gfx.Gpu.poll(false)
+    match read.completed(mut d, e.scale) {
+        .Pending => return
+        .Failed => read.close(mut d)
+        .Ready(snapshot) => {
+            e.ready_read = .Some(move snapshot)
+            if WEB { e.spare_read = .Some(read) } else { read.close(mut d) }
+        }
+    }
+    e.pending_read = .None
+}
+
+pub fn Renderer.take_readback(mut e: Renderer, mut d: Device) -> Option<EfbSnapshot> needs { gfx.Gpu } {
+    e.poll_readback(mut d)
+    std.mem.replace(mut e.ready_read, .None)
+}
+
+/// The EFB as every command so far left it, waiting for the GPU. Native hosts only.
+pub fn Renderer.read_efb_wait(mut e: Renderer, mut d: Device) -> Option<EfbSnapshot> needs { gfx.Gpu, Workshop } {
+    e.flush_for(mut d, .Readback)
+    d.finish_batch(mut e.submission)
+    let read = EfbRead.new(mut d, e.colour, e.depth)
+    let _ = wait_for_serial(mut d, read.serial)
+    gfx.Gpu.poll(false)
+    let snapshot: Option<EfbSnapshot> = match move read.completed(mut d, e.scale) {
+        .Ready(pixels) => .Some(move pixels)
+        _ => .None
+    }
+    read.close(mut d)
+    snapshot
+}
+
+/// A retained copy's pixels, waiting for the GPU. Native hosts only.
+pub fn Renderer.read_copy_wait(mut e: Renderer, mut d: Device, range: render.Range) -> Option<render.CopyPixels> needs { gfx.Gpu } {
+    d.finish_batch(mut e.submission)
+    let .Some(copy) = e.blit.retained_copy(range, true) else { return .None }
+    if !copy.whole(e.scale) { return .None }
+    if e.early.is_full(range) {
+        for unread in e.early.clear() { unread.transfer.close(mut d) }
+    }
+    let read = if e.early.asked(range) is .Some(started) { started } else { CopyRead.new(mut d, copy, e.scale) }
+    let _ = wait_for_serial(mut d, read.serial)
+    gfx.Gpu.poll(false)
+    let found: Option<render.CopyPixels> = .None
+    if read.completed(mut d) is .Ready(pixels) { found = .Some(pixels.clone()) }
+    read.transfer.close(mut d)
+    found
+}
+
+/// Submits the read of a new copy with it when the machine has been asking for the copies before
+/// it.
+fn Renderer.read_early(mut e: Renderer, mut d: Device, copy: render.Copy) needs { gfx.Gpu } {
+    let .Some(range) = copy.range else { return }
+    let (trusted, replaced) = e.early.copied(range)
+    if replaced is .Some(unread) { unread.transfer.close(mut d) }
+    if !trusted { return }
+    d.finish_batch(mut e.submission)
+    if e.blit.retained_copy(range, true) is .Some(made) && made.whole(e.scale) {
+        e.early.started(range, CopyRead.new(mut d, made, e.scale))
+    }
+}
+
+/// Asks for a retained copy's pixels, for `Renderer.take_copies`.
+pub fn Renderer.request_copy(mut e: Renderer, mut d: Device, range: render.Range) needs { gfx.Gpu } {
+    d.finish_batch(mut e.submission)
+    if e.copy_reads.len() >= 8 || e.copy_reads.contains(range) { return }
+    if e.blit.retained_copy(range, WEB) is .Some(copy) && copy.whole(e.scale) {
+        e.copy_reads.insert(range, CopyRead.new(mut d, copy, e.scale))
+    }
+}
+
+/// A copy's pixels and where they belong.
+pub struct ReadyCopy { pub range: render.Range, pub pixels: render.CopyPixels }
+
+/// The copies whose pixels have arrived.
+pub fn Renderer.take_copies(mut e: Renderer, mut d: Device) -> Vec<ReadyCopy> needs { gfx.Gpu } {
+    let ready: Vec<ReadyCopy> = Vec.new()
+    if e.copy_reads.is_empty() { return ready }
+    gfx.Gpu.poll(false)
+    for range in std.slice.to_vec<render.Range>(e.copy_reads.keys_view()) {
+        let .Some(read) = e.copy_reads.lookup(range) else { continue }
+        match read.completed(mut d) {
+            .Pending => continue
+            .Failed => {}
+            .Ready(pixels) => ready.push(ReadyCopy { range, pixels: move pixels })
+        }
+        read.transfer.close(mut d)
+        let _ = e.copy_reads.remove(range)
+    }
+    ready
+}
+
+/// The state of a draw whose pipelines were compiled when they were needed, for
+/// `Renderer.warm_pipeline` of a later run. The newest first.
+pub fn Renderer.take_pipeline_description(mut e: Renderer) -> Option<Vec<u32>> { e.descriptions.try_pop() }
+
+/// All of those states since the last call, also of the window's images.
+pub fn Renderer.take_pipeline_descriptions(mut e: Renderer, mut d: Device) -> Vec<Vec<u32>> {
+    let taken = std.mem.take(mut e.descriptions)
+    e.each_window_image(mut d) { mut image, mut _ => taken.append_move(std.mem.take(mut image.descriptions)) }
+    taken
+}
+
+/// The CPU-path vertices and indices the renderer packs for `draw` when it starts a batch (no wide
+/// mapping, no anisotropy), and the plan's vertex stride. For checking that draws reaching the
+/// renderer by different routes give it the same vertices.
+pub fn cpu_vertices(draw: render.Draw, images: render.Images) -> (u32, Packed) {
+    let maps = DrawMaps.of(draw, images)
+    let layout = Plan.new(draw, maps, 1, 0, LogicMode {}).layout
+    let cache = transform.Cache.new()
+    let out = Packed.new()
+    append_shapes(draw, mut cache, mut out, .None, layout, use_indices(draw, maps, false))
+    (layout.stride, move out)
+}

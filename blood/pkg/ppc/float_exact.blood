@@ -1,0 +1,320 @@
+/// Float arithmetic on exact intermediate values, for every operand, rounding mode and exception.
+namespace ppc.float
+
+@derive(Copy, Eq)
+priv enum Kind { Zero, Finite, Infinite, Nan }
+
+/// A value with a 128-bit significand `high:low` whose top bit is set and stands for
+/// 2^exponent. `sticky` says that the exact value lies a little above that significand, by less
+/// than its lowest bit.
+@derive(Copy)
+priv struct Exact {
+    kind: Kind
+    negative: bool
+    exponent: i64
+    high: u64
+    low: u64
+    sticky: bool
+}
+
+priv const NOTHING: Exact = Exact { kind: .Zero, negative: false, exponent: 0, high: 0, low: 0, sticky: false }
+
+priv fn unpack(bits: u64) -> Exact {
+    let negative = bits & SIGN != 0
+    let biased = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    if biased == 0x7ff { return Exact { kind: if fraction == 0 { .Infinite } else { .Nan }, negative, ..NOTHING } }
+    if biased == 0 && fraction == 0 { return Exact { negative, ..NOTHING } }
+    let normal = biased != 0
+    let significand = if normal { fraction | (1 << 52) } else { fraction }
+    let shift = significand.leading_zeros()
+    let exponent = (if normal { biased.to_i64() } else { 1 }) - 1012 - shift.to_i64()
+    Exact { kind: .Finite, negative, exponent, high: significand << shift, low: 0, sticky: false }
+}
+
+/// Brings the top bit of a nonzero significand up, lowering the exponent to match.
+priv fn normalize(x: Exact) -> Exact {
+    let y = x
+    if y.high == 0 { y = Exact { high: y.low, low: 0, exponent: y.exponent - 64, ..y } }
+    let shift = y.high.leading_zeros()
+    if shift == 0 { return y }
+    Exact { high: (y.high << shift) | (y.low >> (64 - shift)), low: y.low << shift, exponent: y.exponent - shift.to_i64(), ..y }
+}
+
+priv fn multiply_exact(a: Exact, b: Exact) -> Exact {
+    let negative = a.negative != b.negative
+    if a.kind is .Infinite || b.kind is .Infinite { return Exact { kind: .Infinite, negative, ..NOTHING } }
+    if a.kind is .Zero || b.kind is .Zero { return Exact { negative, ..NOTHING } }
+    let wide = a.high.mul_wide(b.high)
+    normalize(Exact { kind: .Finite, negative, exponent: a.exponent + b.exponent + 1, high: wide.hi, low: wide.lo, sticky: false })
+}
+
+/// The quotient and whether a finite value was divided by zero.
+priv fn divide_exact(a: Exact, b: Exact) -> (Exact, bool) {
+    let negative = a.negative != b.negative
+    if a.kind is .Infinite { return (Exact { kind: .Infinite, negative, ..NOTHING }, false) }
+    if b.kind is .Zero { return (Exact { kind: .Infinite, negative, ..NOTHING }, true) }
+    if a.kind is .Zero || b.kind is .Infinite { return (Exact { negative, ..NOTHING }, false) }
+    // Both significands have their top bit set, so half the dividend is below the divisor and
+    // the quotient has at least 63 bits.
+    let dividend = std.u64.Wide { hi: a.high >> 1, lo: a.high << 63 }
+    let (quotient, remainder) = std.u64.div_rem_wide(dividend, b.high) catch {
+        _ => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    let exponent = a.exponent - b.exponent
+    (normalize(Exact { kind: .Finite, negative, exponent, high: quotient, low: 0, sticky: remainder != 0 }), false)
+}
+
+/// The sum. A zero from cancellation or unlike zeros is negative only when rounding down.
+priv fn add_exact(a: Exact, b: Exact, down: bool) -> Exact {
+    if a.kind is .Infinite && b.kind is .Infinite && a.negative != b.negative { return Exact { kind: .Nan, ..NOTHING } }
+    if a.kind is .Infinite { return a }
+    if b.kind is .Infinite { return b }
+    if a.kind is .Zero && b.kind is .Zero {
+        return Exact { negative: if a.negative == b.negative { a.negative } else { down }, ..NOTHING }
+    }
+    if a.kind is .Zero { return b }
+    if b.kind is .Zero { return a }
+    let order = a.exponent < b.exponent || (a.exponent == b.exponent && (a.high < b.high || (a.high == b.high && a.low < b.low)))
+    let (large, small) = if order { (b, a) } else { (a, b) }
+    // Operands have at most 106 significant bits, so a shift that drops any leaves at least 126
+    // good bits in the sum.
+    let shift = (large.exponent - small.exponent).to_u64()
+    let (high, low, sticky) = if shift == 0 { (small.high, small.low, false) } else if shift < 64 {
+        (small.high >> shift, (small.high << (64 - shift)) | (small.low >> shift), small.low << (64 - shift) != 0)
+    } else if shift == 64 { (0u64, small.high, small.low != 0) } else if shift < 128 {
+        (0u64, small.high >> (shift - 64), small.high << (128 - shift) != 0 || small.low != 0)
+    } else { (0u64, 0u64, true) }
+    if large.negative == small.negative {
+        let (sum_low, carry) = large.low.carrying_add(low, false)
+        let (sum_high, overflow) = large.high.carrying_add(high, carry)
+        if !overflow { return Exact { high: sum_high, low: sum_low, sticky, ..large } }
+        return Exact {
+            high: SIGN | (sum_high >> 1),
+            low: (sum_high << 63) | (sum_low >> 1),
+            sticky: sticky || sum_low & 1 != 0,
+            exponent: large.exponent + 1,
+            ..large
+        }
+    }
+    let (rest_low, borrow) = large.low.borrowing_sub(low, sticky)
+    let (rest_high, _) = large.high.borrowing_sub(high, borrow)
+    if rest_high == 0 && rest_low == 0 && !sticky { return Exact { negative: down, ..NOTHING } }
+    normalize(Exact { high: rest_high, low: rest_low, sticky, ..large })
+}
+
+/// The result format: significand bits and the exponents of its normal values.
+@derive(Copy)
+priv struct Format {
+    precision: i64
+    smallest: i64
+    largest: i64
+    /// What an enabled overflow or underflow takes from or adds to the exponent.
+    wrap: i64
+}
+
+priv const DOUBLE: Format = Format { precision: 53, smallest: -1022, largest: 1023, wrap: 1536 }
+priv const SINGLE: Format = Format { precision: 24, smallest: -126, largest: 127, wrap: 192 }
+
+@derive(Copy)
+priv struct Rounded {
+    bits: u64
+    causes: u32
+    /// Whether the magnitude grew.
+    away: bool
+}
+
+priv fn round(x: Exact, format: Format, mode: u32) -> Rounded {
+    let sign = if x.negative { SIGN } else { 0u64 }
+    let infinity = sign | 0x7ff0_0000_0000_0000
+    match x.kind {
+        .Zero => return Rounded { bits: sign, causes: 0, away: false }
+        .Infinite => return Rounded { bits: infinity, causes: 0, away: false }
+        .Nan => return Rounded { bits: DEFAULT_NAN, causes: 0, away: false }
+        .Finite => {}
+    }
+    let outward = (mode == 2 && !x.negative) || (mode == 3 && x.negative)
+    if x.exponent > format.largest {
+        if mode == 0 || outward { return Rounded { bits: infinity, causes: OX | XX, away: true } }
+        let largest = if format.precision == 53 { 0x7fef_ffff_ffff_ffffu64 } else { LARGEST_SINGLE }
+        return Rounded { bits: sign | largest, causes: XX, away: false }
+    }
+    let denormal = x.exponent < format.smallest
+    let keep = if denormal { format.precision - (format.smallest - x.exponent) } else { format.precision }
+    let tail = x.low != 0 || x.sticky
+    let (kept, half, rest) = if keep > 0 {
+        let below = x.high << keep.to_u64()
+        (x.high >> (64 - keep).to_u64(), below >= SIGN, below << 1 != 0 || tail)
+    } else { (0u64, keep == 0, keep < 0 || x.high << 1 != 0 || tail) }
+    let inexact = half || rest
+    let away = if mode == 0 { half && (rest || kept & 1 != 0) } else { outward && inexact }
+    let significand = if away { kept + 1 } else { kept }
+    let normal: u64 = 1 << (format.precision - 1).to_u64()
+    if x.exponent == format.largest && significand == normal * 2 {
+        return Rounded { bits: infinity, causes: OX | XX, away: true }
+    }
+    let magnitude: u64 = if format.precision == 53 {
+        // A significand that carries into the next binade also carries into the exponent.
+        if denormal { significand } else { ((x.exponent + 1022).to_u64() << 52) + significand }
+    } else {
+        let lowest = (if denormal { format.smallest } else { x.exponent }) - (format.precision - 1)
+        (significand.to_f64() * std.f64.from_bits((lowest + 1023).to_u64() << 52)).to_bits()
+    }
+    let tiny = inexact && denormal && significand < normal
+    Rounded { bits: sign | magnitude, causes: when(inexact, XX) | when(tiny, UX), away }
+}
+
+/// Computes one lane under any rounding mode, with enabled overflow and underflow rescaled.
+priv fn exact_arithmetic(lane: Lane, precision: ppc.Precision, fpscr: u32) -> Outcome {
+    let Lane { op, a, b, c } = lane
+    let operands = match op {
+        .Reciprocal | .ReciprocalSqrt | .Round => [b, 0, 0]
+        .Mul => [a, c, 0]
+        .Madd | .Msub | .Nmadd | .Nmsub => [a, b, c]
+        _ => [a, b, 0]
+    }
+    for i in 0..3u64 {
+        if is_nan(operands[i]) {
+            let signal = signaling(operands[0]) || signaling(operands[1]) || signaling(operands[2])
+            return Outcome { bits: operands[i] | QUIET, causes: when(signal, VXSNAN), fraction: 0 }
+        }
+    }
+    let (x, z) = (unpack(a), unpack(c))
+    let y = unpack(if op is .Sub | .Msub | .Nmsub { b ^ SIGN } else { b })
+    let unlike_infinities = x.kind is .Infinite && y.kind is .Infinite && x.negative != y.negative
+    let invalid: u32 = match op {
+        .Add | .Sub => when(unlike_infinities, VXISI)
+        .Div => if x.kind is .Infinite && y.kind is .Infinite { VXIDI } else { when(x.kind is .Zero && y.kind is .Zero, VXZDZ) }
+        .Mul | .Madd | .Msub | .Nmadd | .Nmsub =>
+            when((x.kind is .Infinite && z.kind is .Zero) || (x.kind is .Zero && z.kind is .Infinite), VXIMZ)
+        .ReciprocalSqrt => when(y.negative && !(y.kind is .Zero), VXSQRT)
+        _ => 0
+    }
+    if invalid != 0 { return Outcome { bits: DEFAULT_NAN, causes: invalid, fraction: 0 } }
+    if op is .ReciprocalSqrt {
+        return Outcome { bits: reciprocal_sqrt(b, precision), causes: when(y.kind is .Zero, ZX), fraction: 0 }
+    }
+    let mode = fpscr & 3
+    let by_zero = false
+    let value = match op {
+        .Add | .Sub => add_exact(x, y, mode == 3)
+        .Mul => multiply_exact(x, z)
+        .Madd | .Msub | .Nmadd | .Nmsub => add_exact(multiply_exact(x, z), y, mode == 3)
+        .Round => y
+        _ => {
+            let (quotient, zero) = divide_exact(x, y)
+            by_zero = zero
+            quotient
+        }
+    }
+    let format = if precision is .Double { DOUBLE } else { SINGLE }
+    let rounded = round(value, format, mode)
+    if value.kind is .Finite {
+        if fpscr & 0x40 != 0 && (rounded.causes & OX != 0 || value.exponent > format.largest) {
+            rounded = round(Exact { exponent: value.exponent - format.wrap, ..value }, format, mode)
+            rounded.causes |= OX
+        } else if fpscr & 0x20 != 0 && value.exponent < format.smallest {
+            rounded = round(Exact { exponent: value.exponent + format.wrap, ..value }, format, mode)
+            rounded.causes |= UX
+        }
+    }
+    let causes = rounded.causes | when(by_zero, ZX) | when(value.kind is .Nan, VXISI)
+    let negate = (op is .Nmadd | .Nmsub) && !(value.kind is .Nan)
+    let bits = if negate { rounded.bits ^ SIGN } else { rounded.bits }
+    // Estimate instructions leave FR and FI undefined and do not set XX.
+    if op is .Reciprocal { return Outcome { bits, causes: causes & ~XX, fraction: 0 } }
+    Outcome { bits, causes, fraction: if causes & XX == 0 { 0 } else { FI | when(rounded.away, FR) } }
+}
+
+/// `floor(sqrt(significand << 74))` for a significand from 2^52 up to 2^54. A double square root
+/// is within 2^12 of the root, one Newton step from the exact remainder brings it within a few
+/// units, and exact squares settle the last ones.
+priv fn shifted_root(significand: u64) -> u64 {
+    // The square is `square:0`.
+    let square = significand << 10
+    // A significand of 2^53 or more is even here, so it converts exactly.
+    let root = (significand.to_f64().sqrt() * 137438953472.0).to_u64()
+    let wide = root.mul_wide(root)
+    let (rest_low, borrow) = 0u64.borrowing_sub(wide.lo, false)
+    let (rest_high, _) = square.borrowing_sub(wide.hi, borrow)
+    // The remainder is below 2^78 in magnitude, so dropping 16 bits leaves an i64.
+    let rest = ((rest_high << 48) | (rest_low >> 16)).to_i64()
+    let step = (rest.to_f64() * 65536.0 / (2.0 * root.to_f64())).to_i64()
+    root = root.wrapping_add(step.to_u64())
+    while square_above(root, square) { root -= 1 }
+    while !square_above(root + 1, square) { root += 1 }
+    root
+}
+
+/// Whether `root * root > square:0`.
+@inline(always)
+priv fn square_above(root: u64, square: u64) -> bool {
+    let wide = root.mul_wide(root)
+    wide.hi > square || (wide.hi == square && wide.lo != 0)
+}
+
+/// The estimate of `reciprocal_sqrt` for a positive normal input, when the double square root
+/// decides it, or nothing.
+///
+/// The estimate divides by `floor(sqrt(m))` rounded to 53 bits, where `m` is the significand
+/// shifted so that the root lies between 2^63 and 2^64. Rounding the floor gives the same double
+/// as rounding the root itself, which is what a square root returns scaled by a power of two,
+/// unless the floor is a midpoint between two doubles that ties to the even one below while the
+/// root is above it, by less than one. The root then rounds up to an odd significand, half an ulp
+/// above the real root less at most 2^-11 ulp. So an even root decides the estimate, and so does
+/// an odd root whose square exceeds the input by clearly less than the `root * ulp` that such a
+/// tie gives. Only those ties and inputs whose odd roots fall in that margin are left to the
+/// integer root.
+@inline(always)
+priv fn fast_reciprocal_sqrt(bits: u64, precision: ppc.Precision) -> Option<u64> {
+    // Positive and normal: the sign is clear and the biased exponent is 1 to 2046.
+    if bits.wrapping_sub(1 << 52) >= 0x7fe0_0000_0000_0000 { return .None }
+    let root = std.f64.from_bits(bits).sqrt()
+    if root.to_bits() & 1 != 0 && !odd_root_decides(bits, root) { return .None }
+    // A normal input keeps the quotient between 2^-512 and 2^512, as in `reciprocal_sqrt`.
+    .Some(estimate_bits(1.0 / root, precision))
+}
+
+/// An estimate in the bits of a double, rounded to single first if the format asks for that.
+@inline(always)
+priv fn estimate_bits(estimate: f64, precision: ppc.Precision) -> u64 {
+    if precision is .Double { estimate.to_bits() } else { estimate.to_f32().to_f64().to_bits() }
+}
+
+/// Whether an odd double root of `bits` is the rounded floor of the shifted root. Such a root is
+/// at most half an ulp above or below the real one, so `root^2 - value` lies within `root * ulp`
+/// either way. A tie that rounds differently puts the root more than `(1 - 2^-10) / 2` ulp above,
+/// and the excess above `(1 - 2^-10) * root * ulp`, about 0.99902 times. The bound of 0.999 leaves
+/// about one odd root in 2000 to the integer root; it is 2 * 10^-5 below that, far more than the
+/// few roundings in computing either side. Between these input exponents the square, its error and
+/// the bound stay normal.
+@inline(always)
+priv fn odd_root_decides(bits: u64, root: f64) -> bool {
+    if (bits >> 52).wrapping_sub(60) > 1920 { return false }
+    let excess = root.fma(root, -std.f64.from_bits(bits))
+    let ulp = std.f64.from_bits((root.to_bits() & 0x7ff0_0000_0000_0000) - (52 << 52))
+    excess < 0.999 * root * ulp
+}
+
+priv fn reciprocal_sqrt(bits: u64, precision: ppc.Precision) -> u64 {
+    if fast_reciprocal_sqrt(bits, precision) is .Some(estimate) { return estimate }
+    let value = unpack(bits)
+    let sign = bits & SIGN
+    // Zero keeps its sign. Negative infinity has already raised VXSQRT.
+    if value.kind is .Zero { return sign | 0x7ff0_0000_0000_0000 }
+    if value.kind is .Infinite { return sign }
+    // The value is `significand * 2^exponent` with an even exponent.
+    let exponent = value.exponent - 52
+    let significand = value.high >> 11
+    if exponent & 1 != 0 {
+        significand <<= 1
+        exponent -= 1
+    }
+    // The root has 37 extra binary places. With the exponent even, rescaling is an exact power of
+    // two. The quotient lies between 2^-512 and 2^600, so it is the correctly rounded double.
+    let scale = std.f64.from_bits((1023 + 37 - exponent / 2).to_u64() << 52)
+    estimate_bits(scale / shifted_root(significand).to_f64(), precision)
+}

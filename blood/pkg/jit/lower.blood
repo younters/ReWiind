@@ -1,0 +1,305 @@
+/// From a run of PowerPC instructions to the ARM64 code of a block.
+///
+/// While blocks run, these registers belong to the chain (`entry.blood` loads them): the record,
+/// MEM1, the watched blocks, the memory mask, the changed pages, the instructions executed, those
+/// since the last service, how many may run, how many before a branch back needs a service, and the
+/// `Chain`. x8 to x15 hold guest registers, and the rest is scratch.
+namespace jit
+
+const R_RECORD: u32 = 19
+const R_MEM1: u32 = 20
+const R_WATCHED: u32 = 21
+const R_MASK: u32 = 22
+const R_CHANGED: u32 = 23
+const R_EXECUTED: u32 = 24
+const R_INTERVAL: u32 = 25
+const R_ADMITTED: u32 = 26
+const R_UNSERVICED: u32 = 27
+const R_CHAIN: u32 = 28
+
+const X0: u32 = 0
+const X1: u32 = 1
+const X2: u32 = 2
+const X3: u32 = 3
+const X4: u32 = 4
+const X16: u32 = 16
+const X29: u32 = 29
+const X30: u32 = 30
+
+const T0: u32 = 0
+const T1: u32 = 1
+const T2: u32 = 2
+const T3: u32 = 3
+/// Holds the address of a memory access until the end of it.
+const T4: u32 = 4
+const T5: u32 = 5
+const T6: u32 = 6
+const T7: u32 = 7
+const T8: u32 = 17
+
+/// The most instructions between two services.
+const SERVICE: u32 = 2048
+
+const MSR_PR_BIT: u32 = 14
+const MSR_EE_BIT: u32 = 15
+
+/// An instruction and its address.
+pub struct Insn {
+    pub pc: u32
+    pub op: ppc.Op
+}
+
+/// A place in a block that leaves it for a known address. It can be patched to go there at once.
+@derive(Copy)
+pub struct Exit {
+    pub target: u32
+    /// Whether the branch goes back, or to itself.
+    pub backward: bool
+    /// Instructions from the block's entry.
+    pub at: u64
+}
+
+pub struct Code {
+    pub words: Vec<u32>
+    /// Where the block itself starts, after the check of its page.
+    pub entry: u64
+    pub exits: Vec<Exit>
+    /// Branches that used the flags of the comparison before them.
+    pub fused_branches: u32
+    /// Condition fields that were not written, since nothing could see them.
+    pub dead_fields: u32
+    pub side_exits: u32
+    /// Whether the block goes on past a branch.
+    pub superblock: bool
+    /// Whether the block is a loop that keeps its registers.
+    pub pinned_loop: bool
+}
+
+/// What a block is compiled for, beside its instructions.
+@derive(Copy)
+pub struct Setting {
+    pub layout: Layout
+    pub helpers: Helpers
+    pub elsewhere: Elsewhere
+    /// Whether accesses look for their page in the table of direct pages before they ask a helper.
+    pub page_lookup: bool
+    /// Whether `lmw` and `stmw` go to MEM1 without a call.
+    pub multiples_in_place: bool
+    /// For code in paged memory, the page it was compiled from.
+    pub code_page: Option<CodePage>
+    /// The quantization registers now. The block's accesses check that they are still the same.
+    pub gqrs: [u32; 8]
+    /// The general registers now, for a block that looks in the table of pages first where they lead there. `None` if every
+    /// access tries the BAT registers first, as in Rust's blocks.
+    pub registers: Option<[u32; 32]>
+}
+
+/// Condition field `field`, compared as signed numbers or not.
+@derive(Copy)
+struct Compared {
+    field: u8
+    signed: bool
+}
+
+struct Lowering {
+    a: Assembler
+    at: Offsets
+    setting: Setting
+    start: u32
+    length: u32
+    loads: u32
+    stores: u32
+    guests: Guests
+    /// The top of a loop whose guest registers all stay in their host registers.
+    pinned: Option<Label>
+    /// The comparison that the host's flags are of, if they still are.
+    flags: Option<Compared>
+    /// What the general registers will have, as far as `Setting.registers` tells.
+    known: Known
+    /// A field that only side exits must write, as it is overwritten on the main path.
+    deferred: Option<Compared>
+    /// Floating point and paired singles are on, and FPSCR is as the inline operations need it.
+    float_ready: bool
+    float_on: bool
+    pairs_on: bool
+    /// The constants of the inline operations are in their registers.
+    float_constants: bool
+    fused_branches: u32
+    dead_fields: u32
+    side_exits: u32
+    exits: Vec<Exit>
+    stubs: Vec<Stub>
+}
+
+/// Whether the access is one of a general register, which the chain counts.
+fn is_scalar(kind: ppc.TransferKind) -> bool { kind is .Unsigned(1 | 2 | 4) | .SignedHalf | .Reverse(2 | 4) }
+
+/// The MSR bit for little-endian accesses.
+const LITTLE_ENDIAN: u32 = 1
+
+/// Whether blocks can hold the instruction.
+pub fn is_supported(op: ppc.Op) -> bool {
+    match op {
+        .Noop { supervisor } => !supervisor
+        .InstructionSync | .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. } | .CrField { .. } => true
+        .Branch(_) | .Float(_) => true
+        .Cache { kind, .. } => kind != .InvalidateInstruction
+        .Special { special, write, .. } => match special {
+            .Spr(268 | 269) => !write
+            .Spr(1 | 8 | 9 | 912 | 913 | 914 | 915 | 916 | 917 | 918 | 919) => true
+            .Spr(number) => is_plain_spr(number)
+            .Cr | .CrMask(_) | .XerToCr(_) | .Msr => true
+            .Segment(_) | .SegmentIndirect(_) => false
+        }
+        .Memory(transfer) => is_scalar(transfer.kind)
+            || transfer.kind is .Multiple | .Float(4 | 8) | .FloatInteger | .Quantized { .. }
+        .Illegal | .Unsupported(_) | .Trap { .. } | .SystemCall | .ReturnFromInterrupt => false
+    }
+}
+
+/// DSISR, DAR, SRR0, SRR1 and SPRG0 to SPRG3: registers of the supervisor that only hold a value.
+fn is_plain_spr(number: u16) -> bool { number is 18 | 19 | 26 | 27 | 272 | 273 | 274 | 275 }
+
+const HID0: u16 = 1008
+
+/// An access to HID0. Rust's blocks end before it. The handler of system calls that games use sets a bit there and
+/// clears it again.
+fn is_hid0(op: ppc.Op) -> bool { op is .Special { special: .Spr(1008), .. } }
+
+/// GQR0 to GQR7.
+fn is_gqr(number: u16) -> bool { number >= 912 && number <= 919 }
+
+@derive(Copy)
+struct Count { loads: u32, stores: u32 }
+
+fn count_transfers(insns: [Insn]) -> Count {
+    let count = Count { loads: 0, stores: 0 }
+    for insn in insns {
+        if insn.op is .Memory(t) && is_scalar(t.kind) { if t.store { count.stores += 1 } else { count.loads += 1 } }
+    }
+    count
+}
+
+/// Compiles instructions that run one after another. A branch before the last one is either an
+/// unconditional one to the next instruction in the list, or a conditional one that is not taken
+/// when the list goes on.
+pub fn compile_block(insns: [Insn], setting: Setting) -> Code {
+    let first = insns[0].pc
+    let last = insns[insns.len() - 1].pc
+    let counted = count_transfers(insns)
+    let superblock = false
+    let multiple = false
+    for i in 0..insns.len() {
+        if insns[i].op is .Branch(_) && i + 1 < insns.len() { superblock = true }
+        if insns[i].op is .Memory(t) && t.kind == .Multiple { multiple = true }
+    }
+    let c = Lowering {
+        a: Assembler.new(), at: setting.layout.at, setting, start: first, length: insns.len().to_u32()
+        loads: counted.loads, stores: counted.stores, guests: Guests.new(), pinned: .None, flags: .None, deferred: .None
+        float_ready: false, float_on: false, pairs_on: false, float_constants: false, fused_branches: 0, dead_fields: 0
+        side_exits: 0, exits: [], stubs: []
+        known: Known { values: setting.registers ?? [0; 32], unknown: 0 }
+    }
+    let page_missing = c.a.label()
+    if setting.code_page is .Some(page) { c.check_code_page(page, page_missing) }
+    let entry = c.a.position()
+    let loops = insns[insns.len() - 1].op is .Branch(b) && b.direct(last) == .Some(first)
+    if loops && !multiple { c.pin_registers(insns) }
+
+    let done = Count { loads: 0, stores: 0 }
+    for i in 0..insns.len() {
+        c.forget_float_state(insns[i].op)
+        c.instruction(insns, i, done)
+        if setting.registers.is_some() { c.known.follow(insns[i]) }
+        if insns[i].op is .Memory(t) && is_scalar(t.kind) { if t.store { done.stores += 1 } else { done.loads += 1 } }
+    }
+    if !(insns[insns.len() - 1].op is .Branch(_)) {
+        c.flush()
+        c.count_block()
+        c.leave_for(last.wrapping_add(4), last)
+    }
+    c.finish_stubs()
+    if setting.code_page.is_some() {
+        c.a.bind(page_missing)
+        c.leave_before_block()
+    }
+    let Lowering { a, exits, pinned, fused_branches, dead_fields, side_exits, .. } = move c
+    let exits = move exits
+    for exit in mut exits { exit.at -= entry }
+    Code {
+        words: Assembler.finish(move a), entry, exits, fused_branches, dead_fields, side_exits, superblock
+        pinned_loop: pinned.is_some()
+    }
+}
+
+/// Goes to `missing` unless the page table still maps the block's page to its frame.
+fn Lowering.check_code_page(mut c: Lowering, page: CodePage, missing: Label) {
+    let pages = c.setting.layout.pages
+    c.a.ldr64_far(T0, R_RECORD, pages.pointer, T1)
+    c.a.ldr32(T0, T0, pages.code_pages + page.slot * 4)
+    c.a.mov_imm32(T1, page.value)
+    c.a.cmp32(T0, T1)
+    c.a.b_if(.Ne, missing)
+}
+
+/// Loads every guest register that a loop uses before its top, if they all fit.
+fn Lowering.pin_registers(mut c: Lowering, insns: [Insn]) {
+    let used = Used.of(insns)
+    if used.order.is_empty() || used.order.len() > GUEST_SLOTS { return }
+    for i in 0..used.order.len() {
+        let guest = used.order[i]
+        c.a.ldr32(host_register(i), R_RECORD, c.gpr(guest))
+        let written = used.written & (1u32 << guest.to_u32()) != 0
+        c.guests.slots[i] = Slot { held: if written { .Changed } else { .Same }, guest, used: 0 }
+    }
+    let top = c.a.label()
+    c.a.bind(top)
+    c.pinned = .Some(top)
+}
+
+/// A call keeps no vector register, and some registers decide what float code may take for granted.
+fn Lowering.forget_float_state(mut c: Lowering, op: ppc.Op) {
+    match op {
+        .Memory(t) => { if !(t.kind is .Float(_) | .FloatInteger | .Quantized { .. }) { c.float_constants = false } }
+        .Cache { .. } => { c.float_constants = false }
+        .Special { special, write, .. } => {
+            c.float_constants = false
+            if write && !(special is .Spr(1 | 8 | 9) | .CrMask(_)) {
+                c.float_ready = false
+                c.float_on = false
+                c.pairs_on = false
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Lowering.instruction(mut c: Lowering, insns: [Insn], index: u64, done: Count) {
+    let pc = insns[index].pc
+    let before = index.to_u32()
+    match insns[index].op {
+        .Noop { .. } | .InstructionSync => {}
+        .Assign(assign) => c.assign(assign, insns, index)
+        .Compare { field, a, b, signed } => {
+            c.compare(a, b)
+            c.note_compared(Compared { field, signed }, insns, index)
+        }
+        .Rotate { dst, src, shift, mask, insert, record } => {
+            let result = c.rotate(dst, src, shift, mask, insert)
+            if record { c.record(result, insns, index) }
+        }
+        .CrBit { dst, a, b, table } => c.condition_bit(dst, a, b, table)
+        .CrField { dst, src } => c.condition_field(dst, src)
+        .Special { reg, special, write } => {
+            if special == .Msr && write { c.write_msr(reg, pc, before) } else { c.special(reg, special, write, pc, before) }
+        }
+        .Memory(transfer) => c.memory(transfer, pc, before)
+        .Float(op) => c.float(op, insns, index, done)
+        .Cache { kind, address } => c.cache(kind, address, pc, before)
+        .Branch(branch) => {
+            if index + 1 == insns.len() { c.last_branch(branch, pc) }
+            else { c.inner_branch(branch, pc, insns[index + 1].pc, before + 1, done) }
+        }
+        .Illegal | .Unsupported(_) | .Trap { .. } | .SystemCall | .ReturnFromInterrupt => { assert false }
+    }
+}

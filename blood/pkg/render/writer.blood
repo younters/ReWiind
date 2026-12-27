@@ -1,0 +1,446 @@
+/// Versioned, sequential recording with deduplicated draw inputs. Field records carry either the
+/// original binary RGB payload or a binary YUYV snapshot.
+namespace render
+
+pub const HEADER: str = "alchemii-render 1\n"
+
+const IMAGE_CONTENT_ENTRIES: u64 = 2048
+/// A recording numbers this many states, and images of this many bytes go out, before a reset.
+const MOST_STATES: u64 = 2048
+const MOST_IMAGE_BYTES: u64 = 67108864
+/// `Writer.for_program` looks for images that are gone each time their number has doubled, but not below this
+/// many, nor before this many bytes went out.
+const LEAST_SENT: u64 = 64
+const UNCHECKED_BYTES: u64 = 4194304
+/// The size of the vertices of the runs a reader keeps before it forgets them all.
+const KEPT_RUN_BYTES: u64 = 33554432
+
+/// Writes commands to `out`, which its owner empties whenever it likes.
+pub struct Writer {
+    pub out: Vec<u8> = Vec.new()
+    /// The internal format for the graphics worker, where bulk draw data follows its metadata as
+    /// binary.
+    priv packed: bool
+    /// A recording's states since the last reset, and their numbers by hash.
+    priv states: Vec<gx.State> = Vec.new()
+    priv numbers: std.Map<u64, Vec<u64>> = std.Map.new()
+    priv last_state: Option<u64> = .None
+    /// The registers that the worker has.
+    priv worker: gx.RegisterMirror
+    priv worker_known: bool = false
+    priv statistics: gx.DeltaStatistics = gx.DeltaStatistics {}
+    /// States sent whole.
+    priv full_states: u64 = 0
+    priv cache: DrawCache = DrawCache {}
+    /// The images of the last draw, if there was one since the last reset.
+    priv last_images: Option<[u64; 8]> = .None
+    priv sent: std.Set<u64> = std.Set.new()
+    /// Images by a sample of their contents, to send the same contents once.
+    priv contents: std.Map<u64, Image> = std.Map.new()
+    priv image_bytes: u64 = 0
+    /// The reader forgets each image once `Images` no longer holds it, instead of all of them at a reset.
+    priv follows_images: bool = false
+    /// The images that go beside `out`, in the order of their records, and their size. Whoever takes `out` has to take them
+    /// with it, for `Reader.take_images`.
+    pub handed: Vec<Image> = Vec.new()
+    pub handed_bytes: u64 = 0
+    /// So many images may be out before the writer looks which are gone.
+    priv most_sent: u64 = LEAST_SENT
+    /// The number of the first run the reader still keeps, how many it keeps, and their size.
+    priv first_run: u64 = 0
+    priv runs: u64 = 0
+    priv run_bytes: u64 = 0
+}
+
+/// Starts a recording.
+pub fn Writer.new() -> Writer {
+    let writer = Writer.with_format(false)
+    put_text(mut writer.out, HEADER)
+    writer
+}
+
+pub fn Writer.for_worker() -> Writer { Writer.with_format(true) }
+
+/// For a reader in the same program, where nothing should be held twice. It sends every image, and the reader
+/// holds those that `Images` holds. Images given to `hand_image` go to it as they are. The others keep a copy of each content until a reset, to name it instead:
+/// a recording or a web worker has the bytes only once so. The renderer compares contents in any case.
+pub fn Writer.for_program() -> Writer {
+    let writer = Writer.with_format(true)
+    writer.follows_images = true
+    writer
+}
+
+/// The states that the worker got whole, and the others, of which it got the changes.
+pub fn Writer.sent_states(w: Writer) -> (u64, gx.DeltaStatistics) { (w.full_states, w.statistics) }
+
+priv fn Writer.with_format(packed: bool) -> Writer { Writer { packed, worker: gx.RegisterMirror.new(gx.State.new()) } }
+
+priv fn Writer.forget_all(mut w: Writer) {
+    w.states.clear()
+    w.numbers.clear()
+    w.last_state = .None
+    w.worker_known = false
+    w.cache.valid = false
+    w.last_images = .None
+    w.sent.clear()
+    w.contents.clear()
+    w.image_bytes = 0
+}
+
+priv fn Writer.forget_runs(mut w: Writer) {
+    w.first_run += w.runs
+    w.runs = 0
+    w.run_bytes = 0
+    w.out.push(TAG_FORGET_RUNS)
+}
+
+/// Writes one command. `images` holds those that a draw names.
+pub fn Writer.push(mut w: Writer, command: Command, images: Images) fails { Error } {
+    match command {
+        .LiveCopyGenerations(generations) => {
+            if w.packed { put_record<Vec<u64>>(mut w.out, "LiveCopyGenerations", generations) }
+        }
+        .Reset => {
+            w.forget_all()
+            if w.packed { w.forget_runs() }
+            put_record<str>(mut w.out, "Command", "Reset")
+        }
+        .Draw(draw) => {
+            let draw = draw.view()
+            w.push_draw(draw.state, draw.primitive, draw.vertices, draw.inputs, images)?
+        }
+        .Copy(copy) => w.push_copy(copy.view())?
+        .Present(present) => w.push_present(present)?
+        .ReleaseCopy(range) => put_command<Range>(mut w.out, "ReleaseCopy", range)
+        .Clear(clear) => {
+            put_command<SavedClear>(mut w.out, "Clear", SavedClear {
+                rect: clear.rect
+                colour: std.slice.to_vec<u8>(clear.colour)
+                colour_mask: clear.colour_mask
+                alpha_mask: clear.alpha_mask
+                depth: clear.depth
+                format: clear.format
+            })
+        }
+        .Write { state, pe, address, value } => {
+            put_command<SavedWrite>(mut w.out, "Write", SavedWrite { state: state.view().to_owned(), pe: std.slice.to_vec<u16>(pe), address, value })
+        }
+    }
+}
+
+/// Writes a draw that nobody has to put into a `Command` first, which would copy its registers.
+pub fn Writer.push_draw(mut w: Writer, state: gx.State, primitive: gx.Primitive, vertices: gx.VertexBatch, inputs: Inputs, images: Images) fails { Error } {
+    if w.packed {
+        match vertices {
+            .Direct(vertices) => w.push_direct_draw(state, primitive, vertices.format, vertices.count, vertices.bytes, inputs, images)?
+            .Decoded(vertices) => {
+                w.send_inputs(state, inputs, images)?
+                let groups = vertex_groups(vertices)
+                put_draw(mut w.out, TAG_DRAW_BINARY, DrawHead { primitive, count: vertices.len(), groups, direct: false }, inputs, mut w.cache)?
+                put_vertices(mut w.out, vertices, groups)
+            }
+        }
+        return
+    }
+    let sent = w.send_inputs(state, inputs, images)?
+    let decoded = match vertices {
+        .Decoded(vertices) => vertices.clone()
+        .Direct(direct) => {
+            let own: Vec<gx.Vertex> = Vec.new()
+            if !gx.decode_fifo(state, direct.format, direct.count, direct.bytes, mut own) { fail invalid("invalid direct vertex FIFO") }
+            own
+        }
+    }
+    put_record<SavedDraw>(mut w.out, "Draw", SavedDraw {
+        state: sent
+        primitive
+        vertices: move decoded
+        colours: in_fours<i32>(inputs.colours)
+        constants: in_fours<u8>(inputs.constants)
+        images: saved_images(inputs.images)
+    })
+}
+
+priv fn Writer.push_copy(mut w: Writer, copy: Copy) fails { Error } {
+    if w.packed {
+        w.send_worker_state(copy.state)?
+        put_copy(mut w.out, copy)
+        return
+    }
+    put_command<SavedCopy>(mut w.out, "Copy", SavedCopy {
+        pending_ram: if copy.pending_ram { Option<bool>.Some(true) } else { .None }
+        state: copy.state.clone()
+        control: copy.control
+        rect: copy.rect
+        destination: copy.destination
+        stride: copy.stride
+        range: copy.range
+    })
+}
+
+priv fn Writer.push_present(mut w: Writer, present: Present) fails { Error } {
+    let line = Present {
+        frame: Frame {
+            number: present.frame.number
+            time: present.frame.time
+            field_cycles: present.frame.field_cycles
+            width: present.frame.width
+            height: present.frame.height
+            even: present.frame.even
+            interlaced: present.frame.interlaced
+            rgb: Vec.new()
+        }
+        range: present.range
+        stride: present.stride
+        yuyv: .None
+        bands: present.bands.clone()
+    }
+    if present.yuyv is .Some(yuyv) {
+        let length: u64 = if present.frame.rgb.is_empty() { recorded_yuyv_len(line) ?? 0 } else { 0 }
+        if length == 0 || length != yuyv.len() { fail invalid("invalid YUYV field payload") }
+        put_record<Present>(mut w.out, "PresentYuyv", line)
+        w.out.push_bytes(yuyv)
+    } else if present.frame.rgb.is_empty() {
+        put_record<Present>(mut w.out, "PresentRetained", line)
+    } else {
+        put_record<Present>(mut w.out, "Present", line)
+        w.out.push_bytes(present.frame.rgb)
+    }
+}
+
+/// Writes a draw with undecoded vertices for a worker.
+pub fn Writer.push_direct_draw(mut w: Writer, state: gx.State, primitive: gx.Primitive, format: u8, count: u64, bytes: [u8], inputs: Inputs, images: Images) fails { Error } {
+    if !w.packed { fail invalid("worker draw on a recording stream") }
+    w.send_inputs(state, inputs, images)?
+    if bytes.len() > 0xffff_ffff { fail invalid("oversized direct vertex FIFO") }
+    put_draw(mut w.out, TAG_FIFO_DRAW, DrawHead { primitive, count, direct: true, format, extent: bytes.len().to_u32() }, inputs, mut w.cache)?
+    w.out.push_bytes(bytes)
+}
+
+/// Draws that share everything but their vertices, as one record. The reader takes it apart into
+/// the draws that `Writer.push_direct_draw` would have sent one by one.
+pub fn Writer.push_direct_run(mut w: Writer, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], inputs: Inputs, images: Images) fails { Error } {
+    w.put_run(TAG_FIFO_RUN, state, primitive, format, counts, bytes, inputs, images)?
+}
+
+/// Like `Writer.push_direct_run`, for a run the reader keeps. Returns its number for
+/// `Writer.push_kept_run`.
+pub fn Writer.push_new_run(mut w: Writer, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], inputs: Inputs, images: Images) -> u64 fails { Error } {
+    // Each run also has its counts and an entry in a table.
+    let size = bytes.len() + counts.len() * 2 + 64
+    if w.run_bytes + size > KEPT_RUN_BYTES { w.forget_runs() }
+    w.put_run(TAG_NEW_RUN, state, primitive, format, counts, bytes, inputs, images)?
+    w.run_bytes += size
+    w.runs += 1
+    w.first_run + w.runs - 1
+}
+
+/// The kept run `run`, of `vertices` vertices of `format`, with other state. Returns false if the
+/// reader no longer keeps it; then nothing is drawn.
+pub fn Writer.push_kept_run(mut w: Writer, state: gx.State, primitive: gx.Primitive, format: u8, vertices: u64, run: u64, inputs: Inputs, images: Images) -> bool fails { Error } {
+    if run < w.first_run || run - w.first_run >= w.runs { return false }
+    let index = (run - w.first_run).to_u32()
+    w.send_inputs(state, inputs, images)?
+    put_draw(mut w.out, TAG_KEPT_RUN, DrawHead { primitive, count: vertices, direct: true, format, extent: index }, inputs, mut w.cache)?
+    true
+}
+
+priv fn Writer.put_run(mut w: Writer, tag: u8, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], inputs: Inputs, images: Images) fails { Error } {
+    if !w.packed { fail invalid("worker draw on a recording stream") }
+    if counts.len() > 0xffff { fail invalid("oversized draw run") }
+    if bytes.len() > 0xffff_ffff { fail invalid("oversized direct vertex FIFO") }
+    w.send_inputs(state, inputs, images)?
+    put_draw(mut w.out, tag, DrawHead { primitive, count: run_vertices(counts), direct: true, format, extent: bytes.len().to_u32() }, inputs, mut w.cache)?
+    put_u16(mut w.out, counts.len().to_u16())
+    for count in counts { put_u16(mut w.out, count) }
+    w.out.push_bytes(bytes)
+}
+
+priv fn run_vertices(counts: [u16]) -> u64 {
+    let total: u64 = 0
+    for count in counts { total += count.to_u64() }
+    total
+}
+
+/// Hands `image` to a reader in the same program, bytes and all, and returns what `Images` should hold instead. Any
+/// other writer gives it back whole, and sends a copy with the first draw that names it.
+pub fn Writer.hand_image(mut w: Writer, move image: Image) -> Image {
+    if !w.follows_images { return image }
+    let rest = Image {
+        id: image.id, size: image.size, format: image.format, source: image.source, retained_mips: image.retained_mips.clone()
+        levels: [], palette: image.palette.clone(), handed: true
+    }
+    let bytes = image.level_bytes()
+    w.sent.insert(image.id)
+    w.image_bytes += bytes
+    w.handed_bytes += bytes
+    w.out.push(TAG_HANDED_IMAGE)
+    w.out.push_u64_le(image.id)
+    w.handed.push(move image)
+    rest
+}
+
+/// Whether the reader in the same program holds image `id`, so that `hand_image` can take one that repeats it.
+pub fn Writer.has_handed(w: Writer, id: u64) -> bool { w.follows_images && w.sent.contains(id) }
+
+/// Sends the state and images of a draw as far as the reader lacks them. Returns the state's number
+/// in a recording, or 0.
+priv fn Writer.send_inputs(mut w: Writer, state: gx.State, inputs: Inputs, images: Images) -> u64 fails { Error } {
+    if (!w.packed && w.states.len() >= MOST_STATES) || (w.image_bytes > MOST_IMAGE_BYTES && !w.follows_images) {
+        put_text(mut w.out, "\"Reset\"\n")
+        w.forget_all()
+    }
+    let number: u64 = 0
+    if w.packed { w.send_worker_state(state)? } else { number = w.record_state(state) }
+    if w.last_images is .Some(last) && std.slice.eq<u64>(last, inputs.images) { return number }
+    if w.follows_images && (w.sent.len() >= w.most_sent || w.image_bytes >= UNCHECKED_BYTES) { w.forget_gone(inputs, images) }
+    for id in inputs.images {
+        if id == 0 || w.sent.contains(id) { continue }
+        let .Some(image) = images.get(id) else { fail invalid("missing draw image") }
+        if image.handed { fail invalid("draw image handed over before a reset") }
+        w.sent.insert(id)
+        let contents = images.contents(image)
+        w.image_bytes += contents.level_bytes()
+        w.send_image(image, contents)
+    }
+    w.last_images = .Some(inputs.images)
+    number
+}
+
+/// Tells the reader which images are gone. Those of the draw that comes next stay.
+priv fn Writer.forget_gone(mut w: Writer, inputs: Inputs, images: Images) {
+    let gone: Vec<u64> = Vec.new()
+    for id in w.sent.items_view() {
+        if !images.contains(id) && !std.slice.any<u64>(inputs.images, { named => named == id }) { gone.push(id) }
+    }
+    if !gone.is_empty() {
+        w.out.push(TAG_FORGET_IMAGES)
+        w.out.push_u32_le(gone.len().to_u32())
+        for id in gone {
+            w.out.push_u64_le(id)
+            let _ = w.sent.remove(id)
+        }
+    }
+    w.image_bytes = 0
+    w.most_sent = std.num.max(w.sent.len() * 2, LEAST_SENT)
+}
+
+priv fn Writer.record_state(mut w: Writer, state: gx.State) -> u64 {
+    if w.last_state is .Some(last) && w.states[last] == state { return last }
+    let hash = hash_words(state.register_words())
+    if w.numbers.get_view(hash) is .Some(numbers) {
+        for number in numbers.view_of() {
+            if w.states[number] == state {
+                w.last_state = .Some(number)
+                return number
+            }
+        }
+    }
+    let number = w.states.len()
+    put_record<gx.State>(mut w.out, "State", state)
+    w.states.push(state.clone())
+    w.numbers.push_entry(hash, number)
+    w.last_state = .Some(number)
+    number
+}
+
+/// Sends the registers that changed since the worker was last told.
+priv fn Writer.send_worker_state(mut w: Writer, state: gx.State) fails { Error } {
+    if w.worker_known {
+        if w.worker.same(state) { return }
+        let changes = w.worker.changed_bytes(state, mut w.statistics)
+        if changes.len() <= MAX_STATE_CHANGES * STATE_CHANGE_BYTES {
+            if !changes.is_empty() { put_state_changes(mut w.out, changes) }
+            return
+        }
+    }
+    w.out.push(TAG_STATE_FULL)
+    w.full_states += 1
+    put_state(mut w.out, state)?
+    if !w.worker_known { w.worker = gx.RegisterMirror.new(state) }
+    w.worker_known = true
+}
+
+/// Sends `image`, whose levels are those of `contents`.
+priv fn Writer.send_image(mut w: Writer, image: Image, contents: Image) {
+    if !w.packed {
+        put_record<SavedImage>(mut w.out, "Image", SavedImage {
+            id: image.id
+            size: std.slice.to_vec<u32>(image.size)
+            format: image.format
+            source: image.source
+            levels: contents.levels.clone()
+            palette: image.palette.clone()
+        })
+        return
+    }
+    let sample = if w.follows_images { 0 } else { sample_contents(contents) }
+    if !w.follows_images && w.contents.get_view(sample) is .Some(previous) && previous.same_contents(contents) {
+        put_record<SavedImageReference>(mut w.out, "PackedImageReference", SavedImageReference {
+            id: image.id
+            from: previous.id
+            source: image.source
+            retained_mips: image.retained_mips.clone()
+        })
+        return
+    }
+    let level_sizes: Vec<u64> = Vec.new()
+    for level in contents.levels { level_sizes.push(level.len()) }
+    let palette: Option<Vec<u64>> = match image.palette {
+        .Some(palette) => .Some([palette.format.to_u64(), palette.bytes.len()])
+        .None => .None
+    }
+    put_record<SavedPackedImage>(mut w.out, "PackedImage", SavedPackedImage {
+        id: image.id
+        size: std.slice.to_vec<u32>(image.size)
+        format: image.format
+        source: image.source
+        retained_mips: image.retained_mips.clone()
+        level_sizes: move level_sizes
+        palette: move palette
+    })
+    for level in contents.levels { w.out.push_bytes(level) }
+    if image.palette is .Some(palette) { w.out.push_bytes(palette.bytes) }
+    if w.follows_images { return }
+    if w.contents.len() >= IMAGE_CONTENT_ENTRIES { w.contents.clear() }
+    let known = image.clone()
+    if known.same_as != 0 {
+        known.levels = contents.levels.clone()
+        known.same_as = 0
+    }
+    w.contents.insert(sample, move known)
+}
+
+@inline
+@overflow(wrap)
+priv fn mix(hash: u64, value: u64) -> u64 { ((hash ^ value) * 0x9e37_79b9_7f4a_7c15).rotate_left(29) }
+
+priv fn hash_words(words: [u32]) -> u64 {
+    let hash: u64 = 0
+    for word in words { hash = mix(hash, word.to_u64()) }
+    hash
+}
+
+/// A hash of the size, the format and some bytes of an image. Whether the contents are the same has
+/// to be compared.
+priv fn sample_contents(image: Image) -> u64 {
+    let hash = mix(mix(mix(image.size[0].to_u64(), image.size[1].to_u64()), image.format.to_u64()), image.levels.len())
+    for level in image.levels { hash = sample_bytes(hash, level) }
+    if image.palette is .Some(palette) { hash = mix(sample_bytes(hash, palette.bytes), palette.format.to_u64()) }
+    hash
+}
+
+priv fn sample_bytes(seed: u64, bytes: [u8]) -> u64 {
+    let hash = mix(seed, bytes.len())
+    let step = if bytes.len() / 16 > 8 { bytes.len() / 16 } else { 8 }
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at + 8 <= bytes.len() {
+            hash = mix(hash, std.bytes.load_u64_le(bytes, at))
+        } else {
+            for byte in bytes[at..] { hash = mix(hash, byte.to_u64()) }
+        }
+        at += step
+    }
+    hash
+}

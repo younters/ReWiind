@@ -1,0 +1,638 @@
+/// AX, the usual audio library of GameCube programs: its commands, sample decoding and mixing
+/// (spec 02c). `ax_list.blood` runs lists at the DSP's own pace, `ax_play.blood` at once.
+namespace hw_dsp
+
+const FRAME: u64 = 160
+const SLICE: u64 = 32
+const PLANE_BYTES: u64 = FRAME * 4
+const PLANES: u64 = 9
+
+@derive(Copy, Eq)
+priv enum Revision { Early, Later }
+
+priv fn operand_count(revision: Revision, opcode: u16) -> Option<u64> {
+    match opcode {
+        0x00 | 0x02 | 0x06 | 0x07 | 0x09 | 0x11 => .Some(2)
+        0x01 => .Some(5)
+        0x03 | 0x0f => .Some(0)
+        0x04 | 0x05 | 0x0e | 0x10 => .Some(4)
+        0x0d => .Some(3)
+        0x12 => if revision == .Later { .Some(4) } else { .None }
+        0x13 => if revision == .Later { .Some(12) } else { .None }
+        _ => .None
+    }
+}
+
+/// One command of a list. `next` is where the following one starts, or the end of the list after
+/// an end or a continuation.
+@derive(Copy)
+priv struct Command {
+    opcode: u16
+    operands: u64
+    next: u64
+}
+
+priv fn command_at(revision: Revision, list: [u16], at: u64) -> Option<Command> {
+    if at >= list.len() { return .None }
+    let opcode = list[at]
+    let .Some(count) = operand_count(revision, opcode) else { return .None }
+    let end = at + 1 + count
+    if end > list.len() { return .None }
+    .Some(Command { opcode, operands: at + 1, next: if opcode == 0x0d || opcode == 0x0f { list.len() } else { end } })
+}
+
+@inline
+priv fn pair_at(words: [u16], at: u64) -> u32 { words[at].to_u32() << 16 | words[at + 1].to_u32() }
+
+@inline
+priv fn signed(word: u16) -> i64 { word.to_i16().to_i64() }
+
+priv fn load_words(bytes: [u8], mut words: [u16]) {
+    check_range(0, words.len() * 2, bytes.len())
+    let whole = words.len() / 4
+    for i in 0..whole {
+        let together = std.bytes.load_u64_be(bytes, i * 8)
+        let four = [(together >> 48).to_u16(), (together >> 32).to_u16(), (together >> 16).to_u16(), together.to_u16()]
+        std.slice.copy_from(mut words[i * 4..i * 4 + 4], four)
+    }
+    for i in whole * 4..words.len() { words[i] = std.bytes.load_u16_be(bytes, i * 2) }
+}
+
+/// Stores words big-endian in the first bytes of `bytes`.
+priv fn store_words(words: [u16], mut bytes: [u8]) {
+    check_range(0, words.len() * 2, bytes.len())
+    let whole = words.len() / 4
+    for i in 0..whole {
+        let four = words[i * 4..i * 4 + 4]
+        let together = four[0].to_u64() << 48 | four[1].to_u64() << 32 | four[2].to_u64() << 16 | four[3].to_u64()
+        std.bytes.store_u64_be_slice(mut bytes, i * 8, together)
+    }
+    for i in whole * 4..words.len() { std.bytes.store_u16_be_slice(mut bytes, i * 2, words[i]) }
+}
+
+priv fn store_samples(samples: [i32], mut bytes: [u8]) {
+    check_range(0, samples.len() * 4, bytes.len())
+    for i in 0..samples.len() { std.bytes.store_u32_be_slice(mut bytes, i * 4, samples[i].to_u32()) }
+}
+
+/// The right and left samples in turn, saturated to 16 bits.
+priv fn stereo_output(planes: [i32]) -> Vec<u8> {
+    let bytes = std.Vec.filled(PLANE_BYTES, 0u8)
+    let out = bytes.view_of_mut()
+    check_range(0, 2 * FRAME, planes.len())
+    for i in 0..FRAME {
+        let right = limit16(planes[FRAME + i]).to_u16().to_u32()
+        let left = limit16(planes[i]).to_u16().to_u32()
+        std.bytes.store_u32_be_slice(mut out, i * 4, right << 16 | left)
+    }
+    bytes
+}
+
+/// Fills planes of `frame` samples from records of a 32-bit seed and a 16-bit step.
+@overflow(wrap)
+priv fn ramp_planes(bytes: [u8], frame: u64, mut planes: [i32]) {
+    for plane in 0..planes.len() / frame {
+        let seed = std.bytes.load_u32_be(bytes, plane * 6).to_i32()
+        let step = if seed != 0 { signed(std.bytes.load_u16_be(bytes, plane * 6 + 4)) } else { 0i64 }
+        let value = seed.to_i64()
+        check_range(plane * frame, frame, planes.len())
+        for i in plane * frame..(plane + 1) * frame {
+            planes[i] = (clamp16(value >> 16) << 16 | value & 0xffff).to_i32()
+            value += step
+        }
+    }
+}
+
+/// Mixes one slice of a voice into the planes its route selects. `planes` holds left, right and
+/// surround of the main bus, then of both auxiliary buses.
+priv fn mix_early(mut planes: [i32], slice: u64, mut voice: [u16], left: [i16], right: [i16]) {
+    let route = voice[6]
+    let special = route & 16 != 0
+    let surround = !special && route & 4 != 0
+    let aux_a = if special { route & 7 == 1 } else { route & 1 != 0 }
+    let aux_b = if special { route & 7 <= 1 } else { route & 2 != 0 }
+    let enabled = 0b11u32
+        | (if surround { 0b100u32 } else { 0 })
+        | (if aux_a { 0b11_000u32 } else { 0 })
+        | (if aux_a && (surround || special) { 0b100_000u32 } else { 0 })
+        | (if aux_b { 0b11_000_000u32 } else { 0 })
+        | (if aux_b && surround { 0b100_000_000u32 } else { 0 })
+    mix_channels(mut planes, slice, mut voice, left, right, enabled, if route & 8 != 0 { 0x1ff } else { 0 })
+}
+
+priv fn mix_later(mut planes: [i32], slice: u64, mut voice: [u16], left: [i16], right: [i16]) {
+    let enable: [u16; 9] = [0x0001, 0x0002, 0x0004, 0x0010, 0x0020, 0x0080, 0x0200, 0x0400, 0x1000]
+    let ramp: [u16; 9] = [0x0008, 0x0008, 0x0008, 0x0040, 0x0040, 0x0100, 0x0800, 0x0800, 0x2000]
+    let (enabled, ramped) = (0u32, 0u32)
+    for i in 0..9u32 {
+        if voice[6] & enable[i.to_u64()] != 0 { enabled |= 1u32 << i }
+        if voice[6] & ramp[i.to_u64()] != 0 { ramped |= 1u32 << i }
+    }
+    mix_channels(mut planes, slice, mut voice, left, right, enabled, ramped)
+}
+
+/// Bit n of `enabled` and `ramped` belongs to plane n.
+@overflow(wrap)
+priv fn mix_channels(mut planes: [i32], slice: u64, mut voice: [u16], left: [i16], right: [i16], enabled: u32, ramped: u32) {
+    // The voice block orders its gains and its last contributions differently.
+    let gains: [u64; 9] = [9, 11, 23, 13, 15, 25, 17, 19, 21]
+    let lasts: [u64; 9] = [0x29, 0x2c, 0x2f, 0x2a, 0x2d, 0x30, 0x2b, 0x2e, 0x31]
+    for plane in 0..PLANES {
+        if enabled >> plane.to_u32() & 1 == 0 { continue }
+        let gain = gains[plane]
+        let step = if ramped >> plane.to_u32() & 1 != 0 { voice[gain + 1] } else { 0u16 }
+        let volume = voice[gain]
+        let last = mix_run(mut planes, plane * FRAME + slice * SLICE, if plane % 3 == 1 { right } else { left }, mut volume, step)
+        voice[gain] = volume
+        voice[lasts[plane]] = limit16(last).to_u16()
+    }
+}
+
+/// Adds the samples at a volume that `step` changes after each. Returns the last contribution.
+@overflow(wrap)
+priv fn mix_run(mut planes: [i32], start: u64, samples: [i16], mut volume: u16, step: u16) -> i32 {
+    let last: i32 = 0
+    let gain = volume
+    check_range(start, samples.len(), planes.len())
+    for i in 0..samples.len() {
+        last = (samples[i].to_i32() * gain.to_i32()) >> 15
+        planes[start + i] = add_limited(planes[start + i], last)
+        gain += step
+    }
+    volume = gain
+    last
+}
+
+@derive(Copy)
+priv struct SliceTiming {
+    source_reads: u32 = 0
+    source_ends: u32 = 0
+}
+
+/// Which voices `decode_samples` accepts, and how it treats a voice that ends: `Timed` only has the
+/// features whose DSP time is known.
+@derive(Copy, Eq)
+priv enum Decoding { Timed, Early, Later, Wii }
+
+/// Sample memory for the decoder's register writes, which never reach it.
+priv struct NoSamples {}
+
+impl accelerator.Memory for NoSamples {
+    fn read_byte(memory: NoSamples, address: u32) -> u8 { 0 }
+    fn write_byte(mut memory: NoSamples, address: u32, value: u8) {}
+}
+
+/// Decodes, resamples and scales the next samples of a voice, and keeps its state in its words.
+/// Returns false, with the voice unchanged, when the voice asks for something unsupported.
+@overflow(wrap)
+priv fn decode_samples<S: accelerator.Memory>(
+    mut voice: [u16],
+    memory: S,
+    coefficients: [u16],
+    mut timing: SliceTiming,
+    decoding: Decoding,
+    mut samples: [i16],
+) -> bool {
+    if voice[7] == 0 {
+        std.slice.fill(mut samples, 0i16)
+        return true
+    }
+    let timed = decoding == .Timed
+    let format = voice[0x38]
+    if voice[7] != 1 || (timed && voice[0x1b] != 0) || !(format == 0 || format == 0x0a || format == 0x19) { return false }
+    let converter = voice[4]
+    let ratio = pair_at(voice, 0x53)
+    if converter > 2 || (timed && converter != 2 && ratio > 8 << 16) { return false }
+    let bank = voice[5].to_u64() * 512
+    if converter == 0 && bank + 512 > coefficients.len() { return false }
+
+    let none = NoSamples {}
+    let decoder = accelerator.Accelerator.new()
+    decoder.write(0xffd1, format, mut none)
+    for i in 0..6u64 { decoder.write(0xffd4 + i.to_u16(), voice[0x39 + i], mut none) }
+    for i in 0..16u64 { decoder.write(0xffa0 + i.to_u16(), voice[0x3f + i], mut none) }
+    decoder.write(0xffde, voice[0x4f], mut none)
+    for i in 0..3u64 { decoder.write(0xffda + i.to_u16(), voice[0x50 + i], mut none) }
+
+    let phase = voice[0x55].to_u32()
+    let history: [i16; 4] = [voice[0x56].to_i16(), voice[0x57].to_i16(), voice[0x58].to_i16(), voice[0x59].to_i16()]
+    let later = decoding == .Later
+    let loop_count: u64 = if later { 0x61 } else { 0x5d }
+    let looping = voice[0x37] != 0
+    let running = true
+    // The last four source samples, then those of the next outputs.
+    let source: [i16; 260] = [0; 260]
+    let together = true
+    let made: u64 = 0
+    while made < samples.len() && (timed || running) {
+        let outputs = if !together { 0u64 } else {
+            outputs_within(decoder.samples_before_end(), converter, ratio, phase, samples.len() - made)
+        }
+        if outputs != 0 {
+            let reads = if converter == 2 { outputs } else { (phase.to_u64() + outputs * ratio.to_u64()) >> 16 }
+            for i in 0..4u64 { source[i] = history[i] }
+            together = decoder.decode_run(memory, mut source[4..4 + reads])
+            if together {
+                resample_ax(source, converter, coefficients, bank, ratio, mut phase, mut samples[made..made + outputs])
+                for i in 0..4u64 { history[i] = source[reads + i] }
+                timing.source_reads += reads.to_u32()
+                made += outputs
+                continue
+            }
+        }
+        // One output from single reads: the source ends here, or can't be had at once.
+        let count: u32 = 1
+        if converter != 2 {
+            let advanced = phase.to_u64() + ratio.to_u64()
+            count = (advanced >> 16).to_u32()
+            phase = advanced.to_u32() & 0xffff
+        }
+        timing.source_reads += count
+        for _ in 0..count {
+            let (sample, overflow) = decoder.read(0xffdd, memory)
+            history = [history[1], history[2], history[3], sample.to_i16()]
+            if overflow is .None { continue }
+            timing.source_ends += 1
+            if !looping {
+                running = false
+                if !timed { break }
+                continue
+            }
+            decoder.write(0xffda, voice[0x5a], mut none)
+            let (newer, older) = (voice[0x5b], voice[0x5c])
+            if voice[8] == 1 {
+                voice[loop_count] += 1
+                newer = decoder.read(0xffdb, memory).0
+                older = decoder.read(0xffdc, memory).0
+            }
+            decoder.write(0xffdb, newer, mut none)
+            decoder.write(0xffdc, older, mut none)
+        }
+        samples[made] = converted(history, converter, coefficients, bank, phase)
+        made += 1
+    }
+    std.slice.fill(mut samples[made..], 0i16)
+    apply_envelope(mut voice, decoding, mut samples[..made])
+    voice[0x32] += voice[0x33] * (samples.len() - made).to_u16()
+    if !running { voice[7] = 0 }
+    voice[0x55] = phase.to_u16()
+    for i in 0..4u64 { voice[0x56 + i] = history[i].to_u16() }
+    for i in 0..2u64 { voice[0x3d + i] = decoder.read(0xffd8 + i.to_u16(), memory).0 }
+    for i in 0..3u64 { voice[0x50 + i] = decoder.read(0xffda + i.to_u16(), memory).0 }
+    true
+}
+
+/// How many of `left` outputs `available` more source samples are enough for, of which `source` has room
+/// for 256.
+@inline @overflow(wrap)
+priv fn outputs_within(available: u64, converter: u16, ratio: u32, phase: u32, left: u64) -> u64 {
+    let reads = std.num.min(available, 256)
+    if converter == 2 { return std.num.min(reads, left) }
+    if ratio == 0 { return left }
+    std.num.min((((reads + 1) << 16) - 1 - phase.to_u64()) / ratio.to_u64(), left)
+}
+
+/// Makes outputs from `source`, which has the last four samples before them in front.
+@overflow(wrap)
+priv fn resample_ax(
+    source: [i16],
+    converter: u16,
+    coefficients: [u16],
+    bank: u64,
+    ratio: u32,
+    mut phase: u32,
+    mut out: [i16],
+) {
+    if converter == 2 {
+        std.slice.copy_from(mut out, source[4..4 + out.len()])
+        return
+    }
+    let place = phase.to_u64()
+    for i in 0..out.len() {
+        place += ratio.to_u64()
+        let last = source[place >> 16..(place >> 16) + 4]
+        out[i] = converted([last[0], last[1], last[2], last[3]], converter, coefficients, bank, (place & 0xffff).to_u32())
+    }
+    phase = (place & 0xffff).to_u32()
+}
+
+/// The output at `phase` between the last source samples.
+@inline
+priv fn converted(history: [i16; 4], converter: u16, coefficients: [u16], bank: u64, phase: u32) -> i16 {
+    match converter {
+        0 => filtered(history, coefficients, bank + (phase >> 9).to_u64() * 4)
+        1 => interpolated(history, phase)
+        _ => history[3]
+    }
+}
+
+/// Scales the samples by the voice's envelope, which goes on with each, and then low-pass filters those
+/// of the later program.
+@overflow(wrap)
+priv fn apply_envelope(mut voice: [u16], decoding: Decoding, mut samples: [i16]) {
+    let envelope = voice[0x32]
+    let step = voice[0x33]
+    let unsigned = decoding == .Wii
+    for i in 0..samples.len() {
+        let gain = if unsigned { envelope.to_i32() } else { envelope.to_i16().to_i32() }
+        samples[i] = limit16((samples[i].to_i32() * gain) >> 15).to_i16()
+        envelope += step
+    }
+    voice[0x32] = envelope
+    if decoding != .Later || voice[0x5d] == 0 { return }
+    for i in 0..samples.len() {
+        let input = samples[i].to_i64() * voice[0x5f].to_i64()
+        let previous = signed(voice[0x5e]) * signed(voice[0x60])
+        samples[i] = clamp16((input + previous) >> 15).to_i16()
+        voice[0x5e] = samples[i].to_u16()
+    }
+}
+
+@inline @overflow(wrap)
+priv fn filtered(history: [i16; 4], taps: [u16], start: u64) -> i16 {
+    let sum: i64 = 0
+    let four = taps[start..start + 4]
+    for i in 0..4u64 { sum += history[i].to_i64() * signed(four[i]) }
+    clamp16(sum >> 15).to_i16()
+}
+
+/// Between the last two samples. A half rounds to the even increment.
+@inline @overflow(wrap)
+priv fn interpolated(history: [i16; 4], phase: u32) -> i16 {
+    let delta = clamp16(history[3].to_i64() - history[2].to_i64())
+    let product = delta * phase.to_i64()
+    (history[2].to_i64() + ((product + 0x7fff + ((product >> 16) & 1)) >> 16)).to_i16()
+}
+
+/// The samples of the most recent active slice, and where the DSP program holds them. The program
+/// keeps them from list to list.
+@derive(std.Json)
+struct DelayScratch {
+    address: u64
+    words: Vec<i16>
+}
+
+fn DelayScratch.new() -> DelayScratch { DelayScratch { address: 0, words: std.Vec.filled(SLICE, 0i16) } }
+
+/// Where the early AX program keeps the scratch address (02c 4.1.1).
+const SCRATCH_ADDRESS: u64 = 0xe1c
+
+/// The scratch that the interpreter left in the DSP's data memory.
+fn DelayScratch.from_data(data: [u16]) -> DelayScratch {
+    let address = data[SCRATCH_ADDRESS].to_u64()
+    if address == 0 { return DelayScratch.new() }
+    if address <= 0xcc0 || address > 0xcc0 + 5 * SLICE || address % SLICE != 0 { return DelayScratch.unknown() }
+    DelayScratch { address, words: [data[address + i].to_i16() for i in 0..SLICE] }
+}
+
+/// Leaves the scratch in the processor as the program would. One that is still unknown is there already.
+fn DelayScratch.put_into(scratch: DelayScratch, mut core: dsp.Core) {
+    if scratch.is_unknown() { return }
+    let data = core.data_memory_mut()
+    data[SCRATCH_ADDRESS] = scratch.address.to_u16()
+    if scratch.address == 0 { return }
+    for i in 0..SLICE { data[scratch.address + i] = scratch.words[i].to_u16() }
+}
+
+/// It holds until the next voice with an active slice. The program itself has no address like this.
+fn DelayScratch.unknown() -> DelayScratch { DelayScratch { address: 1, words: std.Vec.filled(SLICE, 0i16) } }
+fn DelayScratch.is_unknown(scratch: DelayScratch) -> bool { scratch.address == 1 }
+
+impl std.Default for DelayScratch {
+    fn default() -> DelayScratch { DelayScratch.new() }
+}
+
+fn DelayScratch.from_slice(active: u32, words: [i16]) -> DelayScratch {
+    DelayScratch { address: 0xcc0 + 32 * active.to_u64(), words: words.to_vec() }
+}
+
+/// What rendering a voice took. `covered` says that the cycles are known to be exact.
+priv struct VoiceTiming {
+    scratch: Option<DelayScratch>
+    cycles: u32
+    covered: bool
+    delay_seen: bool
+}
+
+/// The cycles of one slice before mixing extras. A converter's work comes in groups of four reads.
+@overflow(wrap)
+priv fn slice_cycles(converter: u16, looping: bool, timing: SliceTiming) -> u32 {
+    let (base, group) = if converter == 0 { (1053u32, 5u32) } else { (1112u32, 3u32) }
+    base + 4 * timing.source_reads - group * (timing.source_reads / 4) + timing.source_ends * (if looping { 22u32 } else { 14 })
+}
+
+/// Renders the five slices of a voice. On failure, returns `.None` and leaves the voice and the
+/// planes as they were. A delay is only reported: the voice is rendered without it (02c 4.1.1).
+priv fn render_timed_voice<S: accelerator.Memory>(
+    mut planes: Vec<i32>,
+    mut voice: Vec<u16>,
+    updates: [u16],
+    memory: S,
+    coefficients: [u16],
+    first: bool,
+) -> Option<VoiceTiming> {
+    let (voice_before, planes_before) = (voice.clone(), planes.clone())
+    let timing = timed_slices(mut planes, mut voice, updates, memory, coefficients, first)
+    if timing is .None {
+        voice = move voice_before
+        planes = move planes_before
+    }
+    timing
+}
+
+@overflow(wrap)
+priv fn timed_slices<S: accelerator.Memory>(
+    mut planes: [i32],
+    mut voice: [u16],
+    updates: [u16],
+    memory: S,
+    coefficients: [u16],
+    first: bool,
+) -> Option<VoiceTiming> {
+    let cycles = 283 + (if first { 13u32 } else { 0 })
+    let (active, ends) = (0u32, 0u32)
+    let covered = true
+    let delay_seen = voice[0x1b] != 0
+    let samples: [i16; 32] = [0; 32]
+    let at: u64 = 0
+    for slice in 0..5u64 {
+        let end = at + voice[0x22 + slice].to_u64() * 2
+        if end > updates.len() { return .None }
+        cycles += 2 * (end - at).to_u32()
+        while at < end {
+            let index = updates[at].to_u64()
+            if index >= voice.len() { return .None }
+            voice[index] = updates[at + 1]
+            delay_seen = delay_seen || voice[0x1b] != 0
+            at += 2
+        }
+        if voice[7] == 0 { continue }
+        let delay = voice[0x1b]
+        voice[0x1b] = 0
+        let (converter, format, route, looping) = (voice[4], voice[0x38], voice[6], voice[0x37] != 0)
+        let timing = SliceTiming {}
+        if !decode_samples(mut voice, memory, coefficients, mut timing, .Timed, mut samples) { return .None }
+        cycles += slice_cycles(converter, looping, timing) + (if route & 8 != 0 { 160u32 } else { 0 })
+        ends += timing.source_ends
+        active += 1
+        let known_source = (converter == 1 && format == 0) || (converter == 0 && (format == 0 || format == 0x0a))
+        covered = covered && known_source && voice[5] <= 1 && (voice[6] == 0 || voice[6] == 8) && voice[8] == 0
+            && timing.source_reads >= 11 && timing.source_reads <= 50
+        voice[0x1b] = delay
+        mix_early(mut planes, slice, mut voice, samples, samples)
+    }
+    let count = at / 2
+    covered = covered && !delay_seen && active > 0 && ends <= 1 && (count <= 2 || count == 4)
+    let scratch: Option<DelayScratch> = if active > 0 { .Some(DelayScratch.from_slice(active, samples)) } else { .None }
+    .Some(VoiceTiming { scratch: move scratch, cycles, covered, delay_seen })
+}
+
+priv fn export_planes(planes: [i32], bus: u64) -> Vec<u8> {
+    let bytes = std.Vec.filled(PLANE_BYTES * 3, 0u8)
+    let out = bytes.view_of_mut()
+    store_samples(planes[bus * 3 * FRAME..(bus + 1) * 3 * FRAME], mut out)
+    bytes
+}
+
+/// Adds a bus that the CPU returned to the main planes. On overflow, returns false and leaves
+/// them as they were.
+priv fn add_return(mut planes: [i32], bytes: [u8]) -> bool {
+    for i in 0..3 * FRAME {
+        let sum = planes[i].to_i64() + std.bytes.load_u32_be(bytes, i * 4).to_i32().to_i64()
+        if sum != sum.to_i32().to_i64() { return false }
+    }
+    for i in 0..3 * FRAME { planes[i] += std.bytes.load_u32_be(bytes, i * 4).to_i32() }
+    true
+}
+
+/// Replaces the main planes with one plane from the CPU. Refuses a sample that can't be negated.
+priv fn load_main(mut planes: [i32], bytes: [u8], negate_left: bool) -> bool {
+    if negate_left {
+        for i in 0..FRAME {
+            if std.bytes.load_u32_be(bytes, i * 4) == 0x8000_0000 { return false }
+        }
+    }
+    for i in 0..FRAME {
+        let value = std.bytes.load_u32_be(bytes, i * 4).to_i32()
+        planes[i] = if negate_left { -value } else { value }
+        planes[FRAME + i] = value
+        planes[2 * FRAME + i] = 0
+    }
+    true
+}
+
+priv fn no_updates(voice: [u16]) -> bool {
+    voice[0x22] == 0 && voice[0x23] == 0 && voice[0x24] == 0 && voice[0x25] == 0 && voice[0x26] == 0
+}
+
+/// The cycles were measured for each pitch up to this one (02c 4.1.1).
+const MEASURED_RATIO: u32 = 131072
+
+priv fn known_to_rust(voice: [u16], ratio: u32) -> bool {
+    if voice[0x1b] != 0 { return ratio >= 8192 && ratio <= 117448 && voice[6] >= 1 }
+    ratio <= 65536 && match voice[6] {
+        0 => true
+        2 => ratio >= 45158
+        3 => ratio >= 24576
+        _ => false
+    }
+}
+
+/// Whether the cycles of this voice of Melee's program version were measured.
+/// `as_rust` keeps to the shapes that the Rust runtime knows.
+priv fn measured_melee_voice(voice: [u16], as_rust: bool) -> bool {
+    if !no_updates(voice) { return false }
+    if voice[7] == 0 { return true }
+    if voice[7] != 1 || voice[6] > 3 || voice[4] != 0 || voice[5] != 0 || voice[8] != 0 { return false }
+    let ratio = pair_at(voice, 0x53)
+    if as_rust && !known_to_rust(voice, ratio) { return false }
+    if voice[0x1b] == 0 {
+        return voice[0x38] == 0 && ratio <= MEASURED_RATIO
+    }
+    for i in 0..9u64 {
+        if voice[10 + i * 2] != 0 { return false }
+    }
+    for i in 0x1e..0x22u64 {
+        if voice[i] > 1 { return false }
+    }
+    let envelope_step = signed(voice[0x33])
+    (voice[0x38] == 0 || voice[0x38] == 0x0a) && ratio <= MEASURED_RATIO
+        && voice[0x15] == 0 && voice[0x17] == 0 && voice[0x19] == 0 && envelope_step >= -20 && envelope_step <= 0
+}
+
+/// The samples of one side: the end of the slice before, then the start of this one.
+priv fn delayed_side(previous: [i16], samples: [i16], position: u64, mut side: [i16]) {
+    for i in 0..SLICE {
+        let from = i + position
+        side[i] = if from < SLICE { previous[from] } else { samples[from - SLICE] }
+    }
+}
+
+/// Renders a voice that `measured_melee_voice` accepts, with its delay.
+@overflow(wrap)
+priv fn render_melee_voice<S: accelerator.Memory>(
+    mut planes: [i32],
+    mut voice: [u16],
+    memory: S,
+    coefficients: [u16],
+    first: bool,
+    history: [i16],
+    updates: [u16],
+) -> Option<VoiceTiming> {
+    let previous: [i16; 32] = [0; 32]
+    previous.copy_from(history)
+    let samples: [i16; 32] = [0; 32]
+    let (left, right): ([i16; 32], [i16; 32]) = ([0; 32], [0; 32])
+    let active: u32 = 0
+    let delay = voice[0x1b]
+    let cycles = 283 + (if first { 13u32 } else { 0 }) + (if delay != 0 { 31u32 } else { 0 })
+    let at: u64 = 0
+    for slice in 0..5u64 {
+        let end = at + voice[0x22 + slice].to_u64() * 2
+        if end > updates.len() { return .None }
+        cycles += 2 * (end - at).to_u32()
+        while at < end {
+            let index = updates[at].to_u64()
+            if index >= voice.len() { return .None }
+            voice[index] = updates[at + 1]
+            at += 2
+        }
+        if voice[7] == 0 { continue }
+        let converter = voice[4]
+        voice[0x1b] = 0
+        let timing = SliceTiming {}
+        if !decode_samples(mut voice, memory, coefficients, mut timing, .Timed, mut samples) { return .None }
+        voice[0x1b] = delay
+        let buses = (voice[6] & 1) + (voice[6] >> 1 & 1)
+        cycles += slice_cycles(converter, voice[0x37] != 0, timing) + 409 * buses.to_u32()
+        active += 1
+        if delay != 0 {
+            cycles += 23
+            delayed_side(previous, samples, voice[0x1e].to_u64(), mut left)
+            delayed_side(previous, samples, voice[0x1f].to_u64(), mut right)
+            mix_early(mut planes, slice, mut voice, left, right)
+            if voice[0x1e] != voice[0x20] || voice[0x1f] != voice[0x21] { cycles += 1 }
+            voice[0x1e] = voice[0x20]
+            voice[0x1f] = voice[0x21]
+        } else {
+            mix_early(mut planes, slice, mut voice, samples, samples)
+        }
+        previous = samples
+    }
+    let scratch: Option<DelayScratch> = if active > 0 { .Some(DelayScratch.from_slice(active, previous)) } else { .None }
+    .Some(VoiceTiming { scratch: move scratch, cycles, covered: true, delay_seen: false })
+}
+
+test "the scratch of the interpreter is taken over only from where the program keeps it" {
+    let data = std.Vec.filled(0x1000, 0u16)
+    assert DelayScratch.from_data(data).address == 0
+    data[SCRATCH_ADDRESS] = 0xd00
+    data[0xd00] = 0xffff
+    data[0xd1f] = 7
+    let found = DelayScratch.from_data(data)
+    assert found.address == 0xd00 && found.words[0] == -1 && found.words[31] == 7
+    for odd in [1u16, 0xcc0, 0xd01, 0xd80] {
+        data[SCRATCH_ADDRESS] = odd
+        assert DelayScratch.from_data(data).is_unknown()
+    }
+}

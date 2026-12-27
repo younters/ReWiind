@@ -1,0 +1,728 @@
+/// Compiles a module's text to an object file.
+namespace codegen
+
+pub struct Output {
+    pub object: Vec<u8>
+    /// The functions other objects see that this object holds, with their code sizes.
+    pub compiled: Vec<(str, u32)>
+    /// Those it does not, and why.
+    pub rejected: Vec<(str, str)>
+    /// What register allocation added to them.
+    pub counts: Counts
+}
+
+/// Whether the text has nothing left that the object lacks.
+pub fn Output.complete(o: Output) -> bool { o.rejected.is_empty() }
+
+/// Compiles the text of one module.
+pub fn compile(text: str, target: Target) -> Output fails { Refused } { compile_ordered(text, target, Order.none())? }
+
+/// The same, placed as a profile says.
+pub fn compile_ordered(text: str, target: Target, order: Order) -> Output fails { Refused } {
+    let parsed = parse_module(text)?
+    let count = parsed.functions.len()
+    build(text, parsed, target, Vec.filled(count, true), true, order)?
+}
+
+/// Compiles the functions that `want` accepts, of those other objects see. The rest stay in the
+/// text.
+pub fn compile_wanted(text: str, target: Target, want: |str| -> bool) -> Output fails { Refused } {
+    compile_wanted_ordered(text, target, want, Order.none())?
+}
+
+/// Compiles part of a module, keeping the selected functions movable in whole-function mode.
+pub fn compile_wanted_ordered(text: str, target: Target, want: |str| -> bool, order: Order) -> Output fails { Refused } {
+    let parsed = parse_module(text)?
+    let wanted = Vec.from_fn(parsed.functions.len(), { n => want(parsed.name(parsed.functions[n].sym).to_owned()) })
+    build(text, parsed, target, wanted, false, order)?
+}
+
+/// Functions are placed in chunks of about this many bytes: what often runs of all of them, then
+/// what rarely runs. Every branch on a condition and every literal reaches across one.
+priv const CHUNK: u64 = 1000 << 10
+
+/// A function, what it returns, what must survive it and the arguments it need not be given.
+@derive(Copy, Eq, Hash)
+priv struct Thunk { sym: u32, returned: Returns, keep: Keep, given: Given }
+
+/// How many thunks one function gets in a module, for one way of giving its arguments.
+priv const VARIANTS: u64 = 4
+/// Beyond this many sets, not every two are weighed against each other.
+priv const MANY: u64 = 24
+
+/// Registers to save, and how many calls need them saved.
+@derive(Copy)
+priv struct Demand { keep: Keep, calls: u32 }
+
+/// Which registers a thunk saves for each of `sets`: at most `VARIANTS` different ones, joined
+/// where that saves the fewest registers for nothing.
+priv fn gather(sets: [Demand]) -> Vec<Keep> {
+    let groups: Vec<Demand> = sets.to_vec()
+    let group_of = Vec.from_fn(sets.len, { n => n })
+    let live = Vec.from_fn(sets.len, { n => n })
+    while live.len() > VARIANTS {
+        // Of many, the least used goes first, wherever it fits best.
+        let first: Option<u64> = .None
+        if live.len() > MANY {
+            let least: u64 = 0
+            for i in 1..live.len() {
+                if groups[live[i]].calls < groups[live[least]].calls { least = i }
+            }
+            first = .Some(least)
+        }
+        let best = (std.u64.MAX, 0u64, 0u64)
+        for i in 0..live.len() {
+            for j in i + 1..live.len() {
+                if first is .Some(f) && f != i && f != j { continue }
+                let (a, b) = (groups[live[i]], groups[live[j]])
+                let both = a.keep.with(b.keep).pairs()
+                let waste = (both - a.keep.pairs()).to_u64() * a.calls.to_u64()
+                    + (both - b.keep.pairs()).to_u64() * b.calls.to_u64()
+                if waste < best.0 { best = (waste, i, j) }
+            }
+        }
+        let (a, b) = (live[best.1], live[best.2])
+        groups[a] = Demand { keep: groups[a].keep.with(groups[b].keep), calls: groups[a].calls + groups[b].calls }
+        live.retain { g => g != b }
+        for g in mut group_of {
+            if g == b { g = a }
+        }
+    }
+    Vec.from_fn(sets.len, { n => groups[group_of[n]].keep })
+}
+
+/// What became of compiling a function.
+priv enum Outcome { Code(Code), Failed(str) }
+
+priv struct Build {
+    text: str
+    parsed: Parsed
+    /// Of each symbol: where in the list of functions and in that of data it is, or `NONE`.
+    function: Vec<u32>
+    data: Vec<u32>
+    /// Whether the object defines the function and only rare calls inside it reach it, so that it
+    /// saves for its callers what they have in use.
+    preserves: Vec<bool>
+    /// Helpers ready to put in place of their calls.
+    inlined: Map<u32, Func>
+    /// What a profile shows of the functions here.
+    runs: Map<u32, Vec<Run>>
+    split: bool
+    detached: Set<u32>
+    /// `Order.apart`.
+    apart: bool
+    /// `Order.bits`.
+    bits: bool
+    late: bool
+    allocated_pairs: bool
+    integer_idioms: bool
+    trim_thunks: bool
+    flags: bool
+    made: Map<u32, Outcome>
+    /// What the object holds.
+    placed: Vec<bool>
+    functions: Vec<u32>
+    tables: Vec<u32>
+}
+
+pub fn Parsed.name(p: Parsed, sym: u32) -> view str from { p } { p.module.symbols[sym.to_u64()].name }
+
+priv fn Build.name(b: Build, sym: u32) -> view str from { b } { b.parsed.module.symbols[sym.to_u64()].name }
+
+/// The number of `Parsed.reached`, or `NONE`.
+priv fn Build.reached(b: Build) -> u32 {
+    if b.parsed.reached.is_empty() { return NONE }
+    for sym in 0..b.parsed.module.symbols.len() { if b.parsed.module.symbols[sym].name == b.parsed.reached { return sym.to_u32() } }
+    NONE
+}
+
+priv fn Build.visible(b: Build, sym: u32) -> bool { !(b.parsed.module.symbols[sym.to_u64()].linkage is .Local) }
+
+/// Whether the object can define `sym` as a function.
+priv fn Build.own(b: Build, sym: u32) -> bool {
+    let at = b.function[sym.to_u64()]
+    at != NONE && !b.parsed.functions[at.to_u64()].copy
+}
+
+/// Reads a function, puts the inlined helpers in place and leaves its slots.
+priv fn Build.prepare(mut b: Build, at: u32, depth: u32) -> Func fails { Refused } {
+    let source = b.parsed.functions[at.to_u64()]
+    let f = parse_function(b.text, b.parsed, source)?
+    let need: Vec<u32> = []
+    for call in f.calls {
+        if call.callee is .Sym(s) { need.push(s) }
+    }
+    need.sort_unstable()
+    need.dedup()
+    for s in need {
+        let n = b.function[s.to_u64()]
+        if n == NONE || n == at || !b.parsed.functions[n.to_u64()].always_inline || b.inlined.contains(s) { continue }
+        if depth > 16 { fail refuse("helpers that inline each other") }
+        let helper = b.prepare(n, depth + 1)?
+        b.inlined.insert(s, move helper)
+    }
+    promote(mut f)
+    inline_calls(mut f, b.inlined)
+    if source.always_inline { let _ = tidy(mut f) }
+    f
+}
+
+priv fn Build.read(mut b: Build, sym: u32) -> Func fails { Refused } {
+    let f = b.prepare(b.function[sym.to_u64()], 0)?
+    optimize_idioms(mut f, b.bits, b.integer_idioms)
+    lower_switches(mut f)
+    f
+}
+
+/// Compiles a function. One that saves for its callers need only do so for `held`.
+priv fn Build.assemble(b: Build, move function: Func, held: Keep) -> Code fails { Refused } {
+    let f = move function
+    let sym = f.sym
+    let preserves = b.preserves[sym.to_u64()]
+    let often = place(mut f, b.apart)
+    let homes = read_from_homes(mut f, b.parsed.checked, b.reached())
+    let m = select(move f, often, preserves, b.preserves.clone(), b.flags, homes)?
+    if preserves { m.free |= held.others() }
+    m.late = b.late
+    m.allocated_pairs = b.allocated_pairs
+    emit(move m, preserves, b.runs.lookup(sym) ?? [], b.split, b.detached.contains(sym))?
+}
+
+/// Compiles everything `roots` reach that the object defines. Functions that save for their
+/// callers come last: by then it is known what those hold.
+priv fn Build.make(mut b: Build, roots: [u32]) fails { Refused } {
+    let count = b.placed.len()
+    let wanted = Vec.filled(count, false)
+    for s in roots { wanted[s.to_u64()] = true }
+    // Functions other objects see are compiled only if asked for.
+    let ours = Vec.from_fn(count, { n => b.own(n.to_u32()) && (!b.visible(n.to_u32()) || wanted[n]) })
+    // What some caller holds. `KEEP_ALL` for those nothing is known of.
+    let held = Vec.filled(count, Keep { ints: 0, floats: 0 })
+    let named = Vec.filled(count, false)
+    let known = Vec.filled(count, false)
+    let saving: Vec<u32> = []
+    let stack: Vec<u32> = roots.to_vec()
+    while stack.try_pop() is .Some(s) {
+        let n = s.to_u64()
+        if known[n] { continue }
+        known[n] = true
+        if b.data[n] != NONE {
+            for to in b.pointers(s) {
+                held[to.to_u64()] = KEEP_ALL
+                named[to.to_u64()] = true
+                stack.push(to)
+            }
+            continue
+        }
+        if !ours[n] { continue }
+        if b.preserves[n] {
+            saving.push(s)
+            continue
+        }
+        let made: Outcome = try { .Code(b.assemble(b.read(s)?, KEEP_ALL)?) } catch { Refused { why } => .Failed(why) }
+        if made is .Code(code) {
+            for r in code.relocs {
+                let (to, keep) = match r.target {
+                    .Thunk(to, _, keep, _) => (to, keep)
+                    .Sym(to) => (to, KEEP_ALL)
+                }
+                held[to.to_u64()] = held[to.to_u64()].with(keep)
+                named[to.to_u64()] = true
+                stack.push(to)
+            }
+        }
+        if made is .Failed(why) && why.starts_with(PROOF_FAILURE) {
+            fail refuse("$PROOF_FAILURE${b.name(s)}: ${why[PROOF_FAILURE.len()..]}")
+        }
+        b.made.insert(s, move made)
+    }
+    let bodies: Vec<Func> = []
+    while saving.try_pop() is .Some(s) {
+        // What these reach has to keep everything.
+        let reached: Vec<u32> = []
+        if b.data[s.to_u64()] != NONE { reached = b.pointers(s) } else if ours[s.to_u64()] {
+            try {
+                let f = b.read(s)?
+                reached = f.names()
+                bodies.push(move f)
+            } catch { Refused { why } => b.made.insert(s, .Failed(why)) }
+        }
+        for to in reached {
+            held[to.to_u64()] = KEEP_ALL
+            named[to.to_u64()] = true
+            if !known[to.to_u64()] {
+                known[to.to_u64()] = true
+                saving.push(to)
+            }
+        }
+    }
+    for f in move bodies {
+        let s = f.sym
+        let keep = if named[s.to_u64()] { held[s.to_u64()] } else { KEEP_ALL }
+        let made: Outcome = try { .Code(b.assemble(move f, keep)?) } catch { Refused { why } => .Failed(why) }
+        if made is .Failed(why) && why.starts_with(PROOF_FAILURE) {
+            fail refuse("$PROOF_FAILURE${b.name(s)}: ${why[PROOF_FAILURE.len()..]}")
+        }
+        b.made.insert(s, move made)
+    }
+}
+
+/// The symbols whose addresses a constant holds.
+priv fn Build.pointers(b: Build, sym: u32) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for item in b.parsed.module.data[b.data[sym.to_u64()].to_u64()].items {
+        if item is .Ptr(to) { list.push(to) }
+    }
+    list
+}
+
+/// Places `root` and everything local it reaches, or fails if some of it does not compile.
+priv fn Build.close(mut b: Build, root: u32) fails { Refused } {
+    let functions: Vec<u32> = []
+    let tables: Vec<u32> = []
+    let stack: Vec<u32> = [root]
+    while stack.try_pop() is .Some(s) {
+        if b.placed[s.to_u64()] || functions.contains(s) || tables.contains(s) { continue }
+        let data = b.data[s.to_u64()]
+        if data != NONE {
+            tables.push(s)
+            stack.append_move(b.pointers(s))
+            continue
+        }
+        if !b.own(s) || (b.visible(s) && !functions.is_empty()) { continue }
+        match b.made.get_view(s) {
+            .Some(.Code(code)) => {
+                functions.push(s)
+                for r in code.relocs { stack.push(r.target.sym()) }
+            }
+            .Some(.Failed(why)) => {
+                if b.visible(s) { fail refuse(why) }
+                fail refuse("${b.name(s)}: $why")
+            }
+            .None => fail refuse("${b.name(s)} was missed")
+        }
+    }
+    for s in functions { b.placed[s.to_u64()] = true }
+    for s in tables { b.placed[s.to_u64()] = true }
+    b.functions.append_move(move functions)
+    b.tables.append_move(move tables)
+}
+
+/// `wanted` says of each function whether to compile it, and `whole` whether to place the data
+/// other objects see too.
+priv fn build(text: str, move parsed: Parsed, target: Target, wanted: [bool], whole: bool, order: Order) -> Output fails { Refused } {
+    let count = parsed.module.symbols.len()
+    let b = Build {
+        text: text.clone(), parsed: move parsed
+        function: Vec.filled(count, NONE), data: Vec.filled(count, NONE), preserves: Vec.filled(count, false)
+        inlined: Map.new(), runs: Map.new(), split: order.split, apart: order.apart, bits: order.bits, late: order.late, allocated_pairs: order.allocated_pairs, integer_idioms: order.integer_idioms, trim_thunks: order.trim_thunks, flags: order.flags, made: Map.new()
+        placed: Vec.filled(count, false), detached: Set.new(), functions: [], tables: []
+    }
+    for n in 0..b.parsed.functions.len() { b.function[b.parsed.functions[n].sym.to_u64()] = n.to_u32() }
+    if order.hot_functions {
+        let ranked: Set<str> = Set.new()
+        for name in order.function_names() { let _ = ranked.insert(name.clone()) }
+        for source in b.parsed.functions {
+            if !source.copy && ranked.contains_str(b.name(source.sym)) { let _ = b.detached.insert(source.sym) }
+        }
+    }
+    if !order.whole_functions && !order.hot_functions && !order.is_empty() {
+        for source in b.parsed.functions {
+            let runs = order.of(b.name(source.sym).to_owned())
+            if !runs.is_empty() && !source.copy { b.runs.insert(source.sym, move runs) }
+        }
+    }
+    for n in 0..b.parsed.module.data.len() { b.data[b.parsed.module.data[n].sym.to_u64()] = n.to_u32() }
+    for n in 0..count {
+        let s = n.to_u32()
+        b.preserves[n] = b.parsed.module.symbols[n].cold && !b.visible(s) && b.own(s)
+    }
+
+    let roots: Vec<u32> = []
+    let rejected: Vec<(str, str)> = []
+    for n in 0..b.parsed.functions.len() {
+        // Local functions are compiled for whoever calls them.
+        let source = b.parsed.functions[n]
+        if source.copy || !b.visible(source.sym) { continue }
+        if wanted[n] { roots.push(source.sym) } else { rejected.push((b.name(source.sym).to_owned(), "not asked for")) }
+    }
+    let reached: Vec<u32> = roots.clone()
+    if whole {
+        for data in b.parsed.module.data {
+            if b.visible(data.sym) { reached.push(data.sym) }
+        }
+    }
+    b.make(reached)?
+    let held: Vec<u32> = []
+    for root in roots {
+        try {
+            b.close(root)?
+            held.push(root)
+        } catch { Refused { why } => rejected.push((b.name(root).to_owned(), why)) }
+    }
+    if whole {
+        for n in 0..b.parsed.module.data.len() {
+            let sym = b.parsed.module.data[n].sym
+            if !b.visible(sym) { continue }
+            try { b.close(sym)? } catch { Refused { why } => rejected.push((b.name(sym).to_owned(), why)) }
+        }
+    }
+
+    let together = b.order_functions()
+    let items: Vec<Item> = Vec.with_capacity(b.functions.len())
+    let sizes: Vec<u32> = Vec.filled(count, 0)
+    let counts = Counts {}
+    for n in 0..b.functions.len() {
+        let sym = b.functions[n]
+        if b.made.remove(sym) is .Some(.Code(code)) {
+            counts.add(code.counts)
+            sizes[sym.to_u64()] = code.bytes.len().to_u32()
+            items.push(Item { sym, code })
+        }
+    }
+    let compiled: Vec<(str, u32)> = []
+    for sym in held { compiled.push((b.name(sym).to_owned(), sizes[sym.to_u64()])) }
+    Output { object: b.write(target, items, together, order.whole_functions || order.hot_functions)?, compiled, rejected, counts }
+}
+
+/// Puts the functions a profile shows first. Returns their number.
+priv fn Build.order_functions(mut b: Build) -> u64 {
+    if b.runs.is_empty() { return 0 }
+    let at: Map<u32, u32> = Map.new()
+    let weights: Vec<u64> = []
+    for n in 0..b.functions.len() {
+        at.insert(b.functions[n], n.to_u32())
+        let weight: u64 = 0
+        for run in b.runs.lookup(b.functions[n]) ?? [] { weight += run.count }
+        weights.push(weight)
+    }
+    let calls: Vec<Vec<u32>> = []
+    for sym in b.functions {
+        let to: Vec<u32> = []
+        if b.made.get_view(sym) is .Some(.Code(code)) {
+            for r in code.relocs { if r.target is .Sym(s) && at.lookup(s) is .Some(n) { to.push(n) } }
+        }
+        calls.push(move to)
+    }
+    let first = order_functions(weights, calls)
+    let list: Vec<u32> = [b.functions[n.to_u64()] for n in first]
+    for n in 0..b.functions.len() { if weights[n] == 0 { list.push(b.functions[n]) } }
+    b.functions = move list
+    first.len()
+}
+
+/// The symbol a relocation leads to in the end.
+priv fn Referent.sym(target: Referent) -> u32 {
+    match target {
+        .Sym(s) => s
+        .Thunk(s, _, _, _) => s
+    }
+}
+
+/// One function's code under its name.
+priv struct Item { sym: u32, code: Code }
+
+/// The thunk to a function that saves nothing itself.
+priv fn Build.thunk_of(b: Build, target: Referent) -> Option<Thunk> {
+    let .Thunk(sym, returned, keep, given) = target else { return .None }
+    if b.preserves[sym.to_u64()] { return .None }
+    .Some(Thunk { sym, returned, keep, given })
+}
+
+/// The thunks to make, and which of them each call that needs one uses.
+priv fn Build.thunks(b: Build, items: [Item]) -> (Vec<Thunk>, Map<Thunk, u32>) {
+    // By what the call needs beside the registers: those sets, and how many calls need each.
+    let calls: Map<Thunk, Vec<Demand>> = Map.new()
+    for item in items {
+        for r in item.code.relocs {
+            let .Some(asked) = b.thunk_of(r.target) else { continue }
+            let of = Thunk { keep: Keep { ints: 0, floats: 0 }, ..asked }
+            let at = calls.ensure(of, [])
+            calls.with_value_mut(at) { mut needs => count_need(mut needs, asked.keep) }
+        }
+    }
+    let list: Vec<Thunk> = []
+    let uses: Map<Thunk, u32> = Map.new()
+    for (of, asked) in calls.into_entries() {
+        let needs = move asked
+        needs.sort_by_key { need => (need.keep.ints, need.keep.floats) }
+        let from = list.len()
+        let chosen = gather(needs)
+        for n in 0..needs.len() {
+            let one = Thunk { keep: chosen[n], ..of }
+            let at = from
+            while at < list.len() && list[at] != one { at += 1 }
+            if at == list.len() { list.push(one) }
+            uses.insert(Thunk { keep: needs[n].keep, ..of }, at.to_u32())
+        }
+    }
+    (list, uses)
+}
+
+priv fn count_need(mut needs: Vec<Demand>, keep: Keep) {
+    for need in mut needs {
+        if need.keep == keep {
+            need.calls += 1
+            return
+        }
+    }
+    needs.push(Demand { keep, calls: 1 })
+}
+
+priv fn hex(n: u32, width: u64) -> str {
+    let digits: Vec<u8> = []
+    digits.push_hex(n.to_u64(), width, .Lower)
+    std.text.from_utf8_lossy(digits)
+}
+
+priv fn Build.thunk_name(b: Build, t: Thunk) -> str {
+    let returned: u32 = match t.returned {
+        .Nothing => 0
+        .Int => 1
+        .Float => 2
+        .Pair => 3
+    }
+    let name = "${b.name(t.sym)}.keep$returned.${hex(t.keep.ints, 2)}.${hex(t.keep.floats, 4)}"
+    for to in 0..8 {
+        if t.given.what[to] != 0 { name = "$name.$to=${t.given.what[to]}" }
+    }
+    name
+}
+
+/// An object, and which of its symbols each of a module's is, or `NONE`.
+struct Writer { object: Object, ids: Vec<u32> }
+
+fn Writer.new(target: Target, symbols: [Symbol]) -> Writer {
+    Writer { object: Object.new(target), ids: Vec.filled(symbols.len, NONE) }
+}
+
+fn Writer.symbol(mut w: Writer, symbols: [Symbol], sym: u32) -> u32 {
+    let n = sym.to_u64()
+    if w.ids[n] == NONE { w.ids[n] = w.object.add_symbol(symbols[n].name, symbols[n].linkage) }
+    w.ids[n]
+}
+
+/// Puts `bytes` in a section under a symbol's name, with the addresses of others in them.
+fn Writer.data(mut w: Writer, symbols: [Symbol], area: u32, sym: u32, bytes: [u8], pointers: [(u64, u32)]) {
+    let id = w.symbol(symbols, sym)
+    let at = w.object.define(id, area, bytes, 8)
+    for (offset, to) in pointers {
+        let symbol = w.symbol(symbols, to)
+        w.object.relocate(area, Relocation { offset: at + offset, symbol, kind: .Address })
+    }
+}
+
+/// Where offsets into an item's code count from: before `Code.hot`, and from there on.
+@derive(Copy)
+priv struct Place { hot: u64, cold: u64 }
+
+/// Puts the functions into `text`, each in one or two parts. The first `together` have chunks of their own.
+priv fn Build.put_functions(b: Build, mut w: Writer, text: u32, items: [Item], together: u64) -> Vec<Place> fails { Refused } {
+    let symbols: view [Symbol] = b.parsed.module.symbols[..]
+    let bytes: Vec<u8> = []
+    let places: Vec<Place> = Vec.with_capacity(items.len)
+    let from: u64 = 0
+    while from < items.len {
+        let end = from
+        let size: u64 = 0
+        while end < items.len {
+            size += items[end].code.bytes.len() + 32
+            if end > from && (size >= CHUNK || end == together) { break }
+            end += 1
+            if size >= CHUNK { break }
+        }
+        for item in items[from..end] {
+            pad(mut bytes, 16)
+            places.push(Place { hot: bytes.len(), cold: 0 })
+            if !symbols[item.sym.to_u64()].cold { bytes.push_bytes(item.code.bytes[..item.code.hot.to_u64()]) }
+        }
+        for n in from..end {
+            let sym = items[n].sym
+            let code: view Code = items[n].code
+            let hot: u64 = if symbols[sym.to_u64()].cold { 0 } else { code.hot.to_u64() }
+            // Literals of 16 bytes stay aligned.
+            pad(mut bytes, 16)
+            bytes.resize_u8(bytes.len() + hot % 16, 0)
+            let cold = bytes.len()
+            bytes.push_bytes(code.bytes[hot..])
+            let id = w.symbol(symbols, sym)
+            if hot == 0 {
+                w.object.place(id, text, cold, code.bytes.len())
+                places[n] = Place { hot: cold, cold }
+                continue
+            }
+            let start = places[n].hot
+            w.object.place(id, text, start, hot)
+            if hot < code.bytes.len() {
+                let rare = w.object.add_symbol("${symbols[sym.to_u64()].name}.rare", .Local)
+                w.object.place(rare, text, cold, code.bytes.len() - hot)
+            }
+            // Never negative: the hot parts of a chunk come first.
+            let base = cold - hot
+            let shift = (base - start).to_i64()
+            for c in code.cross {
+                let at = c.at.to_u64() * 4
+                let (at, by) = if at < hot { (start + at, shift) } else { (base + at, -shift) }
+                let word = c.field.moved(std.bytes.load_u32_le(bytes, at), by)?
+                std.bytes.store_u32_le_slice(mut bytes, at, word)
+            }
+            places[n].cold = base
+        }
+        from = end
+    }
+    let _ = w.object.sections[text.to_u64()].append(bytes, 16)
+    places
+}
+
+priv fn Place.fragment(p: Place, area: u32, rare_area: u32, hot: u32, offset: u32) -> (u32, u64) {
+    if offset < hot { (area, p.hot + offset.to_u64()) }
+    else { (rare_area, p.cold + (offset - hot).to_u64()) }
+}
+
+priv fn Object.function_area(mut o: Object, text: u32, name: str) -> u32 {
+    if o.target != .LinuxArm64 { return text }
+    let area = o.add_section(.Code)
+    o.sections[area.to_u64()].name = .Some(".text.$name")
+    area
+}
+
+priv fn Build.write(b: Build, target: Target, items: [Item], together: u64, whole_functions: bool) -> Vec<u8> fails { Refused } {
+    let symbols: view [Symbol] = b.parsed.module.symbols[..]
+    let list_and_uses = b.thunks(items)
+    let (list, uses) = move list_and_uses
+    let thunks: Vec<Code> = Vec.from_fn(list.len(), { n => thunk(list[n].sym, list[n].returned, list[n].keep, list[n].given, b.trim_thunks) })
+
+    let w = Writer.new(target, symbols)
+    let text = w.object.section(.Code)
+    let data = w.object.section(.Addresses)
+    let areas = Vec.filled(items.len(), text)
+    let rare_areas = Vec.filled(items.len(), text)
+    let places: Vec<Place> = []
+    if whole_functions {
+        // Mach-O makes orderable atoms out of the function and rare-fragment symbols.
+        w.object.subsections = true
+        for n in 0..items.len {
+            let item: view Item = items[n]
+            let id = w.symbol(symbols, item.sym)
+            let name = symbols[item.sym.to_u64()].name.clone()
+            areas[n] = w.object.function_area(text, name)
+            rare_areas[n] = areas[n]
+            let code: view Code = item.code
+            if code.detached && code.hot != 0 && code.hot.to_u64() < code.bytes.len() {
+                let rare_name = "$name.rare"
+                let rare = w.object.add_symbol(rare_name, .Local)
+                rare_areas[n] = w.object.function_area(text, rare_name)
+                let hot = w.object.define(id, areas[n], code.bytes[..code.hot.to_u64()], 16)
+                let cold = w.object.define(rare, rare_areas[n], code.bytes[code.hot.to_u64()..], 16)
+                places.push(Place { hot, cold })
+            } else {
+                let at = w.object.define(id, areas[n], code.bytes, 16)
+                places.push(Place { hot: at, cold: at })
+            }
+        }
+    } else {
+        places = b.put_functions(mut w, text, items, together)?
+    }
+    let first_thunk = w.object.symbols.len().to_u32()
+    for n in 0..list.len() {
+        let id = w.object.add_symbol(b.thunk_name(list[n]), .Local)
+        let at = w.object.define(id, text, thunks[n].bytes, 16)
+        places.push(Place { hot: at, cold: at })
+    }
+    for n in 0..places.len() {
+        let code: view Code = if n < items.len { items[n].code } else { thunks[n - items.len] }
+        let at = places[n]
+        let area = if n < items.len { areas[n] } else { text }
+        let rare_area = if n < items.len { rare_areas[n] } else { text }
+        let detached = code.detached && code.hot != 0 && code.hot.to_u64() < code.bytes.len()
+        if detached {
+            let name = b.name(items[n].sym).to_owned()
+            let labels: Map<u32, u32> = Map.new()
+            for c in code.cross {
+                let offset = 4 * c.to
+                let to = labels.lookup(offset)
+                if to.is_none() {
+                    let id = w.object.add_symbol("$name.part.$offset", .Local)
+                    let (section, location) = at.fragment(area, rare_area, code.hot, offset)
+                    w.object.place(id, section, location, 0)
+                    w.object.symbols[id.to_u64()].alternate = true
+                    labels.insert(offset, id)
+                    to = .Some(id)
+                }
+                let (section, location) = at.fragment(area, rare_area, code.hot, 4 * c.at)
+                std.bytes.store_u32_le_slice(mut w.object.sections[section.to_u64()].bytes, location, 0x1400_0000)
+                w.object.relocate(section, Relocation { offset: location, symbol: to ?? NONE, kind: .Jump })
+            }
+        }
+        for r in code.relocs {
+            let symbol = if b.thunk_of(r.target) is .Some(asked) && uses.lookup(asked) is .Some(used) {
+                first_thunk + used
+            } else { w.symbol(symbols, r.target.sym()) }
+            let (section, offset) = if detached { at.fragment(area, rare_area, code.hot, r.offset) } else {
+                let start = if r.offset < code.hot { at.hot } else { at.cold }
+                (area, start + r.offset.to_u64())
+            }
+            w.object.relocate(section, Relocation { offset, symbol, kind: r.kind })
+        }
+    }
+    for sym in b.tables {
+        let bytes: Vec<u8> = []
+        let pointers: Vec<(u64, u32)> = []
+        for item in b.parsed.module.data[b.data[sym.to_u64()].to_u64()].items {
+            match item {
+                .I8(n) => bytes.push(n)
+                .I32(n) => bytes.push_u32_le(n)
+                .I64(n) => bytes.push_u64_le(n)
+                .Null => bytes.push_u64_le(0)
+                .Ptr(to) => {
+                    pointers.push((bytes.len(), to))
+                    bytes.push_u64_le(0)
+                }
+            }
+        }
+        w.data(symbols, data, sym, bytes, pointers)
+    }
+    w.object.write()?
+}
+
+/// The text without the functions `gone` names, declared instead.
+pub fn strip(text: str, gone: Set<str>) -> str {
+    let out: Vec<u8> = Vec.with_capacity(text.len / 4)
+    let at: u64 = 0
+    let copied: u64 = 0
+    while text.find_sub_in(at, text.len, "\ndefine ") is .Some(before) {
+        let start = before + 1
+        let .Some(close) = text.find_sub_in(start, text.len, "\n}") else { break }
+        let end = std.num.min(close + 3, text.len)
+        let header: view str = text[start..text.find_byte_in(start, text.len, '\n')]
+        if gone.contains_str(defined_name(header)) {
+            out.push_str(text[copied..start])
+            out.push_str("declare ")
+            out.push_str(header["define ".len..declared_end(header)])
+            out.push('\n')
+            copied = end
+        }
+        at = end - 1
+    }
+    out.push_str(text[copied..])
+    std.text.from_utf8_lossy(out)
+}
+
+/// The function a header names, without its quotes.
+priv fn defined_name(header: str) -> view str from { header } {
+    let from = std.num.min(header.find_byte_in(0, header.len, '@') + 1, header.len)
+    let to = header.find_byte_in(from, header.len, '(')
+    while from < to && header.byte(from) == '"' { from += 1 }
+    while from < to && header.byte(to - 1) == '"' { to -= 1 }
+    header[from..to]
+}
+
+/// Where a header's parameters end, or its brace is.
+priv fn declared_end(header: str) -> u64 {
+    let end = header.trim_view().len
+    while end > 0 && header.byte(end - 1) == '{' { end -= 1 }
+    for back in 0..end {
+        if header.byte(end - 1 - back) == ')' { return end - back }
+    }
+    end
+}

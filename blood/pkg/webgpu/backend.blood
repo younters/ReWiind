@@ -1,0 +1,586 @@
+/// The object tables, and everything but lists (`lists.blood`).
+///
+/// The stream runs when a list is submitted, and at once after anything whose answer comes back
+/// later (an error scope, a wait for the queue, an asynchronous pipeline), so JavaScript sees every
+/// call in the order the renderer made it. A creation that only records waits for the next run:
+/// nothing can use the object before then, because only a run stream uses objects. JavaScript
+/// answers a token through `Browser.settle`, never while a stream runs.
+namespace webgpu
+
+// WebGPU's texture usage bits.
+priv const USAGE_COPY_SRC: u32 = 1
+priv const USAGE_COPY_DST: u32 = 2
+priv const USAGE_TEXTURE_BINDING: u32 = 4
+priv const USAGE_RENDER_ATTACHMENT: u32 = 0x10
+
+// The ids `Page.device_limit` takes.
+priv const MAX_TEXTURE_DIMENSION_2D: u32 = 0
+priv const MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 1
+
+priv const SCOPE_MESSAGE_BYTES: u64 = 1024
+
+priv fn usage(roles: u32) -> u32 {
+    let bits: u32 = 0
+    if roles & gfx.TARGET != 0 { bits = bits | USAGE_RENDER_ATTACHMENT }
+    if roles & gfx.SAMPLED != 0 { bits = bits | USAGE_TEXTURE_BINDING }
+    if roles & gfx.COPY_SOURCE != 0 { bits = bits | USAGE_COPY_SRC }
+    if roles & gfx.COPY_DEST != 0 { bits = bits | USAGE_COPY_DST }
+    bits
+}
+
+/// Pipelines with the same layout number share a bind group layout, so a group made for one stays
+/// valid for the other.
+@derive(Copy)
+struct PipelineEntry { layout: u32 = 0, ready: bool = false }
+
+struct Slot {
+    size: u32 = 0
+    state: gfx.ReadState = .Idle
+    /// JavaScript writes here while the slot is mapped.
+    bytes: Vec<u8> = Vec.new()
+    /// The token of the map on its way, or 0.
+    token: u32 = 0
+    /// The ticket to settle when it lands, or 0.
+    ticket: u64 = 0
+}
+
+/// What an answer from JavaScript is for.
+priv enum Waiting {
+    Pipeline { id: gfx.Pipeline, ticket: u64 }
+    /// JavaScript writes the scope's message to `text`.
+    Scope { ticket: u64, text: Vec<u8> }
+    WorkDone { ticket: u64 }
+    /// The back end's own wait for the queue to complete this serial.
+    Queue { serial: u64 }
+    Read { slot: gfx.ReadSlot, serial: u64 }
+    /// A read whose slot is gone. Its memory must outlive the map.
+    Orphan { bytes: Vec<u8>, serial: u64 }
+}
+
+@derive(Copy)
+priv enum Release {
+    Texture { id: gfx.Texture }
+    /// A render target kept for reuse instead of destroyed.
+    Spare { id: gfx.Texture }
+    Sampler { id: gfx.Sampler }
+    Pipeline { id: gfx.Pipeline }
+}
+
+/// Render targets released and kept for reuse: creating and destroying about ten textures a field
+/// made Chrome show fields late. Only single-sample RGBA8 targets that need not start zeroed
+/// qualify, because a reused one keeps its old contents; the renderer draws every such target whole
+/// before reading it.
+@derive(Copy)
+priv struct Spare { epoch: u64, desc: gfx.TextureDesc, id: gfx.Texture }
+
+priv const SPARE_TEXELS: u64 = 4 << 20
+priv const SPARE_TEXTURES: u64 = 288
+priv const SPARE_LARGEST: u64 = 512 << 10
+/// Deferred releases (about a field each) a spare is kept for.
+priv const SPARE_EPOCHS: u64 = 24
+
+priv fn texels(desc: gfx.TextureDesc) -> u64 {
+    let sum: u64 = 0
+    for level in 0..desc.levels {
+        sum += std.num.max(desc.width >> level, 1).to_u64() * std.num.max(desc.height >> level, 1).to_u64()
+    }
+    sum
+}
+
+priv fn may_be_spare(desc: gfx.TextureDesc) -> bool {
+    desc.roles & gfx.TARGET != 0 && desc.roles & gfx.ZEROED == 0 && desc.samples == 1 && desc.format == .Rgba8 && texels(desc) <= SPARE_LARGEST
+}
+
+/// The browser's one WebGPU device, opened by JavaScript.
+pub struct Browser {
+    stream: Stream = Stream {}
+    texture_ids: gfx.Ids<gfx.Texture>
+    /// Whether each texture id names a texture JavaScript holds.
+    textures: Vec<bool> = Vec.new()
+    /// The description of each texture made from one, for the spares.
+    descs: Vec<Option<gfx.TextureDesc>> = Vec.new()
+    priv spares: Vec<Spare> = Vec.new()
+    priv spare_texels: u64 = 0
+    priv epoch: u64 = 0
+    sampler_ids: gfx.Ids<gfx.Sampler>
+    priv shader_ids: gfx.Ids<gfx.Shader>
+    pipeline_ids: gfx.Ids<gfx.Pipeline>
+    pipelines: Vec<PipelineEntry> = Vec.new()
+    slot_ids: gfx.Ids<gfx.ReadSlot>
+    slots: Vec<Slot> = Vec.new()
+    priv releases: Vec<Release> = Vec.new()
+    /// Scratch of `Browser.submit`: a list's buffer, where its chunks landed, and its reads.
+    host: Vec<u8> = Vec.new()
+    places: Vec<u32> = Vec.new()
+    reads: Vec<gfx.ReadSlot> = Vec.new()
+    // 0 until asked for.
+    priv max_texture_size: u32 = 0
+    priv uniform_alignment: u32 = 0
+    submitted: u64 = 0
+    priv done: u64 = 0
+    /// At most one wait for the queue is on its way, for submissions without reads. A later
+    /// submission moves the target of the next wait; it cannot extend the one on its way.
+    completion_target: u64 = 0
+    watching: bool = false
+    priv waiting: Map<u32, Waiting> = Map.new()
+    priv last_token: u32 = 0
+    priv settled: std.VecDeque<gfx.Settlement> = std.VecDeque.new()
+}
+
+pub fn Browser.new() -> Browser {
+    Browser { texture_ids: gfx.Ids.new(), sampler_ids: gfx.Ids.new(), shader_ids: gfx.Ids.new(), pipeline_ids: gfx.Ids.new(), slot_ids: gfx.Ids.new() }
+}
+
+/// Runs what the stream holds.
+fn Browser.flush(mut b: Browser) needs { Page } {
+    if b.stream.words.is_empty() { return }
+    let status = Page.run(b.stream.words)
+    b.stream.words.clear()
+    if status < 0 {
+        let reason: [u8; 256] = [0; 256]
+        let length = std.num.min(Page.failure_text(mut reason).to_u64(), 256)
+        let text = std.text.from_utf8_lossy(reason[0..length])
+        stop("gfx: WebGPU stream failed (${Page.last_failure()}): ${text}")
+    }
+}
+
+priv fn Browser.expect(mut b: Browser, move what: Waiting) -> u32 {
+    b.last_token = b.last_token.wrapping_add(1)
+    if b.last_token == 0 { b.last_token = 1 }
+    b.waiting.insert(b.last_token, move what)
+    b.last_token
+}
+
+/// Takes JavaScript's answer to a token: a status (0 ok, 1 validation, 2 out of memory, 3 internal,
+/// -1 failed) and a value.
+pub fn Browser.settle(mut b: Browser, token: u32, status: i32, value: u32) needs { Page } {
+    let .Some(what) = b.waiting.remove(token) else { return }
+    let outcome = gfx.Status.from_word(status)
+    match move what {
+        .Pipeline { id, ticket } => {
+            if status == 0 {
+                b.pipelines[id.slot()].ready = true
+                b.settled.push_back(gfx.Settlement { ticket, value: id.bits })
+            } else {
+                // JavaScript never filled the slot; the id goes back unused.
+                b.pipelines[id.slot()] = PipelineEntry {}
+                b.pipeline_ids.release(id)
+                b.settled.push_back(gfx.Settlement { ticket, status: outcome })
+            }
+        }
+        .Scope { ticket, text } => {
+            let message = ""
+            if status != 0 { message = std.text.from_utf8_lossy(text[0..std.num.min(value.to_u64(), text.len())]) }
+            b.settled.push_back(gfx.Settlement { ticket, status: outcome, message: move message })
+        }
+        .WorkDone { ticket } => b.settled.push_back(gfx.Settlement { ticket, status: outcome })
+        .Queue { serial } => {
+            b.watching = false
+            b.complete(serial)
+            if status != 0 || b.completion_target <= b.done { return }
+            // The later lists have already been sent, so this wait needs no flush.
+            if Page.watch_queue(b.watch()) < 0 { stop("gfx: could not register a queue completion") }
+        }
+        .Read { slot, serial } => {
+            b.complete(serial)
+            let at = slot.slot()
+            b.slots[at].token = 0
+            b.slots[at].state = if status == 0 { .Ready } else { .Failed }
+            let ticket = b.slots[at].ticket
+            b.slots[at].ticket = 0
+            if ticket != 0 { b.settled.push_back(gfx.Settlement { ticket }) }
+        }
+        .Orphan { bytes, serial } => b.complete(serial)
+    }
+}
+
+priv fn Browser.complete(mut b: Browser, serial: u64) { b.done = std.num.max(b.done, serial) }
+
+/// The token of a wait for everything up to the completion target.
+fn Browser.watch(mut b: Browser) -> u32 {
+    b.watching = true
+    b.expect(.Queue { serial: b.completion_target })
+}
+
+/// Maps a slot after the submission that copies into it.
+fn Browser.start_read(mut b: Browser, id: gfx.ReadSlot) needs { Page } {
+    let at = id.slot()
+    // A slot must not be read twice before its first read has landed.
+    assert b.slots[at].token == 0
+    let size = b.slots[at].size
+    b.slots[at].bytes.resize_u8(size.to_u64(), 0)
+    b.slots[at].state = .Pending
+    b.slots[at].ticket = 0
+    let token = b.expect(.Read { slot: id, serial: b.submitted })
+    b.slots[at].token = token
+    b.stream.record(MAP_READ, [id.slot().to_u32(), size, Page.address(b.slots[at].bytes), token])
+}
+
+// Stale and unknown ids are bugs in the renderer and stop the worker.
+
+fn Browser.check_texture(b: Browser, id: gfx.Texture) {
+    assert b.texture_ids.valid(id) && id.slot() < b.textures.len() && b.textures[id.slot()]
+}
+
+fn Browser.pipeline_of(b: Browser, id: gfx.Pipeline) -> PipelineEntry {
+    assert b.pipeline_ids.valid(id)
+    let entry = b.pipelines[id.slot()]
+    // A pipeline is used only once it has settled.
+    assert entry.ready
+    entry
+}
+
+fn Browser.slot_of(b: Browser, id: gfx.ReadSlot) -> u64 {
+    assert b.slot_ids.valid(id)
+    id.slot()
+}
+
+fn Browser.hold_texture(mut b: Browser, id: gfx.Texture, desc: Option<gfx.TextureDesc>) {
+    let at = id.slot()
+    while b.textures.len() <= at {
+        b.textures.push(false)
+        b.descs.push(.None)
+    }
+    b.textures[at] = true
+    b.descs[at] = desc
+}
+
+fn Browser.make_texture(mut b: Browser, id: gfx.Texture, desc: gfx.TextureDesc) {
+    b.hold_texture(id, .Some(desc))
+    b.stream.record(TEXTURE, [
+        id.slot().to_u32(), desc.width, desc.height, desc.levels, desc.samples, desc.format.index().to_u32(), usage(desc.roles)
+    ])
+}
+
+fn Browser.drop_texture(mut b: Browser, id: gfx.Texture) {
+    let at = id.slot()
+    b.stream.record(DROP_TEXTURE, [at.to_u32()])
+    b.textures[at] = false
+    b.descs[at] = .None
+    b.texture_ids.release(id)
+}
+
+priv fn Browser.evict_spare(mut b: Browser) {
+    let .Some(oldest) = b.spares.try_remove(0) else { return }
+    b.spare_texels -= texels(oldest.desc)
+    b.stream.record(DESTROY_TEXTURE, [oldest.id.slot().to_u32()])
+    b.drop_texture(oldest.id)
+}
+
+priv fn Browser.keep_spare(mut b: Browser, id: gfx.Texture) {
+    let .Some(desc) = b.descs[id.slot()] else { return }
+    let size = texels(desc)
+    while b.spares.len() >= SPARE_TEXTURES || b.spare_texels + size > SPARE_TEXELS { b.evict_spare() }
+    b.spares.push(Spare { epoch: b.epoch, desc, id })
+    b.spare_texels += size
+}
+
+fn Browser.alignment(mut b: Browser) -> u32 needs { Page } {
+    if b.uniform_alignment == 0 {
+        let value = Page.device_limit(MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+        if value == 0 || value & (value - 1) != 0 { stop("gfx: invalid WebGPU uniform alignment") }
+        b.uniform_alignment = value
+    }
+    b.uniform_alignment
+}
+
+priv fn Browser.largest_texture(mut b: Browser) -> u32 needs { Page } {
+    if b.max_texture_size == 0 {
+        b.max_texture_size = Page.device_limit(MAX_TEXTURE_DIMENSION_2D)
+        if b.max_texture_size == 0 { stop("gfx: could not query WebGPU's maximum texture size") }
+    }
+    b.max_texture_size
+}
+
+// The calls of `gfx.Gpu`.
+
+fn about_browser() -> gfx.Kind {
+    gfx.Kind { language: .Wgsl, blocking_wait: false, mapped_rings: false, background_compile: false, presenter_thread: false }
+}
+
+priv fn Browser.caps(mut b: Browser) -> gfx.Caps needs { Page } {
+    // rgba8unorm and depth32float guarantee 1 and 4 samples.
+    gfx.Caps { uniform_alignment: b.alignment(), max_texture_size: b.largest_texture(), sample_counts: 0b101 }
+}
+
+priv fn Browser.limit(mut b: Browser, which: gfx.Limit) -> u32 needs { Page } {
+    match which {
+        .MaxTextureSize => b.largest_texture()
+        .UniformAlignment => b.alignment()
+    }
+}
+
+priv fn Browser.create_texture(mut b: Browser, desc: gfx.TextureDesc) -> gfx.Texture {
+    if may_be_spare(desc) {
+        if b.spares.find_index({ spare => spare.desc == desc }) is .Some(at) {
+            if b.spares.try_remove(at) is .Some(spare) {
+                b.spare_texels -= texels(desc)
+                return spare.id
+            }
+        }
+    }
+    let id = b.texture_ids.alloc()
+    b.make_texture(id, desc)
+    id
+}
+
+priv fn Browser.release_texture(mut b: Browser, id: gfx.Texture, destroy: bool) {
+    if id.is_none() { return }
+    b.check_texture(id)
+    if destroy {
+        if b.descs[id.slot()] is .Some(desc) && may_be_spare(desc) {
+            b.releases.push(.Spare { id })
+            return
+        }
+        b.stream.record(DESTROY_TEXTURE, [id.slot().to_u32()])
+    }
+    b.releases.push(.Texture { id })
+}
+
+priv fn surface_format() -> Option<gfx.Format> needs { Page } {
+    match Page.canvas_format() {
+        0 => .Some(.Rgba8)
+        1 => .Some(.Bgra8)
+        _ => .None
+    }
+}
+
+/// JavaScript takes the canvas's texture when the stream runs, in the same task as the list that
+/// presents into it.
+priv fn Browser.acquire_surface(mut b: Browser) -> gfx.Texture {
+    let id = b.texture_ids.alloc()
+    b.hold_texture(id, .None)
+    b.stream.record(SURFACE, [id.slot().to_u32()])
+    id
+}
+
+priv fn Browser.release_surface(mut b: Browser, id: gfx.Texture) {
+    b.check_texture(id)
+    b.drop_texture(id)
+}
+
+priv fn Browser.create_sampler(mut b: Browser, desc: gfx.SamplerDesc) -> gfx.Sampler {
+    let id = b.sampler_ids.alloc()
+    b.stream.record(SAMPLER, [
+        id.slot().to_u32(), desc.address_u.index().to_u32(), desc.address_v.index().to_u32(), desc.mag.index().to_u32()
+        desc.min.index().to_u32(), desc.mipmap.index().to_u32(), desc.lod_min.to_bits(), desc.lod_max.to_bits(), desc.max_anisotropy
+    ])
+    id
+}
+
+priv fn Browser.release_sampler(mut b: Browser, id: gfx.Sampler) {
+    if id.is_none() { return }
+    assert b.sampler_ids.valid(id)
+    b.releases.push(.Sampler { id })
+}
+
+priv fn Browser.create_shader(mut b: Browser, code: gfx.ShaderCode) -> gfx.Shader needs { Page } {
+    let id = b.shader_ids.alloc()
+    match code {
+        .Text { text } => {
+            let started = b.stream.begin(SHADER)
+            b.stream.words.push(id.slot().to_u32())
+            b.stream.push_text(text)
+            b.stream.end(started)
+        }
+        .SpirV { .. } => stop("gfx webgpu: shaders are WGSL text")
+    }
+    id
+}
+
+priv fn Browser.destroy_shader(mut b: Browser, id: gfx.Shader) {
+    if id.is_none() { return }
+    assert b.shader_ids.valid(id)
+    b.stream.record(DROP_SHADER, [id.slot().to_u32()])
+    b.shader_ids.release(id)
+}
+
+priv fn component_words(c: gfx.BlendComponent) -> [u32; 3] {
+    [c.operation.index().to_u32(), c.src_factor.index().to_u32(), c.dst_factor.index().to_u32()]
+}
+
+priv fn word_of(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+/// Records a pipeline. A `token` of 0 compiles it at once.
+priv fn Browser.describe(mut b: Browser, id: gfx.Pipeline, token: u32, desc: gfx.PipelineDesc) {
+    assert b.shader_ids.valid(desc.shader)
+    let multisampled = false
+    for binding in desc.bindings {
+        if binding.ty is .Texture { multisampled: true, .. } { multisampled = desc.kind == .Copy }
+    }
+    let at = id.slot()
+    let (kind, layout): (u32, u32) = match desc.kind {
+        .Gx => (0, 1)
+        .Fill => (1, 2)
+        .Copy => (2, 3 + word_of(multisampled))
+        .Blit => (3, 0x100 + at.to_u32())
+    }
+    let depth = desc.depth ?? gfx.DepthState {}
+    let started = b.stream.begin(PIPELINE)
+    b.stream.push_words([
+        at.to_u32(), token, kind, word_of(multisampled), desc.shader.slot().to_u32(), desc.format.index().to_u32()
+        desc.write_mask, desc.samples, word_of(desc.depth is .Some(_)), depth.compare.index().to_u32(), word_of(depth.write)
+        word_of(desc.blend is .Some(_))
+    ])
+    if desc.blend is .Some(blend) {
+        b.stream.push_words(component_words(blend.color))
+        b.stream.push_words(component_words(blend.alpha))
+    } else {
+        b.stream.push_words([0u32, 0, 0, 0, 0, 0])
+    }
+    if desc.vertex is .Some(vertex) {
+        b.stream.push_words([1, vertex.stride, vertex.attributes.len().to_u32()])
+        for a in vertex.attributes {
+            // The browser draws no other vertex formats.
+            assert a.format is .Float32x4 | .Float32x3
+            b.stream.push_words([a.format.index().to_u32(), a.offset, a.location])
+        }
+    } else {
+        b.stream.push_words([0u32, 0, 0])
+    }
+    b.stream.words.push(desc.constants.len().to_u32())
+    for constant in desc.constants {
+        b.stream.push_f64(constant.value)
+        b.stream.push_text(std.bytes.of_str(constant.name))
+    }
+    b.stream.push_text(std.bytes.of_str(desc.vertex_entry))
+    b.stream.push_text(std.bytes.of_str(desc.fragment_entry))
+    b.stream.end(started)
+    while b.pipelines.len() <= at { b.pipelines.push(PipelineEntry {}) }
+    b.pipelines[at] = PipelineEntry { layout, ready: token == 0 }
+}
+
+priv fn Browser.create_pipeline(mut b: Browser, desc: gfx.PipelineDesc) -> gfx.Pipeline {
+    let id = b.pipeline_ids.alloc()
+    b.describe(id, 0, desc)
+    id
+}
+
+priv fn Browser.create_pipeline_async(mut b: Browser, desc: gfx.PipelineDesc, ticket: u64) needs { Page } {
+    let id = b.pipeline_ids.alloc()
+    let token = b.expect(.Pipeline { id, ticket })
+    b.describe(id, token, desc)
+    b.flush()
+}
+
+priv fn Browser.release_pipeline(mut b: Browser, id: gfx.Pipeline) {
+    if id.is_none() { return }
+    let _ = b.pipeline_of(id)
+    b.releases.push(.Pipeline { id })
+}
+
+priv fn Browser.pop_error_scope(mut b: Browser, ticket: u64) needs { Page } {
+    let text = Vec.zeroed_u8(SCOPE_MESSAGE_BYTES)
+    let address = Page.address(text)
+    let token = b.expect(.Scope { ticket, text: move text })
+    b.stream.record(POP_SCOPE, [token, address, SCOPE_MESSAGE_BYTES.to_u32()])
+    b.flush()
+}
+
+priv fn Browser.on_submitted_work_done(mut b: Browser, ticket: u64) needs { Page } {
+    let token = b.expect(.WorkDone { ticket })
+    b.stream.record(WORK_DONE, [token])
+    b.flush()
+}
+
+priv fn Browser.release_deferred(mut b: Browser) {
+    b.epoch += 1
+    while !b.spares.is_empty() && b.epoch - b.spares[0].epoch > SPARE_EPOCHS { b.evict_spare() }
+    for n in 0..b.releases.len() {
+        match b.releases[n] {
+            .Texture { id } => b.drop_texture(id)
+            .Spare { id } => b.keep_spare(id)
+            .Sampler { id } => {
+                b.stream.record(DROP_SAMPLER, [id.slot().to_u32()])
+                b.sampler_ids.release(id)
+            }
+            .Pipeline { id } => {
+                b.stream.record(DROP_PIPELINE, [id.slot().to_u32()])
+                b.pipelines[id.slot()] = PipelineEntry {}
+                b.pipeline_ids.release(id)
+            }
+        }
+    }
+    b.releases.clear()
+}
+
+/// The slot's buffer is made in stream order, so the caller's error scope sees a failed allocation.
+priv fn Browser.create_read_slot(mut b: Browser, size: u32) -> gfx.ReadSlot {
+    let id = b.slot_ids.alloc()
+    let at = id.slot()
+    while b.slots.len() <= at { b.slots.push(Slot {}) }
+    b.slots[at] = Slot { size }
+    b.stream.record(READ_SLOT, [at.to_u32(), size])
+    id
+}
+
+/// Destroying a slot aborts a read on its way. Its memory stays until the map has settled.
+priv fn Browser.destroy_read_slot(mut b: Browser, id: gfx.ReadSlot) {
+    let at = b.slot_of(id)
+    b.stream.record(DROP_READ_SLOT, [at.to_u32()])
+    let old = std.mem.replace(mut b.slots[at], Slot {})
+    if old.token != 0 {
+        if b.waiting.remove(old.token) is .Some(what) && what is .Read { serial, .. } {
+            b.waiting.insert(old.token, .Orphan { bytes: move old.bytes, serial })
+        }
+    }
+    b.slot_ids.release(id)
+}
+
+priv fn Browser.take_read(mut b: Browser, id: gfx.ReadSlot) -> Vec<u8> {
+    let at = b.slot_of(id)
+    b.slots[at].state = .Idle
+    std.mem.take(mut b.slots[at].bytes)
+}
+
+priv fn Browser.on_read(mut b: Browser, id: gfx.ReadSlot, ticket: u64) {
+    let at = b.slot_of(id)
+    if b.slots[at].token != 0 { b.slots[at].ticket = ticket } else { b.settled.push_back(gfx.Settlement { ticket }) }
+}
+
+/// Lends the `Browser` in a box of `std.hot`.
+@inline
+pub fn with_browser<R: ?Discard>(handle: u64, f: |mut Browser| -> R from { f }) -> R {
+    let browser = std.hot.box_take<Browser>(handle)
+    let result = f(mut browser)
+    std.hot.box_put<Browser>(handle, move browser)
+    result
+}
+
+/// Over the `Browser` in a box of `std.hot`. A mutex would do as in the other back ends, but in
+/// WebAssembly Blood has no id of the thread that holds one.
+pub layer WebGpu(browser: u64): gfx.Gpu needs { Page } {
+    fn about() -> gfx.Kind { about_browser() }
+    fn caps() -> gfx.Caps { with_browser(browser) { mut b => b.caps() } }
+    fn limit(which: gfx.Limit) -> u32 { with_browser(browser) { mut b => b.limit(which) } }
+    fn create_texture(desc: gfx.TextureDesc) -> gfx.Texture { with_browser(browser) { mut b => b.create_texture(desc) } }
+    fn release_texture(id: gfx.Texture, destroy: bool) { with_browser(browser) { mut b => b.release_texture(id, destroy) } }
+    fn surface_format() -> Option<gfx.Format> { surface_format() }
+    fn acquire_surface() -> gfx.Texture { with_browser(browser) { mut b => b.acquire_surface() } }
+    fn release_surface(id: gfx.Texture) { with_browser(browser) { mut b => b.release_surface(id) } }
+    fn create_sampler(desc: gfx.SamplerDesc) -> gfx.Sampler { with_browser(browser) { mut b => b.create_sampler(desc) } }
+    fn release_sampler(id: gfx.Sampler) { with_browser(browser) { mut b => b.release_sampler(id) } }
+    fn create_shader(code: gfx.ShaderCode) -> gfx.Shader { with_browser(browser) { mut b => b.create_shader(code) } }
+    fn destroy_shader(id: gfx.Shader) { with_browser(browser) { mut b => b.destroy_shader(id) } }
+    fn create_pipeline(desc: gfx.PipelineDesc) -> gfx.Pipeline { with_browser(browser) { mut b => b.create_pipeline(desc) } }
+    fn create_pipeline_async(desc: gfx.PipelineDesc, ticket: u64) { with_browser(browser) { mut b => b.create_pipeline_async(desc, ticket) } }
+    fn release_pipeline(id: gfx.Pipeline) { with_browser(browser) { mut b => b.release_pipeline(id) } }
+    fn push_error_scope(filter: gfx.ErrorFilter) { with_browser(browser) { mut b => b.stream.record(PUSH_SCOPE, [filter.index().to_u32()]) } }
+    fn pop_error_scope(ticket: u64) { with_browser(browser) { mut b => b.pop_error_scope(ticket) } }
+    fn on_submitted_work_done(ticket: u64) { with_browser(browser) { mut b => b.on_submitted_work_done(ticket) } }
+    fn next_settlement() -> Option<gfx.Settlement> { with_browser(browser) { mut b => b.settled.pop_front() } }
+    fn release_deferred() { with_browser(browser) { mut b => b.release_deferred() } }
+    fn create_read_slot(size: u32) -> gfx.ReadSlot { with_browser(browser) { mut b => b.create_read_slot(size) } }
+    fn destroy_read_slot(id: gfx.ReadSlot) { with_browser(browser) { mut b => b.destroy_read_slot(id) } }
+    fn read_size(id: gfx.ReadSlot) -> u32 { with_browser(browser) { mut b => b.slots[b.slot_of(id)].size } }
+    fn read_state(id: gfx.ReadSlot) -> gfx.ReadState { with_browser(browser) { mut b => b.slots[b.slot_of(id)].state } }
+    fn take_read(id: gfx.ReadSlot) -> Vec<u8> { with_browser(browser) { mut b => b.take_read(id) } }
+    fn on_read(id: gfx.ReadSlot, ticket: u64) { with_browser(browser) { mut b => b.on_read(id, ticket) } }
+    fn submit(list: gfx.List) -> u64 { with_browser(browser) { mut b => b.submit(list) } }
+    fn completed() -> u64 { with_browser(browser) { mut b => b.done } }
+    fn give_way() {}
+    fn rest() {}
+    /// Answers come from the browser's event loop; there is nothing to poll.
+    fn poll(block: bool) {}
+    fn wait(serial: u64) { stop("the browser cannot wait") }
+}

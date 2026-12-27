@@ -1,0 +1,629 @@
+/// The setup sequence of a real Remote and the state its reports give the emulated one
+/// (spec 03f sections 3 and 4).
+namespace real_remote
+
+/// Least wait between writes that set up the camera (spec 03f section 3 item 3).
+pub const IR_WRITE_DELAY_MS: u64 = 50
+/// How long a step may stay unanswered.
+priv const STEP_TIMEOUT_MS: u64 = 500
+/// How long another reporting mode may last before the wanted one is set again: a system driver
+/// that also talks to the Remote can change it.
+priv const MODE_RETRY_MS: u64 = 500
+
+priv const IR_SENSITIVITY_1: [u8; 9] = [0x02, 0x00, 0x00, 0x71, 0x01, 0x00, 0xAA, 0x00, 0x64]
+priv const IR_SENSITIVITY_2: [u8; 2] = [0x63, 0x03]
+priv const IR_BASIC: u8 = 0x01
+
+/// Where an extension and an inactive MotionPlus say what they are.
+priv const EXTENSION_ID: [u8; 3] = [0xA4, 0x00, 0xFA]
+priv const MOTION_PLUS_ID: [u8; 3] = [0xA6, 0x00, 0xFA]
+
+@derive(Copy, Eq)
+priv enum MotionPlus { Inactive, Alone, WithNunchuk, WithClassic }
+
+priv fn MotionPlus.from_id_byte(byte: u8) -> Option<MotionPlus> {
+    match byte {
+        0x04 => .Some(.Alone)
+        0x05 => .Some(.WithNunchuk)
+        0x07 => .Some(.WithClassic)
+        _ => .None
+    }
+}
+
+/// The extension plugged into it.
+priv fn MotionPlus.passes(m: MotionPlus) -> extension.Kind {
+    match m {
+        .WithNunchuk => .Nunchuk
+        .WithClassic => .Classic
+        .Inactive | .Alone => .None
+    }
+}
+
+/// The mode that passes on an extension.
+priv fn mode_for(kind: extension.Kind) -> u8 {
+    match kind {
+        .None => 0x04
+        .Nunchuk => 0x05
+        .Classic => 0x07
+    }
+}
+
+/// The setup steps. A `Wait` step ends with the Remote's answer or after a while.
+@derive(Copy, Eq)
+priv enum Phase {
+    SetLeds
+    ReadCalibration
+    WaitCalibration
+    WaitCalibrationRest
+    IrClock
+    IrPower
+    IrStart
+    WaitIrWrite(IrStep)
+    RequestStatus
+    WaitStatus
+    StartExtension
+    WaitExtensionF0
+    WaitExtensionFb
+    WaitExtensionId
+    WaitExtensionCalibration
+    FindMotionPlus
+    WaitMotionPlusId
+    WaitMotionPlusF0
+    WaitMotionPlusFe
+    WaitMotionPlusMode
+    /// Something changed while a MotionPlus was active: ask before switching it off.
+    WaitActiveCheck
+    SetMode
+    Ready
+}
+
+/// The camera write after the one being waited for.
+@derive(Copy, Eq)
+priv enum IrStep { Sensitivity1, Sensitivity2, Mode, Finish, Done }
+
+/// What is plugged into a Remote.
+@derive(Copy, Eq)
+pub struct Topology { pub extension: extension.Kind, pub motion_plus: bool }
+
+/// Sets up one real Remote and reads its reports.
+pub linear struct Driver<T> {
+    priv slot: u64
+    priv name: str
+    priv address: str
+    pub transport: T
+    priv phase: Phase
+    /// When the last step of the setup was sent.
+    priv sent_ms: u64
+    /// The camera write was acknowledged.
+    priv acked: bool
+    /// The mode a MotionPlus is being switched to.
+    priv activation: u8
+    priv connected: bool
+    priv leds: u8
+    priv guest_leds_applied: bool
+    priv rumble: bool
+    priv calibration: [u8; 20]
+    priv accel: AccelCalibration
+    priv nunchuk: NunchukCalibration
+    priv classic: ClassicCalibration
+    priv extension: extension.Kind
+    priv motion_plus: MotionPlus
+    priv topology_changed: bool
+    priv pointer: PointerTracker
+    priv state: wii.remote.Input
+    priv data_reports: u64
+    priv mode_sent_ms: u64
+    /// What the log last said is plugged in.
+    priv logged: Option<Topology>
+    priv trace: bool
+    priv logs: Vec<str>
+    /// The guest uses this Remote's own accessory (spec 03f section 6): the driver then leaves the
+    /// accessory's registers and bytes alone.
+    priv accessory: Option<OwnAccessory>
+}
+
+pub fn Driver.new<T: ?Discard + Transport>(slot: u64, name: str, address: str, move transport: T) -> Driver<T> {
+    Driver {
+        slot: slot
+        name: name.clone()
+        address: address.clone()
+        transport: move transport
+        phase: .SetLeds
+        sent_ms: 0
+        acked: false
+        activation: 0
+        connected: true
+        leds: 1u8 << (slot & 3).to_u8()
+        guest_leds_applied: false
+        rumble: false
+        calibration: [0; 20]
+        accel: AccelCalibration {}
+        nunchuk: NunchukCalibration {}
+        classic: ClassicCalibration {}
+        extension: .None
+        motion_plus: .Inactive
+        topology_changed: true
+        pointer: PointerTracker {}
+        state: wii.remote.Input {}
+        data_reports: 0
+        mode_sent_ms: 0
+        logged: .None
+        trace: false
+        logs: []
+        accessory: .None
+    }
+}
+
+/// Closes the connection to the Remote, and the guest's to its accessory.
+pub fn Driver.release<T: ?Discard + Transport>(move d: Driver<T>) {
+    let Driver { transport, accessory, .. } = move d
+    transport.close_transport()
+    release_accessory(move accessory)
+}
+
+priv fn release_accessory(move accessory: Option<OwnAccessory>) {
+    match move accessory {
+        .Some(own) => OwnAccessory.release(move own)
+        .None => {}
+    }
+}
+
+/// Gives the guest this Remote's own accessory, or takes it back. Either way the Remote is set up
+/// again, and the guest connects to it anew.
+pub fn Driver.set_own_accessory<T: ?Discard + Transport>(mut d: Driver<T>, own: bool) {
+    if own == d.accessory.is_some() { return }
+    let new: Option<OwnAccessory> = if own { .Some(OwnAccessory.new()) } else { .None }
+    release_accessory(std.mem.replace(mut d.accessory, move new))
+    d.set_topology(.None, .Inactive)
+    d.logged = .None
+    d.phase = .SetLeds
+}
+
+/// The guest's connection to this Remote's own accessory, if it uses that. The caller releases it.
+pub fn Driver.accessory<T: ?Discard + Transport>(d: Driver<T>) -> Option<wii.remote.Accessory> {
+    match d.accessory {
+        .Some(own) => .Some(own.link.share())
+        .None => .None
+    }
+}
+
+/// Data reports (0x30 and up) so far, for measuring how often they come.
+pub fn Driver.data_reports<T: ?Discard + Transport>(d: Driver<T>) -> u64 { d.data_reports }
+
+/// Logs every report sent, and every one received except the data reports.
+pub fn Driver.set_trace<T: ?Discard + Transport>(mut d: Driver<T>, trace: bool) { d.trace = trace }
+
+pub fn Driver.is_connected<T: ?Discard + Transport>(d: Driver<T>) -> bool { d.connected }
+pub fn Driver.is_ready<T: ?Discard + Transport>(d: Driver<T>) -> bool { d.phase == .Ready }
+pub fn Driver.input<T: ?Discard + Transport>(d: Driver<T>) -> wii.remote.Input { d.state }
+
+pub fn Driver.topology<T: ?Discard + Transport>(d: Driver<T>) -> Topology {
+    Topology { extension: d.extension, motion_plus: d.motion_plus != .Inactive }
+}
+
+/// What is plugged in, if that changed since the last call.
+pub fn Driver.take_topology_change<T: ?Discard + Transport>(mut d: Driver<T>) -> Option<Topology> {
+    if std.mem.replace(mut d.topology_changed, false) { .Some(d.topology()) } else { .None }
+}
+
+pub fn Driver.drain_logs<T: ?Discard + Transport>(mut d: Driver<T>) -> Vec<str> { std.mem.replace(mut d.logs, []) }
+
+priv fn Driver.log_name<T: ?Discard + Transport>(d: Driver<T>) -> str { "real remote ${d.slot + 1}" }
+priv fn Driver.log<T: ?Discard + Transport>(mut d: Driver<T>, line: str) { d.logs.push("${d.log_name()}$line") }
+
+priv fn Driver.trace_report<T: ?Discard + Transport>(mut d: Driver<T>, direction: str, report: [u8]) {
+    if !d.trace { return }
+    let hidden = d.accessory.is_some() && carries_accessory_data(report)
+    let line = " $direction "
+    let shown = if hidden && report.len() > 6 { 6 } else { report.len() }
+    for i in 0..shown {
+        if i > 0 { line.push(" ") }
+        line.push(hex(report[i]))
+    }
+    if hidden { line.push(" (data not shown)") }
+    d.log(line)
+}
+
+/// Logs what is plugged in once the setup is done, and again when that changes.
+priv fn Driver.log_topology<T: ?Discard + Transport>(mut d: Driver<T>) {
+    let topology = d.topology()
+    if d.phase != .Ready || d.logged == .Some(topology) { return }
+    d.logged = .Some(topology)
+    if d.accessory.is_some() {
+        d.log(" ready: the game uses its own accessory")
+        return
+    }
+    let kind = match topology.extension {
+        .None => "none"
+        .Nunchuk => "Nunchuk"
+        .Classic => "Classic Controller"
+    }
+    d.log(" ready: extension $kind, MotionPlus ${if topology.motion_plus { "found" } else { "not found" }}")
+}
+
+/// Shows the guest's lights and rumble on the real Remote. Its number's light stays until the
+/// guest first turns one on.
+pub fn Driver.set_guest_output<T: ?Discard + Transport>(mut d: Driver<T>, leds: u8, rumble: bool) {
+    let lit = leds & 0x0F
+    if lit != 0 { d.guest_leds_applied = true }
+    let leds_changed = d.guest_leds_applied && lit != d.leds
+    let rumble_changed = rumble != d.rumble
+    if leds_changed { d.leds = lit }
+    d.rumble = rumble
+    if !d.connected || d.phase == .SetLeds { return }
+    if leds_changed {
+        d.send(output.leds(d.leds, rumble))
+    } else if rumble_changed {
+        d.send(output.rumble(rumble))
+    }
+}
+
+/// Handles the reports that came, and does what the setup has due.
+pub fn Driver.poll<T: ?Discard + Transport>(mut d: Driver<T>, now_ms: u64) needs { Angles } {
+    if !d.connected { return }
+    loop {
+        match d.transport.take_packet() {
+            .Some(.Received(report)) => d.handle_report(report, now_ms)
+            .Some(.Disconnected) => {
+                d.connected = false
+                d.log(" disconnected: ${d.name} (${d.address})")
+                return
+            }
+            .None => break
+        }
+    }
+    d.advance(now_ms)
+    d.log_topology()
+}
+
+priv fn Driver.send<T: ?Discard + Transport>(mut d: Driver<T>, report: [u8]) {
+    d.trace_report("sent", report)
+    if d.transport.send_packet(report) is .Some(reason) {
+        d.log(" send failed: $reason")
+        d.connected = false
+    }
+}
+
+priv fn Driver.set_topology<T: ?Discard + Transport>(mut d: Driver<T>, kind: extension.Kind, motion_plus: MotionPlus) {
+    if d.extension == kind && d.motion_plus == motion_plus { return }
+    let before = d.topology()
+    d.extension = kind
+    d.motion_plus = motion_plus
+    if before != d.topology() { d.topology_changed = true }
+    let rest = extension.Input {}
+    if kind != .Nunchuk {
+        d.state.extension.stick = rest.stick
+        d.state.extension.acceleration = rest.acceleration
+        d.state.extension.nunchuk_buttons = 0
+    }
+    if kind != .Classic {
+        d.state.extension.left = rest.left
+        d.state.extension.right = rest.right
+        d.state.extension.triggers = rest.triggers
+        d.state.extension.classic_buttons = 0
+    }
+    if motion_plus == .Inactive { d.state.extension.rates = rest.rates }
+}
+
+/// Sends a step of the setup and waits in `phase`.
+priv fn Driver.step<T: ?Discard + Transport>(mut d: Driver<T>, phase: Phase, now_ms: u64, report: [u8]) {
+    d.send(report)
+    d.phase = phase
+    d.sent_ms = now_ms
+    d.acked = false
+}
+
+/// Does the setup's steps until one has to wait.
+priv fn Driver.advance<T: ?Discard + Transport>(mut d: Driver<T>, now_ms: u64) {
+    while d.connected {
+        let waited = now_ms.saturating_sub(d.sent_ms)
+        let late = waited >= STEP_TIMEOUT_MS
+        match d.phase {
+            .SetLeds => {
+                d.send(output.leds(d.leds, d.rumble))
+                d.phase = .ReadCalibration
+            }
+            .ReadCalibration => return d.step(.WaitCalibration, now_ms, output.read_eeprom([0x00, 0x00, 0x16], 20, d.rumble))
+            .WaitCalibration if late => d.phase = .IrClock
+            .WaitCalibrationRest if late => {
+                d.accel = AccelCalibration.from_eeprom_block(d.calibration[..10]) ?? d.accel
+                d.phase = .IrClock
+            }
+            .IrClock => return d.step(.IrPower, now_ms, output.ir_clock(d.rumble))
+            .IrPower if waited >= IR_WRITE_DELAY_MS => return d.step(.IrStart, now_ms, output.ir_power(d.rumble))
+            .IrStart if waited >= IR_WRITE_DELAY_MS => return d.write_camera(.Sensitivity1, now_ms, 0x30, [0x08])
+            .WaitIrWrite(next) if late || d.acked && waited >= IR_WRITE_DELAY_MS => match next {
+                .Sensitivity1 => return d.write_camera(.Sensitivity2, now_ms, 0x00, IR_SENSITIVITY_1)
+                .Sensitivity2 => return d.write_camera(.Mode, now_ms, 0x1A, IR_SENSITIVITY_2)
+                .Mode => return d.write_camera(.Finish, now_ms, 0x33, [IR_BASIC])
+                .Finish => return d.write_camera(.Done, now_ms, 0x30, [0x08])
+                .Done => d.phase = .RequestStatus
+            }
+            .RequestStatus => return d.step(.WaitStatus, now_ms, output.status_request(d.rumble))
+            // With the guest using the accessory, there is nothing to look for or switch on.
+            .WaitStatus if late => d.phase = if d.accessory.is_some() { .SetMode } else { .FindMotionPlus }
+            .StartExtension => return d.step(.WaitExtensionF0, now_ms, output.write_register([0xA4, 0x00, 0xF0], [0x55], d.rumble))
+            .WaitExtensionF0 | .WaitExtensionFb | .WaitMotionPlusF0 | .WaitMotionPlusFe if late => return d.written(now_ms)
+            .WaitExtensionId | .WaitExtensionCalibration if late => d.phase = .FindMotionPlus
+            .FindMotionPlus => return d.step(.WaitMotionPlusId, now_ms, output.read_register(MOTION_PLUS_ID, 6, d.rumble))
+            .WaitMotionPlusId | .WaitMotionPlusMode | .WaitActiveCheck if late => d.phase = .SetMode
+            .SetMode => {
+                d.step(.Ready, now_ms, output.mode(d.reporting_mode(), d.rumble))
+                d.mode_sent_ms = now_ms
+                if d.accessory is .Some(own) { own.link.set_ready() }
+                return
+            }
+            .Ready => if !d.serve_guest(now_ms) { return }
+            _ => return
+        }
+    }
+}
+
+priv fn Driver.write_camera<T: ?Discard + Transport>(mut d: Driver<T>, next: IrStep, now_ms: u64, register: u8, data: [u8]) {
+    d.step(.WaitIrWrite(next), now_ms, output.write_register([0xB0, 0x00, register], data, d.rumble))
+}
+
+/// Goes on after a write to an extension or MotionPlus.
+priv fn Driver.written<T: ?Discard + Transport>(mut d: Driver<T>, now_ms: u64) {
+    match d.phase {
+        .WaitIrWrite(_) => d.acked = true
+        .WaitExtensionF0 => d.step(.WaitExtensionFb, now_ms, output.write_register([0xA4, 0x00, 0xFB], [0x00], d.rumble))
+        .WaitExtensionFb => d.step(.WaitExtensionId, now_ms, output.read_register(EXTENSION_ID, 6, d.rumble))
+        .WaitMotionPlusF0 => d.step(.WaitMotionPlusFe, now_ms, output.write_register([0xA6, 0x00, 0xFE], [d.activation], d.rumble))
+        .WaitMotionPlusFe => d.step(.WaitMotionPlusMode, now_ms, output.read_register(EXTENSION_ID, 6, d.rumble))
+        _ => {}
+    }
+}
+
+/// The reporting mode the Remote should be in.
+priv fn Driver.reporting_mode<T: ?Discard + Transport>(d: Driver<T>) -> u8 {
+    match d.accessory {
+        .Some(own) => own.mode
+        .None => FULL_MODE
+    }
+}
+
+/// Passes on the guest's next access to the accessory. False when there is nothing to do.
+priv fn Driver.serve_guest<T: ?Discard + Transport>(mut d: Driver<T>, now_ms: u64) -> bool {
+    let name = d.log_name()
+    let .Some(own) = d.accessory.take() else { return false }
+    let next = own.next(name, now_ms, mut d.logs)
+    d.put_accessory(move own)
+    match next {
+        .Some(.SetMode) => d.phase = .SetMode
+        .Some(.Send(report)) => d.send(report)
+        .None => return false
+    }
+    true
+}
+
+/// Hands the guest what a report says of the accessory.
+priv fn Driver.answer_guest<T: ?Discard + Transport>(mut d: Driver<T>, report: [u8], now_ms: u64) {
+    let name = d.log_name()
+    let .Some(own) = d.accessory.take() else { return }
+    if report[0] >= 0x30 {
+        own.data(report)
+    } else if own.link.is_ready() {
+        own.answer(name, report, now_ms, mut d.logs)
+    }
+    d.put_accessory(move own)
+}
+
+priv fn Driver.put_accessory<T: ?Discard + Transport>(mut d: Driver<T>, move own: OwnAccessory) {
+    release_accessory(std.mem.replace(mut d.accessory, .Some(move own)))
+}
+
+priv fn Driver.handle_report<T: ?Discard + Transport>(mut d: Driver<T>, report: [u8], now_ms: u64) needs { Angles } {
+    if report.is_empty() { return }
+    let id = report[0]
+    if id >= 0x30 {
+        d.data_reports += 1
+        if id != d.reporting_mode() && d.phase == .Ready && now_ms.saturating_sub(d.mode_sent_ms) >= MODE_RETRY_MS {
+            d.log(": reporting mode changed to 0x${hex(id)} from outside; setting it again")
+            d.phase = .SetMode
+        }
+    } else {
+        d.trace_report("got", report)
+    }
+    if d.connected { d.answer_guest(report, now_ms) }
+    let payload = report[1..]
+    match id {
+        0x20 if payload.len() >= 6 => d.handle_status(payload, now_ms)
+        0x21 if payload.len() >= 21 => d.handle_read_reply(payload, now_ms)
+        0x22 if payload.len() >= 4 => {
+            d.state.buttons = parse_core_buttons([payload[0], payload[1]])
+            if payload[2] == 0x16 { d.written(now_ms) }
+        }
+        0x30 | 0x32 | 0x34 if payload.len() >= 2 => d.state.buttons = parse_core_buttons([payload[0], payload[1]])
+        0x31 | 0x35 if payload.len() >= 5 => d.handle_motion(payload)
+        0x33 if payload.len() >= 17 => {
+            d.handle_motion(payload)
+            d.handle_lights(parse_ir_extended(payload[5..17]))
+        }
+        0x36 if payload.len() >= 12 => {
+            d.state.buttons = parse_core_buttons([payload[0], payload[1]])
+            d.handle_lights(parse_ir_basic(payload[2..12]))
+        }
+        0x37 if payload.len() >= 21 => {
+            d.handle_motion(payload)
+            d.handle_lights(parse_ir_basic(payload[5..15]))
+            if d.accessory.is_none() {
+                d.handle_extension([payload[15], payload[16], payload[17], payload[18], payload[19], payload[20]])
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Driver.handle_motion<T: ?Discard + Transport>(mut d: Driver<T>, payload: [u8]) {
+    let buttons = [payload[0], payload[1]]
+    d.state.buttons = parse_core_buttons(buttons)
+    d.state.acceleration = d.accel.convert(parse_raw_accel(buttons, [payload[2], payload[3], payload[4]]))
+}
+
+priv fn Driver.handle_lights<T: ?Discard + Transport>(mut d: Driver<T>, points: [IrPoint]) needs { Angles } {
+    d.state.pointer = match d.pointer.update(points, d.state.acceleration) {
+        .Some(point) => .Some(.Plain(point))
+        .None => .None
+    }
+}
+
+priv fn Driver.handle_status<T: ?Discard + Transport>(mut d: Driver<T>, payload: [u8], now_ms: u64) {
+    d.state.buttons = parse_core_buttons([payload[0], payload[1]])
+    d.state.battery = payload[5]
+    let plugged_in = payload[2] & 0x02 != 0
+    let settled = d.phase == .WaitStatus || d.phase == .Ready
+    if d.accessory is .Some(own) {
+        own.link.set_present(plugged_in)
+        // Reports stop at every change until the mode is set again.
+        if settled { d.phase = .SetMode }
+        return
+    }
+    if !plugged_in {
+        d.set_topology(.None, .Inactive)
+        d.nunchuk = NunchukCalibration {}
+        d.classic = ClassicCalibration {}
+        // An inactive MotionPlus does not count as plugged in.
+        d.phase = .FindMotionPlus
+    } else if d.phase == .Ready && d.motion_plus != .Inactive {
+        d.step(.WaitActiveCheck, now_ms, output.read_register(EXTENSION_ID, 6, d.rumble))
+    } else if settled {
+        d.motion_plus = .Inactive
+        d.phase = .StartExtension
+    }
+}
+
+priv fn Driver.handle_read_reply<T: ?Discard + Transport>(mut d: Driver<T>, payload: [u8], now_ms: u64) {
+    d.state.buttons = parse_core_buttons([payload[0], payload[1]])
+    let failed = payload[2] & 0x0F
+    let address = payload[3].to_u16() << 8 | payload[4].to_u16()
+    let data = if failed == 0 { payload[5..5 + (payload[2] >> 4).to_u64() + 1] } else { payload[..0] }
+    match d.phase {
+        .WaitCalibration if address == 0x0016 => {
+            if data.len() == 16 {
+                for i in 0..16 { d.calibration[i] = data[i] }
+                d.phase = .WaitCalibrationRest
+                d.sent_ms = now_ms
+            } else {
+                d.log(": accelerometer calibration read failed (error $failed); using defaults")
+                d.phase = .IrClock
+            }
+        }
+        .WaitCalibrationRest if address == 0x0026 => {
+            d.finish_calibration(data)
+            d.phase = .IrClock
+        }
+        .WaitExtensionId if address == 0x00FA => d.handle_extension_id(data, now_ms)
+        .WaitExtensionCalibration if address == 0x0020 => {
+            if data.len() == 16 {
+                match d.extension {
+                    .Nunchuk => d.nunchuk = NunchukCalibration.from_block(data) ?? d.nunchuk
+                    .Classic => d.classic = ClassicCalibration.from_block(data) ?? d.classic
+                    .None => {}
+                }
+            }
+            d.phase = .FindMotionPlus
+        }
+        .WaitMotionPlusId if address == 0x00FA => {
+            let found = data.len() >= 6 && data[0] <= 1 && data[1..4] == [0x00, 0xA6, 0x20] && data[5] == 0x05
+                && (data[4] == 0 || MotionPlus.from_id_byte(data[4]).is_some())
+            if found {
+                d.activation = mode_for(d.extension)
+                d.step(.WaitMotionPlusF0, now_ms, output.write_register([0xA6, 0x00, 0xF0], [0x55], d.rumble))
+            } else {
+                d.phase = .SetMode
+            }
+        }
+        .WaitMotionPlusMode if address == 0x00FA => {
+            let answered = active_motion_plus(data)
+            let mode = if answered.is_some() { answered } else { MotionPlus.from_id_byte(d.activation) }
+            if mode is .Some(active) { d.set_topology(active.passes(), active) }
+            d.phase = .SetMode
+        }
+        .WaitActiveCheck if address == 0x00FA => {
+            if active_motion_plus(data) is .Some(active) {
+                d.set_topology(active.passes(), active)
+                d.phase = .SetMode
+            } else {
+                d.motion_plus = .Inactive
+                d.phase = .StartExtension
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The mode of the active MotionPlus that answers as the extension, if one does.
+priv fn active_motion_plus(id: [u8]) -> Option<MotionPlus> {
+    if id.len() < 6 || id[1..4] != [0x00, 0xA4, 0x20] || id[5] != 0x05 { return .None }
+    MotionPlus.from_id_byte(id[4])
+}
+
+/// Chooses between the two blocks once the rest of them is here.
+priv fn Driver.finish_calibration<T: ?Discard + Transport>(mut d: Driver<T>, rest: [u8]) {
+    let first = AccelCalibration.from_eeprom_block(d.calibration[..10])
+    if rest.len() < 4 {
+        d.accel = first ?? d.accel
+        return
+    }
+    for i in 0..4 { d.calibration[16 + i] = rest[i] }
+    let either = if first.is_some() { first } else { AccelCalibration.from_eeprom_block(d.calibration[10..20]) }
+    if either is .Some(accel) {
+        d.accel = accel
+        return
+    }
+    d.log(": accelerometer calibration checksum failed for both blocks; using first block")
+    d.accel = AccelCalibration.from_eeprom_block_unchecked(d.calibration[..10]) ?? d.accel
+}
+
+priv fn Driver.handle_extension_id<T: ?Discard + Transport>(mut d: Driver<T>, id: [u8], now_ms: u64) {
+    let known = id.len() >= 6 && id[0] <= 1 && id[1..4] == [0x00, 0xA4, 0x20]
+    if known && id[0] == 0 && id[4] == 0 && id[5] == 0 {
+        d.nunchuk = NunchukCalibration {}
+        d.read_extension_calibration(.Nunchuk, now_ms)
+    } else if known && id[4] == 1 && id[5] == 1 {
+        d.classic = ClassicCalibration {}
+        d.read_extension_calibration(.Classic, now_ms)
+    } else if known && active_motion_plus(id) is .Some(active) {
+        d.set_topology(active.passes(), active)
+        d.phase = .SetMode
+    } else {
+        if id.len() >= 6 && !(known && id[4] == 0 && id[5] == 0x05) {
+            let bytes = "${hex(id[0])}, ${hex(id[1])}, ${hex(id[2])}, ${hex(id[3])}, ${hex(id[4])}, ${hex(id[5])}"
+            d.log(": unsupported extension [$bytes]")
+        }
+        d.set_topology(.None, .Inactive)
+        d.phase = .FindMotionPlus
+    }
+}
+
+priv fn Driver.read_extension_calibration<T: ?Discard + Transport>(mut d: Driver<T>, kind: extension.Kind, now_ms: u64) {
+    d.set_topology(kind, .Inactive)
+    d.step(.WaitExtensionCalibration, now_ms, output.read_register([0xA4, 0x00, 0x20], 16, d.rumble))
+}
+
+priv fn Driver.handle_extension<T: ?Discard + Transport>(mut d: Driver<T>, bytes: [u8; 6]) {
+    if d.motion_plus == .Inactive {
+        match d.extension {
+            .None => {}
+            .Nunchuk => decode_nunchuk(bytes, d.nunchuk, mut d.state.extension)
+            .Classic => decode_classic(bytes, d.classic, mut d.state.extension)
+        }
+        return
+    }
+    let is_motion = bytes[5] & 0x02 != 0
+    if is_motion { d.state.extension.rates = parse_motion_plus(bytes).0 }
+    let still_there = match d.motion_plus {
+        .WithNunchuk if !is_motion => decode_passed_nunchuk(bytes, d.nunchuk, mut d.state.extension)
+        .WithClassic if !is_motion => decode_passed_classic(bytes, d.classic, mut d.state.extension)
+        _ => bytes[4] & 0x01 != 0
+    }
+    if d.motion_plus != .Alone {
+        if !still_there { d.set_topology(.None, .Alone) }
+    } else if is_motion && still_there && d.phase == .Ready {
+        // Something was plugged into the active MotionPlus: switch it off, find out what, and
+        // switch it on again to pass that on.
+        d.motion_plus = .Inactive
+        d.phase = .StartExtension
+    }
+}

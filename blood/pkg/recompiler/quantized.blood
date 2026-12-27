@@ -1,0 +1,193 @@
+/// Quantized pairs of integers, converted in place by Play v2.
+///
+/// `psq` has functions for the loads and stores whose quantizer names integers. Here a pair goes its commonest
+/// ways without a call: a store to the locked cache while the runtime lets code store there itself, and a load
+/// from RAM on the paths of other loads. Anything else goes on to those functions.
+///
+/// The conversion works on both lanes at once. A store clamps before it scales, comparing the bits of the floats as
+/// integers: then a NaN lies beyond the limit on its sign's side, which is what the processor stores for it, and what
+/// is left converts exactly. A pair held as singles is scaled as singles: factors are powers of two, so only values that
+/// become 0 either way lose bits.
+namespace recompiler
+
+const LANES_MIN: str = "\ndeclare <2 x i32> @llvm.smin.v2i32(<2 x i32>, <2 x i32>)\ndeclare <2 x i32> @llvm.umin.v2i32(<2 x i32>, <2 x i32>)\n"
+
+/// An integer format of the quantizers.
+@derive(Copy, Eq)
+struct Quantized { half: bool, signed: bool }
+
+/// The bits of the highest value, and of the lowest or, where that is 0, of -0.5: all from there to 0 becomes 0.
+@overflow(wrap)
+fn Quantized.limits(q: Quantized, double: bool) -> (i64, i64) {
+    let (high, low): (f64, f64) = match (q.half, q.signed) {
+        (false, false) => (255.0, -0.5)
+        (true, false) => (65535.0, -0.5)
+        (false, true) => (127.0, -128.0)
+        (true, true) => (32767.0, -32768.0)
+    }
+    if double { return (high.to_bits().to_i64(), low.to_bits().to_i64()) }
+    (high.to_f32().to_bits().to_i32().to_i64(), low.to_f32().to_bits().to_i32().to_i64())
+}
+
+/// Whether the pair of `register` is at hand, and code may take the ways of this file.
+fn Func.in_place(f: Func, register: u8, single: bool) -> bool {
+    f.play_cfg().quantized && !single && !f.compact && f.fpr_plan.kind[register.to_u64()] != .Unused
+}
+
+/// Goes on in a block for each format; `kind` holds its number in the low bits.
+priv fn Func.each_format(mut f: Func, kind: str) -> Vec<(str, Quantized)> {
+    let all: Vec<(str, Quantized)> = []
+    let bit = f.value("and i32 $kind, 1")
+    let is_half = f.value("icmp ne i32 $bit, 0")
+    let bit = f.value("and i32 $kind, 2")
+    let is_signed = f.value("icmp ne i32 $bit, 0")
+    let (halves, bytes) = (f.label("psq_halves"), f.label("psq_bytes"))
+    f.br_if(is_half, halves, bytes, "")
+    for (from, half) in [(halves, true), (bytes, false)] {
+        let (signed, unsigned) = (f.label("psq_signed"), f.label("psq_unsigned"))
+        f.at(from)
+        f.br_if(is_signed, signed, unsigned, "")
+        all.push((signed, Quantized { half, signed: true }))
+        all.push((unsigned, Quantized { half, signed: false }))
+    }
+    all
+}
+
+/// `value`, an `i32` or `i64`, in both lanes.
+priv fn Func.both(mut f: Func, ty: str, value: str) -> str {
+    let one = f.value("insertelement <2 x $ty> poison, $ty $value, i32 0")
+    f.value("shufflevector <2 x $ty> $one, <2 x $ty> poison, <2 x i32> zeroinitializer")
+}
+
+/// The scale at bit `at` of `control`, where the exponent of a float of the pair's type is, in both lanes.
+priv fn Func.exponents(mut f: Func, control: str, at: u32, double: bool) -> str {
+    let top = f.value("shl i32 $control, ${26 - at}")
+    let scale = f.value("ashr i32 $top, 26")
+    if !double {
+        let up = f.value("shl i32 $scale, 23")
+        return f.both("i32", up)
+    }
+    let wide = f.value("sext i32 $scale to i64")
+    let up = f.value("shl i64 $wide, 52")
+    f.both("i64", up)
+}
+
+/// Both lanes of the register as integers of the format, which only the low bits hold.
+priv fn Func.quantized_lanes(mut f: Func, register: u8, exponents: str, q: Quantized) -> str {
+    let double = f.fpr_plan.kind[register.to_u64()] == .DoublePair
+    let (high, low) = q.limits(double)
+    let (ty, float, bits) = if double { ("i64", "double", 64u32) } else { ("i32", "float", 32u32) }
+    let pair = f.get(if double { "<2 x i64>" } else { "<2 x float>" }, "pf$register")
+    if !double { pair = f.value("bitcast <2 x float> $pair to <2 x i32>") }
+    let high = f.value("sub <2 x $ty> <$ty $high, $ty $high>, $exponents")
+    let low = f.value("sub <2 x $ty> <$ty $low, $ty $low>, $exponents")
+    if double {
+        let less = f.value("icmp slt <2 x i64> $pair, $high")
+        pair = f.value("select <2 x i1> $less, <2 x i64> $pair, <2 x i64> $high")
+        let less = f.value("icmp ult <2 x i64> $pair, $low")
+        pair = f.value("select <2 x i1> $less, <2 x i64> $pair, <2 x i64> $low")
+    } else {
+        pair = f.value("call <2 x i32> @llvm.smin.v2i32(<2 x i32> $pair, <2 x i32> $high)")
+        pair = f.value("call <2 x i32> @llvm.umin.v2i32(<2 x i32> $pair, <2 x i32> $low)")
+    }
+    let one: i64 = if double { 0x3ff0_0000_0000_0000 } else { 0x3f80_0000 }
+    let factor = f.value("add <2 x $ty> $exponents, <$ty $one, $ty $one>")
+    let factor = f.value("bitcast <2 x $ty> $factor to <2 x $float>")
+    let pair = f.value("bitcast <2 x $ty> $pair to <2 x $float>")
+    let scaled = f.value("fmul <2 x $float> $pair, $factor")
+    let lanes = f.value("fptosi <2 x $float> $scaled to <2 x i$bits>")
+    if double { f.value("trunc <2 x i64> $lanes to <2 x i32>") } else { lanes }
+}
+
+/// Stores a pair to the locked cache and goes to `done`, or on in the block that follows.
+fn Func.store_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: str) {
+    let (known, open, runtime) = (f.label("psq_cache"), f.label("psq_store"), f.label("psq_call"))
+    let offset = f.value("sub i32 $address, ${c32(0xe000_0000)}")
+    let inside = f.value("icmp ule i32 $offset, ${0x4000u32 - 4}")
+    let cache = f.mload("i64", f.play_cfg().play_lay.locked_stores)
+    let is_open = f.value("icmp ne i64 $cache, 0")
+    let direct = f.value("and i1 $inside, $is_open")
+    f.br_if(direct, known, runtime, LIKELY)
+    f.at(known)
+    let control = f.mload("i32", f.lay.spr + 4 * (912 + gqr.to_u32()))
+    let kind = f.value("and i32 $control, 4")
+    let integers = f.value("icmp ne i32 $kind, 0")
+    f.br_if(integers, open, runtime, LIKELY)
+    f.at(open)
+    let double = f.fpr_plan.kind[register.to_u64()] == .DoublePair
+    let exponents = f.exponents(control, 8, double)
+    let start = f.value("inttoptr i64 $cache to ptr")
+    let offset = f.value("zext i32 $offset to i64")
+    let into = f.value("getelementptr inbounds i8, ptr $start, i64 $offset")
+    for (at, q) in f.each_format(control) {
+        f.at(at)
+        let lanes = f.quantized_lanes(register, exponents, q)
+        let word = f.value("bitcast <2 x i32> $lanes to i64")
+        let first = f.value("trunc i64 $word to i32")
+        let up = f.value("lshr i64 $word, 32")
+        let second = f.value("trunc i64 $up to i32")
+        if q.half {
+            let first = f.value("shl i32 $first, 16")
+            let second = f.value("and i32 $second, 65535")
+            let both = f.value("or i32 $first, $second")
+            let raw = f.value("call i32 @llvm.bswap.i32(i32 $both)")
+            f.line("store i32 $raw, ptr $into, align 1")
+        } else {
+            let first = f.value("and i32 $first, 255")
+            let second = f.value("shl i32 $second, 8")
+            let both = f.value("or i32 $first, $second")
+            let raw = f.value("trunc i32 $both to i16")
+            f.line("store i16 $raw, ptr $into, align 1")
+        }
+        f.br(done)
+    }
+    f.at(runtime)
+}
+
+/// Loads a pair from RAM that no screen copy is on its way to, and goes to `done`, or on in the block that follows.
+fn Func.load_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: str) {
+    let (copies, known, runtime) = (f.label("psq_copies"), f.label("psq_ram"), f.label("psq_call"))
+    let control = f.mload("i32", f.lay.spr + 4 * (912 + gqr.to_u32()))
+    let kind = f.value("and i32 $control, ${4u32 << 16}")
+    let integers = f.value("icmp ne i32 $kind, 0")
+    f.br_if(integers, copies, runtime, LIKELY)
+    f.at(copies)
+    // Unlike other loads of Play, these wait for screen copies: `READ1` is off while one is on its way anywhere.
+    let mask = f.mload("i8", f.lay.fast_mem_mask)
+    let mask = f.value("zext i8 $mask to i32")
+    let read = f.value("and i32 $mask, 1")
+    let settled = f.value("icmp ne i32 $read, 0")
+    f.br_if(settled, known, runtime, LIKELY)
+    f.at(known)
+    // Two bytes are read as four too: what ends closer to an edge than that goes the other way, as in `psq`.
+    let paths: Vec<(str, LoadPath)> = []
+    if f.reads_view() { paths.push(f.view_to_last(address, runtime)) } else { paths = f.load_paths(address, 4, "i32", runtime) }
+    for (hit, from) in paths {
+        f.at(hit)
+        let raw = f.path_value(from, "i32")
+        let exponents = f.exponents(control, 24, false)
+        let factor = f.value("sub <2 x i32> <i32 1065353216, i32 1065353216>, $exponents")
+        let factor = f.value("bitcast <2 x i32> $factor to <2 x float>")
+        let format = f.value("lshr i32 $control, 16")
+        for (at, q) in f.each_format(format) {
+            f.at(at)
+            let shift: u32 = if q.half { 16 } else { 24 }
+            // Each lane at the top of a word, then down with its sign or without.
+            let (first, second) = if q.half {
+                let word = f.value("call i32 @llvm.bswap.i32(i32 $raw)")
+                (word, f.value("shl i32 $word, 16"))
+            } else { (f.value("shl i32 $raw, 24"), f.value("shl i32 $raw, 16")) }
+            let down = if q.signed { "ashr" } else { "lshr" }
+            if !q.half { second = f.value("and i32 $second, ${c32(0xff00_0000)}") }
+            let first = f.value("$down i32 $first, $shift")
+            let second = f.value("$down i32 $second, $shift")
+            let one = f.value("insertelement <2 x i32> poison, i32 $first, i32 0")
+            let lanes = f.value("insertelement <2 x i32> $one, i32 $second, i32 1")
+            let floats = f.value("sitofp <2 x i32> $lanes to <2 x float>")
+            let scaled = f.value("fmul <2 x float> $floats, $factor")
+            f.play_write_v2f32_arith(register, scaled)
+            f.br(done)
+        }
+    }
+    f.at(runtime)
+}

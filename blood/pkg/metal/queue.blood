@@ -1,0 +1,230 @@
+/// Serials of submissions, which increase by one from 1; 0 means nothing submitted.
+///
+/// Command buffers hold unretained references: the queue keeps every object a submission uses
+/// alive by retiring it at a serial, and releases it once that serial completes. The status of a
+/// command buffer also retires failed ones, which might never reach their encoded event signal.
+namespace metal
+
+/// `MTLCommandBufferStatus` values.
+priv const COMMITTED: u64 = 2
+priv const COMPLETED: u64 = 4
+priv const FAILED: u64 = 5
+
+@derive(Copy)
+priv struct Pending {
+    serial: u64
+    command: Obj
+    /// The gate of a command buffer the presenter commits: a dispatch group it leaves after the
+    /// commit, because Metal allows no CPU wait on a buffer that is not committed yet.
+    commit: Option<Obj>
+    work: Work
+}
+
+/// Something released at a serial.
+@derive(Copy)
+priv enum Garbage { Object(Obj), Presentation(u64) }
+
+@derive(Copy)
+priv struct Retired { serial: u64, garbage: Garbage }
+
+@derive(Eq)
+pub struct Failure { pub serial: u64, pub error: Error }
+
+pub struct Queue {
+    device: Device
+    /// The event every submission signals.
+    pub event: Obj
+    pending: std.VecDeque<Pending>
+    retired: Vec<Retired>
+    /// The last serial handed out.
+    pub submitted: u64
+    /// Every serial up to this one has completed.
+    pub done: u64
+    /// Sticky for this device: reads and fences at or after it fail.
+    pub failed_at: Option<u64>
+    failures: Vec<Failure>
+    /// What the next tracked command buffer does.
+    work: Work
+    timing: u64
+}
+
+/// The last pending command buffer to wait for, retained for the caller, and its gate.
+@derive(Copy)
+pub struct Blocker { command: Obj, commit: Option<Obj> }
+
+pub fn Queue.new(device: Device) -> Queue needs { Sys } fails { Error } {
+    let made = Sys.new_shared_event(device.object)
+    let .Some(event) = made else { fail Error { kind: .Internal, message: "no Metal shared event" } }
+    Queue {
+        device, event, pending: std.VecDeque.new(), retired: Vec.new(), submitted: 0, done: 0, failed_at: .None
+        failures: Vec.new(), work: Work {}
+        timing: open_trace(c"ALCHEMII_GPU_TIMING", "serial\tkind\tpasses\tkernel_us\tstart_us\tend_us\n")
+    }
+}
+
+/// Waits for every submission and lets go of the queue's objects.
+pub fn Queue.close(mut q: Queue) needs { Sys } {
+    q.reap(q.submitted)
+    let_go(q.event)
+    if q.timing != 0 { let _ = Sys.fclose(q.timing) }
+    q.timing = 0
+}
+
+/// A new command buffer that does not retain what it references; the caller owns it.
+pub fn Queue.command_buffer(q: Queue) -> Obj needs { Sys } {
+    let made = Sys.command_buffer(q.device.queue)
+    assert made is .Some(_)
+    Sys.retain(made ?? NIL)
+}
+
+/// Hands out the next serial.
+pub fn Queue.next_serial(mut q: Queue) -> u64 {
+    q.submitted += 1
+    q.submitted
+}
+
+/// Watches `command`, committed (or to be committed by whoever leaves `commit`) for `serial`, and
+/// takes over the caller's references. A submission may have two buffers at one serial; only the
+/// last retires it.
+pub fn Queue.track(mut q: Queue, command: Obj, serial: u64, commit: Option<Obj>) {
+    q.pending.push_back(Pending { serial, command, commit, work: q.work })
+    q.work = Work {}
+}
+
+/// Signals `serial`, commits and tracks `command`: one ordinary submission.
+pub fn Queue.commit(mut q: Queue, command: Obj, serial: u64) needs { Sys } {
+    Sys.encode_signal(command, q.event, serial)
+    Sys.commit(command)
+    q.track(command, serial, .None)
+}
+
+/// Waits for a pending, ordinary submission and gives its GPU duration.
+pub fn Queue.submission_gpu_seconds(q: Queue, serial: u64) -> Option<f64> needs { Sys } {
+    for i in 0..q.pending.len() {
+        let .Some(p) = q.pending.get(i) else { break }
+        if p.serial != serial { continue }
+        if p.commit is .Some(_) { return .None }
+        Sys.wait_completed(p.command)
+        if Sys.status(p.command) != COMPLETED { return .None }
+        return .Some(Sys.gpu_end(p.command) - Sys.gpu_start(p.command))
+    }
+    .None
+}
+
+/// Takes over the caller's reference to `object` and releases it once `serial` completes.
+pub fn Queue.retire(mut q: Queue, object: Obj, serial: u64) needs { Sys } { q.discard(.Object(object), serial) }
+
+fn Queue.discard(mut q: Queue, garbage: Garbage, serial: u64) needs { Sys } {
+    if serial > q.done { q.retired.push(Retired { serial, garbage }) } else { free_garbage(garbage) }
+}
+
+priv fn free_garbage(garbage: Garbage) needs { Sys } {
+    match garbage {
+        .Object(object) => let_go(object)
+        .Presentation(address) => Sys.call(Sys.free_presentation().raw(), address)
+    }
+}
+
+/// Waits until a command buffer the presenter was handed is committed.
+priv fn wait_committed(command: Obj, commit: Option<Obj>) needs { Sys } {
+    if commit is .Some(gate) {
+        if Sys.status(command) < COMMITTED { let _ = Sys.group_wait(gate, FOREVER) }
+    }
+}
+
+/// Retires finished command buffers in order, blocking for those up to `through`. Runs in an
+/// autorelease pool.
+pub fn Queue.reap(mut q: Queue, through: u64) needs { Sys } {
+    let before = q.done
+    while q.pending.len() > 0 {
+        let .Some(front) = q.pending.get(0) else { break }
+        let p = front.to_owned()
+        if p.serial <= through {
+            wait_committed(p.command, p.commit)
+            Sys.wait_completed(p.command)
+        }
+        let status = Sys.status(p.command)
+        if status < COMPLETED { break }
+        // Waiting also lets the buffer's completion handlers return, which its status alone does
+        // not establish.
+        if p.serial > through { Sys.wait_completed(p.command) }
+        if status == FAILED {
+            if q.failed_at is .None { q.failed_at = .Some(p.serial) }
+            q.failures.push(Failure { serial: p.serial, error: command_failure(p.command) })
+        }
+        if q.timing != 0 { record_timing(q.timing, p.serial, p.work, p.command) }
+        let_go(p.command)
+        if p.commit is .Some(gate) { let_go(gate) }
+        let _ = q.pending.pop_front()
+        let last = match q.pending.get(0) {
+            .Some(next) => next.serial != p.serial
+            .None => true
+        }
+        if last { q.done = p.serial }
+    }
+    if q.done == before { return }
+    let kept: u64 = 0
+    for i in 0..q.retired.len() {
+        let r = q.retired[i]
+        if r.serial > q.done {
+            q.retired[kept] = r
+            kept += 1
+        } else {
+            free_garbage(r.garbage)
+        }
+    }
+    q.retired.truncate(kept)
+}
+
+priv fn command_failure(command: Obj) -> Error needs { Sys } {
+    let out_of_memory: i64 = 8
+    let error = Sys.command_error(command)
+    let .Some(e) = error else { return Error { kind: .Internal, message: "Metal command buffer failed" } }
+    let message = from_ns_string(Sys.description(e))
+    Error { kind: if Sys.error_code(e) == out_of_memory { .OutOfMemory } else { .Internal }, message }
+}
+
+/// The last pending command buffer at or before `serial`: waiting for it outside the executor's
+/// lock lets other threads keep submitting (buffers on one queue complete in order).
+pub fn Queue.blocker(q: Queue, serial: u64) -> Option<Blocker> needs { Sys } {
+    let found: Option<Pending> = .None
+    for i in 0..q.pending.len() {
+        let .Some(p) = q.pending.get(i) else { break }
+        if p.serial > serial { break }
+        found = .Some(p.to_owned())
+    }
+    let .Some(p) = found else { return .None }
+    let _ = Sys.retain(p.command)
+    if p.commit is .Some(gate) { let _ = Sys.retain(gate) }
+    .Some(Blocker { command: p.command, commit: p.commit })
+}
+
+/// Waits for the blocker's command buffer and lets go of it.
+pub fn Blocker.wait(b: Blocker) needs { Sys } {
+    wait_committed(b.command, b.commit)
+    Sys.wait_completed(b.command)
+    let_go(b.command)
+    if b.commit is .Some(gate) { let_go(gate) }
+}
+
+/// Blocks until `serial` has completed.
+pub fn Queue.wait(mut q: Queue, serial: u64) needs { Sys } {
+    assert serial <= q.submitted
+    q.reap(serial)
+}
+
+pub fn Queue.completed(mut q: Queue) -> u64 needs { Sys } {
+    q.reap(0)
+    q.done
+}
+
+/// Whether `serial`'s submission, or an earlier one, failed.
+pub fn Queue.failed(q: Queue, serial: u64) -> bool {
+    match q.failed_at {
+        .Some(at) => at <= serial
+        .None => false
+    }
+}
+
+/// Command buffer failures since the last call.
+pub fn Queue.take_failures(mut q: Queue) -> Vec<Failure> { std.mem.take(mut q.failures) }

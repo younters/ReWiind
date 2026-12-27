@@ -1,0 +1,362 @@
+/// How the vertices of a draw lie in the command stream and in memory, from its CP registers.
+namespace gx
+
+/// The attributes in stream order after the matrix indices: position, normal, two colours, eight
+/// texture coordinates. Each has the vertex array of the same number.
+const ATTRIBUTES: u64 = 12
+const POSITION: u64 = 0
+const NORMAL: u64 = 1
+const COLOUR: u64 = 2
+const TEXTURE: u64 = 4
+
+/// What a layout is built from: the two VCD words and the format's three VAT words.
+priv fn layout_key(state: State, format: u8) -> [u32; 5] {
+    [state.cp(0x50), state.cp(0x60), state.cp(0x70 + format), state.cp(0x80 + format), state.cp(0x90 + format)]
+}
+
+@derive(Copy)
+enum ComponentFormat { U8, I8, U16, I16, F32 }
+
+@inline(always)
+fn ComponentFormat.width(f: ComponentFormat) -> u8 {
+    match f {
+        .U8 | .I8 => 1
+        .U16 | .I16 => 2
+        .F32 => 4
+    }
+}
+
+/// `count` numbers of one format, each times `scale` unless they are floats.
+@derive(Copy)
+struct Components { count: u8, bytes: u8, format: ComponentFormat, scale: f32 }
+
+priv fn Components.coordinate(fields: u32, base_count: u8, byte_dequant: bool) -> Components {
+    let format: ComponentFormat = match (fields >> 1) & 7 {
+        0 => .U8
+        1 => .I8
+        2 => .U16
+        3 => .I16
+        _ => .F32
+    }
+    let shift = if format.width() == 1 && !byte_dequant { 0u32 } else { (fields >> 4) & 31 }
+    let count = base_count + (fields & 1).to_u8()
+    Components { count, bytes: count * format.width(), format, scale: std.f32.from_bits((127 - shift) << 23) }
+}
+
+priv fn Components.normal(vat: u32) -> Components {
+    let (format, scale): (ComponentFormat, f32) = match (vat >> 10) & 7 {
+        1 => (.I8, 1.0 / 64.0)
+        3 => (.I16, 1.0 / 16384.0)
+        _ => (.F32, 1.0)
+    }
+    let count = if vat & 0x200 == 0 { 3u8 } else { 9u8 }
+    Components { count, bytes: count * format.width(), format, scale }
+}
+
+priv fn colour_size(format: u32) -> u8 {
+    match format {
+        0 | 3 => 2
+        1 | 4 => 3
+        _ => 4
+    }
+}
+
+struct Layout {
+    key: [u32; 5]
+    /// Whether every attribute lies in the stream itself.
+    direct: bool
+    /// The matrix indices the stream holds, one byte for each bit.
+    matrix_mask: u32
+    matrix_bytes: u64
+    /// For each attribute: 0 absent, 1 in the stream, 2 and 3 an 8- or 16-bit index in the stream.
+    modes: [u8; 12]
+    /// Where each attribute starts in the vertex, and its size once it is direct.
+    offsets: [u8; 12]
+    sizes: [u8; 12]
+    components: [Components; 12]
+    colour_formats: [u32; 2]
+    /// Three indices for the three parts of the normal, not one.
+    split_normals: bool
+    /// The size of a vertex in the stream, and once its attributes are direct.
+    size: u64
+    direct_size: u64
+    plan: GatherPlan
+}
+
+fn Layout.empty() -> Layout {
+    let none = Components { count: 0, bytes: 0, format: .U8, scale: 0.0 }
+    Layout {
+        key: [0; 5]
+        direct: true
+        matrix_mask: 0
+        matrix_bytes: 0
+        modes: [0; 12]
+        offsets: [0; 12]
+        sizes: [0; 12]
+        components: [none; 12]
+        colour_formats: [0; 2]
+        split_normals: false
+        size: 0
+        direct_size: 0
+        plan: GatherPlan.empty()
+    }
+}
+
+fn Layout.new(state: State, format: u8) -> Layout {
+    let key = layout_key(state, format)
+    let (lo, hi, a, b, c) = (key[0], key[1], key[2], key[3], key[4])
+    let byte_dequant = a & 0x4000_0000 != 0
+    let layout = Layout.empty()
+    layout.key = key
+    layout.matrix_mask = lo & 0x1ff
+    layout.matrix_bytes = layout.matrix_mask.popcount().to_u64()
+    layout.components[POSITION] = Components.coordinate(a, 2, byte_dequant)
+    layout.components[NORMAL] = Components.normal(a)
+    let fields: [u32; 8] = [a >> 21, b, b >> 9, b >> 18, ((b >> 27) & 15) | ((c & 31) << 4), c >> 5, c >> 14, c >> 23]
+    for texture in 0..8u64 {
+        layout.components[TEXTURE + texture] = Components.coordinate(fields[texture], 1, byte_dequant)
+    }
+    layout.colour_formats = [(a >> 14) & 7, (a >> 18) & 7]
+    for attribute in 0..ATTRIBUTES {
+        let mode = if attribute < 4 { lo >> (9 + attribute * 2).to_u32() } else { hi >> ((attribute - 4) * 2).to_u32() }
+        layout.modes[attribute] = (mode & 3).to_u8()
+        layout.sizes[attribute] = if attribute == 2 || attribute == 3 {
+            colour_size(layout.colour_formats[attribute - COLOUR])
+        } else {
+            layout.components[attribute].bytes
+        }
+    }
+    layout.split_normals = layout.modes[NORMAL] >= 2 && layout.components[NORMAL].count == 9 && a & 0x8000_0000 != 0
+    layout.size = layout.matrix_bytes
+    layout.direct_size = layout.matrix_bytes
+    for attribute in 0..ATTRIBUTES {
+        layout.offsets[attribute] = layout.size.to_u8()
+        let mode = layout.modes[attribute]
+        if mode == 0 { continue }
+        let size = layout.sizes[attribute].to_u64()
+        layout.direct_size += size
+        if mode == 1 {
+            layout.size += size
+        } else {
+            layout.direct = false
+            let indices = if attribute == NORMAL && layout.split_normals { 3u64 } else { 1u64 }
+            layout.size += indices * (mode - 1).to_u64()
+        }
+    }
+    if !layout.direct { layout.plan = GatherPlan.new(layout) }
+    layout
+}
+
+/// The layout of the vertices once their attributes are gathered.
+fn Layout.as_direct(l: Layout) -> Layout {
+    let layout = l.clone()
+    layout.direct = true
+    layout.split_normals = false
+    layout.size = layout.matrix_bytes
+    for attribute in 0..ATTRIBUTES {
+        layout.offsets[attribute] = layout.size.to_u8()
+        if layout.modes[attribute] != 0 {
+            layout.modes[attribute] = 1
+            layout.size += layout.sizes[attribute].to_u64()
+        }
+    }
+    layout
+}
+
+@inline
+priv fn Layout.indexed(l: Layout, attribute: u64) -> bool { l.modes[attribute] >= 2 }
+
+/// The layouts last used, one for each vertex format. A slot is out of date when its key is.
+struct Layouts { slots: [Layout; 8], built: u32 = 0 }
+
+fn Layouts.new() -> Layouts {
+    Layouts { slots: [Layout.empty(), Layout.empty(), Layout.empty(), Layout.empty(), Layout.empty(), Layout.empty(), Layout.empty(), Layout.empty()] }
+}
+
+/// Makes slot `format` hold the layout for the CP registers, which `forget` follows.
+@inline
+fn Layouts.prepare(mut l: Layouts, state: State, format: u8) {
+    if (l.built >> format.to_u32()) & 1 == 0 { l.build(state, format) }
+}
+
+@cold
+fn Layouts.build(mut l: Layouts, state: State, format: u8) {
+    l.slots[format.to_u64()] = Layout.new(state, format)
+    l.built |= 1u32 << format.to_u32()
+}
+
+/// Forget the layouts that CP register `register` changes.
+@inline
+fn Layouts.forget(mut l: Layouts, register: u8) {
+    if register == 0x50 || register == 0x60 {
+        l.built = 0
+    } else if register >= 0x70 && register < 0xa0 {
+        l.built &= ~(1u32 << (register & 7).to_u32())
+    }
+}
+
+@derive(Copy)
+struct IndexBounds { least: u32, greatest: u32 }
+
+/// The least and greatest index the vertices name in `array`; the first is the greater when they
+/// name none. An all-ones position index drops the vertex and so names nothing.
+priv fn Layout.index_bounds(l: Layout, array: u64, bytes: [u8]) -> IndexBounds {
+    let start = l.offsets[array].to_u64()
+    let wide = l.modes[array] == 3
+    let none = if array != POSITION { 0x10000u32 } else if wide { 0xffffu32 } else { 0xffu32 }
+    let indices = if array == NORMAL && l.split_normals { 3u64 } else { 1u64 }
+    let bounds = IndexBounds { least: if wide { 0xffff } else { 0xff }, greatest: 0 }
+    let vertex: u64 = 0
+    while vertex + l.size <= bytes.len() {
+        for n in 0..indices {
+            let index = read_index(bytes, vertex + start + n * (if wide { 2u64 } else { 1u64 }), wide)
+            if index != none {
+                if index < bounds.least { bounds.least = index }
+                if index > bounds.greatest { bounds.greatest = index }
+            }
+        }
+        vertex += l.size
+    }
+    bounds
+}
+
+@inline
+priv fn read_index(bytes: [u8], at: u64, wide: bool) -> u32 {
+    if wide { std.bytes.load_u16_be(bytes, at).to_u32() } else { bytes[at].to_u32() }
+}
+
+/// Bases and strides of the arrays the layout's vertices read, in order.
+fn Layout.append_arrays(l: Layout, state: State, mut arrays: Vec<(u32, u32)>) {
+    for array in 0..ATTRIBUTES {
+        if l.indexed(array) { arrays.push((state.array_base(array), state.array_stride(array))) }
+    }
+}
+
+fn Layout.same_arrays(l: Layout, state: State, arrays: [(u32, u32)]) -> bool {
+    let at: u64 = 0
+    for array in 0..ATTRIBUTES {
+        if l.indexed(array) {
+            if at == arrays.len() || arrays[at].0 != state.array_base(array) || arrays[at].1 != state.array_stride(array) {
+                return false
+            }
+            at += 1
+        }
+    }
+    at == arrays.len()
+}
+
+/// Appends the addresses and lengths of the parts of the arrays that the vertices read. False when
+/// one is out of the address space.
+fn Layout.append_ranges(l: Layout, state: State, bytes: [u8], mut ranges: Vec<(u32, u32)>) -> bool {
+    for array in 0..ATTRIBUTES {
+        if !l.indexed(array) { continue }
+        let bounds = l.index_bounds(array, bytes)
+        if bounds.least > bounds.greatest { continue }
+        let stride = state.array_stride(array).to_u64()
+        let first = state.array_base(array).to_u64() + stride * bounds.least.to_u64()
+        let length = stride * (bounds.greatest - bounds.least).to_u64() + l.sizes[array].to_u64()
+        if first + length > 0xffff_ffff { return false }
+        ranges.push((first.to_u32(), length.to_u32()))
+    }
+    true
+}
+
+@derive(Copy)
+struct KnownBounds { command: u32, array: u32, bounds: IndexBounds }
+
+const MAX_KNOWN_BOUNDS: u64 = 4096
+
+/// The address ranges that an indexed draw can read with its current CP state.
+@derive(Copy)
+pub struct VertexArrays {
+    priv layout: view Layout
+    priv state: view State
+    priv bytes: [u8]
+    priv format: u8
+    priv command: Option<u32>
+}
+
+/// The bounds that `VertexArrays` looked up in a cached list, sorted by command and array.
+@derive(Default)
+pub struct IndexMemo { priv known: Vec<KnownBounds> = Vec.new() }
+
+fn IndexMemo.clear(mut m: IndexMemo) { m.known.clear() }
+
+fn IndexMemo.heap_bytes(m: IndexMemo) -> u64 { m.known.cap() * std.mem.size_of<KnownBounds>() }
+
+/// The CP bank's stamp, which covers the draw's array bases, strides, VCD and VAT.
+@inline
+pub fn VertexArrays.cp_version(a: VertexArrays) -> u64 { a.state.banks[CP_BANK] }
+
+@inline
+pub fn VertexArrays.format(a: VertexArrays) -> u8 { a.format }
+
+/// Whether the draw may read a range for which `overlaps(address, length)` is true. `overlaps` must
+/// be true for a range whenever it is true for a part of it.
+pub fn VertexArrays.may_overlap(a: VertexArrays, mut memo: IndexMemo, overlaps: |u32, u64| -> bool) -> bool {
+    a.may_overlap_classified(mut memo, overlaps).0
+}
+
+/// Like `may_overlap`, and whether the span that any indices could reach was enough to rule out an
+/// overlap, so that the result holds for later draws with the same CP state and format.
+pub fn VertexArrays.may_overlap_classified(a: VertexArrays, mut memo: IndexMemo, overlaps: |u32, u64| -> bool) -> (bool, bool) {
+    if a.span() is .Some(span) {
+        if span.1 == 0 || !overlaps(span.0, span.1) { return (false, true) }
+    }
+    for array in 0..ATTRIBUTES {
+        if !a.layout.indexed(array) { continue }
+        let widest = IndexBounds { least: 0, greatest: if a.layout.modes[array] == 2 { 0xff } else { 0xffff } }
+        if a.reach(array, widest) is .Some(range) && !overlaps(range.0, range.1) { continue }
+        // Wide indices can give a small draw a large range, so look at the ones it has.
+        let bounds = a.known_bounds(array, mut memo)
+        if bounds.least > bounds.greatest { continue }
+        if a.reach(array, bounds) is .Some(range) && !overlaps(range.0, range.1) { continue }
+        return (true, false)
+    }
+    (false, false)
+}
+
+/// The address and length of what `bounds` reach in `array`; none past the address space.
+priv fn VertexArrays.reach(a: VertexArrays, array: u64, bounds: IndexBounds) -> Option<(u32, u64)> {
+    let size = a.layout.sizes[array].to_u64()
+    let stride = a.state.array_stride(array).to_u64()
+    let base = a.state.array_base(array).to_u64()
+    let end = base + stride * bounds.greatest.to_u64() + size
+    if end > 0x1_0000_0000 { return .None }
+    let first = base + stride * bounds.least.to_u64()
+    .Some((first.to_u32(), end - first))
+}
+
+/// One address and length around everything the draw's arrays could reach, if they all lie in the
+/// same RAM bank. The length is zero when it has no arrays.
+priv fn VertexArrays.span(a: VertexArrays) -> Option<(u32, u64)> {
+    let (first, end): (u64, u64) = (0, 0)
+    for array in 0..ATTRIBUTES {
+        if !a.layout.indexed(array) { continue }
+        let widest = IndexBounds { least: 0, greatest: if a.layout.modes[array] == 2 { 0xff } else { 0xffff } }
+        let .Some(range) = a.reach(array, widest) else { return .None }
+        let base = range.0.to_u64()
+        if end == 0 {
+            first = base
+            end = base + range.1
+        } else {
+            if (first ^ base) >= 0x1000_0000 { return .None }
+            if base < first { first = base }
+            if base + range.1 > end { end = base + range.1 }
+        }
+    }
+    .Some((first.to_u32(), end - first))
+}
+
+/// The bounds of the draw's own indices, kept for the next time its cached list runs.
+priv fn VertexArrays.known_bounds(a: VertexArrays, array: u64, mut memo: IndexMemo) -> IndexBounds {
+    let .Some(command) = a.command else { return a.layout.index_bounds(array, a.bytes) }
+    let number = array.to_u32()
+    let at = memo.known.view_of().partition_point { k => k.command < command || (k.command == command && k.array < number) }
+    if at < memo.known.len() && memo.known[at].command == command && memo.known[at].array == number { return memo.known[at].bounds }
+    let bounds = a.layout.index_bounds(array, a.bytes)
+    if memo.known.len() < MAX_KNOWN_BOUNDS {
+        try { memo.known.insert_copy(at, KnownBounds { command, array: number, bounds })? } catch { _ => assert false }
+    }
+    bounds
+}

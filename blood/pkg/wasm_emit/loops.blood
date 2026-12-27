@@ -1,0 +1,184 @@
+/// Loops that the full tier writes as one Wasm loop (spec 05 §10.3), planned before they
+/// are emitted. A branch tests the values its comparison read, and a condition result that
+/// nothing reads is not computed.
+///
+/// Turning short forward branches into selects made these loops slower: the host guesses
+/// most of them, and the selects form one long dependency chain.
+namespace wasm_emit
+
+/// A comparison whose operands are still in their registers.
+@derive(Copy, Eq)
+struct Test {
+    field: u8
+    a: ppc.Value
+    b: ppc.Value
+    signed: bool
+}
+
+struct LoopPlan {
+    /// Each block up to its closing branch, without the condition results nothing reads.
+    bodies: Vec<Vec<recompiler.Instruction>>
+    /// What each block's closing branch tests.
+    tests: Vec<Option<Test>>
+    /// The comparison in the last block that only the loop's exits have to make.
+    deferred: Option<Test>
+}
+
+const ALL: u8 = 0xff
+const NO_TESTS: [Option<Test>; 8] = [.None; 8]
+
+/// The closing branch of `block`.
+fn closing(block: recompiler.RegionBlock) -> Option<ppc.Branch> {
+    if block.insns.is_empty() { return .None }
+    if block.last_op() is .Branch(branch) { .Some(branch) } else { .None }
+}
+
+/// The instructions before the closing branch.
+fn before_branch(block: recompiler.RegionBlock) -> [recompiler.Instruction] {
+    let insns = block.insns.view_of()
+    insns[..insns.len - (if closing(block).is_some() { 1 } else { 0 })]
+}
+
+/// The comparison `op` writes to a condition field.
+fn comparison(op: ppc.Op) -> Option<Test> {
+    let made = match op {
+        .Compare { field, a, b, signed } => Test { field, a, b, signed }
+        .Assign(ppc.Assign { dst, record: true, .. }) | .Rotate { dst, record: true, .. } => {
+            Test { field: 0, a: .Reg(dst), b: .Imm(0), signed: true }
+        }
+        _ => return .None
+    }
+    if made.a is .Carry || made.b is .Carry { .None } else { .Some(made) }
+}
+
+/// The condition fields an instruction reads, and those it writes whatever they held.
+@derive(Copy)
+struct Fields { read: u8, written: u8 }
+
+/// Leaving the loop publishes the condition register, so an instruction that may leave reads
+/// all of it.
+fn fields(op: ppc.Op) -> Fields {
+    match op {
+        .Assign(ppc.Assign { record, .. }) | .Rotate { record, .. } => Fields { read: 0, written: if record { 1 } else { 0 } }
+        .Compare { field, .. } => Fields { read: 0, written: 1u8 << field }
+        .CrField { dst, src } => Fields { read: 1u8 << src, written: 1u8 << dst }
+        .Noop { supervisor: false } => Fields { read: 0, written: 0 }
+        _ => Fields { read: ALL, written: 0 }
+    }
+}
+
+fn is_written(written: u64, value: ppc.Value) -> bool { value is .Reg(r) && written & (1u64 << r.to_u64()) != 0 }
+
+/// Follow `tests`, the comparison each condition field holds, through `ops`.
+fn follow(mut tests: [Option<Test>; 8], ops: [recompiler.Instruction]) {
+    for ins in ops {
+        let written = recompiler.int_masks(ins).write
+        for i in 0..8 {
+            if tests[i] is .Some(made) && (is_written(written, made.a) || is_written(written, made.b)) { tests[i] = .None }
+        }
+        match ins.op {
+            .Assign(ppc.Assign { record: true, .. }) | .Rotate { record: true, .. } => tests[0] = comparison(ins.op)
+            .Compare { field, .. } => tests[field.to_u64()] = comparison(ins.op)
+            .Assign(_) | .Rotate { .. } | .Noop { .. } | .Memory(_) => {}
+            _ => tests = NO_TESTS
+        }
+    }
+}
+
+/// The place in the loop of the block that `target` names, after block `after`.
+fn later(target: Option<u8>, head: u64, count: u64, after: u64) -> Option<u64> {
+    let .Some(target) = target else { return .None }
+    let at = target.to_u64().wrapping_sub(head)
+    if at < count && at > after { .Some(at) } else { .None }
+}
+
+/// Plan the loop `blocks[head..=latch]`, whose only backward branch is the last one. Every
+/// other branch goes forward, and `uses_block_body` holds for each block.
+fn plan_loop(blocks: [recompiler.RegionBlock], head: u64, latch: u64) -> LoopPlan {
+    let body = blocks[head..latch + 1]
+    let n = body.len
+    let tests: Vec<Option<Test>> = []
+    let arriving: Vec<[Option<Test>; 8]> = Vec.filled(n, NO_TESTS)
+    let reached: Vec<bool> = Vec.filled(n, false)
+    for j in 0..n {
+        let held = arriving[j]
+        follow(mut held, before_branch(body[j]))
+        let made: Option<Test> = .None
+        if closing(body[j]) is .Some(branch) && branch.options & 20 == 4 && branch.condition & 3 != 3 {
+            made = held[(branch.condition >> 2).to_u64()]
+        }
+        tests.push(made)
+        for target in [body[j].fallthrough_target, body[j].branch_target] {
+            let .Some(next) = later(target, head, n, j) else { continue }
+            if !reached[next] {
+                reached[next] = true
+                arriving[next] = held
+                continue
+            }
+            for i in 0..8 { if arriving[next][i] != held[i] { arriving[next][i] = .None } }
+        }
+    }
+
+    // Condition fields read later, back to front.
+    let live: Vec<u8> = Vec.filled(n, ALL)
+    let dead: Vec<Vec<bool>> = []
+    for j in 0..n { dead.push(Vec.filled(body[j].insns.len(), false)) }
+    for back in 0..n {
+        let j = n - 1 - back
+        let branch = closing(body[j])
+        let out = if j + 1 == n { ALL } else { 0 }
+        if j + 1 < n {
+            if !(branch is .Some(b) && b.options & 20 == 20) {
+                out |= if later(body[j].fallthrough_target, head, n, j) is .Some(t) { live[t] } else { ALL }
+            }
+            if branch.is_some() {
+                out |= if later(body[j].branch_target, head, n, j) is .Some(t) { live[t] } else { ALL }
+            }
+        }
+        if branch is .Some(branch) && branch.options & 16 == 0 && tests[j].is_none() {
+            out |= 1u8 << (branch.condition >> 2)
+        }
+        let ops = before_branch(body[j])
+        for from_end in 0..ops.len {
+            let i = ops.len - 1 - from_end
+            let f = fields(ops[i].op)
+            dead[j][i] = f.written != 0 && f.written & out == 0
+            out = out & ~f.written | f.read
+        }
+        live[j] = out
+    }
+    let deferred: Option<Test> = .None
+    if tests[n - 1] is .Some(made) && live[0] & (1u8 << made.field) == 0 {
+        let field = 1u8 << made.field
+        let ops = before_branch(body[n - 1])
+        // The last instruction that writes the field, when none after it reads it.
+        let i = ops.len
+        while i > 0 {
+            i -= 1
+            let f = fields(ops[i].op)
+            if f.written & field != 0 {
+                if comparison(ops[i].op) == .Some(made) {
+                    dead[n - 1][i] = true
+                    deferred = .Some(made)
+                }
+                break
+            }
+            if f.read & field != 0 { break }
+        }
+    }
+    let bodies: Vec<Vec<recompiler.Instruction>> = []
+    for j in 0..n {
+        let ops = std.slice.to_vec(before_branch(body[j]))
+        for i in 0..ops.len() { if dead[j][i] { ops[i].op = without_condition(ops[i].op) } }
+        bodies.push(move ops)
+    }
+    LoopPlan { bodies: move bodies, tests: move tests, deferred }
+}
+
+fn without_condition(op: ppc.Op) -> ppc.Op {
+    match op {
+        .Assign(assign) => .Assign(ppc.Assign { record: false, ..assign })
+        .Rotate { dst, src, shift, mask, insert, .. } => .Rotate { dst, src, shift, mask, insert, record: false }
+        _ => .Noop { supervisor: false }
+    }
+}

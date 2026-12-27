@@ -1,0 +1,276 @@
+/// The channels on a link and what goes through them.
+namespace wii.bluetooth
+
+priv const SIGNAL: u16 = 1
+/// Control, interrupt and service discovery.
+priv const PSMS: [u16; 3] = [0x11, 0x13, 1]
+priv const MAX_BULK: u64 = 339
+
+@derive(Copy, Eq)
+struct Channel {
+    remote_cid: Option<u16> = .None
+    connect_id: Option<u8> = .None
+    config_id: Option<u8> = .None
+    peer_configured: bool = false
+    configured: bool = false
+}
+
+fn Channel.open(c: Channel) -> bool { c.remote_cid.is_some() && c.peer_configured && c.configured }
+
+priv fn local_cid(channel: u64) -> u16 { 0x40 + channel.to_u16() }
+
+priv fn local_channel(cid: u16) -> Option<u64> {
+    if cid >= 0x40 && cid < 0x43 { .Some((cid - 0x40).to_u64()) } else { .None }
+}
+
+/// `first`, then the words, low byte first.
+priv fn words(values: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        out.push(value.to_u8())
+        out.push((value >> 8).to_u8())
+    }
+    out
+}
+
+pub fn Adapter.take_bulk(mut a: Adapter, now: u64) -> Option<Vec<u8>> {
+    let packet = a.bulk.pop_front()?
+    a.trace(now, "acl_in", word(packet, 0) & 0x0FFF)
+    a.note_bulk_delivery(now, packet[0])
+    .Some(packet)
+}
+
+pub fn Adapter.bulk_ready(a: Adapter) -> bool { !a.bulk.is_empty() }
+
+fn Adapter.drop_bulk(mut a: Adapter, index: u64) {
+    for _ in 0..a.bulk.len() {
+        let .Some(packet) = a.bulk.pop_front() else { return }
+        if packet[0] != handle_low(index) { a.bulk.push_back(packet) }
+    }
+}
+
+pub fn Adapter.bulk_out(mut a: Adapter, now: u64, hz: u32, packet: [u8]) {
+    if packet.len() < 4 { return }
+    a.set_time(now, hz)
+    let header = word(packet, 0)
+    let handle = header & 0x0FFF
+    a.trace(now, "acl_out", handle)
+    a.event(after(now, hz, 500), 0x13, [1, handle.to_u8(), (handle >> 8).to_u8(), 1, 0])
+    if handle < 0x101 || handle > 0x104 { return }
+    let index = (handle - 0x101).to_u64()
+    if !a.peers[index].connected_now() || header >> 14 != 0 || word(packet, 2).to_u64() != packet.len() - 4 {
+        return
+    }
+    if header >> 12 != 1 {
+        a.peers[index].fragment = []
+    } else if a.peers[index].fragment.is_empty() {
+        return
+    }
+    a.peers[index].fragment.append_copy(packet[4..].to_vec())
+    let length = a.peers[index].fragment.len()
+    if length < 4 { return }
+    let total = word(a.peers[index].fragment, 0).to_u64() + 4
+    if length < total { return }
+    let frame = std.mem.replace(mut a.peers[index].fragment, [])
+    if length == total { a.l2cap(now, hz, index, word(frame, 2), frame.view_of()[4..]) }
+}
+
+priv fn Adapter.l2cap(mut a: Adapter, now: u64, hz: u32, index: u64, cid: u16, payload: [u8]) {
+    if cid == SIGNAL {
+        let at: u64 = 0
+        while payload.len() - at >= 4 {
+            let size = word(payload, at + 2).to_u64()
+            if payload.len() - at - 4 < size { break }
+            a.trace(now, "l2cap_out", payload[at].to_u16())
+            let data = payload[at + 4..at + 4 + size]
+            if !a.signal_command(now, hz, index, payload[at], payload[at + 1], data) { break }
+            at += 4 + size
+        }
+        return
+    }
+    let .Some(channel) = local_channel(cid) else { return }
+    if a.peers[index].channels[channel].remote_cid.is_none() || payload.is_empty() { return }
+    let first = payload[0]
+    if channel == 0 {
+        let handshake: u8 = if first == 0x52 { 0 } else { 3 }
+        if first == 0x52 {
+            a.hid_output(now, hz, index, payload[1..])
+        } else {
+            a.trace(now, "hid_control_out", first.to_u16())
+        }
+        a.trace(now, "hid_handshake", handshake.to_u16())
+        a.send_channel(index, 0, [handshake])
+    } else if channel == 1 {
+        if first == 0xA2 {
+            a.hid_output(now, hz, index, payload[1..])
+        } else {
+            a.trace(now, "hid_data_out", first.to_u16())
+        }
+    } else if payload.len() >= 3 {
+        a.trace(now, "sdp_out", first.to_u16())
+        a.trace(now, "sdp_in", 1)
+        a.send_channel(index, 2, [1, payload[1], payload[2], 0, 2, 0, 3])
+    }
+}
+
+priv fn Adapter.hid_output(mut a: Adapter, now: u64, hz: u32, index: u64, report: [u8]) {
+    if report.is_empty() { return }
+    a.trace(now, "hid_out", report[0].to_u16())
+    if report[0] == 0x12 && report.len() >= 3 { count_code(mut a.traffic.report_modes, report[2].to_u16()) }
+    a.peers[index].remote.set_time_ticks(now, hz)
+    a.note_remote_output(now, index, report)
+    a.peers[index].remote.output(report)
+}
+
+priv fn Adapter.send(mut a: Adapter, index: u64, cid: u16, payload: [u8]) {
+    if payload.len() + 4 > MAX_BULK { return }
+    let length = payload.len().to_u16()
+    let packet: Vec<u8> = [handle_low(index), 0x21]
+    packet.append_copy(words([length + 4, length, cid]))
+    packet.append_copy(payload.to_vec())
+    a.bulk.push_back(packet)
+}
+
+fn Adapter.send_channel(mut a: Adapter, index: u64, channel: u64, payload: [u8]) {
+    if a.peers[index].channels[channel].remote_cid is .Some(cid) { a.send(index, cid, payload) }
+}
+
+priv fn Adapter.record_connection_response(mut a: Adapter, now: u64, index: u64, id: u8, data: [u8], from_remote: bool) {
+    a.traffic.connection_responses.push(ConnectionResponse {
+        cycle: now
+        from_remote: from_remote
+        handle: 0x101 + index.to_u16()
+        identifier: id
+        destination_cid: word(data, 0)
+        source_cid: word(data, 2)
+        result: word(data, 4)
+        status: word(data, 6)
+    })
+}
+
+priv fn Adapter.signal(mut a: Adapter, now: u64, index: u64, code: u8, id: u8, data: [u8]) {
+    a.trace(now, "l2cap_in", code.to_u16())
+    if code == 3 { a.record_connection_response(now, index, id, data, true) }
+    let payload: Vec<u8> = [code, id]
+    payload.append_copy(words([data.len().to_u16()]))
+    payload.append_copy(data.to_vec())
+    a.send(index, SIGNAL, payload)
+}
+
+priv fn Adapter.next_identifier(mut a: Adapter, index: u64) -> u8 {
+    a.peers[index].identifier = std.num.max(a.peers[index].identifier.wrapping_add(1), 1)
+    a.peers[index].identifier
+}
+
+fn Adapter.open_hid(mut a: Adapter, now: u64, index: u64) {
+    let channel: u64 = if a.peers[index].channels[0].open() { 1 } else { 0 }
+    let state = a.peers[index].channels[channel]
+    if state.remote_cid.is_some() || state.connect_id.is_some() { return }
+    let id = a.next_identifier(index)
+    a.peers[index].channels[channel].connect_id = .Some(id)
+    a.signal(now, index, 2, id, words([PSMS[channel], local_cid(channel)]))
+}
+
+priv fn Adapter.configure(mut a: Adapter, now: u64, index: u64, channel: u64, cid: u16) {
+    let id = a.next_identifier(index)
+    a.peers[index].channels[channel].remote_cid = .Some(cid)
+    a.peers[index].channels[channel].config_id = .Some(id)
+    a.signal(now, index, 4, id, words([cid, 0, 0x0201, 0x0280]))
+}
+
+/// Handles one signal. False when it ended the link.
+priv fn Adapter.signal_command(mut a: Adapter, now: u64, hz: u32, index: u64, code: u8, id: u8, data: [u8]) -> bool {
+    let length = data.len()
+    match code {
+        1 | 7 | 9 | 11 => return true
+        2 => if length == 4 {
+            a.connect_request(now, index, id, word(data, 0), word(data, 2))
+            return true
+        }
+        3 => if length == 8 { return a.connect_response(now, index, id, data) }
+        4 => if length >= 4 {
+            a.configure_request(now, hz, index, id, data)
+            return true
+        }
+        5 => if length >= 6 {
+            let .Some(channel) = local_channel(word(data, 0)) else { return true }
+            let expected = a.peers[index].channels[channel].config_id == .Some(id)
+            if expected && word(data, 2) & 1 == 0 && word(data, 4) == 0 {
+                a.peers[index].channels[channel].configured = true
+                a.peers[index].channels[channel].config_id = .None
+                a.channel_configured(now, hz, index, channel)
+            }
+            return true
+        }
+        6 => if length == 4 {
+            let .Some(channel) = local_channel(word(data, 0)) else { return true }
+            if a.peers[index].channels[channel].remote_cid == .Some(word(data, 2)) {
+                a.signal(now, index, 7, id, data)
+                a.peers[index].channels[channel] = Channel {}
+                a.peers[index].update_reporting(now, hz)
+            }
+            return true
+        }
+        8 => {
+            a.signal(now, index, 9, id, data)
+            return true
+        }
+        10 => if length == 2 {
+            let kind = word(data, 0)
+            a.signal(now, index, 11, id, if kind == 2 { words([kind, 0, 0, 0]) } else { words([kind, 1]) })
+            return true
+        }
+        _ => {}
+    }
+    a.signal(now, index, 1, id, [0, 0])
+    true
+}
+
+priv fn Adapter.connect_request(mut a: Adapter, now: u64, index: u64, id: u8, psm: u16, cid: u16) {
+    let known: Option<u64> = .None
+    for i in 0..3u64 { if PSMS[i] == psm { known = .Some(i) } }
+    let free: Option<u64> = .None
+    if known is .Some(channel) {
+        let state = a.peers[index].channels[channel]
+        if state.remote_cid.is_none() || state.connect_id.is_some() { free = known }
+    }
+    let destination: u16 = if free is .Some(channel) { local_cid(channel) } else { 0 }
+    let result: u16 = if known.is_none() { 2 } else if free.is_some() && cid >= 0x40 { 0 } else { 4 }
+    a.signal(now, index, 3, id, words([destination, cid, result, 0]))
+    if result == 0 && free is .Some(channel) {
+        if a.peers[index].channels[channel].remote_cid.is_none() { a.configure(now, index, channel, cid) }
+    }
+}
+
+priv fn Adapter.connect_response(mut a: Adapter, now: u64, index: u64, id: u8, data: [u8]) -> bool {
+    a.record_connection_response(now, index, id, data, false)
+    let .Some(channel) = local_channel(word(data, 2)) else { return true }
+    if a.peers[index].channels[channel].connect_id != .Some(id) { return true }
+    let cid = word(data, 0)
+    let result = word(data, 4)
+    if result == 1 { return true }
+    if result != 0 || cid < 0x40 {
+        a.disconnect_remote(now, index, 0x16)
+        return false
+    }
+    a.peers[index].channels[channel].connect_id = .None
+    if a.peers[index].channels[channel].remote_cid.is_none() { a.configure(now, index, channel, cid) }
+    true
+}
+
+priv fn Adapter.configure_request(mut a: Adapter, now: u64, hz: u32, index: u64, id: u8, data: [u8]) {
+    let .Some(channel) = local_channel(word(data, 0)) else { return }
+    let .Some(cid) = a.peers[index].channels[channel].remote_cid else { return }
+    let parameters = words([cid, word(data, 2), 0])
+    parameters.append_copy(data[4..].to_vec())
+    a.signal(now, index, 5, id, parameters)
+    if word(data, 2) & 1 == 0 {
+        a.peers[index].channels[channel].peer_configured = true
+        a.channel_configured(now, hz, index, channel)
+    }
+}
+
+priv fn Adapter.channel_configured(mut a: Adapter, now: u64, hz: u32, index: u64, channel: u64) {
+    if channel == 0 && a.peers[index].channels[0].open() && a.peers[index].open_at.is_none() { a.open_hid(now, index) }
+    a.peers[index].update_reporting(now, hz)
+}

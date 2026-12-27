@@ -1,0 +1,632 @@
+/// Encodes the records of one list into the command buffer of a frame.
+///
+/// A pass moves its sampled textures to shader-read layout before dynamic rendering begins. A mip
+/// is cleared on first use only when a read or a partial write needs its contents. The reference
+/// profile stores every attachment even when the list permits discarding, and depth state is baked
+/// into pipelines.
+namespace vulkan
+
+/// The command buffer and the state already recorded into it, so that repeated identical state is
+/// not recorded again (V3DV rebuilds packets on the CPU for every dynamic-state or binding call).
+priv struct Recorder {
+    frame: u64
+    command: u64
+    alignment: u64
+    scissor: Option<gfx.Rect> = .None
+    viewport: Option<[u32; 6]> = .None
+    /// The bound set and its layout and offset.
+    set: u64 = 0
+    set_layout: u64 = 0
+    set_offset: u32 = 0
+    vertices: (u64, u32)
+    indices: (u64, u32)
+}
+
+/// The draw state inside one pass.
+priv struct DrawState {
+    pipeline: gfx.Pipeline = gfx.Pipeline {}
+    layout: Layout = Layout {}
+    /// The words of the bound entries.
+    entries: Vec<u32> = Vec.new()
+    bound: Option<Bound> = .None
+    /// The pipeline layout `bound` was made for.
+    bound_layout: u64 = 0
+    offset: u32 = 0
+    scissor_empty: bool = false
+    viewport_empty: bool = false
+}
+
+/// `VkBufferUsageFlags` by ring.
+priv const RING_USAGE: [u32; 4] = [BUFFER_VERTEX, BUFFER_INDEX, BUFFER_UNIFORM, BUFFER_COPY_SOURCE]
+
+/// Runs `list` and gives its serial.
+pub fn Vulkan.submit(mut v: Vulkan, list: gfx.List) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    let which = v.next_frame
+    v.next_frame = (which + 1) % FLIGHT
+    v.begin_frame(which)?
+    let alignment = std.num.max(v.core.device.limits.uniform_alignment, 1)
+    v.upload_rings(which, list, alignment)?
+    let r = Recorder { frame: which, command: v.frames[which].command, alignment, vertices: (0, 0), indices: (0, 0) }
+    v.record(mut r, list)?
+    let written = v.frames[which].params_at
+    if written != 0 { v.frames[which].params.allocation.flush(v.core.device, 0, written)? }
+    v.core.device.end(r.command)?
+    let serial = v.core.device.submit(v.core.scratch, r.command, .None, .None)?
+    v.frames[which].serial = serial
+    v.last_serial = serial
+    let garbage = std.mem.take(mut v.frames[which].garbage)
+    while garbage.len() != 0 {
+        let remains = garbage.swap_remove(garbage.len() - 1) ?? Remains.Sampler(0)
+        v.graveyard.push(Grave { serial, remains })
+    }
+    for i in 0..v.frames[which].reads.len() {
+        let at = v.read_slot(v.frames[which].reads[i])
+        v.reads[at].serial = serial
+        v.reads[at].state = .Pending
+        v.reads[at].taken = false
+    }
+    v.bury(v.completed()?)
+    serial
+}
+
+/// Waits for the frame's last submission and empties it.
+priv fn Vulkan.begin_frame(mut v: Vulkan, which: u64) needs { Vk, std.Unsafe } fails { Error } {
+    v.core.device.wait(v.frames[which].serial)?
+    if v.frames[which].pool == 0 {
+        v.frames[which].pool = v.core.device.create_command_pool(v.core.scratch, true)?
+        v.frames[which].command = v.core.device.begin_from_pool(v.core.scratch, v.frames[which].pool)?
+    } else {
+        v.core.device.check(Vk.reset_pool(v.core.device.procs.reset_command_pool, v.core.device.handle, v.frames[which].pool, 0))?
+        for pool in v.frames[which].pools {
+            v.core.device.check(Vk.reset_pool(v.core.device.procs.reset_descriptor_pool, v.core.device.handle, pool, 0))?
+        }
+        v.core.device.begin(v.frames[which].command)?
+    }
+    v.frames[which].sets = 0
+    v.frames[which].written.clear()
+    v.frames[which].params_at = 0
+    v.frames[which].reads.clear()
+}
+
+/// Copies the list's written chunks into the frame's buffers and makes room for its parameters.
+priv fn Vulkan.upload_rings(mut v: Vulkan, which: u64, list: gfx.List, alignment: u64) needs { Vk, std.Unsafe } fails { Error } {
+    for ring in 0..4 {
+        for chunk in 0..list.host.chunks(gfx.Ring.of(ring)) {
+            let bytes = list.host.written(gfx.Ring.of(ring), chunk)
+            let at = chunk.to_u64()
+            if at == v.frames[which].rings[ring].len() {
+                let buffer = v.core.create_buffer(bytes.len(), RING_USAGE[ring], .Write)?
+                v.frames[which].rings[ring].push(buffer)
+            } else if bytes.len() > v.frames[which].rings[ring][at].size {
+                let old = v.frames[which].rings[ring][at]
+                v.frames[which].rings[ring][at] = v.core.create_buffer(bytes.len(), RING_USAGE[ring], .Write)?
+                // The frame's last submission, the only user of its rings, has completed.
+                v.core.destroy_buffer(old)
+            }
+            if bytes.len() == 0 { continue }
+            let buffer = v.frames[which].rings[ring][at]
+            buffer.fill(bytes)
+            buffer.allocation.flush(v.core.device, 0, bytes.len())?
+        }
+    }
+    let size: u64 = 0
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        let words: u64 = match record {
+            .Fill(_) => 8
+            .Blit(b) => b.params.len()
+            .Copy(_) => 16
+            .Present(p) => if p.params is .Some(_) { 4 } else { 0 }
+            _ => 0
+        }
+        if words != 0 { size = gfx.align_up(size, alignment) + words * 4 }
+    }
+    if size > v.frames[which].params.size {
+        v.core.destroy_buffer(v.frames[which].params)
+        v.frames[which].params = Buffer {}
+        v.frames[which].params = v.core.create_buffer(size, BUFFER_UNIFORM, .Write)?
+    }
+}
+
+@inline
+priv fn Vulkan.ring(v: Vulkan, r: Recorder, ring: gfx.Ring, chunk: u32) -> u64 { v.frames[r.frame].rings[ring.index()][chunk.to_u64()].handle }
+
+priv fn Vulkan.append_params(mut v: Vulkan, r: Recorder, words: [u32]) -> BufferInfo needs { Vk } {
+    let start = gfx.align_up(v.frames[r.frame].params_at, r.alignment)
+    let size = words.len() * 4
+    let params = v.frames[r.frame].params
+    assert start + size <= params.size
+    let _ = Vk.words_in(params.allocation.mapped + start, words, size)
+    v.frames[r.frame].params_at = start + size
+    BufferInfo { buffer: params.handle, offset: start, range: size }
+}
+
+/// A descriptor set from the frame's pools, which no pending submission uses.
+priv fn Vulkan.allocate_set(mut v: Vulkan, r: Recorder, layout: u64) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    let at = (v.frames[r.frame].sets / SETS_PER_POOL).to_u64()
+    if at == v.frames[r.frame].pools.len() {
+        v.core.scratch.clear()
+        let sizes = v.core.scratch.put([
+            DescriptorPoolSize { ty: DESCRIPTOR_UNIFORM, count: SETS_PER_POOL }
+            DescriptorPoolSize { ty: DESCRIPTOR_DYNAMIC_UNIFORM, count: SETS_PER_POOL }
+            DescriptorPoolSize { ty: DESCRIPTOR_IMAGE, count: 17 * SETS_PER_POOL }
+            DescriptorPoolSize { ty: DESCRIPTOR_SAMPLER, count: 16 * SETS_PER_POOL }
+        ])
+        let info = v.core.scratch.put(DescriptorPoolCreateInfo { max_sets: SETS_PER_POOL, size_count: 4, sizes })
+        let pool = v.core.device.make_patiently(v.core.device.procs.create_descriptor_pool, info)?
+        v.frames[r.frame].pools.push(pool)
+    }
+    v.core.scratch.clear()
+    let layouts = v.core.scratch.put(layout)
+    let info = v.core.scratch.put(DescriptorSetAllocateInfo { pool: v.frames[r.frame].pools[at], layouts })
+    let set: u64 = 0
+    v.core.device.check(Vk.allocate(v.core.device.procs.allocate_sets, v.core.device.handle, info, mut set))?
+    v.frames[r.frame].sets += 1
+    set
+}
+
+// Images.
+
+/// Moves mips to `next`. With `keeps`, what they hold matters, so one nothing has written is
+/// cleared to zero first.
+@inline
+priv fn Vulkan.use_image(mut v: Vulkan, r: Recorder, at: u64, mip: u32, count: u32, next: Use, keeps: bool) needs { Vk, std.Unsafe } {
+    let levels = v.images[at].levels
+    assert count != 0 && mip < levels && count <= levels - mip
+    if keeps {
+        for level in mip..mip + count {
+            if v.images[at].tracker.uses[level.to_u64()] is .Undefined { v.clear_level(r, at, level) }
+        }
+    }
+    v.images[at].move_mips(v.core.device, v.core.scratch, r.command, mip, count, next)
+}
+
+priv fn Vulkan.clear_level(mut v: Vulkan, r: Recorder, at: u64, level: u32) needs { Vk, std.Unsafe } {
+    v.images[at].move_mips(v.core.device, v.core.scratch, r.command, level, 1, .TransferDest)
+    let mips = v.images[at].mips(level, 1)
+    let clear = if mips.aspect == ASPECT_DEPTH { v.core.device.procs.clear_depth } else { v.core.device.procs.clear_colour }
+    Vk.cmd_clear(clear, r.command, mips.image, LAYOUT_COPY_DEST, ClearValue {}, 1, mips.range())
+}
+
+/// The mips a texture entry names: 0 stands for all from its first.
+@inline
+priv fn Vulkan.entry_mips(v: Vulkan, at: u64, entry: gfx.Entry) -> u32 {
+    assert entry.a < v.images[at].levels
+    if entry.b == 0 { v.images[at].levels - entry.a } else { entry.b }
+}
+
+/// Gets a texture entry ready to be sampled, outside rendering.
+@inline
+priv fn Vulkan.sample(mut v: Vulkan, r: Recorder, entry: gfx.Entry) needs { Vk, std.Unsafe } {
+    if !(entry.kind is .Texture) { return }
+    let at = v.image(gfx.Texture { bits: entry.id })
+    v.use_image(r, at, entry.a, v.entry_mips(at, entry), .Sampled, true)
+}
+
+@inline
+priv fn Vulkan.view(mut v: Vulkan, at: u64, mip: u32, count: u32) -> u64 needs { Vk, std.Unsafe } fails { Error } {
+    v.images[at].view(v.core.device, v.core.scratch, mip, count)?
+}
+
+// Passes.
+
+@inline
+priv fn area_of(r: gfx.Rect) -> Rect2D {
+    assert r.x <= 0x7fffffff && r.y <= 0x7fffffff
+    Rect2D { x: r.x.cast_signed(), y: r.y.cast_signed(), width: r.width, height: r.height }
+}
+
+/// Begins a pass over its area or its whole target, with the scissor and viewport on all of it. With
+/// `discards`, a cleared colour attachment starts undefined instead, for a pass that writes every
+/// pixel it keeps.
+priv fn Vulkan.begin_pass(mut v: Vulkan, mut r: Recorder, pass: gfx.PassDesc, discards: bool) -> gfx.Rect needs { Vk, std.Unsafe } fails { Error } {
+    let (load_contents, clear, any) = (0u32, 1u32, 2u32)
+    let colour = v.image(pass.colour)
+    v.use_image(r, colour, pass.colour_mip, 1, .ColourAttachment, pass.colour_start is .Load)
+    let extent = v.images[colour].mip_size(pass.colour_mip)
+    let colour_view = v.view(colour, pass.colour_mip, 1)?
+    let depth_view: u64 = 0
+    if !pass.depth.is_none() {
+        let depth = v.image(pass.depth)
+        v.use_image(r, depth, 0, 1, .DepthAttachment, pass.depth_start is .Load)
+        depth_view = v.view(depth, 0, 1)?
+    }
+    let c = pass.clear_colour
+    let load_op = if pass.colour_start is .Load { load_contents } else { clear }
+    if discards && (pass.colour_start is .Clear) { load_op = any }
+    v.core.scratch.clear()
+    let colours = v.core.scratch.put(AttachmentInfo {
+        view: colour_view, layout: LAYOUT_COLOUR, load: load_op
+        clear: ClearValue { words: [c[0].to_f32().to_bits(), c[1].to_f32().to_bits(), c[2].to_f32().to_bits(), c[3].to_f32().to_bits()] }
+    })
+    let depth: u64 = 0
+    if depth_view != 0 {
+        depth = v.core.scratch.put(AttachmentInfo {
+            view: depth_view, layout: LAYOUT_DEPTH, load: if pass.depth_start is .Load { load_contents } else { clear }
+            clear: ClearValue { words: [pass.clear_depth.to_bits(), 0, 0, 0] }
+        })
+    }
+    let area = gfx.Rect { width: extent.width, height: extent.height }
+    let info = v.core.scratch.put(RenderingInfo { area: area_of(if pass.area.is_empty() { area } else { pass.area }), colours, depth })
+    Vk.cmd_info(v.core.device.procs.begin_rendering, r.command, info)
+    v.scissor(mut r, area)
+    v.viewport(mut r, [0.0, 0.0, area.width.to_f32(), area.height.to_f32(), 0.0, 1.0])
+    area
+}
+
+@inline
+priv fn Vulkan.end_pass(v: Vulkan, r: Recorder) needs { Vk } { Vk.cmd(v.core.device.procs.end_rendering, r.command) }
+
+@inline
+priv fn Vulkan.scissor(v: Vulkan, mut r: Recorder, area: gfx.Rect) needs { Vk } {
+    if r.scissor == .Some(area) { return }
+    r.scissor = .Some(area)
+    Vk.cmd_scissor(v.core.device.procs.set_scissor, r.command, 0, 1, area_of(area))
+}
+
+@inline
+priv fn Vulkan.viewport(v: Vulkan, mut r: Recorder, view: [f32; 6]) needs { Vk } {
+    let bits = [view[0].to_bits(), view[1].to_bits(), view[2].to_bits(), view[3].to_bits(), view[4].to_bits(), view[5].to_bits()]
+    if r.viewport == .Some(bits) { return }
+    r.viewport = .Some(bits)
+    Vk.cmd_viewport(v.core.device.procs.set_viewport, r.command, 0, 1, viewport_at(view))
+}
+
+// Bindings.
+
+/// Allocates and writes a set. `params` is what a parameter entry binds.
+priv fn Vulkan.descriptor_set(mut v: Vulkan, r: Recorder, layout: u64, entries: [gfx.Entry], params: BufferInfo) -> Bound
+    needs { Vk, std.Unsafe } fails { Error } {
+    let set = v.allocate_set(r, layout)?
+    // Making a view takes the scratch, so all come first.
+    let views: [u64; 33] = [0; 33]
+    for i in 0..entries.len() {
+        if !(entries[i].kind is .Texture) { continue }
+        let at = v.image(gfx.Texture { bits: entries[i].id })
+        views[i] = v.view(at, entries[i].a, v.entry_mips(at, entries[i]))?
+    }
+    let scratch = v.core.scratch
+    scratch.clear()
+    let writes = [WriteDescriptorSet { set, binding: 0, ty: 0 }; 33]
+    let dynamic = false
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        writes[i].binding = entry.binding
+        match entry.kind {
+            .Texture => {
+                writes[i].ty = DESCRIPTOR_IMAGE
+                writes[i].image = scratch.put(ImageInfo { view: views[i], layout: LAYOUT_SAMPLED })
+            }
+            .Sampler => {
+                writes[i].ty = DESCRIPTOR_SAMPLER
+                writes[i].image = scratch.put(ImageInfo { sampler: v.sampler(gfx.Sampler { bits: entry.id }) })
+            }
+            .Uniform => {
+                dynamic = true
+                writes[i].ty = DESCRIPTOR_DYNAMIC_UNIFORM
+                writes[i].buffer = scratch.put(BufferInfo { buffer: v.ring(r, .Uniform, entry.a), offset: 0, range: entry.b.to_u64() })
+            }
+            .Params => {
+                assert params.buffer != 0
+                writes[i].ty = DESCRIPTOR_UNIFORM
+                writes[i].buffer = scratch.put(params)
+            }
+        }
+    }
+    let first = scratch.put_all(writes[0..entries.len()])
+    Vk.update_sets(v.core.device.procs.update_sets, v.core.device.handle, entries.len().to_u32(), first, 0, 0)
+    Bound { set, dynamic }
+}
+
+@inline
+priv fn Vulkan.bind(v: Vulkan, mut r: Recorder, layout: u64, bound: Bound, dynamic_offset: u32) needs { Vk } {
+    let offset = if bound.dynamic { dynamic_offset } else { 0 }
+    if r.set == bound.set && r.set_layout == layout && r.set_offset == offset { return }
+    r.set = bound.set
+    r.set_layout = layout
+    r.set_offset = offset
+    Vk.cmd_sets(v.core.device.procs.bind_sets, r.command, 0, layout, 0, 1, [bound.set], if bound.dynamic { 1 } else { 0 }, [offset])
+}
+
+// Draws outside batches.
+
+/// A full-target triangle without vertex buffers.
+priv fn Vulkan.draw_utility(mut v: Vulkan, mut r: Recorder, id: gfx.Pipeline, entries: [gfx.Entry], words: [u32]) needs { Vk, std.Unsafe } fails { Error } {
+    let pipeline = v.pipeline(id)
+    Vk.cmd_pipeline(v.core.device.procs.bind_pipeline, r.command, 0, pipeline.handle)
+    if entries.len() != 0 {
+        let params = BufferInfo { buffer: 0, offset: 0, range: 0 }
+        if words.len() != 0 { params = v.append_params(r, words) }
+        let bound = v.descriptor_set(r, pipeline.layout.set, entries, params)?
+        v.bind(mut r, pipeline.layout.pipeline, bound, 0)
+    }
+    Vk.cmd_draw(v.core.device.procs.draw, r.command, 3, 1, 0, 0)
+}
+
+/// The parts of `area` outside the pixels `viewport` covers entirely, and how many there are.
+fn bars(area: gfx.Rect, viewport: [f32; 4]) -> ([gfx.Rect; 4], u64) {
+    let (width, height) = (area.width, area.height)
+    let left = pixel(std.f32.ceil(viewport[0]), width)
+    let top = pixel(std.f32.ceil(viewport[1]), height)
+    let right = std.num.max(pixel(std.f32.floor(viewport[0] + viewport[2]), width), left)
+    let bottom = std.num.max(pixel(std.f32.floor(viewport[1] + viewport[3]), height), top)
+    let found: [gfx.Rect; 4] = [area; 4]
+    if left == right || top == bottom { return (found, 1) }
+    let sides = [
+        gfx.Rect { width, height: top }
+        gfx.Rect { y: bottom, width, height: height - bottom }
+        gfx.Rect { y: top, width: left, height: bottom - top }
+        gfx.Rect { x: right, y: top, width: width - right, height: bottom - top }
+    ]
+    let count: u64 = 0
+    for side in sides {
+        if side.width == 0 || side.height == 0 { continue }
+        found[count] = side
+        count += 1
+    }
+    (found, count)
+}
+
+/// `value` as a coordinate from 0 to `limit`.
+priv fn pixel(value: f32, limit: u32) -> u32 { if value > 0.0 { std.f32.min(value, limit.to_f32()).to_u32() } else { 0 } }
+
+/// One full-target draw in a pass of its own, over black.
+///
+/// Blit pipelines neither discard nor blend, and their triangle covers the viewport. V3DV clears a
+/// whole attachment with an extra full-target draw, so only the bars outside the pixels the
+/// viewport covers entirely are cleared; the draw writes the rest.
+priv fn Vulkan.blit(mut v: Vulkan, mut r: Recorder, target: gfx.Texture, mip: u32, pipeline: gfx.Pipeline, entries: [gfx.Entry], words: [u32], viewport: Option<[f32; 4]>)
+    needs { Vk, std.Unsafe } fails { Error } {
+    for entry in entries { v.sample(r, entry) }
+    let area = v.begin_pass(mut r, gfx.PassDesc { colour: target, colour_mip: mip, colour_start: .Clear, clear_colour: [0.0, 0.0, 0.0, 1.0] }, true)?
+    if viewport is .Some(port) {
+        let (around, count) = bars(area, port)
+        if count != 0 {
+            let rects = [ClearRect { rect: area_of(area) }; 4]
+            for i in 0..count { rects[i].rect = area_of(around[i]) }
+            let black = ClearAttachment { aspect: ASPECT_COLOUR, attachment: 0, value: ClearValue { words: [0, 0, 0, 0x3f800000] } }
+            v.core.scratch.clear()
+            let first = v.core.scratch.put(rects)
+            Vk.cmd_clear_attachments(v.core.device.procs.clear_attachments, r.command, 1, black, count.to_u32(), first)
+        }
+        v.viewport(mut r, [port[0], port[1], port[2], port[3], 0.0, 1.0])
+    }
+    v.draw_utility(mut r, pipeline, entries, words)?
+    v.end_pass(r)
+}
+
+/// A present into a texture, then the list's overlay over the whole of it.
+priv fn Vulkan.present_into(mut v: Vulkan, mut r: Recorder, p: gfx.Present, overlay: Option<gfx.Overlay>) needs { Vk, std.Unsafe } fails { Error } {
+    let (entries, used) = p.bindings()
+    let params = p.params ?? [0; 4]
+    let count: u64 = if p.params is .Some(_) { 4 } else { 0 }
+    v.blit(mut r, p.target, 0, p.pipeline, entries[0..used], params[0..count], .Some(p.viewport))?
+    if overlay is .Some(o) {
+        let ui = [gfx.Entry.texture(0, o.texture, 0, 0), gfx.Entry.sampler(1, p.sampler)]
+        for entry in ui { v.sample(r, entry) }
+        let _ = v.begin_pass(mut r, gfx.PassDesc { colour: p.target }, false)?
+        v.draw_utility(mut r, o.pipeline, ui, [])?
+        v.end_pass(r)
+    }
+}
+
+// Copies.
+
+/// Traps unless rows of `rect` from `offset`, `stride` bytes apart, fit in `capacity` bytes.
+priv fn check_transfer(rect: gfx.Rect, offset: u32, stride: u32, capacity: u64) {
+    let row = rect.width.to_u64() * 4
+    assert offset % 4 == 0 && stride % 4 == 0 && stride.to_u64() >= row
+    let bytes = stride.to_u64() * (rect.height - 1).to_u64() + row
+    assert offset.to_u64() <= capacity && bytes <= capacity - offset.to_u64()
+}
+
+priv fn Vulkan.buffer_copy(v: Vulkan, at: u64, mip: u32, rect: gfx.Rect, offset: u32, stride: u32) -> BufferImageCopy {
+    assert v.images[at].samples == 1
+    let corner = area_of(rect)
+    BufferImageCopy {
+        offset: offset.to_u64(), row_length: stride / 4, layers: v.images[at].layers_at(mip)
+        at: Offset3D { x: corner.x, y: corner.y }, extent: Extent3D { width: rect.width, height: rect.height }
+    }
+}
+
+priv fn Vulkan.read(mut v: Vulkan, r: Recorder, read: gfx.Read) needs { Vk, std.Unsafe } {
+    let slot = v.read_slot(read.slot)
+    if v.reads[slot].state is .Failed { return }
+    assert !(v.reads[slot].state is .Pending)
+    let (buffer, capacity) = (v.reads[slot].buffer.handle, v.reads[slot].size.to_u64())
+    let at = v.image(read.texture)
+    let depth = v.images[at].aspect() == ASPECT_DEPTH
+    assert buffer != 0 && v.images[at].roles & gfx.COPY_SOURCE != 0 && v.images[at].contains(read.mip, read.rect)
+    assert depth == (read.aspect is .Depth) && (!depth || v.images[at].is_whole(read.mip, read.rect))
+    assert read.bytes_per_row % 256 == 0
+    check_transfer(read.rect, read.offset, read.bytes_per_row, capacity)
+    v.use_image(r, at, read.mip, 1, .TransferSource, true)
+    let part = v.buffer_copy(at, read.mip, read.rect, read.offset, read.bytes_per_row)
+    Vk.cmd_read(v.core.device.procs.copy_image_to_buffer, r.command, v.images[at].handle, LAYOUT_COPY_SOURCE, buffer, 1, part)
+    host_read(v.core.device, v.core.scratch, r.command, buffer, capacity)
+    v.frames[r.frame].reads.push(read.slot)
+}
+
+priv fn Vulkan.upload(mut v: Vulkan, r: Recorder, list: gfx.List, u: gfx.Upload) needs { Vk, std.Unsafe } {
+    let at = v.image(u.texture)
+    assert v.images[at].roles & gfx.COPY_DEST != 0 && v.images[at].contains(u.level, u.rect) && v.images[at].aspect() == ASPECT_COLOUR
+    check_transfer(u.rect, u.offset, u.bytes_per_row, list.host.written(.Upload, u.chunk).len())
+    let partial = !v.images[at].is_whole(u.level, u.rect)
+    v.use_image(r, at, u.level, 1, .TransferDest, partial)
+    let part = v.buffer_copy(at, u.level, u.rect, u.offset, u.bytes_per_row)
+    Vk.cmd_upload(v.core.device.procs.copy_buffer_to_image, r.command, v.ring(r, .Upload, u.chunk), v.images[at].handle, LAYOUT_COPY_DEST, 1, part)
+}
+
+priv fn Vulkan.copy_texture(mut v: Vulkan, r: Recorder, c: gfx.TextureCopy) needs { Vk, std.Unsafe } {
+    let area = gfx.Rect { width: c.width, height: c.height }
+    let (from, to) = (v.image(c.source), v.image(c.dest))
+    assert v.images[from].roles & gfx.COPY_SOURCE != 0 && v.images[from].contains(c.source_mip, area)
+    assert !(from == to && c.source_mip == c.dest_mip)
+    assert v.images[from].format == v.images[to].format && v.images[from].samples == v.images[to].samples
+    assert v.images[to].roles & gfx.COPY_DEST != 0 && v.images[to].contains(c.dest_mip, area)
+    let partial = !v.images[to].is_whole(c.dest_mip, area)
+    v.use_image(r, from, c.source_mip, 1, .TransferSource, true)
+    v.use_image(r, to, c.dest_mip, 1, .TransferDest, partial)
+    let part = ImageCopy {
+        from: v.images[from].layers_at(c.source_mip), to: v.images[to].layers_at(c.dest_mip), extent: Extent3D { width: c.width, height: c.height }
+    }
+    Vk.cmd_copy(v.core.device.procs.copy_image, r.command, v.images[from].handle, LAYOUT_COPY_SOURCE, v.images[to].handle, LAYOUT_COPY_DEST, 1, part)
+}
+
+// Batches.
+
+@inline
+priv fn Vulkan.set_pipeline(v: Vulkan, r: Recorder, mut draw: DrawState, id: gfx.Pipeline) needs { Vk } {
+    if draw.pipeline == id { return }
+    let pipeline = v.pipeline(id)
+    Vk.cmd_pipeline(v.core.device.procs.bind_pipeline, r.command, 0, pipeline.handle)
+    draw.pipeline = id
+    draw.layout = pipeline.layout
+}
+
+/// The set of the draw's entries in its pipeline's layout, written once per submission.
+priv fn Vulkan.written_set(mut v: Vulkan, r: Recorder, mut draw: DrawState) -> Bound needs { Vk, std.Unsafe } fails { Error } {
+    let words = draw.entries.len()
+    draw.entries.push((draw.layout.set & 0xffffffff).to_u32())
+    draw.entries.push((draw.layout.set >> 32).to_u32())
+    let known = std.Map.index_of_slice_opt(v.frames[r.frame].written, draw.entries)
+    let bound = match known {
+        .Some(at) => v.frames[r.frame].written.values_view()[at]
+        .None => {
+            let packed = gfx.Entries { words: draw.entries[0..words] }
+            let entries = [gfx.Entry { binding: 0, kind: .Texture }; 33]
+            for i in 0..packed.len() { entries[i] = packed.at(i) }
+            let made = v.descriptor_set(r, draw.layout.set, entries[0..packed.len()], BufferInfo { buffer: 0, offset: 0, range: 0 })?
+            v.frames[r.frame].written.insert(draw.entries.clone(), made)
+            made
+        }
+    }
+    draw.entries.truncate(words)
+    bound
+}
+
+@inline
+priv fn Vulkan.draw(mut v: Vulkan, mut r: Recorder, mut draw: DrawState, d: gfx.Draw) needs { Vk, std.Unsafe } fails { Error } {
+    if draw.scissor_empty || draw.viewport_empty || d.count == 0 { return }
+    assert !draw.pipeline.is_none()
+    if draw.entries.len() != 0 {
+        let layout = draw.layout.pipeline
+        if (draw.bound is .None) || draw.bound_layout != layout {
+            draw.bound = .Some(v.written_set(r, mut draw)?)
+            draw.bound_layout = layout
+        }
+        if draw.bound is .Some(bound) { v.bind(mut r, layout, bound, draw.offset) }
+    }
+    if d.indexed {
+        Vk.cmd_draw_indexed(v.core.device.procs.draw_indexed, r.command, d.count, 1, d.first, 0, 0)
+    } else {
+        Vk.cmd_draw(v.core.device.procs.draw, r.command, d.count, 1, d.first, 0)
+    }
+}
+
+@inline
+priv fn Vulkan.set_geometry(v: Vulkan, mut r: Recorder, g: gfx.Geometry) needs { Vk } {
+    let vertices = (v.ring(r, .Vertex, g.vertex_chunk), g.vertex_offset)
+    if r.vertices != vertices {
+        r.vertices = vertices
+        Vk.cmd_vertices(v.core.device.procs.bind_vertices, r.command, 0, 1, [vertices.0], [vertices.1.to_u64()])
+    }
+    if g.index_chunk == 0 { return }
+    let indices = (v.ring(r, .Index, g.index_chunk - 1), g.index_offset)
+    if r.indices != indices {
+        r.indices = indices
+        let words: u32 = 1
+        Vk.cmd_indices(v.core.device.procs.bind_indices, r.command, indices.0, indices.1.to_u64(), words)
+    }
+}
+
+/// Gets everything the pass from `at` samples ready: layout transitions have to precede dynamic
+/// rendering.
+priv fn Vulkan.sample_pass(mut v: Vulkan, r: Recorder, words: [u32], at: u64) needs { Vk, std.Unsafe } {
+    let ahead = at
+    while gfx.next_record(words, mut ahead) is .Some(record) {
+        match record {
+            .EndPass => return
+            .Bind { entries } => { for i in 0..entries.len() { v.sample(r, entries.at(i)) } }
+            _ => {}
+        }
+    }
+}
+
+priv fn Vulkan.record(mut v: Vulkan, mut r: Recorder, list: gfx.List) needs { Vk, std.Unsafe } fails { Error } {
+    let draw = DrawState {}
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        match record {
+            .Texture { id, desc } => {
+                let image = v.core.create_image(desc)?
+                assert v.texture_ids.valid(id)
+                while v.images.len() <= id.slot() { v.images.push(Image {}) }
+                let old = std.mem.replace(mut v.images[id.slot()], move image)
+                if old.handle != 0 { v.frames[r.frame].garbage.push(.Image(move old)) }
+                // Written sets may name the id's old views.
+                v.frames[r.frame].written.clear()
+            }
+            .Destroy { id } => {
+                let image = v.take_texture(id)
+                v.frames[r.frame].garbage.push(.Image(move image))
+                v.frames[r.frame].written.clear()
+            }
+            .Upload(u) => v.upload(r, list, u)
+            .Pass(pass) => {
+                v.sample_pass(r, list.words, at)
+                let _ = v.begin_pass(mut r, pass, false)?
+                draw = DrawState {}
+            }
+            .EndPass => v.end_pass(r)
+            .Pipeline { id, .. } => v.set_pipeline(r, mut draw, id)
+            .Bind { entries } => {
+                if draw.entries != entries.words {
+                    draw.entries.clear()
+                    for word in entries.words { draw.entries.push(word) }
+                    draw.bound = .None
+                }
+            }
+            .Uniforms { offset } => { draw.offset = offset }
+            .Geometry(g) => v.set_geometry(mut r, g)
+            .Scissor(rect) => {
+                draw.scissor_empty = rect.width == 0 || rect.height == 0
+                if !draw.scissor_empty { v.scissor(mut r, rect) }
+            }
+            .Viewport { viewport } => {
+                draw.viewport_empty = viewport[2] == 0.0 || viewport[3] == 0.0
+                if !draw.viewport_empty { v.viewport(mut r, viewport) }
+            }
+            .Draw(d) => v.draw(mut r, mut draw, d)?
+            .DrawSplit(split) => {
+                for triangle in 0..split.draw.count / 3 {
+                    for pass in 0..split.passes.to_u64() {
+                        v.set_pipeline(r, mut draw, split.pipelines[pass].pipeline)
+                        v.draw(mut r, mut draw, gfx.Draw { first: split.draw.first + triangle * 3, count: 3, indexed: split.draw.indexed })?
+                    }
+                }
+            }
+            .CopyTexture(c) => v.copy_texture(r, c)
+            .Read(read) => v.read(r, read)
+            .Fill(f) => {
+                if draw.viewport_empty || f.rect.width == 0 || f.rect.height == 0 { continue }
+                v.scissor(mut r, f.rect)
+                v.draw_utility(mut r, f.pipeline, [gfx.Entry.params(0)], f.params)?
+                draw.pipeline = gfx.Pipeline {}
+                draw.bound = .None
+                draw.scissor_empty = false
+            }
+            .Blit(b) => {
+                let entries = [gfx.Entry { binding: 0, kind: .Texture }; 4]
+                let used = b.entries.len()
+                for i in 0..used { entries[i] = b.entries.at(i) }
+                v.blit(mut r, b.target, b.target_mip, b.pipeline, entries[0..used], b.params, b.viewport)?
+            }
+            .Copy(c) => {
+                let entries = [gfx.Entry.texture(0, c.colour, 0, 0), gfx.Entry.texture(1, c.depth, 0, 0), gfx.Entry.params(2)]
+                v.blit(mut r, c.dest, 0, c.pipeline, entries, c.params, .None)?
+            }
+            .Present(p) => v.present_into(mut r, p, list.overlay)?
+        }
+    }
+}

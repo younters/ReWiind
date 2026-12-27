@@ -1,0 +1,510 @@
+/// The console's devices, joined: which device answers an address, when each next has something to do,
+/// and what the interrupt controller sees (spec 05).
+namespace hw
+
+pub const VIDEO: u32 = 0x0c00_2000
+pub const INTERFACE: u32 = 0x0c00_3000
+pub const MEMORY: u32 = 0x0c00_4000
+pub const SOUND: u32 = 0x0c00_5000
+pub const DRIVE: u32 = 0x0c00_6000
+pub const SERIAL: u32 = 0x0c00_6400
+pub const EXTERNAL: u32 = 0x0c00_6800
+pub const AUDIO: u32 = 0x0c00_6c00
+priv const COMMANDS: u32 = 0x0c00_0000
+priv const PIXELS: u32 = 0x0c00_1000
+priv const PORT_ADDRESS: u32 = 0x0c00_8000
+priv const FRAME_BUFFER: u32 = 0x0800_0000
+priv const FRAME_BUFFER_END: u32 = 0x087f_ffff
+
+/// The bit of the sound hardware among the interrupt causes.
+priv const SOUND_CAUSE: u32 = 1 << 6
+
+/// How many deadlines there are. Their order is part of the saved states: video, serial poll, serial
+/// transfer, audio stream, drive, IPC acknowledge, IPC reply, IPC relaunch, DSP reset, DSP load, DSP
+/// greeting, DSP mail, DSP auxiliary DMA, DSP audio DMA, graphics, DSP reply, the DSP's processor,
+/// memory card.
+pub const EVENTS: u64 = 18
+pub const PROCESSOR_EVENT: u64 = 16
+
+/// What a register gives, and what the read changed.
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    /// `.None` when no device answers at this address.
+    pub value: Option<u32>
+    /// Whether a deadline or the interrupt line may have changed.
+    pub changed: bool
+}
+
+/// All devices of a console. `S` is told what is drawn, and what the
+/// hardware asks of the program around it goes through the service `Host`. Set `cx.time` before a call,
+/// and look at `cx.machine.requests` after it.
+pub linear struct Hardware<S> {
+    /// Guest memory and the time, with what all devices use.
+    pub cx: hw_dsp.Context<Board<S>>
+    pub services: Services
+    /// One on the Wii.
+    ipc: Vec<Transport>
+    /// Bytes stored to the graphics port so far.
+    port_bytes: u64
+    /// Bytes on their way to the graphics port.
+    gather: [u8; 33]
+    config: Config
+    /// The processor interface's registers but for the FIFO's, which the graphics hardware has.
+    interface: [u32; 12]
+    memory_registers: Vec<u8>
+    pub sound: hw_dsp.Dsp
+    reset: bool
+    disc_present: bool
+    cover_open: bool
+    video: hw_graphics.Video
+    drive: Drive
+    serial: Serial
+    external: External
+    audio: hw_dsp.Audio
+    /// Whether another device than the DSP holds the interrupt line.
+    others_interrupt: bool
+    /// Whether the host was shown a frame since the machine last asked if it wants control.
+    pub frame_shown: bool
+    /// The lengths of the DSP's quanta, while it runs in them.
+    quanta: Option<(u64, u64)>
+    /// Whether the picture's shape is judged, for the window.
+    judges_shape: bool
+    /// The deadline of the video interface, until a register of its is written or it does something.
+    video_due: Option<u64>
+}
+
+/// The console as it is switched on. `cx` has guest memory and the board, `rom` is the IPL's or empty,
+/// and `disc_size` is that of the disc in the drive.
+pub fn Hardware.new<S: render.Sink>(
+    config: Config,
+    move rom: Vec<u8>,
+    disc_size: Option<u64>,
+    move cx: hw_dsp.Context<Board<S>>,
+) -> Hardware<S> {
+    let ipc = Vec.new_linear<Transport>()
+    if cx.profile == .Wii { ipc.push_linear(Transport.new(config.bluetooth_address)) }
+    Hardware {
+        cx: move cx
+        services: Services {}
+        ipc: move ipc
+        port_bytes: 0
+        gather: [0; 33]
+        config
+        interface: [0; 12]
+        memory_registers: std.Vec.filled(0x80, 0u8)
+        sound: hw_dsp.Dsp.new()
+        reset: false
+        disc_present: true
+        cover_open: false
+        video: hw_graphics.Video.new()
+        drive: Drive.new(disc_size)
+        serial: Serial.new()
+        external: External.new(config, move rom)
+        audio: hw_dsp.Audio.new()
+        others_interrupt: false
+        frame_shown: false
+        quanta: .None
+        judges_shape: false
+        video_due: .None
+    }
+}
+
+pub fn Hardware.release<S>(move h: Hardware<S>) {
+    let Hardware { ipc, .. } = move h
+    ipc.drain_with() { move transport => Transport.release(move transport) }
+}
+
+@inline
+fn Hardware.is_wii<S>(h: Hardware<S>) -> bool { !h.ipc.is_empty() }
+
+@inline
+pub fn Hardware.sound_enabled<S>(h: Hardware<S>) -> bool { h.interface[1] & SOUND_CAUSE != 0 }
+
+// Interrupts.
+
+priv fn Hardware.other_causes<S: render.Sink>(h: Hardware<S>) -> u32 {
+    let services = h.is_wii() && h.ipc[0].interrupt()
+    h.interface[0] | h.cx.machine.graphics[0].cause() | number(h.drive.interrupt()) << 2 | number(h.serial.interrupt()) << 3
+        | number(h.external.interrupt()) << 4 | number(h.audio.interrupt()) << 5 | number(h.video.interrupt()) << 8
+        | number(services) << 14 | number(!h.reset) << 16
+}
+
+fn Hardware.causes<S: render.Sink>(h: Hardware<S>) -> u32 { h.other_causes() | number(h.sound.interrupt()) << 6 }
+
+/// Looks again at the interrupt causes that the DSP's processor cannot change. Call it after anything
+/// else that ran.
+pub fn Hardware.refresh_interrupt<S: render.Sink>(mut h: Hardware<S>) {
+    let mask = h.interface[1]
+    h.others_interrupt = mask != 0 && h.other_causes() & mask != 0
+}
+
+/// Whether the devices hold the processor's external interrupt line.
+@inline
+pub fn Hardware.interrupt<S>(h: Hardware<S>) -> bool { h.others_interrupt || (h.sound_enabled() && h.sound.interrupt()) }
+
+// Switches and buttons.
+
+/// Looks at the console's switches and pins, as at the start of a run.
+pub fn Hardware.look_at_switches<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
+    let switches = Outlet.read_switches()
+    let signals = Outlet.read_signals()
+    h.set_switches(switches, signals)
+}
+
+pub fn Hardware.set_switches<S: render.Sink>(mut h: Hardware<S>, switches: Switches, signals: ExternalSignals) {
+    let pressed = switches.reset_pressed && !h.reset
+    if pressed { h.interface[0] |= 2 }
+    let closed = (h.cover_open || !h.disc_present) && !switches.cover_open && switches.disc_present
+    h.reset = switches.reset_pressed
+    h.disc_present = switches.disc_present
+    h.cover_open = switches.cover_open
+    h.drive.set_cover(switches.cover_open)
+    h.external.set_signals(signals)
+    h.refresh_interrupt()
+    if !h.is_wii() { return }
+    if pressed { h.press_button(.Reset) }
+    if closed { h.ipc[0].close_cover(h.services, h.cx.time) }
+}
+
+pub fn Hardware.press_button<S>(mut h: Hardware<S>, button: wii.services.Button) {
+    if h.is_wii() { h.ipc[0].press_button(button, h.cx.time) }
+}
+
+// Time.
+
+/// When each device next needs `run_event`; `u64.MAX` stands for never.
+pub fn Hardware.next_events<S: render.Sink>(mut h: Hardware<S>) -> [u64; 18] {
+    let hz = h.cx.hz
+    let video = h.video_due ?? h.video.deadline(hz)
+    h.video_due = .Some(video)
+    let requests: [u64; 3] = if h.is_wii() { h.ipc[0].deadlines() } else { [u64.MAX; 3] }
+    let sound = h.sound.deadlines()
+    let times: [u64; 18] = [
+        video, h.serial.poll_deadline(), h.serial.transfer_deadline(), h.audio.deadline(hz), h.drive.deadline(),
+        requests[0], requests[1], requests[2],
+        sound[0], sound[1], sound[2], sound[3], sound[4], sound[5],
+        h.cx.machine.graphics[0].deadline(), sound[6], u64.MAX, h.external.card_deadline(),
+    ]
+    let first = u64.MAX
+    for time in times { first = std.num.min(first, time) }
+    times[PROCESSOR_EVENT] = h.sound.processor_deadline(h.sound_enabled(), h.is_wii(), first) ?? u64.MAX
+    times
+}
+
+/// Does what is due at `cx.time`. May ask for a disc read, whose end `complete_read` takes.
+pub fn Hardware.run_event<S: render.Sink>(mut h: Hardware<S>, event: u64) -> Option<ReadRequest> needs { Host } {
+    let _ = h.sync_sound()
+    h.cx.machine.flush()
+    let read = h.do_event(event)
+    h.cx.machine.flush()
+    read
+}
+
+fn Hardware.do_event<S: render.Sink>(mut h: Hardware<S>, event: u64) -> Option<ReadRequest> needs { Host } {
+    let (time, hz) = (h.cx.time, h.cx.hz)
+    let ready = h.disc_present && !h.cover_open
+    match event {
+        0 => h.run_field()
+        1 => h.serial.run_poll(time, hz, h.video.fields())
+        2 => h.serial.finish_transfer(time, h.video.fields())
+        3 => h.audio.service(time, hz)
+        4 => return h.drive.service(mut h.cx, h.disc_present)
+        5 => {
+            h.sample_remotes()
+            h.ipc[0].acknowledge(mut h.cx, h.services, ready)
+            h.look_at_shape()
+        }
+        6 => {
+            let read = h.ipc[0].complete(mut h.cx, h.services, ready)
+            h.look_at_shape()
+            return read
+        }
+        7 => h.ipc[0].relaunch(mut h.cx)
+        14 => h.cx.machine.graphics[0].service(time)
+        15 => h.serve_sound(6)
+        17 => h.external.advance_cards(time)
+        _ => h.serve_sound(event - 8)
+    }
+    .None
+}
+
+priv fn Hardware.run_field<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
+    let field = h.video.fields()
+    h.cx.memory.time = h.cx.time
+    h.video_due = .None
+    let events = h.video.service(h.cx.hz, mut h.cx.machine.graphics[0], mut h.cx.memory)
+    take_lines(mut h.cx)
+    if events.started is .Some(start) { h.serial.start_field(start) }
+    if events.cancel_polls { h.serial.cancel_polls() }
+    if events.wide is .Some(wide) { Outlet.shape_window(wide) }
+    if events.yield_now { h.cx.machine.requests.yield_now = true }
+    let frames = h.cx.machine.graphics[0].take_frames()
+    if !frames.is_empty() { h.frame_shown = true }
+    for frame in frames { Outlet.show_frame(frame) }
+    if h.video.fields() != field && h.is_wii() { h.sample_remotes() }
+}
+
+priv fn Hardware.sample_remotes<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
+    h.ipc[0].sample_remotes(h.video.fields(), h.services, h.cx.memory.mem1.all(), h.cx.time, h.cx.hz)
+}
+
+/// Judges the picture's shape for the window from now on. With `console_only` only a console set to 16:9
+/// gives a wide one.
+pub fn Hardware.judge_shape<S: render.Sink>(mut h: Hardware<S>, console_only: bool) {
+    h.judges_shape = true
+    h.cx.machine.graphics[0].watch_draws(h.cx.memory.mem1.len(), h.cx.memory.mem2.len())
+    h.cx.machine.graphics[0].detect_aspect(console_only)
+    h.look_at_shape()
+}
+
+/// Whether the display wants the picture's shape looked for. A Wii has one without that too: its setting.
+pub fn Hardware.look_for_shape<S: render.Sink>(mut h: Hardware<S>, searches: bool) {
+    if searches || h.is_wii() { h.judge_shape(!searches) } else { h.cx.machine.graphics[0].set_aspect_detection(false) }
+}
+
+/// Whether display lists run again without being compared while nothing writes to them (`hw_graphics.Graphics.follow_lists`).
+pub fn Hardware.follow_lists<S: render.Sink>(mut h: Hardware<S>, follows: bool) { h.cx.machine.graphics[0].follow_lists(follows) }
+
+/// Only requests to the system software change its settings.
+fn Hardware.look_at_shape<S>(mut h: Hardware<S>) {
+    if h.judges_shape && h.is_wii() { h.cx.memory.widescreen = h.ipc[0].widescreen_preference() }
+}
+
+/// Tells that the read asked for is in memory, or failed. Returns false when none was open.
+pub fn Hardware.complete_read<S: render.Sink>(mut h: Hardware<S>, success: bool) -> bool needs { Host } {
+    if h.drive.is_waiting() {
+        h.drive.complete_read(success, h.cx.address_mask())
+        return true
+    }
+    let done = h.is_wii() && h.ipc[0].complete_read(success, mut h.cx, h.services)
+    h.cx.machine.flush()
+    done
+}
+
+// The DSP's processor.
+
+/// Runs it up to `cx.time`. `next_device` is the earliest other deadline. Returns its own next
+/// deadline, and whether others or the interrupt line changed.
+pub fn Hardware.run_sound<S: render.Sink>(mut h: Hardware<S>, next_device: u64) -> (u64, bool) needs { Host } {
+    let changed = h.sync_sound()
+    h.cx.machine.flush()
+    (h.sound.processor_deadline(h.sound_enabled(), h.is_wii(), next_device) ?? u64.MAX, changed)
+}
+
+/// Its next step while each step is due at its own cycle (spec 05 section 4: the CPU is served at the
+/// steps where an interrupt could be taken).
+pub fn Hardware.sound_step<S>(h: Hardware<S>) -> Option<u64> {
+    if h.sound.stepped_with_cpu(h.sound_enabled()) { h.sound.next_step() } else { .None }
+}
+
+/// The first such step that the CPU, now at `time`, could still be served at.
+pub fn Hardware.sound_slot<S>(h: Hardware<S>, time: u64) -> Option<u64> {
+    if h.sound.stepped_with_cpu(h.sound_enabled()) { h.sound.next_cpu_slot(time) } else { .None }
+}
+
+/// Runs the steps up to `cx.time` as if each had been served at its cycle.
+pub fn Hardware.catch_up_sound<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
+    if h.sound_step() is .Some(step) { if step <= h.cx.time { let _ = h.sync_sound() } }
+    h.cx.machine.flush()
+}
+
+/// The DSP's batches end at multiples of this many cycles.
+priv const DSP_STEP: u64 = 6
+
+/// Schedules the DSP coarsely from the start on: in quanta of `milliseconds`, or shorter while the CPU
+/// and the DSP exchange mail (spec 05 section 9).
+pub fn Hardware.run_in_quanta<S>(mut h: Hardware<S>, milliseconds: f64) {
+    let pages = hw_dsp.Dirty.new(h.cx.memory.mem1.len(), h.cx.memory.mem2.len(), hw_dsp.AUX_SIZE)
+    h.cx.memory.changes = hw_dsp.Changes { recording: .Pages, pages }
+    h.start_quanta(quantum_cycles(milliseconds, h.cx.hz), quantum_cycles(0.1, h.cx.hz), 0)
+}
+
+priv fn quantum_cycles(milliseconds: f64, hz: u32) -> u64 {
+    let cycles = std.num.max((milliseconds / 1000.0 * hz.to_f64()).round().to_u64(), DSP_STEP)
+    cycles - cycles % DSP_STEP
+}
+
+/// Runs the DSP in quanta from `last_end` on. `cx.memory.changes` must record pages.
+pub fn Hardware.start_quanta<S>(mut h: Hardware<S>, cycles: u64, mailbox_cycles: u64, last_end: u64) {
+    h.quanta = .Some((cycles, mailbox_cycles))
+    h.sound.start_quanta(cycles, mailbox_cycles, last_end)
+}
+
+pub fn Hardware.stop_quanta<S>(mut h: Hardware<S>) -> Option<u64> {
+    h.quanta = .None
+    h.sound.stop_quanta()
+}
+
+pub fn Hardware.advance_quantum<S: render.Sink, E: hw_dsp.Executor>(mut h: Hardware<S>, mut executor: E, launch: bool) -> Result<(), str> needs { Host } {
+    if launch && hw_dsp.Machine.defers_copies(h.cx.machine) { h.await_copies(.None) }
+    let result = h.sound.advance_quantum(mut h.cx, mut executor, launch, h.audio.dsp_rate())
+    h.cx.machine.flush()
+    result
+}
+
+// The graphics port.
+
+/// Takes bytes stored to the port, at most 32. Returns false when a block of them fell outside memory.
+@inline
+pub fn Hardware.append_port<S: render.Sink>(mut h: Hardware<S>, bytes: [u8]) -> bool needs { Host } {
+    h.port_bytes += bytes.len()
+    if hw_graphics.gather_append(mut h.gather, bytes) { return true }
+    h.cx.memory.time = h.cx.time
+    let good = h.cx.machine.graphics[0].append(mut h.gather, bytes, mut h.cx.memory)
+    take_lines(mut h.cx)
+    h.cx.machine.flush()
+    good
+}
+
+/// The same for a DMA from the locked cache.
+pub fn Hardware.append_transfer<S: render.Sink>(mut h: Hardware<S>, bytes: [u8]) needs { Host } {
+    h.cx.machine.graphics[0].attribute_dma(bytes.len(), h.gather)
+    let _ = h.append_port(bytes)
+}
+
+/// Takes a whole block when none waits in front of the port, and tells what has to follow.
+pub fn Hardware.append_block<S: render.Sink>(mut h: Hardware<S>, block: [u8; 32]) -> hw_graphics.BurstEnd needs { Host } {
+    if h.gather[32] != 0 || h.cx.memory.reservation.is_some() || !h.cx.machine.graphics[0].passes_bursts(h.cx.address_mask()) {
+        return if h.append_compiled(block) { .Changed } else { .Same }
+    }
+    h.port_bytes += 32
+    let time = h.cx.time
+    let gathered = h.cx.machine.graphics[0].gather_burst(block, time, mut h.cx.memory)
+    let result = if gathered is .Some(end) { end } else {
+        h.cx.machine.graphics[0].exchange_memory(mut h.cx.memory)
+        let end = h.cx.machine.graphics[0].pass_burst(block, time, h.cx.memory.widescreen)
+        h.cx.machine.graphics[0].exchange_memory(mut h.cx.memory)
+        end
+    }
+    if result != .Quiet { h.pass_log() }
+    result
+}
+
+/// Hands over what a block left for the host.
+fn Hardware.pass_log<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
+    for line in h.cx.machine.graphics[0].take_log() { h.cx.machine.outgoing.push(.Line(line.clone())) }
+    h.cx.machine.flush()
+}
+
+/// The same for a store of compiled code. Returns whether a deadline or the interrupt line changed.
+priv fn Hardware.append_compiled<S: render.Sink>(mut h: Hardware<S>, bytes: [u8]) -> bool needs { Host } {
+    let (cause, deadline) = (h.cx.machine.graphics[0].cause(), h.cx.machine.graphics[0].deadline())
+    !h.append_port(bytes) || h.cx.machine.graphics[0].cause() != cause || h.cx.machine.graphics[0].deadline() != deadline
+}
+
+/// Takes bytes stored to the address that the processor redirects through its gather pipe.
+pub fn Hardware.append_memory<S: render.Sink>(mut h: Hardware<S>, address: u32, bytes: [u8]) needs { Host } {
+    h.cx.memory.time = h.cx.time
+    h.cx.machine.graphics[0].append_ram(address, bytes, mut h.cx.memory)
+    take_lines(mut h.cx)
+    h.cx.machine.flush()
+}
+
+pub fn Hardware.discard_port<S: render.Sink>(mut h: Hardware<S>) { h.cx.machine.graphics[0].discard_gather(mut h.gather) }
+
+pub fn Hardware.port_bytes<S>(h: Hardware<S>) -> u64 { h.port_bytes }
+
+// Memory cards and services.
+
+/// Puts a card in a slot. Returns false when no card has an image of this size.
+pub fn Hardware.insert_card<S>(mut h: Hardware<S>, slot: u64, move image: Vec<u8>) -> bool {
+    h.external.insert_card(slot, move image, h.cx.hz)
+}
+
+pub fn Hardware.card_image<S>(h: Hardware<S>, slot: u64) -> [u8] from { h } { h.external.card_image(slot) }
+
+/// Whether the card in a slot was written since `note_card_saved`. None without a card.
+pub fn Hardware.card_commands<S>(h: Hardware<S>, slot: u64) -> Option<Vec<(u8, u64)>> { h.external.card_commands(slot) }
+pub fn Hardware.card_is_changed<S>(h: Hardware<S>, slot: u64) -> Option<bool> { h.external.card_is_changed(slot) }
+
+/// The host has kept the image of the card.
+pub fn Hardware.note_card_saved<S>(mut h: Hardware<S>, slot: u64) { h.external.note_card_saved(slot) }
+
+/// Sets the Wii's services up for a title. Returns false on a GameCube.
+pub fn Hardware.initialize_services<S>(mut h: Hardware<S>, disc: wii.services.DiscInfo) -> bool {
+    if !h.is_wii() { return false }
+    h.ipc[0].initialize(disc)
+    h.services.environment = .Some(wii.services.Environment {
+        disc: disc.clone()
+        device_id: h.config.wii_device_id
+        bytes_per_second: h.config.disc_bytes_per_second
+        seek_us: h.config.disc_seek_us
+    })
+    true
+}
+
+/// Fills the storage area with what the host stored, then with the files that a title needs, and looks
+/// for the keys of the title's Remote library.
+pub fn Hardware.boot_storage<S>(
+    mut h: Hardware<S>,
+    move initial: Vec<wii.storage.Change>,
+    files: wii.services.BootFiles,
+    executable: Option<Executable>,
+) -> () fails { wii.storage.Error } {
+    h.services.key_block = h.ipc[0].boot_storage(move initial, files, executable)?
+    h.look_at_shape()
+}
+
+/// Whether `storage_changes` without `flush` would give any.
+pub fn Hardware.has_storage_changes<S>(h: Hardware<S>) -> bool { h.is_wii() && h.ipc[0].has_storage_changes() }
+
+/// What the host should store. With `flush` also what the guest has not closed yet.
+pub fn Hardware.storage_changes<S>(mut h: Hardware<S>, flush: bool) -> Vec<wii.storage.Change> {
+    if h.is_wii() { h.ipc[0].storage_changes(flush) } else { [] }
+}
+
+/// Starts the title in progressive scan when it can: returns the byte that its settings then have.
+pub fn Hardware.boot_progressive<S>(mut h: Hardware<S>, progressive: bool) -> Option<u8> {
+    if h.is_wii() { h.ipc[0].boot_progressive(progressive) } else { .None }
+}
+
+/// Installs a title in the storage area, before `boot_storage`.
+pub fn Hardware.install_channel<S>(
+    mut h: Hardware<S>,
+    title: u64,
+    metadata: [u8],
+    ticket: [u8],
+    contents: [wii.services.Content],
+) -> () fails { wii.storage.Error } {
+    h.ipc[0].install_channel(title, metadata, ticket, contents)?
+}
+
+/// Whether `wii_reads` would give any.
+pub fn Hardware.has_wii_reads<S>(h: Hardware<S>) -> bool { h.is_wii() && !h.ipc[0].reads.is_empty() }
+
+/// The disc reads that the title's requests wait for, with their numbers.
+pub fn Hardware.wii_reads<S>(h: Hardware<S>) -> Vec<(u64, wii.services.DiscRead)> {
+    if h.is_wii() { h.ipc[0].wii_reads() } else { [] }
+}
+
+/// Takes what such a read gave, or `.None` when it failed. Returns false when there is none.
+pub fn Hardware.complete_wii_read<S>(mut h: Hardware<S>, id: u64, move data: Option<Vec<u8>>) -> bool {
+    h.is_wii() && h.ipc[0].complete_wii_read(id, move data, h.cx.time, h.services)
+}
+
+pub fn Hardware.plug_extension<S>(mut h: Hardware<S>, index: u64, kind: extension.Kind, motion_plus: bool) {
+    if h.is_wii() { h.ipc[0].plug_extension(index, kind, motion_plus, h.cx.time, h.cx.hz) }
+}
+
+/// The title places a cursor with its Remote library's routine.
+pub fn Hardware.cursor_called<S>(mut h: Hardware<S>, call: CursorCall) { if h.is_wii() { h.ipc[0].cursor_gain.called(call) } }
+
+/// For each Remote, how often the title used extension keys that are not known.
+pub fn Hardware.unknown_extension_keys<S>(h: Hardware<S>) -> [u64; 4] {
+    if h.is_wii() { h.ipc[0].unknown_extension_keys() } else { [0; 4] }
+}
+
+/// What went through the Bluetooth module, as JSON for the report, or `null`.
+pub fn Hardware.bluetooth_report<S>(h: Hardware<S>) -> Vec<u8> {
+    let w = saved.Writer.new()
+    if h.is_wii() { h.ipc[0].bluetooth.adapter.traffic().write_to(mut w) } else { w.null() }
+    saved.Writer.into_vec(move w)
+}
+
+/// How often each command was sent to the Bluetooth module.
+pub fn Hardware.bluetooth_commands<S>(h: Hardware<S>) -> Vec<(u16, u64)> {
+    if h.is_wii() { [(entry.opcode, entry.count) for entry in h.ipc[0].bluetooth.adapter.counts()] } else { [] }
+}
+
+/// Whether the title chose a picture that is not interlaced.
+pub fn Hardware.chose_non_interlaced<S>(h: Hardware<S>) -> bool { h.video.chose_non_interlaced() }

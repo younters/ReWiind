@@ -1,0 +1,3985 @@
+/// Direct Play regions (spec 05g §4). The countdown describes the beginning
+/// of the block until its last instruction succeeds. Full-tier loops keep integer
+/// registers in Wasm locals across iterations, and small looping regions throughout.
+namespace wasm_emit
+
+// The parameters of a direct function after the machine and the entry.
+const CD: u32 = 2
+const BASE: u32 = 3
+const EXPECTED: u32 = 4
+const DEPTH: u32 = 5
+/// Stops nested calls (`WASM_PLAY_CALL_DEPTH` in the runtime).
+const CALL_DEPTH: i32 = 16
+/// `region_abi::PLAY_SERVICE_EDGE`.
+const SERVICE_EDGE: u32 = 2
+/// The countdown of a function that has unwound to dispatch.
+const STOPPED: i32 = -0x8000_0000
+/// The most blocks a loop with inner branches may have to be emitted as one Wasm loop.
+const MAX_LOOP_BLOCKS: u64 = 17
+
+/// Byte-swap each 32-bit lane: one instruction (`rev32`) where the engine recognises it.
+const SWAP_WORDS: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]
+/// The first single, and the first two, in both halves.
+const REPEAT_ONE: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+const REPEAT_TWO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]
+
+/// What the region's shared exit does with the recorded cause. Other values are abort kinds.
+const EXIT_UNWIND: i32 = -1
+/// A callee already recorded why it stopped.
+const EXIT_UNWOUND: i32 = -2
+
+/// Twice the bits of an infinite double.
+const INFINITY_TWICE: i64 = -0x20_0000_0000_0000
+/// Twice the bits of the doubles that are half the least subnormal single and the least normal one.
+const HALF_MIN: u64 = (1023 - 150) << 53
+const MIN_NORMAL: u64 = (1023 - 126) << 53
+
+/// What an entry inside a region looks up.
+@derive(Copy)
+struct Entries {
+    offsets: Option<Table>
+    single_checks: Option<Table>
+}
+
+/// The direct function of a region, and the shard's facts back.
+fn lower_direct(
+    move env: Env, region_: recompiler.CompiledRegion, links: [recompiler.Links], entries: Entries,
+    plan: Option<SinglePlan>, compact: bool,
+) -> (FuncBody, Env) {
+    let regs = recompiler.RegionLocals.analyze(region_)
+    if compact {
+        regs = recompiler.RegionLocals { has_memory: regs.has_memory, ..recompiler.RegionLocals.default() }
+    } else if env.direct.inlined_accesses(region_, links).any {
+        regs.has_memory = true
+    }
+    let l = Lowerer.new(6, move env, true, compact, regs, links)
+    l.play_body(region_, links, entries, plan)
+    l.f.i32_const(0)
+    (move l.f, move l.env)
+}
+
+/// The words from block `head` to the end of block `latch`, unless there is a gap between them.
+fn loop_words(blocks: [recompiler.RegionBlock], head: u64, latch: u64) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let next = blocks[head].offset
+    for block in blocks[head..latch + 1] {
+        if block.offset != next || block.insns.any({ ins => ins.moving.is_some() }) { return [] }
+        for ins in block.insns { words.push(ins.word) }
+        next = block.offset + 4 * block.insns.len().to_u32()
+    }
+    words
+}
+
+fn copies_or_fills(blocks: [recompiler.RegionBlock], head: u64, latch: u64) -> Option<recompiler.MemLoop> {
+    recompiler.mem_loop(blocks[head].offset, loop_words(blocks, head, latch))
+}
+
+// Compact functions keep all guest registers in Machine. The shared
+// helper can therefore commit the result, update RA and report a precise
+// partial-block exit without a site-local copy of any of those paths.
+fn Lowerer.compact_access(mut l: Lowerer, cx: Cx, op: ppc.Transfer, offset: u64) {
+    if !l.compact {
+        // The helper finds a stored value in `Machine`. A load it completes before it
+        // stops must not be overwritten by a pending older value.
+        let r = op.register
+        if !(op.kind is .Float(_)) {
+            let pending = l.regs.pending & 1u64 << r.to_u64()
+            l.store_reg_mask(pending)
+            l.regs.pending &= ~pending
+        }
+    }
+    l.f.local_get(P_M)
+    l.push_address(op.address)
+    l.f.local_get(CD)
+    l.push_pc(cx.off)
+    l.f.i32_const(((cx.total << 16) | offset).to_i32())
+    l.f.local_get(DEPTH)
+    l.f.i32_const(op.register.to_i32())
+    l.f.i32_const(if op.update && op.address.base is .Some(base) { base.to_i32() } else { -1 })
+    l.f.invoke(l.env.fns.access(op.kind, op.store))
+    if l.compact {
+        l.f.br_if_rare_to(l.d_abort)
+    } else {
+        let _ = l.f.if_(.Empty)
+        l.f.cold()
+        l.f.i32_const(EXIT_UNWOUND) // helper already recorded the abort
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.leave()
+        l.f.end()
+        // Full-tier windows cache GPRs across the join.
+        assert !op.update
+        if !op.store {
+            // The helper wrote `Machine`. The next use reloads the local.
+            if (op.kind is .Float(_)) {
+                l.forget_fprs(reg_bit(op.register))
+            } else {
+                l.known[op.register.to_u64()] = .None
+                l.regs.valid &= ~(1u64 << op.register.to_u64())
+            }
+        }
+        l.play_reload_mem_and_dsp()
+    }
+}
+
+fn Lowerer.play_memory_setup(mut l: Lowerer, has_store: bool) {
+    l.mload_ptr(l.env.lay.mem1)
+    l.f.local_set(l.loc.mem1)
+
+    if has_store {
+        l.mload_ptr(l.env.lay.watched1)
+        l.f.local_set(l.loc.watched1)
+        l.has_watched_setup = true
+        if l.loc.dsp_dirty.is_none() {
+            l.loc.dsp_dirty = .Some(l.f.alloc_local(.I32))
+        }
+    }
+    if l.env.wii {
+        l.mload_ptr(l.env.lay.mem2)
+        l.f.local_set(l.loc.mem2)
+        if has_store {
+            l.mload_ptr(l.env.lay.watched2)
+            l.f.local_set(l.loc.watched2)
+        }
+    }
+    l.has_mem_setup = true
+    l.play_reload_controls()
+}
+
+fn Lowerer.play_reload_mem_mask(mut l: Lowerer) {
+    if l.has_mem_setup {
+        l.mload_i8(l.env.lay.fast_mem_mask)
+        l.f.i32_const((~l.env.lay.fifo_mapped).to_i32())
+        l.f.i32_and()
+        l.f.local_set(l.loc.mem_mask)
+        l.close_pointers()
+    }
+}
+
+fn Lowerer.play_reload_mem_and_dsp(mut l: Lowerer) {
+    l.play_reload_mem_mask()
+    if l.has_mem_setup
+        && l.loc.dsp_dirty is .Some(loc)
+    {
+        l.mload_i64(l.env.lay.dsp_dirty)
+        l.f.i64_const(0)
+        l.f.i64_ne()
+        l.f.local_set(loc)
+    }
+}
+
+fn Lowerer.play_reload_controls(mut l: Lowerer) {
+    l.play_reload_mem_and_dsp()
+    if l.loc.hid2_pse is .Some(loc) {
+        l.mload_i32(l.env.lay.spr + 4 * 920)
+        l.f.i32_const(ppc.HID2_PSE.to_i32())
+        l.f.i32_and()
+        l.f.local_set(loc)
+    }
+}
+
+fn Lowerer.deadline(mut l: Lowerer) {
+    l.mload_i64(l.env.play_lay.deadline)
+}
+
+/// Bring the registers to the state every block of the region starts with.
+fn Lowerer.match_targets(mut l: Lowerer, targets: [u64]) {
+    for target in targets {
+        assert l.proven_at(target) & ~l.regs.proven_single == 0
+    }
+    l.publish_unheld()
+    l.load_regs(l.held.valid & ~l.regs.valid)
+}
+
+/// Publish every pending register that the region does not hold across its blocks.
+fn Lowerer.publish_unheld(mut l: Lowerer) {
+    let store = l.regs.pending & ~l.held.pending
+    l.store_reg_mask(store)
+    l.regs.pending &= ~store
+}
+
+/// Hold every integer register of a small looping region in its local throughout, and
+/// treat each one it writes as pending. Calls would make every block publish and reload
+/// them, and a large region would keep them live past too many cold paths.
+fn Lowerer.hold_for_region(mut l: Lowerer, blocks: [recompiler.RegionBlock]) {
+    if l.compact || blocks.len < 2 || blocks.len > 12 { return }
+    let loops = false
+    let read: u64 = 0
+    let written: u64 = 0
+    for index in 0..blocks.len {
+        if blocks[index].branch_target is .Some(target) && target.to_u64() <= index { loops = true }
+        for ins in blocks[index].insns {
+            match ins.op {
+                .Branch(br) => if br.link && !(br.target is .Relative(4)) { return }
+                .Memory(op) => if op.kind is .Multiple { return }
+                _ => {}
+            }
+        }
+        let masks = recompiler.block_int_masks(blocks[index])
+        read |= masks.read
+        written |= masks.write
+    }
+    if !loops { return }
+    if (read | written).popcount() <= 16 {
+        l.load_regs(read | written)
+        l.held = RegState {
+            valid: l.regs.valid,
+            pending: l.regs.valid & written,
+            ..RegState.default()
+        }
+    }
+}
+
+/// Publish every pending register and leave through the region's shared exit.
+fn Lowerer.leave(mut l: Lowerer) {
+    l.store_pending()
+    l.f.br_to(l.d_abort)
+}
+
+/// Service may have run guest code or changed registers from outside, so nothing it
+/// returns to is proven (spec 05 §10.3). Confirm what the code at `offset` relies on, or
+/// go back to dispatch. Every register is in `Machine` here.
+fn Lowerer.confirm_singles(mut l: Lowerer, mask: u32, offset: u32) {
+    if mask == 0 {
+        return
+    }
+    l.f.local_get(P_M)
+    if l.env.lay.fpr != 0 {
+        l.f.i32_const(l.env.lay.fpr.to_i32())
+        l.f.i32_add()
+    }
+    l.f.i32_const(mask.to_i32())
+    l.f.invoke(l.env.fns.check_singles)
+    l.f.i32_eqz()
+    let _ = l.f.if_(.Empty)
+    l.push_pc(offset)
+    l.f.local_set(l.loc.exit_target)
+    l.unwind(.Service)
+    l.f.end()
+}
+
+fn Lowerer.unwind(mut l: Lowerer, cause: recompiler.PlayUnwind) {
+    l.f.cold()
+    if l.play_abort_trampoline {
+        l.f.i32_const(cause.number().to_i32())
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.i32_const(EXIT_UNWIND)
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.leave()
+        return
+    }
+    l.store_pending()
+    l.f.args([P_M, CD, l.loc.exit_target])
+    l.f.i32_const(cause.number().to_i32())
+    l.f.local_get(DEPTH)
+    l.f.invoke(l.env.fns.unwind)
+    l.f.return_()
+}
+
+// Runtime service already synchronized time and PC on this path.
+fn Lowerer.stop(mut l: Lowerer, cause: recompiler.PlayUnwind) {
+    l.f.cold()
+    let off = l.env.play_lay.unwinds + 8 * cause.number()
+    l.f.local_get(DEPTH)
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(P_M)
+    l.mload_i64(off)
+        l.f.i64_const(1)
+        l.f.i64_add()
+    l.f.i64_store(3, off)
+    l.f.end()
+    l.ret_const(STOPPED)
+}
+
+fn Lowerer.play_abort(mut l: Lowerer, cx: Cx, completed: u64, kind: u32) {
+    l.record_abort(cx.off, ((cx.total.to_u32()) << 16) | completed.to_u32(), kind)
+}
+
+/// For a slow instruction (kind 2) the info word is the instruction
+/// itself. Other aborts pack the block length and retired prefix.
+fn Lowerer.record_abort(mut l: Lowerer, off: u32, info: u32, kind: u32) {
+    l.f.cold()
+    if l.play_abort_trampoline {
+        l.push_pc(off)
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.i32_const(info.to_i32())
+        l.f.local_set(l.loc.tmp_i32_b)
+        l.f.i32_const(kind.to_i32())
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.leave()
+        return
+    }
+    l.store_pending()
+    l.f.args([P_M, CD])
+    l.push_pc(off)
+    l.f.i32_const(info.to_i32())
+    l.f.i32_const(kind.to_i32())
+    l.f.local_get(DEPTH)
+    l.f.invoke(l.env.fns.abort)
+    l.f.return_()
+}
+
+fn Lowerer.check_continuation(mut l: Lowerer, offset: u32) {
+    l.mload_i32(l.env.play_lay.stale)
+    l.mload_i8(l.env.lay.entry_check_needed)
+    l.f.i32_or()
+    let _ = l.f.if_(.Empty)
+    l.push_pc(offset)
+    l.f.local_set(l.loc.exit_target)
+    l.unwind(.Invalidation)
+    l.f.end()
+}
+
+fn Lowerer.service(mut l: Lowerer, cycles: i32, flags: u32, cause: recompiler.PlayUnwind) {
+    l.f.cold()
+    l.store_pending()
+
+    l.f.args([P_M, CD])
+    l.deadline()
+    l.f.local_get(l.loc.exit_target)
+    l.f.i32_const(cycles)
+    l.f.i32_const(flags.to_i32())
+    l.f.invoke(l.env.fns.block_service)
+    l.f.local_tee(CD)
+    l.f.i32_const(STOPPED)
+    l.f.i32_eq()
+    let _ = l.f.if_(.Empty)
+    l.stop(cause)
+    l.f.end()
+    l.play_reload_controls()
+}
+
+fn Lowerer.play_body(
+    mut l: Lowerer,
+    region_: recompiler.CompiledRegion,
+    links: [recompiler.Links],
+    entries: Entries,
+    plan: Option<SinglePlan>,
+) {
+    l.f.local_get(DEPTH)
+    l.f.i32_const(CALL_DEPTH)
+    l.f.i32_ge_u()
+    let _ = l.f.if_(.Empty)
+    if l.env.warm_profile {
+        // The profile warmer never supplies a Machine.
+        l.f.local_get(DEPTH)
+        l.f.i32_const(-1)
+        l.f.i32_eq()
+        let _ = l.f.if_(.Empty)
+        l.ret_const(0)
+        l.f.end()
+    }
+    l.f.local_get(BASE)
+    if entries.offsets is .Some(offsets) {
+        entry_offset(mut l.f, offsets)
+        l.f.i32_add()
+    }
+    l.f.local_set(l.loc.exit_target)
+    l.unwind(.Depth)
+    l.f.end()
+
+    let blocks = region_.blocks.view_of()
+    // Interior entries carrying proven-single expectations must confirm all
+    // 64 bits of each expected register before entering (spec 05 §10.3).
+    if entries.single_checks is .Some(checks) && entries.offsets is .Some(offsets) {
+        l.f.local_get(P_ENTRY)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(P_ENTRY)
+        l.f.i32_const(blocks.len.to_i32())
+        l.f.i32_lt_u()
+        let _ = l.f.if_(.Empty)
+        l.f.i32_const_memory_addr(checks.sym, checks.addend)
+        l.f.local_get(P_ENTRY)
+        l.f.i32_const(3)
+        l.f.i32_shl()
+        l.f.i32_add()
+        l.f.local_tee(l.loc.tmp_i32_a)
+        l.f.i32_load(2, 0)
+        l.f.local_tee(l.loc.tmp_i32_b)
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(P_M)
+        if l.env.lay.fpr != 0 {
+            l.f.i32_const(l.env.lay.fpr.to_i32())
+            l.f.i32_add()
+        }
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.invoke(l.env.fns.check_singles)
+        l.f.i32_eqz()
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(P_M)
+        l.f.local_get(CD)
+        l.f.local_get(BASE)
+        entry_offset(mut l.f, offsets)
+        l.f.i32_add()
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_load(2, 4)
+        l.f.i32_const(0)
+        l.f.local_get(DEPTH)
+        l.f.invoke(l.env.fns.abort)
+        l.f.return_()
+        l.f.end()
+        l.f.end()
+        l.f.end()
+        l.f.end()
+    }
+    let has_dcbz = false
+    let region_stores = false
+    // Only a transfer to the same or an earlier block needs the dispatch loop. Without
+    // one, the region is a straight chain of blocks that its entry may join anywhere.
+    let goes_back = false
+    for index in 0..blocks.len {
+        let b = blocks[index]
+        if recompiler.inline_cache(b) is .Some(cache) {
+            let (kind, _) = cache
+            if kind == .Zero { has_dcbz = true }
+        }
+        for target in [b.branch_target, b.fallthrough_target] {
+            if target is .Some(target) && target.to_u64() <= index { goes_back = true }
+        }
+        let body = recompiler.uses_block_body(b)
+        for ins in b.insns {
+            match ins.op {
+                .Memory(op) => {
+                    if op.store { region_stores = true }
+                    // The predicate of the LLVM form. Even scalar single transfers use the
+                    // second lane when PSE is enabled.
+                    if body && op.kind is .Float(4) | .Quantized { .. } { l.play_requires_pse = true }
+                }
+                .Float(op) => if body && op.precision != .Double { l.play_requires_pse = true }
+                _ => {}
+            }
+        }
+    }
+    if l.play_requires_pse && !l.compact {
+        let loc = l.f.alloc_local(.I32)
+        l.loc.hid2_pse = .Some(loc)
+        if !l.reg_locals.has_memory && !has_dcbz {
+            l.mload_i32(l.env.lay.spr + 4 * 920)
+            l.f.i32_const(ppc.HID2_PSE.to_i32())
+            l.f.i32_and()
+            l.f.local_set(loc)
+        }
+    }
+    if !l.compact && l.reg_locals.has_memory || has_dcbz {
+        let leaves = !l.compact && l.env.direct.inlined_accesses(region_, links).stores
+        l.play_memory_setup(has_dcbz || leaves || region_stores)
+    }
+    l.fpr_resident = !l.compact
+    if plan is .Some(plan) {
+        l.entries = plan.blocks.clone()
+        l.hold_for_region(blocks)
+    }
+    // Full code packs every abort and unwind here.
+    l.d_abort = l.f.block(.Empty)
+    l.play_abort_trampoline = !l.compact
+    l.d_dispatch = 0
+    if goes_back {
+        l.d_dispatch = l.f.loop_(.Empty)
+    }
+    if blocks.len > 1 {
+        let invalid = l.f.block(.Empty)
+        for _ in blocks { l.forward.push(l.f.block(.Empty)) }
+        l.forward.reverse()
+        // Calls and tail transfers enter at block 0, so test for it ahead of the switch.
+        l.f.local_get(P_ENTRY)
+        l.f.i32_eqz()
+        l.f.br_if_to(l.forward[0])
+        l.f.local_get(P_ENTRY)
+        let targets: Vec<u32> = []
+        for index in 0..blocks.len { targets.push(index.to_u32()) }
+        l.f.br_table(targets, l.f.rel_depth(invalid))
+    }
+    for index in 0..blocks.len {
+        if blocks.len > 1 {
+            l.f.end()
+            l.forward[index] = 0
+        }
+        l.enter_planned(index)
+        l.play_block(blocks, links, index)
+    }
+    if blocks.len > 1 {
+        l.f.end()
+    }
+    if goes_back {
+        l.f.end()
+    }
+    if l.compact {
+        l.f.end() // end compact access exit
+        l.ret_const(STOPPED)
+    } else {
+        l.ret_const(STOPPED)
+        l.play_abort_trampoline = false
+        l.f.end() // close d_abort
+        let a = l.loc.tmp_i32_a
+        let b = l.loc.tmp_i32_b
+        let kind = l.loc.tmp_i32_c
+        l.f.local_get(kind)
+        l.f.i32_const(0)
+        l.f.i32_lt_s()
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(kind)
+        l.f.i32_const(EXIT_UNWIND)
+        l.f.i32_eq()
+        let _ = l.f.if_(.Empty)
+        l.f.args([P_M, CD, l.loc.exit_target, a, DEPTH])
+        l.f.invoke(l.env.fns.unwind)
+        l.f.return_()
+        l.f.end()
+        l.ret_const(STOPPED)
+        l.f.end()
+        l.f.args([P_M, CD, a, b, kind, DEPTH])
+        l.f.invoke(l.env.fns.abort)
+        l.f.return_()
+    }
+}
+
+/// Start a block with what every edge into it provides.
+fn Lowerer.enter_planned(mut l: Lowerer, index: u64) {
+    l.known = NOTHING_KNOWN
+    l.regs = RegState {
+        proven_single: l.proven_at(index),
+        ..l.held
+    }
+}
+
+fn Lowerer.proven_at(l: Lowerer, index: u64) -> u32 {
+    if index < l.entries.len() { l.entries[index] } else { 0 }
+}
+
+fn Lowerer.play_block(mut l: Lowerer, blocks: [recompiler.RegionBlock], links: [recompiler.Links], index: u64) {
+    let b = blocks[index]
+    let cx = Cx {
+        off: b.offset,
+        total: b.insns.len(),
+    }
+    let cache = recompiler.inline_cache(b)
+    if !recompiler.uses_block_body(b) && cache.is_none() {
+        let ins = b.insns[0]
+        if (ins.op is .ReturnFromInterrupt | .InstructionSync) {
+            l.rfi(cx, ins.word)
+        } else {
+            l.record_abort(cx.off, ins.word, 2)
+        }
+        return
+    }
+    let cycles = (cx.total * l.env.cost).to_i32()
+    if l.try_self_loop(blocks, index, cx, links[index], cycles) {
+        return
+    }
+    l.try_multi_block_loop(blocks, links, index)
+    if b.insns[0].moving is .Some(moving) { l.moving_head(cx, moving) }
+
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.play_abort(cx, 0, 3)
+    l.f.end()
+
+    if cache is .Some(cache) {
+        let (kind, address) = cache
+        let slow = l.f.block(.Empty)
+        let before = l.regs
+        l.cache_access(kind, address, slow)
+        l.debit(cycles)
+        l.fallthrough(b, links[index])
+        l.f.end()
+        l.regs = before
+        l.record_abort(cx.off, b.insns[0].word, 2)
+        return
+    }
+    let last = b.insns[cx.total - 1].op
+    let separate = (last is .Branch(_) | .Special { special: .Msr, write: true, .. })
+    l.emit_body(cx, b.insns.view_of()[..if separate { cx.total - 1 } else { cx.total }])
+    match last {
+        .Branch(branch) => {
+            l.debit(cycles)
+            l.branch(blocks, index, branch, links[index])
+        }
+        .Special {
+            special: .Msr,
+            write: true,
+            reg,
+        } => {
+            l.mtmsr(cx, reg, cycles)
+            l.fallthrough(b, links[index])
+        }
+        _ => {
+            l.debit(cycles)
+            l.fallthrough(b, links[index])
+        }
+    }
+}
+
+/// Push whether `branch` is taken, from the values its condition field compares.
+fn Lowerer.push_test(mut l: Lowerer, compared: Test, branch: ppc.Branch) {
+    let bit = branch.condition & 3
+    let when_set = branch.options & 8 != 0
+    l.push_operand(compared.a)
+    if bit == 2 && compared.b == .Imm(0) {
+        if when_set {
+            l.f.i32_eqz()
+        } else {
+            l.f.i32_const(0)
+            l.f.i32_ne()
+        }
+        return
+    }
+    l.push_operand(compared.b)
+    l.f.compare(bit, when_set, compared.signed)
+}
+
+/// The comparison for condition bit `bit`, or its opposite.
+fn FuncBody.compare(mut f: FuncBody, bit: u8, when_set: bool, signed: bool) {
+    match (bit, when_set, signed) {
+        (0, true, true) => f.i32_lt_s(),
+        (0, true, false) => f.i32_lt_u(),
+        (0, false, true) => f.i32_ge_s(),
+        (0, false, false) => f.i32_ge_u(),
+        (1, true, true) => f.i32_gt_s(),
+        (1, true, false) => f.i32_gt_u(),
+        (1, false, true) => f.i32_le_s(),
+        (1, false, false) => f.i32_le_u(),
+        (2, true, _) => f.i32_eq(),
+        (2, false, _) => f.i32_ne(),
+        _ => assert false,
+    }
+}
+
+/// Push whether the branch that ends block `j` of a planned loop is taken. Returns false
+/// without pushing anything if it always is.
+fn Lowerer.push_loop_condition(mut l: Lowerer, plan: LoopPlan, j: u64, branch: ppc.Branch) -> bool {
+    match plan.tests[j] {
+        .Some(compared) => {
+            l.push_test(compared, branch)
+            true
+        }
+        .None => l.emit_branch_condition(branch),
+    }
+}
+
+/// The comparison itself, whose result something reads.
+fn Lowerer.emit_test(mut l: Lowerer, compared: Test) {
+    l.emit_pure(.Compare { field: compared.field, a: compared.a, b: compared.b, signed: compared.signed })
+}
+
+fn Lowerer.make_deferred(mut l: Lowerer, plan: LoopPlan) {
+    if plan.deferred is .Some(compared) { l.emit_test(compared) }
+}
+
+/// The comparison just before the branch `br` that ends the block, when that tests it alone.
+fn fused_test(b: recompiler.RegionBlock, br: ppc.Branch) -> Option<Test> {
+    let count = b.insns.len()
+    if count < 2 || br.options & 20 != 4 || br.condition & 3 == 3 { return .None }
+    let .Compare { field, a, b: rhs, signed } = b.insns[count - 2].op else { return .None }
+    if field == br.condition >> 2 { .Some(Test { field, a, b: rhs, signed }) } else { .None }
+}
+
+/// Emit a direct structured Wasm `loop` for a self-looping basic block
+/// (`b.branch_target == Some(index)`), keeping all block GPR/CR/LR/CTR/XER
+/// values resident in Wasm locals across iterations, merging budget checks,
+/// and fusing a trailing `cmp` + conditional branch when safe.
+fn Lowerer.try_self_loop(
+    mut l: Lowerer,
+    blocks: [recompiler.RegionBlock],
+    index: u64,
+    cx: Cx,
+    link: recompiler.Links,
+    cycles: i32,
+) -> bool {
+    let b = blocks[index]
+    if l.compact
+        || recompiler.inline_cache(b).is_some()
+        || !recompiler.uses_block_body(b)
+        || !(b.branch_target is .Some(target) && target.to_u64() == index)
+    {
+        return false
+    }
+    let .Branch(br) = b.last_op() else { return false }
+    if br.link {
+        return false
+    }
+    let next = b.offset + 4 * cx.total.to_u32()
+    if recompiler.idle_shape(b.insns).is_some() {
+        return false
+    }
+    if b.fallthrough_target.is_some()
+        && copies_or_fills(blocks, index, index).is_some()
+    {
+        return false
+    }
+    // Skip blocks containing LoadMultiple/StoreMultiple so lmw reload rules stay trivial.
+    if b.insns.any({ i => i.op is .Memory(ppc.Transfer { kind: .Multiple, .. }) }) {
+        return false
+    }
+
+    // Check if we can fuse trailing `Op::Compare` + pure CR conditional `Op::Branch`.
+    let fused = fused_test(b, br)
+    if fused.is_some() {
+        for ins in b.insns.view_of()[..cx.total - 2] {
+            if !(ins.op is .Noop { supervisor: false } | .Assign(_) | .Rotate { .. }) { fused = .None }
+        }
+    }
+
+    let body_end = cx.total - (if fused.is_some() { 2 } else { 1 })
+
+    // Iteration-0 budget check BEFORE entering the loop (so fused CR is untouched if it aborts).
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.play_abort(cx, 0, 3)
+    l.f.end()
+
+    l.hold_for_loop(blocks[index..index + 1])
+    if fused.is_none() {
+        l.try_fp_self_loop(b, index, cx, link, br, cycles)
+    }
+    let held = l.regs
+
+    let lp = l.f.loop_(.Empty)
+    l.known = NOTHING_KNOWN
+    l.emit_body(cx, b.insns.view_of()[..body_end])
+    l.debit(cycles)
+
+    let conditional = if fused is .Some(compared) {
+        l.push_test(compared, br)
+        true
+    } else {
+        l.emit_branch_condition(br)
+    }
+
+    let exit = l.regs
+    if conditional {
+        let _ = l.f.if_(.Empty)
+    }
+    // Single merged back-edge budget/service check:
+    // If `cd < cycles` (when checking budget) or `cd <= 0`:
+    // materialize deferred CR (if fused), flush pending regs, run service if `cd <= 0`,
+    // and abort/service if still `cd < cycles`.
+    l.reset_poll()
+    let threshold = cycles
+    l.f.local_get(CD)
+    l.f.i32_const(threshold)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    if fused is .Some(compared) { l.emit_test(compared) }
+    l.store_pending()
+    l.f.local_get(CD)
+    l.f.i32_const(0)
+    l.f.i32_le_s()
+    let _ = l.f.if_(.Empty)
+    l.f.args([P_M, CD])
+    l.deadline()
+    l.push_pc(next - 4)
+    l.push_pc(b.offset)
+    l.f.invoke(l.env.fns.service)
+    l.f.local_tee(CD)
+    l.f.i32_const(0)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.stop(.Service)
+    l.f.end()
+    l.check_continuation(b.offset)
+    l.confirm_singles(l.proven_at(index), b.offset)
+    l.play_reload_controls()
+    l.f.end()
+
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.play_abort(cx, 0, 3)
+    l.f.end()
+
+    l.f.end()
+    l.rejoin_loop(held)
+    assert held.proven_single & ~l.regs.proven_single == 0
+    l.f.br_to(lp)
+    if conditional {
+        l.f.end()
+    }
+    l.f.end() // end lp
+    l.known = NOTHING_KNOWN
+    l.regs = exit
+
+    // Loop exit (fallthrough): materialize deferred CR if fused.
+    if fused is .Some(compared) { l.emit_test(compared) }
+    if conditional {
+        l.fallthrough(b, link)
+    } else {
+        l.f.unreachable()
+    }
+    true
+}
+
+/// Load every register the loop `body` uses, and treat every register it writes as
+/// pending from its first iteration, so one state holds at every point of the loop.
+fn Lowerer.hold_for_loop(mut l: Lowerer, body: [recompiler.RegionBlock]) {
+    let used: u64 = 0
+    let written: u64 = 0
+    for block in body {
+        let masks = recompiler.block_int_masks(block)
+        used |= masks.read | masks.write
+        written |= masks.write
+    }
+    l.load_regs(used & ~l.regs.valid)
+    l.regs.drop_fprs(NONE)
+    l.regs.pending |= written
+    l.regs.check()
+}
+
+/// Bring the locals back to the state a held loop keeps at every block boundary.
+fn Lowerer.rejoin_loop(mut l: Lowerer, held: RegState) {
+    let extra = l.regs.pending & ~held.pending
+    l.store_reg_mask(extra)
+    l.load_regs(held.valid & ~l.regs.valid)
+    l.regs = RegState {
+        proven_single: l.regs.proven_single,
+        ..held
+    }
+}
+
+/// Specialized fast-FP self-loop: keeps both GPR/CTR and `f32x4` FPR values
+/// resident in Wasm locals across iterations, hoists `FPSCR`/`HID2`/`GQR`/
+/// live-in FPR validation before the loop, and hoists MEM1 `psq_l`/`psq_st`
+/// guards so paired-single load-compute-store loops run with zero
+/// `Machine.fpr` or `Machine.gpr` traffic inside the loop body. Anything it
+/// does not handle falls out to the general loop the caller emits next. The
+/// caller has made every register of the block resident.
+fn Lowerer.try_fp_self_loop(
+    mut l: Lowerer,
+    b: recompiler.RegionBlock,
+    index: u64,
+    cx: Cx,
+    link: recompiler.Links,
+    br: ppc.Branch,
+    cycles: i32,
+) {
+    let body = b.insns.view_of()[..cx.total - 1]
+    let has_fp = false
+    let has_pair = false
+    let gqr_mask = 0u8
+    let psq_base: Option<u8> = .None
+    let psq_min: i32 = 0x7fff_ffff
+    let psq_max: i32 = -0x8000_0000
+    let psq_has_load = false
+    let psq_has_store = false
+    let saw_store = false
+    // Track FPR live-in / written separately for Pair vs Single (reject if one FPR mixes modes).
+    let pair_live_in = 0u32
+    let pair_written = 0u32
+    let single_live_in = 0u32
+    let single_written = 0u32
+
+    let saw_gpr_write = false
+    for ins in body {
+        match ins.op {
+            .Float(op) => {
+                if saw_store || saw_gpr_write {
+                    return
+                }
+                let .Some(reads) = fp_v128_reads(op, true) else {
+                    return
+                }
+                has_fp = true
+                if op.precision == .Pair {
+                    has_pair = true
+                    pair_live_in |= reads & ~pair_written
+                    pair_written |= reg_bit(op.dst)
+                } else {
+                    single_live_in |= reads & ~single_written
+                    single_written |= reg_bit(op.dst)
+                }
+            }
+            .Memory(op) => {
+                let .Quantized { gqr, single: false } = op.kind else {
+                    return
+                }
+                if op.update {
+                    return
+                }
+                let .Some(base) = op.address.base else {
+                    return
+                }
+                let .Imm(off) = op.address.offset else {
+                    return
+                }
+                if psq_base is .Some(prev) {
+                    if prev != base {
+                        return
+                    }
+                } else {
+                    psq_base = .Some(base)
+                }
+                let off = off.to_i32()
+                // A single alignment guard must prove every lane access.
+                if off & 3 != 0 || saw_gpr_write {
+                    return
+                }
+                psq_min = std.num.min(psq_min, off)
+                psq_max = std.num.max(psq_max, off.saturating_add(8))
+                if psq_max.saturating_sub(psq_min) > 32 {
+                    return
+                }
+                gqr_mask |= 1u8 << gqr
+                has_pair = true
+                if op.store {
+                    saw_store = true
+                    psq_has_store = true
+                    pair_live_in |= reg_bit(op.register) & ~pair_written
+                } else {
+                    if saw_store || saw_gpr_write {
+                        return
+                    }
+                    psq_has_load = true
+                    pair_written |= reg_bit(op.register)
+                }
+            }
+            .Assign(_) | .Rotate { .. } => saw_gpr_write = true,
+            .Noop { supervisor: false } => {}
+            _ => return,
+        }
+    }
+    if !has_fp {
+        return
+    }
+    // Keep Pair and Single FPR sets disjoint so each local has a single clear representation.
+    let pair_all = pair_live_in | pair_written
+    let single_all = single_live_in | single_written
+    if pair_all & single_all != 0 {
+        return
+    }
+    // For loop-carried registers (written AND read on a subsequent iteration), include them in live_in.
+    pair_live_in |= pair_written & fp_reads_all(body, true)
+    single_live_in |= single_written & fp_reads_all(body, false)
+
+    let fp_checked = false
+    let pse_checked = false
+    l.emit_fp_available(cx, 0, true, has_pair, mut fp_checked, mut pse_checked)
+
+    let next = b.offset + 4 * cx.total.to_u32()
+    let held = l.regs
+
+    let span_ptr = l.f.local_if(psq_base.is_some())
+    let did_iter = l.f.alloc_local(.I32)
+    let saved_fpr: [Option<u32>; 32] = [.None; 32]
+    for r in 0..32u8 {
+        if (pair_written | single_written) & reg_bit(r) != 0 {
+            saved_fpr[r.to_u64()] = .Some(l.f.alloc_local(.V128))
+        }
+    }
+
+    let fallback_entry = l.f.block(.Empty)
+
+    // The FP control guard above also covers the loop.
+    for gqr in 0..8u8 {
+        if gqr_mask & 1u8 << gqr != 0 {
+            let mask = (if psq_has_store { 7i32 } else { 0 }) | (if psq_has_load { 7i32 << 16 } else { 0 })
+            l.mload_i32(l.env.lay.spr + 4 * (912 + gqr.to_u32()))
+            l.f.i32_const(mask)
+            l.f.i32_and()
+            l.f.br_if(0)
+        }
+    }
+    // Preload and validate all live-in Pair and Single FPRs once before the loop.
+    for r in 0..32u8 {
+        if pair_live_in & reg_bit(r) != 0 {
+            let loc = l.fpr_v128_local(r)
+            l.push_fpr_v128(r)
+            l.f.local_tee(l.loc.tmp_v128_a)
+            l.f.f32x4_demote_f64x2_zero()
+            l.f.local_tee(loc)
+            l.f.local_get(loc)
+            l.f.i8x16_shuffle(REPEAT_TWO)
+            l.f.local_tee(loc)
+            l.f.f64x2_promote_low_f32x4()
+            l.f.local_get(l.loc.tmp_v128_a)
+            l.f.f64x2_ne()
+            l.f.v128_any_true()
+            l.f.br_if(0)
+        } else if single_live_in & reg_bit(r) != 0 {
+            let loc = l.fpr_v128_local(r)
+            l.push_fpr_lane_f64(r, 0)
+            l.f.f64x2_splat()
+            l.f.local_tee(l.loc.tmp_v128_a)
+            l.f.f32x4_demote_f64x2_zero()
+            l.f.local_tee(loc)
+            l.f.local_get(loc)
+            l.f.i8x16_shuffle(REPEAT_ONE)
+            l.f.local_tee(loc)
+            l.f.f64x2_promote_low_f32x4()
+            l.f.local_get(l.loc.tmp_v128_a)
+            l.f.f64x2_ne()
+            l.f.v128_any_true()
+            l.f.br_if(0)
+        }
+    }
+
+    // Fast-FP structured self-loop.
+    l.f.i32_const(0)
+    l.f.local_set(did_iter)
+    let iter_bail = l.f.block(.Empty)
+    let lp = l.f.loop_(.Empty)
+
+    // Save carried FPRs before this iteration modifies them (typically 0-1 v128 copies).
+    for r in 0..32u8 {
+        if saved_fpr[r.to_u64()] is .Some(save) {
+            let loc = l.fpr_v128_local(r)
+            l.f.local_get(loc)
+            l.f.local_set(save)
+        }
+    }
+
+    // Hoisted MEM1 + alignment + watched1 guard for all psq ops in the iteration.
+    if psq_base is .Some(base) && span_ptr is .Some(sp_loc) {
+        let span_len = (psq_max - psq_min).to_u32()
+        let rel_bail = l.f.rel_depth(iter_bail)
+        l.push_reg(.Gpr(base))
+        if psq_min != 0 {
+            l.f.i32_const(psq_min)
+            l.f.i32_add()
+        }
+        l.f.local_tee(l.loc.tmp_i32_a)
+        // Alignment check (psq requires 4-byte aligned address on fast path).
+        l.f.i32_const(3)
+        l.f.i32_and()
+        l.f.br_if(rel_bail)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.i32_const(FOLD)
+        l.f.i32_and()
+        l.f.i32_const(STOPPED)
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c)
+        l.f.i32_const((0x0180_0000 - span_len).to_i32())
+        l.f.i32_gt_u()
+        l.f.br_if(rel_bail)
+        let req_mask = (if psq_has_load { l.env.lay.checked_read1 } else { 0 }) | (if psq_has_store { 2 } else { 0 })
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(req_mask.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(req_mask.to_i32())
+        l.f.i32_ne()
+        l.f.br_if(rel_bail)
+
+        if psq_has_store {
+            l.push_dsp_dirty()
+            l.f.local_get(l.loc.watched1)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_const(8)
+            l.f.i32_shr_u()
+            l.f.i32_add()
+            l.f.i32_load16_u(0, 0)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_const(5)
+            l.f.i32_shr_u()
+            l.f.i32_const(7)
+            l.f.i32_and()
+            l.f.i32_shr_u()
+            l.f.i32_const(3)
+            l.f.i32_and()
+            l.f.i32_or()
+            l.f.br_if(rel_bail)
+        }
+        l.f.local_get(l.loc.mem1)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        l.f.local_set(sp_loc)
+    }
+
+    // Emit body purely in Wasm locals (0 Machine.fpr and 0 Machine.gpr memory ops!).
+    let checked_nan = false
+
+    for ins in body {
+        match ins.op {
+            .Memory(op) => {
+                let sp_loc = must(span_ptr)
+                let .Imm(off) = op.address.offset else {
+                    assert false
+                }
+                let rel = (off.to_i32() - psq_min).to_u32()
+                let loc = l.fpr_v128_local(op.register)
+                if op.store {
+                    if !checked_nan {
+                        l.check_nan(pair_written | single_written, iter_bail)
+                        checked_nan = true
+                    }
+                    l.f.local_get(sp_loc)
+                    l.f.local_get(loc)
+                    l.f.local_get(loc)
+                    l.f.i8x16_shuffle([3, 2, 1, 0, 7, 6, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0])
+                    l.f.i64x2_extract_lane(0)
+                    l.f.i64_store(0, rel)
+                } else {
+                    l.f.local_get(sp_loc)
+                    l.f.i64_load(0, rel)
+                    l.f.i64x2_splat()
+                    l.f.local_tee(l.loc.tmp_v128_a)
+                    l.f.local_get(l.loc.tmp_v128_a)
+                    l.f.i8x16_shuffle([3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4])
+                    l.f.local_tee(loc)
+                    l.f.local_get(loc)
+                    l.f.f32x4_ne()
+                    l.f.v128_any_true()
+                    l.f.br_if_to(iter_bail)
+                }
+            }
+            .Float(op) => {
+                let pair = op.precision == .Pair
+                l.emit_fp_v128_op(op, pair, iter_bail)
+            }
+            .Noop { .. } => {}
+            _ => {
+                if !checked_nan {
+                    l.check_nan(pair_written | single_written, iter_bail)
+                    checked_nan = true
+                }
+                l.emit_pure(ins.op)
+            }
+        }
+    }
+    if !checked_nan {
+        l.check_nan(pair_written | single_written, iter_bail)
+    }
+
+    l.debit(cycles)
+    let conditional = l.emit_branch_condition(br)
+    if conditional {
+        let _ = l.f.if_(.Empty)
+    }
+    l.reset_poll()
+    let threshold = cycles
+    l.f.local_get(CD)
+    l.f.i32_const(threshold)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.f.cold()
+    // Cold service/abort boundary: flush both FPRs and GPRs.
+    l.flush_loop_fprs(pair_written | single_written)
+    l.store_pending()
+    l.f.local_get(CD)
+    l.f.i32_const(0)
+    l.f.i32_le_s()
+    let _ = l.f.if_(.Empty)
+    l.f.args([P_M, CD])
+    l.deadline()
+    l.push_pc(next - 4)
+    l.push_pc(b.offset)
+    l.f.invoke(l.env.fns.service)
+    l.f.local_tee(CD)
+    l.f.i32_const(0)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.stop(.Service)
+    l.f.end()
+    l.check_continuation(b.offset)
+    l.play_reload_controls()
+    // Service ends the proof for cached single-precision values.
+    l.confirm_singles(l.proven_at(index), b.offset)
+    l.f.br_to(fallback_entry)
+    l.f.end()
+
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.play_abort(cx, 0, 3)
+    l.f.end()
+
+    l.f.end()
+    l.f.i32_const(1)
+    l.f.local_set(did_iter)
+    l.f.br_to(lp)
+    if conditional {
+        l.f.end()
+    }
+    l.f.end() // end lp
+
+    // Normal loop exit: the pair locals take the loop's results.
+    if conditional {
+        l.flush_loop_fprs(pair_written | single_written)
+        l.regs.proven_single |= pair_written | single_written
+        l.fallthrough(b, link)
+    } else {
+        l.f.unreachable()
+    }
+    l.regs = held
+    l.f.end() // end iter_bail
+
+    // Mid-iteration bailout (before any psq_st or GPR write): if at least
+    // one full iteration completed, restore end-of-previous-iteration FPRs
+    // before entering the general loop.
+    l.f.local_get(did_iter)
+    let _ = l.f.if_(.Empty)
+    for r in 0..32u8 {
+        if saved_fpr[r.to_u64()] is .Some(save) {
+            let loc = l.fpr_v128_local(r)
+            l.f.local_get(save)
+            l.f.local_set(loc)
+        }
+    }
+    l.flush_loop_fprs(pair_written | single_written)
+    l.f.end()
+    l.f.end() // end fallback_entry
+    l.regs = held
+    l.known = NOTHING_KNOWN
+}
+
+/// Write the loop's singles in `mask` to the registers' own locals and `Machine`.
+fn Lowerer.flush_loop_fprs(mut l: Lowerer, mask: u32) {
+    for r in 0..32u8 {
+        if mask & reg_bit(r) != 0 {
+            let loc = l.fpr_v128_local(r)
+            l.f.local_get(loc)
+            l.f.f64x2_promote_low_f32x4()
+            l.store_fpr_v128_from_stack(r)
+        }
+    }
+}
+
+/// Leave for `bail` if one of the loop's singles in `mask` is a NaN.
+fn Lowerer.check_nan(mut l: Lowerer, mask: u32, bail: u32) {
+    let any = false
+    for r in 0..32u8 {
+        if mask & reg_bit(r) == 0 { continue }
+        let loc = l.fpr_v128_local(r)
+        l.f.args([loc, loc])
+        l.f.f32x4_ne()
+        if any { l.f.v128_or() }
+        any = true
+    }
+    if any {
+        l.f.v128_any_true()
+        l.f.br_if_to(bail)
+    }
+}
+
+/// The registers that `emit_fp_v128_op` reads for `op`, or none if it does not handle it.
+/// `moves` allows moves and sign changes of single precision too.
+fn fp_v128_reads(op: ppc.Float, moves: bool) -> Option<u32> {
+    if op.record { return .None }
+    let pair = match op.precision {
+        .Pair => true,
+        .Single => false,
+        .Double => return .None,
+    }
+    match op.op {
+        .Add | .Sub | .Div => .Some(reg_bit(op.a) | reg_bit(op.b)),
+        .Mul => .Some(reg_bit(op.a) | reg_bit(op.c)),
+        .MulScalar(_) if pair => .Some(reg_bit(op.a) | reg_bit(op.c)),
+        .Madd | .Msub | .Nmadd | .Nmsub => {
+            .Some(reg_bit(op.a) | reg_bit(op.b) | reg_bit(op.c))
+        }
+        .MaddScalar(_) | .Sum(_) if pair => {
+            .Some(reg_bit(op.a) | reg_bit(op.b) | reg_bit(op.c))
+        }
+        .Move | .Neg | .Abs | .Nabs if pair || moves => .Some(reg_bit(op.b)),
+        .Merge(_, _) if pair => .Some(reg_bit(op.a) | reg_bit(op.b)),
+        _ => .None,
+    }
+}
+
+/// Emit inline paired-single `psq_l`/`psq_st` directly to/from `loc.fpr_v128[r]`
+/// inside a multi-block FP loop where `MSR_FP`, `HID2_PSE`, and float `GQR`
+/// have already been hoisted before the loop.
+fn Lowerer.emit_fp_loop_psq(mut l: Lowerer, op: ppc.Transfer, bail_depth: u32) {
+    let base = must(op.address.base)
+    let .Imm(off) = op.address.offset else {
+        assert false
+    }
+    let off = off.to_i32()
+    l.push_reg(.Gpr(base))
+    if off != 0 {
+        l.f.i32_const(off)
+        l.f.i32_add()
+    }
+    l.f.local_tee(l.loc.tmp_i32_a)
+    l.f.i32_const(3)
+    l.f.i32_and()
+    l.f.br_if_to(bail_depth)
+
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(FOLD)
+    l.f.i32_and()
+    l.f.local_set(l.loc.tmp_i32_b)
+
+    let span_ready = l.f.block(.Empty)
+    let banks: [(u32, u32, u32, u32, u32, u32)] = if l.env.wii {
+        [
+            (0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, 2, l.loc.mem1, l.loc.watched1),
+            (0x9000_0000, l.env.lay.mem2_fast_len, l.env.lay.checked_read2, 8, l.loc.mem2, l.loc.watched2),
+        ]
+    } else {
+        [(0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, 2, l.loc.mem1, l.loc.watched1)]
+    }
+    for (bank_base, bank_size, read_bit, store_bit, mem_loc, watched) in banks {
+        let req_mask = if op.store { store_bit } else { read_bit }
+        l.f.local_get(l.loc.tmp_i32_b)
+        l.f.i32_const(bank_base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(l.loc.tmp_i32_c)
+        l.f.i32_const((bank_size - 8).to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(req_mask.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(req_mask.to_i32())
+        l.f.i32_eq()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+
+        if op.store {
+            l.push_dsp_dirty()
+            l.f.local_get(watched)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_const(8)
+            l.f.i32_shr_u()
+            l.f.i32_add()
+            l.f.i32_load16_u(0, 0)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_const(5)
+            l.f.i32_shr_u()
+            l.f.i32_const(7)
+            l.f.i32_and()
+            l.f.i32_shr_u()
+            l.f.i32_const(3)
+            l.f.i32_and()
+            l.f.i32_or()
+            l.f.br_if_to(bail_depth)
+        }
+        l.f.local_get(mem_loc)
+        l.f.local_get(l.loc.tmp_i32_c)
+        l.f.i32_add()
+        l.f.local_set(l.loc.tmp_i32_a)
+        l.f.br_to(span_ready)
+        l.f.end()
+    }
+    l.f.br_to(bail_depth)
+    l.f.end() // end span_ready
+
+    let loc = l.fpr_v128_local(op.register)
+    if op.store {
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.local_get(loc)
+        l.f.local_get(loc)
+        l.f.i8x16_shuffle(SWAP_WORDS)
+        l.f.v128_store64_lane(0, 0, 0)
+    } else {
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.v128_load64_splat(0, 0)
+        l.f.local_tee(l.loc.tmp_v128_a)
+        l.f.local_get(l.loc.tmp_v128_a)
+        l.f.i8x16_shuffle(SWAP_WORDS)
+        l.f.local_tee(l.loc.tmp_v128_a)
+        l.f.local_get(l.loc.tmp_v128_a)
+        l.f.f32x4_ne()
+        l.f.v128_any_true()
+        l.f.br_if_to(bail_depth)
+        l.f.local_get(l.loc.tmp_v128_a)
+        l.f.local_set(loc)
+    }
+}
+
+/// How a loop's results reach the registers when it is left.
+@derive(Copy)
+struct LoopFprs {
+    on: bool
+    /// Those that hold a value from the start.
+    always: u32
+    /// Those that `dirty` has a bit for once they are written.
+    sometimes: u32
+    dirty: Option<u32>
+}
+
+fn Lowerer.leave_loop_fprs(mut l: Lowerer, fprs: LoopFprs) {
+    if !fprs.on { return }
+    l.flush_loop_fprs(fprs.always)
+    let .Some(dirty) = fprs.dirty else { return }
+    for r in 0..32u8 {
+        if fprs.sometimes & reg_bit(r) != 0 {
+            l.f.local_get(dirty)
+            l.f.i32_const(reg_bit(r).to_i32())
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+            l.flush_loop_fprs(reg_bit(r))
+            l.f.end()
+        }
+    }
+}
+
+/// Where the blocks `head..=latch` of a loop go.
+struct LoopJumps {
+    head: u64
+    latch: u64
+    /// The labels of the blocks after the first.
+    inner: Vec<u32>
+    /// The local for the block that follows, and the label that leaves the loop for it.
+    break_idx: Option<u32>
+    exit_break: Option<u32>
+}
+
+/// Go from the loop's block `j` to the region's block `target`.
+fn Lowerer.jump_in_loop(mut l: Lowerer, jumps: LoopJumps, target: u64, j: u64) {
+    if target <= jumps.latch {
+        let to = target - jumps.head
+        if to != j + 1 { l.f.br_to(jumps.inner[to]) }
+        return
+    }
+    l.f.i32_const(target.to_i32())
+    l.f.local_set(must(jumps.break_idx))
+    l.f.br_to(must(jumps.exit_break))
+}
+
+/// Emit a structured direct Wasm `loop` for a multi-block natural loop
+/// `head..=latch` (`head < latch`), keeping GPR/CR/CTR/LR/XER and (when
+/// eligible) `f32x4` Pair/Single FPRs resident in Wasm locals across all
+/// blocks of the loop without per-iteration `br_table` dispatch or
+/// per-block budget checks. Falls through to standard cold block `head`
+/// on entry guard miss or bails directly to cold block `k` on mid-loop
+/// FP/memory edge cases.
+fn Lowerer.try_multi_block_loop(mut l: Lowerer, blocks: [recompiler.RegionBlock], links: [recompiler.Links], head: u64) {
+    if l.compact || head + 1 >= blocks.len {
+        return
+    }
+    let latch = std.num.min(blocks.len, head + MAX_LOOP_BLOCKS)
+    while latch > head + 1 && !(blocks[latch - 1].branch_target is .Some(target) && target.to_u64() == head) { latch -= 1 }
+    latch -= 1
+    if latch == head { return }
+    let total: u64 = 0
+    for b in blocks[head..latch + 1] { total += b.insns.len() }
+    if total > 64 { return }
+    let latch_b = blocks[latch]
+    let .Branch(latch_br) = latch_b.last_op() else { return }
+    if latch_br.link {
+        return
+    }
+    let latch_pc = latch_b.offset + 4 * (latch_b.insns.len() - 1).to_u32()
+    if latch_b.fallthrough_target.is_some() && copies_or_fills(blocks, head, latch).is_some() { return }
+
+    // Validate CFG structure across `head..=latch`: strictly forward DAG inside
+    // the loop, back-edge only at `latch -> head`, no calls/mtmsr/rfi/lmw.
+    let break_targets: Vec<u64> = []
+    for k in head..latch + 1 {
+        let b = blocks[k]
+        if !recompiler.uses_block_body(b) || recompiler.inline_cache(b).is_some() {
+            return
+        }
+        for ins in b.insns {
+            if (ins.op is .Memory(ppc.Transfer { kind: .Multiple, .. }) | .ReturnFromInterrupt | .InstructionSync | .Special { special: .Msr, write: true, .. }) {
+                return
+            }
+            if ins.op is .Branch(br)
+                && br.link
+            {
+                return
+            }
+        }
+        if k == latch {
+            if latch_br.options & 20 != 20 && b.fallthrough_target is .Some(f) && f.to_u64() <= latch { return }
+            continue
+        }
+        let ends = [b.branch_target, b.fallthrough_target]
+        let from: u64 = if b.last_op() is .Branch(_) { 0 } else { 1 }
+        let to: u64 = if b.last_op() is .Branch(br) && br.options & 20 == 20 { 1 } else { 2 }
+        for end in ends[from..to] {
+            let .Some(end) = end else { return }
+            let target = end.to_u64()
+            if target <= k { return }
+            if target > latch && !break_targets.contains(target) { break_targets.push(target) }
+        }
+    }
+    break_targets.sort_unstable()
+
+    // Analyze FP eligibility across `head..=latch`.
+    let n = latch - head + 1
+    let has_fp = false
+    let fp_ok = true
+    let gqr_load_mask = 0u8
+    let gqr_store_mask = 0u8
+    let pair_live_in = 0u32
+    let pair_written = 0u32
+    let single_live_in = 0u32
+    let single_written = 0u32
+    let head_pair_def = 0u32
+    let head_single_def = 0u32
+    let blk_fp_written: Vec<u32> = Vec.filled(n, 0)
+    let blk_fp_float_written: Vec<u32> = Vec.filled(n, 0)
+    let blk_has_bail: Vec<bool> = Vec.filled(n, false)
+
+    for j in 0..n {
+        let b = blocks[head + j]
+        let body = before_branch(b)
+        let saw_store = false
+        let saw_int_write = false
+        let blk_pair_def = 0u32
+        let blk_single_def = 0u32
+        for ins in body {
+            match ins.op {
+                .Float(op) => {
+                    if saw_store || saw_int_write {
+                        fp_ok = false
+                        break
+                    }
+                    let .Some(reads) = fp_v128_reads(op, false) else {
+                        fp_ok = false
+                        break
+                    }
+                    has_fp = true
+                    blk_has_bail[j] = true
+                    blk_fp_written[j] |= reg_bit(op.dst)
+                    blk_fp_float_written[j] |= reg_bit(op.dst)
+                    if op.precision == .Pair {
+                        let def = if j == 0 { head_pair_def } else { head_pair_def | blk_pair_def }
+                        pair_live_in |= reads & ~def
+                        pair_written |= reg_bit(op.dst)
+                        blk_pair_def |= reg_bit(op.dst)
+                        if j == 0 {
+                            head_pair_def |= reg_bit(op.dst)
+                        }
+                    } else {
+                        let def = if j == 0 { head_single_def } else { head_single_def | blk_single_def }
+                        single_live_in |= reads & ~def
+                        single_written |= reg_bit(op.dst)
+                        blk_single_def |= reg_bit(op.dst)
+                        if j == 0 {
+                            head_single_def |= reg_bit(op.dst)
+                        }
+                    }
+                }
+                .Memory(op) => {
+                    if (op.kind is .Float(_) | .FloatInteger | .Quantized { .. }) {
+                        let .Quantized { gqr, single: false } = op.kind else {
+                            fp_ok = false
+                            break
+                        }
+                        if op.update
+                            || op.address.base.is_none()
+                            || !(op.address.offset is .Imm(_))
+                            || saw_store
+                            || saw_int_write
+                        {
+                            fp_ok = false
+                            break
+                        }
+                        blk_has_bail[j] = true
+                        if op.store {
+                            saw_store = true
+                            gqr_store_mask |= 1u8 << gqr
+                            let def = if j == 0 { head_pair_def } else { head_pair_def | blk_pair_def }
+                            pair_live_in |= reg_bit(op.register) & ~def
+                        } else {
+                            gqr_load_mask |= 1u8 << gqr
+                            pair_written |= reg_bit(op.register)
+                            blk_fp_written[j] |= reg_bit(op.register)
+                            blk_pair_def |= reg_bit(op.register)
+                            if j == 0 {
+                                head_pair_def |= reg_bit(op.register)
+                            }
+                        }
+                    } else {
+                        // Reject non-quantized memory ops inside `fp_mode` so an
+                        // aborting integer load/store cannot bypass FPR flush.
+                        fp_ok = false
+                        break
+                    }
+                }
+                .Noop { supervisor: false } => {}
+                .Assign(_)
+                | .Rotate { .. }
+                | .Compare { .. }
+                | .CrBit { .. }
+                | .CrField { .. } => {
+                    saw_int_write = true
+                }
+                _ => {
+                    fp_ok = false
+                    break
+                }
+            }
+        }
+        if !fp_ok {
+            break
+        }
+    }
+    let pair_all = pair_live_in | pair_written
+    let single_all = single_live_in | single_written
+    let fp_mode = fp_ok && has_fp && (pair_all & single_all == 0)
+
+    let block_cycles: Vec<i32> = []
+    let max_iter_cycles = 0i32
+    for j in 0..n {
+        let cyc = (blocks[head + j].insns.len() * l.env.cost).to_i32()
+        block_cycles.push(cyc)
+        max_iter_cycles = max_iter_cycles.saturating_add(cyc)
+    }
+    let plan = plan_loop(blocks, head, latch)
+    l.hold_for_loop(blocks[head..latch + 1])
+    let held = l.regs
+
+    let written = pair_written | single_written
+    let always_flush = pair_written & pair_live_in | single_written & single_live_in
+    let cond_flush = written & ~always_flush
+
+    let fprs = LoopFprs { on: fp_mode, always: always_flush, sometimes: cond_flush, dirty: l.f.local_if(fp_mode && cond_flush != 0) }
+    let bail_idx = l.f.local_if(fp_mode)
+    let break_idx = l.f.local_if(!break_targets.is_empty())
+    let saved_fpr: [Option<u32>; 32] = [.None; 32]
+    if fp_mode {
+        // Even a single load can precede a faulting store in the same block.
+        for r in 0..32u8 {
+            if (pair_written | single_written) & reg_bit(r) != 0 {
+                saved_fpr[r.to_u64()] = .Some(l.f.alloc_local(.V128))
+            }
+        }
+    }
+
+    // Structure:
+    //   block $fall_to_cold_head
+    //     block $bail_block
+    //       block $exit_break        (if !break_targets.is_empty())
+    //         block $exit_latch
+    //           <entry guards -> br $fall_to_cold_head>
+    //           loop $lp
+    //             <blocks head..=latch>
+    //           end
+    //         end $exit_latch
+    //         <settle FPRs, fallthrough(latch)>
+    //       end $exit_break
+    //       <settle FPRs, dispatch break_idx>
+    //     end $bail_block
+    //     <settle FPRs, dispatch bail_idx -> cold head or self.forward[k]>
+    //   end $fall_to_cold_head
+    let fall_to_cold_head = l.f.block(.Empty)
+    let bail_block = l.f.block(.Empty)
+    let exit_break: Option<u32> = if break_targets.is_empty() { .None } else { .Some(l.f.block(.Empty)) }
+    let exit_latch = l.f.block(.Empty)
+
+    // --- Loop-entry guards (miss falls directly to cold block `head`, zero state modified) ---
+
+    l.f.local_get(CD)
+    l.f.i32_const(max_iter_cycles)
+    l.f.i32_lt_s()
+    l.f.br_if_to(fall_to_cold_head)
+
+    if fp_mode {
+        l.push_play_fp_disabled()
+        l.f.br_if_to(fall_to_cold_head)
+        // Check GQR float formats.
+        for gqr in 0..8u8 {
+            let mask = 0i32
+            if gqr_store_mask & 1u8 << gqr != 0 {
+                mask |= 7
+            }
+            if gqr_load_mask & 1u8 << gqr != 0 {
+                mask |= 7i32 << 16
+            }
+            if mask != 0 {
+                l.mload_i32(l.env.lay.spr + 4 * (912 + gqr.to_u32()))
+                l.f.i32_const(mask)
+                l.f.i32_and()
+                l.f.br_if_to(fall_to_cold_head)
+            }
+        }
+        // Preload & validate live-in Pair and Single FPRs.
+        for r in 0..32u8 {
+            if pair_live_in & reg_bit(r) != 0 {
+                let loc = l.fpr_v128_local(r)
+                l.push_fpr_v128(r)
+                l.f.local_tee(l.loc.tmp_v128_a)
+                l.f.f32x4_demote_f64x2_zero()
+                l.f.local_tee(loc)
+                l.f.f64x2_promote_low_f32x4()
+                l.f.local_get(l.loc.tmp_v128_a)
+                l.f.i64x2_eq()
+                l.f.i64x2_all_true()
+                l.f.i32_eqz()
+                l.f.br_if_to(fall_to_cold_head)
+                l.f.local_get(loc)
+                l.f.local_get(loc)
+                l.f.f32x4_ne()
+                l.f.v128_any_true()
+                l.f.br_if_to(fall_to_cold_head)
+                l.f.local_get(loc)
+                l.f.local_get(loc)
+                l.f.i8x16_shuffle(REPEAT_TWO)
+                l.f.local_set(loc)
+            } else if single_live_in & reg_bit(r) != 0 {
+                let loc = l.fpr_v128_local(r)
+                l.push_fpr_lane_i64(r, 0)
+                l.f.i64x2_splat()
+                l.f.local_tee(l.loc.tmp_v128_a)
+                l.f.f32x4_demote_f64x2_zero()
+                l.f.local_tee(loc)
+                l.f.f64x2_promote_low_f32x4()
+                l.f.local_get(l.loc.tmp_v128_a)
+                l.f.i64x2_eq()
+                l.f.i64x2_all_true()
+                l.f.i32_eqz()
+                l.f.br_if_to(fall_to_cold_head)
+                l.f.local_get(loc)
+                l.f.local_get(loc)
+                l.f.f32x4_ne()
+                l.f.v128_any_true()
+                l.f.br_if_to(fall_to_cold_head)
+                l.f.local_get(loc)
+                l.f.local_get(loc)
+                l.f.i8x16_shuffle(REPEAT_ONE)
+                l.f.local_set(loc)
+            }
+        }
+        if fprs.dirty is .Some(dmask) {
+            l.f.i32_const(0)
+            l.f.local_set(dmask)
+        }
+    }
+
+    let places = l.places_for_loop(blocks[head..latch + 1], fall_to_cold_head)
+
+    // --- Structured multi-block loop body ---
+    let lp = l.f.loop_(.Empty)
+    // Open forward block labels for interior targets `j in 1..n` in reverse order.
+    let inner: Vec<u32> = Vec.filled(n, 0)
+    for back in 1..n { inner[n - back] = l.f.block(.Empty) }
+    let jumps = LoopJumps { head, latch, inner: move inner, break_idx, exit_break }
+
+
+    for j in 0..n {
+        if j > 0 {
+            l.f.end() // close inner_fwd[j]
+        }
+        l.known = NOTHING_KNOWN
+        l.regs = held
+        l.moving = places[j]
+        let k = head + j
+        l.regs.proven_single = l.proven_at(k)
+        let b = blocks[k]
+        let cx = Cx {
+            off: b.offset,
+            total: b.insns.len(),
+        }
+        let body = plan.bodies[j].view_of()
+
+        if fp_mode && blk_has_bail[j] {
+            let blk_ok = l.f.block(.Empty)
+            let blk_bail = l.f.block(.Empty)
+            if blk_fp_written[j] != 0 {
+                for r in 0..32u8 {
+                    if blk_fp_written[j] & reg_bit(r) != 0
+                        && saved_fpr[r.to_u64()] is .Some(save)
+                    {
+                        let loc = l.fpr_v128_local(r)
+                        l.f.local_get(loc)
+                        l.f.local_set(save)
+                    }
+                }
+            }
+            let checked_nan = false
+            for ins in body {
+                match ins.op {
+                    .Float(op) => {
+                        let pair = op.precision == .Pair
+                        l.emit_fp_v128_op(op, pair, blk_bail)
+                    }
+                    .Memory(op)
+                        if (op.kind is .Quantized { single: false, .. }) =>
+                    {
+                        if op.store && !checked_nan {
+                            l.check_nan(blk_fp_float_written[j], blk_bail)
+                            checked_nan = true
+                        }
+                        l.emit_fp_loop_psq(op, blk_bail)
+                    }
+                    .Noop { .. } => {}
+                    _ => {
+                        if !checked_nan {
+                            l.check_nan(blk_fp_float_written[j], blk_bail)
+                            checked_nan = true
+                        }
+                        l.emit_pure(ins.op)
+                    }
+                }
+            }
+            if !checked_nan {
+                l.check_nan(blk_fp_float_written[j], blk_bail)
+            }
+            l.f.br_to(blk_ok)
+            l.f.end() // end blk_bail
+            if blk_fp_written[j] != 0 {
+                for r in 0..32u8 {
+                    if blk_fp_written[j] & reg_bit(r) != 0
+                        && saved_fpr[r.to_u64()] is .Some(save)
+                    {
+                        let loc = l.fpr_v128_local(r)
+                        l.f.local_get(save)
+                        l.f.local_set(loc)
+                    }
+                }
+            }
+            let bi = must(bail_idx)
+            let bb = bail_block
+            l.f.i32_const(k.to_i32())
+            l.f.local_set(bi)
+            l.f.br_to(bb)
+            l.f.end() // end blk_ok
+            let blk_cond = blk_fp_written[j] & cond_flush
+            if blk_cond != 0
+                && fprs.dirty is .Some(dmask)
+            {
+                l.f.local_get(dmask)
+                l.f.i32_const(blk_cond.to_i32())
+                l.f.i32_or()
+                l.f.local_set(dmask)
+            }
+        } else {
+            l.emit_body(cx, body)
+        }
+
+        l.rejoin_loop(held)
+        l.debit(block_cycles[j])
+
+        if k < latch {
+            if b.insns[cx.total - 1].op is .Branch(br) {
+                let target = must(b.branch_target).to_u64()
+                let conditional = l.push_loop_condition(plan, j, br)
+                if conditional {
+                    let fall = must(b.fallthrough_target).to_u64()
+                    if target <= latch && target - head != j + 1 {
+                        l.f.br_if_to(jumps.inner[target - head])
+                        l.jump_in_loop(jumps, fall, j)
+                    } else {
+                        let _ = l.f.if_(.Empty)
+                        l.jump_in_loop(jumps, target, j)
+                        l.f.end()
+                        l.jump_in_loop(jumps, fall, j)
+                    }
+                } else {
+                    l.jump_in_loop(jumps, target, j)
+                }
+            } else {
+                let fall = must(b.fallthrough_target).to_u64()
+                l.jump_in_loop(jumps, fall, j)
+            }
+        } else {
+            // Latch block: conditional or unconditional back-edge to `head` (`lp`).
+            let conditional = l.push_loop_condition(plan, j, latch_br)
+            if conditional {
+                let _ = l.f.if_(.Empty)
+            }
+            l.reset_poll()
+            let threshold = max_iter_cycles
+            l.f.local_get(CD)
+            l.f.i32_const(threshold)
+            l.f.i32_lt_s()
+            let _ = l.f.if_(.Empty)
+            l.make_deferred(plan)
+            l.leave_loop_fprs(fprs)
+            l.store_pending()
+            l.f.local_get(CD)
+            l.f.i32_const(0)
+            l.f.i32_le_s()
+            let _ = l.f.if_(.Empty)
+            l.f.args([P_M, CD])
+            l.deadline()
+            l.push_pc(latch_pc)
+            l.push_pc(blocks[head].offset)
+            l.f.invoke(l.env.fns.service)
+            l.f.local_tee(CD)
+            l.f.i32_const(0)
+            l.f.i32_lt_s()
+            let _ = l.f.if_(.Empty)
+            l.stop(.Service)
+            l.f.end()
+            l.check_continuation(blocks[head].offset)
+            l.confirm_singles(l.proven_at(head), blocks[head].offset)
+            l.play_reload_controls()
+            // The service may have moved a module.
+            if fp_mode || places.any({ local => local != NONE }) {
+                l.f.br_to(fall_to_cold_head)
+            }
+            l.f.end()
+
+            l.f.local_get(CD)
+            l.f.i32_const(max_iter_cycles)
+            l.f.i32_lt_s()
+            let _ = l.f.if_(.Empty)
+            if bail_idx is .Some(bi) {
+                l.f.i32_const(head.to_i32())
+                l.f.local_set(bi)
+            }
+            let bb = bail_block
+            l.f.br_to(bb)
+            l.f.end()
+
+            l.f.end()
+            l.f.br_to(lp)
+            if conditional {
+                l.f.end()
+                l.f.br_to(exit_latch)
+            }
+        }
+    }
+    l.f.end() // end lp
+
+    // --- Normal exit via latch fallthrough ---
+    l.f.end() // end exit_latch
+    // The plan proves singles from the instructions, so its proofs hold for the values
+    // these exits carry whichever way the loop computed them.
+    let leaving = RegState {
+        proven_single: NONE,
+        ..held
+    }
+    l.regs = leaving
+    if (latch_br.options & 20) != 20 {
+        l.make_deferred(plan)
+        l.leave_loop_fprs(fprs)
+        l.fallthrough(latch_b, links[latch])
+    } else {
+        l.f.unreachable()
+    }
+
+    // --- Normal exit via interior `break` to `t > latch` ---
+    if exit_break.is_some() {
+        l.f.end() // end exit_break
+        l.regs = leaving
+        l.leave_loop_fprs(fprs)
+        let b_idx = must(break_idx)
+        let last = break_targets[break_targets.len() - 1]
+        for t in break_targets.view_of()[..break_targets.len() - 1] {
+            l.f.local_get(b_idx)
+            l.f.i32_const(t.to_i32())
+            l.f.i32_eq()
+            let _ = l.f.if_(.Empty)
+            let before = l.regs
+            l.jump_block(t)
+            l.regs = before
+            l.f.end()
+        }
+        l.jump_block(last)
+    }
+
+    // --- Mid-loop bailout handler ---
+
+    l.f.end() // end bail_block
+    l.regs = leaving
+    l.leave_loop_fprs(fprs)
+    if bail_idx is .Some(bi) {
+        let to_head = l.f.block(.Empty)
+        let targets: Vec<u32> = []
+        for _ in 1..n { targets.push(l.f.block(.Empty)) }
+        l.f.local_get(bi)
+        l.f.i32_const((head + 1).to_i32())
+        l.f.i32_sub()
+        let depths: Vec<u32> = []
+        for d in targets { depths.push(l.f.rel_depth(d)) }
+        l.f.br_table(depths, l.f.rel_depth(to_head))
+        for back in 0..n - 1 {
+            let k = latch - back
+            l.f.end()
+            let before = l.regs
+            l.jump_block(k)
+            l.regs = before
+        }
+        l.f.end() // end to_head
+    }
+    l.f.br_to(fall_to_cold_head)
+
+    l.f.end() // end fall_to_cold_head
+    l.known = NOTHING_KNOWN
+    l.regs = held
+}
+
+fn fp_reads_all(body: [recompiler.Instruction], pair: bool) -> u32 {
+    let mask = 0u32
+    for ins in body {
+        match ins.op {
+            .Float(op) if (op.precision == .Pair) == pair => {
+                mask |= match op.op {
+                    .Add | .Sub | .Div | .Merge(_, _) => {
+                        reg_bit(op.a) | reg_bit(op.b)
+                    }
+                    .Mul | .MulScalar(_) => reg_bit(op.a) | reg_bit(op.c),
+                    .Madd
+                    | .Msub
+                    | .Nmadd
+                    | .Nmsub
+                    | .MaddScalar(_)
+                    | .Sum(_) => reg_bit(op.a) | reg_bit(op.b) | reg_bit(op.c),
+                    .Move | .Neg | .Abs | .Nabs => reg_bit(op.b),
+                    _ => 0,
+                }
+            }
+            .Memory(op)
+                if pair && op.store && (op.kind is .Quantized { .. }) =>
+            {
+                mask |= reg_bit(op.register)
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn Lowerer.emit_fp_v128_op(mut l: Lowerer, op: ppc.Float, pair: bool, bail_depth: u32) {
+    let dst = l.fpr_v128_local(op.dst)
+    match op.op {
+        .Add | .Sub | .Mul | .Div => {
+            let a = l.fpr_v128_local(op.a)
+            let rhs = l.fpr_v128_local(if op.op == .Mul { op.c } else { op.b })
+            l.f.local_get(a)
+            l.f.local_get(rhs)
+            match op.op {
+                .Add => l.f.f32x4_add(),
+                .Sub => l.f.f32x4_sub(),
+                .Mul => l.f.f32x4_mul(),
+                .Div => l.f.f32x4_div(),
+                _ => assert false,
+            }
+            l.f.local_set(dst)
+        }
+        .MulScalar(lane) => {
+            let a = l.fpr_v128_local(op.a)
+            let c = l.fpr_v128_local(op.c)
+            l.f.local_get(a)
+            l.f.local_get(c)
+            l.f.local_get(c)
+            l.f.i8x16_shuffle(pick(lane, lane))
+            l.f.f32x4_mul()
+            l.f.local_set(dst)
+        }
+        .Sum(lane) => {
+            let a = l.fpr_v128_local(op.a)
+            let b = l.fpr_v128_local(op.b)
+            let c = l.fpr_v128_local(op.c)
+            l.f.local_get(a)
+            l.f.local_get(b)
+            l.f.local_get(b)
+            l.f.i8x16_shuffle([4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7])
+            l.f.f32x4_add()
+            l.f.local_set(l.loc.tmp_v128_a)
+            if lane == 0 {
+                l.f.local_get(l.loc.tmp_v128_a)
+                l.f.local_get(c)
+                l.f.i8x16_shuffle([0, 1, 2, 3, 20, 21, 22, 23, 0, 1, 2, 3, 20, 21, 22, 23])
+            } else {
+                l.f.local_get(c)
+                l.f.local_get(l.loc.tmp_v128_a)
+                l.f.i8x16_shuffle([0, 1, 2, 3, 16, 17, 18, 19, 0, 1, 2, 3, 16, 17, 18, 19])
+            }
+            l.f.local_set(dst)
+        }
+        .Move => {
+            let b = l.fpr_v128_local(op.b)
+            l.f.local_get(b)
+            l.f.local_set(dst)
+        }
+        .Neg => {
+            let b = l.fpr_v128_local(op.b)
+            l.f.local_get(b)
+            l.f.f32x4_neg()
+            l.f.local_set(dst)
+        }
+        .Abs => {
+            let b = l.fpr_v128_local(op.b)
+            l.f.local_get(b)
+            l.f.f32x4_abs()
+            l.f.local_set(dst)
+        }
+        .Nabs => {
+            let b = l.fpr_v128_local(op.b)
+            l.f.local_get(b)
+            l.f.f32x4_abs()
+            l.f.f32x4_neg()
+            l.f.local_set(dst)
+        }
+        .Merge(first, second) => {
+            let a = l.fpr_v128_local(op.a)
+            let b = l.fpr_v128_local(op.b)
+            l.f.local_get(a)
+            l.f.local_get(b)
+            l.f.i8x16_shuffle(pick(first, 4 + second))
+            l.f.local_set(dst)
+        }
+        .Madd
+        | .Msub
+        | .Nmadd
+        | .Nmsub
+        | .MaddScalar(_) => {
+            let a = l.fpr_v128_local(op.a)
+            let b = l.fpr_v128_local(op.b)
+            let c = l.fpr_v128_local(op.c)
+            let sub = (op.op is .Msub | .Nmsub)
+            let neg = (op.op is .Nmadd | .Nmsub)
+            l.f.local_get(a)
+            l.f.f64x2_promote_low_f32x4()
+            l.f.local_get(c)
+            if op.op is .MaddScalar(lane) {
+                let o = 4 * lane
+                l.f.local_get(c)
+                l.f.i8x16_shuffle([o, o + 1, o + 2, o + 3, o, o + 1, o + 2, o + 3, 0, 0, 0, 0, 0, 0, 0, 0])
+            }
+            l.f.f64x2_promote_low_f32x4()
+            l.f.f64x2_mul()
+            l.f.local_tee(l.loc.tmp_v128_a)
+            l.f.local_get(b)
+            l.f.f64x2_promote_low_f32x4()
+            if sub {
+                l.f.f64x2_neg()
+            }
+            l.f.local_tee(l.loc.tmp_v128_b)
+            l.f.f64x2_add()
+            l.f.local_set(dst)
+            l.guard_fused_v128_to(l.loc.tmp_v128_a, l.loc.tmp_v128_b, dst, neg, bail_depth)
+            l.f.local_get(dst)
+            if neg {
+                l.f.f64x2_neg()
+            }
+            l.f.f32x4_demote_f64x2_zero()
+            l.f.local_tee(dst)
+            l.f.local_get(dst)
+            if pair {
+                l.f.i8x16_shuffle(REPEAT_TWO)
+            } else {
+                l.f.i8x16_shuffle(REPEAT_ONE)
+            }
+            l.f.local_set(dst)
+        }
+        _ => assert false,
+    }
+}
+
+fn Lowerer.guard_fused_v128_to(
+    mut l: Lowerer,
+    p_loc: u32,
+    b_loc: u32,
+    sum_loc: u32,
+    reject_zero: bool,
+    bail_depth: u32,
+) {
+    l.f.local_get(sum_loc)
+    l.f.local_get(sum_loc)
+    l.f.f64x2_ne()
+    l.f.local_get(sum_loc)
+    l.f.i32_const(1)
+    l.f.i64x2_shl()
+    l.f.v128_const(splat64(HALF_MIN))
+    l.f.i64x2_sub()
+    l.f.v128_const(splat64(MIN_NORMAL - HALF_MIN))
+    l.f.i32x4_lt_u()
+    l.f.v128_or()
+    if reject_zero {
+        l.f.local_get(sum_loc)
+        l.f.v128_const([0; 16])
+        l.f.f64x2_eq()
+        l.f.v128_or()
+    }
+    l.f.v128_any_true()
+    l.f.br_if_to(bail_depth)
+    l.f.local_get(sum_loc)
+    l.f.v128_const(splat64(0x1fff_ffff))
+    l.f.v128_and()
+    l.f.v128_const(splat64(0x1000_0000))
+    l.f.i64x2_eq()
+    l.f.v128_any_true()
+    let _ = l.f.if_(.Empty)
+    l.f.args([p_loc, b_loc, sum_loc])
+    l.f.invoke(l.env.fns.fma_fixup)
+    l.f.local_set(sum_loc)
+    l.f.end()
+}
+
+fn Lowerer.debit(mut l: Lowerer, cycles: i32) {
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_sub()
+    l.f.local_set(CD)
+}
+
+fn Lowerer.fallthrough(mut l: Lowerer, b: recompiler.RegionBlock, link: recompiler.Links) {
+    if b.fallthrough_target is .Some(next) {
+        l.jump_block(next.to_u64())
+    } else {
+        l.push_pc(b.offset + 4 * b.insns.len().to_u32())
+        l.f.local_set(l.loc.exit_target)
+        l.tail(
+            link.fallthrough,
+            link.fallthrough_entry_offset,
+            if b.split_fallthrough { .RegionCapacity } else { .ExternalFallthrough },
+        )
+    }
+}
+
+fn Lowerer.branch(mut l: Lowerer, blocks: [recompiler.RegionBlock], index: u64, br: ppc.Branch, link: recompiler.Links) {
+    let b = blocks[index]
+    let next = b.offset + 4 * b.insns.len().to_u32()
+    if br.link && br.target == .Relative(4) {
+        // Even with the same successor on both paths, BO can decrement CTR.
+        if l.emit_branch_condition(br) {
+            l.f.drop_()
+        }
+        l.push_pc(next)
+        l.store_reg_from_stack(.Lr)
+        l.fallthrough(b, link)
+        return
+    }
+    if br.link || b.branch_target.is_none() {
+        match br.target {
+            .Relative(delta) => l.push_pc(recompiler.offset_by(next - 4, delta)),
+            .Absolute(addr) => l.f.i32_const(addr.to_i32()),
+            .Link | .Count => {
+                l.push_reg(if br.target == .Link {
+                        .Lr
+                    } else {
+                        .Ctr
+                })
+                l.f.i32_const(-4)
+                l.f.i32_and()
+            }
+        }
+        l.f.local_set(l.loc.exit_target)
+    }
+    if br.link {
+        l.push_pc(next)
+        l.store_reg_from_stack(.Lr)
+    }
+    let fused: Option<Test> = if l.compact { .None } else { fused_test(b, br) }
+    let conditional = if fused is .Some(compared) {
+        let when_set = br.options & 8 != 0
+        l.push_operand(compared.a)
+        if br.condition & 3 == 2 && compared.b == .Imm(0) {
+            // The value itself says whether it is not zero.
+            if when_set { l.f.i32_eqz() }
+        } else {
+            l.push_operand(compared.b)
+            l.f.compare(br.condition & 3, when_set, compared.signed)
+        }
+        true
+    } else {
+        l.emit_branch_condition(br)
+    }
+    if conditional {
+        // Both edges publish these registers, so store them once, ahead of both.
+        l.publish_unheld()
+    }
+    let not_taken = l.regs
+    if conditional {
+        let _ = l.f.if_(.Empty)
+    }
+    // Only a taken backward transfer resets the poll interval, even
+    // when the call, return or tail immediately unwinds to dispatch.
+    if !br.link && b.branch_target is .Some(target) {
+        if target.to_u64() <= index { l.reset_poll() }
+    } else if br.target is .Relative(distance) {
+        // A fixed distance: forward leaves the interval alone.
+        if distance <= 0 { l.reset_poll() }
+    } else {
+        l.f.local_get(l.loc.exit_target)
+        l.push_pc(next - 4)
+        l.f.i32_le_u()
+        let _ = l.f.if_(.Empty)
+        l.reset_poll()
+        l.f.end()
+    }
+    let copy_disarmed: Option<u32> = .None
+    if br.link {
+        l.play_call(br, link, next)
+        l.fallthrough(b, link)
+    } else if b.branch_target is .Some(dest) {
+        let head = dest.to_u64()
+        if head <= index {
+            copy_disarmed = l.back_edge(blocks, index, head, next - 4)
+        }
+        l.jump_block(head)
+    } else if br.target == .Link {
+        l.commit()
+        l.f.args([l.loc.exit_target, EXPECTED])
+        l.f.i32_eq()
+        let _ = l.f.if_(.Empty)
+        l.f.local_get(CD)
+        l.f.return_()
+        l.f.end()
+        l.unwind(.ReturnTarget)
+    } else {
+        if br.target == .Count {
+            // CTR is aligned guest data. Holes in the switch and all
+            // out-of-range values must leave through ordinary dispatch.
+            let entered: Vec<u64> = []
+            for i in index + 1..recompiler.switch_end(blocks, index) { entered.push(i) }
+            l.match_targets(entered)
+            let miss = l.f.block(.Empty)
+            let cases: Vec<u32> = []
+            for i in entered {
+                let slot = ((blocks[i].offset - next) / 4).to_u64()
+                while cases.len() < slot { cases.push(0) }
+                cases.push(l.f.rel_depth(l.forward[i]))
+            }
+            if !cases.is_empty() {
+                l.f.local_get(l.loc.exit_target)
+                l.push_pc(next)
+                l.f.i32_sub()
+                l.f.i32_const(2)
+                l.f.i32_shr_u()
+                l.f.br_table(cases, l.f.rel_depth(miss))
+            }
+            l.f.end()
+            l.tail_lookup()
+        } else if br.target is .Absolute(_) {
+            l.tail_lookup()
+        } else {
+            l.tail(
+                link.branch,
+                link.branch_entry_offset,
+                if b.split_branch { .RegionCapacity } else { .ExternalBranch },
+            )
+        }
+    }
+    if conditional {
+        l.f.end()
+        l.regs = not_taken
+        if copy_disarmed is .Some(disarmed) {
+            l.f.i32_const(0)
+            l.f.local_set(disarmed)
+        }
+        l.fallthrough(b, link)
+    }
+}
+
+/// Goes on at `exit_target` through the table of direct functions, or through dispatch.
+priv fn Lowerer.tail_lookup(mut l: Lowerer) {
+    l.commit()
+    l.f.args([P_M, CD, l.loc.exit_target, EXPECTED, DEPTH])
+    l.f.return_call(l.env.fns.tail_lookup)
+}
+
+fn Lowerer.guard_edge(mut l: Lowerer, cause: recompiler.PlayUnwind, tail: bool) {
+    l.mload_i8(l.env.lay.entry_check_needed)
+    let _ = l.f.if_(.Empty)
+    l.unwind(cause)
+    l.f.end()
+    if tail {
+        l.f.local_get(CD)
+        l.f.i32_const(0)
+        l.f.i32_le_s()
+        let _ = l.f.if_(.Empty)
+        l.service(1, SERVICE_EDGE, .Service)
+        l.f.end()
+    }
+}
+
+fn Lowerer.reset_poll(mut l: Lowerer) {
+    let reset = l.env.play_lay.reset_cd
+    l.f.local_get(P_M)
+    l.f.local_get(CD)
+    l.f.i32_store(2, reset)
+}
+
+fn Lowerer.next_depth(mut l: Lowerer) {
+    l.f.local_get(DEPTH)
+    l.f.i32_const(1)
+    l.f.i32_add()
+}
+
+fn Lowerer.tail(mut l: Lowerer, edge: Option<u32>, offset: u32, cause: recompiler.PlayUnwind) {
+    let .Some(id) = edge else {
+        l.unwind(cause)
+        return
+    }
+    let .Some(callee) = l.env.direct.callee(id) else {
+        if l.env.direct.in_place.contains(id) {
+            l.commit()
+            l.run_region(id, .None)
+            // It is back where this function's caller expects it.
+            l.f.local_get(CD)
+            l.f.return_()
+            return
+        }
+        l.unwind(cause)
+        return
+    }
+    l.commit()
+    l.guard_edge(cause, true)
+
+    l.f.local_get(P_M)
+    l.f.i32_const((id & MASK).to_i32())
+    l.f.args([CD, l.loc.exit_target])
+    if offset != 0 {
+        l.f.i32_const(offset.to_i32())
+        l.f.i32_sub()
+    }
+    // The callee takes over this host frame, so a chain of transfers adds no depth.
+    l.f.args([EXPECTED, DEPTH])
+    l.f.return_call(callee.function)
+}
+
+/// Have the runtime run the region `id` at `exit_target`, which has no direct function,
+/// and go on only if it came back to the offset `back`, or without one to this function's
+/// caller. Every register is in `Machine`.
+fn Lowerer.run_region(mut l: Lowerer, id: u32, back: Option<u32>) {
+    l.f.args([P_M, CD, l.loc.exit_target])
+    if back is .Some(offset) { l.push_pc(offset) } else { l.f.local_get(EXPECTED) }
+    l.f.i32_const(id.to_i32())
+    l.f.invoke(l.env.fns.run_region)
+    l.f.local_tee(CD)
+    l.f.i32_const(STOPPED)
+    l.f.i32_eq()
+    let _ = l.f.if_(.Empty)
+    l.leave_unwound()
+    l.f.end()
+}
+
+/// Return to dispatch after something else recorded the reason and published everything.
+fn Lowerer.leave_unwound(mut l: Lowerer) {
+    if l.compact {
+        l.ret_const(STOPPED)
+    } else {
+        l.f.i32_const(EXIT_UNWOUND)
+        l.f.local_set(l.loc.tmp_i32_c)
+        l.leave()
+    }
+}
+
+/// The PC of the first block of the callee that `exit_target` enters at block `entry`.
+fn Lowerer.push_callee_base(mut l: Lowerer, entry: u32, link: recompiler.Links) {
+    l.f.local_get(l.loc.exit_target)
+    if entry != 0 {
+        l.f.i32_const(link.branch_entry_offset.to_i32())
+        l.f.i32_sub()
+    }
+}
+
+fn Lowerer.play_call(mut l: Lowerer, br: ppc.Branch, link: recompiler.Links, next: u32) {
+    l.known = NOTHING_KNOWN
+    let leaf_of_callee: Option<Vec<recompiler.Instruction>> = if l.compact { .None } else { l.env.direct.inlined_leaf(br, link) }
+    if leaf_of_callee is .Some(leaf_ops) {
+        l.guard_edge(.CallGuard, false)
+        let leaf_cycles = ((leaf_ops.len() + 1) * l.env.cost).to_i32()
+
+        l.f.local_get(CD)
+        l.f.i32_const(leaf_cycles)
+        l.f.i32_lt_s()
+        let _ = l.f.if_(.Empty)
+        l.unwind(.Service)
+        l.f.end()
+
+        // The leaf runs in the caller's locals. What the caller's own code never
+        // writes goes straight to `Machine`, because its exits would not publish it.
+        l.inline_leaf = true
+        let .Relative(distance) = br.target else { assert false }
+        if leaf_ops.any({ ins => ins.op is .Memory(_) }) {
+            let leaf = Cx {
+                off: (next - 4).wrapping_add(distance.to_u32()),
+                total: leaf_ops.len() + 1,
+            }
+            l.emit_body(leaf, leaf_ops)
+        } else {
+            for ins in leaf_ops {
+                l.emit_pure(ins.op)
+            }
+        }
+        l.inline_leaf = false
+        l.debit(leaf_cycles)
+        // The leaf's own return goes backward when the leaf lies after the call.
+        if distance + 4 * leaf_ops.len().to_i32() >= 4 { l.reset_poll() }
+        return
+    }
+    let func = l.loc.tmp_i32_c
+    let callee: Option<Callee> = .None
+    // The callee's block.
+    let entry: u32 = 0
+    if br.target is .Relative(_) && link.branch is .Some(id) && l.env.direct.callee(id) is .Some(found)
+        && (id & MASK == 0 || found.any_entry) {
+        callee = .Some(found)
+        entry = id & MASK
+    }
+    let reload_mem = !(callee is .Some(c) && !c.may_change_mem_mask)
+    let reload_fp_ctrl = !(callee is .Some(c) && !c.writes_fp_ctrl)
+    // Also a call to code the translation has no link to, as in another section, looks its
+    // target up.
+    if callee.is_none() && !(br.target is .Link | .Count) && link.branch.is_some() {
+        if link.branch is .Some(id) && l.env.direct.in_place.contains(id) {
+            l.commit()
+            l.run_region(id, .Some(next))
+            l.regs = RegState.default()
+            l.play_reload_controls()
+            return
+        }
+        l.unwind(.IneligibleCallee)
+        return
+    }
+    l.commit()
+    if callee.is_none() {
+        if !l.compact {
+            // 1-entry monomorphic inline cache per dynamic call site:
+            // zero-initialized locals miss on first entry, hit on repeated
+            // C++ virtual/function-pointer calls inside loops. Any code
+            // invalidation unwinds the frame via `guard_edge`/`check_continuation`.
+            let ic_pc = l.f.alloc_local(.I32)
+            let ic_fn = l.f.alloc_local(.I32)
+            l.f.args([l.loc.exit_target, ic_pc])
+            l.f.i32_eq()
+            l.f.local_get(ic_fn)
+            l.f.i32_const(0)
+            l.f.i32_ne()
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+            l.f.local_get(ic_fn)
+            l.f.local_set(func)
+            l.f.else_()
+            l.f.args([P_M, l.loc.exit_target])
+            l.f.invoke(l.env.fns.indirect)
+            l.f.local_tee(func)
+            l.f.local_set(ic_fn)
+            l.f.local_get(l.loc.exit_target)
+            l.f.local_set(ic_pc)
+            l.f.end()
+        } else {
+            l.f.args([P_M, l.loc.exit_target])
+            l.f.invoke(l.env.fns.indirect)
+            l.f.local_set(func)
+        }
+    }
+    let shared = l.compact
+    if !shared {
+        l.guard_edge(.CallGuard, false)
+    }
+    if callee.is_none() {
+        l.f.local_get(func)
+        let _ = l.f.if_(.I32)
+    }
+    l.f.local_get(P_M)
+    if shared {
+        if callee is .Some(callee) {
+            l.f.i32_const_table_index(callee.function.sym)
+        } else {
+            l.f.local_get(func)
+        }
+        l.f.args([CD, l.loc.exit_target])
+        l.push_pc(next)
+        l.f.local_get(DEPTH)
+        if entry == 0 {
+            l.f.invoke(l.env.fns.compact_call)
+        } else {
+            l.f.i32_const(entry.to_i32())
+            l.push_callee_base(entry, link)
+            l.f.invoke(l.env.fns.compact_call_at)
+        }
+    } else {
+        l.f.i32_const(entry.to_i32())
+        l.f.local_get(CD)
+        l.push_callee_base(entry, link)
+        l.push_pc(next)
+        l.next_depth()
+        if callee is .Some(callee) {
+            l.f.invoke(callee.function)
+        } else {
+            l.f.local_get(func)
+            l.f.call_indirect(l.env.fns.signature, l.env.fns.table)
+        }
+    }
+    if callee.is_none() {
+        // No function starts at the target, but one may have it as a later block.
+        l.f.else_()
+        l.f.cold()
+        l.f.args([P_M, CD, l.loc.exit_target])
+        l.push_pc(next)
+        l.f.local_get(DEPTH)
+        l.f.invoke(l.env.fns.call_lookup)
+        l.f.end()
+    }
+    l.f.local_tee(CD)
+    l.f.i32_const(STOPPED)
+    l.f.i32_eq()
+    let _ = l.f.if_(.Empty)
+    // The callee published what it changed and recorded the reason.
+    l.leave_unwound()
+    l.f.end()
+    l.regs = RegState.default()
+    if reload_mem {
+        l.play_reload_mem_and_dsp()
+    }
+    if reload_fp_ctrl && l.loc.hid2_pse is .Some(loc) {
+        l.mload_i32(l.env.lay.spr + 4 * 920)
+        l.f.i32_const(ppc.HID2_PSE.to_i32())
+        l.f.i32_and()
+        l.f.local_set(loc)
+    }
+    if !shared {
+        l.check_continuation(next)
+    }
+    l.known = NOTHING_KNOWN
+}
+
+fn Lowerer.rfi(mut l: Lowerer, cx: Cx, word: u32) {
+    l.store_pending()
+    let id = l.loc.tmp_i32_a
+    let func = l.loc.tmp_i32_b
+    let base = l.loc.tmp_i32_c
+    let _ = l.f.block(.Empty)
+    l.f.args([P_M, CD])
+    l.deadline()
+    l.push_pc(cx.off)
+    l.f.i32_const(word.to_i32())
+    l.f.invoke(l.env.fns.rfi)
+    l.f.local_tee(id)
+    l.f.i32_eqz()
+    l.f.br_if(0)
+    l.f.local_get(id)
+    l.mload_i32(l.env.lay.pc)
+    l.f.invoke(l.env.fns.resume)
+    l.f.local_set(base)
+    l.f.local_set(func)
+    l.f.local_get(P_M)
+    l.deadline()
+    l.f.local_get(func)
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    l.f.i32_const(word.to_i32())
+    l.f.invoke(l.env.fns.rfi_enter)
+    l.f.local_tee(CD)
+    l.f.i32_const(0)
+    l.f.i32_le_s()
+    l.f.br_if(0)
+
+    l.f.args([P_M, id])
+    l.f.i32_const(MASK.to_i32())
+    l.f.i32_and()
+    l.f.args([CD, base, EXPECTED])
+    l.f.local_get(DEPTH)
+    l.f.local_get(func)
+    l.f.return_call_indirect(l.env.fns.signature, l.env.fns.table)
+    l.f.end()
+    l.stop(.SlowInstruction)
+}
+
+/// Try a recognized copy or fill at most once per loop entry or fresh
+/// slice. A zero-initialized local is armed on first entry.
+fn Lowerer.back_edge(mut l: Lowerer, blocks: [recompiler.RegionBlock], index: u64, head: u64, latch: u32) -> Option<u32> {
+    let start = blocks[head].offset
+    let b = blocks[index]
+    let idle: Option<recompiler.Idle> = if head == index { recompiler.idle_shape(b.insns) } else { .None }
+    let copy: Option<recompiler.MemLoop> = if idle.is_none() && b.fallthrough_target.is_some() {
+        copies_or_fills(blocks, head, index)
+    } else { .None }
+    let disarmed = l.f.local_if(copy.is_some())
+    l.f.local_get(CD)
+    l.f.i32_const(0)
+    l.f.i32_le_s()
+    let _ = l.f.if_(.Empty)
+    l.store_pending()
+    l.f.args([P_M, CD])
+    l.deadline()
+    l.push_pc(latch)
+    l.push_pc(start)
+    l.f.invoke(l.env.fns.service)
+    l.f.local_tee(CD)
+    l.f.i32_const(0)
+    l.f.i32_lt_s()
+    let _ = l.f.if_(.Empty)
+    l.stop(.Service)
+    l.f.end()
+    l.check_continuation(start)
+    l.confirm_singles(l.proven_at(head), start)
+    if disarmed is .Some(local) {
+        l.f.i32_const(0)
+        l.f.local_set(local)
+    }
+    if idle is .Some(idle) {
+        l.f.else_()
+        let before = l.regs
+        l.store_pending()
+        l.f.args([P_M, CD])
+        l.f.invoke(l.env.fns.sync)
+        l.f.local_get(P_M)
+        l.push_pc(start)
+        l.f.i32_store(2, l.env.lay.pc)
+        l.emit_skip_idle(idle, b.insns.len())
+        l.f.local_get(P_M)
+        l.deadline()
+        l.f.invoke(l.env.fns.enter)
+        l.f.local_tee(CD)
+        l.f.i32_const(0)
+        l.f.i32_le_s()
+        let _ = l.f.if_(.Empty)
+        l.stop(.Service)
+        l.f.end()
+        l.regs = before
+        l.check_continuation(start)
+        l.confirm_singles(l.proven_at(head), start)
+    }
+    // A back edge only resumes here when service ran no guest code.
+    // DSP tracking and HID2[PSE] are unchanged across that continuation.
+    l.play_reload_mem_mask()
+    l.f.end()
+    if copy is .Some(shape) && b.fallthrough_target is .Some(exit) && disarmed is .Some(local) {
+        let _ = l.f.block(.Empty)
+        l.f.local_get(local)
+        l.f.br_if(0)
+        l.f.i32_const(1)
+        l.f.local_set(local)
+        l.store_pending()
+        l.mload_i8(l.env.lay.library_options)
+        l.f.i32_const(recompiler.LIBRARY_LOOPS.to_i32())
+        l.f.i32_and()
+        l.f.i32_eqz()
+        l.f.br_if(0)
+        match shape.gate {
+            .Some(.Ctr { minimum }) => {
+                l.mload_i32(l.env.lay.ctr)
+                l.f.i32_const(minimum.to_i32())
+                l.f.i32_lt_u()
+                l.f.br_if(0)
+            }
+            .Some(.Difference { a, b, negate, below }) => {
+                for operand in if negate { [b, a] } else { [a, b] } {
+                    l.f.i32_const(operand.offset)
+                    if operand.base is .Some(r) {
+                        l.mload_i32(l.env.lay.gpr + 4 * r.to_u32())
+                        l.f.i32_add()
+                    }
+                }
+                l.f.i32_sub()
+                l.f.i32_const(below.to_i32())
+                l.f.i32_lt_u()
+                l.f.br_if(0)
+            }
+            .None => {}
+        }
+        l.f.args([P_M, CD])
+        l.push_pc(start)
+        l.push_pc(latch)
+        l.f.invoke(l.env.fns.copy_loop)
+        l.f.local_tee(l.loc.tmp_i32_a)
+        l.f.i32_const(0)
+        l.f.i32_le_s()
+        l.f.br_if(0)
+        l.f.local_get(l.loc.tmp_i32_a)
+        l.f.local_set(CD)
+        l.play_reload_controls()
+        // The host loop moves bytes through integer registers only.
+        l.load_regs(l.regs.valid)
+        l.mload_i32(l.env.lay.pc)
+        l.push_pc(start)
+        l.f.i32_eq()
+        l.f.br_if(0)
+        l.f.i32_const(0)
+        l.f.local_set(local)
+        let before = l.regs
+        l.jump_block(exit.to_u64())
+        l.regs = before
+        l.f.end()
+    }
+    disarmed
+}
+
+/// Float GQR transfers use the same RAM banks and post-store hooks as
+/// scalar accesses. Other formats and device misses go to the runtime.
+fn Lowerer.play_quantized(mut l: Lowerer, op: ppc.Transfer, gqr: u8, single: bool, done: u32) {
+    let slow = l.f.block(.Empty)
+    l.mload_i32(l.env.lay.spr + 4 * (912 + gqr.to_u32()))
+    l.f.i32_const(if op.store { 7 } else { 7i32 << 16 })
+    l.f.i32_and()
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(3)
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.br_if(0)
+    let width = if single { 4 } else { 8 }
+    if op.store {
+        if l.fpr_image(op.register) is .Some(image) {
+            l.f.local_get(image)
+            if single {
+                l.f.i32x4_extract_lane(0)
+                l.f.i64_extend_i32_u()
+            } else {
+                l.f.local_get(image)
+                l.f.i8x16_shuffle([4, 5, 6, 7, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0])
+                l.f.i64x2_extract_lane(0)
+            }
+        } else {
+            l.push_quantized_bits(op.register, single)
+        }
+        l.f.local_set(l.loc.tmp_i64_a)
+        l.ram_store(width, done)
+    } else {
+        let loaded = l.f.block(.Empty)
+        l.ram_load(width, loaded)
+        l.f.br_to(slow)
+        l.f.end()
+        l.f.local_get(l.loc.tmp_i64_a)
+        if single {
+            l.f.i32_wrap_i64()
+            l.f.i32x4_splat()
+            l.f.i32_const(0x3f80_0000)
+            l.f.i32x4_replace_lane(1)
+        } else {
+            l.f.i64_const(32)
+            l.f.i64_rotl()
+            l.f.i64x2_splat()
+        }
+        l.store_fpr_image_from_stack(op.register, false)
+        l.f.br_to(done)
+    }
+    l.f.end()
+    l.f.cold()
+}
+
+/// Push the bits that a float quantized store of doubles writes, ps0 above ps1.
+fn Lowerer.push_quantized_bits(mut l: Lowerer, r: u8, single: bool) {
+    if single {
+        l.push_fpr_lane_i64(r, 0)
+        l.f.invoke(l.env.fns.quantized_single)
+        l.f.i64_extend_i32_u()
+        return
+    }
+    l.push_fpr_v128(r)
+    l.f.local_tee(l.loc.tmp_v128_a)
+    l.f.local_get(l.loc.tmp_v128_a)
+    l.f.f64x2_eq()
+    l.f.i64x2_all_true()
+    let _ = l.f.if_(.I64)
+    l.f.local_get(l.loc.tmp_v128_a)
+    l.f.f32x4_demote_f64x2_zero()
+    l.f.local_tee(l.loc.tmp_v128_b)
+    l.f.local_get(l.loc.tmp_v128_b)
+    l.f.i8x16_shuffle([4, 5, 6, 7, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0])
+    l.f.i64x2_extract_lane(0)
+    l.f.else_()
+    l.f.cold()
+    l.push_fpr_lane_i64(r, 0)
+    l.f.invoke(l.env.fns.quantized_single)
+    l.f.i64_extend_i32_u()
+    l.f.i64_const(32)
+    l.f.i64_shl()
+    l.push_fpr_lane_i64(r, 1)
+    l.f.invoke(l.env.fns.quantized_single)
+    l.f.i64_extend_i32_u()
+    l.f.i64_or()
+    l.f.end()
+}
+
+/// Append only a partial gather line. Completing one must run device logic.
+fn Lowerer.gather_store(mut l: Lowerer, width: u8, done: u32) {
+    let p_gather = l.env.play_lay.gather
+    let p_len = l.env.play_lay.gather_len
+    let p_bytes = l.env.play_lay.gather_bytes
+    let buf = l.loc.tmp_i32_b
+    let len = l.loc.tmp_i32_c
+    let end = l.loc.tmp_i32_d
+    let _ = l.f.block(.Empty)
+    l.f.local_get(l.loc.tmp_i32_a)
+    l.f.i32_const(-0x33ff_8000)
+    l.f.i32_sub()
+    l.f.i32_const(32 - width.to_i32())
+    l.f.i32_gt_u()
+    l.f.br_if(0)
+    l.mload_ptr(p_gather)
+    l.f.local_tee(buf)
+    l.f.i32_eqz()
+    l.f.br_if(0)
+    l.f.args([P_M, buf])
+    l.f.i32_add()
+    l.f.local_tee(buf)
+    l.f.i32_load8_u(0, p_len)
+    l.f.local_tee(len)
+    l.f.i32_const(width.to_i32())
+    l.f.i32_add()
+    l.f.local_tee(end)
+    l.f.i32_const(32)
+    l.f.i32_ge_u()
+    l.f.br_if(0)
+    l.f.args([buf, len])
+    l.f.i32_add()
+    l.write_be(width)
+    l.f.args([buf, end])
+    l.f.i32_store8(0, p_len)
+    l.f.local_get(P_M)
+    l.mload_ptr(p_bytes)
+    l.f.i32_add()
+    l.f.local_tee(buf)
+    l.f.local_get(buf)
+    l.f.i64_load(0, 0)
+    l.f.i64_const(width.to_i64())
+    l.f.i64_add()
+    l.f.i64_store(0, 0)
+    l.f.br_to(done)
+    l.f.end()
+}
+
+/// region_abi::play_inline_time_base. Reject an overflowing sum as
+/// well as a sum above the fast limit (the runtime saturates it).
+fn Lowerer.play_time_base(mut l: Lowerer, offset: u64) {
+    let now = l.loc.tmp_i64_a
+    let cycles = l.loc.tmp_i64_b
+    l.push_access_time(offset)
+    l.f.local_set(now)
+    l.f.local_get(now)
+    l.mload_i64(l.env.lay.time)
+    l.f.i64_sub()
+    l.f.i64_const(0)
+    l.f.local_get(now)
+    l.mload_i64(l.env.lay.time)
+    l.f.i64_ge_u()
+    l.f.select()
+    l.mload_i64(l.env.lay.pending_clock_cycles)
+    l.f.i64_add()
+    l.f.local_tee(cycles)
+    l.f.i64_const(0x0fff_ffff)
+    l.f.i64_le_u()
+    l.f.local_get(cycles)
+    l.mload_i64(l.env.lay.pending_clock_cycles)
+    l.f.i64_ge_u()
+    l.f.i32_and()
+    l.mload_i64(l.env.play_lay.tb_quot)
+    l.f.i64_const(1)
+    l.f.i64_sub()
+    l.f.local_tee(now)
+    l.f.i64_const(12)
+    l.f.i64_lt_u()
+    l.f.i32_and()
+    let _ = l.f.if_(.I64)
+    l.mload_i64(l.env.play_lay.tb_ticks)
+    l.f.args([now, cycles])
+    l.f.i64_add()
+    l.f.i64_const(12)
+    l.f.i64_div_u()
+    l.f.i64_add()
+    l.f.else_()
+    l.f.args([P_M, CD])
+    l.f.i32_const((offset * l.env.cost).to_i32())
+    l.f.invoke(l.env.fns.time_base)
+    l.f.end()
+}
+
+fn Lowerer.mtmsr(mut l: Lowerer, cx: Cx, reg: u8, cycles: i32) {
+    let msr = l.loc.tmp_i32_a
+    let changed = l.loc.tmp_i32_b
+    let next = l.loc.tmp_i32_c
+    l.f.local_get(CD)
+    l.f.i32_const(cycles)
+    l.f.i32_sub()
+    l.f.local_set(next)
+    l.push_reg(.Gpr(reg))
+    l.f.i32_const(ppc.MSR_MASK.to_i32())
+    l.f.i32_and()
+    l.f.local_tee(msr)
+    l.mload_i32(l.env.lay.msr)
+    l.f.i32_xor()
+    l.f.local_tee(changed)
+    l.f.i32_const(~(ppc.MSR_EE | ppc.MSR_RI).to_i32())
+    l.f.i32_and()
+    l.mload_i32(l.env.lay.msr)
+    l.f.i32_const(ppc.MSR_PR.to_i32())
+    l.f.i32_and()
+    l.f.i32_or()
+    l.f.i32_eqz()
+    l.f.local_get(changed)
+    l.f.i32_const(ppc.MSR_EE.to_i32())
+    l.f.i32_and()
+    l.f.i32_eqz()
+    l.f.local_get(msr)
+    l.f.i32_const(ppc.MSR_EE.to_i32())
+    l.f.i32_and()
+    let _ = l.f.if_(.I32)
+    l.mload_i64(l.env.play_lay.slice_end)
+    l.f.local_get(next)
+    l.f.i64_extend_i32_s()
+    l.f.i64_sub()
+    l.mload_i64(l.env.play_lay.mtmsr_due)
+    l.f.i64_lt_u()
+    l.mload_i64(l.env.lay.back_limit)
+    l.mload_i64(l.env.play_lay.mtmsr_due)
+    l.f.i64_le_u()
+    l.f.i32_and()
+    l.f.else_()
+    l.mload_i32(l.env.play_lay.mtmsr_quiet)
+    l.f.i32_const(0)
+    l.f.i32_ne()
+    l.f.end()
+    l.f.i32_or()
+    l.f.i32_and()
+    l.mload_i64(l.env.lay.back_limit)
+    l.mload_i64(l.env.play_lay.slice_end)
+    l.f.i64_gt_u()
+    l.mload_i64(l.env.play_lay.slice_end)
+    l.f.i64_eqz()
+    l.f.i32_or()
+    l.f.i32_and()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(changed)
+    l.f.i32_const(ppc.MSR_EE.to_i32())
+    l.f.i32_and()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(P_M)
+    l.f.local_get(next)
+    l.f.i32_store(2, l.env.play_lay.reset_cd)
+    l.f.end()
+    l.f.local_get(P_M)
+    l.f.local_get(msr)
+    l.f.i32_store(2, l.env.lay.msr)
+    l.f.else_()
+    l.f.args([P_M, next, msr])
+    l.deadline()
+    l.f.invoke(l.env.fns.mtmsr)
+    l.f.local_tee(next)
+    l.f.i32_const(STOPPED)
+    l.f.i32_eq()
+    l.emit_abort_if_top(cx, cx.total - 1)
+    l.play_reload_controls()
+    l.f.end()
+    l.f.local_get(next)
+    l.f.local_set(CD)
+}
+
+fn Lowerer.fpr_v128_local(mut l: Lowerer, reg: u8) -> u32 {
+    if l.loc.fpr_v128[reg.to_u64()] is .Some(local) { return local }
+    let local = l.f.alloc_local(.V128)
+    l.loc.fpr_v128[reg.to_u64()] = .Some(local)
+    local
+}
+
+/// What a run accesses through one base register.
+@derive(Copy)
+struct BaseSpan {
+    base: u8
+    /// The root of the block's checked pointer, if the base has one.
+    root: Option<u64>
+    min_off: i32
+    max_end: i32
+    has_load: bool
+    has_store: bool
+    /// The host pointers of `min_off` for loads and stores.
+    ptr: [u32; 2]
+}
+
+/// Takes one more access into the spans. Without room for it nothing changes.
+fn add_base(mut bases: Vec<BaseSpan>, base: u8, off: i32, width: i32, store: bool, root: Option<u64>) -> bool {
+    if off > 0x7fff_ffff - width { return false }
+    let end = off + width
+    for i in 0..bases.len() {
+        let bs = bases[i]
+        if bs.base != base || bs.root != root { continue }
+        let min_off = std.num.min(bs.min_off, off)
+        let max_end = std.num.max(bs.max_end, end)
+        if root.is_none() && max_end.saturating_sub(min_off) > 64 { return false }
+        bases[i] = BaseSpan {
+            min_off, max_end, has_load: bs.has_load || !store, has_store: bs.has_store || store, ..bs
+        }
+        return true
+    }
+    if bases.len() >= 4 { return false }
+    bases.push(BaseSpan { base, root, min_off: off, max_end: end, has_load: !store, has_store: store, ptr: [0; 2] })
+    true
+}
+
+/// The host pointer of an access of a run, and the offset from it.
+fn Lowerer.run_place(l: Lowerer, bases: [BaseSpan], start: u64, index: u64, op: ppc.Transfer) -> (u32, u32) {
+    if l.pointer_place(start, index) is .Some(place) { return l.pointer(place, op.store) }
+    let .Imm(offset) = op.address.offset else { assert false }
+    for b in bases {
+        if op.address.base == .Some(b.base) && b.root.is_none() {
+            return (b.ptr[0], (offset.to_i32() - b.min_off).to_u32())
+        }
+    }
+    assert false
+    (0, 0)
+}
+
+/// Lower a contiguous window of `Pair` or `Single` FP ops together with
+/// leading/interleaved `lfs`/`psq_l` loads and trailing `stfs`/`psq_st`
+/// stores in Wasm `v128` (`f32x4`) locals. Checks `FPSCR`, `GQR`, MEM1/MEM2
+/// bounds, `dsp_dirty`/`watched`, and live-in registers once
+/// per window, verifies no NaN before any RAM store, and writes back each
+/// modified FPR to `Machine.fpr` at most once.
+fn Lowerer.play_float_run(
+    mut l: Lowerer,
+    cx: Cx,
+    ops: [recompiler.Instruction],
+    start: u64,
+    mut fp_checked: bool,
+    mut pse_checked: bool,
+) -> u64 {
+    let pair = match ops[start].op {
+        .Float(op) => match op.precision {
+            .Pair => true,
+            .Single => false,
+            .Double => return 0,
+        },
+        .Memory(op)
+            if !op.store && !op.update && (op.kind is .Quantized { .. }) =>
+        {
+            true
+        }
+        .Memory(op) if !op.store && !op.update && op.kind == .Float(4) => {
+            // Peek past leading `lfs` loads to find the first `Op::Float`.
+            // Only enter Pair mode from `lfs` if `HID2_PSE` is already checked
+            // so a missing `HID2_PSE` never aborts before earlier `lfs` retire.
+            let found: Option<ppc.Precision> = .None
+            for ins in ops[start + 1..] {
+                match ins.op {
+                    .Memory(m) if !m.store && !m.update && m.kind == .Float(4) => {}
+                    .Float(f) => {
+                        found = .Some(f.precision)
+                        break
+                    }
+                    _ => break,
+                }
+            }
+            match found {
+                .Some(.Single) => false,
+                .Some(.Pair) if pse_checked => true,
+                _ => return 0,
+            }
+        }
+        _ => return 0,
+    }
+    let bases: Vec<BaseSpan> = []
+    let live_in = 0u32
+    let written = 0u32
+    let fp_op_count = 0u64
+    let mem_op_count = 0u64
+    let gqr_load_mask = 0u8
+    let gqr_store_mask = 0u8
+    let seen_store = false
+    // Slow arms the operations would have on their own, and the proofs they leave.
+    let slow_arms = 0u64
+    let proven = l.regs.proven_single
+    let last_base: Option<u8> = .None
+    let store_start: Option<u64> = .None
+    let end = start
+    while end < ops.len {
+        match ops[end].op {
+            .Float(op) if !seen_store => {
+                if (op.precision == .Pair) != pair { break }
+                let .Some(reads) = fp_v128_reads(op, false) else { break }
+                live_in |= reads & ~written
+                written |= reg_bit(op.dst)
+                fp_op_count += 1
+                let fused = (op.op is .Madd | .Msub | .Nmadd | .Nmsub | .MaddScalar(_))
+                let checked = recompiler.single_arithmetic_inputs(op) is .Some(needed) && needed & ~proven != 0
+                slow_arms += one_bit(fused || checked).to_u64()
+                proven = update_proven_single(op, proven)
+                last_base = .None
+                end += 1
+            }
+            .Memory(op) if !op.update => {
+                let .Some(base) = op.address.base else { break }
+                let .Imm(off_u) = op.address.offset else { break }
+                let off = off_u.to_i32()
+                if (off & 3) != 0 {
+                    break
+                }
+                let width: i32 = 4
+                let format: Option<u8> = .None
+                match op.kind {
+                    .Float(4) => {}
+                    .Quantized { gqr, single } if pair => {
+                        if !single { width = 8 }
+                        format = .Some(gqr)
+                    }
+                    _ => break
+                }
+                // No instruction of the run changes a base register.
+                let root: Option<u64> = if l.pointer_place(start, end) is .Some(place) { .Some(place.root) } else { .None }
+                if op.store {
+                    if fp_op_count == 0 {
+                        break
+                    }
+                    if !add_base(mut bases, base, off, width, true, root) {
+                        break
+                    }
+                    if root.is_none() && format is .Some(gqr) {
+                        gqr_store_mask |= 1u8 << gqr
+                    }
+                    live_in |= reg_bit(op.register) & ~written
+                    if store_start.is_none() {
+                        store_start = .Some(end)
+                    }
+                    seen_store = true
+                    mem_op_count += 1
+                    slow_arms += one_bit(format.is_some() || last_base != .Some(base)).to_u64()
+                    last_base = .Some(base)
+                    end += 1
+                } else {
+                    if seen_store {
+                        break
+                    }
+                    if !add_base(mut bases, base, off, width, false, root) {
+                        break
+                    }
+                    if root.is_none() && format is .Some(gqr) {
+                        gqr_load_mask |= 1u8 << gqr
+                    }
+                    written |= reg_bit(op.register)
+                    proven |= reg_bit(op.register)
+                    mem_op_count += 1
+                    slow_arms += one_bit(format.is_some() || last_base != .Some(base)).to_u64()
+                    last_base = .Some(base)
+                    end += 1
+                }
+            }
+            _ => break,
+        }
+    }
+    let count = end - start
+    if fp_op_count == 0 || slow_arms < 2 || (mem_op_count > 0 && !l.has_mem_setup) {
+        return 0
+    }
+    let store_idx = (store_start ?? end)
+    l.emit_fp_available(cx, start, true, pair, mut fp_checked, mut pse_checked)
+    l.pointers.now = end - 1
+    let pointers: u64 = 0
+    for i in 0..bases.len() {
+        pointers |= 1u64 << bases[i].base.to_u64()
+        if bases[i].root is .Some(root) {
+            l.open_pointer(start, root)
+            let open = must(l.pointers.open[root])
+            bases[i].ptr = [open.load, open.store]
+        } else {
+            let local = l.f.alloc_local(.I32)
+            bases[i].ptr = [local, local]
+        }
+    }
+
+    // Both paths start from the same registers.
+    l.load_regs(pointers & ~l.regs.valid)
+    if pair {
+        l.hold_fprs(live_in)
+    }
+    let before = l.regs
+
+    let done = l.f.block(.Empty)
+    let fallback = l.f.block(.Empty) // fallback target (label 0)
+    // Where only the quantizers, the alignment or the memory differ, the run goes a second way with the same arithmetic.
+    let second = pair && l.env.quantized && asks_quantizer(ops[start..end])
+    let refused = if second { l.f.block(.Empty) } else { fallback }
+
+    // Guard GQR float formats when psq_l / psq_st are included.
+    for gqr in 0..8u8 {
+        let mask = 0i32
+        if gqr_store_mask & 1u8 << gqr != 0 {
+            mask |= 7
+        }
+        if gqr_load_mask & 1u8 << gqr != 0 {
+            mask |= 7i32 << 16
+        }
+        if mask != 0 {
+            l.mload_i32(l.env.lay.spr + 4 * (912 + gqr.to_u32()))
+            l.f.i32_const(mask)
+            l.f.i32_and()
+            l.f.br_if(0)
+        }
+    }
+
+    // Guard MEM1/MEM2 bounds, alignment, and dsp_dirty/watched per base.
+    let banks: [(u32, u32, u32, u32, u32, bool)] = if l.env.wii {
+        [
+            (0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, 2, l.loc.mem1, false),
+            (0x9000_0000, l.env.lay.mem2_fast_len, l.env.lay.checked_read2, 8, l.loc.mem2, true),
+        ]
+    } else {
+        [(0x8000_0000, 0x0180_0000, l.env.lay.checked_read1, 2, l.loc.mem1, false)]
+    }
+    for bs in bases {
+        if bs.root.is_some() {
+            l.f.local_get(if bs.has_store { bs.ptr[1] } else { bs.ptr[0] })
+            l.f.i32_eqz()
+            l.f.br_if_to(refused)
+            continue
+        }
+        let span_len = (bs.max_end - bs.min_off).to_u32()
+        l.push_reg(.Gpr(bs.base))
+        l.f.local_tee(l.loc.tmp_i32_a)
+        l.f.i32_const(3)
+        l.f.i32_and()
+        l.f.br_if_to(refused)
+        l.f.local_get(l.loc.tmp_i32_a)
+        if bs.min_off != 0 {
+            l.f.i32_const(bs.min_off)
+            l.f.i32_add()
+        }
+        l.f.i32_const(FOLD)
+        l.f.i32_and()
+        l.f.local_set(l.loc.tmp_i32_b)
+
+        let span_ready = l.f.block(.Empty)
+        for (bank_base, bank_size, read_bit, store_bit, mem_loc, mem2) in banks {
+            if bank_size < span_len { continue }
+            let max_off = bank_size - span_len
+            let req_mask = (if bs.has_load { read_bit } else { 0 })
+                | (if bs.has_store { store_bit } else { 0 })
+            l.f.local_get(l.loc.tmp_i32_b)
+            l.f.i32_const(bank_base.to_i32())
+            l.f.i32_sub()
+            l.f.local_tee(l.loc.tmp_i32_c) // ram_off
+            l.f.i32_const(max_off.to_i32())
+            l.f.i32_le_u()
+            l.f.local_get(l.loc.mem_mask)
+            l.f.i32_const(req_mask.to_i32())
+            l.f.i32_and()
+            l.f.i32_const(req_mask.to_i32())
+            l.f.i32_eq()
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+
+            if bs.has_store {
+                l.push_dsp_dirty()
+                l.f.local_get(if mem2 { l.loc.watched2 } else { l.loc.watched1 })
+                l.f.local_get(l.loc.tmp_i32_c)
+                l.f.i32_const(8)
+                l.f.i32_shr_u()
+                l.f.i32_add()
+                l.f.i32_load16_u(0, 0)
+                l.f.local_get(l.loc.tmp_i32_c)
+                l.f.i32_const(5)
+                l.f.i32_shr_u()
+                l.f.i32_const(7)
+                l.f.i32_and()
+                l.f.i32_shr_u()
+                l.f.i32_const(if span_len <= 32 { 3i32 } else { 7 })
+                l.f.i32_and()
+                l.f.i32_or()
+                l.f.br_if_to(refused)
+            }
+            l.f.local_get(mem_loc)
+            l.f.local_get(l.loc.tmp_i32_c)
+            l.f.i32_add()
+            l.f.local_set(bs.ptr[0])
+            l.f.br_to(span_ready)
+            l.f.end()
+        }
+        l.f.br_to(refused)
+        l.f.end() // end span_ready
+    }
+
+    l.run_values(ops, .Some(bases[..]), start, store_idx, live_in, written, pair, fallback)
+
+    // Execute trailing `stfs`/`psq_st` stores directly from `v128` locals
+    // (all guards and NaN checks have passed; zero Machine.fpr round-trips).
+    for index in store_idx..end {
+        let ins = ops[index]
+        let .Memory(op) = ins.op else {
+            assert false
+        }
+        let (ptr, rel) = l.run_place(bases, start, index, op)
+        let src = l.fpr_v128_local(op.register)
+        match op.kind {
+            .Float(4) => {
+                l.f.local_get(ptr)
+                l.f.local_get(src)
+                l.f.i32x4_extract_lane(0)
+                l.emit_bswap32_inline()
+                l.f.i32_store(0, rel)
+            }
+            .Quantized { single: true, .. } => {
+                l.f.local_get(ptr)
+                l.f.local_get(src)
+                l.f.i32x4_extract_lane(0)
+                l.emit_bswap32_inline()
+                l.f.i32_store(0, rel)
+            }
+            .Quantized { .. } => {
+                l.f.local_get(ptr)
+                l.f.args([src, src])
+                l.f.i8x16_shuffle(SWAP_WORDS)
+                l.f.v128_store64_lane(0, rel, 0)
+            }
+            _ => assert false,
+        }
+    }
+
+    l.keep_run(written, proven)
+    l.regs.proven_single = proven
+    l.f.br_to(done)
+    let fast = l.regs
+    if second {
+        l.f.end() // end refused
+        l.regs = before
+        l.run_values(ops, .None, start, store_idx, live_in, written, pair, fallback)
+        l.keep_run(written, proven)
+        l.regs.proven_single = proven
+        l.cold = true
+        for index in store_idx..end {
+            let .Memory(op) = ops[index].op else { assert false }
+            if op.kind is .Quantized { .. } { l.emit_memory(cx, op, index) } else { l.compact_access(cx, op, index) }
+        }
+        l.cold = false
+        l.later_singles = recompiler.later_singles(ops[end..])
+        l.meet(fast)
+        fast = l.regs
+        l.f.br_to(done)
+    }
+    l.f.end() // end fallback
+    l.f.cold()
+
+    // Cold exact fallback: the other paths have changed no guest state yet.
+    l.regs = before
+    l.cold = true
+    for index in start..end {
+        let ins = ops[index]
+        match ins.op {
+            .Float(op) => {
+                let masked = recompiler.single_arithmetic_inputs(op).is_some()
+                l.emit_exact_float_inner(cx, op, ins.word, index, false, masked)
+                l.regs.proven_single = update_proven_single(op, l.regs.proven_single)
+            }
+            .Memory(op) if (op.kind is .Quantized { .. }) => {
+                l.emit_memory(cx, op, index)
+            }
+            .Memory(op) => l.compact_access(cx, op, index),
+            _ => assert false,
+        }
+    }
+    l.cold = false
+    l.regs.proven_single = proven
+    l.later_singles = recompiler.later_singles(ops[end..])
+    l.meet(fast)
+    l.f.end() // end done
+    count
+}
+
+/// The registers that a run reads as `f32x4`, its loads and its arithmetic, all in locals: goes to `fallback` if
+/// one of them is not a single or some result is a NaN. Without `bases` each load asks `play_compact_pair_image`.
+fn Lowerer.run_values(
+    mut l: Lowerer, ops: [recompiler.Instruction], bases: Option<[BaseSpan]>, start: u64, store_idx: u64, live_in: u32, written: u32, pair: bool, fallback: u32,
+) {
+    // Copy what the run reads as `f32x4`, checking what is not already held as singles.
+    // Lanes 2..3 mirror lanes 0..1 so `f32x4.div` never hits 0.0/0.0 and
+    // `f32x4.ne` checks both active lanes cleanly.
+    let mirror = if pair { REPEAT_TWO } else { REPEAT_ONE }
+    for r in 0..32u8 {
+        if live_in & reg_bit(r) == 0 { continue }
+        let loc = l.fpr_v128_local(r)
+        if l.fpr_image(r) is .Some(image) {
+            l.f.args([image, image])
+            l.f.i8x16_shuffle(mirror)
+            l.f.local_set(loc)
+            continue
+        }
+        if pair {
+            l.push_fpr_v128(r)
+        } else {
+            l.push_fpr_lane_f64(r, 0)
+            l.f.f64x2_splat()
+        }
+        l.f.local_tee(l.loc.tmp_v128_a)
+        l.f.f32x4_demote_f64x2_zero()
+        l.f.local_tee(loc)
+        l.f.local_get(loc)
+        l.f.i8x16_shuffle(mirror)
+        l.f.local_tee(loc)
+        l.f.f64x2_promote_low_f32x4()
+        l.f.local_get(l.loc.tmp_v128_a)
+        l.f.f64x2_ne()
+        l.f.v128_any_true()
+        l.f.br_if_to(fallback)
+    }
+
+    // Execute all loads and FP ops in Wasm `v128` locals (no RAM stores yet).
+    let arith_written = 0u32
+    for index in start..store_idx {
+        let ins = ops[index]
+        match ins.op {
+            .Memory(op) => {
+                let dst = l.fpr_v128_local(op.register)
+                // If an earlier arithmetic op wrote this FPR, check it for NaN before overwriting.
+                if arith_written & reg_bit(op.register) != 0 {
+                    l.f.local_get(dst)
+                    l.f.local_get(dst)
+                    l.f.f32x4_ne()
+                    l.f.v128_any_true()
+                    l.f.br_if_to(fallback)
+                    arith_written &= ~reg_bit(op.register)
+                }
+                let .Some(bases) = bases else {
+                    l.load_image(op, dst, fallback)
+                    continue
+                }
+                let (ptr, rel) = l.run_place(bases, start, index, op)
+                match op.kind {
+                    .Float(4) => {
+                        l.f.local_get(ptr)
+                        l.f.i32_load(0, rel)
+                        l.emit_bswap32_inline()
+                        l.f.i32x4_splat()
+                        l.f.local_set(dst)
+                    }
+                    .Quantized { single: true, .. } => {
+                        l.f.local_get(ptr)
+                        l.f.i32_load(0, rel)
+                        l.emit_bswap32_inline()
+                        l.f.i32x4_splat()
+                        l.f.i32_const(0x3f80_0000)
+                        l.f.i32x4_replace_lane(1)
+                        l.f.i32_const(0x3f80_0000)
+                        l.f.i32x4_replace_lane(3)
+                        l.f.local_set(dst)
+                    }
+                    .Quantized { .. } => {
+                        // Both words in both halves, each byte-swapped in place.
+                        l.f.local_get(ptr)
+                        l.f.v128_load64_splat(0, rel)
+                        l.f.local_tee(l.loc.tmp_v128_a)
+                        l.f.local_get(l.loc.tmp_v128_a)
+                        l.f.i8x16_shuffle(SWAP_WORDS)
+                        l.f.local_set(dst)
+                    }
+                    _ => assert false,
+                }
+                continue
+            }
+            .Float(_) => {}
+            _ => assert false,
+        }
+        let .Float(op) = ins.op else {
+            assert false
+        }
+        let dst = l.fpr_v128_local(op.dst)
+        if (op.op is .Move | .Neg | .Abs | .Nabs | .Merge(_, _)) {
+            if arith_written & reg_bit(op.dst) != 0 {
+                l.f.local_get(dst)
+                l.f.local_get(dst)
+                l.f.f32x4_ne()
+                l.f.v128_any_true()
+                l.f.br_if_to(fallback)
+                arith_written &= ~reg_bit(op.dst)
+            }
+        } else {
+            arith_written |= reg_bit(op.dst)
+        }
+        l.emit_fp_v128_op(op, pair, fallback)
+    }
+
+    // Reject if any modified FPR ended up NaN (preserves exact PPC NaN payload).
+    let any_nan = false
+    for r in 0..32u8 {
+        if written & reg_bit(r) == 0 {
+            continue
+        }
+        let loc = l.fpr_v128_local(r)
+        l.f.local_get(loc)
+        l.f.local_get(loc)
+        l.f.f32x4_ne()
+        if any_nan {
+            l.f.v128_or()
+        }
+        any_nan = true
+    }
+    if any_nan {
+        l.f.v128_any_true()
+        l.f.br_if_to(fallback)
+    }
+}
+
+/// Puts what a run wrote into its registers.
+fn Lowerer.keep_run(mut l: Lowerer, written: u32, proven: u32) {
+    // PSE was checked before the run, so every result fills both lanes. One that the other
+    // path may not leave as a single is widened here too.
+    for r in 0..32u8 {
+        if written & reg_bit(r) == 0 { continue }
+        let loc = l.fpr_v128_local(r)
+        l.f.local_get(loc)
+        if proven & reg_bit(r) != 0 {
+            l.store_fpr_image_from_stack(r, true)
+        } else {
+            l.f.f64x2_promote_low_f32x4()
+            l.store_fpr_v128_from_stack(r)
+        }
+    }
+}
+
+/// Reject binary32 midpoints, binary32 subnormals, and NaNs on a binary64
+/// value whose bits are on top of the stack (leaves bits in `tmp_i64_a`).
+/// Accepts ±0.0, all normal binary32 values, and ±inf (matching `llvm.rs`).
+fn Lowerer.guard_single_lane(mut l: Lowerer, reject_zero: bool) {
+    l.f.local_tee(l.loc.tmp_i64_a)
+    // NaN check: (bits << 1) >_u (0x7ff0_0000_0000_0000 << 1)
+    l.f.i64_const(1)
+    l.f.i64_shl()
+    l.f.local_tee(l.loc.tmp_i64_b) // magnitude = bits << 1
+    l.f.i64_const(INFINITY_TWICE)
+    l.f.i64_gt_u()
+    l.f.br_if(0)
+    if reject_zero {
+        l.f.local_get(l.loc.tmp_i64_b)
+        l.f.i64_eqz()
+        l.f.br_if(0)
+    }
+    // Binary32 subnormal range: (magnitude - HALF_MIN) <_u (MIN_NORMAL - HALF_MIN)
+    l.f.local_get(l.loc.tmp_i64_b)
+    l.f.i64_const(HALF_MIN.to_i64())
+    l.f.i64_sub()
+    l.f.i64_const((MIN_NORMAL - HALF_MIN).to_i64())
+    l.f.i64_lt_u()
+    l.f.br_if(0)
+    // Binary32 midpoint: (bits & 0x1fff_ffff) == 0x1000_0000
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i32_wrap_i64()
+    l.f.i32_const(0x1fff_ffff)
+    l.f.i32_and()
+    l.f.i32_const(0x1000_0000)
+    l.f.i32_eq()
+    l.f.br_if(0)
+}
+
+/// Check that a binary64 value in `reg[lane]` is an exact binary32 normal or
+/// ±0.0 so that `a * c` is exact in binary64 without rounding.
+fn Lowerer.check_exact_single_or_zero_local(mut l: Lowerer, reg: u8, lane: u8) {
+    l.push_fpr_lane_i64(reg, lane)
+    l.f.local_tee(l.loc.tmp_i64_a)
+    l.f.i32_wrap_i64()
+    l.f.i32_const(0x1fff_ffff)
+    l.f.i32_and()
+    l.f.br_if(0)
+    // Zero passes; otherwise require normal binary32 exponent 897..=1150.
+    l.f.local_get(l.loc.tmp_i64_a)
+    l.f.i64_const(1)
+    l.f.i64_shl()
+    l.f.local_tee(l.loc.tmp_i64_b)
+    l.f.i64_const(0)
+    l.f.i64_ne()
+    let _ = l.f.if_(.Empty)
+    l.f.local_get(l.loc.tmp_i64_b)
+    l.f.i64_const(53)
+    l.f.i64_shr_u()
+    l.f.i32_wrap_i64()
+    l.f.i32_const(897)
+    l.f.i32_sub()
+    l.f.i32_const(1150 - 897)
+    l.f.i32_gt_u()
+    l.f.br_if(1)
+    l.f.end()
+}
+
+fn Lowerer.play_float(mut l: Lowerer, cx: Cx, op: ppc.Float, word: u32, offset: u64) {
+    if !float_arithmetic_inline(op) {
+        l.emit_exact_float(cx, op, word, offset, false)
+        return
+    }
+    let single = op.precision != .Double
+    let pair = op.precision == .Pair
+    let proven_inputs = recompiler.single_arithmetic_inputs(op) is .Some(need) && l.regs.proven_single & need == need
+
+    // Spec 05 §10.3: when all operand lanes read by scalar single or paired-single
+    // add/sub/mul/div are proven singles under fast conditions, binary32 arithmetic
+    // is exact in a single rounding step (including subnormals) with no fallback.
+    if proven_inputs {
+        match op.op {
+            .Add | .Sub | .Mul | .Div => {
+                let rhs = if op.op == .Mul { op.c } else { op.b }
+                if pair {
+                    l.ensure_singles(reg_bit(op.a) | reg_bit(rhs))
+                    let first = l.fpr_sp_local(op.a)
+                    let second = l.fpr_sp_local(rhs)
+                    l.f.args([first, second])
+                } else {
+                    l.push_fpr_f32(op.a)
+                    l.push_fpr_f32(rhs)
+                }
+                match (op.op, pair) {
+                    (.Add, true) => l.f.f32x4_add(),
+                    (.Sub, true) => l.f.f32x4_sub(),
+                    (.Mul, true) => l.f.f32x4_mul(),
+                    (_, true) => l.f.f32x4_div(),
+                    (.Add, false) => l.f.f32_add(),
+                    (.Sub, false) => l.f.f32_sub(),
+                    (.Mul, false) => l.f.f32_mul(),
+                    (_, false) => l.f.f32_div(),
+                }
+                if !pair {
+                    l.f.f32x4_splat()
+                }
+                l.store_fpr_image_from_stack(op.dst, true)
+                return
+            }
+            .MulScalar(lane) => {
+                l.ensure_singles(reg_bit(op.a) | reg_bit(op.c))
+                let a = l.fpr_sp_local(op.a)
+                let c = l.fpr_sp_local(op.c)
+                l.f.args([a, c])
+                l.f.f32x4_extract_lane(lane)
+                l.f.f32x4_splat()
+                l.f.f32x4_mul()
+                l.store_fpr_image_from_stack(op.dst, true)
+                return
+            }
+            .Sum(lane) => {
+                l.ensure_singles(reg_bit(op.a) | reg_bit(op.b))
+                let copied = l.regs.proven_single & reg_bit(op.c) != 0
+                if copied {
+                    l.ensure_images(reg_bit(op.c))
+                    let c = l.fpr_sp_local(op.c)
+                    l.f.local_get(c)
+                } else {
+                    l.ensure_fprs(reg_bit(op.c))
+                    l.push_fpr_v128(op.c)
+                }
+                let a = l.fpr_sp_local(op.a)
+                let b = l.fpr_sp_local(op.b)
+                l.f.local_get(a)
+                l.f.f32x4_extract_lane(0)
+                l.f.local_get(b)
+                l.f.f32x4_extract_lane(1)
+                l.f.f32_add()
+                if copied {
+                    l.f.f32x4_replace_lane(lane)
+                    let quiet = l.regs.quiet & reg_bit(op.c) != 0
+                    l.store_fpr_image_from_stack(op.dst, quiet)
+                } else {
+                    l.f.f64_promote_f32()
+                    l.f.i64_reinterpret_f64()
+                    l.f.i64x2_replace_lane(lane)
+                    l.store_fpr_v128_from_stack(op.dst)
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+
+    // The fused operations compute in double precision either way.
+    let reads = recompiler.float_read_mask(op)
+    if !pair {
+        // Half a pair is loaded where it is used. Loading all of it would wait for an
+        // `lfd` that has just written that half.
+        l.ensure_fprs(reads & l.regs.fprs())
+    } else if proven_inputs {
+        l.hold_fprs(reads)
+    } else {
+        l.ensure_fprs(reads)
+    }
+    let before = l.regs
+    let apply_single_mask = single && recompiler.single_arithmetic_inputs(op).is_some()
+    let done = l.f.block(.Empty)
+    let fallback = l.f.block(.Empty)
+    match op.op {
+        .Add | .Sub | .Mul | .Div | .Reciprocal => {
+            // Binary64 rounds the exact result once, for any operands. Rounding that to
+            // single is the same as rounding the exact result unless the binary64 result
+            // is a binary32 midpoint, which the exact one may only be near, or is in the
+            // binary32 subnormal range. `guard_single_lane` sends both, and NaNs, to the
+            // runtime, so wide single operands need no check. `fres` divides one by B.
+            let inputs: [Option<u8>; 2] = match op.op {
+                .Mul => [.Some(op.a), .Some(op.c)],
+                .Reciprocal => [.None, .Some(op.b)],
+                _ => [.Some(op.a), .Some(op.b)],
+            }
+            for input in inputs {
+                match (input, pair) {
+                    (.Some(reg), true) => l.push_fpr_v128(reg),
+                    (.Some(reg), false) => l.push_fpr_lane_f64(reg, 0),
+                    (.None, true) => l.f.v128_const(splat64(0x3ff0_0000_0000_0000)),
+                    (.None, false) => l.f.f64_const(1.0),
+                }
+            }
+            if pair {
+                match op.op {
+                    .Add => l.f.f64x2_add()
+                    .Sub => l.f.f64x2_sub()
+                    .Mul => l.f.f64x2_mul()
+                    _ => l.f.f64x2_div()
+                }
+                let result = l.loc.tmp_v128_a
+                l.f.local_set(result)
+                for lane in 0..2u8 {
+                    l.f.local_get(result)
+                    l.f.i64x2_extract_lane(lane)
+                    l.guard_single_lane(false)
+                }
+                l.f.local_get(result)
+                l.f.f32x4_demote_f64x2_zero()
+                l.store_fpr_image_from_stack(op.dst, true)
+            } else {
+                match op.op {
+                    .Add => l.f.f64_add()
+                    .Sub => l.f.f64_sub()
+                    .Mul => l.f.f64_mul()
+                    _ => l.f.f64_div()
+                }
+                l.f.i64_reinterpret_f64()
+                if single {
+                    l.guard_single_lane(false)
+                    l.f.local_get(l.loc.tmp_i64_a)
+                    l.f.f64_reinterpret_i64()
+                    l.f.f32_demote_f64()
+                    l.f.f32x4_splat()
+                    l.store_fpr_image_from_stack(op.dst, true)
+                } else {
+                    l.f.local_tee(l.loc.tmp_i64_a)
+                    l.f.i64_const(1)
+                    l.f.i64_shl()
+                    l.f.i64_const(INFINITY_TWICE)
+                    l.f.i64_gt_u()
+                    l.f.br_if(0)
+                    l.f.local_get(l.loc.tmp_i64_a)
+                    l.store_fpr_ps0_i64_from_stack(op.dst)
+                }
+            }
+        }
+        .MulScalar(lane) => {
+            // Any operands, as for `Mul` above.
+            l.push_fpr_v128(op.a)
+            l.push_fpr_lane_f64(op.c, lane)
+            l.f.f64x2_splat()
+            l.f.f64x2_mul()
+            let result = l.loc.tmp_v128_a
+            l.f.local_set(result)
+            for half in 0..2u8 {
+                l.f.local_get(result)
+                l.f.i64x2_extract_lane(half)
+                l.guard_single_lane(false)
+            }
+            l.f.local_get(result)
+            l.f.f32x4_demote_f64x2_zero()
+            l.store_fpr_image_from_stack(op.dst, true)
+        }
+        .Sum(lane) => {
+            l.push_fpr_lane_f64(op.a, 0)
+            l.push_fpr_lane_f64(op.b, 1)
+            l.f.f64_add()
+            l.f.i64_reinterpret_f64()
+            l.guard_single_lane(false)
+            let other = 1 - lane
+            l.push_fpr_lane_i64(op.c, other)
+            l.f.local_set(l.loc.tmp_i64_b)
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.f64_reinterpret_i64()
+            l.f.f32_demote_f64()
+            l.f.f64_promote_f32()
+            l.f.f64x2_splat()
+            l.f.local_get(l.loc.tmp_i64_b)
+            l.f.i64x2_replace_lane(other)
+            l.store_fpr_v128_from_stack(op.dst)
+        }
+        .ReciprocalSqrt => {
+            // `frsqrte` of a positive normal double is one over its binary64 square
+            // root when that root is even, or odd and clear of the ties that the
+            // runtime's integer root rounds differently. It writes ps0 alone.
+            l.push_fpr_lane_i64(op.b, 0)
+            l.f.local_tee(l.loc.tmp_i64_a)
+            l.f.i64_const(1i64 << 52)
+            l.f.i64_sub()
+            l.f.i64_const(0x7fe0_0000_0000_0000)
+            l.f.i64_ge_u()
+            l.f.br_if(0)
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.f64_reinterpret_i64()
+            l.f.f64_sqrt()
+            l.f.i64_reinterpret_f64()
+            l.f.local_tee(l.loc.tmp_i64_b)
+            l.f.i32_wrap_i64()
+            l.f.i32_const(1)
+            l.f.i32_and()
+            let _ = l.f.if_(.Empty)
+            l.f.args([l.loc.tmp_i64_a, l.loc.tmp_i64_b])
+            l.f.invoke(l.env.fns.rsqrte_odd)
+            l.f.i32_eqz()
+            l.f.br_if_to(fallback)
+            l.f.end()
+            l.f.f64_const(1.0)
+            l.f.local_get(l.loc.tmp_i64_b)
+            l.f.f64_reinterpret_i64()
+            l.f.f64_div()
+            l.f.i64_reinterpret_f64()
+            l.store_fpr_ps0_i64_from_stack(op.dst)
+        }
+        .Round => {
+            let proven = before.proven_single & reg_bit(op.b) != 0
+            l.push_fpr_lane_i64(op.b, 0)
+            l.f.local_tee(l.loc.tmp_i64_a)
+            l.f.i64_const(1)
+            l.f.i64_shl()
+            l.f.i64_const(INFINITY_TWICE)
+            l.f.i64_gt_u()
+            l.f.br_if(0)
+            l.f.local_get(l.loc.tmp_i64_a)
+            l.f.f64_reinterpret_i64()
+            l.f.f32_demote_f64()
+            if proven {
+                l.f.f32x4_splat()
+                l.store_fpr_image_from_stack(op.dst, true)
+            } else {
+                // The runtime keeps all of a NaN's payload, so the other arm may not
+                // produce a single.
+                l.f.f64_promote_f32()
+                l.f.f64x2_splat()
+                l.store_fpr_v128_from_stack(op.dst)
+            }
+        }
+        .Madd
+        | .Msub
+        | .Nmadd
+        | .Nmsub
+        | .MaddScalar(_) => {
+            let scalar_lane: Option<u8> = if op.op is .MaddScalar(lane) { .Some(lane) } else { .None }
+            // The product of two singles is exact in binary64. TwoSum then gives the exact
+            // error of adding any B, so only A and C must hold singles.
+            if !proven_inputs {
+                for lane in 0..if pair { 2u8 } else { 1 } {
+                    l.check_exact_single_or_zero_local(op.a, lane)
+                }
+                if scalar_lane is .Some(lane) {
+                    l.check_exact_single_or_zero_local(op.c, lane)
+                } else {
+                    for lane in 0..if pair { 2u8 } else { 1 } {
+                        l.check_exact_single_or_zero_local(op.c, lane)
+                    }
+                }
+            }
+            let sub = (op.op is .Msub | .Nmsub)
+            let neg = (op.op is .Nmadd | .Nmsub)
+            let p_loc = l.loc.tmp_v128_a
+            let b_loc = l.loc.tmp_v128_b
+            let sum_loc = l.tmp_v128_c_local()
+            if pair {
+                l.push_fpr_operand(op.a)
+                if scalar_lane is .Some(lane) {
+                    l.push_fpr_lane_f64(op.c, lane)
+                    l.f.f64x2_splat()
+                } else {
+                    l.push_fpr_operand(op.c)
+                }
+                l.f.f64x2_mul()
+                l.f.local_tee(p_loc)
+                l.push_fpr_operand(op.b)
+                if sub {
+                    l.f.f64x2_neg()
+                }
+                l.f.local_tee(b_loc)
+                l.f.f64x2_add()
+                l.f.local_set(sum_loc)
+            } else {
+                l.push_fpr_lane_f64(op.a, 0)
+                l.f.f64x2_splat()
+                l.push_fpr_lane_f64(op.c, 0)
+                l.f.f64x2_splat()
+                l.f.f64x2_mul()
+                l.f.local_tee(p_loc)
+                l.push_fpr_lane_f64(op.b, 0)
+                l.f.f64x2_splat()
+                if sub {
+                    l.f.f64x2_neg()
+                }
+                l.f.local_tee(b_loc)
+                l.f.f64x2_add()
+                l.f.local_set(sum_loc)
+            }
+            // Exact single-rounded binary32 FMA via TwoSum midpoint fixup (spec 05 §10.3).
+            l.guard_fused_v128_to(p_loc, b_loc, sum_loc, neg, fallback)
+            l.f.local_get(sum_loc)
+            if neg {
+                l.f.f64x2_neg()
+            }
+            l.f.f32x4_demote_f64x2_zero()
+            l.store_fpr_image_from_stack(op.dst, true)
+        }
+        _ => assert false,
+    }
+    l.f.br_to(done)
+    l.f.end() // end fallback
+    l.f.cold()
+    let fast = l.regs
+    l.regs = before
+    l.emit_exact_float_inner(cx, op, word, offset, false, apply_single_mask)
+    l.regs.proven_single = update_proven_single(op, l.regs.proven_single)
+    l.meet(fast)
+    l.f.end() // end done
+}

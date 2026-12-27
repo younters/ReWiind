@@ -1,0 +1,417 @@
+/// Whether a display copy's picture can be widened: whether everything in it was drawn with the
+/// whole view, apart from passes that only prepared textures (04c section 2).
+namespace gpu
+
+priv const WRITES_RGB: u32 = 1
+priv const WRITES_ALPHA: u32 = 2
+priv const WRITES_DEPTH: u32 = 4
+
+/// Why a picture kept its original geometry.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Ineligible {
+    MissingBoundary
+    OffscreenConfinement
+    OffscreenCleanup
+    LiveOverlap
+    MainViewCopy
+    MainViewDependency
+    Poke
+    PartialViewport
+    InvalidProjection
+    OutsideEfb
+    Anamorphic
+    AmbiguousAspect
+    RenderArea
+    UnavailableImage
+}
+
+pub const INELIGIBLE_REASONS: u64 = 14
+
+pub fn Ineligible.label(i: Ineligible) -> str {
+    match i {
+        .MissingBoundary => "missing defining reset or clear"
+        .OffscreenConfinement => "offscreen pass outside its region"
+        .OffscreenCleanup => "incomplete offscreen cleanup"
+        .LiveOverlap => "overlap with the live display footprint"
+        .MainViewCopy => "main-view copy"
+        .MainViewDependency => "main-view texture dependency"
+        .Poke => "CPU EFB poke"
+        .PartialViewport => "partial perspective viewport"
+        .InvalidProjection => "invalid perspective projection"
+        .OutsideEfb => "source outside EFB"
+        .Anamorphic => "guest anamorphic"
+        .AmbiguousAspect => "ambiguous perspective aspect"
+        .RenderArea => "widened render area unavailable"
+        .UnavailableImage => "wide copy unavailable"
+    }
+}
+
+@derive(Copy, Eq)
+struct Bounds { x: i32, y: i32, right: i32, bottom: i32 }
+
+priv const EFB_BOUNDS: Bounds = Bounds { x: 0, y: 0, right: 640, bottom: 528 }
+
+fn Bounds.of(r: render.Rect) -> Bounds {
+    Bounds {
+        x: r.x.cast_signed(), y: r.y.cast_signed()
+        right: r.x.saturating_add(r.width).cast_signed(), bottom: r.y.saturating_add(r.height).cast_signed()
+    }
+}
+
+fn Bounds.covers(a: Bounds, b: Bounds) -> bool { a.x <= b.x && a.y <= b.y && a.right >= b.right && a.bottom >= b.bottom }
+
+fn Bounds.meets(a: Bounds, b: Bounds) -> bool {
+    std.num.max(a.x, b.x) < std.num.min(a.right, b.right) && std.num.max(a.y, b.y) < std.num.min(a.bottom, b.bottom)
+}
+
+fn Bounds.is_empty(a: Bounds) -> bool { a.x >= a.right || a.y >= a.bottom }
+
+/// Whether the clear gives each pixel of its rectangle a new colour, alpha and depth.
+fn defines_pixels(clear: render.Clear) -> bool {
+    clear.format != 3 && clear.colour_mask && clear.alpha_mask && (clear.depth is .Some(_))
+}
+
+fn covers_efb(clear: render.Clear) -> bool { Bounds.of(clear.rect).covers(EFB_BOUNDS) }
+
+/// Whether the clear defines every pixel the copy reads.
+fn defines_footprint(clear: render.Clear, copy: render.Copy) -> bool {
+    let read = copy.filter_footprint()
+    let r = clear.rect
+    defines_pixels(clear) && r.x <= read.x && r.x + r.width >= read.x + read.width && r.y <= read.y && r.y + r.height >= read.y + read.height
+}
+
+priv fn clear_writes(clear: render.Clear) -> u32 {
+    let depth = clear.depth is .Some(_)
+    if clear.format == 3 { return if clear.colour_mask || depth { WRITES_DEPTH } else { 0 } }
+    (if clear.colour_mask { WRITES_RGB } else { 0 }) | (if clear.alpha_mask { WRITES_ALPHA } else { 0 }) | (if depth { WRITES_DEPTH } else { 0 })
+}
+
+fn orthographic(state: gx.State) -> bool { state.xf(0x1026) & 1 != 0 }
+
+/// The horizontal extent of a perspective draw's viewport, and whether its projection is usable.
+@derive(Copy, Eq)
+struct Perspective { left: f64, right: f64, valid: bool }
+
+/// What a draw did, as far as it matters here.
+@derive(Eq)
+struct Effect { perspective: Option<Perspective>, scissor: Bounds, writes: u32, dependencies: Vec<u64> }
+
+priv fn xf_number(state: gx.State, address: u16) -> f64 { std.f32.from_bits(state.xf(address)).to_f64() }
+
+priv fn usable_projection(state: gx.State) -> bool {
+    for address in 0x1020u16..0x1026 {
+        if !xf_number(state, address).is_finite() { return false }
+    }
+    xf_number(state, 0x1020) != 0.0 && xf_number(state, 0x1022) != 0.0
+}
+
+fn Effect.of(draw: render.Draw) -> Effect { effect_of(draw.state, draw.inputs.copy_dependencies) }
+
+priv fn effect_of(state: gx.State, dependencies: Vec<u64>) -> Effect {
+    let offset_x = ((state.bp(0x59) & 1023) * 2).to_i32()
+    let offset_y = (((state.bp(0x59) >> 10) & 1023) * 2).to_i32()
+    let perspective: Option<Perspective> = .None
+    if !orthographic(state) {
+        let x = xf_number(state, 0x101d) - offset_x.to_f64()
+        let half = xf_number(state, 0x101a).abs()
+        perspective = .Some(Perspective { left: x - half, right: x + half, valid: usable_projection(state) })
+    }
+    let low = state.bp(0x20)
+    let high = state.bp(0x21)
+    let scissor = Bounds {
+        x: ((low >> 12) & 4095).to_i32() - offset_x, y: (low & 4095).to_i32() - offset_y
+        right: ((high >> 12) & 4095).to_i32() - offset_x + 1, bottom: (high & 4095).to_i32() - offset_y + 1
+    }
+    let format = state.bp(0x43) & 7
+    let colour = state.bp(0x41)
+    let keep = colour & 3 == 2 && (colour >> 12) & 15 == 5
+    let z = state.bp(0x40) & 0x11 == 0x11
+    let writes: u32 = 0
+    if format == 3 {
+        if z || colour & 8 != 0 { writes = WRITES_DEPTH }
+    } else {
+        if colour & 8 != 0 && !keep { writes |= WRITES_RGB }
+        if colour & 16 != 0 && (!keep || (format == 1 && state.bp(0x42) & 0x100 != 0)) { writes |= WRITES_ALPHA }
+        if z { writes |= WRITES_DEPTH }
+    }
+    Effect { perspective, scissor, writes, dependencies: dependencies.clone() }
+}
+
+priv fn Perspective.fills(p: Perspective, source: Bounds) -> bool {
+    (p.left - source.x.to_f64()).abs() <= 0.5 && (p.right - source.right.to_f64()).abs() <= 0.5
+}
+
+@derive(Copy, Eq)
+enum Origin { Unknown, Independent, MainView }
+
+/// The copy that made a texture, and the copies whose bytes went into it.
+struct Producer { area: Bounds, origin: Origin, inputs: Vec<u64> }
+
+@derive(Copy)
+struct CopiedTexture { id: Option<u64>, source: Bounds, area: Bounds }
+
+enum Step { Draw(Effect), Texture(CopiedTexture), Clear(render.Clear), Poke }
+
+/// The steps since the EFB was last wholly cleared, and where live texture copies came from.
+pub struct Eligibility {
+    priv history: Vec<Step> = Vec.new()
+    priv producers: Map<u64, Producer> = Map.new()
+}
+
+@derive(Copy)
+pub struct Qualified { pub perspective: bool, pub offscreen_passes: u64 }
+
+/// Why a picture is not eligible, as an error.
+@derive(Copy)
+pub struct NotEligible { pub why: Ineligible }
+
+fn Eligibility.begin_transition(mut e: Eligibility) { e.history.clear() }
+
+fn Eligibility.reset(mut e: Eligibility) {
+    e.history.clear()
+    e.producers.clear()
+}
+
+/// Forgets the producers no longer needed: `pending` are the generations whose bytes survive. In-
+/// flight draws and descendants of surviving copies still need their original producers, even
+/// after the source bytes have been replaced.
+fn Eligibility.retain_live_producers(mut e: Eligibility, move pending: Vec<u64>) {
+    for step in e.history {
+        if step is .Draw(draw) { pending.append_copy(draw.dependencies) }
+    }
+    let live: Set<u64> = Set.new()
+    while pending.try_pop() is .Some(id) {
+        if e.producers.get_view(id) is .Some(producer) && live.insert(id) { pending.append_copy(producer.inputs) }
+    }
+    e.producers.retain { id, _ => live.contains(id) }
+}
+
+fn Eligibility.draw(mut e: Eligibility, draw: render.Draw) {
+    if draw.vertices.is_empty() { return }
+    let effect = Effect.of(draw)
+    if !e.history.is_empty() && e.history[e.history.len() - 1] is .Draw(last) && last == effect { return }
+    e.history.push(.Draw(move effect))
+}
+
+fn Eligibility.clear(mut e: Eligibility, clear: render.Clear) {
+    if defines_pixels(clear) && covers_efb(clear) { e.history.clear() }
+    e.history.push(.Clear(clear))
+}
+
+fn Eligibility.poke(mut e: Eligibility) { e.history.push(.Poke) }
+
+priv fn sort_unique(mut ids: Vec<u64>) {
+    ids.sort_unstable()
+    ids.dedup()
+}
+
+fn Eligibility.texture_copy(mut e: Eligibility, copy: render.Copy) {
+    let area = Bounds.of(copy.filter_footprint())
+    let id: Option<u64> = if copy.range is .Some(range) { .Some(range.generation) } else { .None }
+    if id is .Some(generation) {
+        // For a copy before a picture's defining clear, keep the possible inputs to the copied
+        // pixels since this region was last defined.
+        let inputs: Vec<u64> = Vec.new()
+        for back in 1..=e.history.len() {
+            match e.history[e.history.len() - back] {
+                .Clear(clear) => if defines_pixels(clear) && Bounds.of(clear.rect).covers(area) { break }
+                .Draw(draw) => if draw.writes != 0 && draw.scissor.meets(area) { inputs.append_copy(draw.dependencies) }
+                _ => {}
+            }
+        }
+        sort_unique(mut inputs)
+        e.producers.insert(generation, Producer { area, origin: .Unknown, inputs: move inputs })
+    }
+    e.history.push(.Texture(CopiedTexture { id, source: Bounds.of(copy.rect), area }))
+}
+
+priv fn Eligibility.mark_main_view(mut e: Eligibility, id: Option<u64>) {
+    if id is .Some(generation) && e.producers.index_of_opt(generation) is .Some(at) {
+        e.producers.with_value_mut(at) { mut producer => producer.origin = .MainView }
+    }
+}
+
+/// What a draw or a pass changed: where, and which components, as `clear_writes` gives them.
+@derive(Copy, Eq)
+struct Change { area: Bounds, writes: u32 }
+
+/// What the offscreen passes of a picture have changed in the display footprint and no clear has
+/// replaced yet. The presentation image has the clears but not the passes, so the two agree again
+/// once nothing is left.
+struct Leftovers {
+    changes: Vec<Change>
+    /// What every draw in the passes so far depends on. A pass can copy pixels that an earlier one left.
+    inputs: Vec<u64>
+    /// The passes whose results are independent once nothing is left.
+    waiting: Vec<(u64, Vec<u64>)>
+}
+
+priv fn Leftovers.follow(mut l: Leftovers, steps: [Step], shown: Bounds, mut producers: Map<u64, Producer>) {
+    for step in steps {
+        match step {
+            .Draw(draw) => {
+                l.inputs.append_copy(draw.dependencies)
+                let change = Change { area: draw.scissor, writes: draw.writes }
+                if draw.writes != 0 && draw.scissor.meets(shown) && !l.changes.contains(change) { l.changes.push(change) }
+            }
+            .Clear(clear) => {
+                let area = Bounds.of(clear.rect)
+                let left: Vec<Change> = []
+                for change in l.changes {
+                    let writes = if area.covers(change.area) { change.writes & ~clear_writes(clear) } else { change.writes }
+                    if writes != 0 { left.push(Change { area: change.area, writes }) }
+                }
+                l.changes = move left
+                l.settle(mut producers)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A qualifying pass ended with the copy `id`.
+priv fn Leftovers.pass(mut l: Leftovers, id: Option<u64>, mut producers: Map<u64, Producer>) {
+    if id is .Some(generation) {
+        sort_unique(mut l.inputs)
+        l.waiting.push((generation, l.inputs.clone()))
+    }
+    l.settle(mut producers)
+}
+
+priv fn Leftovers.settle(mut l: Leftovers, mut producers: Map<u64, Producer>) {
+    if !l.changes.is_empty() { return }
+    for i in 0..l.waiting.len() {
+        let generation = l.waiting[i].0
+        let .Some(at) = producers.index_of_opt(generation) else { continue }
+        if producers.values_view()[at].origin == .MainView { continue }
+        let inputs = producers.values_view()[at].inputs.clone()
+        inputs.append_copy(l.waiting[i].1)
+        sort_unique(mut inputs)
+        let area = producers.values_view()[at].area
+        producers.insert(generation, Producer { area, origin: .Independent, inputs: move inputs })
+    }
+    l.waiting.clear()
+}
+
+/// Whether the picture `copy` shows can be widened.
+fn Eligibility.display(mut e: Eligibility, copy: render.Copy) -> Qualified fails { NotEligible } {
+    let source = Bounds.of(copy.rect)
+    let shown = Bounds.of(copy.filter_footprint())
+    if source.is_empty() || !EFB_BOUNDS.covers(source) { fail NotEligible { why: .OutsideEfb } }
+
+    // Steps from `base` on follow the clear that defined the picture.
+    let base: u64 = 0
+    let end = e.history.len()
+    for back in 1..=end {
+        if e.history[end - back] is .Clear(clear) && defines_footprint(clear, copy) {
+            base = end - back + 1
+            break
+        }
+    }
+    let first_perspective = end
+    let last_draw: Option<u64> = .None
+    for at in base..end {
+        if e.history[at] is .Draw(draw) {
+            last_draw = .Some(at)
+            if first_perspective == end && draw.perspective is .Some(_) { first_perspective = at }
+        }
+    }
+    let has_perspective = first_perspective < end
+    let first_is_whole = false
+    if has_perspective && e.history[first_perspective] is .Draw(draw) && draw.perspective is .Some(p) { first_is_whole = p.fills(source) }
+
+    let refused: Option<Ineligible> = .None
+    let pass_start = base
+    let offscreen_passes: u64 = 0
+    let leftovers = Leftovers { changes: [], inputs: [], waiting: [] }
+    let live_flat: Vec<Bounds> = Vec.new()
+    for at in base..end {
+        let reason: Option<Ineligible> = .None
+        let copied: Option<CopiedTexture> = .None
+        match e.history[at] {
+            .Draw(draw) => if draw.perspective is .Some(p) {
+                if !p.fills(source) { reason = .Some(.PartialViewport) } else if !p.valid { reason = .Some(.InvalidProjection) }
+            } else if has_perspective && at > first_perspective {
+                live_flat.push(draw.scissor)
+            }
+            .Poke => reason = .Some(.Poke)
+            .Texture(texture) => copied = .Some(texture)
+            .Clear(_) => {}
+        }
+        if copied is .Some(texture) {
+            let before_view = !has_perspective || at < first_perspective
+            if texture.source.covers(source) {
+                e.mark_main_view(texture.id)
+                if before_view { pass_start = at + 1 }
+                reason = .Some(.MainViewCopy)
+            } else if before_view {
+                let from = pass_start
+                pass_start = at + 1
+                leftovers.follow(e.history[from..at], shown, mut e.producers)
+                reason = pass_failure(texture, e.history[from..at], source, shown)
+                if (reason is .None) && first_is_whole {
+                    offscreen_passes += 1
+                    leftovers.pass(texture.id, mut e.producers)
+                } else if reason is .None {
+                    reason = .Some(.MainViewCopy)
+                }
+            } else {
+                e.mark_main_view(texture.id)
+                let overlaps = texture.area.meets(shown) && live_flat.any { scissor => scissor.meets(texture.source) }
+                if overlaps { reason = .Some(.LiveOverlap) } else if last_draw is .Some(last) && at < last { reason = .Some(.MainViewCopy) }
+            }
+        }
+        if refused is .None { refused = reason }
+    }
+    // What comes before the first draw on the picture can still clean up after the passes.
+    let drawn = pass_start
+    while drawn < end && !(e.history[drawn] is .Draw(_)) { drawn += 1 }
+    leftovers.follow(e.history[pass_start..drawn], shown, mut e.producers)
+    if (refused is .None) && !leftovers.changes.is_empty() { refused = .Some(.OffscreenCleanup) }
+    if refused is .Some(why) { fail NotEligible { why } }
+
+    let known: Map<u64, bool> = Map.new()
+    for at in pass_start..end {
+        if e.history[at] is .Draw(draw) {
+            for id in draw.dependencies {
+                if !is_independent(e.producers, id, shown, mut known) { fail NotEligible { why: .MainViewDependency } }
+            }
+        }
+    }
+    Qualified { perspective: has_perspective, offscreen_passes }
+}
+
+/// Whether copy `id` and all that went into it leave out the live picture.
+priv fn is_independent(producers: Map<u64, Producer>, id: u64, shown: Bounds, mut known: Map<u64, bool>) -> bool {
+    if known.lookup(id) is .Some(answer) { return answer }
+    let answer = false
+    if producers.get_view(id) is .Some(producer) {
+        answer = producer.origin == .Independent || (producer.origin == .Unknown && !producer.area.meets(shown))
+        if answer {
+            for input in producer.inputs {
+                if input >= id || !is_independent(producers, input, shown, mut known) {
+                    answer = false
+                    break
+                }
+            }
+        }
+    }
+    known.insert(id, answer)
+    answer
+}
+
+/// Why the pass of `draws` before a texture copy was not offscreen, if it was not.
+priv fn pass_failure(copied: CopiedTexture, draws: [Step], source: Bounds, shown: Bounds) -> Option<Ineligible> {
+    let area = copied.area
+    if !EFB_BOUNDS.covers(copied.source) || !EFB_BOUNDS.covers(area)
+        || area.right - area.x >= source.right - source.x || area.bottom - area.y >= source.bottom - source.y {
+        return .Some(.OffscreenConfinement)
+    }
+    for step in draws {
+        // Replay omits the pass, and nothing outside the display footprint is shown.
+        if step is .Draw(draw) && !draw.scissor.is_empty() && draw.scissor.meets(shown) && !copied.source.covers(draw.scissor) {
+            return .Some(.OffscreenConfinement)
+        }
+    }
+    .None
+}

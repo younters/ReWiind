@@ -1,0 +1,334 @@
+/// Draws for a render sink, and the textures they name.
+namespace hw_graphics
+
+/// Gets the textures ready that a draw uses. Draws in a row mostly share them.
+@inline
+priv fn Output.prepare_draw<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, mut guest: hw_dsp.Memory) {
+    for i in 0..4u64 {
+        let (colour, constant) = (r.registers.colour(i), r.registers.constant(i))
+        for c in 0..4u64 {
+            out.inputs.colours[i * 4 + c] = colour[c]
+            out.inputs.constants[i * 4 + c] = constant[c]
+        }
+    }
+    let version = state.texture_version()
+    if out.drawn_registers == version && out.confirm_textures(mut guest.marks) { return }
+    out.capture_textures(r, state, version, mut guest)
+}
+
+/// Finishes the copies that `prepare_draw` would for the textures of a draw. Returns whether an answer
+/// of the renderer is missing.
+@inline(never)
+fn Output.awaits_textures<S: render.Sink>(mut out: Output<S>, state: gx.State, mut guest: hw_dsp.Memory) -> bool {
+    if out.copies.is_empty() || (out.drawn_registers == state.texture_version() && out.confirm_textures(mut guest.marks)) { return false }
+    let mask = texture_maps(state)
+    for map in 0..8u64 {
+        if mask & (1u32 << map.to_u32()) == 0 { continue }
+        let .Some(key) = TextureKey.read(state, map, guest.address_mask()) else { continue }
+        if key.preloaded { continue }
+        if keyed_level_count(state, map, key) is .Some(count) && (out.keys_textures || out.generations.follows_copies) {
+            key.key_extra = count > key.highest.to_u64() + 1
+            if out.generations.follows_copies { key.dependency_levels = count.to_u8() }
+        }
+        let entry = out.textures.find(map, key)
+        if entry != NO_ENTRY && out.generations.unchanged(key.base, out.textures.entries[entry].total, out.textures.entries[entry].ram) { continue }
+        let total = key.levels_bytes(key.highest.to_u64() + 1)
+        if out.copy_pending(guest.marks, key.base, total) && !out.samples_kept_copy(key, total) && out.kept_levels(key).is_none()
+            && out.awaits_range(key.base, total, mut guest) { return true }
+    }
+    false
+}
+
+/// Whether the textures of the last draw still hold for one with the same registers. Confirms them
+/// for the current generation if so.
+@inline
+priv fn Output.confirm_textures<S>(mut out: Output<S>, mut marks: hw_dsp.Marks) -> bool {
+    if out.drawn_registers == 0 || out.drawn_tmem != out.tmem_generation { return false }
+    let epoch = out.generations.observe(mut marks)
+    if out.drawn_epoch == epoch { return true }
+    for range in out.drawn_ranges {
+        if range.used && !out.generations.unchanged(range.base, range.total, range.generation) { return false }
+    }
+    out.drawn_epoch = epoch
+    out.revalidations += 1
+    true
+}
+
+@inline(never)
+priv fn Output.capture_textures<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, version: u64, mut guest: hw_dsp.Memory) {
+    let epoch = out.generations.observe(mut guest.marks)
+    let mask = texture_maps(state)
+    let copies: Vec<u64> = []
+    let reusable = true
+    if out.generations.follows_copies {
+        // A lookup counts even when no stage uses its result. Looking must not finish any copy.
+        for index in 0..lookup_count(state) {
+            let map = Lookup.read(state, index).map
+            if mask & (1u32 << map.to_u32()) == 0 {
+                reusable = false
+                out.follow_unused_lookup(r, state, map, guest, mut copies)
+            }
+        }
+    }
+    let images: [u64; 8] = [0; 8]
+    let ranges: [DrawnRange; 8] = [DrawnRange {}; 8]
+    let left = mask
+    while left != 0 {
+        let map = left.trailing_zeros().to_u64()
+        left &= left - 1
+        let entry = out.capture_texture(r, state, map, epoch, mut guest)
+        if entry == NO_ENTRY { continue }
+        // A later map can evict this entry, but its packet stays until `free_dropped`.
+        images[map] = out.textures.entries[entry].id
+        let key = out.textures.entries[entry].key
+        if !key.preloaded {
+            ranges[map] = DrawnRange { used: true, base: key.base, total: out.textures.entries[entry].total, generation: out.textures.entries[entry].ram }
+        }
+        for copy in out.textures.entries[entry].copies { copies.push(copy) }
+    }
+    if copies.len() > 1 {
+        copies.sort_u64()
+        copies.dedup()
+    }
+    out.inputs.images = images
+    out.inputs.copy_dependencies = move copies
+    out.drawn_ranges = ranges
+    out.textures.free_dropped(images)
+    if reusable {
+        out.drawn_registers = version
+        out.drawn_epoch = out.generations.observe(mut guest.marks)
+        out.drawn_tmem = out.tmem_generation
+    } else { out.drawn_registers = 0 }
+}
+
+/// The levels that the key of a texture covers, for a texture pack or for following copies.
+priv fn keyed_level_count(state: gx.State, map: u64, key: TextureKey) -> Option<u64> {
+    let unit = texture_unit(map)
+    render.keyed_levels(state.bp(0x80 + unit), state.bp(0x84 + unit), [key.width, key.height])
+}
+
+priv fn Output.follow_unused_lookup<S>(out: Output<S>, r: Renderer, state: gx.State, map: u64, guest: hw_dsp.Memory, mut copies: Vec<u64>) {
+    let .Some(key) = TextureKey.read(state, map, guest.address_mask()) else { return }
+    let .Some(count) = keyed_level_count(state, map, key) else { return }
+    let levels: Vec<Vec<u8>> = []
+    let palette_bytes: u64 = 0
+    if key.find_palette(r.tmem) is .Some(palette) {
+        palette_bytes = palette.bytes.len()
+        let offset: u64 = 0
+        for level in 0..count {
+            let length = key.level_bytes(level.to_u32())
+            let pending = !key.preloaded && out.copy_pending(guest.marks, key.base + offset.to_u32(), length)
+            levels.push(if pending { [] } else { key.snapshot(offset, length, r.tmem, guest) ?? [] })
+            offset += length
+        }
+    }
+    let used = out.generations.provenance.texture_copies(key, count, levels, .None, palette_bytes)
+    for copy in used { copies.push(copy) }
+}
+
+/// Finds or captures the texture of `map`. Returns its entry, or `NO_ENTRY` if its format does not
+/// exist.
+priv fn Output.capture_texture<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, map: u64, epoch: u64, mut guest: hw_dsp.Memory) -> u64 {
+    let .Some(key) = TextureKey.read(state, map, guest.address_mask()) else { return NO_ENTRY }
+    let follows = out.generations.follows_copies
+    let keyed: Option<u64> = if out.keys_textures || follows { keyed_level_count(state, map, key) } else { .None }
+    if keyed is .Some(count) {
+        key.key_extra = count > key.highest.to_u64() + 1
+        if follows { key.dependency_levels = count.to_u8() }
+    }
+    let tmem = if key.preloaded || key.uses_palette() { out.tmem_generation } else { 0 }
+    let entry = out.textures.find(map, key)
+    if entry != NO_ENTRY && out.confirm_entry(entry, r, key, epoch, tmem) { return entry }
+    out.capture_miss(r, map, epoch, key, keyed, entry, tmem, mut guest)
+}
+
+/// Captures a texture after its cached entry could not be reused.
+@cold
+priv fn Output.capture_miss<S: render.Sink>(
+    mut out: Output<S>, r: Renderer, map: u64, epoch: u64, key: TextureKey, keyed: Option<u64>, replaced: u64, tmem: u64, mut guest: hw_dsp.Memory
+) -> u64 {
+    let entry = replaced
+    let from_ram = !key.preloaded
+    let follows = out.generations.follows_copies
+    let sampled = key.highest.to_u64() + 1
+    let base_bytes = key.level_bytes(0)
+    let total = key.levels_bytes(sampled)
+    let retained: Option<Vec<render.Range>> = .None
+    if from_ram && out.copy_pending(guest.marks, key.base, total) && !out.samples_kept_copy(key, total) {
+        retained = out.kept_levels(key)
+        if retained.is_none() {
+            out.finish_copies_for_gx(key.base, total, mut guest)
+            entry = out.textures.find(map, key)
+        }
+    }
+
+    // The levels captured last, if RAM still has the same bytes: only marks of pending copies have
+    // stamped them since. A sink that keeps its images has them already.
+    let levels: Vec<Vec<u8>> = []
+    let same_as: u64 = 0
+    if entry != NO_ENTRY && from_ram && !key.key_extra
+        && out.generations.unchanged(key.base, out.textures.entries[entry].total, out.textures.entries[entry].content) {
+        let last = out.textures.entries[entry].id
+        if !render.Sink.holds_image(out.sink, last) {
+            if out.textures.packets.remove(last) is .Some(old) { levels = move old.levels }
+        } else if !out.keys_textures && !(follows && key.uses_palette())
+            && out.textures.packets.get(last) is .Some(old) && same_palette(old.palette, key, r.tmem) {
+            same_as = last
+            for _ in 0..sampled { levels.push([]) }
+        }
+    }
+    if levels.is_empty() {
+        let offset: u64 = 0
+        for level in 0..sampled {
+            let length = key.level_bytes(level.to_u32())
+            levels.push(key.snapshot(offset, length, r.tmem, guest) ?? [])
+            offset += length
+        }
+    }
+    let key_mip: Option<Vec<u8>> = .None
+    if key.key_extra {
+        let length = key.level_bytes(key.highest + 1)
+        // The renderer does not sample this level, so it must not cause a copy to be finished.
+        if !from_ram || !out.copy_pending(guest.marks, key.base + total.to_u32(), length) {
+            key_mip = key.snapshot(total, length, r.tmem, guest)
+        }
+        total += length
+    }
+    let key_unavailable = out.keys_textures
+        && (!key.key_bytes_available(total, r.tmem) || (from_ram && out.copy_pending(guest.marks, key.base, total)))
+    let ram: u64 = 0
+    let source: Option<render.Range> = .None
+    if from_ram {
+        ram = out.generations.watch_texture(mut guest.marks, key.base, total).generation
+        let generation = if base_bytes == total { ram } else { out.generations.of_range(key.base, base_bytes) }
+        source = .Some(render.Range { address: key.base, bytes: base_bytes, generation })
+    }
+    let palette: Option<render.Palette> = .None
+    let palette_bytes: u64 = 0
+    if key.find_palette(r.tmem) is .Some(found) {
+        palette_bytes = std.num.min(found.bytes.len(), key.palette_reach())
+        palette = .Some(render.Palette { format: (key.palette >> 10) & 3, bytes: gx.copy_of(found.bytes[..palette_bytes]) })
+    }
+    let copies: Vec<u64> = []
+    if follows && keyed is .Some(count) {
+        copies = out.generations.provenance.texture_copies(key, count, levels, key_mip, palette_bytes)
+    }
+    out.next_image += 1
+    let id = out.next_image
+    out.textures.insert(map, entry, move CachedTexture { key, id, copies: move copies, total, ram, content: ram, checked_epoch: epoch, tmem })
+    let packet = render.Sink.take_image(mut out.sink, render.Image {
+        id, size: [key.width, key.height], format: key.code, source, retained_mips: move retained, levels: move levels, same_as
+        palette: move palette, key_mip: move key_mip, key_unavailable
+    })
+    out.textures.packets.insert(move packet)
+    out.textures.find(map, key)
+}
+
+/// Whether a cached texture still holds. Notes when it was looked at if so.
+priv fn Output.confirm_entry<S>(mut out: Output<S>, entry: u64, r: Renderer, key: TextureKey, epoch: u64, tmem: u64) -> bool {
+    let (total, ram) = (out.textures.entries[entry].total, out.textures.entries[entry].ram)
+    if !key.preloaded && out.textures.entries[entry].checked_epoch != epoch && !out.generations.unchanged(key.base, total, ram) { return false }
+    if out.textures.entries[entry].tmem != tmem {
+        // Texture memory was loaded, but perhaps with the same palette.
+        let follows = out.generations.follows_copies
+        if key.preloaded || !key.uses_palette() || (follows && !out.generations.provenance.tmem_is_empty()) { return false }
+        let .Some(packet) = out.textures.packets.get(out.textures.entries[entry].id) else { return false }
+        if !same_palette(packet.palette, key, r.tmem) { return false }
+    }
+    out.textures.entries[entry].tmem = tmem
+    out.textures.entries[entry].checked_epoch = epoch
+    true
+}
+
+priv fn same_palette(captured: Option<render.Palette>, key: TextureKey, tmem: [u8]) -> bool {
+    match key.find_palette(tmem) {
+        .None => captured is .None
+        .Some(now) => {
+            let .Some(then) = captured else { return false }
+            then.format == (key.palette >> 10) & 3 && std.slice.eq<u8>(then.bytes, now.bytes[..std.num.min(now.bytes.len(), key.palette_reach())])
+        }
+    }
+}
+
+/// The only pending copy with bytes in the range, by its index.
+priv fn Output.only_copy<S>(out: Output<S>, address: u32, bytes: u64) -> Option<u64> {
+    let extent = extent_at(address, bytes)
+    let found: Option<u64> = .None
+    for index in 0..out.copies.len() {
+        if out.copies[index].touches(extent) {
+            if found.is_some() { return .None }
+            found = .Some(index)
+        }
+    }
+    found
+}
+
+/// Whether the sink can draw with the pending copy that is this texture.
+priv fn Output.samples_kept_copy<S: render.Sink>(out: Output<S>, key: TextureKey, bytes: u64) -> bool {
+    if key.highest != 0 || !render.Sink.samples_retained_textures(out.sink) { return false }
+    let .Some(index) = out.only_copy(key.base, bytes) else { return false }
+    let copy = out.copies[index]
+    let .Some((format, size)) = copy.view_as else { return false }
+    let tile = key.format().tile()
+    let whole = size[0] == key.width && size[1] == key.height
+    format == key.code
+        && (whole || (key.format().can_crop_copy(size, [key.width, key.height]) && render.Sink.samples_cropped_retained_textures(out.sink, size)))
+        && copy.rows.stride == div_ceil(key.width.to_u64(), tile.width.to_u64()) * tile.bytes.to_u64()
+        && copy.range.address == key.base && copy.range.bytes == bytes
+        && copy.range.generation == out.generations.of_range(key.base, bytes)
+}
+
+/// The pending copies that are the levels of this texture, if each level is exactly one of them. A
+/// write to a lower level can leave the generation of the first one as it was.
+priv fn Output.kept_levels<S: render.Sink>(out: Output<S>, key: TextureKey) -> Option<Vec<render.Range>> {
+    if key.highest == 0 || key.code != 5 || !render.Sink.samples_retained_mips(out.sink) { return .None }
+    let ranges: Vec<render.Range> = []
+    let address = key.base.to_u64()
+    for level in 0..=key.highest {
+        let (width, height) = key.dimensions(level)
+        let bytes = key.level_bytes(level)
+        if address > u32.MAX.to_u64() { return .None }
+        let .Some(index) = out.only_copy(address.to_u32(), bytes) else { return .None }
+        let copy = out.copies[index]
+        let .Some((format, size)) = copy.view_as else { return .None }
+        let exact = copy.range.address.to_u64() == address && copy.range.bytes == bytes
+            && copy.range.generation == out.generations.of_range(copy.range.address, bytes)
+            && copy.skipped.is_empty() && !copy.depth
+            && format == key.code && size[0] == width && size[1] == height
+            && copy.rows.stride == div_ceil(width.to_u64(), 4) * 32
+        if !exact || !render.Sink.retains_overlapping_copies(out.sink, [width, height]) { return .None }
+        ranges.push(copy.range)
+        address += bytes
+    }
+    .Some(ranges)
+}
+
+fn Output.draw_vertices<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, primitive: gx.Primitive, move vertices: gx.VertexBatch, mut guest: hw_dsp.Memory) {
+    out.prepare_draw(r, state, mut guest)
+    render.Sink.submit_draw(mut out.sink, state, primitive, move vertices, out.inputs, out.textures.packets)
+}
+
+@inline
+fn Output.draw_direct<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, primitive: gx.Primitive, format: u8, count: u64, bytes: [u8], mut guest: hw_dsp.Memory) {
+    out.prepare_draw(r, state, mut guest)
+    render.Sink.submit_direct_draw(mut out.sink, state, primitive, format, count, bytes, out.inputs, out.textures.packets)
+}
+
+@inline
+fn Output.draw_run<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], mut guest: hw_dsp.Memory) {
+    // Nothing happens between these draws, so what the first needs serves them all.
+    out.prepare_draw(r, state, mut guest)
+    render.Sink.submit_direct_run(mut out.sink, state, primitive, format, counts, bytes, out.inputs, out.textures.packets)
+}
+
+@inline
+fn Output.draw_new_run<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, primitive: gx.Primitive, format: u8, counts: [u16], bytes: [u8], mut guest: hw_dsp.Memory) -> Option<u64> {
+    out.prepare_draw(r, state, mut guest)
+    render.Sink.submit_new_run(mut out.sink, state, primitive, format, counts, bytes, out.inputs, out.textures.packets)
+}
+
+@inline
+fn Output.draw_kept_run<S: render.Sink>(mut out: Output<S>, r: Renderer, state: gx.State, primitive: gx.Primitive, format: u8, vertices: u64, id: u64, mut guest: hw_dsp.Memory) -> bool {
+    out.prepare_draw(r, state, mut guest)
+    render.Sink.submit_kept_run(mut out.sink, state, primitive, format, vertices, id, out.inputs, out.textures.packets)
+}

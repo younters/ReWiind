@@ -1,0 +1,228 @@
+/// Short ways that only compute registers, without a branch, in Play v2 direct functions.
+///
+/// Where a branch goes over a few instructions, the processor guesses it, and a wrong guess costs more than those instructions.
+/// Here the blocks between a branch and the place where all its ways meet run always, and each register that they write gets its
+/// new value only if the guest came by: a select. Their cycles are a select too.
+///
+/// Such a block does nothing but write registers, so it cannot fault and nobody can watch it. It belongs to the branch's group
+/// (`groups.blood`), whose test of the budget covers the longest way, so no event can come in between, and all ways into it are from
+/// the branch or from blocks taken in before it. It is still made at its own label too, for whoever enters the function there.
+namespace recompiler
+
+/// The blocks that each block takes in, in order, and where their ways meet.
+@derive(std.Default)
+struct Selects { at: Vec<Option<ShortWays>> }
+
+struct ShortWays { inside: Vec<u64>, meet: u64 }
+
+/// Whether an instruction writes registers of the guest and does nothing else.
+priv fn only_registers(ins: Instruction) -> bool {
+    ins.moving.is_none()
+        && ins.op is .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. } | .CrField { .. } | .Noop { supervisor: false }
+}
+
+/// Where a block goes on within the function, if it only goes on: the way run on, and the way of its branch.
+priv fn ways_on(block: RegionBlock) -> Option<(Option<u64>, Option<u64>)> {
+    let next = block.fallthrough_target.map({ move to => to.to_u64() })
+    if block.insns.is_empty() || !(block.last_op() is .Branch(_)) { return if next.is_some() { .Some((next, .None)) } else { .None } }
+    let .Branch(branch) = block.last_op() else { return .None }
+    let taken = block.branch_target.map({ move to => to.to_u64() })
+    let always = branch.options & 20 == 20
+    if branch.link || taken.is_none() || !(branch.target is .Relative(_)) || (!always && next.is_none()) { return .None }
+    .Some((if always { .None } else { next }, taken))
+}
+
+/// What a block costs those who do not come by, in instructions, if it may be taken in. One that changes conditions or the carry
+/// counts as five: their bits are made and chosen each time, where otherwise mostly nobody reads them.
+/// With `held` (`fields.blood`) no such block is taken in: which fields are operands does not depend on who comes by.
+priv fn short_block(block: RegionBlock, held: bool) -> Option<u32> {
+    if !block.fast || ways_on(block).is_none() { return .None }
+    let body = block.insns.len()
+    let cost: u32 = 0
+    if block.last_op() is .Branch(branch) {
+        // The counter is not counted down on a way that nobody takes.
+        if branch.options & 4 == 0 { return .None }
+        body -= 1
+    }
+    for ins in block.insns[..body] {
+        if !only_registers(ins) { return .None }
+        let one = RegionBlock { split_branch: false, split_fallthrough: false, offset: 0, insns: [ins], fast: true, branch_target: .None, fallthrough_target: .None }
+        let conditions = block_writes(one) & (DIRTY_CR | DIRTY_XER) != 0
+        if conditions && held { return .None }
+        cost += if conditions { 5 } else { 1 }
+    }
+    if block.insns[0].moving.is_some() { return .None }
+    .Some(cost)
+}
+
+/// `most`: what a branch may take in, as `short_block` counts it.
+fn selects_plan(blocks: [RegionBlock], groups: Groups, loops: [Option<CopyLoopSite>], most: u32, held: bool) -> Selects {
+    let from: Vec<Vec<u64>> = [[] for _ in blocks]
+    for index in 0..blocks.len() {
+        for to in direct_successors(blocks, index) { from[to].push(index) }
+        if loops[index] is .Some(site) { from[site.exit].push(index) }
+    }
+    let at: Vec<Option<ShortWays>> = [.None for _ in blocks]
+    let taken_in: Vec<bool> = Vec.filled(blocks.len(), false)
+    for index in 0..blocks.len() {
+        if taken_in[index] || loops[index].is_some() || !uses_block_body(blocks[index]) { continue }
+        let .Some((.Some(next), .Some(taken))) = ways_on(blocks[index]) else { continue }
+        if next <= index || taken <= index { continue }
+        let inside: Vec<u64> = []
+        let ends: Vec<u64> = [next]
+        if taken != next { ends.push(taken) }
+        let left = most
+        let meets = true
+        while ends.len() > 1 {
+            // The first of them: whatever leads there lies before it.
+            let first = ends[0]
+            for end in ends { first = std.num.min(first, end) }
+            let body = short_block(blocks[first], held) ?? most + 1
+            meets = body <= left && groups.inner[first] && loops[first].is_none() && from[first].all({ back => back == index || inside.contains(back) })
+            if !meets { break }
+            left -= body
+            inside.push(first)
+            ends = [end for end in ends if end != first]
+            if ways_on(blocks[first]) is .Some((a, b)) {
+                for way in [a, b] {
+                    if way is .Some(to) {
+                        if to <= first { meets = false }
+                        if !ends.contains(to) { ends.push(to) }
+                    }
+                }
+            }
+            if !meets { break }
+        }
+        if !meets || inside.is_empty() { continue }
+        for block in inside { taken_in[block] = true }
+        at[index] = .Some(ShortWays { inside, meet: ends[0] })
+    }
+    Selects { at }
+}
+
+/// A way into a block or to the end, its condition, and what `cd_next` is there more than at the branch.
+priv struct Way { to: u64, when: str, more: More }
+
+/// A number of cycles: one known now, and one more that the code computes.
+@derive(Eq)
+priv struct More { known: i32, computed: Option<str> }
+
+priv fn Func.cycles(mut f: Func, more: More) -> str {
+    match more.computed { .Some(value) => if more.known == 0 { value.clone() } else { f.value("add i32 $value, ${more.known}") }, .None => "${more.known}" }
+}
+
+/// Whether anybody comes to `to`, and `cd_next` for who does. Only one of the conditions can hold.
+priv fn Func.arrive_select(mut f: Func, ways: [Way], to: u64) -> (str, More) {
+    let came: Option<str> = .None
+    let more = More { known: 0, computed: .None }
+    for way in ways {
+        if way.to != to { continue }
+        let when = way.when.clone()
+        if came is .Some(others) {
+            if way.more != more {
+                let (mine, theirs) = (f.cycles(way.more), f.cycles(more))
+                more = More { known: 0, computed: .Some(f.value("select i1 $when, i32 $mine, i32 $theirs")) }
+            }
+            came = .Some(f.value("or i1 $others, $when"))
+        } else {
+            came = .Some(when)
+            more = way.more.clone()
+        }
+    }
+    (came ?? "false", more)
+}
+
+/// What `cd_next` is more on the way from one block to another: like `go_on`, which adds it there.
+priv fn Func.way_on(f: Func, blocks: [RegionBlock], more: More, from: u64, to: u64) -> More {
+    let there = if f.grouped(to) { f.groups.above[to].to_i32() } else { 0 }
+    let left = f.groups.above[from].to_i32() - blocks[from].insns.len().to_i32() - there
+    More { known: more.known + left * f.cost.to_i32(), computed: more.computed.clone() }
+}
+
+/// At the end of a block with a branch on `condition`: runs what it takes in and goes on where the ways meet. Returns
+/// whether it did.
+fn Func.short_ways(mut f: Func, cx: Cx, blocks: [RegionBlock], condition: str) -> bool {
+    if cx.index >= f.selects.at.len() { return false }
+    let .Some(plan) = f.selects.at[cx.index].clone() else { return false }
+    let not_taken = f.value("xor i1 $condition, true")
+    let ways: Vec<Way> = []
+    let none = More { known: 0, computed: .None }
+    if ways_on(blocks[cx.index]) is .Some((.Some(next), .Some(taken))) {
+        ways.push(Way { to: next, when: not_taken, more: f.way_on(blocks, none, cx.index, next) })
+        ways.push(Way { to: taken, when: condition.clone(), more: f.way_on(blocks, none, cx.index, taken) })
+    }
+    for index in plan.inside {
+        let block = blocks[index]
+        let (came, more) = f.arrive_select(ways, index)
+        let written = block_writes(block)
+        // Some of them have no local here and stay in the machine.
+        let before: Vec<(ppc.recipe.Reg, str)> = []
+        for (reg, bit, _, _) in f.registers() {
+            if written & bit == 0 { continue }
+            let old = f.read_local(reg)
+            before.push((reg, old))
+        }
+        let total = block.insns.len()
+        let branch: Option<ppc.Branch> = if block.last_op() is .Branch(branch) { .Some(branch) } else { .None }
+        let here = Cx { index, off: block.offset, total, time: cx.time.clone() }
+        f.play_body(here, block.insns[..if branch.is_some() { total - 1 } else { total }])
+        for (reg, old) in before {
+            let new = f.read_local(reg)
+            let value = f.value("select i1 $came, i32 $new, i32 $old")
+            f.write_local(reg, value)
+        }
+        let (next, taken) = ways_on(block) ?? (.None, .None)
+        let condition: Option<str> = if branch is .Some(branch) { f.branch_condition(branch) } else { .None }
+        if next is .Some(to) {
+            let when = came.clone()
+            if condition is .Some(condition) {
+                let stays = f.value("xor i1 $condition, true")
+                when = f.value("and i1 $came, $stays")
+            }
+            ways.push(Way { to, when, more: f.way_on(blocks, more, index, to) })
+        }
+        if taken is .Some(to) {
+            let when = if condition is .Some(condition) { f.value("and i1 $came, $condition") } else { came.clone() }
+            ways.push(Way { to, when, more: f.way_on(blocks, more, index, to) })
+        }
+    }
+    let meet = plan.meet
+    let (_, more) = f.arrive_select(ways, meet)
+    let budget = f.get("i32", "cd_next")
+    if more != none {
+        let more = f.cycles(more)
+        budget = f.value("add i32 $budget, $more")
+    }
+    if f.grouped(meet) {
+        f.set("i32", "cd_next", budget)
+        f.br("g$meet")
+    } else {
+        f.set("i32", "cd", budget)
+        f.br("b$meet")
+    }
+    true
+}
+
+test "a branch takes in the short ways up to where they meet, but nothing that others enter or that does more than compute" {
+    let (add, load, cmp, beq, b, blr) = (0x7c63_1a14u32, 0x8064_0000u32, 0x2c03_0000u32, 0x4182_0008u32, 0x4800_0008u32, 0x4e80_0020u32)
+    // 0 goes over 1, and 1 over 2 to 3. 3: over 4, which loads, to 5. 5: to 6 or 7, which meet in 8. 8: over 9 to 10, where 9 is too long.
+    let shapes: [(Vec<u32>, u32, Option<u8>, Option<u8>)] = [
+        ([cmp], beq, .Some(3), .Some(1)), ([add, cmp], beq, .Some(3), .Some(2)), ([add], add, .None, .Some(3))
+        ([cmp], beq, .Some(5), .Some(4)), ([], load, .None, .Some(5))
+        ([cmp], beq, .Some(7), .Some(6)), ([add], b, .Some(8), .None), ([add], add, .None, .Some(8))
+        ([cmp], beq, .Some(10), .Some(9)), ([add, add, add, add, add, add, add, add], add, .None, .Some(10)), ([], blr, .None, .None)
+    ]
+    let blocks: Vec<RegionBlock> = []
+    for (body, last, branch_target, fallthrough_target) in shapes {
+        let insns = [Instruction { op: ppc.lower(word), word } for word in body]
+        insns.push(Instruction { op: ppc.lower(last), word: last })
+        blocks.push(RegionBlock { split_branch: false, split_fallthrough: false, offset: 0, insns, fast: true, branch_target, fallthrough_target })
+    }
+    let loops: Vec<Option<CopyLoopSite>> = [.None for _ in blocks]
+    let plan = selects_plan(blocks, groups_plan(blocks, loops), loops, 8, false)
+    let none: (Vec<u64>, u64) = ([], 0)
+    let found = [if way is .Some(way) { (way.inside.clone(), way.meet) } else { none.clone() } for way in plan.at]
+    let none: (Vec<u64>, u64) = ([], 0)
+    assert found[0] == ([1, 2], 3) && found[5] == ([6, 7], 8)
+    for index in [1u64, 2, 3, 4, 6, 7, 8, 9, 10] { assert found[index] == none }
+}

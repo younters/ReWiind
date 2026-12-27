@@ -1,0 +1,222 @@
+/// Decides which block each pure instruction runs in: as late as its readers allow, out of loops,
+/// and copied into rare blocks when only those read it. Then orders every block.
+namespace codegen
+
+/// What reads a value.
+@derive(Copy)
+priv enum Site { Inst(u32), Term(u32) }
+
+priv fn block_of(site: Site, home: [u32]) -> u32 {
+    match site {
+        .Inst(v) => home[v.to_u64()]
+        .Term(b) => b
+    }
+}
+
+/// A block this much rarer than another counts as cold next to it.
+priv const RARE: f32 = 0.0625
+
+/// Whether adding constant `n` takes one instruction.
+priv fn one_step(n: i64) -> bool {
+    let size = n.to_i32().unsigned_abs()
+    size < 4096 || (size & 0xfff == 0 && size < 1 << 24)
+}
+
+/// Places the instructions and returns each block's frequency. With `apart`, what only unlikely ways lead to is rare in loops too.
+pub fn place(mut f: Func, apart: bool) -> Vec<f32> {
+    let dom = Dom.new(f, f.preds())
+    let freq = frequencies(f, dom)
+    if apart { keep_apart(f, dom, mut freq, RARELY / 2.0) }
+    let home = Vec.filled(f.insts.len(), 0u32)
+    let sites: Vec<Vec<Site>> = Vec.from_fn(f.insts.len(), { _ => [] })
+    for b in dom.rpo {
+        let block: view Block = f.blocks[b.to_u64()]
+        for v in block.params { home[v.to_u64()] = b }
+        for v in block.insts {
+            home[v.to_u64()] = b
+            f.for_each_use(v) { a => sites[a.to_u64()].push(.Inst(v)) }
+        }
+        f.for_each_term_use(b) { a => sites[a.to_u64()].push(.Term(b)) }
+    }
+    // How many cheap values each block already makes for loops below it.
+    let hoisted = Vec.filled(f.blocks.len(), 0u32)
+    for back in 0..dom.rpo.len() {
+        let insts = f.blocks[dom.rpo[dom.rpo.len() - 1 - back].to_u64()].insts.clone()
+        for n in 0..insts.len() {
+            let v = insts[insts.len() - 1 - n]
+            if f.at(v).pure() { place_one(mut f, v, dom, freq, mut home, mut sites, mut hoisted) }
+        }
+    }
+    order_blocks(mut f, dom.rpo, home)
+    freq
+}
+
+priv fn place_one(
+    mut f: Func,
+    v: u32,
+    dom: Dom,
+    freq: [f32],
+    mut home: Vec<u32>,
+    mut sites: Vec<Vec<Site>>,
+    mut hoisted: [u32],
+) {
+    let inst = f.at(v)
+    // One instruction on a value that is around anyway may be made many times.
+    let cheap = inst.op is .SymAddr | .SlotAddr | .Load
+        || (inst.op is .Add | .Sub | .And && f.at(inst.args[1]).op is .Const)
+    let limit: u64 = if cheap { 48 } else { 8 }
+    let target = NONE
+    let blocks: Vec<u32> = []
+    for s in sites[v.to_u64()] {
+        let u = block_of(s, home)
+        target = if target == NONE { u } else { dom.common(target, u) }
+        if blocks.len() <= limit && !blocks.contains(u) { blocks.push(u) }
+    }
+    if target == NONE { return }
+    // Out of loops, but no higher than its operands.
+    let early: u32 = 0
+    for n in 0..inst.arg_count() {
+        let h = home[inst.args[n].to_u64()]
+        if dom.depth[h.to_u64()] > dom.depth[early.to_u64()] { early = h }
+    }
+    let best = target
+    let up = target
+    while up != early && dom.depth[up.to_u64()] > dom.depth[early.to_u64()] {
+        up = dom.idom[up.to_u64()]
+        if freq[up.to_u64()] < freq[best.to_u64()] * 0.5 { best = up }
+    }
+    // Registers are worth more than one instruction in a loop, but for a few. What takes two
+    // instructions gains nothing over a reload.
+    let crowded = false
+    if cheap && best != target && inst.op is .Add | .Sub && one_step(f.at(inst.args[1]).imm) {
+        hoisted[best.to_u64()] += 1
+        if hoisted[best.to_u64()] > 3 {
+            best = target
+            crowded = true
+        }
+    }
+    // Only rare readers below a common block that is not: a copy for each. Also for what costs
+    // less to make than to store and reload, if that runs no more often or the loop has too many
+    // of them.
+    let here = freq[target.to_u64()]
+    let copied = false
+    if blocks.len() > 1 && blocks.len() <= limit && !(inst.op is .Udiv | .Sdiv | .Fdiv) {
+        let total: f32 = 0.0
+        let rare = true
+        for u in blocks {
+            total += freq[u.to_u64()]
+            rare = rare && freq[u.to_u64()] < here * RARE
+        }
+        copied = rare || (cheap && (crowded || total <= here))
+    }
+    if copied { copy_to_readers(mut f, v, blocks, mut home, mut sites) } else { home[v.to_u64()] = best }
+}
+
+/// Gives each of the blocks that read `v` its own copy, `v` itself to the first.
+priv fn copy_to_readers(mut f: Func, v: u32, blocks: [u32], mut home: Vec<u32>, mut sites: Vec<Vec<Site>>) {
+    let inst = f.at(v)
+    let readers: Vec<Site> = []
+    std.mem.swap(mut readers, mut sites[v.to_u64()])
+    for block in blocks {
+        let copy = v
+        if block != blocks[0] {
+            copy = f.push(inst)
+            home.push(block)
+            sites.push([])
+            for n in 0..inst.arg_count() { sites[inst.args[n].to_u64()].push(.Inst(copy)) }
+        }
+        home[copy.to_u64()] = block
+        for s in readers {
+            if block_of(s, home) != block { continue }
+            sites[copy.to_u64()].push(s)
+            if copy != v { replace_use(mut f, s, v, copy) }
+        }
+    }
+}
+
+priv fn replace_in(mut values: [u32], old: u32, new: u32) {
+    for v in mut values { if v == old { v = new } }
+}
+
+priv fn replace_in_call(mut call: CallInfo, old: u32, new: u32) {
+    if call.callee is .Value(v) && v == old { call.callee = .Value(new) }
+    replace_in(mut call.args, old, new)
+}
+
+priv fn replace_use(mut f: Func, site: Site, old: u32, new: u32) {
+    match site {
+        .Inst(u) => {
+            let user = f.at(u)
+            if user.op is .Call { return replace_in_call(mut f.calls[user.imm.to_u64()], old, new) }
+            for n in 0..user.arg_count() {
+                if user.args[n] == old { f.insts[u.to_u64()].args[n] = new }
+            }
+        }
+        .Term(at) => {
+            let b = at.to_u64()
+            if f.blocks[b].term is .Tail(call) { replace_in_call(mut f.calls[call.to_u64()], old, new) }
+            if f.blocks[b].term.input() is .Some(v) && v == old { f.blocks[b].term = f.blocks[b].term.with_input(new) }
+            for e in 0..f.blocks[b].edges.len() { replace_in(mut f.blocks[b].edges[e].args, old, new) }
+        }
+    }
+}
+
+/// Appends what `roots` need that block `b` makes and has not made yet, operands first.
+priv fn list_needed(f: Func, b: u32, home: [u32], mut done: [bool], mut roots: Vec<u32>, mut list: Vec<u32>) {
+    let stack: Vec<(u32, bool)> = []
+    while (try roots.pop()).ok() is .Some(v) { stack.push((v, false)) }
+    while (try stack.pop()).ok() is .Some((v, ready)) {
+        let i = f.at(v)
+        if done[v.to_u64()] || !i.pure() || i.op is .Const || home[v.to_u64()] != b { continue }
+        if ready {
+            done[v.to_u64()] = true
+            list.push(v)
+            continue
+        }
+        stack.push((v, true))
+        let count = i.arg_count()
+        for n in 0..count { stack.push((i.args[count - 1 - n], false)) }
+    }
+}
+
+/// Lists each block's instructions: those with effects in their old order, the rest just before
+/// their first reader.
+priv fn order_blocks(mut f: Func, rpo: [u32], home: [u32]) {
+    let done = Vec.filled(f.insts.len(), false)
+    let roots: Vec<u32> = []
+    for b in rpo {
+        let old: Vec<u32> = []
+        std.mem.swap(mut old, mut f.blocks[b.to_u64()].insts)
+        let list: Vec<u32> = Vec.with_capacity(old.len())
+        for v in old {
+            if f.at(v).pure() { continue }
+            f.for_each_use(v) { a => roots.push(a) }
+            list_needed(f, b, home, mut done, mut roots, mut list)
+            list.push(v)
+        }
+        f.for_each_term_use(b) { a => roots.push(a) }
+        list_needed(f, b, home, mut done, mut roots, mut list)
+        f.blocks[b.to_u64()].insts = move list
+    }
+    // Values placed here for blocks further on: list them at the end, in operand order.
+    let late: Vec<Vec<u32>> = Vec.from_fn(f.blocks.len(), { _ => [] })
+    let stack: Vec<(u32, bool)> = []
+    for b in rpo {
+        for v in f.blocks[b.to_u64()].insts { f.for_each_use(v) { a => stack.push((a, false)) } }
+        f.for_each_term_use(b) { a => stack.push((a, false)) }
+    }
+    while (try stack.pop()).ok() is .Some((v, ready)) {
+        let i = f.at(v)
+        if done[v.to_u64()] || !i.pure() || i.op is .Const { continue }
+        if ready {
+            done[v.to_u64()] = true
+            late[home[v.to_u64()].to_u64()].push(v)
+            continue
+        }
+        stack.push((v, true))
+        for n in 0..i.arg_count() { stack.push((i.args[n], false)) }
+    }
+    for b in 0..late.len() {
+        for v in late[b] { f.blocks[b].insts.push(v) }
+    }
+}

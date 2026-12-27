@@ -1,0 +1,285 @@
+/// Branches, and the ways out of a block.
+///
+/// An exit to a known address starts with a slot of `forward_slot` or `backward_slot` instructions
+/// that skips itself, and can be patched to check the limits and go to the next block.
+namespace jit
+
+const FORWARD_SLOT: u64 = 6
+const BACKWARD_SLOT: u64 = 9
+
+@inline
+fn slot_length(backward: bool) -> u64 { if backward { BACKWARD_SLOT } else { FORWARD_SLOT } }
+
+@inline
+fn tests_count(b: ppc.Branch) -> bool { b.options & 4 == 0 }
+@inline
+fn tests_condition(b: ppc.Branch) -> bool { b.options & 16 == 0 }
+@inline
+fn always(b: ppc.Branch) -> bool { !tests_count(b) && !tests_condition(b) }
+
+/// The host condition for a branch whose condition bit is of a comparison with signed operands or
+/// not: the one under which it is taken, and the one under which it is not. `None` for the bit SO.
+fn cond_taken(b: ppc.Branch, signed: bool) -> Option<Cond> { host_condition(b.condition & 3, signed, b.options & 8 != 0) }
+fn cond_untaken(b: ppc.Branch, signed: bool) -> Option<Cond> { host_condition(b.condition & 3, signed, b.options & 8 == 0) }
+
+fn host_condition(bit: u8, signed: bool, set: bool) -> Option<Cond> {
+    match bit {
+        0 => .Some(if set { if signed { .Lt } else { .Cc } } else if signed { .Ge } else { .Cs })
+        1 => .Some(if set { if signed { .Gt } else { .Hi } } else if signed { .Le } else { .Ls })
+        2 => .Some(if set { .Eq } else { .Ne })
+        _ => .None
+    }
+}
+
+fn Assembler.empty_slot(mut a: Assembler, backward: bool) {
+    let length = slot_length(backward)
+    a.b_by(length.to_i64())
+    for _ in 1..length { a.nop() }
+}
+
+/// What a slot has while it leads nowhere.
+pub fn unlinked(backward: bool) -> Vec<u32> {
+    let a = Assembler.new()
+    a.empty_slot(backward)
+    Assembler.finish(move a)
+}
+
+/// What a slot at `from` must have to go to a block of `length` instructions at `to`. `None` if that
+/// is too far for a branch.
+pub fn link(backward: bool, from: u64, to: u64, length: u32) -> Option<Vec<u32>> {
+    let branch = from + (slot_length(backward) - 1) * 4
+    let bytes = to.to_i64() - branch.to_i64()
+    if bytes & 3 != 0 || distance(bytes >> 2, .Bits26).is_none() { return .None }
+    let a = Assembler.new()
+    if backward {
+        a.cmp64(R_EXECUTED, R_UNSERVICED)
+        a.b_if_by(.Hi, 8)
+        a.add64_imm(T0, R_EXECUTED, length)
+        a.cmp64(T0, R_ADMITTED)
+        a.b_if_by(.Hi, 5)
+        a.cmp32_imm(R_INTERVAL, SERVICE)
+        a.b_if_by(.Cs, 3)
+        a.movz32(R_INTERVAL, 0)
+    } else {
+        a.add64_imm(T0, R_EXECUTED, length)
+        a.cmp64(T0, R_ADMITTED)
+        a.b_if_by(.Hi, 4)
+        a.cmp32_imm(R_INTERVAL, SERVICE - length)
+        a.b_if_by(.Hi, 2)
+    }
+    a.b_by(bytes >> 2)
+    .Some(Assembler.finish(move a))
+}
+
+/// Counts instructions that ran, and their scalar accesses. Leaves the flags, `T0` and `T1`.
+fn Lowering.count(mut c: Lowering, instructions: u32, done: Count) {
+    c.a.add64_imm(R_EXECUTED, R_EXECUTED, instructions)
+    c.a.add32_imm(R_INTERVAL, R_INTERVAL, instructions)
+    let class = CHAIN_LENGTHS + length_class(instructions) * 8
+    c.a.ldr64(T2, R_CHAIN, class)
+    if done.loads != 0 { c.a.ldr64(T3, R_CHAIN, CHAIN_LOADS) }
+    if done.stores != 0 { c.a.ldr64(T4, R_CHAIN, CHAIN_STORES) }
+    c.a.add64_imm(T2, T2, 1)
+    c.a.str64(T2, R_CHAIN, class)
+    if done.loads != 0 {
+        c.a.add64_imm(T3, T3, done.loads)
+        c.a.str64(T3, R_CHAIN, CHAIN_LOADS)
+    }
+    if done.stores != 0 {
+        c.a.add64_imm(T4, T4, done.stores)
+        c.a.str64(T4, R_CHAIN, CHAIN_STORES)
+    }
+}
+
+fn Lowering.count_block(mut c: Lowering) { c.count(c.length, Count { loads: c.loads, stores: c.stores }) }
+
+/// Ends the chain at `pc`, coming from the branch at `branch`.
+fn Lowering.end_chain(mut c: Lowering, pc: u32, branch: u32) {
+    c.a.mov_imm32(T0, pc)
+    c.a.str32(T0, R_RECORD, c.at.pc)
+    c.a.mov_imm32(T0, branch)
+    c.a.str32(T0, R_CHAIN, CHAIN_LAST_PC)
+    c.a.mov_imm32(T0, c.start)
+    c.a.str32(T0, R_CHAIN, CHAIN_BLOCK)
+    c.a.str32(ZR, R_CHAIN, CHAIN_ENDED)
+    c.a.ret()
+}
+
+/// Leaves the block for a known address.
+fn Lowering.leave_for(mut c: Lowering, target: u32, branch: u32) {
+    let backward = target <= branch
+    c.exits.push(Exit { target, backward, at: c.a.position() })
+    c.a.empty_slot(backward)
+    c.end_chain(target, branch)
+}
+
+/// Ends the chain at the block's start, with nothing of it run. The branch here had its checks, so
+/// this counts as a branch forward, from no block.
+fn Lowering.leave_before_block(mut c: Lowering) {
+    c.a.mov_imm32(T0, c.start)
+    c.a.str32(T0, R_RECORD, c.at.pc)
+    c.a.str32(ZR, R_CHAIN, CHAIN_LAST_PC)
+    c.a.mov_imm32(T0, NO_BLOCK)
+    c.a.str32(T0, R_CHAIN, CHAIN_BLOCK)
+    c.a.str32(ZR, R_CHAIN, CHAIN_ENDED)
+    c.a.ret()
+}
+
+/// Not aligned, so no block has this address.
+pub const NO_BLOCK: u32 = 1
+
+/// Leaves for the address in `T0`: to its block if the table has it and the limits allow it.
+fn Lowering.leave_for_register(mut c: Lowering, branch: u32) {
+    let (miss, backward, go) = (c.a.label(), c.a.label(), c.a.label())
+    c.a.ldr64(T1, R_CHAIN, CHAIN_TARGETS)
+    c.a.ubfx32(T2, T0, 2, c.setting.layout.target_bits)
+    c.a.add64_shifted(T1, T1, T2, 4)
+    c.a.ldp32(T2, T3, T1)
+    c.a.cmp32(T2, T0)
+    c.a.b_if(.Ne, miss)
+    c.a.add64(T2, R_EXECUTED, T3)
+    c.a.cmp64(T2, R_ADMITTED)
+    c.a.b_if(.Hi, miss)
+
+    c.a.mov_imm32(T4, branch)
+    c.a.cmp32(T0, T4)
+    c.a.b_if(.Ls, backward)
+    c.a.add32(T2, R_INTERVAL, T3)
+    c.a.cmp32_imm(T2, SERVICE)
+    c.a.b_if(.Hi, miss)
+    c.a.b(go)
+
+    c.a.bind(backward)
+    c.a.cmp64(R_EXECUTED, R_UNSERVICED)
+    c.a.b_if(.Hi, miss)
+    c.a.cmp32_imm(R_INTERVAL, SERVICE)
+    c.a.b_if(.Cs, miss)
+    c.a.movz32(R_INTERVAL, 0)
+
+    c.a.bind(go)
+    c.a.ldr64(X16, T1, 8)
+    c.a.ldr64(T2, R_CHAIN, CHAIN_INDIRECT_HITS)
+    c.a.add64_imm(T2, T2, 1)
+    c.a.str64(T2, R_CHAIN, CHAIN_INDIRECT_HITS)
+    c.a.br(X16)
+
+    c.a.bind(miss)
+    c.a.str32(T0, R_RECORD, c.at.pc)
+    c.a.mov_imm32(T1, branch)
+    c.a.str32(T1, R_CHAIN, CHAIN_LAST_PC)
+    c.a.mov_imm32(T1, c.start)
+    c.a.str32(T1, R_CHAIN, CHAIN_BLOCK)
+    c.a.str32(ZR, R_CHAIN, CHAIN_ENDED)
+    c.a.ret()
+}
+
+fn Lowering.leave(mut c: Lowering, target: Option<u32>, branch: u32) {
+    match target {
+        .Some(address) => c.leave_for(address, branch)
+        .None => c.leave_for_register(branch)
+    }
+}
+
+/// Puts an indirect target into `T0`, before LR and CTR change, and then the return address into LR.
+fn Lowering.prepare_branch(mut c: Lowering, b: ppc.Branch, pc: u32) {
+    if b.target is .Link | .Count {
+        c.a.ldr32(T0, R_RECORD, if b.target == .Link { c.at.lr } else { c.at.ctr })
+        c.a.and32_imm(T0, T0, 0xffff_fffc)
+    }
+    if b.link { c.link_register(pc) }
+}
+
+fn Lowering.link_register(mut c: Lowering, pc: u32) {
+    c.a.mov_imm32(T1, pc.wrapping_add(4))
+    c.a.str32(T1, R_RECORD, c.at.lr)
+}
+
+/// Counts CTR down, and goes to `label` if that sends the branch the way of `taken`.
+fn Lowering.test_count(mut c: Lowering, b: ppc.Branch, taken: bool, label: Label) {
+    c.a.ldr32(T1, R_RECORD, c.at.ctr)
+    c.a.sub32_imm(T1, T1, 1)
+    c.a.str32(T1, R_RECORD, c.at.ctr)
+    if (b.options & 2 != 0) == taken { c.a.cbz32(T1, label) } else { c.a.cbnz32(T1, label) }
+}
+
+/// Goes to `label` if the condition sends the branch the way of `taken`, by the flags if they are
+/// still of the comparison.
+fn Lowering.test_condition(mut c: Lowering, b: ppc.Branch, taken: bool, label: Label) {
+    if c.flags is .Some(compared) && compared.field == b.condition >> 2 {
+        let cond = if taken { cond_taken(b, compared.signed) } else { cond_untaken(b, compared.signed) }
+        if cond is .Some(cond) {
+            c.a.b_if(cond, label)
+            c.fused_branches += 1
+            return
+        }
+    }
+    c.a.ldr32(T1, R_RECORD, c.at.cr)
+    let bit = 31 - b.condition.to_u32()
+    if (b.options & 8 != 0) == taken { c.a.tbnz(T1, bit, label) } else { c.a.tbz(T1, bit, label) }
+}
+
+/// A branch that the block goes on after: straight on, or at the target of an unconditional one.
+fn Lowering.inner_branch(mut c: Lowering, b: ppc.Branch, pc: u32, next: u32, ran: u32, done: Count) {
+    if always(b) {
+        assert b.direct(pc) == .Some(next)
+        if b.link { c.link_register(pc) }
+        return
+    }
+    assert next == pc.wrapping_add(4)
+    c.prepare_branch(b, pc)
+    let exit = c.a.label()
+    if tests_count(b) && tests_condition(b) {
+        let on = c.a.label()
+        c.test_count(b, false, on)
+        c.test_condition(b, false, on)
+        c.a.b(exit)
+        c.a.bind(on)
+    } else if tests_count(b) { c.test_count(b, true, exit) }
+    else { c.test_condition(b, true, exit) }
+    c.side_exits += 1
+    c.stubs.push(.SideExit(SideExit {
+        label: exit, branch: pc, ran, done, target: b.direct(pc), changed: c.guests.changed(), deferred: c.deferred
+    }))
+}
+
+/// The branch at the end of a block.
+fn Lowering.last_branch(mut c: Lowering, b: ppc.Branch, pc: u32) {
+    if c.pinned.is_none() { c.flush() }
+    c.prepare_branch(b, pc)
+    c.count_block()
+    if always(b) { return c.take_last_branch(b, pc) }
+    let on = c.a.label()
+    if tests_count(b) { c.test_count(b, false, on) }
+    if tests_condition(b) { c.test_condition(b, false, on) }
+    c.take_last_branch(b, pc)
+    c.a.bind(on)
+    if c.pinned.is_some() { c.store_changed(c.guests.changed()) }
+    c.leave_for(pc.wrapping_add(4), pc)
+}
+
+fn Lowering.take_last_branch(mut c: Lowering, b: ppc.Branch, pc: u32) {
+    match c.pinned {
+        .Some(top) => c.loop_back(top, pc)
+        .None => c.leave(b.direct(pc), pc)
+    }
+}
+
+/// Goes to the top of a loop with the registers where they are, if the limits allow it.
+fn Lowering.loop_back(mut c: Lowering, top: Label, branch: u32) {
+    let stop = c.a.label()
+    c.a.cmp64(R_EXECUTED, R_UNSERVICED)
+    c.a.b_if(.Hi, stop)
+    c.a.add64_imm(T0, R_EXECUTED, c.length)
+    c.a.cmp64(T0, R_ADMITTED)
+    c.a.b_if(.Hi, stop)
+    c.a.cmp32_imm(R_INTERVAL, SERVICE)
+    c.a.b_if(.Cs, stop)
+    c.a.movz32(R_INTERVAL, 0)
+    c.a.ldr64(T0, R_CHAIN, CHAIN_LOOP_TURNS)
+    c.a.add64_imm(T0, T0, 1)
+    c.a.str64(T0, R_CHAIN, CHAIN_LOOP_TURNS)
+    c.a.b(top)
+    c.a.bind(stop)
+    c.store_changed(c.guests.changed())
+    c.end_chain(c.start, branch)
+}

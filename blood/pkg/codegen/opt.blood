@@ -1,0 +1,754 @@
+/// One forward walk that folds constants, simplifies, removes repeated work and forwards
+/// memory. Instructions are rebuilt through `make`, so a rule sees operands that are already
+/// in their simplest form and its own results are simplified in turn.
+namespace codegen
+
+/// A value memory is known to hold.
+@derive(Copy, Eq)
+pub struct Known { value: u32, ty: Ty, mem: Mem }
+
+/// A base value and a constant offset from it.
+@derive(Copy, Eq, Hash)
+pub struct Address { base: u32, off: i64 }
+
+/// The bytes one memory access touches.
+@derive(Copy)
+pub struct Access { at: Address, size: u32, mem: Mem }
+
+/// What a pointer is derived from. Different known origins never overlap. `Loaded` was read from
+/// memory: not derived from the three before it.
+@derive(Copy, Eq)
+pub enum Origin { Machine, Slot(i64), Symbol, Loaded, Unknown }
+
+/// `value` where block `at` dominates.
+@derive(Copy)
+pub struct Fact { at: u32, value: bool }
+
+pub struct Opt {
+    f: Func
+    dom: Dom
+    /// What each value was replaced by (itself if by nothing).
+    alias: Vec<u32>
+    /// Bits known to be zero, those above the type's width included.
+    zeros: Vec<u64>
+    /// Whether a comparison by sign of a number that cannot be negative becomes one without.
+    signs: bool
+    integer_idioms: bool
+    table: Map<Inst, u32>
+    home: Vec<u32>
+    block: u32
+    out: Vec<u32>
+    memory: Map<Address, Known>
+    /// Conditions decided where a block dominates.
+    facts: Map<u32, Vec<Fact>>
+}
+
+/// Runs the walk until it stops paying, with the control flow tidied between. `bits` asks for `trim_params` and `Opt.signs`.
+pub fn optimize(mut f: Func, bits: bool) { optimize_idioms(mut f, bits, false) }
+
+fn optimize_idioms(mut f: Func, bits: bool, integer_idioms: bool) {
+    let _ = tidy(mut f)
+    for round in 0u32..4 {
+        walk(mut f, bits, integer_idioms)
+        let narrowed = narrow_params(mut f)
+        if round == 1 && double_params(mut f) { narrowed = true }
+        if bits && trim_params(mut f) { narrowed = true }
+        sweep(mut f)
+        let changed = tidy(mut f)
+        if round > 0 && !changed && !narrowed { break }
+    }
+    dead_stores(mut f)
+    sweep(mut f)
+    // What only fed a dropped store may leave parameters nothing reads.
+    let _ = prune_params(mut f)
+}
+
+priv fn walk(mut f: Func, signs: bool, integer_idioms: bool) {
+    let preds = f.preds()
+    let dom = Dom.new(f, preds)
+    let n = f.insts.len()
+    let home = Vec.filled(n, 0u32)
+    for b in dom.rpo {
+        for p in f.blocks[b.to_u64()].params { home[p.to_u64()] = b }
+    }
+    let zeros: Vec<u64> = Vec.with_capacity(n)
+    for i in f.insts {
+        zeros.push(if i.op is .Const && i.ty.is_int() { ~i.imm.to_u64() } else { ~i.ty.mask() })
+    }
+    let rpo = dom.rpo.clone()
+    // For each block a retreating edge enters, the last block of what may loop back to it. For
+    // each block, how many ways lead forward from it.
+    let loop_end = Vec.filled(f.blocks.len(), 0u32)
+    let forward = Vec.filled(f.blocks.len(), 0u32)
+    for b in rpo {
+        for p in preds[b.to_u64()] {
+            let at = dom.order[p.to_u64()]
+            if at == NONE { continue }
+            if at < dom.order[b.to_u64()] {
+                forward[p.to_u64()] += 1
+            } else if at > loop_end[b.to_u64()] {
+                loop_end[b.to_u64()] = at
+            }
+        }
+    }
+    // Inlining copies constants. One of each stands for all, so what is made of them is equal.
+    let alias = identity(f)
+    for v in 0..n {
+        let i = f.insts[v]
+        if i.op is .Const {
+            let key = ConstKey { ty: i.ty, low: i.imm.to_u64(), high: f.high_bits(v.to_u32()) }
+            if f.consts.lookup(key) is .Some(first) {
+                alias[v] = first
+            } else {
+                f.consts.insert(key, v.to_u32())
+            }
+        }
+    }
+    let exits: Vec<Option<Map<Address, Known>>> = Vec.from_fn(f.blocks.len(), { _ => .None })
+    let o = Opt {
+        f: std.mem.replace(mut f, Func.new(0))
+        dom
+        alias
+        zeros
+        signs
+        integer_idioms
+        table: Map.with_capacity(n)
+        home
+        block: 0
+        out: []
+        memory: Map.new()
+        facts: Map.new()
+    }
+    for index in 0..rpo.len() {
+        let block = rpo[index]
+        let b = block.to_u64()
+        o.block = block
+        o.enter(index.to_u32(), preds[b], rpo, loop_end, exits)
+        for p in preds[b] {
+            let at = o.dom.order[p.to_u64()]
+            if at == NONE || at.to_u64() >= index { continue }
+            forward[p.to_u64()] -= 1
+            if forward[p.to_u64()] == 0 { exits[p.to_u64()] = .None }
+        }
+        let insts = std.mem.take(mut o.f.blocks[b].insts)
+        o.out = Vec.with_capacity(insts.len())
+        for v in insts { o.visit(v) }
+        o.finish(block, preds)
+        o.f.blocks[b].insts = std.mem.take(mut o.out)
+        let left = std.mem.replace(mut o.memory, Map.new())
+        if forward[b] != 0 { exits[b] = .Some(left) }
+    }
+    rewrite(mut o.f, o.alias, std.u64.MAX)
+    std.mem.swap(mut f, mut o.f)
+}
+
+/// Whether an addition holds `k`, or its negative, itself.
+@overflow(wrap)
+priv fn short(ty: Ty, k: u64) -> bool { fits_twelve(k & ty.mask()) || fits_twelve((0 - k) & ty.mask()) }
+
+priv fn fits_twelve(k: u64) -> bool { k < 4096 || (k < 1 << 24 && k % 4096 == 0) }
+
+/// How many instructions it takes to have `k` at hand to add it.
+priv fn words_to_add(ty: Ty, k: u64) -> u32 {
+    let low = k & ty.mask()
+    if short(ty, low) || low == ty.mask() / 2 + 1 { return 0 }
+    std.num.min(halfwords(low), halfwords(~low & ty.mask()) + 1)
+}
+
+/// How many of the 16-bit parts of `k` are not zero.
+priv fn halfwords(k: u64) -> u32 {
+    let count: u32 = 0
+    for n in 0u64..4 {
+        if (k >> (16 * n)) & 0xffff != 0 { count += 1 }
+    }
+    count
+}
+
+/// The value of `op` on constants of type `ty` (`from` for an operand of another type).
+@overflow(wrap)
+priv fn fold(op: Op, ty: Ty, from: Ty, a: u64, b: u64) -> Option<u64> {
+    let bits = ty.bits().to_u64()
+    let (x, y) = (signed(a, ty.bits()), signed(b, ty.bits()))
+    let result: u64 = match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Udiv if b != 0 => a / b
+        .Sdiv if b != 0 => if y == -1 { (0 - x).to_u64() } else { (x / y).to_u64() }
+        .And => a & b
+        .Or => a | b
+        .Xor => a ^ b
+        .Shl if b < bits => a << b
+        .Lshr if b < bits => a >> b
+        .Ashr if b < bits => (x >> b.to_i64()).to_u64()
+        .Rotl if ty == .I32 => a.to_u32().rotate_left((b & 31).to_u32()).to_u64()
+        .Umin => if a < b { a } else { b }
+        .Umax => if a > b { a } else { b }
+        .Smin => if x < y { x.to_u64() } else { y.to_u64() }
+        .Smax => if x > y { x.to_u64() } else { y.to_u64() }
+        .Clz => a.leading_zeros() - (64 - bits)
+        .Ctz => std.num.min(a.trailing_zeros(), bits)
+        .Bswap => a.swap_bytes() >> (64 - bits)
+        .Zext | .Trunc => a
+        .Sext => signed(a, from.bits()).to_u64()
+        _ => return .None
+    }
+    .Some(result & ty.mask())
+}
+
+/// The conditions of `cc` as less (1), equal (2) and greater (4), and whether it reads its
+/// operands as signed (`None`: either way).
+fn parts(cc: Cc) -> (u8, Option<bool>) {
+    match cc {
+        .Eq => (2, .None)
+        .Ne => (5, .None)
+        .Ult => (1, .Some(false))
+        .Ule => (3, .Some(false))
+        .Ugt => (4, .Some(false))
+        .Uge => (6, .Some(false))
+        .Slt => (1, .Some(true))
+        .Sle => (3, .Some(true))
+        .Sgt => (4, .Some(true))
+        .Sge => (6, .Some(true))
+    }
+}
+
+fn from_parts(bits: u8, signs: Option<bool>) -> Cc {
+    let by_sign = signs ?? false
+    match bits {
+        2 => .Eq
+        5 => .Ne
+        1 => if by_sign { .Slt } else { .Ult }
+        3 => if by_sign { .Sle } else { .Ule }
+        4 => if by_sign { .Sgt } else { .Ugt }
+        _ => if by_sign { .Sge } else { .Uge }
+    }
+}
+
+/// Where one bit of a value comes from: it is this condition, or a bit of another value.
+@derive(Copy)
+pub enum Bit { Is(u32), Of(u32, u32) }
+
+@inline
+pub fn Opt.op(o: Opt, v: u32) -> Op { o.f.at(v).op }
+
+@inline
+pub fn Opt.arg(o: Opt, v: u32, i: u64) -> u32 { o.f.at(v).args[i] }
+
+/// A scalar constant. The rules know nothing of a vector's second lane.
+@inline
+pub fn Opt.c(o: Opt, v: u32) -> Option<u64> {
+    if v == NONE { return .None }
+    let i = o.f.at(v)
+    if i.op is .Const && !i.ty.is_vector() { .Some(i.imm.to_u64()) } else { .None }
+}
+
+pub fn Opt.k(mut o: Opt, ty: Ty, bits: u64) -> u32 {
+    let v = o.f.iconst(ty, bits)
+    let zeros = ~o.f.at(v).imm.to_u64()
+    o.track(v, zeros)
+    v
+}
+
+pub fn Opt.vk(mut o: Opt, ty: Ty, low: u64, high: u64) -> u32 {
+    let v = o.f.vconst(ty, low, high)
+    o.track(v, 0)
+    v
+}
+
+/// Records facts about a value made during the walk.
+pub fn Opt.track(mut o: Opt, v: u32, zeros: u64) {
+    while o.alias.len() <= v.to_u64() {
+        o.alias.push(o.alias.len().to_u32())
+        o.zeros.push(0)
+        o.home.push(0)
+    }
+    if zeros != 0 { o.zeros[v.to_u64()] = zeros }
+}
+
+@inline
+pub fn Opt.z(o: Opt, v: u32) -> u64 { o.zeros[v.to_u64()] }
+
+pub fn Opt.make1(mut o: Opt, op: Op, ty: Ty, a: u32) -> u32 { o.insert(Inst.one(op, ty, a), NONE) }
+
+pub fn Opt.make2(mut o: Opt, op: Op, ty: Ty, a: u32, b: u32) -> u32 { o.insert(Inst.two(op, ty, a, b), NONE) }
+
+/// `op` of `a` and a constant.
+pub fn Opt.with_constant(mut o: Opt, op: Op, ty: Ty, a: u32, bits: u64) -> u32 {
+    let k = o.k(ty, bits)
+    o.make2(op, ty, a, k)
+}
+
+/// Compares `a`, of type `ty`, with a constant.
+pub fn Opt.against(mut o: Opt, op: Op, a: u32, ty: Ty, bits: u64) -> u32 {
+    let k = o.k(ty, bits)
+    o.make2(op, .I1, a, k)
+}
+
+pub fn Opt.choose(mut o: Opt, ty: Ty, c: u32, a: u32, b: u32) -> u32 {
+    o.insert(Inst.three(.Select, ty, c, a, b), NONE)
+}
+
+pub fn Opt.not(mut o: Opt, v: u32) -> u32 { o.with_constant(.Xor, .I1, v, 1) }
+
+/// Whether `v` is the opposite of a condition.
+pub fn Opt.inverted(o: Opt, v: u32) -> bool { o.op(v) is .Xor && o.c(o.arg(v, 1)) is .Some(1) }
+
+/// Finds what memory is known to hold when the walk gets to `o.block`.
+pub fn Opt.enter(
+    mut o: Opt,
+    index: u32,
+    preds: [u32],
+    rpo: [u32],
+    loop_end: [u32],
+    exits: [Option<Map<Address, Known>>],
+) {
+    let state: Map<Address, Known> = Map.new()
+    let first = NONE
+    for p in preds {
+        let at = o.dom.order[p.to_u64()]
+        if at == NONE || at >= index || p == first { continue }
+        let .Some(exit) = exits[p.to_u64()] else {
+            state = Map.new()
+            break
+        }
+        if first == NONE {
+            state = exit.clone()
+            first = p
+        } else {
+            state.retain { key, known => exit.lookup(key) is .Some(other) && other == known }
+        }
+    }
+    o.memory = state
+    let end = loop_end[o.block.to_u64()]
+    if end < index || o.memory.is_empty() { return }
+    // Forget what the loop may change.
+    let at = index
+    while at <= end {
+        end = std.num.max(end, loop_end[rpo[at.to_u64()].to_u64()])
+        at += 1
+    }
+    for n in index.to_u64()..=end.to_u64() {
+        let inside = rpo[n].to_u64()
+        for i in 0..o.f.blocks[inside].insts.len() {
+            let inst = o.f.at(o.f.blocks[inside].insts[i])
+            if inst.op is .Call {
+                o.forget_all()
+                return
+            }
+            if inst.op is .Store {
+                let to = o.address(inst.args[0], inst.imm)
+                o.forget(Access { at: to, size: inst.ty.bytes(), mem: inst.mem })
+            }
+        }
+    }
+}
+
+pub fn Opt.forget_all(mut o: Opt) { o.memory.retain { _, known => known.mem == .Const || known.mem == .Fixed } }
+
+pub fn Opt.origin(o: Opt, value: u32) -> Origin {
+    let v = chase(o.alias, value)
+    for _ in 0u32..8 {
+        let i = o.f.at(v)
+        match i.op {
+            .Param if i.imm == 0 && !o.f.blocks[0].params.is_empty() && o.f.blocks[0].params[0] == v => {
+                return .Machine
+            }
+            .SlotAddr => return .Slot(i.imm)
+            .SymAddr => return .Symbol
+            .Load => return .Loaded
+            .Add => {
+                // The pointer comes first; a constant or an index follows.
+                let b = chase(o.alias, i.args[1])
+                if o.op(b) is .Param | .SlotAddr | .SymAddr && o.f.ty(b) == .I64 {
+                    let other = o.origin(b)
+                    if other != .Unknown { return other }
+                }
+                v = chase(o.alias, i.args[0])
+            }
+            .Bitcast => { v = chase(o.alias, i.args[0]) }
+            _ => return .Unknown
+        }
+    }
+    .Unknown
+}
+
+/// Whether two accesses can touch the same bytes.
+pub fn Opt.overlaps(o: Opt, a: Access, b: Access) -> bool {
+    if a.mem == .Const || b.mem == .Const || a.mem == .Fixed || b.mem == .Fixed { return false }
+    let (x, y) = (a.mem.wider(), b.mem.wider())
+    if x != y && x != .Any && y != .Any { return false }
+    if a.at.base == b.at.base {
+        return a.at.off < b.at.off + b.size.to_i64() && b.at.off < a.at.off + a.size.to_i64()
+    }
+    let (x, y) = (o.origin(a.at.base), o.origin(b.at.base))
+    x == y || x == .Unknown || y == .Unknown
+}
+
+pub fn Opt.forget(mut o: Opt, access: Access) {
+    let memory = std.mem.replace(mut o.memory, Map.new())
+    memory.retain { at, known => !o.overlaps(access, Access { at, size: known.ty.bytes(), mem: known.mem }) }
+    o.memory = memory
+}
+
+/// Splits an address into a base and a constant offset.
+@overflow(wrap)
+pub fn Opt.address(o: Opt, value: u32, offset: i64) -> Address {
+    let v = chase(o.alias, value)
+    let off = offset
+    while o.op(v) is .Add {
+        let .Some(k) = o.c(chase(o.alias, o.arg(v, 1))) else { break }
+        off += k.to_i64()
+        v = chase(o.alias, o.arg(v, 0))
+    }
+    Address { base: v, off }
+}
+
+pub fn Opt.visit(mut o: Opt, v: u32) {
+    let inst = o.f.at(v)
+    match inst.op {
+        .Call => {
+            rewrite_call(mut o.f.calls[inst.imm.to_u64()], o.alias, std.u64.MAX)
+            o.forget_all()
+            o.home[v.to_u64()] = o.block
+            o.out.push(v)
+        }
+        .Load => o.visit_load(v, inst)
+        .Store => o.visit_store(v, inst)
+        _ => {
+            for n in 0..inst.arg_count() { inst.args[n] = chase(o.alias, inst.args[n]) }
+            let new = o.insert(inst, v)
+            o.alias[v.to_u64()] = new
+        }
+    }
+}
+
+pub fn Opt.visit_load(mut o: Opt, v: u32, old: Inst) {
+    let inst = old
+    let at = o.address(inst.args[0], inst.imm)
+    if o.origin(at.base) == .Symbol { inst.mem = .Const }
+    if o.memory.lookup(at) is .Some(known)
+        && known.ty.bits() == inst.ty.bits() && (known.ty == .I1) == (inst.ty == .I1) {
+        let value = o.make1(.Bitcast, inst.ty, known.value)
+        o.alias[v.to_u64()] = value
+        return
+    }
+    inst.args[0] = at.base
+    inst.imm = at.off
+    o.f.insts[v.to_u64()] = inst
+    o.home[v.to_u64()] = o.block
+    o.memory.insert(at, Known { value: v, ty: inst.ty, mem: inst.mem })
+    o.out.push(v)
+}
+
+pub fn Opt.visit_store(mut o: Opt, v: u32, old: Inst) {
+    let inst = old
+    let at = o.address(inst.args[0], inst.imm)
+    let value = chase(o.alias, inst.args[1])
+    if o.op(value) is .Undef { return }
+    // Store the bits, whatever they are called.
+    while o.op(value) is .Bitcast { value = chase(o.alias, o.arg(value, 0)) }
+    let ty = o.f.ty(value)
+    if inst.mem == .Check {
+        inst.args[1] = value
+        inst.ty = ty
+        o.f.insts[v.to_u64()] = inst
+        o.out.push(v)
+        return
+    }
+    if o.memory.lookup(at) is .Some(known) && known.value == value && known.ty == ty { return }
+    o.forget(Access { at, size: ty.bytes(), mem: inst.mem })
+    o.memory.insert(at, Known { value, ty, mem: inst.mem })
+    inst.args[0] = at.base
+    inst.args[1] = value
+    inst.ty = ty
+    inst.imm = at.off
+    o.f.insts[v.to_u64()] = inst
+    o.out.push(v)
+}
+
+pub fn Opt.finish(mut o: Opt, block: u32, preds: [Vec<u32>]) {
+    let b = block.to_u64()
+    rewrite_term(mut o.f, b, o.alias, std.u64.MAX)
+    let .If(condition, weight) = o.f.blocks[b].term else { return }
+    let v = condition
+    // Branch on the condition itself, not its opposite.
+    if o.inverted(v) {
+        v = o.arg(v, 0)
+        o.f.blocks[b].edges.swap(0, 1)
+        o.f.blocks[b].term = .If(v, 4096 - weight)
+    }
+    let (yes, no) = (o.f.blocks[b].edges[0].to, o.f.blocks[b].edges[1].to)
+    if o.fact(v) is .Some(value) {
+        let known = o.k(.I1, if value { 1 } else { 0 })
+        o.f.blocks[b].term = o.f.blocks[b].term.with_input(known)
+    } else if yes != no {
+        if preds[yes.to_u64()].len() == 1 { o.learn(v, Fact { at: yes, value: true }) }
+        if preds[no.to_u64()].len() == 1 { o.learn(v, Fact { at: no, value: false }) }
+    }
+}
+
+pub fn Opt.learn(mut o: Opt, v: u32, fact: Fact) {
+    o.facts.push_entry(v, fact)
+    let i = o.f.at(v)
+    // The opposite test, if some block already makes it.
+    if i.op is .Icmp(cc) {
+        let opposite = i
+        opposite.op = .Icmp(cc.not())
+        if o.table.lookup(opposite) is .Some(other) {
+            o.facts.push_entry(other, Fact { at: fact.at, value: !fact.value })
+        }
+    }
+    // Both sides of a conjunction hold where it does; neither of a disjunction where it
+    // does not.
+    if (i.op is .And && fact.value) || (i.op is .Or && !fact.value) {
+        o.learn(i.args[0], fact)
+        o.learn(i.args[1], fact)
+    }
+}
+
+/// Whether condition `v` holds in the block the walk is in, if that is decided.
+pub fn Opt.fact(o: Opt, v: u32) -> Option<bool> {
+    let .Some(known) = o.facts.get_view(v) else { return .None }
+    for n in 0..known.len() {
+        let fact = known[n]
+        if o.dom.dominates(fact.at, o.block) { return .Some(fact.value) }
+    }
+    .None
+}
+
+/// The simplest value equal to `inst`. `own` is the value whose definition it is, or `NONE`.
+pub fn Opt.insert(mut o: Opt, asked: Inst, own: u32) -> u32 {
+    let inst = asked
+    if o.simplify(mut inst) is .Some(v) { return v }
+    if o.table.lookup(inst) is .Some(v) && o.dom.dominates(o.home[v.to_u64()], o.block) { return v }
+    let v = own
+    if own == NONE { v = o.f.push(inst) } else { o.f.insts[v.to_u64()] = inst }
+    o.track(v, 0)
+    let zeros = o.zeros_of(inst)
+    o.zeros[v.to_u64()] = zeros
+    o.home[v.to_u64()] = o.block
+    o.table.insert(inst, v)
+    o.out.push(v)
+    v
+}
+
+pub fn Opt.zeros_of(o: Opt, i: Inst) -> u64 {
+    if !i.ty.is_int() { return 0 }
+    let (a, b) = (i.args[0], i.args[1])
+    let bits = i.ty.bits()
+    let inside: u64 = match i.op {
+        .And => o.z(a) | o.z(b)
+        .Or | .Xor => o.z(a) & o.z(b)
+        .Shl => if o.c(b) is .Some(s) && s < bits.to_u64() { (o.z(a) << s) | ((1u64 << s) - 1) } else { 0 }
+        .Lshr => if o.c(b) is .Some(s) && s < bits.to_u64() { (o.z(a) >> s) | ~(std.u64.MAX >> s) } else { 0 }
+        .Zext | .Trunc => o.z(a)
+        .Add => zeros_of_sum(o.z(a), o.z(b), i.ty)
+        .Select => o.z(b) & o.z(i.args[2])
+        .Umin => {
+            let high = std.num.max((~o.z(a)).leading_zeros(), (~o.z(b)).leading_zeros())
+            if high >= 64 { std.u64.MAX } else { ~(std.u64.MAX >> high) }
+        }
+        .Clz | .Ctz => ~127u64
+        .Bswap => o.z(a).swap_bytes() >> (64 - bits).to_u64()
+        _ => 0
+    }
+    ~i.ty.mask() | inside
+}
+
+/// The zero bits of a sum whose operands have the zero bits `a` and `b`.
+priv fn zeros_of_sum(a: u64, b: u64, ty: Ty) -> u64 {
+    let low = std.num.min((~a).trailing_zeros(), (~b).trailing_zeros())
+    let high = std.num.min((~a).leading_zeros(), (~b).leading_zeros())
+    let below = if low >= 64 { std.u64.MAX } else { (1u64 << low) - 1 }
+    let above = if high <= 1 { 0 } else { ~(std.u64.MAX >> (high - 1)) }
+    // Sums that wrap the type lose the high zeros, unless it is this wide.
+    if above & ty.mask() != 0 || ty == .I64 { below | above } else { below }
+}
+
+/// Where bit `k` of `v` comes from.
+pub fn Opt.bit(mut o: Opt, v: u32, k: u32, depth: u32) -> Bit {
+    let at = k.to_u64()
+    if (o.z(v) >> at) & 1 != 0 { return .Is(o.k(.I1, 0)) }
+    let i = o.f.at(v)
+    if depth == 0 { return .Of(v, k) }
+    let (a, b) = (i.args[0], i.args[1])
+    match i.op {
+        .Const => .Is(o.k(.I1, (i.imm.to_u64() >> at) & 1))
+        .Zext if o.f.ty(a) == .I1 => .Is(a)
+        .Zext | .Trunc => o.bit(a, k, depth - 1)
+        .Sext if k < o.f.ty(a).bits() => o.bit(a, k, depth - 1)
+        .And => if o.c(b) is .Some(m) && (m >> at) & 1 != 0 { o.bit(a, k, depth - 1) } else { .Of(v, k) }
+        .Or if (o.z(a) >> at) & 1 != 0 => o.bit(b, k, depth - 1)
+        .Or if (o.z(b) >> at) & 1 != 0 => o.bit(a, k, depth - 1)
+        .Shl => if o.c(b) is .Some(s) && s <= at { o.bit(a, k - s.to_u32(), depth - 1) } else { .Of(v, k) }
+        .Lshr => if o.c(b) is .Some(s) && s < 64 && s + at < 64 {
+            o.bit(a, k + s.to_u32(), depth - 1)
+        } else {
+            .Of(v, k)
+        }
+        .Select => {
+            let x = o.bit(b, k, depth - 1)
+            let y = o.bit(i.args[2], k, depth - 1)
+            if x is .Is(yes) && y is .Is(no) { .Is(o.choose(.I1, a, yes, no)) } else { .Of(v, k) }
+        }
+        _ => .Of(v, k)
+    }
+}
+
+/// A value that agrees with `v` on the bits of `mask`, simpler if one is at hand.
+pub fn Opt.demand(mut o: Opt, v: u32, mask: u64, depth: u32) -> u32 {
+    let i = o.f.at(v)
+    if depth == 0 || !i.ty.is_int() { return v }
+    let (a, b) = (i.args[0], i.args[1])
+    match i.op {
+        .Or | .Xor => {
+            if o.z(b) & mask == mask { return o.demand(a, mask, depth - 1) }
+            if o.z(a) & mask == mask { return o.demand(b, mask, depth - 1) }
+            let x = o.demand(a, mask, depth - 1)
+            let y = o.demand(b, mask, depth - 1)
+            if x == a && y == b { v } else { o.make2(i.op, i.ty, x, y) }
+        }
+        .And => {
+            let .Some(m) = o.c(b) else { return v }
+            if m & mask == mask & ~o.z(a) { return o.demand(a, mask, depth - 1) }
+            let x = o.demand(a, mask & m, depth - 1)
+            if x != a { o.make2(.And, i.ty, x, b) } else { v }
+        }
+        .Shl | .Lshr => {
+            let .Some(s) = o.c(b) else { return v }
+            if s >= 64 { return v }
+            let wanted = if i.op is .Shl { mask >> s } else { (mask << s) & i.ty.mask() }
+            let x = o.demand(a, wanted, depth - 1)
+            if x == a { v } else { o.make2(i.op, i.ty, x, b) }
+        }
+        _ => v
+    }
+}
+
+/// The 64-bit integer `v` as the double it was made from, if it was.
+pub fn Opt.double(mut o: Opt, v: u32) -> Option<u32> {
+    let i = o.f.at(v)
+    match i.op {
+        .Bitcast if o.f.ty(i.args[0]) == .F64 => .Some(i.args[0])
+        .Lane if i.ty == .I64 => {
+            let x = o.make1(.Bitcast, .V2F64, i.args[0])
+            .Some(o.insert(Inst { op: .Lane, ty: .F64, args: [x, NONE, NONE], imm: i.imm }, NONE))
+        }
+        _ => .None
+    }
+}
+
+/// A vector put together from integers that are really doubles, put together from those.
+pub fn Opt.in_doubles(mut o: Opt, i: Inst) -> Option<u32> {
+    let first: u64 = if i.op is .SetLane { 1 } else { 0 }
+    let new = Inst { op: i.op, ty: .V2F64, args: i.args, imm: i.imm }
+    for n in first..i.arg_count() {
+        let .Some(double) = o.double(i.args[n]) else { return .None }
+        new.args[n] = double
+    }
+    if first == 1 { new.args[0] = o.make1(.Bitcast, .V2F64, i.args[0]) }
+    let made = o.insert(new, NONE)
+    .Some(o.make1(.Bitcast, .V2I64, made))
+}
+
+/// Lane `n` of `v`, where it is known without reading the vector.
+pub fn Opt.lane(mut o: Opt, v: u32, n: u64) -> Option<u32> {
+    let i = o.f.at(v)
+    let ty = i.ty.lane()
+    match i.op {
+        .Splat => .Some(i.args[0])
+        .Pack => .Some(i.args[n])
+        .SetLane => if i.imm.to_u64() == n { .Some(i.args[1]) } else { o.lane(i.args[0], n) }
+        .Const => {
+            let bits = if ty.bits() == 32 {
+                (i.imm.to_u64() >> (32 * n)) & 0xffff_ffff
+            } else if n == 0 {
+                i.imm.to_u64()
+            } else {
+                o.f.high_bits(v)
+            }
+            .Some(if ty.is_int() { o.k(ty, bits) } else { o.vk(ty, bits, 0) })
+        }
+        .Bitcast => {
+            let from = o.f.ty(i.args[0])
+            if !from.is_vector() || from.lane().bits() != ty.bits() { return .None }
+            let .Some(x) = o.lane(i.args[0], n) else { return .None }
+            .Some(o.make1(.Bitcast, ty, x))
+        }
+        .Fpext | .Fptrunc => {
+            let .Some(x) = o.lane(i.args[0], n) else { return .None }
+            .Some(o.make1(i.op, ty, x))
+        }
+        _ => .None
+    }
+}
+
+/// Whether arithmetic made `v`, so that it is no signalling NaN.
+pub fn Opt.computed(o: Opt, v: u32, depth: u32) -> bool {
+    let i = o.f.at(v)
+    match i.op {
+        .Fadd | .Fsub | .Fmul | .Fdiv | .Fma | .Fptrunc | .Sitofp => true
+        _ if depth == 0 => false
+        .Splat | .Lane => o.computed(i.args[0], depth - 1)
+        .Pack | .Shuffle | .SetLane => o.computed(i.args[0], depth - 1) && o.computed(i.args[1], depth - 1)
+        _ => false
+    }
+}
+
+/// The constant `n` of type `ty`, or a vector of two.
+pub fn Opt.each_lane(mut o: Opt, ty: Ty, n: u64) -> u32 {
+    match ty {
+        .V2I32 => o.vk(ty, n | n << 32, 0)
+        .V2I64 => o.vk(ty, n, n)
+        _ => o.k(ty, n)
+    }
+}
+
+/// The ways the emitter turns a double's bits into a single's without rounding, or with
+/// NaNs kept, give back a single the double was widened from. Matches `i` by making the
+/// whole choice again: what is equal is the same value here.
+pub fn Opt.narrowed(mut o: Opt, i: Inst) -> Option<u32> {
+    let ty = i.ty
+    let (wide, double): (Ty, Ty) = match ty {
+        .I32 => (.I64, .F64)
+        .V2I32 => (.V2I64, .V2F64)
+        _ => return .None
+    }
+    // The widened value is at the bottom of the condition.
+    let bits = i.args[0]
+    for _ in 0u32..5 {
+        if o.op(bits) is .Bitcast || o.f.at(bits).arg_count() == 0 { break }
+        bits = o.arg(bits, 0)
+    }
+    if !(o.op(bits) is .Bitcast) || o.f.ty(bits) != wide { return .None }
+    let from = o.arg(bits, 0)
+    if !(o.op(from) is .Fpext) || o.f.ty(from) != double { return .None }
+    let single = o.arg(from, 0)
+    if !o.computed(single, 4) || !(o.op(i.args[0]) is .Icmp(.Ugt)) { return .None }
+    // Infinities and numbers are rounded, NaNs keep their bits.
+    let mask = o.each_lane(ty, 0x7f_ffff)
+    let sign_bit = o.each_lane(ty, 0x8000_0000)
+    let one = o.each_lane(ty, 1)
+    let special = o.each_lane(ty, 0x7f80_0000)
+    let high_part = o.part(wide, ty, bits, 32)
+    let sign = o.make2(.And, ty, high_part, sign_bit)
+    let low_part = o.part(wide, ty, bits, 29)
+    let masked = o.make2(.And, ty, low_part, mask)
+    let low = o.make2(.Umax, ty, masked, one)
+    let high = o.make2(.Or, ty, sign, special)
+    let nan = o.make2(.Or, ty, high, low)
+    let most = o.each_lane(wide, 0x7fff_ffff_ffff_ffff)
+    let infinite = o.each_lane(wide, 0x7ff0_0000_0000_0000)
+    let size = o.make2(.And, wide, bits, most)
+    let is_nan = o.make2(.Icmp(.Ugt), o.f.ty(i.args[0]), size, infinite)
+    let back = o.make1(.Bitcast, ty, single)
+    if is_nan == i.args[0] && nan == i.args[1] && back == i.args[2] { .Some(o.make1(.Bitcast, ty, single)) } else { .None }
+}
+
+/// The low half of each lane of `bits` after a shift to the right.
+pub fn Opt.part(mut o: Opt, wide: Ty, ty: Ty, bits: u32, shift: u64) -> u32 {
+    let by = o.each_lane(wide, shift)
+    let moved_down = o.make2(.Lshr, wide, bits, by)
+    o.make1(.Trunc, ty, moved_down)
+}

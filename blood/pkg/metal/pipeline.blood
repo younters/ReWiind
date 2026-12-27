@@ -1,0 +1,230 @@
+/// Render pipelines and depth states. Shaders bind fixed slots, so nothing is reflected.
+namespace metal
+
+/// Metal argument indices of WebGPU group 0 bindings, or none for a binding with no slot.
+/// Uniform and parameter buffers keep their number below the vertex buffers.
+@inline
+pub fn buffer_slot(binding: u32) -> Option<u64> { if binding < 23 { .Some(binding.to_u64()) } else { .None } }
+
+/// GX textures 1-8, replacement textures 17-24, the utility texture 0.
+@inline
+pub fn texture_slot(binding: u32) -> Option<u64> {
+    if binding >= 1 && binding <= 8 { return .Some(binding.to_u64() - 1) }
+    if binding >= 17 && binding <= 24 { return .Some(binding.to_u64() - 9) }
+    if binding == 0 { .Some(16) } else { .None }
+}
+
+/// GX samplers 9-16, minification samplers 25-32, utility samplers 0-7.
+@inline
+pub fn sampler_slot(binding: u32) -> Option<u64> {
+    if binding >= 9 && binding <= 16 { return .Some(binding.to_u64() - 9) }
+    if binding >= 25 && binding <= 32 { return .Some(binding.to_u64() - 17) }
+    if binding <= 7 { .Some(binding.to_u64() + 8) } else { .None }
+}
+
+/// A compiled pipeline and its baked depth state, nil without a depth attachment. A nil state
+/// marks an empty table slot.
+@derive(Copy)
+pub struct Pipeline { pub state: Obj = NIL, pub depth: Obj = NIL }
+
+/// A descriptor ready to compile, with its baked depth state.
+@derive(Copy)
+pub struct Prepared { descriptor: Obj, depth: Obj }
+
+fn Prepared.release(p: Prepared) needs { Sys } {
+    let_go(p.descriptor)
+    let_go(p.depth)
+}
+
+priv fn invalid(what: str) -> Error { Error { kind: .Validation, message: "invalid Metal pipeline: $what" } }
+
+/// `MTLBlendFactor` by `gfx.BlendFactor`.
+priv const FACTORS: [u64; 12] = [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 17, 18]
+
+/// `MTLVertexFormat` and byte size by `gfx.VertexFormat`.
+priv const VERTEX_FORMATS: [u64; 4] = [31, 30, 29, 9]
+priv const VERTEX_SIZES: [u32; 4] = [16, 12, 8, 4]
+
+/// Metal's colour write mask is the reverse of WebGPU's (red 1, green 2, blue 4, alpha 8).
+priv fn write_mask(mask: u32) -> u64 { ((mask & 1) << 3 | (mask & 2) << 1 | (mask & 4) >> 1 | (mask & 8) >> 3).to_u64() }
+
+/// Builds the descriptor of `desc` with functions from `library`, searching `archive` when there
+/// is one. The caller owns the result and runs this in an autorelease pool.
+pub fn prepare(device: Device, library: Obj, desc: gfx.PipelineDesc, archive: Option<Archive>) -> Prepared needs { Sys } fails { Error } {
+    let topology_triangle: u64 = 3
+    if library.is_nil() { fail Error { kind: .Validation, message: "invalid Metal pipeline shader" } }
+    let samples = desc.samples
+    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) || !device.supports_samples(samples) { fail invalid("sample count") }
+    if desc.format is .Depth32f { fail invalid("depth colour target") }
+    let descriptor = Sys.new(Sys.pipeline_descriptor())
+    errdefer let_go(descriptor)
+    let vertex = library_function(library, desc.vertex_entry, [])?
+    Sys.set_vertex_function(descriptor, vertex)
+    let_go(vertex)
+    let fragment = library_function(library, desc.fragment_entry, desc.constants)?
+    Sys.set_fragment_function(descriptor, fragment)
+    let_go(fragment)
+    if desc.vertex is .Some(layout) { set_vertices(descriptor, layout.stride, layout.attributes)? }
+
+    let attachment = Sys.at(Sys.colour_attachments(descriptor), 0)
+    Sys.set_pixel_format(attachment, pixel_format(desc.format))
+    Sys.set_write_mask(attachment, write_mask(desc.write_mask))
+    if desc.blend is .Some(blend) {
+        for c in [blend.color, blend.alpha] {
+            let min_max = (c.operation is .Min) || (c.operation is .Max)
+            if min_max && !((c.src_factor is .One) && (c.dst_factor is .One)) { fail invalid("min and max blending take factors one and one") }
+        }
+        Sys.set_blending(attachment, true)
+        // The operations are numbered as Metal's.
+        Sys.set_rgb_operation(attachment, blend.color.operation.index())
+        Sys.set_alpha_operation(attachment, blend.alpha.operation.index())
+        Sys.set_source_rgb(attachment, FACTORS[blend.color.src_factor.index()])
+        Sys.set_dest_rgb(attachment, FACTORS[blend.color.dst_factor.index()])
+        Sys.set_source_alpha(attachment, FACTORS[blend.alpha.src_factor.index()])
+        Sys.set_dest_alpha(attachment, FACTORS[blend.alpha.dst_factor.index()])
+    }
+    Sys.set_raster_samples(descriptor, samples.to_u64())
+    Sys.set_topology(descriptor, topology_triangle)
+
+    let depth = NIL
+    if desc.depth is .Some(state) {
+        Sys.set_depth_format(descriptor, DEPTH32F)
+        let made = new_depth_state(device, state)
+        let .Some(object) = made else { fail Error { kind: .OutOfMemory, message: "Metal depth state creation failed" } }
+        depth = object
+    }
+    if archive is .Some(a) { a.use_for(descriptor) }
+    Prepared { descriptor, depth }
+}
+
+priv fn set_vertices(descriptor: Obj, stride: u32, attributes: [gfx.VertexAttribute]) needs { Sys } fails { Error } {
+    let step_constant: u64 = 0
+    let step_per_vertex: u64 = 1
+    if stride > 2048 || stride % 4 != 0 || attributes.len() > 11 { fail invalid("vertex layout") }
+    let vertex = Sys.autorelease(Sys.new(Sys.vertex_descriptor()))
+    let locations: u32 = 0
+    let extent: u32 = 0
+    let max_extent: u32 = if stride == 0 { 2048 } else { stride }
+    for a in attributes {
+        let width = VERTEX_SIZES[a.format.index()]
+        if a.location >= 11 || a.offset % 4 != 0 || !fits(max_extent.to_u64(), a.offset.to_u64(), width.to_u64())
+            || locations & (1u32 << a.location) != 0 { fail invalid("vertex attribute") }
+        locations |= 1u32 << a.location
+        extent = std.num.max(extent, a.offset + width)
+        let entry = Sys.at(Sys.attributes(vertex), a.location.to_u64())
+        Sys.set_vertex_format(entry, VERTEX_FORMATS[a.format.index()])
+        Sys.set_vertex_offset(entry, a.offset.to_u64())
+        Sys.set_buffer_index(entry, VERTEX_BUFFER)
+    }
+    if attributes.len() != 0 {
+        // Metal requires a stride even for the constant step function, which always fetches
+        // element zero.
+        let layout = Sys.at(Sys.layouts(vertex), VERTEX_BUFFER)
+        Sys.set_step_function(layout, if stride == 0 { step_constant } else { step_per_vertex })
+        Sys.set_step_rate(layout, if stride == 0 { 0 } else { 1 })
+        Sys.set_stride(layout, (if stride == 0 { extent } else { stride }).to_u64())
+    }
+    Sys.set_vertex_descriptor(descriptor, vertex)
+}
+
+/// The comparisons are numbered as Metal's.
+priv fn new_depth_state(device: Device, state: gfx.DepthState) -> Option<Obj> needs { Sys } {
+    let descriptor = Sys.new(Sys.depth_descriptor())
+    defer let_go(descriptor)
+    Sys.set_compare(descriptor, state.compare.index())
+    Sys.set_depth_write(descriptor, state.write)
+    Sys.new_depth_state(device.object, descriptor)
+}
+
+/// Compiles on this thread and adds the functions to the archive when there is one. Consumes
+/// `prepared`.
+pub fn compile(device: Device, prepared: Prepared, mut archive: Option<Archive>) -> Pipeline needs { Sys } fails { Error } {
+    let error: Option<Obj> = .None
+    let made = Sys.new_pipeline(device.object, prepared.descriptor, mut error)
+    let .Some(state) = made else {
+        let reason = error_text(error)
+        prepared.release()
+        fail Error { kind: .Validation, message: "Metal pipeline compilation failed: $reason" }
+    }
+    Prepared.finish(prepared, device, state, mut archive)
+}
+
+/// The pipeline of a compiled `state`, once its functions are in the archive.
+priv fn Prepared.finish(prepared: Prepared, device: Device, state: Obj, mut archive: Option<Archive>) -> Pipeline needs { Sys } {
+    if archive is .Some(a) {
+        let changed = a.clone()
+        changed.record(device, prepared.descriptor)
+        archive = .Some(changed)
+    }
+    let_go(prepared.descriptor)
+    Pipeline { state, depth: prepared.depth }
+}
+
+/// A compile running on Metal's threads. Its completion block retains the outcome in `result` (a
+/// state, an error, then the gate it leaves); everything else happens on the graphics thread.
+@derive(Copy)
+pub struct Compilation { prepared: Prepared, result: u64, gate: Obj }
+
+/// Starts a background compile, which consumes `prepared`.
+pub fn Compilation.start(device: Device, prepared: Prepared) -> Compilation needs { Sys } {
+    let result = Sys.malloc(24)
+    let gate = Sys.group_create()
+    let _ = Sys.words_in(result, [0, 0, gate.address()], 24)
+    Sys.group_enter(gate)
+    Sys.compile_pipeline(device.object, prepared.descriptor, block(device, Sys.compiled().raw(), result))
+    Compilation { prepared, result, gate }
+}
+
+@c_fn("alchemii_metal_compiled")
+pub fn on_compiled(block: u64, state: u64, error: u64) {
+    provide { std.Unsafe } { provide { Sys } {
+        let result = captured(block)
+        if state != 0 { let _ = Sys.retain(Obj.from_address(state)) }
+        if error != 0 { let _ = Sys.retain(Obj.from_address(error)) }
+        let _ = Sys.words_in(result, [state, error], 16)
+        let words: [u64; 3] = [0; 3]
+        let _ = Sys.words_out(mut words, result, 24)
+        Sys.group_leave(Obj.from_address(words[2]))
+    } }
+}
+
+/// Whether the compile has finished, optionally waiting for it.
+pub fn Compilation.ready(c: Compilation, wait: bool) -> bool needs { Sys } { Sys.group_wait(c.gate, if wait { FOREVER } else { 0 }) == 0 }
+
+/// The finished pipeline or the failure. Consumes the compilation and waits for it if needed.
+pub fn Compilation.finish(c: Compilation, device: Device, mut archive: Option<Archive>) -> Pipeline needs { Sys } fails { Error } {
+    let _ = c.ready(true)
+    let words: [u64; 2] = [0; 2]
+    let _ = Sys.words_out(mut words, c.result, 16)
+    Sys.free(c.result)
+    let_go(c.gate)
+    let error = Obj.from_address(words[1])
+    if words[0] == 0 {
+        let reason = if error.is_nil() { "Metal pipeline compilation failed" } else { from_ns_string(Sys.description(error)) }
+        let_go(error)
+        c.prepared.release()
+        fail Error { kind: .Validation, message: "asynchronous Metal pipeline compilation failed: $reason" }
+    }
+    let_go(error)
+    Prepared.finish(c.prepared, device, Obj.from_address(words[0]), mut archive)
+}
+
+/// Depth states of draws whose compare and write travel with the draw, one per compare function
+/// and write flag.
+@derive(Copy)
+pub struct DepthStates { states: [Obj; 16] = [NIL; 16] }
+
+pub fn DepthStates.get(mut d: DepthStates, device: Device, state: gfx.DepthState) -> Obj needs { Sys } {
+    let at = state.compare.index() + (if state.write { 8u64 } else { 0 })
+    if d.states[at].is_nil() {
+        let made = new_depth_state(device, state)
+        assert made is .Some(_)
+        d.states[at] = made ?? NIL
+    }
+    d.states[at]
+}
+
+pub fn DepthStates.close(mut d: DepthStates) needs { Sys } {
+    for state in d.states { let_go(state) }
+    d.states = [NIL; 16]
+}

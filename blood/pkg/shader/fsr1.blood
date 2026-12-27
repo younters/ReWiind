@@ -1,0 +1,224 @@
+// AMD FidelityFX Super Resolution 1.0, the Spatial display filter on Vulkan (spec 04c
+// section 5): EASU enlarges the picture, RCAS then sharpens it at the output size.
+//
+// Ported from the 32-bit path of `ffx_fsr1.h` v1.20210629
+// (github.com/GPUOpen-Effects/FidelityFX-FSR, commit a21ffb8f6c13233ba336352bdff293894c706575).
+// The arithmetic is AMD's, arranged over vectors of four taps so that each gathered channel
+// is weighted by one dot product.
+//
+// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+namespace shader
+
+/// AMD's reciprocal estimate (`APrxLoRcpF1`), finite for every input.
+priv fn approximate_reciprocal<E: Emit>(mut em: E, value: Val) -> Val {
+    let width = value.ty.width
+    let bits = em.uint(0x7ef07ebb)
+    if width != 1 { bits = em.splat(U32.of_width(width), bits) }
+    em.from_bits(em.subp(bits, em.to_bits(value)))
+}
+
+/// The three channels of the 2x2 texels around `fp + (x, y)`, in gather order: bottom left,
+/// bottom right, top right, top left.
+priv fn gather<E: Emit>(mut em: E, fp: Val, size: Val, x: f32, y: f32, name: str) -> [Val; 3] {
+    let uv = em.divp(em.addp(fp, em.vec(F32X2, [em.float(x), em.float(y)])), size)
+    uv = em.let_value("${name}_r_uv", uv)
+    [
+        em.let_value("${name}_r", em.image_gather(0, uv, 0))
+        em.let_value("${name}_g", em.image_gather(0, uv, 1))
+        em.let_value("${name}_b", em.image_gather(0, uv, 2))
+    ]
+}
+
+/// AMD's luma, times two.
+priv fn luma<E: Emit>(mut em: E, texels: [Val; 3], name: str) -> Val {
+    let half = em.float(0.5)
+    let r = em.mulp(texels[0], half)
+    let b = em.mulp(texels[2], half)
+    em.let_value(name, em.addp(em.addp(r, texels[1]), b))
+}
+
+/// One texel of a gathered footprint.
+priv fn gathered<E: Emit>(mut em: E, from: [Val; 3], letter: u8, name: str) -> Val {
+    let rgb = em.vec(F32X3, [em.component(from[0], letter), em.component(from[1], letter), em.component(from[2], letter)])
+    em.let_value(name, rgb)
+}
+
+/// The gradient along one axis, and how steadily it runs on.
+priv fn gradient<E: Emit>(mut em: E, centre: Val, near: Val, before: [Val; 4], after: [Val; 4], name: str) -> (Val, Val) {
+    let before = em.let_value("${name}_before", em.vec(F32X4, before))
+    let after = em.let_value("${name}_after", em.vec(F32X4, after))
+    let steepest = em.max(em.abs(em.subp(after, centre)), em.abs(em.subp(centre, before)))
+    let slope = em.let_value("${name}_slope", em.subp(after, before))
+    // 0 where the gradient reverses, up to 1 where it runs on.
+    let inverse = approximate_reciprocal(mut em, steepest)
+    let run = em.clamp(em.mulp(em.abs(slope), inverse), em.floats(F32X4, 0.0), em.floats(F32X4, 1.0))
+    run = em.let_value("${name}_run", run)
+    run = em.mulp(run, run)
+    (em.let_value("${name}_direction", em.dot(slope, near)), run)
+}
+
+/// The filter kernel of one pixel: where it is, which way it points and how far it reaches.
+@derive(Copy)
+priv struct Kernel { x: Val, y: Val, dx: Val, dy: Val, along: Val, across: Val, lobe: Val, clip: Val, one: Val }
+
+priv fn distances<E: Emit>(mut em: E, at: [f32; 4], phase: Val, name: str) -> Val {
+    let taps = em.vec(F32X4, [em.float(at[0]), em.float(at[1]), em.float(at[2]), em.float(at[3])])
+    em.let_value(name, em.subp(taps, phase))
+}
+
+/// Weights of four taps: an approximate Lanczos 2 of the rotated, stretched distance.
+priv fn weights<E: Emit>(mut em: E, k: Kernel, xs: [f32; 4], ys: [f32; 4], name: str) -> Val {
+    let ox = distances(mut em, xs, k.x, "${name}_x")
+    let oy = distances(mut em, ys, k.y, "${name}_y")
+    let vx = em.let_value("${name}_along", em.mulp(em.addp(em.mulp(ox, k.dx), em.mulp(oy, k.dy)), k.along))
+    let vy = em.let_value("${name}_across", em.mulp(em.subp(em.mulp(oy, k.dx), em.mulp(ox, k.dy)), k.across))
+    let square = em.min(em.addp(em.mulp(vx, vx), em.mulp(vy, vy)), em.splat(F32X4, k.clip))
+    square = em.let_value("${name}_square", square)
+    let base = em.let_value("${name}_base", em.subp(em.mulp(square, em.float(2.0 / 5.0)), k.one))
+    base = em.subp(em.mulp(em.mulp(base, base), em.float(25.0 / 16.0)), em.float(25.0 / 16.0 - 1.0))
+    let window = em.let_value("${name}_window", em.subp(em.mulp(square, k.lobe), k.one))
+    em.let_value("${name}_weight", em.mulp(base, em.mulp(window, window)))
+}
+
+pub fn easu<E: Emit>(mut em: E, mapped: Val, size: Val) {
+    let position = em.let_value("position_f", em.subp(mapped, em.floats(F32X2, 0.5)))
+    let fp = em.let_value("fp", em.floor(position))
+    let pp = em.let_value("pp", em.subp(position, fp))
+
+    let ijfe = gather(mut em, fp, size, 0.0, 1.0, "ijfe")
+    let klhg = gather(mut em, fp, size, 2.0, 1.0, "klhg")
+    let nearest = [
+        gathered(mut em, ijfe, 'z', "f"), gathered(mut em, klhg, 'w', "g"), gathered(mut em, ijfe, 'y', "j")
+        gathered(mut em, klhg, 'x', "k")
+    ]
+    let (low, high) = cell_range(mut em, nearest)
+    low = em.let_value("low", low)
+    high = em.let_value("high", high)
+    // The result is limited to this range, so where it is empty the answer is known.
+    let range = em.subp(high, low)
+    em.if_start(em.compare(.Le, em.dot(range, em.floats(F32X3, 1.0)), em.float(0.0)))
+    return_rgb(mut em, low)
+    em.end_if()
+
+    let bczz = gather(mut em, fp, size, 1.0, -1.0, "bczz")
+    let zzon = gather(mut em, fp, size, 1.0, 3.0, "zzon")
+    let ijfe_l = luma(mut em, ijfe, "ijfe_l")
+    let klhg_l = luma(mut em, klhg, "klhg_l")
+    let bczz_l = luma(mut em, bczz, "bczz_l")
+    let zzon_l = luma(mut em, zzon, "zzon_l")
+    let b = em.component(bczz_l, 'x')
+    let c = em.component(bczz_l, 'y')
+    let i = em.component(ijfe_l, 'x')
+    let j = em.component(ijfe_l, 'y')
+    let f = em.component(ijfe_l, 'z')
+    let e = em.component(ijfe_l, 'w')
+    let k = em.component(klhg_l, 'x')
+    let l = em.component(klhg_l, 'y')
+    let h = em.component(klhg_l, 'z')
+    let g = em.component(klhg_l, 'w')
+    let o = em.component(zzon_l, 'z')
+    let n = em.component(zzon_l, 'w')
+
+    // The '+' of luminances around each of f, g, j and k, weighted bilinearly.
+    let x = em.component(pp, 'x')
+    let y = em.component(pp, 'y')
+    let one = em.float(1.0)
+    let rx = em.subp(one, x)
+    let ry = em.subp(one, y)
+    let near = em.let_value("near", em.vec(F32X4, [em.mulp(rx, ry), em.mulp(x, ry), em.mulp(rx, y), em.mulp(x, y)]))
+    let centre = em.let_value("centre", em.vec(F32X4, [f, g, j, k]))
+    let (dx, run_x) = gradient(mut em, centre, near, [e, f, i, j], [g, h, k, l], "across")
+    let (dy, run_y) = gradient(mut em, centre, near, [b, c, f, g], [j, k, n, o], "down")
+    let length = em.dot(em.addp(run_x, run_y), near)
+    let half = em.float(0.5)
+    length = em.let_value("edge_half", em.mulp(length, half))
+    length = em.let_value("edge", em.mulp(length, length))
+
+    // The unit direction, or the x axis where there is hardly a gradient.
+    let square = em.let_value("direction_square", em.addp(em.mulp(dx, dx), em.mulp(dy, dy)))
+    let still = em.let_value("still", em.paren(em.compare(.Lt, square, em.float(1.0 / 32768.0))))
+    let bits = em.paren(em.shr(em.to_bits(square), em.uint(1)))
+    let root = em.select(em.from_bits(em.subp(em.uint(0x5f347d74), bits)), one, still)
+    root = em.let_value("direction_scale", root)
+    dx = em.let_value("dir_x", em.mulp(em.select(dx, one, still), root))
+    dy = em.let_value("dir_y", em.mulp(dy, root))
+
+    // Stretch the kernel along an edge (up to sqrt 2 on a diagonal), and move its window from
+    // sqrt 2 texels to slightly beyond 2.
+    let square = em.addp(em.mulp(dx, dx), em.mulp(dy, dy))
+    let longest = em.max(em.abs(dx), em.abs(dy))
+    let stretch = em.subp(em.mulp(square, approximate_reciprocal(mut em, longest)), one)
+    let along = em.let_value("along", em.addp(one, em.mulp(stretch, length)))
+    let across = em.let_value("across_edge", em.subp(one, em.mulp(length, half)))
+    let lobe = em.let_value("lobe", em.subp(half, em.mulp(em.float(0.5 - (1.0 / 4.0 - 0.04)), length)))
+    let clip = em.let_value("clip", approximate_reciprocal(mut em, lobe))
+
+    let kernel = Kernel { x, y, dx, dy, along, across, lobe, clip, one }
+    let left = weights(mut em, kernel, [-1.0, 0.0, 0.0, -1.0], [1.0, 1.0, 0.0, 0.0], "ijfe")
+    let right = weights(mut em, kernel, [1.0, 2.0, 2.0, 1.0], [1.0, 1.0, 0.0, 0.0], "klhg")
+    let outer = weights(mut em, kernel, [0.0, 1.0, 1.0, 0.0], [-1.0, -1.0, 2.0, 2.0], "bcon")
+    let total = em.dot(em.addp(em.addp(left, right), outer), em.floats(F32X4, 1.0))
+    let sums: [Val; 3] = [NO_VAL; 3]
+    for channel in 0..3 {
+        let ends = em.vec(F32X4, [em.swizzle(bczz[channel], "xy"), em.swizzle(zzon[channel], "zw")])
+        let a = em.dot(ijfe[channel], left)
+        let b = em.dot(klhg[channel], right)
+        let c = em.dot(ends, outer)
+        sums[channel] = em.addp(em.addp(a, b), c)
+    }
+    return_rgb(mut em, em.clamp(em.divp(em.vec(F32X3, sums), total), low, high))
+}
+
+pub fn rcas<E: Emit>(mut em: E, texel: Val, size: Val, sharpness: Val) {
+    let last = em.let_value("last_texel", em.subp(size, em.floats(F32X2, 1.0)))
+    let e = em.let_value("e", rgb_load(mut em, texel))
+    let up = em.let_value("b", cell(mut em, texel, last, 0.0, -1.0))
+    let d = em.let_value("d", cell(mut em, texel, last, -1.0, 0.0))
+    let f = em.let_value("f", cell(mut em, texel, last, 1.0, 0.0))
+    let h = em.let_value("h", cell(mut em, texel, last, 0.0, 1.0))
+    let (low, high) = cell_range(mut em, [up, d, f, h])
+    low = em.let_value("low", low)
+    high = em.let_value("high", high)
+
+    // Where the ring is all 0 or all 1 AMD's quotients are 0/0 and `max` drops the NaN, which
+    // these languages do not promise. A tiny bias gives those limits the same value.
+    let tiny: f32 = 1.0 / 1048576.0
+    let bias = em.float(tiny)
+    let four = em.float(4.0)
+    let numerator = em.addp(em.min(low, e), bias)
+    let denominator = em.addp(em.mulp(high, four), em.float(4.0 * tiny))
+    let hit_low = em.divp(numerator, denominator)
+    let zero = em.float(0.0)
+    hit_low = em.subp(zero, hit_low)
+    let brightest = em.max(high, e)
+    let numerator = em.subp(em.float(1.0 + tiny), brightest)
+    let lobes = em.max(hit_low, em.divp(numerator, em.subp(em.mulp(low, four), em.float(4.0 + 4.0 * tiny))))
+    lobes = em.let_value("lobes", lobes)
+    let r = em.component(lobes, 'x')
+    let g = em.component(lobes, 'y')
+    let b = em.component(lobes, 'z')
+    let lobe = em.mulp(em.clamp(em.max(em.max(r, g), b), em.float(-(0.25 - 1.0 / 16.0)), zero), sharpness)
+    lobe = em.let_value("lobe", lobe)
+
+    let weight = em.addp(em.mulp(lobe, four), em.float(1.0))
+    let ring = em.addp(em.addp(up, d), em.addp(f, h))
+    return_rgb(mut em, em.divp(em.addp(em.mulp(ring, lobe), e), weight))
+}

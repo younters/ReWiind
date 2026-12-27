@@ -1,0 +1,235 @@
+/// Compiled code that leaves its regions: exits, aborts, and the waits for a device.
+namespace machine
+
+// Links.
+
+/// Services a branch of compiled code at `cpu.pc`, which it has set to `target`. Returns whether
+/// the code may go on there.
+pub fn Machine.service_branch<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, target: u32) -> bool needs { hw.Host } {
+    let before = machine.before(cpu)
+    machine.service(mut cpu)
+    machine.refresh_limits(mut cpu, deadline)
+    machine.continues(cpu, before, target, deadline)
+}
+
+/// Services after a return to the caller.
+pub fn Machine.service_return<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) needs { hw.Host } {
+    machine.service(mut cpu)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// Services a loop's branch back, after `executed` instructions.
+pub fn Machine.service_loop<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, branch: u32, target: u32
+) -> bool needs { hw.Host } {
+    cpu.pc = target
+    machine.flow.interval = 0
+    machine.retire(executed)
+    machine.service_branch(mut cpu, deadline, target) && machine.instructions.links(cpu, branch, target)
+}
+
+/// A branch out of a region. Returns the next dispatch id, or 0.
+pub fn Machine.exit_branch<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, branch: u32, target: u32
+    link: u32, back_limit: u64
+) -> u32 needs { hw.Host } {
+    cpu.pc = target
+    machine.flow.interval = interval
+    machine.retire(executed)
+    if target <= branch {
+        if machine.flow.time < back_limit { machine.flow.interval = 0 } else {
+            let before = machine.before(cpu)
+            machine.service(mut cpu)
+            machine.refresh_limits(mut cpu, deadline)
+            if !machine.undisturbed(cpu, before, target) { return 0 }
+        }
+    }
+    if machine.flow.time >= deadline || machine.stop_pc == .Some(target) { return 0 }
+    if link >> machine.code.region_bits != 0 && machine.instructions.links(cpu, branch, target) { return link }
+    machine.dispatch_id(cpu, target)
+}
+
+/// The same for compiled code, which finds what this found in the record from then on.
+pub fn Machine.exit_branch_from_code<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, deadline: u64, executed: u32, interval: u16, branch: u32, target: u32
+    link: u32, back_limit: u64
+) -> u32 needs { hw.Host } {
+    let id = machine.exit_branch(mut record.cpu, deadline, executed, interval, branch, target, link, back_limit)
+    if record.cpu.pc == target { machine.share_entry(mut record, target) }
+    id
+}
+
+/// `exit_branch` from the record alone, where no service is due and the target was found before. None if the machine
+/// must look, with everything as it was. A machine that must return to the host has a `fast_limit` of 0.
+@inline
+@overflow(wrap)
+pub fn Record.exit_branch(
+    mut record: Record, deadline: u64, executed: u32, interval: u32, branch: u32, target: u32, link: u32, back_limit: u64
+) -> Option<u32> {
+    if record.own.limits_dirty != 0 || record.fast_limit == 0 { return .None }
+    let cycles = executed.to_u64() * record.own.clock.cycles_per_instruction.to_u64()
+    let now = record.time + cycles
+    let backward = target <= branch
+    if now < cycles || now >= deadline || backward && now >= back_limit { return .None }
+    // 0 where no compiled code is, which is what most of these exits lead to.
+    let .Some(id) = record.known_dispatch(target) else { return .None }
+    // Only the machine knows whether the mapping allows a link that leads elsewhere.
+    if link >> (record.own.region_bits & 31) != 0 && link != id { return .None }
+    record.cpu.pc = target
+    record.time = now
+    record.pending_cycles += cycles
+    record.translated += executed.to_u64()
+    record.interval = if backward { 0 } else { (interval & 0xffff).to_u16() }
+    .Some(id)
+}
+
+/// The dispatch id that a call goes to: `callee` if the mapping allows the link. 0 returns to
+/// dispatch, after a library shortcut may have done the whole call.
+pub fn Machine.call_target<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, branch: u32, target: u32, callee: u32) -> u32 needs { hw.Host } {
+    if callee >> machine.code.region_bits != 0 && machine.region_is_mapped(cpu, branch, target) { return callee }
+    let id = machine.dispatch_id(cpu, target)
+    if id == 0 { machine.library_miss(mut cpu, deadline) }
+    id
+}
+
+// Aborts.
+
+/// Runs the rest of a block whose guard failed. `length_done` has its length in the high half and
+/// how many instructions ran in the low one. Returns the next dispatch id, or 0.
+pub fn Machine.abort_block<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, block: u32, length_done: u32
+    depth: u32, mut observed: Observed
+) -> u32 needs { hw.Host } {
+    machine.complete_aborted_block(mut cpu, deadline, executed, interval, block, length_done, depth == 0, mut observed)
+    if depth != 0 || machine.flow.fast_limit == 0 || !machine.may_run(cpu, deadline) { return 0 }
+    machine.flow.slice_follows = true
+    machine.dispatch_id(cpu, cpu.pc)
+}
+
+/// Runs the unfinished part of a block and updates its limits before the caller chooses where to go.
+fn Machine.complete_aborted_block<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, block: u32, length_done: u32
+    chain: bool, mut observed: Observed
+) needs { hw.Host } {
+    let completed = length_done & 0xffff
+    machine.flow.interval = interval + completed.to_u16()
+    machine.retire(executed + completed)
+    if machine.flow.interval >= SERVICE_INTERVAL && machine.flow.time < machine.flow.back_limit {
+        machine.flow.interval -= SERVICE_INTERVAL
+    }
+    machine.sync_clock(mut cpu)
+    cpu.pc = block.wrapping_add(completed * 4)
+    let remaining = most((length_done >> 16).saturating_sub(completed), 1)
+    machine.boundary_run(mut cpu, deadline, remaining, chain, mut observed)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// Runs the rest of a waiting loop's block, and then skips iterations that would do the same.
+/// `observed.addresses` has the addresses of the loads that ran already.
+pub fn Machine.abort_waiting<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, block: u32, length_done: u32
+    depth: u32, fast_idle: bool, mut observed: Observed
+) -> u32 needs { hw.Host } {
+    let instructions = length_done >> 16
+    let completed = length_done & 0xffff
+    let cost = machine.cost()
+    let start = machine.flow.time.saturating_add(executed.to_u64() * cost)
+    let end = start.saturating_add(instructions.to_u64() * cost)
+    let guard = call_guard(machine.flow.call_epoch, cpu.msr)
+    observed.block = block
+    observed.start = start
+    observed.end = end
+    observed.captured = 0
+    // A load can sync the DSP or move a deadline, so each is bounded before it runs.
+    observed.stable = fast_idle && machine.next_wait_event() > end
+    for i in 0..observed.sites.len() {
+        if observed.sites[i].to_u32() >= completed { break }
+        observed.captured = i + 1
+        if observed.stable {
+            observed.stable = machine.steady_beyond(cpu, observed.addresses[i], observed.widths[i], start, end)
+        }
+    }
+    let next = machine.abort_block(mut cpu, deadline, executed, interval, block, length_done, depth, mut observed)
+    let excepted = machine.last_exception is .Some(last) && last.time >= start
+    if observed.stable && observed.captured == observed.sites.len() && machine.flow.time == end && cpu.pc == block
+        && call_guard(machine.flow.call_epoch, cpu.msr) == guard && !excepted {
+        machine.skip_waiting(mut cpu, deadline, instructions, fast_idle, observed.addresses, observed.widths)
+        if machine.flow.time >= deadline { return 0 }
+    }
+    next
+}
+
+/// Ends an instruction whose device access is done and may have moved a deadline.
+pub fn Machine.finish_access<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, pc: u32
+) needs { hw.Host } {
+    // The deadlines are computed at the cycle where the instruction starts, as the interpreter does.
+    machine.flow.interval = interval
+    machine.retire(executed)
+    machine.sync_clock(mut cpu)
+    cpu.pc = pc
+    machine.refresh_schedule(mut cpu)
+    let before = machine.before(cpu)
+    cpu.pc = pc.wrapping_add(4)
+    machine.flow.translated += 1
+    machine.finish_instruction(mut cpu, before, 0, .None)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// The same, and then runs the `remaining` instructions of the block, which have no entry.
+pub fn Machine.finish_access_block<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, executed: u32, interval: u16, pc: u32, remaining: u32
+) needs { hw.Host } {
+    let guard = call_guard(machine.flow.call_epoch, cpu.msr)
+    let generation = machine.code.generation
+    machine.finish_access(mut cpu, deadline, executed, interval, pc)
+    if remaining == 0 || call_guard(machine.flow.call_epoch, cpu.msr) != guard || machine.code.generation != generation
+        || cpu.pc != pc.wrapping_add(4) || machine.flow.entry_check_needed || machine.flow.time >= machine.flow.fast_limit
+        || machine.bound_id(cpu, cpu.pc) != 2 { return }
+    machine.origin = .Device
+    let observed = Observed.none()
+    machine.boundary_run(mut cpu, deadline, remaining, false, mut observed)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// Runs an instruction that the compiler left to the interpreter.
+pub fn Machine.slow_instruction<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, word: u32) -> bool needs { hw.Host } {
+    if !machine.may_run(cpu, deadline) { return false }
+    machine.count_unopened(word)
+    machine.run_compiled(mut cpu, deadline, word, cpu.pc.wrapping_add(4), machine.lower(word))
+}
+
+/// Runs an instruction that the loader of a module changed, from the word that is there now.
+pub fn Machine.relocated_instruction<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) needs { hw.Host } {
+    let _ = machine.boundary_step(mut cpu, deadline, true)
+}
+
+// Changes of EE.
+
+/// Sets or clears EE for compiled code, `executed` instructions after the last sync, when no
+/// interrupt or event can come of it. Returns false, having done nothing, otherwise.
+pub fn Machine.change_enable<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, executed: u32, msr: u32) -> bool {
+    let old = cpu.msr
+    if old & ppc.MSR_PR != 0 || (old ^ msr) & ~ppc.MSR_EE != 0 { return false }
+    if msr == old { return true }
+    if machine.resets || !machine.events.is_empty() { return false }
+    if msr & ppc.MSR_EE != 0 {
+        let due = machine.enabled_until(cpu)
+        if due == 0 || machine.flow.time + executed.to_u64() * machine.cost() >= due { return false }
+        machine.flow.back_limit = least(machine.flow.back_limit, due)
+    }
+    cpu.msr = msr
+    true
+}
+
+/// The cycle of the next decrementer interrupt if EE can be set until then without a service, or
+/// 0. Changes only with what cancels `ENABLE`.
+pub fn Machine.enabled_until<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu) -> u64 {
+    if machine.resets || !machine.events.is_empty() || machine.interrupt_waits() || !machine.flow.clock.is_standard() { return 0 }
+    if machine.flow.pending_cycles > machine.flow.time { return 0 }
+    let due = (machine.flow.time - machine.flow.pending_cycles).saturating_add(machine.flow.clock.cycles_to_decrementer(cpu.spr[22]))
+    if due <= machine.flow.time { return 0 }
+    // The deadline of the DSP's processor would have to come forward.
+    let processor = machine.due[PROCESSOR_DEADLINE]
+    if processor != NEVER && processor > due.saturating_sub(machine.cost()) { 0 } else { due }
+}

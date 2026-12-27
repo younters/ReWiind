@@ -1,0 +1,759 @@
+/// Keeps UDP connections to the player's DSU servers and the newest report of every slot
+/// (spec 06c section 3).
+///
+/// The caller runs `Client.run` on a thread of its own; every other call is for any thread. Times
+/// are nanoseconds of `std.sys.Clock.now`.
+namespace dsu
+
+pub const RENEWAL_INTERVAL_NS: u64 = 500_000_000
+pub const INITIAL_SILENT_WINDOW_NS: u64 = 2_000_000_000
+pub const SLOT_EXPIRY_NS: u64 = 500_000_000
+priv const BACKOFF_NS: [u64; 3] = [1_000_000_000, 2_000_000_000, 4_000_000_000]
+priv const POLL_NS: u64 = 2_000_000
+priv const PACKETS_PER_TURN: u64 = 64
+/// How long a light of `Activity` stays on, so a short press is seen.
+priv const ACTIVITY_HOLD_NS: u64 = 400_000_000
+/// How long a slot's report counts as current: longer than the slowest renewal.
+priv const PRESENT_HOLD_NS: u64 = 5_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+/// Only this much of a datagram is looked at.
+priv const LOOKED_AT: u64 = 2048
+/// No datagram is longer.
+const UDP_MAX: u64 = 65_507
+
+/// Which addresses packets may go to.
+@derive(Copy, Eq)
+pub enum AddressPolicy {
+    Any
+    /// This computer and the local network.
+    LocalOnly
+}
+
+/// A server to ask, and which of its slots.
+@derive(Eq)
+pub struct EndpointSpec { host: str, port: u16, enabled_slots: [bool; 4] }
+
+pub fn EndpointSpec.any_enabled(e: EndpointSpec) -> bool { e.enabled_slots.any { on => on } }
+
+@derive(Copy, Eq)
+pub enum SlotConnectionState { Disabled, Waiting, Receiving, Disconnected }
+
+/// The newest report of a connected controller.
+pub struct SlotSnapshot {
+    report: PadReport
+    received_ns: u64
+    /// Counts all reports of this client.
+    generation: u64
+    /// The generation of the first report from this controller.
+    source_generation: u64
+}
+
+/// What a slot's reports showed in the last moment, for the "it works" lights.
+@derive(Copy, Eq)
+pub struct Activity { buttons: bool = false, sticks: bool = false, motion: bool = false }
+
+@derive(Copy, Eq)
+pub struct SlotStatus {
+    slot: u8 = 0
+    enabled: bool = false
+    state: SlotConnectionState = .Disabled
+    battery: Battery = .Unavailable
+    /// The server lately reported a controller here, whether or not the slot is enabled.
+    present: bool = false
+    activity: Activity = Activity {}
+}
+
+@derive(Eq)
+pub struct EndpointStatus {
+    host: str
+    port: u16
+    resolved: Option<str>
+    receiving: bool
+    error: Option<str>
+    slots: [SlotStatus; 4]
+}
+
+@derive(Copy)
+priv struct CounterWindow { last_counter: u32, expires_at: u64 }
+
+priv struct SlotRuntime {
+    enabled: bool = false
+    latest: Option<SlotSnapshot> = .None
+    counter: Option<CounterWindow> = .None
+    metadata: Option<SlotMetadata> = .None
+    explicitly_disconnected: bool = false
+    /// When the server last reported a controller.
+    present: Option<u64> = .None
+    /// When buttons, sticks and motion last showed something.
+    active: [Option<u64>; 3] = [.None; 3]
+}
+
+/// Forgets the slot's controller. True when it was live.
+priv fn SlotRuntime.clear(mut s: SlotRuntime) -> bool {
+    let live = s.latest.is_some()
+    s = SlotRuntime { enabled: s.enabled }
+    live
+}
+
+priv fn deflected(stick: [u8; 2]) -> bool { stick.any { axis => axis < 96 || axis > 160 } }
+
+priv fn SlotRuntime.observe(mut s: SlotRuntime, report: PadReport, now: u64) {
+    let moved = report.gyro.any { rate => rate.abs() > 15.0 }
+    if s.latest is .Some(latest) {
+        for i in 0..3 { if (latest.report.accel[i] - report.accel[i]).abs() > 0.05 { moved = true } }
+    }
+    if report.buttons1 != 0 || report.buttons2 != 0 || report.home || report.touch_click { s.active[0] = .Some(now) }
+    if deflected(report.left_stick) || deflected(report.right_stick) { s.active[1] = .Some(now) }
+    if moved { s.active[2] = .Some(now) }
+}
+
+/// Drops a report that is too old. True when there was one.
+priv fn SlotRuntime.expire(mut s: SlotRuntime, now: u64) -> bool {
+    let .Some(window) = s.counter else { return false }
+    if now < window.expires_at { return false }
+    s.counter = .None
+    s.drop_report()
+}
+
+priv fn SlotRuntime.drop_report(mut s: SlotRuntime) -> bool {
+    let live = s.latest.is_some()
+    s.latest = .None
+    live
+}
+
+priv fn SlotRuntime.is_live(s: SlotRuntime, now: u64) -> bool {
+    s.latest.is_some() && (if s.counter is .Some(window) { now < window.expires_at } else { false })
+}
+
+priv fn within(at: Option<u64>, now: u64, hold: u64) -> bool {
+    if at is .Some(then) { now.saturating_sub(then) < hold } else { false }
+}
+
+priv fn SlotRuntime.status(s: SlotRuntime, slot: u8, now: u64) -> SlotStatus {
+    let battery: Battery = .Unavailable
+    let state: SlotConnectionState = .Disabled
+    if s.enabled {
+        let gone = s.explicitly_disconnected
+        if s.metadata is .Some(meta) {
+            battery = meta.battery
+            gone = gone || meta.state == 0
+        }
+        state = if s.is_live(now) { .Receiving } else if gone { .Disconnected } else { .Waiting }
+    }
+    SlotStatus {
+        slot: slot
+        enabled: s.enabled
+        state: state
+        battery: battery
+        present: within(s.present, now, PRESENT_HOLD_NS)
+        activity: Activity {
+            buttons: within(s.active[0], now, ACTIVITY_HOLD_NS)
+            sticks: within(s.active[1], now, ACTIVITY_HOLD_NS)
+            motion: within(s.active[2], now, ACTIVITY_HOLD_NS)
+        }
+    }
+}
+
+/// A server as every thread sees it.
+priv struct Endpoint {
+    spec: EndpointSpec
+    resolved: Option<std.sys.SocketAddr>
+    error: Option<str>
+    slots: [SlotRuntime; 4]
+}
+
+priv fn Endpoint.new(move spec: EndpointSpec) -> Endpoint {
+    let on = spec.enabled_slots
+    let slots: [SlotRuntime; 4] = [
+        SlotRuntime { enabled: on[0] }, SlotRuntime { enabled: on[1] }
+        SlotRuntime { enabled: on[2] }, SlotRuntime { enabled: on[3] }
+    ]
+    Endpoint { spec: move spec, resolved: .None, error: .None, slots: move slots }
+}
+
+priv fn Endpoint.expire(mut e: Endpoint, now: u64) -> bool {
+    let changed = false
+    for i in 0..4 { if e.slots[i].expire(now) { changed = true } }
+    changed
+}
+
+priv fn Endpoint.any_live(e: Endpoint, now: u64) -> bool { e.slots.any { slot => slot.is_live(now) } }
+
+/// What all handles of a client share.
+pub linear struct State {
+    priv policy: AddressPolicy
+    priv endpoints: Vec<Endpoint> = []
+    priv config_epoch: u64 = 0
+    priv change_seq: u64 = 0
+    priv next_generation: u64 = 1
+    priv shutdown: bool = false
+    /// Set, and replaced by a new one, when anything above changed.
+    priv changed: Shared<std.sync.WaitFlag>
+}
+
+priv fn State.wake(mut s: State) {
+    let old = std.mem.replace(mut s.changed, Shared.new(std.sync.WaitFlag.new()))
+    Shared.with(old) { flag => flag.notify_all() }
+    Shared.release(move old)
+}
+
+priv fn State.note_change(mut s: State) {
+    s.change_seq = s.change_seq.wrapping_add(1)
+    s.wake()
+}
+
+/// Whether the worker has to look at the settings again.
+priv fn State.is_stale(s: State, epoch: Option<u64>) -> bool { s.shutdown || epoch != .Some(s.config_epoch) }
+
+/// One server's connection, which only the worker has.
+priv linear struct Worker {
+    spec: EndpointSpec
+    socket: Option<std.os.Fd>
+    /// Where the socket's packets go.
+    target: Option<std.sys.SocketAddr> = .None
+    client_id: u32
+    server_id: Option<u32> = .None
+    /// Servers that another one took the place of.
+    retired: std.Set<u32>
+    silent_since: Option<u64>
+    next_send: u64
+    backoff_step: u64 = 0
+    asked_version: bool = false
+}
+
+priv fn Worker.new(move spec: EndpointSpec, now: u64) -> Worker needs { std.sys.Clock, std.sys.Random } {
+    Worker {
+        spec: move spec
+        socket: .None
+        client_id: new_client_id()
+        retired: std.Set.new()
+        silent_since: .Some(now)
+        next_send: now
+    }
+}
+
+fn close_socket(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn Worker.close(move w: Worker) needs { std.sys.Net } {
+    let Worker { socket, .. } = move w
+    close_socket(move socket)
+}
+
+priv fn Worker.disconnect(mut w: Worker) needs { std.sys.Net } {
+    close_socket(std.mem.replace(mut w.socket, .None))
+    w.target = .None
+}
+
+priv fn Worker.back_off(mut w: Worker, now: u64) {
+    w.next_send = now + BACKOFF_NS[w.backoff_step]
+    w.backoff_step = std.num.min(w.backoff_step + 1, BACKOFF_NS.len() - 1)
+}
+
+priv fn Worker.failed(mut w: Worker, now: u64) needs { std.sys.Net } {
+    w.disconnect()
+    w.asked_version = false
+    w.back_off(now)
+}
+
+priv fn Worker.schedule_renewal(mut w: Worker, now: u64, live: bool) {
+    if live {
+        w.silent_since = .None
+    } else {
+        let since = w.silent_since ?? now
+        w.silent_since = .Some(since)
+        if now.saturating_sub(since) >= INITIAL_SILENT_WINDOW_NS { return w.back_off(now) }
+    }
+    w.backoff_step = 0
+    w.next_send = now + RENEWAL_INTERVAL_NS
+}
+
+/// Why a server cannot be asked, for the player.
+@derive(Eq)
+struct Unreachable { message: str }
+
+/// The system's words for an error, as Rust spells them.
+fn os_text(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return kind.message()
+    }
+    "${std.os.Errno { code: code }.message()} (os error $code)"
+}
+
+/// The server's address. Names are looked up, which can take a while.
+fn resolve_endpoint(host: str, port: u16, policy: AddressPolicy) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Unreachable } {
+    let name = trimmed(host)
+    if name.is_empty() || port == 0 { fail Unreachable { message: "invalid DSU server address" } }
+    let found: Vec<std.sys.IpAddr> = []
+    if parse_ip(name) is .Some(ip) {
+        found.push(ip)
+    } else {
+        for address in look_up(name, port)? { if parse_ip(address) is .Some(ip) { found.push(ip) } }
+    }
+    if found.is_empty() { fail Unreachable { message: "could not resolve $name:$port" } }
+    for ip in found {
+        if policy == .Any || is_local_or_loopback(ip) { return std.sys.SocketAddr.from_ip(ip, port) }
+    }
+    fail Unreachable { message: "the DSU server must be on this computer or the local network" }
+}
+
+priv fn look_up(name: str, port: u16) -> Vec<str> needs { std.sys.Dns } fails { Unreachable } {
+    try { std.sys.Dns.resolve(name)? } catch { error => {
+        let reason = match error {
+            .NotFound { .. } | .InvalidHost { .. } => if std.os.target() is .MacOs {
+                "nodename nor servname provided, or not known"
+            } else {
+                "Name or service not known"
+            }
+            .TemporaryFailure { .. } => "Temporary failure in name resolution"
+            .ServerFailure { .. } => "Non-recoverable failure in name resolution"
+            .OutOfMemory { .. } => "Memory allocation failure"
+            .Platform { code, .. } => "error $code"
+        }
+        fail Unreachable { message: "could not resolve $name:$port: failed to lookup address information: $reason" }
+    } }
+}
+
+/// A socket that can send to `target` and never waits.
+fn open_socket(target: std.sys.SocketAddr) -> std.os.Fd from {} needs { std.sys.Net } fails { Unreachable } {
+    let from = if target.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let fd = try { std.sys.bind_udp(from)? } catch {
+        std.sys.IoError { kind, .. } => fail Unreachable { message: "could not open UDP socket: ${os_text(kind)}" }
+    }
+    let refused: Option<std.sys.IoKind> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+    if refused is .Some(kind) {
+        std.sys.Net.close_quiet(move fd)
+        fail Unreachable { message: "could not configure non-blocking UDP socket: ${os_text(kind)}" }
+    }
+    fd
+}
+
+/// A number other than 0 that no other client has.
+fn new_client_id() -> u32 needs { std.sys.Clock, std.sys.Random } {
+    let id = std.sys.Clock.now().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
+    let random = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => [] }
+    for byte in random { id = (id << 8 ^ byte.to_u64()) & 0xFFFF_FFFF }
+    if id == 0 { 1 } else { id.to_u32() }
+}
+
+/// Connects where needed and asks for the enabled slots.
+priv fn Worker.ask(mut w: Worker, policy: AddressPolicy) needs { std.sys.Net, std.sys.Dns } fails { Unreachable } {
+    if w.socket.is_none() {
+        let target = resolve_endpoint(w.spec.host, w.spec.port, policy)?
+        close_socket(std.mem.replace(mut w.socket, .Some(open_socket(target)?)))
+        w.target = .Some(target)
+        w.asked_version = false
+    }
+    let .Some(target) = w.target else { return }
+    let packets: Vec<Vec<u8>> = []
+    if !w.asked_version { packets.push(encode_version_request(w.client_id)) }
+    // All four, so a controller on a slot that isn't enabled can be offered or followed.
+    if encode_port_info_request(w.client_id, [0, 1, 2, 3]) is .Some(ports) { packets.push(ports) }
+    for slot in 0..4 {
+        if w.spec.enabled_slots[slot] {
+            packets.push(ask_for_reports(w.client_id, .Slot(slot.to_u8())))
+        }
+    }
+    if w.socket is .Some(fd) {
+        for packet in packets {
+            try { std.sys.Net.send_to(fd, target, packet)?; () } catch {
+                std.sys.IoError { kind, .. } => fail Unreachable { message: "could not reach $target: ${os_text(kind)}" }
+            }
+            w.asked_version = true
+        }
+    }
+}
+
+priv struct Received { at: u64, packet: ServerPacket }
+
+/// What came from the server since the last call.
+priv fn Worker.receive(w: Worker, mut buffer: std.bytes.Bytes) -> Vec<Received> needs { std.sys.Net, std.sys.Clock } fails { Unreachable } {
+    let out: Vec<Received> = []
+    let .Some(fd) = w.socket else { return out }
+    for _ in 0..PACKETS_PER_TURN {
+        buffer.clear()
+        let info = try { std.sys.Net.recv_from(fd, mut buffer, UDP_MAX)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break }
+                fail Unreachable { message: "UDP receive error: ${os_text(kind)}" }
+            }
+        }
+        if w.target != .Some(info.addr) { continue }
+        if parse_server_message(looked_at(buffer)) is .Some(packet) {
+            out.push(Received { at: std.sys.Clock.now(), packet: move packet })
+        }
+    }
+    out
+}
+
+/// The start of a datagram; one that is longer is cut, not refused.
+fn looked_at(buffer: std.bytes.Bytes) -> [u8] from { buffer } { buffer.view_of()[..std.num.min(buffer.len(), LOOKED_AT)] }
+
+/// Takes in what the worker received from server `index`. True when a report came.
+priv fn State.accept(mut s: State, index: u64, mut w: Worker, received: Vec<Received>) -> bool {
+    let changed = false
+    let live = false
+    for each in received {
+        let id = each.packet.server_id
+        if w.retired.contains(id) { continue }
+        if w.server_id is .Some(current) && current != id {
+            w.retired.insert(current)
+            for i in 0..4 { if s.endpoints[index].slots[i].clear() { changed = true } }
+        }
+        w.server_id = .Some(id)
+        match each.packet.message {
+            // Valid, but neither input nor a sign of life.
+            .Version { .. } | .PortInfoAmbiguous => {}
+            .PortInfo(meta) => if s.endpoints[index].slots[meta.slot.to_u64()].accept_info(meta, each.at) { changed = true }
+            .PadData(report) => {
+                let outcome = s.endpoints[index].slots[report.meta.slot.to_u64()].accept_report(report, each.at, s.next_generation)
+                if outcome.live {
+                    s.next_generation = s.next_generation.wrapping_add(1)
+                    s.endpoints[index].error = .None
+                    live = true
+                }
+                if outcome.changed { changed = true }
+            }
+        }
+    }
+    if changed { s.note_change() }
+    live
+}
+
+/// True when the slot lost its report.
+priv fn SlotRuntime.accept_info(mut s: SlotRuntime, meta: SlotMetadata, at: u64) -> bool {
+    s.present = if meta.state == 2 { .Some(at) } else { .None }
+    if !s.enabled { return false }
+    let changed = s.expire(at)
+    s.metadata = .Some(meta)
+    s.explicitly_disconnected = meta.state == 0
+    // The counter still holds until it would have expired.
+    if meta.state == 0 && s.drop_report() { changed = true }
+    changed
+}
+
+@derive(Copy)
+priv struct Outcome { live: bool = false, changed: bool = false }
+
+priv fn SlotRuntime.accept_report(mut s: SlotRuntime, report: PadReport, at: u64, generation: u64) -> Outcome {
+    if !s.enabled { return Outcome {} }
+    let out = Outcome { changed: s.expire(at) }
+    if s.counter is .Some(window) { if !is_newer_counter(report.packet_counter, window.last_counter) { return out } }
+    s.metadata = .Some(report.meta)
+    s.explicitly_disconnected = !report.is_live()
+    if !report.is_live() {
+        if s.drop_report() { out.changed = true }
+        // The counter goes on until it would have expired.
+        if s.counter is .Some(window) {
+            s.counter = .Some(CounterWindow { last_counter: report.packet_counter, expires_at: window.expires_at })
+        }
+        return out
+    }
+    let source = generation
+    if s.latest is .Some(latest) && latest.report.meta.mac == report.meta.mac { source = latest.source_generation }
+    s.present = .Some(at)
+    s.observe(report, at)
+    s.latest = .Some(SlotSnapshot { report: report.clone(), received_ns: at, generation: generation, source_generation: source })
+    s.counter = .Some(CounterWindow { last_counter: report.packet_counter, expires_at: at + SLOT_EXPIRY_NS })
+    Outcome { live: true, changed: true }
+}
+
+/// The connections to a list of servers. Each holder has its own handle, from `share`, and releases
+/// it. A `fork` cannot capture a handle: it captures a share of `state` and has
+/// `of` make its own.
+pub linear struct Client { state: Shared<Mutex<State>> }
+
+pub fn Client.new(policy: AddressPolicy) -> Client {
+    Client { state: Shared.new_mutex(State { policy: policy, changed: Shared.new(std.sync.WaitFlag.new()) }) }
+}
+
+pub fn Client.of(state: Shared<Mutex<State>>) -> Client { Client { state: state.share() } }
+pub fn Client.share(c: Client) -> Client { Client { state: c.state.share() } }
+
+pub fn Client.release(move c: Client) {
+    let Client { state } = move c
+    Shared.release_mutex_with(move state) { move s => State.close(move s) }
+}
+
+pub fn State.close(move s: State) {
+    let State { changed, .. } = move s
+    Shared.release(move changed)
+}
+
+/// Forgets all servers and makes `run` return.
+pub fn Client.stop(c: Client) {
+    Shared.with_mutex(c.state) { mut s =>
+        s.shutdown = true
+        s.endpoints = []
+        s.wake()
+    }
+}
+
+/// Replaces the list of servers. Those that stay the same keep running.
+pub fn Client.set_endpoints(c: Client, move specs: Vec<EndpointSpec>) {
+    Shared.with_mutex(c.state) { mut s =>
+        let changed = s.endpoints.len() != specs.len()
+        let next: Vec<Endpoint> = []
+        for i in 0..specs.len() {
+            if i < s.endpoints.len() && s.endpoints[i].spec == specs[i] {
+                next.push(s.endpoints[i].clone())
+            } else {
+                next.push(Endpoint.new(specs[i].clone()))
+                changed = true
+            }
+        }
+        s.endpoints = next
+        if changed {
+            s.config_epoch = s.config_epoch.wrapping_add(1)
+            s.note_change()
+        }
+    }
+}
+
+/// Forgets what one slot last sent, when what it plays changes.
+pub fn Client.invalidate_slot(c: Client, server: u64, slot: u64) {
+    Shared.with_mutex(c.state) { mut s =>
+        if server < s.endpoints.len() && slot < 4 && s.endpoints[server].slots[slot].clear() { s.note_change() }
+    }
+}
+
+/// The newest report of one slot, unless it is too old.
+pub fn Client.snapshot(c: Client, server: u64, slot: u64) -> Option<SlotSnapshot> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(c.state) { mut s =>
+        if server < s.endpoints.len() && slot < 4 {
+            let _ = s.endpoints[server].slots[slot].expire(now)
+            s.endpoints[server].slots[slot].latest.clone()
+        } else {
+            .None
+        }
+    }
+}
+
+/// The count of changes, and all of one server's reports at that count.
+pub fn Client.endpoint_snapshot(c: Client, server: u64) -> Option<(u64, [Option<SlotSnapshot>; 4])> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(c.state) { mut s =>
+        if server < s.endpoints.len() {
+            if s.endpoints[server].expire(now) { s.change_seq = s.change_seq.wrapping_add(1) }
+            let latest: [Option<SlotSnapshot>; 4] = [
+                s.endpoints[server].slots[0].latest.clone(), s.endpoints[server].slots[1].latest.clone()
+                s.endpoints[server].slots[2].latest.clone(), s.endpoints[server].slots[3].latest.clone()
+            ]
+            .Some((s.change_seq, move latest))
+        } else {
+            .None
+        }
+    }
+}
+
+/// Waits until the count of changes is no longer `last_seq`, the client stops or the time is up.
+/// The count then.
+pub fn Client.wait_for_change(c: Client, last_seq: u64, timeout_ns: u64) -> u64 needs { std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(timeout_ns)
+    loop {
+        let flag: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(c.state) { mut s =>
+            if s.change_seq == last_seq && !s.shutdown { .Some(s.changed.share()) } else { .None }
+        }
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if !wait_on(move flag, left) || left == 0 { return c.change_seq() }
+    }
+}
+
+/// Waits for a change; false when there is nothing to wait for.
+priv fn wait_on(move flag: Option<Shared<std.sync.WaitFlag>>, timeout_ns: u64) -> bool {
+    match move flag {
+        .Some(shared) => {
+            let _ = Shared.with(shared) { f => f.wait_timeout(timeout_ns) }
+            Shared.release(move shared)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Client.change_seq(c: Client) -> u64 { Shared.with_mutex(c.state) { mut s => s.change_seq } }
+
+/// How every server and its slots are, for the settings page.
+pub fn Client.status(c: Client) -> Vec<EndpointStatus> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(c.state) { mut s =>
+        let out: Vec<EndpointStatus> = []
+        for endpoint in mut s.endpoints {
+            let _ = endpoint.expire(now)
+            let slots: [SlotStatus; 4] = [SlotStatus {}; 4]
+            for slot in 0..4 { slots[slot] = endpoint.slots[slot].status(slot.to_u8(), now) }
+            let resolved: Option<str> = .None
+            if endpoint.resolved is .Some(address) { resolved = .Some(address.text()) }
+            out.push(EndpointStatus {
+                host: endpoint.spec.host.clone()
+                port: endpoint.spec.port
+                resolved: resolved
+                receiving: slots.any { slot => slot.state == .Receiving }
+                error: endpoint.error.clone()
+                slots: slots
+            })
+        }
+        out
+    }
+}
+
+/// Does the client's work until `stop`.
+pub fn Client.run(c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let policy = Shared.with_mutex(c.state) { mut s => s.policy }
+    let workers: Vec<Worker> = Vec.new_linear()
+    let epoch: Option<u64> = .None
+    let buffer = std.bytes.Bytes.new()
+    while c.follow_settings(mut workers, mut epoch) {
+        if workers.is_empty() {
+            c.pause(epoch, 3600 * SECOND_NS)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if !c.ask_all(mut workers, policy, epoch, now) { continue }
+        let .Some(received_any) = c.receive_all(mut workers, epoch, mut buffer) else { continue }
+        let wake = c.next_expiry(now + SECOND_NS)
+        let connected = false
+        for i in 0..workers.len() {
+            if workers[i].spec.any_enabled() { wake = std.num.min(wake, workers[i].next_send) }
+            if workers[i].socket.is_some() { connected = true }
+        }
+        if received_any { continue }
+        let wait = wake.saturating_sub(std.sys.Clock.now())
+        c.pause(epoch, if connected { std.num.min(wait, POLL_NS) } else { wait })
+    }
+    Vec.drain_with(move workers) { move w => Worker.close(move w) }
+}
+
+/// Sleeps unless the settings changed. A change of anything wakes it.
+priv fn Client.pause(c: Client, epoch: Option<u64>, timeout_ns: u64) {
+    let flag: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(c.state) { mut s => if s.is_stale(epoch) { .None } else { .Some(s.changed.share()) } }
+    let _ = wait_on(move flag, timeout_ns)
+}
+
+/// Makes the workers those of the present settings. False when the client is to stop.
+priv fn Client.follow_settings(c: Client, mut workers: Vec<Worker>, mut epoch: Option<u64>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (stop, latest, specs) = Shared.with_mutex(c.state) { mut s =>
+        let specs: Vec<EndpointSpec> = []
+        if s.is_stale(epoch) { for endpoint in s.endpoints { specs.push(endpoint.spec.clone()) } }
+        (s.shutdown, s.config_epoch, specs)
+    }
+    if stop { return false }
+    if epoch == .Some(latest) { return true }
+    let now = std.sys.Clock.now()
+    for i in 0..specs.len() {
+        if i < workers.len() {
+            if workers[i].spec != specs[i] {
+                Worker.close(std.mem.replace(mut workers[i], Worker.new(specs[i].clone(), now)))
+            }
+        } else {
+            workers.push_linear(Worker.new(specs[i].clone(), now))
+        }
+    }
+    while workers.len() > specs.len() {
+        let surplus = try { workers.pop_linear()? } catch { std.NotFound { .. } => break }
+        Worker.close(move surplus)
+    }
+    epoch = .Some(latest)
+    true
+}
+
+/// Sends every request that is due. False when the settings changed.
+priv fn Client.ask_all(c: Client, mut workers: Vec<Worker>, policy: AddressPolicy, epoch: Option<u64>, now: u64) -> bool needs { std.sys.Net, std.sys.Dns } {
+    for i in 0..workers.len() {
+        if !workers[i].spec.any_enabled() {
+            workers[i].disconnect()
+            continue
+        }
+        if now < workers[i].next_send { continue }
+        let problem: Option<str> = try {
+            workers[i].ask(policy)?
+            .None
+        } catch { Unreachable { message } => .Some(message) }
+        let target: Option<std.sys.SocketAddr> = if problem.is_some() { .None } else { workers[i].target }
+        let live: Option<bool> = Shared.with_mutex(c.state) { mut s =>
+            if s.is_stale(epoch) {
+                .None
+            } else {
+                let expired = s.endpoints[i].expire(now)
+                s.endpoints[i].error = problem.clone()
+                s.endpoints[i].resolved = target
+                let live = s.endpoints[i].any_live(now)
+                if expired { s.note_change() }
+                .Some(live)
+            }
+        }
+        let .Some(any_live) = live else { return false }
+        if problem.is_some() { workers[i].failed(now) } else { workers[i].schedule_renewal(now, any_live) }
+    }
+    true
+}
+
+/// Takes in everything that arrived: whether anything did, or none when the settings changed.
+priv fn Client.receive_all(c: Client, mut workers: Vec<Worker>, epoch: Option<u64>, mut buffer: std.bytes.Bytes) -> Option<bool> needs { std.sys.Net, std.sys.Clock } {
+    let any = false
+    for i in 0..workers.len() {
+        let problem: Option<str> = .None
+        let received = try { workers[i].receive(mut buffer)? } catch { Unreachable { message } => {
+            problem = .Some(message)
+            []
+        } }
+        if problem.is_some() {
+            workers[i].failed(std.sys.Clock.now())
+            Shared.with_mutex(c.state) { mut s =>
+                if epoch == .Some(s.config_epoch) && i < s.endpoints.len() {
+                    s.endpoints[i].error = problem.clone()
+                    s.endpoints[i].resolved = .None
+                }
+            }
+            continue
+        }
+        if received.is_empty() { continue }
+        any = true
+        let live: Option<bool> = Shared.with_mutex(c.state) { mut s =>
+            if s.is_stale(epoch) { .None } else { .Some(s.accept(i, mut workers[i], received)) }
+        }
+        let .Some(became_live) = live else { return .None }
+        if became_live {
+            workers[i].silent_since = .None
+            workers[i].backoff_step = 0
+            workers[i].next_send = std.num.min(workers[i].next_send, std.sys.Clock.now() + RENEWAL_INTERVAL_NS)
+        }
+    }
+    .Some(any)
+}
+
+/// Drops the reports that are too old, and says when the next one will be, or `latest`.
+priv fn Client.next_expiry(c: Client, latest: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(c.state) { mut s =>
+        let expired = false
+        let next = latest
+        for endpoint in mut s.endpoints {
+            if endpoint.expire(now) { expired = true }
+            for slot in endpoint.slots {
+                if slot.counter is .Some(window) { next = std.num.min(next, window.expires_at) }
+            }
+        }
+        if expired { s.note_change() }
+        next
+    }
+}

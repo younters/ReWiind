@@ -1,0 +1,288 @@
+/// Loads and stores of the floating-point registers without a call: in place, as those of the
+/// general registers, with the quantization the block was compiled for. NaNs, singles that `stfs`
+/// denormalizes, unaligned floats and any other quantization go to the helper.
+namespace jit
+
+const V0: u32 = 0
+const V1: u32 = 1
+const V2: u32 = 2
+/// The value on its way to or from memory.
+const RAW: u32 = T5
+
+@derive(Copy)
+enum Format {
+    Double
+    Single
+    /// The low word of the register, as `stfiwx` stores it.
+    Integer
+    Quantized(Quantized)
+}
+
+@derive(Copy)
+struct Quantized {
+    gqr: u8
+    /// Whether only the first lane is in memory.
+    single: bool
+    /// The half of the GQR: the type, 0 or 4 to 7, and the scale.
+    control: u32
+}
+
+fn Quantized.is_float(q: Quantized) -> bool { q.control == 0 }
+fn Quantized.has_halves(q: Quantized) -> bool { q.control & 1 != 0 }
+fn Quantized.is_signed(q: Quantized) -> bool { q.control & 2 != 0 }
+
+fn Format.bytes(format: Format) -> u32 {
+    match format {
+        .Double => 8
+        .Single | .Integer => 4
+        .Quantized(q) => {
+            let lane: u32 = if q.is_float() { 4 } else if q.has_halves() { 2 } else { 1 }
+            if q.single { lane } else { 2 * lane }
+        }
+    }
+}
+
+fn Format.is_float(format: Format) -> bool { if format is .Quantized(q) { q.is_float() } else { true } }
+
+/// Whether only one lane of the pair is in memory.
+fn Format.is_one_lane(format: Format) -> bool { if format is .Quantized(q) { q.single } else { false } }
+
+/// `None` for a quantization that only the helper does.
+fn Lowering.float_format(c: Lowering, transfer: ppc.Transfer) -> Option<Format> {
+    match transfer.kind {
+        .Float(8) => .Some(.Double)
+        .Float(_) => .Some(.Single)
+        .FloatInteger => .Some(.Integer)
+        .Quantized { gqr, single } => {
+            let gqr = gqr & 7
+            let half = c.setting.gqrs[gqr.to_u64()] >> if transfer.store { 0 } else { 16 }
+            let type = half & 7
+            if type is 1 | 2 | 3 { return .None }
+            .Some(.Quantized(Quantized { gqr, single, control: half & if type == 0 { 7 } else { 0x3f07 } }))
+        }
+        _ => {
+            assert false
+            .None
+        }
+    }
+}
+
+/// An access that is not in MEM1 through the BAT registers, or that only the helper can do.
+@derive(Copy)
+struct FloatMemory {
+    label: Label
+    direct: Label
+    /// The load alone, `T6` bytes from the start of MEM1 in the host's memory.
+    plain: Label
+    call: Label
+    resume: Label
+    abort: Label
+    leave: Label
+    ran: u32
+    transfer: ppc.Transfer
+    /// `None` if only the helper can do it.
+    bytes: Option<u32>
+    constants: bool
+    live: u32
+}
+
+fn Lowering.float_memory(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
+    let format = c.float_format(transfer)
+    let live = c.guests.live()
+    let changed = c.guests.changed()
+    let (page, direct, plain, call) = (c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    let (resume, abort, leave) = (c.a.label(), c.a.label(), c.a.label())
+    let bytes: Option<u32> = .None
+    if format is .Some(format) {
+        c.check_units(format, transfer.store, call)
+        if format.is_float() {
+            c.a.tst32_imm(T4, 3)
+            c.a.b_if(.Ne, call)
+        }
+        let width = format.bytes()
+        bytes = .Some(width)
+        if transfer.store {
+            c.to_memory(transfer.register, format, call)
+            c.find_place(transfer, width, page, direct)
+            c.a.store_bytes(RAW, R_MEM1, T6, width)
+            c.after_store(width, resume, live)
+        } else {
+            c.find_place(transfer, width, page, direct)
+            c.check_copies(call)
+            c.a.bind(plain)
+            c.a.load_bytes(RAW, R_MEM1, T6, width)
+            c.from_memory(transfer.register, format, call)
+        }
+    } else { c.a.b(call) }
+    c.a.bind(resume)
+    if moved_base(transfer) is .Some(base) { let _ = c.write_from(base, T4) }
+    c.stubs.push(.FloatMemory(FloatMemory {
+        label: page, direct, plain, call, resume, abort, leave, ran, transfer, bytes, constants: c.float_constants, live
+    }))
+    if transfer.store { c.stubs.push(.Leave(Leave { label: leave, pc, ran, base: moved_base(transfer), changed })) }
+    c.push_abort(abort, pc, ran, changed)
+}
+
+/// Goes to `call` unless the units that the access needs are on and its quantization is still the
+/// one of the block. The helper refuses an access whose unit is off, so what is checked here holds
+/// for the rest of the block, but for a `lfs` without paired singles.
+fn Lowering.check_units(mut c: Lowering, format: Format, store: bool, call: Label) {
+    if !c.float_ready && !c.float_on {
+        c.a.ldr32(T0, R_RECORD, c.at.msr)
+        c.a.tst32_imm(T0, ppc.MSR_FP)
+        c.a.b_if(.Eq, call)
+        c.float_on = true
+    }
+    let quantized = format is .Quantized(_)
+    if (quantized || format is .Single && !store) && !c.float_ready && !c.pairs_on {
+        c.a.ldr32(T0, R_RECORD, c.spr(HID2))
+        c.a.tst32_imm(T0, ppc.HID2_PSE)
+        c.a.b_if(.Eq, call)
+        c.pairs_on = quantized
+    }
+    if format is .Quantized(q) {
+        c.a.ldr32(T0, R_RECORD, c.spr(912 + q.gqr.to_u16()))
+        let shift: u32 = if store { 0 } else { 16 }
+        if q.is_float() { c.a.tst32_imm(T0, 7 << shift) } else {
+            c.a.mov_imm32(T1, 0x3f07 << shift)
+            c.a.and32(T0, T0, T1)
+            c.a.mov_imm32(T1, q.control << shift)
+            c.a.cmp32(T0, T1)
+        }
+        c.a.b_if(.Ne, call)
+    }
+}
+
+/// Multiplies both lanes of `V0` by two to the power of the scale, or divides them for a load.
+fn Assembler.scale(mut a: Assembler, q: Quantized, store: bool) {
+    let bits = q.control >> 8
+    if bits == 0 { return }
+    let scale = if bits < 32 { bits.to_i64() } else { bits.to_i64() - 64 }
+    let exponent = if store { 1023 + scale } else { 1023 - scale }
+    a.fill(V2, exponent.to_u64() << 52)
+    a.simd(V_FMUL_2D, V0, V0, V2)
+}
+
+/// Goes to `call` if a lane in memory is a NaN. `V1` has 32 bits for each lane, set if it is not.
+fn Assembler.need_numbers(mut a: Assembler, format: Format, call: Label) {
+    a.simd(V_FMOV_X_D, T7, V1, 0)
+    if format.is_one_lane() { a.cmn32_imm(T7, 1) } else { a.cmn64_imm(T7, 1) }
+    a.b_if(.Ne, call)
+}
+
+/// Puts the bytes to store into `RAW`.
+fn Lowering.to_memory(mut c: Lowering, register: u8, format: Format, call: Label) {
+    match format {
+        .Double => {
+            c.a.ldr64(RAW, R_RECORD, c.fpr(register, 0))
+            c.a.rev64(RAW, RAW)
+        }
+        .Integer => {
+            c.a.ldr32(RAW, R_RECORD, c.fpr(register, 0))
+            c.a.rev32(RAW, RAW)
+        }
+        .Single => {
+            c.a.ldr64(T6, R_RECORD, c.fpr(register, 0))
+            c.a.lsr64_imm(RAW, T6, 32)
+            // Exponents 874 to 896 make a denormal single.
+            c.a.ubfx32(T7, RAW, 20, 11)
+            c.a.sub32_imm(T7, T7, 874)
+            c.a.cmp32_imm(T7, 896 - 874)
+            c.a.b_if(.Ls, call)
+            c.a.lsr64_imm(T6, T6, 29)
+            c.a.bfi32(RAW, T6, 0, 30)
+            c.a.rev32(RAW, RAW)
+        }
+        .Quantized(q) => {
+            c.load_pair(V0, register)
+            if q.is_float() {
+                c.a.simd(V_FCVTN_2S, V0, V0, 0)
+                c.a.simd(V_FCMEQ_2S, V1, V0, V0)
+                c.a.need_numbers(format, call)
+                c.a.simd(V_FMOV_X_D, RAW, V0, 0)
+                c.a.rev32_pair(RAW, RAW)
+            } else {
+                c.a.simd(V_FCMEQ_2D, V1, V0, V0)
+                c.a.simd(V_XTN_2S, V1, V1, 0)
+                c.a.need_numbers(format, call)
+                c.a.scale(q, true)
+                c.a.quantize(q)
+            }
+        }
+    }
+}
+
+/// Rounds `V0` toward zero and then into the range of its type, as each step saturates.
+fn Assembler.quantize(mut a: Assembler, q: Quantized) {
+    a.simd(V_FCVTZS_2D, V0, V0, 0)
+    a.simd(V_SQXTN_2S, V0, V0, 0)
+    a.simd(if q.has_halves() && !q.is_signed() { V_SQXTUN_4H } else { V_SQXTN_4H }, V0, V0, 0)
+    if !q.has_halves() { a.simd(if q.is_signed() { V_SQXTN_8B } else { V_SQXTUN_8B }, V0, V0, 0) }
+    a.simd(V_FMOV_X_D, RAW, V0, 0)
+    if q.has_halves() { a.rev16(RAW, RAW) }
+}
+
+/// Converts the bytes in `RAW` into a register, which only changes if this does not go to `call`.
+fn Lowering.from_memory(mut c: Lowering, register: u8, format: Format, call: Label) {
+    if format is .Double {
+        c.a.rev64(RAW, RAW)
+        c.a.str64(RAW, R_RECORD, c.fpr(register, 0))
+        return
+    }
+    if format is .Quantized(q) && !q.is_float() { c.a.dequantize(q) } else {
+        c.a.rev32_pair(RAW, RAW)
+        c.a.simd(V_FMOV_D_X, V0, RAW, 0)
+        c.a.simd(V_FCMEQ_2S, V1, V0, V0)
+        c.a.need_numbers(format, call)
+        c.a.simd(V_FCVTL_2D, V0, V0, 0)
+        if format is .Single { c.a.simd(V_DUP_2D_LANE0, V0, V0, 0) }
+    }
+    if format.is_one_lane() {
+        c.a.simd(V_FMOV_2D_ONE, V1, 0, 0)
+        c.a.simd(V_INS_D1_D1, V0, V1, 0)
+    }
+    c.store_pair(V0, register)
+}
+
+fn Assembler.dequantize(mut a: Assembler, q: Quantized) {
+    let signed = q.is_signed()
+    if q.has_halves() { a.rev16(RAW, RAW) }
+    a.simd(V_FMOV_D_X, V0, RAW, 0)
+    if !q.has_halves() { a.simd(if signed { V_SXTL_8H } else { V_UXTL_8H }, V0, V0, 0) }
+    a.simd(if signed { V_SXTL_4S } else { V_UXTL_4S }, V0, V0, 0)
+    a.simd(if signed { V_SXTL_2D } else { V_UXTL_2D }, V0, V0, 0)
+    a.simd(V_SCVTF_2D, V0, V0, 0)
+    a.scale(q, false)
+}
+
+fn Lowering.finish_float_memory(mut c: Lowering, s: FloatMemory) {
+    let store = s.transfer.store
+    c.a.bind(s.label)
+    if s.bytes is .Some(bytes) {
+        c.try_page(bytes, store, s.direct)
+        c.try_elsewhere(bytes, store, if store { s.resume } else { s.plain })
+    }
+    c.a.bind(s.call)
+    let helpers = c.setting.helpers
+    let write: u32 = if store { 1 } else { 0 }
+    let (helper, flags) = match s.transfer.kind {
+        .Quantized { gqr, single } => {
+            (helpers.paired_transfer, (gqr & 7).to_u32() | (if single { 8u32 } else { 0 }) | (write << 4))
+        }
+        .Float(width) => (helpers.float_transfer, width.to_u32() | (write << 8))
+        _ => (helpers.float_transfer, 4 | (write << 8) | (1 << 16))
+    }
+    c.before_call(s.live)
+    c.a.mov64(X0, R_RECORD)
+    c.a.mov32(X1, T4)
+    c.a.mov_imm32(X2, s.transfer.register.to_u32())
+    c.a.mov_imm32(X3, flags)
+    c.executed_before(X4, s.ran)
+    c.call(helper)
+    c.a.mov32(T5, X0)
+    c.after_call(s.live)
+    c.a.cbz32(T5, s.abort)
+    if store { c.a.tbnz(T5, 1, s.leave) }
+    if s.constants { c.load_float_constants() }
+    c.a.b(s.resume)
+}

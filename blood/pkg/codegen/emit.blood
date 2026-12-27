@@ -1,0 +1,1159 @@
+/// Allocates registers, lays out blocks and the frame, and encodes.
+namespace codegen
+
+@derive(Copy, Eq)
+struct Reloc { offset: u32, kind: RelocKind, target: Referent }
+
+/// A function's code and the places in it that name symbols.
+struct Code {
+    bytes: Vec<u8>
+    /// Where what rarely runs begins, and the data. The module may put it somewhere else.
+    hot: u32
+    /// The places on one side of `hot` that name one on the other.
+    cross: Vec<Cross> = []
+    relocs: Vec<Reloc>
+    counts: Counts
+    detached: bool = false
+}
+
+/// A place in a function's code that holds how far away another is. Both count words.
+@derive(Copy)
+struct Cross { at: u32, to: u32, field: Field }
+
+/// How an instruction or a table entry holds a distance.
+@derive(Copy, Eq)
+enum Field {
+    /// 26 bits, in words.
+    Jump
+    /// 19 bits from bit 5, in words.
+    Near
+    /// A word, in bytes, from the start of its table.
+    Entry
+}
+
+/// `old` with `bytes` added to the distance it holds.
+fn Field.moved(field: Field, old: u32, bytes: i64) -> u32 fails { Refused } {
+    if field == .Near && old & 0x7e00_0000 == 0x3600_0000 { fail refuse("a test of a bit this far away") }
+    if field == .Entry {
+        let new = old.to_i32().to_i64() + bytes
+        if new < -0x8000_0000 || new > 0x7fff_ffff { fail refuse("a table this far away") }
+        return new.to_u32()
+    }
+    let low: u32 = if field == .Near { 5 } else { 0 }
+    let bits: u32 = if field == .Near { 19 } else { 26 }
+    let unused = 32 - bits
+    let distance = ((old >> low << unused).to_i32() >> unused.to_i32()).to_i64() + bytes / 4
+    let reach = 1i64 << (bits - 1).to_i64()
+    if distance < -reach || distance >= reach { fail refuse("rare code this far away") }
+    let mask = ((1u32 << bits) - 1) << low
+    old & ~mask | distance.to_u32() << low & mask
+}
+
+priv const SP: u32 = 31
+priv const FP: u32 = 29
+priv const LR: u32 = 30
+
+/// From this many instructions on, a function may be too large for the short ways to reach what
+/// comes after its code.
+priv const LARGE: u64 = 1 << 15
+/// Up to this size everything in a function reaches all of it: that is a chunk (`CHUNK`) less some padding.
+priv const REACH: u64 = 990 << 10
+
+/// A constant after the code: its low and high bits and its bytes.
+@derive(Copy, Eq, Hash)
+struct Literal { low: u64, high: u64, size: u8 }
+
+/// Two registers saved together.
+@derive(Copy)
+struct SavedPair { a: u8, b: u8 }
+
+@derive(Copy, Eq)
+priv enum TransferSpace { Spill, Home, Record(Mem) }
+
+struct Emitter {
+    allocated_pairs: bool = false
+    transfer: Option<(u64, TransferSpace)> = .None
+    words: Vec<u32>
+    fixes: Vec<(u32, Fix)>
+    guard_traps: Set<u32>
+    literals: Vec<Literal>
+    literal_index: Map<Literal, u32>
+    large: bool
+    outgoing: u32
+    /// Bytes below the saved registers: arguments, slots, spills, the link register.
+    locals: u32
+    save: u32
+    spills: u32
+    /// Where cold calls keep the link register, or `NONE` when they push it.
+    link: u32
+    /// Whether the prologue saved the link register.
+    linked: bool
+    saved: Vec<SavedPair>
+    wide_saves: bool
+    /// What the cold call being written must leave alone.
+    keep: Keep = KEEP_ALL
+    /// What its thunk provides.
+    given: Given = Given {}
+}
+
+fn Emitter.push(mut e: Emitter, word: u32) { e.words.push(word) }
+
+fn Emitter.fix(mut e: Emitter, fix: Fix) {
+    e.transfer = .None
+    e.fixes.push((e.words.len().to_u32(), fix))
+}
+
+/// Both accesses have already passed the allocator's proof. Encode them as
+/// one instruction only when they are adjacent and retain their alias class.
+priv fn Emitter.transfer_word(mut e: Emitter, word: u32, space: TransferSpace) {
+    let at = e.words.len()
+    if e.transfer is .Some((previous, kind)) && previous + 1 == at && kind == space {
+        if allocated_pair(e.words[previous], word) is .Some(pair) {
+            e.words[previous] = pair
+            e.transfer = .None
+            return
+        }
+    }
+    e.transfer = .Some((at, space))
+    e.push(word)
+}
+
+priv fn allocated_pair(first: u32, second: u32) -> Option<u32> {
+    if first >> 22 != second >> 22 { return .None }
+    let (word, _) = pair_form(first)?
+    let base = first >> 5 & 31
+    if base != (second >> 5 & 31) { return .None }
+    let (a, b) = (first >> 10 & 4095, second >> 10 & 4095)
+    let (low, high) = if a < b { (first, second) } else { (second, first) }
+    let at = low >> 10 & 4095
+    if at >= 64 || (high >> 10 & 4095) != at + 1 { return .None }
+    let (rt, rt2) = (low & 31, high & 31)
+    if word & (1 << 22) != 0 {
+        if rt == rt2 { return .None }
+        // Integer loads may change the base seen by the second scalar load.
+        if base != SP && word & (1 << 26) == 0 && (rt == base || rt2 == base) { return .None }
+    }
+    .Some(word | at << 15 | rt2 << 10 | base << 5 | rt)
+}
+
+fn Emitter.add_sp(mut e: Emitter, sub: bool, d: u32, value: u32) { add_immediate(mut e.words, sub, d, SP, value) }
+
+fn Emitter.float(mut e: Emitter, d: u32, low: u64, high: u64, wide: bool) {
+    let whole = wide && high != 0
+    if small_float(low, high, wide) is .Some(word) { return e.push(word | d) }
+    // The pool comes after the code, a megabyte away at most.
+    if e.large {
+        put_integer(mut e.words, 16, low)
+        e.push(0x9e67_0000 | 16 << 5 | d)
+        if whole {
+            put_integer(mut e.words, 16, high)
+            e.push(0x4e18_1c00 | 16 << 5 | d)
+        }
+        return
+    }
+    let key = Literal { low, high: if whole { high } else { 0 }, size: if whole { 16 } else if low >> 32 == 0 { 4 } else { 8 } }
+    let n = e.literal_index.lookup(key) ?? e.literals.len().to_u32()
+    if n.to_u64() == e.literals.len() {
+        e.literals.push(key)
+        e.literal_index.insert(key, n)
+    }
+    e.fix(.Literal(n))
+    let word: u32 = if whole { 0x9c00_0000 } else if low >> 32 == 0 { 0x1c00_0000 } else { 0x5c00_0000 }
+    e.push(word | d)
+}
+
+/// A load or store at `sp + offset`: the scaled word and its size's log.
+fn Emitter.stack(mut e: Emitter, word: u32, log: u32, t: u32, offset: u32) {
+    if offset >> log < 4096 && offset & ((1 << log) - 1) == 0 {
+        e.push(word | (offset >> log) << 10 | SP << 5 | t)
+    } else {
+        put_integer(mut e.words, 16, offset.to_u64())
+        e.push((word ^ 0x0100_0000) | 0x0020_6800 | 16 << 16 | SP << 5 | t)
+    }
+}
+
+/// Stores or loads register `r` at spill slot `slot`.
+fn Emitter.spill(mut e: Emitter, r: u8, slot: u32, load: bool) {
+    let word: u32 = if r < 32 { 0xf900_0000 } else { 0x3d80_0000 }
+    let op = if load { word | 1 << 22 } else { word }
+    let log: u32 = if r < 32 { 3 } else { 4 }
+    let offset = e.spills + 8 * slot
+    if e.allocated_pairs && offset >> log < 4096 && offset & ((1 << log) - 1) == 0 {
+        e.transfer_word(op | (offset >> log) << 10 | SP << 5 | number(r), .Spill)
+    } else {
+        e.stack(op, log, number(r), offset)
+    }
+}
+
+fn Emitter.edit(mut e: Emitter, edit: Edit) {
+    match edit {
+        .Move(from, to) => e.copy_value(from, to)
+        .Set(value, .Register(r)) => put_integer(mut e.words, number(r), value)
+        .Set(value, .Stack(slot)) => {
+            if value == 0 { return e.spill(31, slot, false) }
+            put_integer(mut e.words, 17, value)
+            e.spill(17, slot, false)
+        }
+        _ => {}
+    }
+}
+
+fn Emitter.copy_value(mut e: Emitter, from: Allocation, to: Allocation) {
+    match (from, to) {
+        (.Register(a), .Register(b)) => {
+            let (n, d) = (number(a), number(b))
+            e.push(if a < 32 { 0xaa00_03e0 | n << 16 | d } else { 0x4ea0_1c00 | n << 16 | n << 5 | d })
+        }
+        (.Register(r), .Stack(slot)) => e.spill(r, slot, false)
+        (.Stack(slot), .Register(r)) => e.spill(r, slot, true)
+        (.Field(field), .Register(r)) => {
+            let size = field >> FIELD_SIZE
+            let offset = (field & (1 << FIELD_SIZE) - 1) >> size
+            let word: u32 = match (r < 32, size) {
+                (true, 2) => 0xb940_0000
+                (true, _) => 0xf940_0000
+                (false, 2) => 0xbd40_0000
+                (false, 3) => 0xfd40_0000
+                (false, _) => 0x3dc0_0000
+            }
+            let word = word | offset << 10 | 28 << 5 | number(r)
+            if e.allocated_pairs { e.transfer_word(word, .Home) } else { e.push(word) }
+        }
+        // The allocator goes through the scratch register.
+        _ => {}
+    }
+}
+
+fn Emitter.save_words(e: Emitter, load: bool) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let at: u32 = if e.linked { 16 } else { 0 }
+    for pair in e.saved {
+        let size: u32 = if pair.a >= 32 && e.wide_saves { 16 } else { 8 }
+        let word: u32 = if pair.a < 32 { 0xa900_0000 } else if e.wide_saves { 0xad00_0000 } else { 0x6d00_0000 }
+        if load { word |= 1 << 22 }
+        words.push(word | (at / size) << 15 | number(pair.b) << 10 | SP << 5 | number(pair.a))
+        at += 2 * size
+    }
+    words
+}
+
+/// Whether the first pair saved can make the room for all.
+priv fn Emitter.makes_room(e: Emitter) -> bool {
+    !e.linked && e.save <= 256 && !(e.wide_saves && e.saved[0].a >= 32)
+}
+
+fn Emitter.prologue(mut e: Emitter) {
+    if e.save > 0 {
+        let rest = e.save_words(false)
+        let below = (128 - e.save / 8 % 128) & 0x7f
+        if e.linked && e.save <= 504 {
+            e.push(0xa980_0000 | below << 15 | LR << 10 | SP << 5 | FP)
+        } else if e.makes_room() {
+            rest[0] = (rest[0] & ~(0x7fu32 << 15)) | 1 << 23 | below << 15
+        } else {
+            e.add_sp(true, SP, e.save)
+            if e.linked { e.push(0xa900_0000 | LR << 10 | SP << 5 | FP) }
+        }
+        if e.linked { e.push(0x9100_0000 | SP << 5 | FP) }
+        for word in rest { e.push(word) }
+    }
+    if e.locals > 0 { e.add_sp(true, SP, e.locals) }
+}
+
+/// A load at an offset as one that takes `save` bytes off the stack.
+priv fn post_index(word: u32, save: u32) -> u32 {
+    (word & ~(0x7fu32 << 15) & ~(1u32 << 24)) | 1 << 23 | (save / 8) << 15
+}
+
+fn Emitter.epilogue(mut e: Emitter) {
+    if e.locals > 0 { e.add_sp(false, SP, e.locals) }
+    if e.save == 0 { return }
+    let rest = e.save_words(true)
+    let link = 0xa940_0000 | LR << 10 | SP << 5 | FP
+    if e.linked && e.save <= 504 {
+        rest.reverse()
+        rest.push(post_index(link, e.save))
+        for word in rest { e.push(word) }
+    } else if e.makes_room() {
+        rest[0] = post_index(rest[0], e.save)
+        rest.reverse()
+        for word in rest { e.push(word) }
+    } else {
+        for word in rest { e.push(word) }
+        if e.linked { e.push(link) }
+        e.add_sp(false, SP, e.save)
+    }
+}
+
+/// Whether the call puts argument register `to` in place itself.
+priv fn Emitter.places(e: Emitter, to: u8) -> bool { to >= 32 || e.given.what[to.to_u64()] == 0 }
+
+/// Puts a call's arguments in their registers, all at once.
+fn Emitter.place_arguments(mut e: Emitter, list: [ArgumentMove], allocs: [Allocation]) {
+    let left: Vec<(u8, Allocation)> = []
+    for move_ in list {
+        if move_.from is .Operand(n) && e.places(move_.to) {
+            let from = allocs[n.to_u64()]
+            if from != .Register(move_.to) { left.push((move_.to, from)) }
+        }
+    }
+    while !left.is_empty() {
+        // One whose place nothing left still reads; or break a cycle.
+        let free = left.len()
+        for n in 0..left.len() {
+            let still = false
+            for (_, from) in left { still = still || from == .Register(left[n].0) }
+            if !still {
+                free = n
+                break
+            }
+        }
+        if free < left.len() {
+            let (to, from) = left[free]
+            left[free] = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            e.copy_value(from, .Register(to))
+            continue
+        }
+        let to = left[0].0
+        let spare: Allocation = .Register(scratch(register_class(to)))
+        e.copy_value(.Register(to), spare)
+        for n in 0..left.len() {
+            if left[n].1 == .Register(to) { left[n] = (left[n].0, spare) }
+        }
+    }
+    for move_ in list {
+        if move_.from is .Int(value) && e.places(move_.to) { put_integer(mut e.words, number(move_.to), value) }
+    }
+}
+
+/// The register an operand is in, or the zero register.
+priv fn number_of(allocs: [Allocation], n: u64) -> u32 {
+    if n < allocs.len && allocs[n] is .Register(r) { number(r) } else { 31 }
+}
+
+fn Emitter.inst(mut e: Emitter, m: Machine, inst: MInst, allocs: [Allocation]) -> Leave {
+    if inst.moves != NONE { e.place_arguments(m.moves[inst.moves.to_u64()], allocs) }
+    let first = number_of(allocs, 0)
+    let word = inst.word
+    for n in 0..std.num.min(allocs.len, 4) {
+        if inst.at[n] != NOWHERE { word |= number_of(allocs, n) << inst.at[n].to_u32() }
+    }
+    match inst.kind {
+        .Word => {
+            // Not a copy to the same register.
+            if !(inst.copies(word) && word & 31 == word >> 16 & 31) {
+                if e.allocated_pairs && m.machine != NONE && word >> 5 & 31 == 28 && pair_form(word).is_some() {
+                    match inst.access {
+                        .Load(mem, _) | .Store(mem, _) => {
+                            e.transfer_word(word, .Record(mem))
+                            return .Done
+                        }
+                        _ => {}
+                    }
+                }
+                e.push(word)
+            }
+        }
+        .Empty => {}
+        .Int(value) => put_integer(mut e.words, first, value)
+        .Float(low, high, wide) => e.float(first, low, high, wide)
+        .Address(sym) => {
+            e.fix(.Reloc(.Page, .Sym(sym)))
+            e.push(0x9000_0000 | first)
+            e.fix(.Reloc(.PageOffset, .Sym(sym)))
+            e.push(0x9100_0000 | first << 5 | first)
+        }
+        .Slot(offset) => e.add_sp(false, first, offset + e.outgoing)
+        .Far(offset) => {
+            put_integer(mut e.words, 16, offset.to_u64())
+            e.push(word | 16 << 16)
+        }
+        // The size's log is in the bits of the register.
+        .PutArg(offset) => e.stack(inst.word & ~31u32, inst.word & 7, first, offset)
+        .GetArg(offset) => e.stack(inst.word & ~31u32, inst.word & 7, first, offset + e.locals + e.save)
+        .Call(sym) => {
+            e.fix(.Reloc(.Branch, .Sym(sym)))
+            e.push(0x9400_0000)
+        }
+        .CallReg => e.push(word)
+        .ColdCall(sym, returned, _) => e.cold_call(sym, returned)
+        .Tail(sym) => {
+            e.epilogue()
+            e.fix(.Reloc(.Branch, .Sym(sym)))
+            e.push(0x1400_0000)
+        }
+        .TailReg => {
+            e.epilogue()
+            e.push(word)
+        }
+        .Ret => {
+            e.epilogue()
+            e.push(0xd65f_03c0)
+        }
+        .Trap => e.push(0xd420_0020)
+        .Stop => {
+            e.push(0xb400_0040 | first)
+            // The local branch skips this trap. Tail sharing must keep the two words together.
+            e.guard_traps.insert(e.words.len().to_u32())
+            e.push(0xd420_0000 | (e.words.len().to_u32() & 0xffff) << 5)
+        }
+        .Jump(to) => return .Jump(to)
+        .If(check, yes, no) => return .If(check, if allocs.len == 0 { 0 } else { first }, yes, no)
+        .Switch(table) => return .Table(table, first)
+    }
+    .Done
+}
+
+fn Emitter.cold_call(mut e: Emitter, sym: u32, returned: Returns) {
+    let push = !e.linked && e.link == NONE
+    if push { e.push(0xf81f_0ffe) } else if e.link != NONE { e.stack(0xf900_0000, 3, LR, e.link) }
+    e.fix(.Reloc(.Branch, .Thunk(sym, returned, e.keep, e.given)))
+    e.push(0x9400_0000)
+    if push { e.push(0xf841_07fe) } else if e.link != NONE { e.stack(0xf940_0000, 3, LR, e.link) }
+}
+
+/// Puts the blocks in the order they are written in, so the allocator sees rare code apart from the
+/// rest and splits live ranges between the two.
+fn arrange(mut m: Machine) {
+    let order = layout(m)
+    let place = Vec.filled(order.len(), 0u32)
+    for n in 0..order.len() { place[order[n].to_u64()] = n.to_u32() }
+    let insts: Vec<MInst> = Vec.with_capacity(m.insts.len())
+    let blocks: Vec<MBlock> = Vec.with_capacity(m.blocks.len())
+    for b in order {
+        let block: view MBlock = m.blocks[b.to_u64()]
+        let start = insts.len().to_u32()
+        for inst in m.insts[block.start.to_u64()..block.end.to_u64()] { insts.push(inst) }
+        let last = insts.len() - 1
+        match insts[last].kind {
+            .Jump(to) => { insts[last].kind = .Jump(place[to.to_u64()]) }
+            .If(check, yes, no) => { insts[last].kind = .If(check, place[yes.to_u64()], place[no.to_u64()]) }
+            _ => {}
+        }
+        blocks.push(MBlock {
+            start, end: insts.len().to_u32()
+            succs: Vec.from_fn(block.succs.len(), { n => place[block.succs[n].to_u64()] })
+            preds: Vec.from_fn(block.preds.len(), { n => place[block.preds[n].to_u64()] })
+            params: block.params.clone(), args: block.args.clone(), freq: block.freq
+        })
+    }
+    m.insts = move insts
+    m.blocks = move blocks
+    for t in 0..m.tables.len() {
+        for n in 0..m.tables[t].len() { m.tables[t][n] = place[m.tables[t][n].to_u64()] }
+    }
+}
+
+/// The order blocks are written in: each followed by its likeliest successor, rare blocks at the
+/// end.
+priv fn layout(m: Machine) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(m.blocks.len())
+    let placed = Vec.filled(m.blocks.len(), false)
+    for cold in [false, true] {
+        for start in 0..m.blocks.len() {
+            let b = start.to_u32()
+            while b != NONE && !placed[b.to_u64()] && is_rare(m, b) == cold {
+                placed[b.to_u64()] = true
+                order.push(b)
+                let next = NONE
+                for s in m.blocks[b.to_u64()].succs {
+                    if placed[s.to_u64()] || is_rare(m, s) != cold { continue }
+                    if next == NONE || m.blocks[s.to_u64()].freq >= m.blocks[next.to_u64()].freq { next = s }
+                }
+                b = next
+            }
+        }
+    }
+    order
+}
+
+fn is_rare(m: Machine, b: u32) -> bool { m.blocks[b.to_u64()].freq < RARELY }
+
+/// The registers a function returns something in, wherever they were found.
+priv fn result_registers(m: Machine, out: Allocated) -> u64 {
+    let set: u64 = 0
+    for i in 0..m.insts.len() {
+        if !(m.insts[i].kind is .Ret) { continue }
+        for a in out.of(i) { set |= one(a.register() ?? 0) }
+    }
+    set
+}
+
+/// The registers a function must give back, in pairs. `preserves` is whether it restores what its
+/// callers have in use.
+priv fn saved_pairs(m: Machine, out: Allocated, results: u64, preserves: bool) -> Vec<SavedPair> {
+    if m.own { return [] }
+    let touched: u64 = 0
+    if m.calls_own { for inst in m.insts { if inst.own { touched |= m.clobbers(inst) } } }
+    for a in out.allocs {
+        if a is .Register(r) { touched |= one(r) }
+    }
+    for placed in out.edits {
+        let to = match placed.edit {
+            .Move(_, to) => to
+            .Set(_, to) => to
+        }
+        if to is .Register(r) { touched |= one(r) }
+    }
+    if preserves {
+        // A cold call's arguments overwrite registers this function's caller may use. Those its
+        // thunk provides are the thunk's to give back.
+        for i in 0..m.insts.len() {
+            let inst = m.insts[i]
+            touched |= m.clobbers(inst) & ~m.returned(inst, out.of(i))
+        }
+    }
+    // The results stay changed.
+    touched &= ~results & ~m.free
+    // x19 to x28 and v8 to v15, or all but x16 to x18 and v31, where nothing stays from one
+    // instruction to the next.
+    touched &= if preserves { ~0x8000_0000_0007_0000u64 } else { 0xff00_1ff8_0000 }
+    let saved: Vec<SavedPair> = []
+    for class in [INTS, ~INTS] {
+        let left = touched & class
+        while left != 0 {
+            let a = left.trailing_zeros().to_u8()
+            left &= left - 1
+            // An odd one out is saved with one whose value does not matter.
+            let b: u8 = if left != 0 { left.trailing_zeros().to_u8() } else if a < 32 { 17 } else if a == 63 { 62 } else { 63 }
+            if left != 0 { left &= left - 1 }
+            saved.push(SavedPair { a, b })
+        }
+    }
+    saved
+}
+
+/// What callers of a function that saves for them hold and nothing in it saves: its cold calls must
+/// keep that too.
+priv fn unsaved(m: Machine, saved: [SavedPair], results: u64) -> Keep {
+    let mine = results | m.free | one(vector_register(31))
+    for pair in saved { mine |= one(pair.a) | one(pair.b) }
+    let keep = Keep { ints: 0, floats: 0 }
+    for n in 0..8u32 {
+        if mine >> (2 * n).to_u64() & 3 != 3 { keep.ints |= 1 << n }
+    }
+    for n in 0..16u32 {
+        if mine >> (32 + 2 * n).to_u64() & 3 != 3 { keep.floats |= 1 << n }
+    }
+    keep
+}
+
+/// Allocates registers for a function and writes it. `preserves` is whether it restores the
+/// registers it uses, but for those in `Machine.free`. `runs` is what a profile shows of it, if there is one,
+/// and `split` whether a large function too has its rare code apart. A detached function has
+/// independently movable fragments.
+priv fn emit(move machine: Machine, preserves: bool, runs: [Run], split: bool, detached: bool) -> Code fails { Refused } {
+    let m = move machine
+    arrange(mut m)
+    let pinned = pin(mut m)?
+    let Assigned { m, out, keeps } = allocate(move m, pinned)?
+    drop_spare_moves(m, mut out, keeps)
+    if disproof(m, out, keeps) is .Some(why) { fail refuse("$PROOF_FAILURE$why") }
+    let cold_calls = false
+    for inst in m.insts { cold_calls = cold_calls || inst.kind is .ColdCall(_, _, _) }
+    let results = result_registers(m, out)
+    let saved = saved_pairs(m, out, results, preserves)
+    let theirs = if preserves { unsaved(m, saved, results) } else { Keep { ints: 0, floats: 0 } }
+    let counts = count_instructions(m, out, saved.len() * 2)
+    let save: u32 = if m.calls { 16 } else { 0 }
+    for pair in saved { save += if pair.a < 32 || !preserves { 16 } else { 32 } }
+    if save >= 1008 { fail refuse("a save area out of reach") }
+    let spills = m.outgoing + m.slots
+    let locals = spills + 8 * out.spill_slots
+    let link = NONE
+    if cold_calls && !m.calls && locals > 0 {
+        link = locals
+        locals += 8
+    }
+    let frame = Frame { outgoing: m.outgoing, locals: round_up_16(locals), save, spills, link, theirs }
+    let large = m.insts.len() > LARGE
+    if detached {
+        let code = write_function(m, out, keeps, saved, frame, preserves, [], false, true)?
+        code.counts = counts
+        return code
+    }
+    if large && split {
+        // Its rare code goes elsewhere too, if everything stays in reach.
+        let apart: Option<Code> = try { .Some(write_function(m, out, keeps, saved, frame, preserves, runs, false, false)?) } catch { Refused { .. } => .None }
+        if apart is .Some(code) && code.bytes.len() <= REACH {
+            code.counts = counts
+            return code
+        }
+    }
+    let code = write_function(m, out, keeps, saved, frame, preserves, runs, large, false)?
+    code.counts = counts
+    code
+}
+
+/// Where a function keeps what on its stack, and what its cold calls keep.
+@derive(Copy)
+priv struct Frame { outgoing: u32, locals: u32, save: u32, spills: u32, link: u32, theirs: Keep }
+
+/// Writes a function whose registers are allocated.
+priv fn write_function(
+    m: Machine, out: Allocated, keeps: Map<u32, Keep>, saved: [SavedPair], frame: Frame, preserves: bool, runs: [Run], large: bool, detached: bool
+) -> Code fails { Refused } {
+    let e = Emitter {
+        allocated_pairs: m.allocated_pairs
+        words: Vec.with_capacity(m.insts.len() * 2)
+        fixes: [], guard_traps: Set.new(), literals: [], literal_index: Map.new()
+        large
+        outgoing: frame.outgoing, locals: frame.locals, save: frame.save, spills: frame.spills, link: frame.link
+        linked: m.calls, saved: saved.to_vec(), wide_saves: preserves
+    }
+    let pieces = e.write_blocks(m, out, keeps, frame.theirs)
+    let literals = e.literals.clone()
+    let Emitter { words, fixes, guard_traps, .. } = move e
+    let code = Pieces.new(move words, fixes, move pieces, move guard_traps)
+    let rare = Vec.from_fn(m.blocks.len() + 1, { b => b == m.blocks.len() || is_rare(m, b.to_u32()) })
+    // The rare code may be put somewhere else.
+    let split = rare.len()
+    if !large {
+        split = 0
+        while !rare[split] { split += 1 }
+    }
+    code.share(rare)
+    let tables = m.tables.clone()
+    if runs.len != 0 && split != 0 && !large { split = order_pieces(mut code, mut tables, runs, split) }
+    assemble_pieces(tables, code, fixes, literals, split, large, detached)?
+}
+
+/// Every block's words, then how it leaves. The piece after the last block is the way out that rare
+/// returns share. `theirs` is what cold calls keep beside what this function holds.
+priv fn Emitter.write_blocks(
+    mut e: Emitter, m: Machine, out: Allocated, keeps: Map<u32, Keep>, theirs: Keep
+) -> Vec<Piece> {
+    let exit = m.blocks.len().to_u32()
+    let returns: u32 = 0
+    for b in 0..exit {
+        if is_rare(m, b) && m.insts[m.blocks[b.to_u64()].end.to_u64() - 1].kind is .Ret { returns += 1 }
+    }
+    let shared = returns > 1 && e.locals + e.save > 0
+    let pieces: Vec<Piece> = Vec.with_capacity(m.blocks.len() + 1)
+    for b in 0..exit {
+        let (start, fixes) = (e.words.len().to_u32(), e.fixes.len())
+        e.transfer = .None
+        if b == 0 { e.prologue() }
+        let block: view MBlock = m.blocks[b.to_u64()]
+        let next = first_edit(out.edits, block.start * 2)
+        let leave: Leave = .Done
+        for i in block.start..block.end {
+            while next < out.edits.len() && out.edits[next].point == 2 * i {
+                e.edit(out.edits[next].edit)
+                next += 1
+            }
+            let inst = m.insts[i.to_u64()]
+            if inst.kind is .Ret && shared && is_rare(m, b) {
+                leave = .Jump(exit)
+                continue
+            }
+            if inst.kind is .ColdCall(_, _, _) {
+                e.keep = (keeps.lookup(i) ?? KEEP_ALL).with(theirs)
+            }
+            let allocs = out.of(i.to_u64())
+            e.given = m.given(inst, allocs)
+            leave = e.inst(m, inst, allocs)
+            while next < out.edits.len() && out.edits[next].point == 2 * i + 1 {
+                e.edit(out.edits[next].edit)
+                next += 1
+            }
+        }
+        pieces.push(Piece { start, end: e.words.len().to_u32(), fixes, leave })
+    }
+    let (start, fixes) = (e.words.len().to_u32(), e.fixes.len())
+    if shared {
+        e.epilogue()
+        e.push(0xd65f_03c0)
+    }
+    pieces.push(Piece { start, end: e.words.len().to_u32(), fixes, leave: .Done })
+    pieces
+}
+
+/// Where the pieces go: how each leaves, what follows it, and where it starts.
+struct Layout {
+    leaves: Vec<Go>
+    /// What comes after each piece, without those that take no room, or `NO_SPOT`.
+    next: Vec<Spot>
+    skipped: Vec<bool>
+    /// Branches too far for one word.
+    long: Vec<bool>
+    starts: Vec<u32>
+    end: u32
+    /// The first piece that may be put somewhere else, or how many there are.
+    split: u64
+    /// Where the jumps just before `split` go. Tests of a bit do not reach far, so those in code
+    /// that often runs go there.
+    islands: Vec<Spot>
+    islands_at: u32 = 0
+}
+
+priv fn Layout.at(l: Layout, to: Spot) -> u32 { l.starts[to.piece.to_u64()] + to.at }
+
+priv fn Check.of_a_bit(check: Check) -> bool { check is .BitSet(_) | .BitClear(_) }
+
+/// Where the branch of piece `n` goes: to its target or to a jump there.
+priv fn Layout.target(l: Layout, n: u64, check: Check, yes: Spot) -> u32 {
+    if n < l.split && check.of_a_bit() {
+        for i in 0..l.islands.len() {
+            if l.islands[i] == yes { return l.islands_at + i.to_u32() }
+        }
+    }
+    l.at(yes)
+}
+
+/// Sizes the pieces, growing branches until every one reaches.
+priv fn lay_out(code: Pieces, split: u64, large: bool, detached: bool) -> Layout {
+    let count = code.pieces.len()
+    // What only jumps on takes no room.
+    let skipped = Vec.from_fn(count, { n => n != 0 && code.empty(n.to_u32()) })
+    let next = Vec.filled(count, NO_SPOT)
+    let after = NO_SPOT
+    for back in 0..count {
+        let n = count - 1 - back
+        // Nothing runs on into rare code.
+        next[n] = if n < split && after != NO_SPOT && after.piece.to_u64() >= split { NO_SPOT } else { after }
+        if !skipped[n] { after = Spot { piece: n.to_u32(), at: 0 } }
+    }
+    let leaves: Vec<Go> = Vec.with_capacity(count)
+    for n in 0..count {
+        let go = code.leave(n.to_u32())
+        if go is .If(check, r, yes, no) && next[n] == yes { go = .If(check.not(), r, no, yes) }
+        leaves.push(go)
+    }
+    let islands: Vec<Spot> = []
+    let long = Vec.filled(count, false)
+    for n in 0..count {
+        let .If(check, _, yes, _) = leaves[n] else { continue }
+        let far = yes.piece.to_u64() >= split
+        if detached {
+            long[n] = (n >= split) != far
+            continue
+        }
+        if !check.of_a_bit() { continue }
+        if n < split && far && !skipped[n] && !islands.contains(yes) { islands.push(yes) }
+        // In rare code it never reaches the rest.
+        long[n] = n >= split && !far
+    }
+    let l = Layout { leaves, next, skipped, long, starts: Vec.filled(count, 0u32), end: 0, split, islands }
+    let grown = true
+    while grown {
+        grown = false
+        let at: u32 = 0
+        for n in 0..count {
+            if n == split {
+                l.islands_at = at
+                at += l.islands.len().to_u32()
+            }
+            l.starts[n] = at
+            if l.skipped[n] { continue }
+            at += code.size(n.to_u32())
+            match l.leaves[n] {
+                .Done => {}
+                .Jump(to) => if l.next[n] != to { at += 1 }
+                .If(_, _, _, no) => {
+                    at += if l.long[n] { 2 } else { 1 }
+                    if l.next[n] != no { at += 1 }
+                }
+                .Table(_, _) => { at += if large { 8 } else if detached { 7 } else { 6 } }
+            }
+        }
+        l.end = at
+        for n in 0..count {
+            if l.long[n] || l.skipped[n] { continue }
+            if l.leaves[n] is .If(check, _, yes, _) {
+                let from = (l.starts[n] + code.size(n.to_u32())).to_i64()
+                let distance = l.target(n, check, yes).to_i64() - from
+                let reach: i64 = if check.of_a_bit() { 1 << 13 } else { 1 << 18 }
+                if distance >= reach - 8 || -distance >= reach - 8 {
+                    l.long[n] = true
+                    grown = true
+                }
+            }
+        }
+    }
+    l
+}
+
+@overflow(wrap)
+priv fn words_between(from: u32, to: u32) -> u32 { to - from }
+
+priv fn branch_to(mut words: Vec<u32>, mut cross: Vec<Cross>, to: u32) {
+    cross.push(Cross { at: words.len().to_u32(), to, field: .Jump })
+    words.push(0x1400_0000 | words_between(words.len().to_u32(), to) & 0x03ff_ffff)
+}
+
+/// The function's bytes, tables and literals after the code, and its relocations.
+priv fn assemble_pieces(
+    jumps: [Vec<u32>], code: Pieces, fixes: [(u32, Fix)], literals: [Literal], split: u64, large: bool, detached: bool
+) -> Code fails { Refused } {
+    let l = lay_out(code, split, large, detached)
+    let words: Vec<u32> = Vec.with_capacity(l.end.to_u64() + 64)
+    let relocs: Vec<Reloc> = []
+    let cross: Vec<Cross> = []
+    let literal_uses: Vec<(u32, u32)> = []
+    // Jump tables, and where each goes.
+    let tables: Vec<(u32, u32)> = []
+    let table_at = l.end
+    let pending: Vec<(u32, u32)> = []
+    let shift: u32 = 0
+    let hot: u32 = 0
+    let boundary = if split < code.pieces.len() { l.starts[split] } else { l.end }
+    for n in 0..code.pieces.len() {
+        if n == split {
+            for to in l.islands { branch_to(mut words, mut cross, l.at(to)) }
+            if detached {
+                finish_fragment(mut words, mut cross, pending, literal_uses, literals, jumps, code, l, boundary, 0)?
+                pending.clear()
+                literal_uses.clear()
+                while words.len() % 4 != 0 { words.push(0) }
+                hot = words.len().to_u32()
+                shift = hot - boundary
+                // Hot jumps were written using the cold fragment's original coordinates.
+                for c in mut cross {
+                    if c.field == .Jump && c.to >= boundary { c.to += shift }
+                }
+            }
+        }
+        if l.skipped[n] { continue }
+        let p = code.pieces[n]
+        let here = words.len().to_u32()
+        for word in code.words[p.start.to_u64()..p.end.to_u64()] { words.push(word) }
+        for (at, was) in fixes[p.fixes..] {
+            // In what another block does for this one.
+            if at >= p.end { break }
+            let offset = here + at - p.start
+            // Sharing an ending may ask more of its calls.
+            match code.fixes.lookup(at) ?? was {
+                .Literal(which) => literal_uses.push((offset, which))
+                .Reloc(kind, target) => relocs.push(Reloc { offset: offset * 4, kind, target })
+            }
+        }
+        match l.leaves[n] {
+            .Done => {}
+            .Jump(to) => if l.next[n] != to { branch_to(mut words, mut cross, shifted(l.at(to), boundary, shift)) }
+            .If(check, r, yes, no) => {
+                if l.long[n] {
+                    words.push(branch(check.not(), r, 2))
+                    branch_to(mut words, mut cross, shifted(l.at(yes), boundary, shift))
+                } else {
+                    let (at, to) = (words.len().to_u32(), shifted(l.target(n, check, yes), boundary, shift))
+                    cross.push(Cross { at, to, field: .Near })
+                    words.push(branch(check, r, words_between(at, to)))
+                }
+                if l.next[n] != no { branch_to(mut words, mut cross, shifted(l.at(no), boundary, shift)) }
+            }
+            .Table(table, r) => {
+                let count = jumps[table.to_u64()].len().to_u32() - 1
+                if count >= 4096 { fail refuse("a switch this large") }
+                let default = l.at(code.block(jumps[table.to_u64()][0]))
+                if detached {
+                    words.push(0x7100_001f | count << 10 | r << 5)
+                    words.push(branch(Check.Flags(IF_HS).not(), 0, 2))
+                    branch_to(mut words, mut cross, shifted(default, boundary, shift))
+                    pending.push((table, words.len().to_u32()))
+                    table_dispatch(mut words, 0x1000_0010, r)
+                    continue
+                }
+                put_table_jump(mut words, mut cross, r, count, default, table_at, large)?
+                tables.push((table, table_at))
+                table_at += count
+            }
+        }
+    }
+    if detached {
+        finish_fragment(mut words, mut cross, pending, literal_uses, literals, jumps, code, l, boundary, shift)?
+        cross.retain { c => (c.at < hot) != (c.to < hot) }
+        for c in cross { assert c.field == .Jump }
+        return Code { bytes: bytes_of(words), hot: 4 * hot, cross, relocs, counts: Counts {}, detached: true }
+    }
+    for (table, at) in tables {
+        for b in jumps[table.to_u64()][1..] {
+            let to = l.at(code.block(b))
+            cross.push(Cross { at: words.len().to_u32(), to, field: .Entry })
+            words.push(words_between(at, to) << 2)
+        }
+    }
+    put_literals(mut words, mut cross, literals, literal_uses)?
+    let hot = if split < code.pieces.len() { l.starts[split] } else { words.len().to_u32() }
+    cross.retain { c => (c.at < hot) != (c.to < hot) }
+    Code { bytes: bytes_of(words), hot: 4 * hot, cross, relocs, counts: Counts {} }
+}
+
+/// cmp r, #count; b.hs default; adr x16, table; ldrsw x17, [x16, r, lsl 2]; add x16, x16, x17;
+/// br x16
+priv fn put_table_jump(
+    mut words: Vec<u32>, mut cross: Vec<Cross>, r: u32, count: u32, default: u32, table: u32, large: bool
+) fails { Refused } {
+    words.push(0x7100_001f | count << 10 | r << 5)
+    cross.push(Cross { at: words.len().to_u32(), to: default, field: .Near })
+    words.push(branch(.Flags(IF_HS), 0, words_between(words.len().to_u32(), default)))
+    let d = (table - words.len().to_u32()) * 4
+    if large {
+        // From here, in two steps.
+        words.push(0x1000_0010)
+        words.push(0x9140_0210 | (d >> 12) << 10)
+        words.push(0x9100_0210 | (d & 0xfff) << 10)
+    } else {
+        if d >= 1 << 20 { fail refuse("a function this large") }
+        cross.push(Cross { at: words.len().to_u32(), to: table, field: .Near })
+        words.push(0x1000_0010 | (d >> 2 & 0x7_ffff) << 5)
+    }
+    table_tail(mut words, r)
+}
+
+priv fn table_dispatch(mut words: Vec<u32>, adr: u32, r: u32) {
+    words.push(adr)
+    table_tail(mut words, r)
+}
+
+priv fn table_tail(mut words: Vec<u32>, r: u32) {
+    words.push(0xb8a0_5a11 | r << 16)
+    words.push(0x8b11_0210)
+    words.push(0xd61f_0200)
+}
+
+priv fn shifted(to: u32, boundary: u32, shift: u32) -> u32 {
+    if to >= boundary { to + shift } else { to }
+}
+
+/// A detached fragment keeps its own PC-relative literals and jump tables. A table entry that
+/// names the other fragment lands on a local branch, so all cross-fragment fixups are B instructions.
+priv fn finish_fragment(
+    mut words: Vec<u32>, mut cross: Vec<Cross>, tables: [(u32, u32)], uses: [(u32, u32)], literals: [Literal],
+    jumps: [Vec<u32>], code: Pieces, l: Layout, boundary: u32, shift: u32
+) fails { Refused } {
+    for (table, adr) in tables {
+        let at = words.len().to_u32()
+        let distance = (at - adr) * 4
+        if distance >= 1 << 20 { fail refuse("a jump table this far away") }
+        words[adr.to_u64()] |= distance >> 2 << 5
+        let targets = jumps[table.to_u64()]
+        for _ in targets[1..] { words.push(0) }
+        for n in 1..targets.len() {
+            let target = l.at(code.block(targets[n]))
+            let to = shifted(target, boundary, shift)
+            let entry = to
+            if (adr < boundary) != (target < boundary) {
+                entry = words.len().to_u32()
+                branch_to(mut words, mut cross, to)
+            }
+            words[at.to_u64() + n - 1] = words_between(at, entry) << 2
+        }
+    }
+    let local: Vec<Literal> = []
+    let indices: Map<u32, u32> = Map.new()
+    let loads: Vec<(u32, u32)> = []
+    for (at, which) in uses {
+        if !indices.contains(which) {
+            indices.insert(which, local.len().to_u32())
+            local.push(literals[which.to_u64()])
+        }
+        loads.push((at, indices.lookup(which) ?? 0))
+    }
+    let same: Vec<Cross> = []
+    put_literals(mut words, mut same, local, loads)?
+}
+
+/// Literals, widest first so each is aligned, and the loads that name them.
+priv fn put_literals(
+    mut words: Vec<u32>, mut cross: Vec<Cross>, literals: [Literal], uses: [(u32, u32)]
+) fails { Refused } {
+    let places = Vec.filled(literals.len, 0u32)
+    for size in [16u8, 8, 4] {
+        for n in 0..literals.len {
+            let literal = literals[n]
+            if literal.size != size { continue }
+            while words.len() % (size.to_u64() / 4) != 0 { words.push(0) }
+            places[n] = words.len().to_u32()
+            words.push(literal.low.to_u32())
+            if size >= 8 { words.push((literal.low >> 32).to_u32()) }
+            if size == 16 {
+                words.push(literal.high.to_u32())
+                words.push((literal.high >> 32).to_u32())
+            }
+        }
+    }
+    for (at, n) in uses {
+        let d = places[n.to_u64()] - at
+        if d >= 1 << 18 { fail refuse("literals this far away") }
+        words[at.to_u64()] |= d << 5
+        cross.push(Cross { at, to: places[n.to_u64()], field: .Near })
+    }
+}
+
+priv fn bytes_of(words: [u32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(words.len * 4)
+    for word in words { bytes.push_u32_le(word) }
+    bytes
+}
+
+priv fn branch(check: Check, r: u32, distance: u32) -> u32 {
+    let near = (distance & 0x7_ffff) << 5
+    match check {
+        .Flags(c) => 0x5400_0000 | near | c.code
+        .Zero(wide) => 0x3400_0000 | (if wide { WIDE } else { 0 }) | near | r
+        .NonZero(wide) => 0x3500_0000 | (if wide { WIDE } else { 0 }) | near | r
+        .BitClear(n) => 0x3600_0000 | tested_bit(n) | (distance & 0x3fff) << 5 | r
+        .BitSet(n) => 0x3700_0000 | tested_bit(n) | (distance & 0x3fff) << 5 | r
+    }
+}
+
+priv fn tested_bit(n: u8) -> u32 { (n >> 5).to_u32() << 31 | (n & 31).to_u32() << 19 }
+
+/// A function that is a jump to the address stored at symbol `slot`.
+fn jump_through(slot: u32) -> Code {
+    // adrp x16, slot; ldr x16, [x16, slot]; br x16
+    Code {
+        bytes: bytes_of([0x9000_0010, 0xf940_0210, 0xd61f_0200])
+        hot: 12
+        relocs: [Reloc { offset: 0, kind: .Page, target: .Sym(slot) }, Reloc { offset: 4, kind: .PageOffset8, target: .Sym(slot) }]
+        counts: Counts {}
+    }
+}
+
+priv fn int_pair(n: u32) -> u32 { 0xa900_0000 | (2 + 2 * n) << 15 | (2 * n + 1) << 10 | SP << 5 | (2 * n) }
+priv fn float_pair(n: u32) -> u32 { 0xad00_0000 | (2 * n) << 15 | (2 * n + 1) << 10 | SP << 5 | (2 * n) }
+
+/// Calls `sym` and restores everything it may change but its result.
+fn thunk(sym: u32, returned: Returns, keep: Keep, given: Given, trim: bool) -> Code {
+    // The frame record, x0..x15, then the floats, each pair in its own place.
+    let words: Vec<u32> = [0xa9b7_7bfd, 0x9100_03fd]
+    let ints = if trim && returned is .Pair { keep.ints & ~1 } else { keep.ints }
+    for n in 0..8u32 {
+        if ints >> n & 1 != 0 { words.push(int_pair(n)) }
+    }
+    // Start the vector frame at its first live pair. Every pair retains its
+    // original address relative to x29. SP remains 16-byte aligned at the call.
+    let first = if trim && keep.floats != 0 { keep.floats.trailing_zeros() } else { 0 }
+    let frame = 512 - 32 * first
+    let fold_pop = trim && !(first == 0 && returned is .Float)
+    if !trim && keep.floats != 0 { add_immediate(mut words, true, SP, SP, frame) }
+    for n in first..16u32 {
+        if keep.floats >> n & 1 == 0 { continue }
+        let pair = float_pair(n) - (2 * first << 15)
+        let push = if trim && n == first { 0x0080_0000 | ((128 - frame / 16) << 15) } else { 0 }
+        words.push(pair | push)
+    }
+    for to in 0..8u32 {
+        let what = given.what[to.to_u64()]
+        if what >= GIVEN_REGISTER {
+            words.push(0xaa00_03e0 | (what - GIVEN_REGISTER).to_u32() << 16 | to)
+        } else if what != 0 {
+            put_integer(mut words, to, what.to_u64() - 1)
+        }
+    }
+    let call = words.len().to_u32() * 4
+    words.push(0x9400_0000)
+    let load: u32 = 1 << 22
+    for n in first..16u32 {
+        if keep.floats >> n & 1 == 0 || (fold_pop && n == first) { continue }
+        // ldr q1, [sp, #16]
+        let pair = float_pair(n) - (2 * first << 15)
+        words.push(if n == 0 && returned is .Float { 0x3dc0_0000 | 1 << 10 | SP << 5 | 1 } else { pair | load })
+    }
+    if keep.floats != 0 {
+        if fold_pop {
+            // ldp qFirst, qNext, [sp], #frame
+            words.push((float_pair(first) - (2 * first << 15) - 0x0080_0000) | load | (frame / 16 << 15))
+        } else {
+            add_immediate(mut words, false, SP, SP, frame)
+        }
+    }
+    for n in 0..8u32 {
+        if ints >> n & 1 == 0 { continue }
+        // ldr x1, [sp, #24]
+        if n == 0 && returned is .Int { words.push(0xf940_0000 | 3 << 10 | SP << 5 | 1) }
+            else if !(n == 0 && returned is .Pair) { words.push(int_pair(n) | load) }
+    }
+    words.push(0xa8c9_7bfd)
+    words.push(0xd65f_03c0)
+    let hot = 4 * words.len().to_u32()
+    Code { bytes: bytes_of(words), hot, relocs: [Reloc { offset: call, kind: .Branch, target: .Sym(sym) }], counts: Counts {} }
+}
+
+test "detached switch branches and literals stay in reach of both fragments" {
+    let ret = 0xd65f_03c0u32
+    let load = 0x5800_0000u32
+    let fixes: Vec<(u32, Fix)> = [(0, .Literal(0)), (2, .Literal(0))]
+    let code = Pieces.new([load, ret, load, ret], fixes, [
+        Piece { start: 0, end: 1, fixes: 0, leave: .Table(0, 0) },
+        Piece { start: 1, end: 2, fixes: 1, leave: .Done },
+        Piece { start: 2, end: 3, fixes: 1, leave: .If(.BitClear(0), 0, 1, 3) },
+        Piece { start: 3, end: 4, fixes: 2, leave: .Done }
+    ], Set.new())
+    let result = assemble_pieces([[2, 1, 2]], code, fixes, [Literal { low: 42, high: 0, size: 8 }], 2, false, true)?
+    assert result.hot == 64
+    assert result.cross.len() == 3
+    assert result.cross[0].at == 3 && result.cross[0].to == 16
+    assert result.cross[1].at == 11 && result.cross[1].to == 16
+    assert result.cross[2].at == 18 && result.cross[2].to == 8
+    assert std.bytes.load_u32_le(result.bytes, 12 * 4) == 42
+    assert std.bytes.load_u32_le(result.bytes, 20 * 4) == 42
+}
+
+test "allocated transfer pairs preserve slot and register order" {
+    let load: u32 = 0xf940_0000 | SP << 5
+    let store: u32 = 0xf900_0000 | SP << 5
+    assert allocated_pair(load | 63 << 10 | 6, load | 64 << 10 | 7) ==
+        .Some(0xa940_0000 | 63 << 15 | 7 << 10 | SP << 5 | 6)
+    assert allocated_pair(store | 4 << 10 | 7, store | 3 << 10 | 6) ==
+        .Some(0xa900_0000 | 3 << 15 | 7 << 10 | SP << 5 | 6)
+    assert allocated_pair(load | 64 << 10 | 6, load | 65 << 10 | 7).is_none()
+    assert allocated_pair(load | 6, load | 1 << 10 | 6).is_none()
+    assert allocated_pair(load | 6, store | 1 << 10 | 7).is_none()
+    let record: u32 = 0xf940_0000 | 28 << 5
+    assert allocated_pair(record | 28, record | 1 << 10 | 7).is_none()
+    let e = Emitter {
+        words: [], fixes: [], guard_traps: Set.new(), literals: [], literal_index: Map.new()
+        large: false, outgoing: 0, locals: 0, save: 0, spills: 0, link: NONE
+        linked: false, saved: [], wide_saves: false
+    }
+    e.transfer_word(record | 6, .Record(.Register))
+    e.transfer_word(record | 1 << 10 | 7, .Record(.Machine))
+    assert e.words.len() == 2
+}
+
+test "own-call thunks preserve vector slots while folding the stack adjustment" {
+    let given = Given {}
+    let keep = Keep { ints: 1, floats: (1 << 3) | (1 << 5) }
+    let code = thunk(17, .Pair, keep, given, true)
+    assert code.hot == thunk(17, .Pair, keep, given, false).hot - 12
+    assert code.relocs[0].offset == 16
+    // stp q6,q7,[sp,#-416]!; stp q10,q11,[sp,#64]
+    assert std.bytes.load_u32_le(code.bytes, 8) == 0xadb3_1fe6
+    assert std.bytes.load_u32_le(code.bytes, 12) == 0xad02_2fea
+    // ldp q10,q11,[sp,#64]; ldp q6,q7,[sp],#416
+    assert std.bytes.load_u32_le(code.bytes, 20) == 0xad42_2fea
+    assert std.bytes.load_u32_le(code.bytes, 24) == 0xaccd_1fe6
+
+    let float_result = Keep { ints: 0, floats: 1 }
+    let code = thunk(17, .Float, float_result, given, true)
+    assert code.hot == thunk(17, .Float, float_result, given, false).hot - 4
+    assert std.bytes.load_u32_le(code.bytes, 8) == 0xadb0_07e0
+    // The return in q0 survives the restore of q1 and the stack pointer.
+    assert std.bytes.load_u32_le(code.bytes, 16) == 0x3dc0_07e1
+    assert std.bytes.load_u32_le(code.bytes, 20) == 0x9108_03ff
+}
+
+test "allocated transfer pairing respects 32-bit reach and emission boundaries" {
+    let load: u32 = 0xb940_0000 | 28 << 5
+    let store: u32 = 0xb900_0000 | 28 << 5
+    assert allocated_pair(load | 63 << 10 | 7, load | 64 << 10 | 8) ==
+        .Some(0x2940_0000 | 63 << 15 | 8 << 10 | 28 << 5 | 7)
+    assert allocated_pair(load | 64 << 10 | 7, load | 65 << 10 | 8).is_none()
+    assert allocated_pair(load | 7, load | 1 << 10 | 28).is_none()
+    assert allocated_pair(store | 28, store | 1 << 10 | 28) ==
+        .Some(0x2900_0000 | 28 << 10 | 28 << 5 | 28)
+    let e = Emitter {
+        words: [], fixes: [], guard_traps: Set.new(), literals: [], literal_index: Map.new()
+        large: false, outgoing: 0, locals: 0, save: 0, spills: 0, link: NONE
+        linked: false, saved: [], wide_saves: false
+    }
+    e.transfer_word(load | 7, .Record(.Register))
+    e.push(store | 7)
+    e.transfer_word(load | 1 << 10 | 8, .Record(.Register))
+    assert e.words.len() == 3
+    e.transfer_word(load | 2 << 10 | 9, .Home)
+    assert e.words.len() == 4
+}

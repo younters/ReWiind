@@ -1,0 +1,833 @@
+/// Writes WebAssembly functions and relocatable object files (linking v2, spec 05g §1 and §3),
+/// which `wasm-ld` links with the runtime and the generated crate, without Clang.
+namespace wasm_emit
+
+@derive(Copy, Eq, Hash)
+enum ValType { I32, I64, F64, V128 }
+
+fn ValType.code(ty: ValType) -> u8 {
+    match ty {
+        .I32 => 0x7f
+        .I64 => 0x7e
+        .F64 => 0x7c
+        .V128 => 0x7b
+    }
+}
+
+/// What a block leaves on the stack.
+@derive(Copy, Eq)
+enum BlockType { Empty, I32, I64, V128 }
+
+fn BlockType.code(ty: BlockType) -> u8 {
+    match ty {
+        .Empty => 0x40
+        .I32 => 0x7f
+        .I64 => 0x7e
+        .V128 => 0x7b
+    }
+}
+
+@derive(Eq, Hash)
+struct FuncType {
+    params: Vec<ValType>
+    results: Vec<ValType>
+}
+
+/// A function or a global: its place in the symbol table and among its kind.
+@derive(Copy, Eq, std.Default)
+struct Function {
+    sym: u32
+    index: u32
+}
+
+@derive(Copy, Eq)
+enum RelocKind {
+    FunctionIndexLeb, TableIndexSleb, TableIndexI32, MemoryAddrSleb, MemoryAddrI32, TypeIndexLeb, GlobalIndexLeb, TableNumberLeb
+}
+
+fn RelocKind.code(kind: RelocKind) -> u8 {
+    match kind {
+        .FunctionIndexLeb => 0
+        .TableIndexSleb => 1
+        .TableIndexI32 => 2
+        .MemoryAddrSleb => 4
+        .MemoryAddrI32 => 5
+        .TypeIndexLeb => 6
+        .GlobalIndexLeb => 7
+        .TableNumberLeb => 20
+    }
+}
+
+@derive(Copy)
+struct Reloc {
+    kind: RelocKind
+    offset: u32
+    /// A symbol, or a type for `TypeIndexLeb`.
+    index: u32
+    addend: i32
+}
+
+/// A function being written: its locals, its code and what the linker fills in.
+struct FuncBody {
+    param_count: u32
+    locals: Vec<ValType>
+    code: Vec<u8>
+    relocs: Vec<Reloc>
+    depth: u32
+}
+
+fn FuncBody.new(param_count: u32) -> FuncBody {
+    FuncBody { param_count, locals: [], code: [], relocs: [], depth: 0 }
+}
+
+/// A new local variable's index.
+fn FuncBody.alloc_local(mut f: FuncBody, ty: ValType) -> u32 {
+    f.locals.push(ty)
+    f.param_count + f.locals.len().to_u32() - 1
+}
+
+/// The label, from here, of the block that opened at `depth`, counted with it open.
+fn FuncBody.rel_depth(f: FuncBody, depth: u32) -> u32 {
+    assert depth <= f.depth
+    f.depth - depth
+}
+
+fn FuncBody.byte(mut f: FuncBody, b: u8) { f.code.push_byte(b) }
+
+fn FuncBody.number(mut f: FuncBody, value: u32) { push_unsigned(mut f.code, value) }
+
+/// A number that the linker replaces.
+fn FuncBody.patched(mut f: FuncBody, kind: RelocKind, index: u32, value: u32) {
+    let offset = f.code.len().to_u32()
+    push_fixed(mut f.code, value)
+    f.relocs.push(Reloc { kind, offset, index, addend: 0 })
+}
+
+fn FuncBody.block(mut f: FuncBody, ty: BlockType) -> u32 {
+    f.byte(0x02)
+    f.byte(ty.code())
+    f.depth += 1
+    f.depth
+}
+
+fn FuncBody.loop_(mut f: FuncBody, ty: BlockType) -> u32 {
+    f.byte(0x03)
+    f.byte(ty.code())
+    f.depth += 1
+    f.depth
+}
+
+fn FuncBody.if_(mut f: FuncBody, ty: BlockType) -> u32 {
+    f.byte(0x04)
+    f.byte(ty.code())
+    f.depth += 1
+    f.depth
+}
+
+fn FuncBody.else_(mut f: FuncBody) { f.byte(0x05) }
+
+fn FuncBody.end(mut f: FuncBody) {
+    f.byte(0x0b)
+    f.depth = f.depth - 1
+}
+
+/// Mark what follows as rarely reached (see `branch_hints`). A `nop` costs nothing.
+fn FuncBody.cold(mut f: FuncBody) { f.byte(0x01) }
+
+/// Like `br_if`, for a branch that is rarely taken to a place that is not itself cold.
+fn FuncBody.br_if_rare(mut f: FuncBody, rel: u32) {
+    f.byte(0x01)
+    f.br_if(rel)
+}
+
+fn FuncBody.br(mut f: FuncBody, rel: u32) {
+    f.byte(0x0c)
+    f.number(rel)
+}
+
+fn FuncBody.br_if(mut f: FuncBody, rel: u32) {
+    f.byte(0x0d)
+    f.number(rel)
+}
+
+/// Branches to the block that opened at `depth`.
+fn FuncBody.br_to(mut f: FuncBody, depth: u32) {
+    let rel = f.rel_depth(depth)
+    f.br(rel)
+}
+
+fn FuncBody.br_if_to(mut f: FuncBody, depth: u32) {
+    let rel = f.rel_depth(depth)
+    f.br_if(rel)
+}
+
+fn FuncBody.br_if_rare_to(mut f: FuncBody, depth: u32) {
+    let rel = f.rel_depth(depth)
+    f.br_if_rare(rel)
+}
+
+fn FuncBody.br_table(mut f: FuncBody, targets: [u32], default: u32) {
+    f.byte(0x0e)
+    f.number(targets.len().to_u32())
+    for target in targets {
+        f.number(target)
+    }
+    f.number(default)
+}
+
+/// Calls a function of this object or an import.
+fn FuncBody.invoke(mut f: FuncBody, to: Function) {
+    f.byte(0x10)
+    f.patched(.FunctionIndexLeb, to.sym, to.index)
+}
+
+fn FuncBody.return_call(mut f: FuncBody, to: Function) {
+    f.byte(0x12)
+    f.patched(.FunctionIndexLeb, to.sym, to.index)
+}
+
+fn FuncBody.args(mut f: FuncBody, locals: [u32]) { for local in locals { f.local_get(local) } }
+
+fn FuncBody.call_indirect(mut f: FuncBody, signature: u32, table: u32) {
+    f.byte(0x11)
+    f.patched(.TypeIndexLeb, signature, signature)
+    f.patched(.TableNumberLeb, table, 0)
+}
+
+fn FuncBody.return_call_indirect(mut f: FuncBody, signature: u32, table: u32) {
+    f.byte(0x13)
+    f.patched(.TypeIndexLeb, signature, signature)
+    f.patched(.TableNumberLeb, table, 0)
+}
+
+fn FuncBody.return_(mut f: FuncBody) { f.byte(0x0f) }
+fn FuncBody.unreachable(mut f: FuncBody) { f.byte(0x00) }
+fn FuncBody.drop_(mut f: FuncBody) { f.byte(0x1a) }
+fn FuncBody.select(mut f: FuncBody) { f.byte(0x1b) }
+
+fn FuncBody.local_get(mut f: FuncBody, idx: u32) {
+    f.byte(0x20)
+    f.number(idx)
+}
+
+fn FuncBody.local_set(mut f: FuncBody, idx: u32) {
+    f.byte(0x21)
+    f.number(idx)
+}
+
+fn FuncBody.local_tee(mut f: FuncBody, idx: u32) {
+    f.byte(0x22)
+    f.number(idx)
+}
+
+fn FuncBody.global_get(mut f: FuncBody, global: Function) {
+    f.byte(0x23)
+    f.patched(.GlobalIndexLeb, global.sym, global.index)
+}
+
+fn FuncBody.global_set(mut f: FuncBody, global: Function) {
+    f.byte(0x24)
+    f.patched(.GlobalIndexLeb, global.sym, global.index)
+}
+
+fn FuncBody.memop(mut f: FuncBody, opcode: u8, align: u32, offset: u32) {
+    f.byte(opcode)
+    f.number(align)
+    f.number(offset)
+}
+
+fn FuncBody.i32_load(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x28, align, offset) }
+fn FuncBody.i64_load(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x29, align, offset) }
+fn FuncBody.i32_load8_u(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x2d, align, offset) }
+fn FuncBody.i32_load16_u(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x2f, align, offset) }
+fn FuncBody.i32_store(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x36, align, offset) }
+fn FuncBody.i64_store(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x37, align, offset) }
+fn FuncBody.i32_store8(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x3a, align, offset) }
+fn FuncBody.i32_store16(mut f: FuncBody, align: u32, offset: u32) { f.memop(0x3b, align, offset) }
+
+fn FuncBody.i32_const(mut f: FuncBody, value: i32) {
+    f.byte(0x41)
+    push_signed(mut f.code, value.to_i64())
+}
+
+fn FuncBody.i32_const_memory_addr(mut f: FuncBody, sym: u32, addend: i32) {
+    f.byte(0x41)
+    let offset = f.code.len().to_u32()
+    push_fixed(mut f.code, addend.to_u32())
+    f.relocs.push(Reloc { kind: .MemoryAddrSleb, offset, index: sym, addend: addend })
+}
+
+fn FuncBody.i32_const_table_index(mut f: FuncBody, sym: u32) {
+    f.byte(0x41)
+    let offset = f.code.len().to_u32()
+    push_fixed(mut f.code, 0)
+    f.relocs.push(Reloc { kind: .TableIndexSleb, offset, index: sym, addend: 0 })
+}
+
+fn FuncBody.i64_const(mut f: FuncBody, value: i64) {
+    f.byte(0x42)
+    push_signed(mut f.code, value)
+}
+
+fn FuncBody.f64_const(mut f: FuncBody, value: f64) {
+    f.byte(0x44)
+    f.code.push_u64_le(value.to_bits())
+}
+
+fn FuncBody.i32_eqz(mut f: FuncBody) { f.byte(0x45) }
+fn FuncBody.i32_eq(mut f: FuncBody) { f.byte(0x46) }
+fn FuncBody.i32_ne(mut f: FuncBody) { f.byte(0x47) }
+fn FuncBody.i32_lt_s(mut f: FuncBody) { f.byte(0x48) }
+fn FuncBody.i32_lt_u(mut f: FuncBody) { f.byte(0x49) }
+fn FuncBody.i32_gt_s(mut f: FuncBody) { f.byte(0x4a) }
+fn FuncBody.i32_gt_u(mut f: FuncBody) { f.byte(0x4b) }
+fn FuncBody.i32_le_s(mut f: FuncBody) { f.byte(0x4c) }
+fn FuncBody.i32_le_u(mut f: FuncBody) { f.byte(0x4d) }
+fn FuncBody.i32_ge_s(mut f: FuncBody) { f.byte(0x4e) }
+fn FuncBody.i32_ge_u(mut f: FuncBody) { f.byte(0x4f) }
+fn FuncBody.i64_eqz(mut f: FuncBody) { f.byte(0x50) }
+fn FuncBody.i64_eq(mut f: FuncBody) { f.byte(0x51) }
+fn FuncBody.i64_ne(mut f: FuncBody) { f.byte(0x52) }
+fn FuncBody.i64_lt_s(mut f: FuncBody) { f.byte(0x53) }
+fn FuncBody.i64_lt_u(mut f: FuncBody) { f.byte(0x54) }
+fn FuncBody.i64_gt_u(mut f: FuncBody) { f.byte(0x56) }
+fn FuncBody.i64_le_u(mut f: FuncBody) { f.byte(0x58) }
+fn FuncBody.i64_ge_u(mut f: FuncBody) { f.byte(0x5a) }
+fn FuncBody.f64_eq(mut f: FuncBody) { f.byte(0x61) }
+fn FuncBody.f64_lt(mut f: FuncBody) { f.byte(0x63) }
+fn FuncBody.f64_gt(mut f: FuncBody) { f.byte(0x64) }
+fn FuncBody.f64_ge(mut f: FuncBody) { f.byte(0x66) }
+fn FuncBody.i32_clz(mut f: FuncBody) { f.byte(0x67) }
+fn FuncBody.i32_ctz(mut f: FuncBody) { f.byte(0x68) }
+fn FuncBody.i32_add(mut f: FuncBody) { f.byte(0x6a) }
+fn FuncBody.i32_sub(mut f: FuncBody) { f.byte(0x6b) }
+fn FuncBody.i32_mul(mut f: FuncBody) { f.byte(0x6c) }
+fn FuncBody.i32_div_s(mut f: FuncBody) { f.byte(0x6d) }
+fn FuncBody.i32_div_u(mut f: FuncBody) { f.byte(0x6e) }
+fn FuncBody.i32_and(mut f: FuncBody) { f.byte(0x71) }
+fn FuncBody.i32_or(mut f: FuncBody) { f.byte(0x72) }
+fn FuncBody.i32_xor(mut f: FuncBody) { f.byte(0x73) }
+fn FuncBody.i32_shl(mut f: FuncBody) { f.byte(0x74) }
+fn FuncBody.i32_shr_s(mut f: FuncBody) { f.byte(0x75) }
+fn FuncBody.i32_shr_u(mut f: FuncBody) { f.byte(0x76) }
+fn FuncBody.i32_rotl(mut f: FuncBody) { f.byte(0x77) }
+fn FuncBody.i32_rotr(mut f: FuncBody) { f.byte(0x78) }
+fn FuncBody.i64_add(mut f: FuncBody) { f.byte(0x7c) }
+fn FuncBody.i64_sub(mut f: FuncBody) { f.byte(0x7d) }
+fn FuncBody.i64_mul(mut f: FuncBody) { f.byte(0x7e) }
+fn FuncBody.i64_div_u(mut f: FuncBody) { f.byte(0x80) }
+fn FuncBody.i64_and(mut f: FuncBody) { f.byte(0x83) }
+fn FuncBody.i64_or(mut f: FuncBody) { f.byte(0x84) }
+fn FuncBody.i64_xor(mut f: FuncBody) { f.byte(0x85) }
+fn FuncBody.i64_rotl(mut f: FuncBody) { f.byte(0x89) }
+fn FuncBody.i64_shl(mut f: FuncBody) { f.byte(0x86) }
+fn FuncBody.i64_shr_s(mut f: FuncBody) { f.byte(0x87) }
+fn FuncBody.i64_shr_u(mut f: FuncBody) { f.byte(0x88) }
+fn FuncBody.f32_add(mut f: FuncBody) { f.byte(0x92) }
+fn FuncBody.f32_sub(mut f: FuncBody) { f.byte(0x93) }
+fn FuncBody.f32_mul(mut f: FuncBody) { f.byte(0x94) }
+fn FuncBody.f32_div(mut f: FuncBody) { f.byte(0x95) }
+fn FuncBody.f64_add(mut f: FuncBody) { f.byte(0xa0) }
+fn FuncBody.f64_sub(mut f: FuncBody) { f.byte(0xa1) }
+fn FuncBody.f64_mul(mut f: FuncBody) { f.byte(0xa2) }
+fn FuncBody.f64_div(mut f: FuncBody) { f.byte(0xa3) }
+fn FuncBody.f64_sqrt(mut f: FuncBody) { f.byte(0x9f) }
+fn FuncBody.i32_wrap_i64(mut f: FuncBody) { f.byte(0xa7) }
+fn FuncBody.i32_trunc_f64_s(mut f: FuncBody) { f.byte(0xaa) }
+fn FuncBody.i64_extend_i32_s(mut f: FuncBody) { f.byte(0xac) }
+fn FuncBody.i64_extend_i32_u(mut f: FuncBody) { f.byte(0xad) }
+fn FuncBody.f32_demote_f64(mut f: FuncBody) { f.byte(0xb6) }
+fn FuncBody.f64_promote_f32(mut f: FuncBody) { f.byte(0xbb) }
+fn FuncBody.i32_reinterpret_f32(mut f: FuncBody) { f.byte(0xbc) }
+fn FuncBody.i64_reinterpret_f64(mut f: FuncBody) { f.byte(0xbd) }
+fn FuncBody.f32_reinterpret_i32(mut f: FuncBody) { f.byte(0xbe) }
+fn FuncBody.f64_reinterpret_i64(mut f: FuncBody) { f.byte(0xbf) }
+fn FuncBody.i32_extend8_s(mut f: FuncBody) { f.byte(0xc0) }
+fn FuncBody.i32_extend16_s(mut f: FuncBody) { f.byte(0xc1) }
+
+// --- Wasm SIMD128 (`0xfd` prefix) ---
+
+fn FuncBody.simd_op(mut f: FuncBody, op: u32) {
+    f.byte(0xfd)
+    f.number(op)
+}
+
+fn FuncBody.v128_load(mut f: FuncBody, align: u32, offset: u32) {
+    f.simd_op(0x00)
+    f.number(align)
+    f.number(offset)
+}
+
+fn FuncBody.v128_store(mut f: FuncBody, align: u32, offset: u32) {
+    f.simd_op(0x0b)
+    f.number(align)
+    f.number(offset)
+}
+
+/// Load 64 bits into both halves of a `v128`.
+fn FuncBody.v128_load64_splat(mut f: FuncBody, align: u32, offset: u32) {
+    f.simd_op(0x0a)
+    f.number(align)
+    f.number(offset)
+}
+
+/// Store 64-bit lane `lane` of a `v128`.
+fn FuncBody.v128_store64_lane(mut f: FuncBody, align: u32, offset: u32, lane: u8) {
+    f.simd_op(0x5b)
+    f.number(align)
+    f.number(offset)
+    f.byte(lane)
+}
+
+fn FuncBody.v128_const(mut f: FuncBody, bytes: [u8; 16]) {
+    f.simd_op(0x0c)
+    f.code.push_bytes(bytes)
+}
+
+fn FuncBody.i8x16_shuffle(mut f: FuncBody, lanes: [u8; 16]) {
+    f.simd_op(0x0d)
+    f.code.push_bytes(lanes)
+}
+
+fn FuncBody.i32x4_splat(mut f: FuncBody) { f.simd_op(0x11) }
+
+fn FuncBody.i32x4_extract_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x1b)
+    f.byte(lane)
+}
+
+fn FuncBody.i32x4_replace_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x1c)
+    f.byte(lane)
+}
+
+fn FuncBody.f32x4_extract_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x1f)
+    f.byte(lane)
+}
+
+fn FuncBody.f32x4_replace_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x20)
+    f.byte(lane)
+}
+
+fn FuncBody.v128_bitselect(mut f: FuncBody) { f.simd_op(0x52) }
+fn FuncBody.i64x2_extend_low_i32x4_s(mut f: FuncBody) { f.simd_op(0xc7) }
+fn FuncBody.i64x2_extend_low_i32x4_u(mut f: FuncBody) { f.simd_op(0xc9) }
+fn FuncBody.i64x2_shr_u(mut f: FuncBody) { f.simd_op(0xcd) }
+fn FuncBody.i64x2_splat(mut f: FuncBody) { f.simd_op(0x12) }
+fn FuncBody.f32x4_splat(mut f: FuncBody) { f.simd_op(0x13) }
+fn FuncBody.f64x2_splat(mut f: FuncBody) { f.simd_op(0x14) }
+
+fn FuncBody.i64x2_extract_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x1d)
+    f.byte(lane)
+}
+
+fn FuncBody.i64x2_replace_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x1e)
+    f.byte(lane)
+}
+
+fn FuncBody.f64x2_extract_lane(mut f: FuncBody, lane: u8) {
+    f.simd_op(0x21)
+    f.byte(lane)
+}
+
+fn FuncBody.f32x4_eq(mut f: FuncBody) { f.simd_op(0x41) }
+fn FuncBody.i32x4_all_true(mut f: FuncBody) { f.simd_op(0xa3) }
+fn FuncBody.i32x4_shr_s(mut f: FuncBody) { f.simd_op(0xac) }
+fn FuncBody.i32x4_shr_u(mut f: FuncBody) { f.simd_op(0xad) }
+fn FuncBody.i32x4_min_s(mut f: FuncBody) { f.simd_op(0xb6) }
+fn FuncBody.i32x4_max_s(mut f: FuncBody) { f.simd_op(0xb8) }
+fn FuncBody.f32x4_convert_i32x4_s(mut f: FuncBody) { f.simd_op(0xfa) }
+fn FuncBody.i32x4_trunc_sat_f64x2_s_zero(mut f: FuncBody) { f.simd_op(0xfc) }
+fn FuncBody.f32x4_ne(mut f: FuncBody) { f.simd_op(0x42) }
+fn FuncBody.f64x2_eq(mut f: FuncBody) { f.simd_op(0x47) }
+fn FuncBody.f64x2_ne(mut f: FuncBody) { f.simd_op(0x48) }
+fn FuncBody.v128_and(mut f: FuncBody) { f.simd_op(0x4e) }
+fn FuncBody.v128_or(mut f: FuncBody) { f.simd_op(0x50) }
+fn FuncBody.v128_xor(mut f: FuncBody) { f.simd_op(0x51) }
+fn FuncBody.v128_any_true(mut f: FuncBody) { f.simd_op(0x53) }
+fn FuncBody.i32x4_lt_u(mut f: FuncBody) { f.simd_op(0x3a) }
+fn FuncBody.f64x2_promote_low_f32x4(mut f: FuncBody) { f.simd_op(0x5f) }
+fn FuncBody.f32x4_demote_f64x2_zero(mut f: FuncBody) { f.simd_op(0x5e) }
+fn FuncBody.i64x2_all_true(mut f: FuncBody) { f.simd_op(0xc3) }
+fn FuncBody.i64x2_shl(mut f: FuncBody) { f.simd_op(0xcb) }
+fn FuncBody.i64x2_sub(mut f: FuncBody) { f.simd_op(0xd1) }
+fn FuncBody.i64x2_eq(mut f: FuncBody) { f.simd_op(0xd6) }
+fn FuncBody.f32x4_abs(mut f: FuncBody) { f.simd_op(0xe0) }
+fn FuncBody.f32x4_neg(mut f: FuncBody) { f.simd_op(0xe1) }
+fn FuncBody.f32x4_add(mut f: FuncBody) { f.simd_op(0xe4) }
+fn FuncBody.f32x4_sub(mut f: FuncBody) { f.simd_op(0xe5) }
+fn FuncBody.f32x4_mul(mut f: FuncBody) { f.simd_op(0xe6) }
+fn FuncBody.f32x4_div(mut f: FuncBody) { f.simd_op(0xe7) }
+fn FuncBody.f64x2_neg(mut f: FuncBody) { f.simd_op(0xed) }
+fn FuncBody.f64x2_add(mut f: FuncBody) { f.simd_op(0xf0) }
+fn FuncBody.f64x2_sub(mut f: FuncBody) { f.simd_op(0xf1) }
+fn FuncBody.f64x2_mul(mut f: FuncBody) { f.simd_op(0xf2) }
+fn FuncBody.f64x2_div(mut f: FuncBody) { f.simd_op(0xf3) }
+
+/// The locals as runs of one type.
+fn FuncBody.local_runs(f: FuncBody) -> Vec<u8> {
+    let runs: Vec<(u32, ValType)> = []
+    for ty in f.locals {
+        let last = runs.len()
+        if last > 0 && runs[last - 1].1 == ty { runs[last - 1].0 += 1 } else { runs.push((1, ty)) }
+    }
+    let out: Vec<u8> = []
+    push_unsigned(mut out, runs.len().to_u32())
+    for (count, ty) in runs {
+        push_unsigned(mut out, count)
+        out.push_byte(ty.code())
+    }
+    out
+}
+
+struct FuncImport {
+    name: str
+    type_index: u32
+    function: Function
+}
+
+struct DefinedFunc {
+    type_index: u32
+    body: Option<FuncBody>
+}
+
+struct DataSegment {
+    name: str
+    align_log2: u32
+    data: Vec<u8>
+    relocs: Vec<Reloc>
+}
+
+enum Symbol {
+    /// An import has no name here.
+    Function { flags: u32, index: u32, name: Option<str> }
+    Data { flags: u32, name: str, segment: u32, size: u32 }
+    Global { flags: u32, index: u32 }
+    Table { flags: u32, index: u32 }
+}
+
+const LOCAL: u32 = 0x02
+const HIDDEN: u32 = 0x04
+const UNDEFINED: u32 = 0x10
+
+/// An object file being written.
+struct Object {
+    types: Vec<FuncType>
+    type_map: std.Map<FuncType, u32>
+    func_imports: Vec<FuncImport>
+    func_import_map: std.Map<str, u64>
+    defined_funcs: Vec<DefinedFunc>
+    data_segments: Vec<DataSegment>
+    symbols: Vec<Symbol>
+    stack_pointer: Option<Function>
+    indirect_table: Option<u32>
+}
+
+/// A function whose body comes later.
+@derive(Copy)
+struct Declared {
+    slot: u64
+    function: Function
+}
+
+fn Object.new() -> Object {
+    Object {
+        types: [], type_map: std.Map.new(), func_imports: [], func_import_map: std.Map.new(), defined_funcs: []
+        data_segments: [], symbols: [], stack_pointer: .None, indirect_table: .None
+    }
+}
+
+fn Object.symbol(mut o: Object, move symbol: Symbol) -> u32 {
+    o.symbols.push(move symbol)
+    o.symbols.len().to_u32() - 1
+}
+
+/// The symbol of the table of functions, which indirect calls name.
+fn Object.indirect_table_sym(mut o: Object) -> u32 {
+    if o.indirect_table is .Some(sym) { return sym }
+    let sym = o.symbol(.Table { flags: UNDEFINED, index: 0 })
+    o.indirect_table = .Some(sym)
+    sym
+}
+
+fn Object.intern_type(mut o: Object, params: [ValType], results: [ValType]) -> u32 {
+    let ty = FuncType { params: std.slice.to_vec(params), results: std.slice.to_vec(results) }
+    if o.type_map.lookup(ty) is .Some(index) { return index }
+    let index = o.types.len().to_u32()
+    o.types.push(ty.clone())
+    o.type_map.insert(move ty, index)
+    index
+}
+
+/// The global that holds the C stack pointer, imported on first use.
+fn Object.stack_pointer_global(mut o: Object) -> Function {
+    if o.stack_pointer is .Some(sp) { return sp }
+    let sp = Function { sym: o.symbol(.Global { flags: UNDEFINED, index: 0 }), index: 0 }
+    o.stack_pointer = .Some(sp)
+    sp
+}
+
+/// An imported function. Imports come before all defined functions, so that the indices of
+/// functions stay contiguous.
+fn Object.import_func(mut o: Object, name: str, params: [ValType], results: [ValType]) -> Function {
+    if o.func_import_map.lookup(name) is .Some(known) { return o.func_imports[known].function }
+    assert o.defined_funcs.is_empty()
+    let type_index = o.intern_type(params, results)
+    let at = o.func_imports.len()
+    let index = at.to_u32()
+    let function = Function { sym: o.symbol(.Function { flags: UNDEFINED, index, name: .None }), index }
+    o.func_imports.push(FuncImport { name: name.clone(), type_index, function })
+    o.func_import_map.insert(name.clone(), at)
+    function
+}
+
+/// Reserves a function that only this object sees.
+fn Object.declare_local(mut o: Object, name: str, params: [ValType], results: [ValType]) -> Declared {
+    o.declare_func(name, params, results, LOCAL)
+}
+
+/// Reserves a function that the other objects of the game can call.
+fn Object.declare_hidden(mut o: Object, name: str, params: [ValType], results: [ValType]) -> Declared {
+    o.declare_func(name, params, results, HIDDEN)
+}
+
+fn Object.declare_func(mut o: Object, name: str, params: [ValType], results: [ValType], flags: u32) -> Declared {
+    let type_index = o.intern_type(params, results)
+    let slot = o.defined_funcs.len()
+    let index = (o.func_imports.len() + slot).to_u32()
+    let sym = o.symbol(.Function { flags, index, name: .Some(name.clone()) })
+    o.defined_funcs.push(DefinedFunc { type_index, body: .None })
+    Declared { slot, function: Function { sym, index } }
+}
+
+fn Object.define_body(mut o: Object, slot: u64, move body: FuncBody) {
+    assert body.depth == 0
+    o.defined_funcs[slot].body = .Some(move body)
+}
+
+/// Constant data with a symbol for all of it. `functions` are offsets and the functions whose
+/// table indices belong there.
+fn Object.add_data(mut o: Object, segment: str, symbol: str, shared: bool, move data: Vec<u8>, functions: [(u32, u32)]) -> u32 {
+    let relocs: Vec<Reloc> = []
+    for (offset, index) in functions { relocs.push(Reloc { kind: .TableIndexI32, offset, index, addend: 0 }) }
+    let size = data.len().to_u32()
+    o.data_segments.push(DataSegment { name: segment.clone(), align_log2: 2, data: move data, relocs: move relocs })
+    let at = o.data_segments.len().to_u32() - 1
+    o.symbol(.Data { flags: if shared { 0 } else { LOCAL }, name: symbol.clone(), segment: at, size })
+}
+
+/// The finished object file.
+fn Object.finish(o: Object) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    push_section(mut out, 1, o.type_section())
+    push_section(mut out, 2, o.import_section())
+    let functions: Vec<u8> = []
+    push_unsigned(mut functions, o.defined_funcs.len().to_u32())
+    for func in o.defined_funcs { push_unsigned(mut functions, func.type_index) }
+    push_section(mut out, 3, functions)
+    // The code and data sections are the fourth and fifth.
+    let code_relocs: Vec<Reloc> = []
+    push_section(mut out, 10, o.code_section(mut code_relocs))
+    let data_relocs: Vec<Reloc> = []
+    if !o.data_segments.is_empty() { push_section(mut out, 11, o.data_section(mut data_relocs)) }
+    push_custom(mut out, "linking", o.linking_section())
+    if !code_relocs.is_empty() { push_custom(mut out, "reloc.CODE", reloc_section(3, code_relocs)) }
+    if !data_relocs.is_empty() { push_custom(mut out, "reloc.DATA", reloc_section(4, data_relocs)) }
+    let features = [
+        "bulk-memory", "multivalue", "mutable-globals", "nontrapping-fptoint", "sign-ext", "simd128", "tail-call"
+    ]
+    let used: Vec<u8> = []
+    push_unsigned(mut used, features.len.to_u32())
+    for feature in features {
+        used.push_byte('+')
+        push_name(mut used, feature)
+    }
+    push_custom(mut out, "target_features", used)
+    out
+}
+
+fn Object.type_section(o: Object) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unsigned(mut out, o.types.len().to_u32())
+    for ty in o.types {
+        out.push_byte(0x60)
+        push_unsigned(mut out, ty.params.len().to_u32())
+        for p in ty.params { out.push_byte(p.code()) }
+        push_unsigned(mut out, ty.results.len().to_u32())
+        for r in ty.results { out.push_byte(r.code()) }
+    }
+    out
+}
+
+/// Memory, the table of functions, the stack pointer where it is used, and functions.
+fn Object.import_section(o: Object) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let others: u64 = if o.stack_pointer.is_some() { 3 } else { 2 }
+    push_unsigned(mut out, (others + o.func_imports.len()).to_u32())
+    push_name(mut out, "env")
+    push_name(mut out, "__linear_memory")
+    out.push_bytes([0x02, 0x00, 0x00])
+    push_name(mut out, "env")
+    push_name(mut out, "__indirect_function_table")
+    out.push_bytes([0x01, 0x70, 0x00, 0x00])
+    if o.stack_pointer.is_some() {
+        push_name(mut out, "env")
+        push_name(mut out, "__stack_pointer")
+        out.push_bytes([0x03, 0x7f, 0x01])
+    }
+    for import in o.func_imports {
+        push_name(mut out, "env")
+        push_name(mut out, import.name)
+        out.push_byte(0x00)
+        push_unsigned(mut out, import.type_index)
+    }
+    out
+}
+
+fn Object.code_section(o: Object, mut relocs: Vec<Reloc>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unsigned(mut out, o.defined_funcs.len().to_u32())
+    for func in o.defined_funcs {
+        let .Some(body) = func.body else { assert false }
+        let locals = body.local_runs()
+        push_unsigned(mut out, (locals.len() + body.code.len() + 1).to_u32())
+        out.push_bytes(locals)
+        let base = out.len().to_u32()
+        out.push_bytes(body.code)
+        out.push_byte(0x0b)
+        for r in body.relocs { relocs.push(Reloc { offset: base + r.offset, ..r }) }
+    }
+    out
+}
+
+fn Object.data_section(o: Object, mut relocs: Vec<Reloc>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unsigned(mut out, o.data_segments.len().to_u32())
+    let cursor: u32 = 0
+    for seg in o.data_segments {
+        let align = 1u32 << seg.align_log2
+        cursor = (cursor + align - 1) & ~(align - 1)
+        // Active in memory 0 at a constant offset.
+        out.push_bytes([0x00, 0x41])
+        push_signed(mut out, cursor.to_i32().to_i64())
+        out.push_byte(0x0b)
+        push_unsigned(mut out, seg.data.len().to_u32())
+        let base = out.len().to_u32()
+        out.push_bytes(seg.data)
+        for r in seg.relocs { relocs.push(Reloc { offset: base + r.offset, ..r }) }
+        cursor = cursor.wrapping_add(seg.data.len().to_u32())
+    }
+    out
+}
+
+fn Object.linking_section(o: Object) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unsigned(mut out, 2)
+    if !o.data_segments.is_empty() {
+        let segments: Vec<u8> = []
+        push_unsigned(mut segments, o.data_segments.len().to_u32())
+        for seg in o.data_segments {
+            push_name(mut segments, seg.name)
+            push_unsigned(mut segments, seg.align_log2)
+            push_unsigned(mut segments, 0)
+        }
+        push_section(mut out, 5, segments)
+    }
+    let symbols: Vec<u8> = []
+    push_unsigned(mut symbols, o.symbols.len().to_u32())
+    for symbol in o.symbols { symbol.put(mut symbols) }
+    push_section(mut out, 8, symbols)
+    out
+}
+
+fn Symbol.put(s: Symbol, mut out: Vec<u8>) {
+    match s {
+        .Function { flags, index, name } => {
+            out.push_byte(0)
+            push_unsigned(mut out, flags)
+            push_unsigned(mut out, index)
+            if name is .Some(text) { push_name(mut out, text) }
+        }
+        .Data { flags, name, segment, size } => {
+            out.push_byte(1)
+            push_unsigned(mut out, flags)
+            push_name(mut out, name)
+            if flags & UNDEFINED != 0 { return }
+            push_unsigned(mut out, segment)
+            push_unsigned(mut out, 0)
+            push_unsigned(mut out, size)
+        }
+        .Global { flags, index } => {
+            out.push_byte(2)
+            push_unsigned(mut out, flags)
+            push_unsigned(mut out, index)
+        }
+        .Table { flags, index } => {
+            out.push_byte(5)
+            push_unsigned(mut out, flags)
+            push_unsigned(mut out, index)
+        }
+    }
+}
+
+fn reloc_section(section: u32, relocs: [Reloc]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_unsigned(mut out, section)
+    push_unsigned(mut out, relocs.len.to_u32())
+    for r in relocs {
+        out.push_byte(r.kind.code())
+        push_unsigned(mut out, r.offset)
+        push_unsigned(mut out, r.index)
+        if r.kind == .MemoryAddrSleb || r.kind == .MemoryAddrI32 { push_signed(mut out, r.addend.to_i64()) }
+    }
+    out
+}
+
+fn push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push_byte(id)
+    push_unsigned(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+fn push_custom(mut out: Vec<u8>, name: str, payload: [u8]) {
+    let section: Vec<u8> = []
+    push_name(mut section, name)
+    section.push_bytes(payload)
+    push_section(mut out, 0, section)
+}
+
+fn push_name(mut out: Vec<u8>, name: str) {
+    push_unsigned(mut out, name.len().to_u32())
+    out.push_str(name)
+}
+
+/// LEB128.
+fn push_unsigned(mut out: Vec<u8>, value: u32) {
+    let rest = value
+    while rest > 0x7f {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Signed LEB128.
+fn push_signed(mut out: Vec<u8>, value: i64) {
+    let rest = value
+    while rest > 63 || rest < -64 {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte((rest & 0x7f).to_u8())
+}
+
+/// Five bytes whatever the value, so that the linker can write any other. No
+/// negative one is written so.
+fn push_fixed(mut out: Vec<u8>, value: u32) {
+    for shift in [0u32, 7, 14, 21] { out.push_byte(((value >> shift) & 0x7f).to_u8() | 0x80) }
+    out.push_byte((value >> 28).to_u8())
+}

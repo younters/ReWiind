@@ -1,0 +1,408 @@
+/// The controller through which a program asks the Wii's system software for something (spec 03b), and
+/// what became of each request.
+namespace hw
+
+pub const IPC: u32 = 0x0d00_0000
+pub const IPC_MIRROR: u32 = 0x0d80_0000
+
+priv const EXECUTE: u32 = 1
+priv const ACK: u32 = 2
+priv const REPLY: u32 = 4
+priv const RELAUNCH: u32 = 8
+priv const ENABLE_REPLY: u32 = 16
+priv const ENABLE_ACK: u32 = 32
+priv const IPC_CAUSE: u32 = 0x4000_0000
+
+priv const DRIVE_PATH: str = "/dev/di"
+priv const FILES_PATH: str = "/dev/fs"
+priv const TITLES_PATH: str = "/dev/es"
+priv const NETWORK_CONFIGURATION_PATH: str = "/dev/net/ncd/manage"
+
+/// The address of the acknowledgement that a restarted system software sends.
+priv const RESTARTED: u32 = 0xffff_ffff
+/// Guest time that a reload of the system software takes, in microseconds (project).
+priv const RELOAD_TIME: u32 = 20_000
+
+/// What the Wii's services are set up with. It does not change while a title runs, and is not in saved
+/// states.
+pub struct Services {
+    pub environment: Option<wii.services.Environment> = .None
+    pub key_block: Option<extension.KeyBlock> = .None
+    pub picture_defaults: wii.remote.PictureSettings = wii.remote.PictureSettings {}
+}
+
+/// The running title's data directory.
+pub fn Services.own_data(s: Services) -> Option<str> {
+    if s.environment is .Some(environment) { .Some(wii.services.data_directory(environment.disc.title())) } else { .None }
+}
+
+/// The console's own service at a path.
+fn Services.builtin(s: Services, path: str) -> Option<wii.services.Service> {
+    let .Some(environment) = s.environment else { return .None }
+    // Spec 03e section 4: only a channel gets the network configuration device.
+    if path == NETWORK_CONFIGURATION_PATH && environment.disc.installed_title.is_none() { return .None }
+    wii.services.Service.at(path)
+}
+
+fn Services.is_bluetooth(s: Services, path: str) -> bool { s.environment.is_some() && path == BLUETOOTH_PATH }
+
+/// Whether a device answers at this path.
+fn Services.has_device(s: Services, path: str) -> bool needs { Host } {
+    Outlet.serves_path(path) || s.builtin(path).is_some() || s.is_bluetooth(path)
+}
+
+fn Services.is_own_drive(s: Services, path: str) -> bool needs { Host } {
+    path == DRIVE_PATH && s.builtin(path).is_some() && !Outlet.serves_path(path)
+}
+
+/// An open file or device.
+@derive(Eq)
+struct Descriptor {
+    fd: i32
+    path: str
+    /// Tells it from others that had the same number. `.None` in the first states.
+    generation: Option<u64>
+    file: Option<wii.storage.Handle>
+    mode: Option<u32>
+}
+
+/// What a request does when it is due.
+enum Response {
+    Host(Answer)
+    Wii(wii.services.Response)
+    Bluetooth(BluetoothTransfer)
+}
+
+/// A request that was acknowledged and has no result yet.
+struct Pending {
+    /// Whether the request block could be read.
+    valid_block: bool = false
+    address: u32
+    command: u32 = 0
+    fd: i32 = 0
+    generation: Option<u64> = .None
+    open_path: Option<str> = .None
+    open_mode: u32 = 0
+    description: str = "invalid request block"
+    response: Response = .Host(.Immediate(-4))
+    number: u32 = 0
+    /// Whether it keeps the drive busy.
+    drive: bool = false
+    observation: Observation = Observation {}
+}
+
+struct Due { time: u64, pending: Pending }
+
+/// An answer that waits until the program took the one before it. `words` is empty for a request whose
+/// block could not be read.
+struct Reply { address: u32, words: Vec<u8> }
+
+/// A read that the host does.
+struct WiiRead { id: u64, held: HeldRequest }
+
+/// A request that waits for the drive.
+struct DriveRequest { pending: Pending, call: DriveCall, reply_floor: u64 }
+
+enum DriveCall {
+    OpenClose
+    Control { inputs: Vec<wii.services.Buffer>, outputs: Vec<wii.services.Buffer> }
+    Invalid
+    Unsupported
+}
+
+@derive(Copy)
+struct Acknowledgement { time: u64, address: u32 }
+
+@derive(Copy)
+struct StoredWord { offset: u32, value: u32 }
+
+linear struct Transport {
+    request: u32
+    reply: u32
+    control: u32
+    mask: u32
+    ack: Option<Acknowledgement>
+    armed: bool
+    /// Registers with no known meaning, by offset.
+    stored: Vec<StoredWord>
+    /// Offsets of those already logged, in order.
+    reported: Vec<u32>
+    /// By number.
+    descriptors: Vec<Descriptor>
+    next_generation: u64
+    /// By time, and those of one time in the order they came.
+    pending: Vec<Due>
+    /// At most one: the request whose disc read the host does, and when it was due.
+    host_pending: Vec<Due>
+    ready: std.VecDeque<Reply>
+    delivered: bool
+    relaunch_at: Option<u64>
+    /// One, once a title is set up.
+    wii: Vec<wii.services.State>
+    next_read: u64
+    /// By identifier.
+    reads: Vec<WiiRead>
+    /// At most one: the request that waits for a button.
+    event: Vec<HeldRequest>
+    /// Those that wait for a disc.
+    cover: Vec<HeldRequest>
+    /// Those that are answered when their descriptor closes.
+    kept: Vec<HeldRequest>
+    drive_waiting: std.VecDeque<DriveRequest>
+    /// Requests that keep the drive busy.
+    drive_active: u64
+    bluetooth: Bluetooth
+    /// A change of the stored place of the title's extension keys.
+    key_offset_change: Option<wii.storage.Change>
+    /// Where the guest keeps its pointer origin, for live mouse input only.
+    sensor_height: SensorHeight
+    cursor_gain: CursorGain
+}
+
+fn Transport.new(address: [u8; 6]) -> Transport { Transport.with_bluetooth(Bluetooth.new(address)) }
+
+fn Transport.with_bluetooth(move bluetooth: Bluetooth) -> Transport {
+    Transport {
+        request: 0, reply: 0, control: 0, mask: 0, ack: .None, armed: false, stored: [], reported: [], descriptors: []
+        next_generation: 0, pending: [], host_pending: [], ready: std.VecDeque.new(), delivered: false, relaunch_at: .None
+        wii: [], next_read: 0, reads: [], event: [], cover: [], kept: [], drive_waiting: std.VecDeque.new(), drive_active: 0
+        bluetooth: move bluetooth, key_offset_change: .None, sensor_height: SensorHeight {}, cursor_gain: CursorGain {}
+    }
+}
+
+fn Transport.release(move t: Transport) {
+    let Transport { bluetooth, .. } = move t
+    Bluetooth.release(move bluetooth)
+}
+
+fn Transport.initialize(mut t: Transport, disc: wii.services.DiscInfo) {
+    t.wii.clear()
+    t.wii.push(wii.services.State.new(disc))
+}
+
+fn Transport.widescreen_preference(mut t: Transport) -> Option<bool> { if t.wii.is_empty() { .None } else { t.wii[0].widescreen_preference() } }
+
+/// Where a descriptor is in the list.
+fn Transport.seat(t: Transport, fd: i32) -> Option<u64> {
+    for i in 0..t.descriptors.len() { if t.descriptors[i].fd == fd { return .Some(i) } }
+    .None
+}
+
+// Registers.
+
+fn Transport.flags(t: Transport) -> u32 {
+    let waits = (t.control & ACK != 0 && t.control & ENABLE_ACK != 0) || (t.control & REPLY != 0 && t.control & ENABLE_REPLY != 0)
+    if waits { IPC_CAUSE } else { 0 }
+}
+
+fn Transport.interrupt(t: Transport) -> bool { t.flags() & t.mask != 0 }
+
+/// When to acknowledge a request, to complete one, and to deliver an answer that waited.
+fn Transport.deadlines(t: Transport) -> [u64; 3] {
+    let due = if t.pending.is_empty() { u64.MAX } else { t.pending[0].time }
+    [if t.ack is .Some(ack) { ack.time } else { u64.MAX }, std.num.min(due, t.bluetooth.deadline()), t.relaunch_at ?? u64.MAX]
+}
+
+fn Transport.read(mut t: Transport, offset: u32) -> u32 needs { Host } {
+    match offset {
+        0 => t.request
+        4 => t.control
+        8 => t.reply
+        0x30 => t.flags()
+        0x34 => t.mask
+        0x214 => 0x11
+        _ => {
+            t.report_register(offset)
+            let at = std.slice.partition_point(t.stored) { word => word.offset < offset }
+            if at < t.stored.len() && t.stored[at].offset == offset { t.stored[at].value } else { 0 }
+        }
+    }
+}
+
+/// The value of a register that `read` knows, with no effect.
+fn Transport.look(t: Transport, offset: u32) -> Option<u32> {
+    match offset {
+        0 => .Some(t.request)
+        4 => .Some(t.control)
+        8 => .Some(t.reply)
+        0x30 => .Some(t.flags())
+        0x34 => .Some(t.mask)
+        _ => .None
+    }
+}
+
+fn Transport.write(mut t: Transport, offset: u32, bits: u32, time: u64, hz: u32) needs { Host } {
+    match offset {
+        0 => t.request = bits
+        4 => t.write_control(bits, time, hz)
+        // The interrupt source is a level: clearing its flag while a source is active sets it again.
+        8 | 0x30 | 0x214 => {}
+        0x34 => t.mask = bits
+        _ => {
+            t.report_register(offset)
+            let at = std.slice.partition_point(t.stored) { word => word.offset < offset }
+            if at < t.stored.len() && t.stored[at].offset == offset { t.stored[at].value = bits } else {
+                insert_at(mut t.stored, at, StoredWord { offset, value: bits })
+            }
+        }
+    }
+}
+
+fn Transport.write_control(mut t: Transport, bits: u32, time: u64, hz: u32) {
+    merge(mut t.control, ENABLE_ACK | ENABLE_REPLY, bits)
+    t.control &= ~(bits & (ACK | REPLY))
+    if bits & EXECUTE != 0 && t.ack.is_none() {
+        t.control |= EXECUTE
+        t.ack = .Some(Acknowledgement { time: time.saturating_add(micros(hz, 40)), address: t.request })
+    }
+    if bits & RELAUNCH != 0 { t.armed = true }
+    if t.armed && t.control & REPLY == 0 && !t.ready.is_empty() { t.relaunch_at = .Some(time) }
+}
+
+/// Logs the first use of a register that nothing here explains.
+fn Transport.report_register(mut t: Transport, offset: u32) needs { Host } {
+    match offset {
+        0x18 | 0x24 | 0xc0 | 0xc4 | 0xc8 | 0xdc | 0xe0 | 0xe4 => { return }
+        _ => {}
+    }
+    let at = std.slice.partition_point(t.reported) { known => known < offset }
+    if at < t.reported.len() && t.reported[at] == offset { return }
+    insert_at(mut t.reported, at, offset)
+    Outlet.log_line("unknown system controller register at ${hex_text(IPC + offset, 8)}")
+}
+
+/// `0x` and at least `digits` hexadecimal digits.
+priv fn hex_text(value: u32, digits: u64) -> str { "0x${std.text.fmt_hex_u64(value.to_u64(), digits)}" }
+
+/// Runs `pending` at `due`.
+fn Transport.queue(mut t: Transport, due: u64, move pending: Pending) {
+    let at = std.slice.partition_point(t.pending) { other => other.time <= due }
+    insert_at(mut t.pending, at, Due { time: due, pending: move pending })
+}
+
+// Events from outside.
+
+/// Changes the answer of a request that the console's own service gave.
+fn Pending.answer_with(mut p: Pending, change: |mut wii.services.Response| -> ()) {
+    let old = std.mem.replace(mut p.response, .Host(.Immediate(-4)))
+    match move old {
+        .Wii(response) => {
+            let new = move response
+            change(mut new)
+            p.response = .Wii(move new)
+        }
+        _ => assert false
+    }
+}
+
+/// A button of the console was pressed.
+fn Transport.press_button(mut t: Transport, button: wii.services.Button, time: u64) { t.release_event(button.event(), time) }
+
+/// Answers the request that waits for a button.
+fn Transport.release_event(mut t: Transport, bits: u32, time: u64) {
+    let .Some(held) = t.event.try_pop() else { return }
+    let HeldRequest { due, pending } = move held
+    pending.answer_with() { mut response =>
+        if response.effect is .Event(address) { response.writes.push(wii.services.Write { address, data: bytes_of(bits).to_vec() }) }
+        response.effect = .None
+    }
+    t.queue(std.num.max(due, time), move pending)
+}
+
+/// A disc was put in.
+fn Transport.close_cover(mut t: Transport, services: Services, time: u64) {
+    if services.environment is .Some(environment) { if environment.disc.installed_title.is_some() { return } }
+    let waiting = std.mem.take(mut t.cover)
+    for held in move waiting {
+        let HeldRequest { due, pending } = move held
+        pending.answer_with() { mut response => response.effect = .None }
+        t.queue(std.num.max(due, time), move pending)
+    }
+}
+
+/// The reads that the host should do, with an identifier for `complete_wii_read`.
+fn Transport.wii_reads(t: Transport) -> Vec<(u64, wii.services.DiscRead)> {
+    let out: Vec<(u64, wii.services.DiscRead)> = []
+    for read in t.reads {
+        if read.held.pending.response is .Wii(response) { if response.effect is .Read(what) { out.push((read.id, what)) } }
+    }
+    out
+}
+
+/// Takes what a read gave, or `.None` when it failed. Returns false when there is no such read.
+fn Transport.complete_wii_read(mut t: Transport, id: u64, move data: Option<Vec<u8>>, time: u64, services: Services) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..t.reads.len() { if t.reads[i].id == id { found = .Some(i) } }
+    let .Some(index) = found else { return false }
+    let .Some(read) = t.reads.try_remove(index) else { return false }
+    let WiiRead { held, .. } = move read
+    let HeldRequest { due, pending } = move held
+    let given = move data
+    pending.answer_with() { mut response =>
+        if response.effect is .Read(what) {
+            let bytes = given.take()
+            // A raw read beyond the disc gives zeros.
+            if what.source == .Raw {
+                let whole = bytes ?? []
+                whole.resize_u8(what.size.to_u64(), 0)
+                if services.environment is .Some(environment) {
+                    wii.services.show_changed(environment.disc.changed, what.offset, mut whole)
+                }
+                bytes = .Some(move whole)
+            }
+            let fits = if bytes is .Some(got) { got.len() == what.size.to_u64() } else { false }
+            if !fits { response.result = 2 } else if move bytes is .Some(got) {
+                if !got.is_empty() { response.writes.push(wii.services.Write { address: what.address, data: move got }) }
+            }
+        }
+    }
+    t.queue(std.num.max(due, time), move pending)
+    true
+}
+
+/// Samples the Remotes at the start of a field.
+fn Transport.sample_remotes(mut t: Transport, field: u64, services: Services, mem1: [u8], time: u64, hz: u32) needs { Host } {
+    t.bluetooth.adapter.set_time(time, hz)
+    if Outlet.has_radio() { return }
+    Outlet.note_mouse_remote(t.bluetooth.adapter.remote_connected(0))
+    let picture: Option<wii.remote.PictureView> = .None
+    if Outlet.needs_picture(field) {
+        let settings = if t.wii.is_empty() { services.picture_defaults } else { t.wii[0].picture_settings(services.picture_defaults) }
+        let seen = wii.remote.PictureView { settings, origin: t.sensor_height.sample(mem1), gain: t.cursor_gain.gain(settings.widescreen) }
+        picture = .Some(seen)
+        Outlet.take_picture(field, seen)
+    }
+    for index in 0..4u64 {
+        let input = Outlet.sample_remote(index, field, time)
+        if index == 0 && picture is .Some(seen) { t.cursor_gain.sample(seen, if input is .Some(own) { own.pointer } else { .None }) }
+        let kind = Outlet.wanted_extension(index, field)
+        let motion_plus = Outlet.wanted_motion_plus(index, field)
+        if kind.is_some() || motion_plus.is_some() {
+            let plugged = t.bluetooth.adapter.peers[index].remote.extension()
+            let wanted = (kind ?? plugged.0, motion_plus ?? plugged.1)
+            if wanted != plugged { t.plug_extension(index, wanted.0, wanted.1, time, hz) }
+        }
+        let accessory = Outlet.shared_accessory(index)
+        // While the real Remote is still being set up, the guest finds none.
+        if accessory is .Some(own) { if !own.is_ready() { input = .None } }
+        t.bluetooth.adapter.set_remote_accessory(index, move accessory, time, hz)
+        t.bluetooth.adapter.set_remote(index, input, time, hz)
+    }
+    t.update_lights()
+}
+
+fn Transport.plug_extension(mut t: Transport, index: u64, kind: extension.Kind, motion_plus: bool, time: u64, hz: u32) {
+    t.bluetooth.adapter.peers[index].remote.set_time_ticks(time, hz)
+    t.bluetooth.adapter.peers[index].remote.plug_extension(kind, motion_plus)
+}
+
+/// Tells the host about the Remotes' lights and rumble motors when they changed.
+fn Transport.update_lights(mut t: Transport) needs { Host } {
+    for index in 0..4u64 {
+        let lights = RemoteLights { leds: t.bluetooth.adapter.peers[index].remote.leds(), rumble: t.bluetooth.adapter.peers[index].remote.rumble() }
+        if lights != t.bluetooth.last_output[index] {
+            t.bluetooth.last_output[index] = lights
+            Outlet.light_remote(index, lights.leds, lights.rumble)
+        }
+    }
+}

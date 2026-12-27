@@ -1,0 +1,403 @@
+/// Changes of the saves outside a game: staged and written out before a marker makes them count, so an
+/// interrupted one is either finished at the next start or never happened. Each leaves a copy of what it
+/// replaced.
+namespace desktop
+
+priv const STAGING: str = ".save-data-staging"
+priv const COMMITTED: str = ".save-data-committed"
+priv const HISTORY: str = ".save-data-history"
+/// The one recovery copy that older versions kept.
+const LEGACY_COPY: str = "before-restore.alchemii-backup"
+/// Copies kept of the whole library, and of each save.
+priv const LIBRARY_COPIES: u64 = 3
+const SAVE_COPIES: u64 = 5
+
+struct StagedRecord { path: str, bytes: Vec<u8> }
+
+enum CardChange { Keep, Remove, Replace(Vec<u8>) }
+
+struct SaveChanges { write: Vec<StagedRecord> = [], remove: Vec<str> = [], card: CardChange = .Keep }
+
+fn SaveChanges.writes(c: SaveChanges, path: str) -> bool { c.write.any { staged => staged.path == path } }
+
+fn committed_folder(root: str) -> str { std.path.join(root, COMMITTED) }
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+fn discard_stage(root: str) needs { std.sys.Fs } {
+    // What is left goes with the next change.
+    let _ = try {
+        std.sys.Fs.remove_tree(std.path.join(root, STAGING))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Puts the new files beside the old ones, on the disk.
+fn stage_changes(root: str, changes: SaveChanges) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stage = std.path.join(root, STAGING)
+    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+    std.sys.Fs.make_dir_all(stage)?
+    errdefer discard_stage(root)
+    fill_stage(stage, changes)?
+}
+
+priv fn fill_stage(stage: str, changes: SaveChanges) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = saved.Writer.new()
+    w.open()
+    w.key("write")
+    w.list(changes.write) { mut w, staged => w.text(staged.path) }
+    w.bool_field("card", changes.card is .Replace(_))
+    w.key("remove")
+    w.list(changes.remove) { mut w, path => w.text(path) }
+    w.bool_field("remove_card", changes.card is .Remove)
+    w.close()
+    for staged in changes.write { std.sys.Fs.write_durable(std.path.join(stage, record_name(staged.path)), staged.bytes, .Stable)? }
+    if changes.card is .Replace(image) { std.sys.Fs.write_durable(std.path.join(stage, "card"), image, .Stable)? }
+    std.sys.Fs.write_durable(std.path.join(stage, "plan"), w.view_of(), .Stable)?
+}
+
+/// From here on the change counts.
+fn commit_changes(root: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.rename(std.path.join(root, STAGING), committed_folder(root))? }
+
+priv struct SavePlan { write: Vec<str>, remove: Vec<str>, card: bool, remove_card: bool }
+
+priv fn SavePlan.read(json: [u8]) -> SavePlan fails { saved.Bad } {
+    let doc = saved.parse(json)?
+    let n = doc.root()
+    let remove: Vec<str> = if saved.optional(n, "remove")? is .Some(list) { saved.list(list) { v => saved.text(v)? }? } else { [] }
+    SavePlan { write: saved.list(saved.field(n, "write")?) { v => saved.text(v)? }?, remove, card: saved.truth_field(n, "card")?, remove_card: saved.flag(n, "remove_card")? }
+}
+
+/// Puts a staged file in its place. One that is there already was installed before an interruption.
+priv fn install(staged: str, place: str) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    if std.sys.Fs.exists(staged)? { return std.sys.Fs.rename(staged, place)? }
+    if !std.sys.Fs.exists(place)? { fail SaveDataFailed { reason: "A file is missing from save recovery." } }
+}
+
+priv fn remove_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+
+/// Finishes a change that counts. Without one it does nothing.
+fn finish_changes(place: SavePlace) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let committed = committed_folder(place.root)
+    if !std.sys.Fs.exists(committed)? { return }
+    sync_folder(place.root)?
+    let bad = SaveDataFailed { reason: "Invalid save recovery plan." }
+    let plan = try { SavePlan.read(std.sys.Fs.read(std.path.join(committed, "plan"))?)? } catch {
+        saved.Bad { .. } => fail bad
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+    }
+    if plan.card && plan.remove_card { fail bad }
+    for path in plan.write { if !is_system_path(path) { fail bad } }
+    for path in plan.remove { if !is_system_path(path) { fail bad } }
+    for path in plan.write { install(std.path.join(committed, record_name(path)), std.path.join(place.root, record_name(path)))? }
+    for path in plan.remove { remove_present(std.path.join(place.root, record_name(path)))? }
+    if plan.card || plan.remove_card {
+        if plan.card { install(std.path.join(committed, "card"), place.card)? } else { remove_present(place.card)? }
+        sync_folder(folder_above(place.card))?
+    }
+    sync_folder(place.root)?
+    sync_folder(committed)?
+    // The marker goes in one step, and what an interruption leaves of it is thrown away later.
+    discard_stage(place.root)
+    std.sys.Fs.rename(committed, std.path.join(place.root, STAGING))?
+    sync_folder(place.root)?
+    discard_stage(place.root)
+}
+
+/// A copy that a change left.
+pub struct RecoveryCopy {
+    pub path: str
+    /// Seconds since 1970.
+    pub changed: Option<u64>
+}
+
+struct NumberedCopy { number: u64, path: str, changed: Option<u64> }
+
+priv fn copies_folder(root: str, id: Option<SaveId>) -> str {
+    let name = "whole"
+    if id is .Some(own) {
+        let w = saved.Writer.new()
+        own.write_to(mut w)
+        name = std.enc.hex_str(std.crypto.sha256(w.view_of()))
+    }
+    std.path.join(std.path.join(root, HISTORY), name)
+}
+
+priv fn copy_suffix(id: Option<SaveId>) -> str { if id.is_some() { ".alchemii-save" } else { ".alchemii-backup" } }
+
+/// The copies of one save, or of the library, oldest first.
+fn copies_of(root: str, id: Option<SaveId>) -> Vec<NumberedCopy> needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let out: Vec<NumberedCopy> = []
+    let folder = copies_folder(root, id)
+    let suffix = copy_suffix(id)
+    if std.sys.Fs.exists(folder)? {
+        for entry in std.sys.Fs.list(folder)? {
+            if entry.kind != .File || !entry.name.ends_with(suffix) { continue }
+            let number = try { std.num.parse_u64(entry.name[..entry.name.len() - suffix.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            let path = std.path.join(folder, entry.name)
+            out.push(NumberedCopy { number, changed: seconds_of(std.sys.Fs.stat(path)?.modified), path })
+        }
+    }
+    let legacy = std.path.join(root, LEGACY_COPY)
+    if id.is_none() && std.sys.Fs.exists(legacy)? {
+        let about = std.sys.Fs.stat(legacy)?
+        if about.kind != .File { fail SaveDataFailed { reason: "The previous recovery copy is not a regular file." } }
+        out.push(NumberedCopy { number: 0, changed: seconds_of(about.modified), path: legacy })
+    }
+    out.sort_by_key { copy => copy.number }
+    out
+}
+
+/// Where the next copy goes.
+fn next_copy(root: str, id: Option<SaveId>) -> str needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let copies = copies_of(root, id)?
+    let last = if copies.is_empty() { 0 } else { copies[copies.len() - 1].number }
+    if last == 18446744073709551615 { fail SaveDataFailed { reason: "Backup history is full." } }
+    let digits = "${last + 1}"
+    std.path.join(copies_folder(root, id), "${"0".repeat(20 - digits.len())}$digits${copy_suffix(id)}")
+}
+
+/// Drops the oldest copies. Those that cannot be removed stay for the next time.
+fn trim_copies(root: str, id: Option<SaveId>) needs { std.sys.Fs } {
+    let keep = if id.is_some() { SAVE_COPIES } else { LIBRARY_COPIES }
+    let copies = try { copies_of(root, id)? } catch {
+        std.sys.IoError { .. } => return
+        SaveDataFailed { .. } => return
+    }
+    for i in 0..copies.len().saturating_sub(keep) { remove_copy(copies[i].path) }
+}
+
+fn remove_copy(path: str) needs { std.sys.Fs } { let _ = is_removed(path) }
+
+/// Removes a file, if that is possible.
+fn is_removed(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The copy and its folders are on the disk.
+fn sync_copy(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = folder_above(path)
+    sync_folder(folder)?
+    sync_folder(folder_above(folder))?
+}
+
+/// The recovery copies of the library, newest first.
+fn earlier_copies(place: SavePlace) -> Vec<RecoveryCopy> needs { std.sys.Fs } fails { SaveDataFailed } {
+    let copies = try { copies_of(place.root, .None)? } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+    let out: Vec<RecoveryCopy> = []
+    for i in 0..std.num.min(copies.len(), LIBRARY_COPIES) {
+        let copy = copies[copies.len() - 1 - i]
+        out.push(RecoveryCopy { path: copy.path.clone(), changed: copy.changed })
+    }
+    out
+}
+
+/// One save as a backup has it: the entries of the storage, or a card's directory record and its blocks.
+struct SaveCopy {
+    id: SaveId
+    saves: Vec<wii.storage.Change> = []
+    record: Option<Vec<u8>> = .None
+    data: Vec<u8> = []
+    /// What made this copy, when it was not the player. It does not count when copies are compared.
+    reason: Option<str> = .None
+}
+
+fn SaveCopy.is_empty(c: SaveCopy) -> bool { c.saves.is_empty() && c.record.is_none() }
+
+fn SaveCopy.from_card(image: [u8], id: SaveId) -> SaveCopy fails { SaveDataFailed } {
+    let .Some(entries) = card.directory(image) else { fail SaveDataFailed { reason: "The memory card directory could not be read." } }
+    let copy = SaveCopy { id }
+    for entry in entries {
+        if card_save(entry) != id { continue }
+        let .Some(data) = entry.read(0, entry.size()) else { fail damaged_backup() }
+        copy.record = .Some(entry.header.to_vec())
+        copy.data = data
+        break
+    }
+    copy
+}
+
+/// The JSON of a backup.
+fn SaveCopy.info(c: SaveCopy) -> Vec<u8> {
+    let w = saved.Writer.new()
+    w.open()
+    w.key("id")
+    c.id.write_to(mut w)
+    if !c.saves.is_empty() {
+        w.key("saves")
+        w.list(c.saves) { mut w, record => record.write_to(mut w) }
+    }
+    if c.record is .Some(record) { w.bytes_field("directory_record", record) }
+    if c.reason is .Some(reason) { w.text_field("reason", reason) }
+    w.close()
+    saved.Writer.into_vec(move w)
+}
+
+/// Says whether two copies are the same, whatever the order of their entries.
+priv fn SaveCopy.digest(c: SaveCopy) -> [u8; 32] {
+    let sorted = SaveCopy { id: c.id, saves: c.saves.clone(), record: c.record.clone() }
+    sorted.saves.sort_by_key { record => changed_path(record) }
+    let bytes = sorted.info()
+    bytes.append_copy(c.data)
+    std.crypto.sha256(bytes)
+}
+
+priv fn SaveCopy.parse(json: [u8]) -> SaveCopy fails { saved.Bad } {
+    let doc = saved.parse(json)?
+    let n = doc.root()
+    let saves: Vec<wii.storage.Change> = if saved.optional(n, "saves")? is .Some(list) { saved.list(list) { v => wii.storage.Change.read_from(v)? }? } else { [] }
+    SaveCopy { id: SaveId.read_from(saved.field(n, "id")?)?, saves, record: saved.maybe_field(n, "directory_record") { v => saved.bytes(v)? }? }
+}
+
+priv fn SaveCopy.is_valid(c: SaveCopy) -> bool {
+    if c.id is .GameCube { code, file_name } {
+        if !c.saves.is_empty() { return false }
+        if c.record is .Some(header) { return header.len() == 64 && header[..6] == code[..] && header[8..40] == file_name[..] && !c.data.is_empty() }
+        return c.data.is_empty()
+    }
+    c.record.is_none() && c.data.is_empty()
+}
+
+priv fn SaveCopy.read(path: str, id: SaveId, allow_empty: bool) -> SaveCopy needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let bytes = read_bounded(path, BACKUP_LIMIT)?
+    let .Some(body) = after_header(verified_body(bytes)?, SINGLE_BACKUP) else { fail damaged_backup() }
+    let (json, data) = backup_parts(body)?
+    let copy = try { SaveCopy.parse(json)? } catch { saved.Bad { .. } => fail damaged_backup() }
+    if copy.id != id { fail SaveDataFailed { reason: "This backup belongs to different save data." } }
+    copy.data = data.to_vec()
+    if !copy.is_valid() || !allow_empty && copy.is_empty() { fail damaged_backup() }
+    copy
+}
+
+/// How to take back a change of one save, until a game writes that save again.
+pub struct SaveUndo {
+    id: SaveId
+    /// The save as it was before: a backup file of it, if there was one.
+    pub copy: str
+    expected: [u8; 32]
+}
+
+/// Replaces one save by that of a backup file.
+fn restore_save(place: SavePlace, id: SaveId, file: str) -> SaveUndo needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    change_save(place, open_copy(file, id, false)?, .None, false)?
+}
+
+fn delete_save(place: SavePlace, id: SaveId) -> SaveUndo needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    change_save(place, SaveCopy { id }, .None, true)?
+}
+
+fn undo_save(place: SavePlace, undo: SaveUndo) needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    let _undone = change_save(place, open_copy(undo.copy, undo.id, true)?, .Some(undo.expected), false)?
+}
+
+priv fn open_copy(path: str, id: SaveId, allow_empty: bool) -> SaveCopy needs { std.sys.Fs } fails { SaveDataFailed } {
+    try { SaveCopy.read(path, id, allow_empty)? } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}
+
+priv fn change_save(place: SavePlace, incoming: SaveCopy, expected: Option<[u8; 32]>, deleting: bool) -> SaveUndo needs { std.sys.Fs, Saves } fails { SaveDataFailed } {
+    let lock = hold_saves(place, true)?
+    defer lock.unlock()
+    try {
+        let copy = next_copy(place.root, .Some(incoming.id))?
+        let digest = if incoming.id is .GameCube { code, file_name } {
+            change_card(place, incoming, code, file_name, expected, deleting, copy)?
+        } else { change_records(place, incoming, expected, deleting, copy)? }
+        trim_copies(place.root, .Some(incoming.id))
+        SaveUndo { id: incoming.id, copy, expected: digest }
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}
+
+priv fn check_current(now: SaveCopy, expected: Option<[u8; 32]>, deleting: bool) fails { SaveDataFailed } {
+    if expected is .Some(digest) && now.digest() != digest { fail SaveDataFailed { reason: "The save has changed since that action." } }
+    if deleting && now.is_empty() { fail SaveDataFailed { reason: "That save is no longer present." } }
+}
+
+/// Changes a save of the memory card, which is made if there is none. Gives the digest of the new save.
+priv fn change_card(
+    place: SavePlace, incoming: SaveCopy, code: [u8; 6], file_name: [u8; 32], expected: Option<[u8; 32]>, deleting: bool, copy: str,
+) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    let present = read_present(place.card, CARD_LIMIT)?
+    let before = if present is .Some(image) { SaveCopy.from_card(image, incoming.id)? } else { SaveCopy { id: incoming.id } }
+    check_current(before, expected, deleting)?
+    let .Some(image) = either(present, card.format(card.flash_identifier(.A, 16), 16)) else { fail SaveDataFailed { reason: "Could not create a memory card." } }
+    let replacement: Option<card.Save> = if incoming.record is .Some(header) { .Some(card.Save { header, data: incoming.data }) } else { .None }
+    let changed = try { card.edit_save(image, code, file_name, replacement)? } catch { card.Refused { reason } => fail SaveDataFailed { reason } }
+    let digest = SaveCopy.from_card(changed, incoming.id)?.digest()
+    publish_change(place, SaveChanges { card: .Replace(changed) }, copy, before)?
+    digest
+}
+
+/// Changes a title's entries in the storage folder.
+priv fn change_records(place: SavePlace, incoming: SaveCopy, expected: Option<[u8; 32]>, deleting: bool, copy: str) -> [u8; 32]
+    needs { std.sys.Fs, Saves } fails { std.sys.IoError, SaveDataFailed } {
+    let (area, records) = load_records(place.root)?
+    let before = SaveCopy { id: incoming.id }
+    let check = wii.storage.Storage.new()
+    for record in records { if save_of(changed_path(record)) == .Some(incoming.id) { before.saves.push(record.clone()) } else if is_console_file(record) { take_record(mut check, record)? } }
+    check_current(before, expected, deleting)?
+    let changes = SaveChanges { write: stage_records(area, mut check, incoming.saves, .Some(incoming.id))? }
+    for record in before.saves {
+        let path = changed_path(record)
+        if !changes.writes(path) { changes.remove.push(path) }
+    }
+    publish_change(place, changes, copy, before)?
+    incoming.digest()
+}
+
+/// Makes the change, with a copy of what was there.
+priv fn publish_change(place: SavePlace, changes: SaveChanges, copy: str, before: SaveCopy) needs { std.sys.Fs } fails { std.sys.IoError, SaveDataFailed } {
+    stage_changes(place.root, changes)?
+    let failed: Option<str> = try {
+        write_backup(copy, SINGLE_BACKUP, before.info(), before.data)?
+        sync_copy(copy)?
+        commit_changes(place.root)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(os_text(kind))
+        SaveDataFailed { reason } => .Some(reason)
+    }
+    if failed is .Some(reason) {
+        discard_stage(place.root)
+        remove_copy(copy)
+        fail SaveDataFailed { reason: reason.clone() }
+    }
+    finish_changes(place)?
+}
+
+/// What an import puts something else in the place of.
+struct Replaced {
+    /// Saves, of which a copy to restore stays.
+    saves: Vec<SaveCopy> = []
+    /// The paths of files that belong to no save. They are put aside.
+    files: Vec<str> = []
+}
+
+/// Stores the files of installed titles and what an import brings, all of them or none (spec 03h section 1).
+fn replace_system(place: SavePlace, changes: SaveChanges, replaced: Replaced) needs { std.sys.Fs, std.sys.Clock } fails { SaveDataFailed } {
+    if !changes.write.all({ staged => is_system_path(staged.path) }) || !changes.remove.all({ path => is_system_path(path) }) {
+        fail SaveDataFailed { reason: "Not a title's file." }
+    }
+    try {
+        stage_changes(place.root, changes)?
+        errdefer discard_stage(place.root)
+        for save in replaced.saves { keep_copy(place.root, save.id, save.saves, "replaced from a console backup")? }
+        for path in replaced.files { copy_aside(place.root, record_name(path))? }
+        commit_changes(place.root)?
+        finish_changes(place)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveDataFailed.of(kind)
+        SaveDataFailed { reason } => fail SaveDataFailed { reason }
+    }
+}

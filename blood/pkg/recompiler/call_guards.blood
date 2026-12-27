@@ -1,0 +1,190 @@
+/// Slow helper continuations of direct Play v2 functions.
+namespace recompiler
+
+const PLAY_GUARD_DECLARATIONS: str = r#"
+declare hidden i32 @play_load_checked(ptr, i32, i32, i64, ptr) #0
+declare hidden i32 @play_store_checked(ptr, i32, i64, i64, i32, i32) #0
+declare hidden void @play_abort_checked(ptr, i32, i32, i32, i32, i32) #1
+"#
+
+/// Extend the result of a successful access with an internal invalidation status.
+/// Neither the runtime's helper protocol nor the library import table changes.
+fn play_guard_helpers(lay: Layout, play: PlayLayout, cost: u64, paged: bool) -> str {
+    let out = "declare i32 @pprt_load_slow(ptr, i32, i32, i64, ptr)\ndeclare i32 @pprt_store_slow(ptr, i32, i64, i64, i32, i32)\ndeclare void @pprt_play_sync_exit(ptr, i32)\ndeclare void @pprt_play_abort(ptr, i32, i64, i32, i32, i32)\n"
+    if !paged { out.push(play_checked_accesses(lay, play, false)) }
+
+    // Callers have already published every register that the access completed.
+    // Commit only those instructions, then let the unwind propagate through the host stack.
+    out.push("
+define hidden void @play_abort_checked(ptr %m, i32 %cd, i32 %pc, i32 %info, i32 %kind, i32 %depth) cold nounwind {
+start:
+  %invalid = icmp eq i32 %kind, 3
+  %device = icmp eq i32 %kind, 1
+  %regular = select i1 %device, i64 ${PlayUnwind.Device.number()}, i64 ${PlayUnwind.BlockAbort.number()}
+  %reason = select i1 %invalid, i64 ${PlayUnwind.Invalidation.number()}, i64 %regular
+  %base = getelementptr inbounds i8, ptr %m, i64 ${play.unwinds}
+  %counter = getelementptr inbounds i64, ptr %base, i64 %reason
+  %count = load i64, ptr %counter, align 8
+  %nested = icmp ne i32 %depth, 0
+  %increment = zext i1 %nested to i64
+  %next = add i64 %count, %increment
+  store i64 %next, ptr %counter, align 8
+  br i1 %invalid, label %invalidate, label %runtime
+invalidate:
+  %completed = and i32 %info, 65535
+  %cycles = mul i32 %completed, $cost
+  %left = sub i32 %cd, %cycles
+  %bytes = shl i32 %completed, 2
+  %target = add i32 %pc, %bytes
+  call void @pprt_play_sync_exit(ptr %m, i32 %left)
+  %pc_at = getelementptr inbounds i8, ptr %m, i64 ${lay.pc}
+  store i32 %target, ptr %pc_at, align 4
+  ret void
+runtime:
+  call void @pprt_play_abort(ptr %m, i32 %cd, i64 0, i32 %pc, i32 %info, i32 %kind)
+  ret void
+}
+")
+    out
+}
+
+/// Return the existing runtime status, or the private invalidation status on success.
+fn play_checked_accesses(lay: Layout, play: PlayLayout, paged: bool) -> str {
+    let out = ""
+    for (name, args, code) in [
+        ("load", "ptr %m, i32 %address, i32 %width, i64 %time, ptr %out", 3u32),
+        ("store", "ptr %m, i32 %address, i64 %data, i64 %time, i32 %width, i32 %pc", 4u32),
+    ] {
+        let helper = if paged { "play_${name}_runtime_checked" } else { "play_${name}_checked" }
+        let runtime = if paged { "call.pprt_${name}_slow" } else { "pprt_${name}_slow" }
+        out.push("
+define hidden i32 @$helper($args) nounwind {
+start:
+  %status = call i32 @$runtime($args)
+  %success = icmp eq i32 %status, 0
+  br i1 %success, label %check, label %unchanged
+check:
+  %stale_at = getelementptr inbounds i8, ptr %m, i64 ${play.stale}
+  %stale = load i32, ptr %stale_at, align 4
+  %entry_at = getelementptr inbounds i8, ptr %m, i64 ${lay.entry_check_needed}
+  %entry = load i8, ptr %entry_at, align 1
+  %entry32 = zext i8 %entry to i32
+  %either = or i32 %stale, %entry32
+  %dirty = icmp ne i32 %either, 0
+  %result = select i1 %dirty, i32 $code, i32 0
+  ret i32 %result
+unchanged:
+  ret i32 %status
+}
+")
+    }
+    out
+}
+
+fn Func.outline_slow_mem(f: Func) -> bool {
+    f.direct_play && !f.compact && f.play_cfg().outline_slow_mem
+}
+
+fn Func.call_watch_cold(mut f: Func, flags: str, linear: str, width: u8, done: str) {
+    f.store_pending()
+    f.line("call void @play_watch_cold$width(ptr %m, i32 $linear, i8 $flags)")
+    f.br(done)
+}
+
+/// Share access timing, gather, and post-store watch handling. The region still
+/// owns register updates and publication on an abort: those depend on which
+/// instruction completed and which guest locals are dirty at that point.
+fn play_memory_helpers(shard: str, lay: Layout, play: PlayConfig, cost: u64, wii: bool) -> str {
+    let out = ""
+    let load = if play.elide_call_guards { "play_load_checked" } else { "pprt_load_slow" }
+    let store = if play.elide_call_guards { "play_store_checked" } else { "pprt_store_slow" }
+    if shard.contains("@play_load_cold(") {
+        let f = blank_func(lay, RegionLocals.default(), cost, wii, .Some(play.clone()))
+        f.open = false
+        f.at("start")
+        let time = helper_time(mut f)
+        let status = f.value("call i32 @$load(ptr %m, i32 %address, i32 %width, i64 $time, ptr %out)")
+        f.ret(status)
+        out.push("define internal i32 @play_load_cold(ptr %m, i32 %address, i32 %width, i32 %cd, i64 %cycles, ptr %out) #1 {\n${f.text}}\n")
+    }
+    for width in [1u8, 2u8, 4u8, 8u8] {
+        if shard.contains("@play_store_cold$width(") {
+            let f = blank_func(lay, RegionLocals.default(), cost, wii, .Some(play.clone()))
+            f.open = false
+            f.at("start")
+            f.play_inline_gather("%address", "%data", width, "gathered", "runtime", false)
+            f.at("gathered")
+            f.ret("0")
+            f.at("runtime")
+            let time = helper_time(mut f)
+            let status = f.value("call i32 @$store(ptr %m, i32 %address, i64 %data, i64 $time, i32 $width, i32 %pc)")
+            f.ret(status)
+            out.push("define internal i32 @play_store_cold$width(ptr %m, i32 %address, i64 %data, i32 %cd, i64 %cycles, i32 %pc) #1 {\n${f.text}}\n")
+        }
+        if shard.contains("@play_group_load$width(") {
+            let f = blank_func(lay, RegionLocals.default(), cost, wii, .Some(play.clone()))
+            f.open = false
+            f.at("start")
+            f.line("%load_view = alloca i64")
+            f.set("i64", "load_view", "%view")
+            let bits = width.to_u32() * 8
+            let slow = f.label("miss")
+            for (hit, from) in f.load_paths("%address", width, "i$bits", slow) {
+                f.at(hit)
+                let raw = f.path_value(from, "i$bits")
+                let swapped = f.play_swap(width, raw)
+                let data = if width == 8 { swapped } else { f.value("zext i$bits $swapped to i64") }
+                f.line("store i64 $data, ptr %out, align 8")
+                f.ret("0")
+            }
+            f.at(slow)
+            let time = helper_time(mut f)
+            let status = f.value("call i32 @$load(ptr %m, i32 %address, i32 ${width.to_u32() | VIEW_LOAD}, i64 $time, ptr %out)")
+            f.ret(status)
+            out.push("define internal i32 @play_group_load$width(ptr %m, i32 %address, i32 %cd, i64 %cycles, ptr %out, i64 %view) #1 {\n${f.text}}\n")
+        }
+        if shard.contains("@play_group_store$width(") {
+            // Keep the exact per-access RAM/gather/hook ordering in the continuation.
+            // It already owns the whole slow path, so there is no second watch call.
+            let cfg = play.clone()
+            cfg.outline_slow_mem = false
+            let f = blank_func(lay, RegionLocals.default(), cost, wii, .Some(move cfg))
+            let view = f.stores_by_view()
+            f.open = false
+            f.at("start")
+            f.line("%mem_mask = alloca i32")
+            f.set("i32", "mem_mask", "%mask")
+            if view {
+                f.line("%load_view = alloca i64")
+                f.set("i64", "load_view", "%view")
+            }
+            helper_pointers(mut f)
+            f.play_store_ram("%address", "%data", width, true, "slow", "stored")
+            f.at("slow")
+            f.play_inline_gather("%address", "%data", width, "stored", "runtime", false)
+            f.at("runtime")
+            let time = helper_time(mut f)
+            let status = f.value("call i32 @$store(ptr %m, i32 %address, i64 %data, i64 $time, i32 $width, i32 %pc)")
+            f.ret(status)
+            f.at("stored")
+            f.ret("0")
+            let view_arg = if view { ", i64 %view" } else { "" }
+            out.push("define internal i32 @play_group_store$width(ptr %m, i32 %address, i64 %data, i32 %cd, i64 %cycles, i32 %pc, i32 %mask$view_arg) #1 {\n${f.text}}\n")
+        }
+        if shard.contains("@play_watch_cold$width(") {
+            let f = blank_func(lay, RegionLocals.default(), cost, wii, .Some(play.clone()))
+            f.open = false
+            f.at("start")
+            let watched1 = f.mload("i64", lay.watched1)
+            let watched2 = f.mload("i64", lay.watched2)
+            f.line("%watched1 = inttoptr i64 $watched1 to ptr")
+            f.line("%watched2 = inttoptr i64 $watched2 to ptr")
+            let (mem2, offset) = f.bank_of_linear("%linear")
+            f.finish_watched_store("%flags", offset, width, .Dynamic(mem2), "done")
+            f.at("done")
+            f.line("ret void")
+            out.push("define internal void @play_watch_cold$width(ptr %m, i32 %linear, i8 %flags) #1 {\n${f.text}}\n")
+        }
+    }
+    out
+}

@@ -1,0 +1,555 @@
+/// The saved DSU servers and what their slots play (spec 06c sections 1, 4 and 5; spec 06d section 3).
+namespace desktop
+
+/// The saved servers, and which of their slots may play.
+pub struct SavedSenders {
+    pub servers: Vec<dsu.ServerConfig> = []
+    pub active: Vec<[bool; 4]> = []
+    pub diagnostics: Vec<dsu.RowDiagnostic> = []
+    /// The file of `--config` names the servers, so the player's own list stays as it is.
+    pub overridden: bool = false
+}
+
+priv fn read_row(row: gui.json.Value) -> Option<dsu.SlotConfig> {
+    try { .Some(dsu.SlotConfig.read_from(saved.parse(std.bytes.of_str(row.encode()))?.root())?) } catch { saved.Bad { .. } => .None }
+}
+
+/// Reads one server. A bad slot leaves its neighbours playing.
+priv fn read_server(value: gui.json.Value, index: u64, mut bad: Vec<dsu.RowDiagnostic>) -> Option<dsu.ServerConfig> {
+    let members = value.as_object()?.to_owned()
+    let slots = members.remove("slots")
+    let text = gui.json.Value.Object(move members).encode()
+    let server = try { dsu.ServerConfig.read_from(saved.parse(std.bytes.of_str(text))?.root())? } catch { saved.Bad { .. } => return .None }
+    if slots is .Some(rows) {
+        let rows = rows.as_list()?
+        if rows.len() != 4 { return .None }
+        for slot in 0..4u64 {
+            if read_row(rows[slot]) is .Some(row) { server.slots[slot] = row } else {
+                bad.push(dsu.RowDiagnostic { server: index, slot: .Some(slot), message: "invalid DSU slot entry" })
+            }
+        }
+    }
+    .Some(server)
+}
+
+pub fn SavedSenders.read(value: gui.json.Value) -> SavedSenders {
+    let .Some(items) = value.as_list() else {
+        return SavedSenders { diagnostics: [dsu.RowDiagnostic { server: 0, slot: .None, message: "${dsu.STORAGE_KEY} must be a JSON array" }] }
+    }
+    let bad: Vec<dsu.RowDiagnostic> = []
+    let servers: Vec<dsu.ServerConfig> = []
+    for i in 0..items.len() {
+        if read_server(items[i], i, mut bad) is .Some(server) { servers.push(server) } else {
+            bad.push(dsu.RowDiagnostic { server: i, slot: .None, message: "invalid DSU server entry" })
+            let empty = dsu.ServerConfig.new()
+            empty.host = ""
+            empty.port = 0
+            servers.push(move empty)
+        }
+    }
+    let own = SavedSenders.checked(move servers)
+    // An entry that could not be read is told of once.
+    own.diagnostics.retain({ found => found.slot.is_some() || !bad.any({ other => other.server == found.server && other.slot.is_none() }) })
+    for each in bad { own.diagnostics.push(each.clone()) }
+    own
+}
+
+priv fn SavedSenders.checked(move servers: Vec<dsu.ServerConfig>) -> SavedSenders {
+    let checked = dsu.validate_saved(move servers)
+    SavedSenders { servers: checked.servers.clone(), active: checked.active_slots.clone(), diagnostics: checked.diagnostics.clone() }
+}
+
+/// The servers in the settings file, unless the file of `--config` names some, or none.
+pub fn SavedSenders.load(path: str, config: Option<str>) -> SavedSenders needs { std.sys.Fs } fails { Refused } {
+    if config is .Some(own) {
+        let given = read_settings(own)?
+        if given.get(dsu.STORAGE_KEY) is .Some(value) {
+            let senders = SavedSenders.read(value)
+            senders.overridden = true
+            return senders
+        }
+    }
+    let settings = read_settings(path)?
+    if settings.get(dsu.STORAGE_KEY) is .Some(value) { SavedSenders.read(value) } else { SavedSenders {} }
+}
+
+fn servers_value(servers: Vec<dsu.ServerConfig>) -> gui.json.Value {
+    let w = saved.Writer.new()
+    w.list(servers) { mut w, server => server.write_to(mut w) }
+    let bytes = saved.Writer.into_vec(move w)
+    gui.json.Value.parse(bytes) ?? .Null
+}
+
+/// Keeps the servers in the settings file, whose other members stay.
+pub fn save_senders(path: str, servers: Vec<dsu.ServerConfig>) needs { std.sys.Fs } fails { Refused } {
+    try { dsu.validate_for_apply(servers)? } catch { dsu.ApplyError { diagnostics, conflicts } => {
+        fail Refused { reason: (dsu.ApplyError { diagnostics, conflicts }).message() }
+    } }
+    let value = servers_value(servers)
+    edit_settings(path) { mut settings =>
+        let members = if std.mem.replace(mut settings, .Null) is .Object(own) { own } else { gui.json.Object.new() }
+        members.insert(dsu.STORAGE_KEY, value.clone())
+        settings = .Object(members)
+    }?
+}
+
+/// A Remote as a sender holds it.
+@derive(Copy)
+pub struct SentRemote {
+    pub mapped: dsu.MappedRemote
+    /// It points, though perhaps beside the picture, so the mouse does not.
+    pub owns_pointer: bool
+    pub pointer: Option<[f32; 2]>
+}
+
+/// What the senders hold, by the player each saved row names.
+@derive(Copy)
+pub struct Sent {
+    pub gamecube: [Option<dsu.MappedGameCube>; 4] = [.None; 4]
+    pub remotes: [Option<SentRemote>; 4] = [.None; 4]
+}
+
+/// Where one slot points, since `source` began to send.
+struct Aim { source: u64, state: dsu.PointerState }
+
+priv fn no_aims() -> [Option<Aim>; 4] { [Option.None, Option.None, Option.None, Option.None] }
+
+/// A slot must be silent this long before its row moves to the server's live slot,
+priv const MOVE_AFTER: u64 = 1_000_000_000
+/// and a phone this long before it is looked for, which happens at most this often.
+priv const SEARCH_AFTER: u64 = 3_000_000_000
+priv const SEARCH_EVERY: u64 = 15_000_000_000
+
+/// The senders as controllers.
+pub struct Phones {
+    pub saved: SavedSenders
+    /// Where changed servers are kept. None keeps them for this session.
+    path: Option<str>
+    /// How each player holds their phone in this game, instead of the way that the row names.
+    pub poses: [Option<dsu.Pose>; 4] = [.None; 4]
+    aims: Vec<[Option<Aim>; 4]> = []
+    /// Since when each server has sent nothing.
+    quiet: [Option<u64>; 4] = [.None; 4]
+    searching: bool = false
+    searched: Option<u64> = .None
+}
+
+pub fn Phones.new(senders: SavedSenders, players: [Remembered; 4], path: Option<str>) -> Phones {
+    let poses: [Option<dsu.Pose>; 4] = [.None; 4]
+    for i in 0..4u64 { poses[i] = players[i].pose }
+    Phones {
+        poses, path: if senders.overridden { .None } else { path }, aims: [no_aims() for _ in senders.servers], saved: senders.clone() }
+}
+
+pub fn Phones.start(p: Phones) needs { Senders, std.sys.Stdio } {
+    for found in p.saved.diagnostics {
+        let slot = if found.slot is .Some(n) { ", slot ${n + 1}" } else { "" }
+        std.sys.Stdio.eprintln("DSU server ${found.server + 1}$slot: ${found.message}")
+    }
+    Senders.follow_senders(p.specs())
+}
+
+priv fn Phones.specs(p: Phones) -> Vec<dsu.EndpointSpec> {
+    let out: Vec<dsu.EndpointSpec> = []
+    for i in 0..std.num.min(p.saved.servers.len(), dsu.MAX_SERVERS) {
+        let server = p.saved.servers[i]
+        out.push(dsu.EndpointSpec { host: gui.text.trim(server.host).to_owned(), port: server.port, enabled_slots: p.saved.active[i] })
+    }
+    out
+}
+
+priv fn is_same_row(a: dsu.ServerConfig, b: dsu.ServerConfig, slot: u64) -> bool {
+    gui.text.trim(a.host) == gui.text.trim(b.host) && a.port == b.port && a.slots[slot] == b.slots[slot]
+}
+
+/// Plays with other servers from now on. Rows that stay as they are keep their aim.
+pub fn Phones.apply(mut p: Phones, move servers: Vec<dsu.ServerConfig>) needs { Senders } {
+    let overridden = p.saved.overridden
+    let old = std.mem.replace(mut p.saved, SavedSenders.checked(move servers))
+    p.saved.overridden = overridden
+    Senders.follow_senders(p.specs())
+    let aims = std.mem.replace(mut p.aims, [no_aims() for _ in p.saved.servers])
+    for n in 0..p.saved.servers.len() {
+        for slot in 0..4u64 {
+            let same = n < old.servers.len() && is_same_row(old.servers[n], p.saved.servers[n], slot)
+            if same { p.aims[n][slot] = std.mem.replace(mut aims[n][slot], .None) } else { Senders.forget_sender(n, slot) }
+        }
+    }
+}
+
+/// The phone in a slot lies flat, which shows which way up its sensor is. What to tell the player.
+pub fn Phones.level(mut p: Phones, server: u64, slot: u64) -> str needs { Senders, std.sys.Fs } {
+    if server >= p.saved.servers.len() || slot >= 4 { return "invalid DSU server or slot index" }
+    let .Some(seen) = Senders.sender_report(server, slot) else { return "Nothing arrives from it right now." }
+    let sign = try { dsu.calibrate_motion_sign(seen.report)? } catch { dsu.NotFlat { reason } => return reason }
+    let servers = p.saved.servers.clone()
+    servers[server].slots[slot].motion.calibration_sign = sign
+    if p.path is .Some(path) { try { save_senders(path, servers)? } catch { Refused { reason } => return reason } }
+    p.saved.servers[server].slots[slot].motion.calibration_sign = sign
+    "Saved: this is flat."
+}
+
+/// Two opposite corners of a slot's touchpad, which its pointer then spans. What to tell the player.
+pub fn Phones.bound(mut p: Phones, server: u64, slot: u64, corners: [[u16; 2]; 2]) -> str needs { std.sys.Fs } {
+    if server >= p.saved.servers.len() || slot >= 4 { return "invalid DSU server or slot index" }
+    let bounds = try { dsu.TouchBounds.from_corners(corners[0], corners[1])? } catch { dsu.NoSpan {} => return (dsu.NoSpan {}).message() }
+    let servers = p.saved.servers.clone()
+    servers[server].slots[slot].pointer.touch_bounds = .Some(bounds)
+    if p.path is .Some(path) { try { save_senders(path, servers)? } catch { Refused { reason } => return reason } }
+    p.saved.servers = servers
+    "Touch bounds saved."
+}
+
+/// Where the finger is on the touchpad of each slot of so many servers.
+pub fn touches_now(servers: u64) -> Vec<[Option<[u16; 2]>; 4]> needs { Senders } {
+    let all: Vec<[Option<[u16; 2]>; 4]> = []
+    for n in 0..std.num.min(servers, dsu.MAX_SERVERS) {
+        let own: [Option<[u16; 2]>; 4] = [.None; 4]
+        for slot in 0..4u64 { if Senders.sender_report(n, slot) is .Some(seen) { for touch in seen.report.touches { if own[slot].is_none() && touch.active { own[slot] = .Some([touch.x, touch.y]) } } } }
+        all.push(own)
+    }
+    all
+}
+
+/// Every gyro pointer points at the middle from now on.
+pub fn Phones.recenter(mut p: Phones) {
+    for n in 0..p.aims.len() {
+        for slot in 0..4u64 {
+            if std.mem.replace(mut p.aims[n][slot], .None) is .Some(own) {
+                let aim = own
+                aim.state.recenter()
+                p.aims[n][slot] = .Some(move aim)
+            }
+        }
+    }
+}
+
+/// Pointers start in the middle again, as after a pause.
+pub fn Phones.forget_aims(mut p: Phones) { p.aims = [no_aims() for _ in p.saved.servers] }
+
+/// The sender that is the phone `mac` at a new address: the only one with its address, or, where one
+/// side has none, the only sender there is.
+fn returning(mac: [u8; 6], found: Vec<dsu.scan.Found>) -> Option<u64> {
+    let none: [u8; 6] = [0; 6]
+    if found.len() == 1 && (mac == none || found[0].mac() == none) { return .Some(0) }
+    if mac == none { return .None }
+    let same = [i for i in 0..found.len() if found[i].mac() == mac]
+    if same.len() == 1 { .Some(same[0]) } else { .None }
+}
+
+priv fn swap_rows(mut server: dsu.ServerConfig, a: u64, b: u64) {
+    let row = server.slots[a]
+    server.slots[a] = server.slots[b]
+    server.slots[b] = row
+}
+
+/// Gives each `lost` phone the address it answered from.
+fn take_found(mut servers: Vec<dsu.ServerConfig>, lost: Vec<u64>, move found: Vec<dsu.scan.Found>) {
+    let left = found
+    left.retain({ each => !servers.any({ server => gui.text.trim(server.host) == each.host && server.port == each.port }) })
+    for n in lost {
+        let mac = if servers[n].phone is .Some(phone) { phone.mac } else { [0u8; 6] }
+        let .Some(at) = returning(mac, left) else { continue }
+        let back = try { left.remove(at)? } catch { std.NotFound { .. } => continue }
+        let on: Option<u64> = .None
+        for slot in 0..4u64 { if on.is_none() && servers[n].slots[slot].enabled { on = .Some(slot) } }
+        if on is .Some(from) && back.live_slot() is .Some(to) && back.slots[from].is_none() { swap_rows(mut servers[n], from, to) }
+        servers[n].phone = .Some(dsu.Phone { mac: back.mac() })
+        servers[n].host = back.host.clone()
+        servers[n].port = back.port
+    }
+}
+
+/// Keeps the saved servers reachable (spec 06c section 5): a row whose slot is silent moves to its
+/// server's live slot, and a phone that went silent is looked for on the network it was last on.
+/// True when the servers changed; they are kept, too.
+pub fn Phones.tick(mut p: Phones, now: u64) -> bool needs { Senders, std.sys.Fs, std.sys.Stdio } {
+    let servers = p.saved.servers.clone()
+    let lost: Vec<u64> = []
+    let status = Senders.sender_status()
+    for n in 0..std.num.min(std.num.min(status.len(), servers.len()), dsu.MAX_SERVERS) {
+        let on = [slot.slot.to_u64() for slot in status[n].slots if slot.enabled]
+        if status[n].receiving || on.is_empty() {
+            p.quiet[n] = .None
+            continue
+        }
+        let since = p.quiet[n] ?? now
+        p.quiet[n] = .Some(since)
+        let quiet = now.saturating_sub(since)
+        let live = [slot.slot.to_u64() for slot in status[n].slots if slot.present]
+        if on.len() == 1 && live.len() == 1 && on[0] != live[0] && quiet >= MOVE_AFTER {
+            swap_rows(mut servers[n], on[0], live[0])
+        } else if servers[n].phone.is_some() && quiet >= SEARCH_AFTER {
+            lost.push(n)
+        }
+    }
+    if p.searching {
+        if Senders.found_phones() is .Some(found) {
+            p.searching = false
+            take_found(mut servers, lost, found)
+        }
+    } else if !lost.is_empty() && (p.searched is .None || now.saturating_sub(p.searched ?? 0) >= SEARCH_EVERY) {
+        p.searched = .Some(now)
+        p.searching = true
+        Senders.seek_phones(PhoneSearch { hosts: [servers[n].host.clone() for n in lost], ports: [servers[n].port for n in lost] })
+    }
+    if servers == p.saved.servers { return false }
+    if p.path is .Some(path) { try { save_senders(path, servers)? } catch { Refused { reason } => std.sys.Stdio.eprintln("DSU: $reason") } }
+    p.apply(move servers)
+    true
+}
+
+/// The routes that the saved rows set up, for the port resolver.
+pub fn Phones.routes(p: Phones) -> Vec<gui.ports.DsuRoute> needs { Senders } {
+    let out: Vec<gui.ports.DsuRoute> = []
+    for n in 0..std.num.min(p.saved.servers.len(), dsu.MAX_SERVERS) {
+        for slot in 0..4u64 {
+            let row = p.saved.servers[n].slots[slot]
+            let target: Option<gui.ports.Port> = .None
+            if p.saved.active[n][slot] && row.target.player >= 1 && row.target.player <= 4 {
+                let index = row.target.player.to_u64() - 1
+                target = .Some(if row.target.kind == .WiiRemote { gui.ports.Port.remote(index) } else { gui.ports.Port.gamecube(index) })
+            }
+            let live = target.is_some() && Senders.sender_report(n, slot).is_some()
+            out.push(gui.ports.DsuRoute { server: n.to_u8(), slot: slot.to_u8(), target, both: row.auto, live })
+        }
+    }
+    out
+}
+
+priv fn plug_of(own: dsu.Extension) -> extension.Kind {
+    match own {
+        .None => .None
+        .Nunchuk => .Nunchuk
+        .Classic => .Classic
+    }
+}
+
+/// The extension that the rows choose for each Remote. A phone's is automatic, so it has none here:
+/// the port decides. One stays while its sender is silent, so a dropout never unplugs it.
+pub fn Phones.extensions(p: Phones) -> [Option<extension.Kind>; 4] {
+    let out: [Option<extension.Kind>; 4] = [.None; 4]
+    for n in 0..std.num.min(p.saved.servers.len(), dsu.MAX_SERVERS) {
+        for slot in 0..4u64 {
+            let row = p.saved.servers[n].slots[slot]
+            if p.saved.active[n][slot] && !row.auto && row.target.kind == .WiiRemote && row.target.player >= 1 && row.target.player <= 4 {
+                out[row.target.player.to_u64() - 1] = .Some(plug_of(row.extension))
+            }
+        }
+    }
+    out
+}
+
+fn Aim.point(mut a: Aim, seen: dsu.SlotSnapshot, pointer: dsu.PointerConfig, motion: dsu.MotionConfig, plugged: dsu.Extension) -> Option<[f32; 2]> {
+    let point = a.state.sample(seen.report, seen.generation, seen.received_ns, pointer, motion)
+    // The centre is where the present report aims. Centring before a fast swing is added up would let
+    // every new report move the pointer while the button is held.
+    if pointer.mode != .Gyro || !dsu.recenter_held(seen.report, plugged) { return point }
+    a.state.recenter()
+    .Some([0.5, 0.5])
+}
+
+/// What the senders hold now. `classic` marks the Remotes with a Classic Controller plugged in; the
+/// others read as a Remote with a Nunchuk, whether or not it is plugged in yet.
+pub fn Phones.sample(mut p: Phones, classic: [bool; 4]) -> Sent needs { Senders } {
+    let out = Sent {}
+    for n in 0..std.num.min(p.saved.servers.len(), dsu.MAX_SERVERS) {
+        for slot in 0..4u64 {
+            let before = std.mem.replace(mut p.aims[n][slot], .None)
+            if !p.saved.active[n][slot] { continue }
+            let .Some(seen) = Senders.sender_report(n, slot) else { continue }
+            let row = p.saved.servers[n].slots[slot]
+            if row.target.player < 1 || row.target.player > 4 { continue }
+            let player = row.target.player.to_u64() - 1
+            let report = if row.a_at_bottom() { seen.report.a_at_bottom() } else { seen.report.clone() }
+            if row.auto || row.target.kind == .GameCube { out.gamecube[player] = .Some(dsu.map_gamecube(report)) }
+            if !row.auto && row.target.kind != .WiiRemote { continue }
+            let plugged = if !row.auto { row.extension } else if classic[player] { dsu.Extension.Classic } else { dsu.Extension.Nunchuk }
+            // A Classic Controller has the letters of the GameCube table.
+            let remote = if row.auto && !row.swap_ab && plugged != .Classic { seen.report.as_wii_remote() } else { report }
+            let motion = row.motion
+            if motion.pose.is_some() && p.poses[player].is_some() { motion.pose = p.poses[player] }
+            let aim = Aim { source: seen.source_generation, state: dsu.PointerState.new() }
+            if before is .Some(own) && own.source == seen.source_generation { aim = own }
+            let pointer = aim.point(seen, row.pointer, motion, plugged)
+            p.aims[n][slot] = .Some(move aim)
+            out.remotes[player] = .Some(SentRemote { mapped: dsu.map_remote(remote, plugged, motion), owns_pointer: row.pointer.mode != .Off, pointer })
+        }
+    }
+    out
+}
+
+/// What each port reads: one that the resolver gave a route reads the route's player, the others
+/// nothing. The attachment is the port's, also for a phone that plays another.
+pub fn Sent.routed(s: Sent, resolved: gui.ports.Resolved, motion_plus: [bool; 4]) -> Sent {
+    let out = Sent {}
+    for port in 0..4u64 {
+        if resolved.gamecube[port].main is .Some(.Dsu { target, .. }) && target.kind == .GameCube { out.gamecube[port] = s.gamecube[target.index] }
+        if resolved.remote[port].main is .Some(.Dsu { target, .. }) && target.kind == .Remote && s.remotes[target.index] is .Some(own) {
+            let remote = own
+            if !motion_plus[port] { remote.mapped.rates = [0.0; 3] }
+            out.remotes[port] = .Some(remote)
+        }
+    }
+    out
+}
+
+/// The extension that each Remote takes from a row (spec 06c section 4): an automatic Remote keeps
+/// that of the row aimed at it, one set to a slot takes that row's (and the row's own target, if it is
+/// automatic, then does not), and the others take none.
+pub fn routed_extensions(ports: gui.ports.Ports, chosen: [Option<extension.Kind>; 4], routes: Vec<gui.ports.DsuRoute>) -> [Option<extension.Kind>; 4] {
+    let out: [Option<extension.Kind>; 4] = [.None; 4]
+    for port in 0..4u64 {
+        match ports.remote[port] {
+            .Auto => {
+                let claimed = routes.any { route =>
+                    route.target_for(.Remote) == .Some(gui.ports.Port.remote(port)) && ports.remote.any({ source => source == (.Dsu { server: route.server, slot: route.slot }) })
+                }
+                if !claimed { out[port] = chosen[port] }
+            }
+            .Dsu { server, slot } => {
+                if gui.ports.dsu_route(routes, server, slot) is .Some(route) && route.target_for(.Remote) is .Some(target) { out[port] = chosen[target.index] }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Watches one bare automatic Remote for the first deliberate use of a Nunchuk (spec 06d section 3).
+@derive(Copy)
+pub struct NunchukWatch {
+    /// The controls were seen at rest since play began or went on, so a stick that was held through a
+    /// menu, or one that drifts, does not count.
+    armed: bool = false
+    /// The player unplugged it in HOME: it stays out for this session.
+    pub kept_out: bool = false
+}
+
+pub fn NunchukWatch.disarm(mut w: NunchukWatch) { w.armed = false }
+
+/// True when the stick, C or Z asks for the Nunchuk. A game controller's left trigger is both the
+/// Remote's minus and C, so C counts only without that.
+pub fn NunchukWatch.used(mut w: NunchukWatch, remote: RemoteInput) -> bool {
+    let stick = remote.extension.stick
+    let push = std.f32.max(stick[0].abs(), stick[1].abs())
+    let held = remote.extension.nunchuk_buttons
+    if !w.armed {
+        w.armed = push < 0.25 && held == 0
+        return false
+    }
+    !w.kept_out && (push >= 0.5 || held & dsu.NUNCHUK_Z != 0 || held & dsu.NUNCHUK_C != 0 && remote.buttons & wii.remote.MINUS == 0)
+}
+
+priv fn held(stick: f32, buttons: u8, minus: bool) -> RemoteInput {
+    RemoteInput { buttons: if minus { wii.remote.MINUS } else { 0 }, extension: extension.Input { stick: [0.0, stick], nunchuk_buttons: buttons } }
+}
+
+test "the first deliberate use asks for the Nunchuk" {
+    let watch = NunchukWatch {}
+    // Held since before play began: not until it has been let go.
+    assert !watch.used(held(1.0, 0, false)) && !watch.used(held(1.0, 0, false)) && !watch.used(held(0.1, 0, false))
+    assert !watch.used(held(0.3, 0, false)) && !watch.used(held(0.0, dsu.NUNCHUK_C, true))
+    assert watch.used(held(-0.6, 0, false)) && watch.used(held(0.0, dsu.NUNCHUK_C, false)) && watch.used(held(0.0, dsu.NUNCHUK_Z, true))
+    watch.disarm()
+    assert !watch.used(held(1.0, 0, false))
+}
+
+test "servers are read one by one and kept beside the other settings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u")?
+        std.sys.Fs.write("/u/settings.json", std.bytes.of_str("{\"volume\": 0.5, \"dsu_servers\": [{\"host\": \"10.0.0.2\", \"port\": 26760, \"slots\": [{\"enabled\": true}, {\"enabled\": 3}, {}, {}]}, {\"host\": 5}]}"))?
+        let found = SavedSenders.load("/u/settings.json", .None)?
+        assert found.servers.len() == 2 && found.active[0][0] && !found.active[0][1] && !found.overridden
+        assert found.diagnostics.any({ each => each.server == 0 && each.slot == .Some(1) }) && found.diagnostics.any({ each => each.server == 1 && each.slot.is_none() })
+        let own = dsu.ServerConfig.new()
+        own.slots[2].enabled = true
+        save_senders("/u/settings.json", [own.clone()])?
+        let again = SavedSenders.load("/u/settings.json", .None)?
+        assert again.servers == [own] && again.diagnostics.is_empty() && read_settings("/u/settings.json")?.get("volume") is .Some(_)
+        std.sys.Fs.write("/u/config.json", std.bytes.of_str("{\"dsu_servers\": []}"))?
+        assert SavedSenders.load("/u/settings.json", .Some("/u/config.json"))?.overridden
+    }
+}
+
+/// What the network would say, for the tests.
+priv struct Stage { status: Vec<dsu.EndpointStatus> = [], report: Option<dsu.SlotSnapshot> = .None, found: Option<Vec<dsu.scan.Found>> = .None, sought: u64 = 0, asked: Vec<dsu.EndpointSpec> = [] }
+
+priv layer StagedSenders(stage: std.sync.Shared<std.sync.Mutex<Stage>>): Senders {
+    fn follow_senders(specs: Vec<dsu.EndpointSpec>) { stage.with_mutex { mut s => s.asked = specs.clone() } }
+    fn forget_sender(server: u64, slot: u64) {}
+    fn sender_report(server: u64, slot: u64) -> Option<dsu.SlotSnapshot> { if server == 0 && slot == 1 { stage.with_mutex { mut s => s.report.clone() } } else { .None } }
+    fn sender_status() -> Vec<dsu.EndpointStatus> { stage.with_mutex { mut s => s.status.clone() } }
+    fn seek_phones(search: PhoneSearch) { stage.with_mutex { mut s => s.sought += search.hosts.len() } }
+    fn found_phones() -> Option<Vec<dsu.scan.Found>> { stage.with_mutex { mut s => std.mem.replace(mut s.found, .None) } }
+}
+
+priv fn staged_report(slot: u8, buttons: u8) -> dsu.PadReport {
+    dsu.PadReport {
+        meta: dsu.SlotMetadata { slot, state: 2, model: 2, transport: 1, mac: [1, 2, 3, 4, 5, 6], battery: .Full }
+        connected: true, packet_counter: 1, buttons1: 0, buttons2: buttons, home: false, touch_click: false, left_stick: [128; 2], right_stick: [128; 2]
+        analog: [0; 12], touches: [dsu.TouchPoint {}; 2], motion_timestamp_us: 0, accel: [0.0, 1.0, 0.0], gyro: [0.0; 3], raw_body: [0; 80]
+    }
+}
+
+test "a finger shows the touchpad's corners" {
+    let stage = std.sync.Shared.new_mutex<Stage>(Stage {})
+    defer std.sync.Shared.release_mutex(move stage)
+    provide { std.sys.MemFs, std.sys.Stdio.Null } { provide { StagedSenders(stage) } {
+        std.sys.Fs.make_dir_all("/u")?
+        let phones = Phones.new(SavedSenders.checked([dsu.ServerConfig.new()]), [Remembered {}; 4], .Some("/u/settings.json"))
+        assert touches_now(1) == [[.None, .None, .None, .None]]
+        let report = staged_report(1, 0)
+        report.touches[1] = dsu.TouchPoint { active: true, id: 3, x: 1800, y: 90 }
+        stage.with_mutex { mut s => s.report = .Some(dsu.SlotSnapshot { report: report.clone(), received_ns: 1, generation: 1, source_generation: 1 }) }
+        assert touches_now(1) == [[.None, .Some([1800, 90]), .None, .None]]
+        // Both in one line give no field.
+        assert phones.bound(0, 1, [[1800, 90], [20, 90]]).contains("span") && phones.saved.servers[0].slots[1].pointer.touch_bounds.is_none()
+        assert phones.bound(0, 1, [[1800, 90], [20, 900]]) == "Touch bounds saved."
+        assert SavedSenders.load("/u/settings.json", .None)?.servers[0].slots[1].pointer.touch_bounds is .Some(own) && own.min_x == 20 && own.max_y == 900
+    } }
+}
+
+test "a silent row follows its phone to the live slot and to a new address" {
+    let stage = std.sync.Shared.new_mutex<Stage>(Stage {})
+    defer std.sync.Shared.release_mutex(move stage)
+    provide { std.sys.MemFs, std.sys.Stdio.Null } { provide { StagedSenders(stage) } {
+        std.sys.Fs.make_dir_all("/u")?
+        let server = dsu.ServerConfig.new()
+        server.host = "192.168.1.7"
+        server.slots[0].enabled = true
+        server.slots[0].auto = true
+        server.phone = .Some(dsu.Phone { mac: [1, 2, 3, 4, 5, 6] })
+        let phones = Phones.new(SavedSenders.checked([move server]), [Remembered {}; 4], .Some("/u/settings.json"))
+        phones.start()
+        let slots: [dsu.SlotStatus; 4] = [dsu.SlotStatus {}; 4]
+        for i in 0..4u64 { slots[i].slot = i.to_u8() }
+        slots[0].enabled = true
+        slots[1].present = true
+        let status = dsu.EndpointStatus { host: "192.168.1.7", port: 26760, resolved: .None, receiving: false, error: .None, slots }
+        stage.with_mutex { mut s => s.status = [status.clone()] }
+        assert !phones.tick(0)
+        assert phones.tick(1_500_000_000) && phones.saved.servers[0].slots[1].enabled && !phones.saved.servers[0].slots[0].enabled
+        assert SavedSenders.load("/u/settings.json", .None)?.servers == phones.saved.servers
+
+        // It plays the first player on both consoles, with the buttons as the phone shows them.
+        stage.with_mutex { mut s => s.report = .Some(dsu.SlotSnapshot { report: staged_report(1, 0x40), received_ns: 1, generation: 1, source_generation: 1 }) }
+        let sent = phones.sample([false; 4])
+        let routes = phones.routes()
+        let pad = if sent.gamecube[0] is .Some(own) { own.buttons } else { 0 }
+        assert pad == dsu.GC_A && routes[1].live && routes[1].both
+        let resolved = gui.ports.resolve(gui.ports.Ports {}, gui.ports.Live { keyboard: true, dsu: routes })
+        assert sent.routed(resolved, [false; 4]).remotes[0].is_some() && sent.routed(resolved, [false; 4]).remotes[1].is_none()
+
+        // Then it is gone, and answers from another address.
+        slots[0].enabled = false
+        slots[1] = dsu.SlotStatus { slot: 1, enabled: true }
+        stage.with_mutex { mut s => s.status = [dsu.EndpointStatus { host: "192.168.1.7", port: 26760, resolved: .None, receiving: false, error: .None, slots }] }
+        assert !phones.tick(2_000_000_000)
+        assert !phones.tick(5_500_000_000) && !phones.tick(5_600_000_000) && stage.with_mutex({ mut s => s.sought }) == 1
+        let live: [Option<dsu.PadReport>; 4] = [.None, .None, .Some(staged_report(2, 0)), .None]
+        stage.with_mutex { mut s => s.found = .Some([dsu.scan.Found { host: "192.168.1.9", port: 26761, slots: live.clone(), gyro: [false; 4] }]) }
+        assert phones.tick(7_500_000_000) && phones.saved.servers[0].host == "192.168.1.9" && phones.saved.servers[0].slots[2].enabled
+        assert stage.with_mutex({ mut s => s.asked[0].port }) == 26761
+    } }
+}

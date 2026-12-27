@@ -1,0 +1,345 @@
+/// Lowers instruction words to `Op`.
+namespace ppc
+
+/// Sign-extends the low `bits` of `word`.
+@inline
+priv fn signed(word: u32, bits: u32) -> i32 { (word << (32 - bits)).to_i32() >> (32 - bits).to_i32() }
+
+/// Whether no instruction has this encoding: an unused primary opcode, or an extended opcode
+/// with no instruction. Spec 05 section 3.1 item 1 rejects candidate code that reaches one.
+pub fn never_valid(word: u32) -> bool { Opcode.of(word) == .Illegal }
+
+/// The cache model treats these as the same probe. Reports retain the decoded operation.
+pub fn is_data_cache_flush(word: u32) -> bool { Opcode.of(word) == .Dcbf }
+
+/// The fields of an instruction word that most instructions share.
+@derive(Copy)
+priv struct Fields {
+    t: u8
+    a: u8
+    b: u8
+    c: u8
+    record: bool
+    overflow: bool
+}
+
+priv fn Fields.of(word: u32) -> Fields {
+    Fields {
+        t: ((word >> 21) & 31).to_u8()
+        a: ((word >> 16) & 31).to_u8()
+        b: ((word >> 11) & 31).to_u8()
+        c: ((word >> 6) & 31).to_u8()
+        record: word & 1 != 0
+        overflow: word & 0x400 != 0
+    }
+}
+
+/// Register A as a base, where zero means none.
+priv fn Fields.base(f: Fields) -> Option<u8> { if f.a != 0 { .Some(f.a) } else { .None } }
+
+/// An operation without carry or overflow.
+priv fn plain(op: Alu, dst: u8, a: Value, b: Value, record: bool) -> Op {
+    .Assign(Assign { op, dst, a, b, carry_in: false, carry_out: false, overflow: false, record })
+}
+
+priv fn logical(f: Fields, op: Alu) -> Op { plain(op, f.a, .Reg(f.t), .Reg(f.b), f.record) }
+
+priv fn memory(f: Fields, kind: TransferKind, store: bool, update: bool, offset: Value) -> Op {
+    let base = f.base()
+    let floating = kind is .Float(_) | .Quantized { .. } | .FloatInteger
+    if update && (base.is_none() || (!store && !floating && f.a == f.t)) { return .Illegal }
+    .Memory(Transfer { kind, address: Address { base, offset }, register: f.t, store, update })
+}
+
+priv fn cache(f: Fields, kind: Cache) -> Op {
+    .Cache { kind, address: Address { base: f.base(), offset: .Reg(f.b) } }
+}
+
+priv fn special(f: Fields, special: Special, write: bool) -> Op { .Special { reg: f.t, special, write } }
+
+priv fn float_op(f: Fields, op: FloatOp, precision: Precision) -> Op {
+    .Float(Float { op, precision, dst: f.t, a: f.a, b: f.b, c: f.c, record: f.record })
+}
+
+priv fn cr_bit(f: Fields, table: u8) -> Op { .CrBit { dst: f.t, a: f.a, b: f.b, table } }
+
+priv fn compare_op(f: Fields, b: Value, signed: bool) -> Op {
+    if f.t & 1 != 0 { return .Illegal }
+    .Compare { field: f.t >> 2, a: .Reg(f.a), b, signed }
+}
+
+priv fn rotate(f: Fields, word: u32, shift: Value, insert: bool) -> Op {
+    let end = (word >> 1) & 31
+    let left = 0xffff_ffffu32 >> f.c.to_u32()
+    let right = 0xffff_ffffu32 << (31 - end)
+    let mask = if f.c.to_u32() <= end { left & right } else { left | right }
+    .Rotate { dst: f.a, src: f.t, shift, mask, insert, record: f.record }
+}
+
+priv fn branch_op(f: Fields, target: Target, options: u8) -> Op {
+    .Branch(Branch { target, link: f.record, options, condition: f.a })
+}
+
+priv fn relative(word: u32, bits: u32) -> Target {
+    let displacement = signed(word & 0xffff_fffc, bits)
+    if word & 2 != 0 { .Absolute(displacement.to_u32()) } else { .Relative(displacement) }
+}
+
+/// An addition or a subtraction whose first operand is register A.
+priv fn sum(f: Fields, op: Alu, b: Value, carry_in: bool, carry_out: bool) -> Op {
+    .Assign(Assign { op, dst: f.t, a: .Reg(f.a), b, carry_in, carry_out, overflow: f.overflow, record: f.record })
+}
+
+pub fn lower(word: u32) -> Op {
+    let op = Opcode.of(word)
+    let f = Fields.of(word)
+    let imm: Value = .Imm(word & 0xffff)
+    let high: Value = .Imm(word << 16)
+    let si: Value = .Imm(signed(word, 16).to_u32())
+    let (ra, rb, rs): (Value, Value, Value) = (.Reg(f.a), .Reg(f.b), .Reg(f.t))
+    let zero: Value = .Imm(0)
+    let ones: Value = .Imm(0xffff_ffff)
+    let shift: Value = .Imm(f.b.to_u32())
+    let spr = f.a.to_u16() | (f.b.to_u16() << 5)
+    match op {
+        .Illegal => .Illegal
+        .Addi => plain(.Add, f.t, if f.a != 0 { ra } else { zero }, si, false)
+        .Addis => plain(.Add, f.t, if f.a != 0 { ra } else { zero }, high, false)
+        .Addic | .AddicDot | .Subfic => .Assign(Assign {
+            op: if op == .Subfic { .Sub } else { .Add }
+            dst: f.t
+            a: ra
+            b: si
+            carry_in: false
+            carry_out: true
+            overflow: false
+            record: op == .AddicDot
+        })
+        .Mulli => plain(.Mul, f.t, ra, si, false)
+        .Add => sum(f, .Add, rb, false, false)
+        .Addc => sum(f, .Add, rb, false, true)
+        .Adde => sum(f, .Add, rb, true, true)
+        .Addme => sum(f, .Add, ones, true, true)
+        .Addze => sum(f, .Add, zero, true, true)
+        .Subf => sum(f, .Sub, rb, false, false)
+        .Subfc => sum(f, .Sub, rb, false, true)
+        .Subfe => sum(f, .Sub, rb, true, true)
+        .Subfme => sum(f, .Sub, ones, true, true)
+        .Subfze => sum(f, .Sub, zero, true, true)
+        .Neg => sum(f, .Sub, zero, false, false)
+        .Mullw => sum(f, .Mul, rb, false, false)
+        .Divw => sum(f, .Div, rb, false, false)
+        .Divwu => sum(f, .DivUnsigned, rb, false, false)
+        .Mulhw => plain(.MulHigh, f.t, ra, rb, f.record)
+        .Mulhwu => plain(.MulHighUnsigned, f.t, ra, rb, f.record)
+        .Ori => plain(.Or, f.a, rs, imm, false)
+        .Oris => plain(.Or, f.a, rs, high, false)
+        .Xori => plain(.Xor, f.a, rs, imm, false)
+        .Xoris => plain(.Xor, f.a, rs, high, false)
+        .AndiDot => plain(.And, f.a, rs, imm, true)
+        .AndisDot => plain(.And, f.a, rs, high, true)
+        .And => logical(f, .And)
+        .Andc => logical(f, .AndNot)
+        .Or => logical(f, .Or)
+        .Orc => logical(f, .OrNot)
+        .Xor => logical(f, .Xor)
+        .Eqv => logical(f, .Eqv)
+        .Nand => logical(f, .Nand)
+        .Nor => logical(f, .Nor)
+        .Slw => logical(f, .Shl)
+        .Srw => logical(f, .Shr)
+        .Sraw | .Srawi => .Assign(Assign {
+            op: .Sar
+            dst: f.a
+            a: rs
+            b: if op == .Srawi { shift } else { rb }
+            carry_in: false
+            carry_out: true
+            overflow: false
+            record: f.record
+        })
+        .Extsb => plain(.ExtendByte, f.a, rs, zero, f.record)
+        .Extsh => plain(.ExtendHalf, f.a, rs, zero, f.record)
+        .Cntlzw => plain(.LeadingZeros, f.a, rs, zero, f.record)
+        .Cmp => compare_op(f, rb, true)
+        .Cmpl => compare_op(f, rb, false)
+        .Cmpi => compare_op(f, si, true)
+        .Cmpli => compare_op(f, imm, false)
+        .Tw => .Trap { options: f.t, a: ra, b: rb }
+        .Twi => .Trap { options: f.t, a: ra, b: si }
+        .Rlwimi => rotate(f, word, shift, true)
+        .Rlwinm => rotate(f, word, shift, false)
+        .Rlwnm => rotate(f, word, rb, false)
+        .B => branch_op(f, relative(word, 26), 20)
+        .Bc => branch_op(f, relative(word, 16), f.t)
+        .Bclr => branch_op(f, .Link, f.t)
+        .Bcctr => if f.t & 4 == 0 { .Illegal } else { branch_op(f, .Count, f.t) }
+        .Crand => cr_bit(f, 0b1000)
+        .Crandc => cr_bit(f, 0b0100)
+        .Creqv => cr_bit(f, 0b1001)
+        .Crnand => cr_bit(f, 0b0111)
+        .Crnor => cr_bit(f, 0b0001)
+        .Cror => cr_bit(f, 0b1110)
+        .Crorc => cr_bit(f, 0b1101)
+        .Crxor => cr_bit(f, 0b0110)
+        .Mcrf => .CrField { dst: f.t >> 2, src: f.a >> 2 }
+        .Sc => .SystemCall
+        .Rfi => .ReturnFromInterrupt
+        .Sync | .Eieio => .Noop { supervisor: false }
+        .Isync => .InstructionSync
+        .Tlbie | .Tlbsync => .Noop { supervisor: true }
+        .Icbi => cache(f, .InvalidateInstruction)
+        .Dcbz => cache(f, .Zero)
+        .DcbzL => cache(f, .ZeroLocked)
+        .Dcbf | .Dcbst => cache(f, .Probe)
+        .Dcbi => cache(f, .InvalidateData)
+        .Dcbt | .Dcbtst => cache(f, .Touch)
+        .Mfmsr => special(f, .Msr, false)
+        .Mtmsr => special(f, .Msr, true)
+        .Mfspr => special(f, .Spr(spr), false)
+        .Mtspr => special(f, .Spr(spr), true)
+        .Mftb => if spr == 268 || spr == 269 { special(f, .Spr(spr), false) } else { .Illegal }
+        .Mfsr => special(f, .Segment(f.a & 15), false)
+        .Mtsr => special(f, .Segment(f.a & 15), true)
+        .Mfsrin => special(f, .SegmentIndirect(f.b), false)
+        .Mtsrin => special(f, .SegmentIndirect(f.b), true)
+        .Mfcr => special(f, .Cr, false)
+        .Mtcrf => special(f, .CrMask(((word >> 12) & 255).to_u8()), true)
+        .Mcrxr => special(f, .XerToCr(f.t >> 2), false)
+        .Lwarx => memory(f, .Reserve, false, false, rb)
+        .StwcxDot => memory(f, .Conditional, true, false, rb)
+        .Lmw => memory(f, .Multiple, false, false, si)
+        .Stmw => memory(f, .Multiple, true, false, si)
+        .Lswi | .Stswi => memory(f, .String(.Some(if f.b == 0 { 32u8 } else { f.b })), op == .Stswi, false, zero)
+        .Lswx => memory(f, .String(.None), false, false, rb)
+        .Stswx => memory(f, .String(.None), true, false, rb)
+        .Lhbrx => memory(f, .Reverse(2), false, false, rb)
+        .Lwbrx => memory(f, .Reverse(4), false, false, rb)
+        .Sthbrx => memory(f, .Reverse(2), true, false, rb)
+        .Stwbrx => memory(f, .Reverse(4), true, false, rb)
+        .Stfiwx => memory(f, .FloatInteger, true, false, rb)
+        .Eciwx => .Unsupported(.Eciwx)
+        .Ecowx => .Unsupported(.Ecowx)
+        .PsqL | .PsqLu | .PsqSt | .PsqStu => memory(
+            f,
+            .Quantized { gqr: ((word >> 12) & 7).to_u8(), single: word & 0x8000 != 0 },
+            op == .PsqSt || op == .PsqStu,
+            op == .PsqLu || op == .PsqStu,
+            .Imm(signed(word, 12).to_u32()),
+        )
+        .PsqLx | .PsqLux | .PsqStx | .PsqStux => memory(
+            f,
+            .Quantized { gqr: ((word >> 7) & 7).to_u8(), single: word & 0x400 != 0 },
+            op == .PsqStx || op == .PsqStux,
+            op == .PsqLux || op == .PsqStux,
+            rb,
+        )
+        .Lbz => memory(f, .Unsigned(1), false, false, si)
+        .Lbzu => memory(f, .Unsigned(1), false, true, si)
+        .Lbzx => memory(f, .Unsigned(1), false, false, rb)
+        .Lbzux => memory(f, .Unsigned(1), false, true, rb)
+        .Lhz => memory(f, .Unsigned(2), false, false, si)
+        .Lhzu => memory(f, .Unsigned(2), false, true, si)
+        .Lhzx => memory(f, .Unsigned(2), false, false, rb)
+        .Lhzux => memory(f, .Unsigned(2), false, true, rb)
+        .Lha => memory(f, .SignedHalf, false, false, si)
+        .Lhau => memory(f, .SignedHalf, false, true, si)
+        .Lhax => memory(f, .SignedHalf, false, false, rb)
+        .Lhaux => memory(f, .SignedHalf, false, true, rb)
+        .Lwz => memory(f, .Unsigned(4), false, false, si)
+        .Lwzu => memory(f, .Unsigned(4), false, true, si)
+        .Lwzx => memory(f, .Unsigned(4), false, false, rb)
+        .Lwzux => memory(f, .Unsigned(4), false, true, rb)
+        .Stb => memory(f, .Unsigned(1), true, false, si)
+        .Stbu => memory(f, .Unsigned(1), true, true, si)
+        .Stbx => memory(f, .Unsigned(1), true, false, rb)
+        .Stbux => memory(f, .Unsigned(1), true, true, rb)
+        .Sth => memory(f, .Unsigned(2), true, false, si)
+        .Sthu => memory(f, .Unsigned(2), true, true, si)
+        .Sthx => memory(f, .Unsigned(2), true, false, rb)
+        .Sthux => memory(f, .Unsigned(2), true, true, rb)
+        .Stw => memory(f, .Unsigned(4), true, false, si)
+        .Stwu => memory(f, .Unsigned(4), true, true, si)
+        .Stwx => memory(f, .Unsigned(4), true, false, rb)
+        .Stwux => memory(f, .Unsigned(4), true, true, rb)
+        .Lfs => memory(f, .Float(4), false, false, si)
+        .Lfsu => memory(f, .Float(4), false, true, si)
+        .Lfsx => memory(f, .Float(4), false, false, rb)
+        .Lfsux => memory(f, .Float(4), false, true, rb)
+        .Lfd => memory(f, .Float(8), false, false, si)
+        .Lfdu => memory(f, .Float(8), false, true, si)
+        .Lfdx => memory(f, .Float(8), false, false, rb)
+        .Lfdux => memory(f, .Float(8), false, true, rb)
+        .Stfs => memory(f, .Float(4), true, false, si)
+        .Stfsu => memory(f, .Float(4), true, true, si)
+        .Stfsx => memory(f, .Float(4), true, false, rb)
+        .Stfsux => memory(f, .Float(4), true, true, rb)
+        .Stfd => memory(f, .Float(8), true, false, si)
+        .Stfdu => memory(f, .Float(8), true, true, si)
+        .Stfdx => memory(f, .Float(8), true, false, rb)
+        .Stfdux => memory(f, .Float(8), true, true, rb)
+        .Fadd => float_op(f, .Add, .Double)
+        .Fadds => float_op(f, .Add, .Single)
+        .PsAdd => float_op(f, .Add, .Pair)
+        .Fsub => float_op(f, .Sub, .Double)
+        .Fsubs => float_op(f, .Sub, .Single)
+        .PsSub => float_op(f, .Sub, .Pair)
+        .Fmul => float_op(f, .Mul, .Double)
+        .Fmuls => float_op(f, .Mul, .Single)
+        .PsMul => float_op(f, .Mul, .Pair)
+        .Fdiv => float_op(f, .Div, .Double)
+        .Fdivs => float_op(f, .Div, .Single)
+        .PsDiv => float_op(f, .Div, .Pair)
+        .Fmadd => float_op(f, .Madd, .Double)
+        .Fmadds => float_op(f, .Madd, .Single)
+        .PsMadd => float_op(f, .Madd, .Pair)
+        .Fmsub => float_op(f, .Msub, .Double)
+        .Fmsubs => float_op(f, .Msub, .Single)
+        .PsMsub => float_op(f, .Msub, .Pair)
+        .Fnmadd => float_op(f, .Nmadd, .Double)
+        .Fnmadds => float_op(f, .Nmadd, .Single)
+        .PsNmadd => float_op(f, .Nmadd, .Pair)
+        .Fnmsub => float_op(f, .Nmsub, .Double)
+        .Fnmsubs => float_op(f, .Nmsub, .Single)
+        .PsNmsub => float_op(f, .Nmsub, .Pair)
+        .Fabs => float_op(f, .Abs, .Double)
+        .PsAbs => float_op(f, .Abs, .Pair)
+        .Fneg => float_op(f, .Neg, .Double)
+        .PsNeg => float_op(f, .Neg, .Pair)
+        .Fnabs => float_op(f, .Nabs, .Double)
+        .PsNabs => float_op(f, .Nabs, .Pair)
+        .Fmr => float_op(f, .Move, .Double)
+        .PsMr => float_op(f, .Move, .Pair)
+        .Fsel => float_op(f, .Select, .Double)
+        .PsSel => float_op(f, .Select, .Pair)
+        .Frsqrte => float_op(f, .ReciprocalSqrt, .Double)
+        .PsRsqrte => float_op(f, .ReciprocalSqrt, .Pair)
+        .Fres => float_op(f, .Reciprocal, .Single)
+        .PsRes => float_op(f, .Reciprocal, .Pair)
+        .Frsp => float_op(f, .Round, .Single)
+        .Fctiw => float_op(f, .Convert(false), .Double)
+        .Fctiwz => float_op(f, .Convert(true), .Double)
+        .Fcmpu => float_op(f, .Compare { ordered: false, lane: 0 }, .Double)
+        .Fcmpo => float_op(f, .Compare { ordered: true, lane: 0 }, .Double)
+        .PsCmpu0 => float_op(f, .Compare { ordered: false, lane: 0 }, .Pair)
+        .PsCmpo0 => float_op(f, .Compare { ordered: true, lane: 0 }, .Pair)
+        .PsCmpu1 => float_op(f, .Compare { ordered: false, lane: 1 }, .Pair)
+        .PsCmpo1 => float_op(f, .Compare { ordered: true, lane: 1 }, .Pair)
+        .PsMerge00 => float_op(f, .Merge(0, 0), .Pair)
+        .PsMerge01 => float_op(f, .Merge(0, 1), .Pair)
+        .PsMerge10 => float_op(f, .Merge(1, 0), .Pair)
+        .PsMerge11 => float_op(f, .Merge(1, 1), .Pair)
+        .PsSum0 => float_op(f, .Sum(0), .Pair)
+        .PsSum1 => float_op(f, .Sum(1), .Pair)
+        .PsMuls0 => float_op(f, .MulScalar(0), .Pair)
+        .PsMuls1 => float_op(f, .MulScalar(1), .Pair)
+        .PsMadds0 => float_op(f, .MaddScalar(0), .Pair)
+        .PsMadds1 => float_op(f, .MaddScalar(1), .Pair)
+        .Mffs => float_op(f, .ReadStatus, .Double)
+        .Mtfsf => float_op(f, .WriteStatus(((word >> 17) & 255).to_u8()), .Double)
+        .Mtfsb0 => float_op(f, .SetStatusBit(false), .Double)
+        .Mtfsb1 => float_op(f, .SetStatusBit(true), .Double)
+        .Mcrfs => float_op(f, .MoveStatusField, .Double)
+        .Mtfsfi => float_op(f, .StatusImmediate, .Double)
+    }
+}

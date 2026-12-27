@@ -1,0 +1,412 @@
+/// Phones as Remotes (spec 06b): the rooms that a page opens and phones join, and the messages they leave for
+/// each other there until they talk directly. Input only comes this way when they cannot.
+namespace server
+
+pub const PHONE_HOST_PREFIX: str = "/__alchemii/phone/"
+priv const PHONE_PREFIX: str = "/__phone/"
+priv const SECOND: u64 = 1_000_000_000
+priv const MAX_ROOMS: u64 = 16
+priv const MAX_PEERS: u64 = 4
+priv const MAX_QUEUE: u64 = 512
+priv const POLL_NS: u64 = 20 * SECOND
+priv const PEER_IDLE_NS: u64 = 45 * SECOND
+priv const ROOM_IDLE_NS: u64 = 4 * 3600 * SECOND
+
+priv struct Peer { id: str, token: str, inbox: Vec<str> = [], seen: u64 }
+
+priv struct Room {
+    id: str
+    /// What the page and the phones show to get in.
+    host: str
+    join: str
+    inbox: Vec<str> = []
+    peers: Vec<Peer> = []
+    touched: u64
+    next_peer: u64 = 1
+}
+
+pub linear struct Rooms {
+    priv open: Vec<Room> = []
+    /// Set, and replaced by a new one, when a message came.
+    priv changed: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn Rooms.new() -> Rooms { Rooms { changed: std.sync.Shared.new(std.sync.WaitFlag.new()) } }
+
+pub fn Rooms.close(move r: Rooms) {
+    let Rooms { changed, .. } = move r
+    std.sync.Shared.release(move changed)
+}
+
+priv fn Rooms.wake(mut r: Rooms) {
+    let old = std.mem.replace(mut r.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    std.sync.Shared.with(old) { flag => flag.notify_all() }
+    std.sync.Shared.release(move old)
+}
+
+/// The phones' side of the server: where it is, and its rooms.
+@derive(Copy)
+pub struct Phone {
+    pub ip: std.sys.IpAddr
+    pub port: u16
+    pub rooms: view std.sync.Shared<std.sync.Mutex<Rooms>>
+}
+
+pub struct Reply { status: str, body: str }
+
+priv fn done(body: str) -> Reply { Reply { status: "200 OK", body: body.clone() } }
+
+priv fn refused(status: str, message: str) -> Reply { Reply { status: status.clone(), body: "{\"error\":${quoted(message)}}" } }
+
+priv fn quoted(text: str) -> str { gui.json.Value.text(text).encode() }
+
+priv fn message(from: str, data: str) -> str { "{\"from\":${quoted(from)},\"data\":$data}" }
+
+priv fn leave(mut inbox: Vec<str>, move text: str) {
+    if inbox.len() >= MAX_QUEUE { inbox.drop_front(1) }
+    inbox.push(move text)
+}
+
+/// Compares secrets in a time that does not tell where they differ.
+priv fn is_same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let differ: u8 = 0
+    for i in 0..a.len() { differ = differ | (a.byte(i) ^ b.byte(i)) }
+    differ == 0
+}
+
+priv fn new_secret() -> str needs { std.sys.Random } {
+    // The system has always got some once the listener has its certificate.
+    let bytes: Vec<u8> = []
+    while bytes.is_empty() { bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => [] } }
+    std.enc.hex_str(bytes)
+}
+
+/// The room in `r` with that name, if `secret` is the page's.
+priv fn Rooms.of_host(r: Rooms, id: str, secret: str) -> Option<u64> { r.open.find_index({ own => own.id == id && is_same(own.host, secret) }) }
+
+priv fn Rooms.of_peer(r: Rooms, id: str, peer: str, secret: str) -> Option<(u64, u64)> {
+    let room = r.open.find_index({ own => own.id == id })?
+    let known = r.open[room].peers.find_index({ own => own.id == peer && is_same(own.token, secret) })?
+    .Some((room, known))
+}
+
+/// Forgets phones that are silent, which their rooms are told, and rooms that nobody uses.
+priv fn Rooms.prune(mut r: Rooms, now: u64) {
+    let kept: Vec<Room> = []
+    for room in r.open {
+        if now.saturating_sub(room.touched) >= ROOM_IDLE_NS { continue }
+        let own = room.clone()
+        own.peers = []
+        for peer in room.peers {
+            if now.saturating_sub(peer.seen) >= PEER_IDLE_NS { leave(mut own.inbox, message(peer.id, "{\"t\":\"leave\"}")) } else { own.peers.push(peer.clone()) }
+        }
+        kept.push(own)
+    }
+    r.open = kept
+}
+
+fn Phone.host(p: Phone) -> str { if p.ip is .V6(own) { "[${own.text()}]" } else { p.ip.text() } }
+
+/// Whose messages someone waits for.
+priv enum Mailbox { Host { room: str }, Peer { room: str, peer: str } }
+
+/// What `look` of a mailbox finds.
+priv enum Found { Closed, Letters(Vec<str>), Nothing(std.sync.Shared<std.sync.WaitFlag>) }
+
+/// Waits a while for messages, and takes all there are.
+priv fn Phone.wait(p: Phone, mailbox: Mailbox) -> Reply needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + POLL_NS
+    loop {
+        let now = std.sys.Clock.now()
+        let (closed, letters) = p.rooms.with_mutex { mut r => r.take(mailbox, now) }
+        if closed { return refused("410 Gone", "room or phone closed") }
+        if !letters.is_empty() { return done("[${std.text.join(letters, ",")}]") }
+        if now >= end { return done("[]") }
+        let flag = p.rooms.with_mutex { mut r => r.changed.share() }
+        // One that came between the two looks.
+        let late = p.rooms.with_mutex { mut r => r.has_letters(mailbox) }
+        if !late { let _ = std.sync.Shared.with(flag) { own => own.wait_timeout(end - now) } }
+        std.sync.Shared.release(move flag)
+    }
+}
+
+/// Whether the mailbox is gone, and its messages.
+priv fn Rooms.take(mut r: Rooms, mailbox: Mailbox, now: u64) -> (bool, Vec<str>) {
+    match mailbox {
+        .Host { room } => {
+            let .Some(at) = r.open.find_index({ own => own.id == room }) else { return (true, []) }
+            let letters = r.open[at].inbox.clone()
+            r.open[at].inbox.clear()
+            (false, letters)
+        }
+        .Peer { room, peer } => {
+            let .Some(at) = r.open.find_index({ own => own.id == room }) else { return (true, []) }
+            let .Some(known) = r.open[at].peers.find_index({ own => own.id == peer }) else { return (true, []) }
+            r.open[at].peers[known].seen = now
+            let letters = r.open[at].peers[known].inbox.clone()
+            r.open[at].peers[known].inbox.clear()
+            (false, letters)
+        }
+    }
+}
+
+priv fn Rooms.has_letters(r: Rooms, mailbox: Mailbox) -> bool {
+    for room in r.open {
+        match mailbox {
+            .Host { room: id } => if room.id == id { return !room.inbox.is_empty() }
+            .Peer { room: id, peer } => if room.id == id { for own in room.peers { if own.id == peer { return !own.inbox.is_empty() } } }
+        }
+    }
+    // A closed one is for `take` to tell.
+    true
+}
+
+/// Answers a page of this computer, whose origin was checked.
+fn Phone.answer_host(p: Phone, request: Request, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Random } {
+    let route = request.path()[PHONE_HOST_PREFIX.len()..].clone()
+    let sent = gui.json.Value.parse(body)
+    if request.method == "POST" && route == "room" { return p.open_room(sent ?? .Null) }
+    let is_send = request.method == "POST" && route == "send"
+    if !is_send && !(request.method == "GET" && route == "recv") { return refused("404 Not Found", "unknown phone route") }
+    let id = request.only("Alchemii-Room") ?? ""
+    let secret = request.only("Alchemii-Token") ?? ""
+    let now = std.sys.Clock.now()
+    let is_known = p.rooms.with_mutex { mut r =>
+        let at = r.of_host(id, secret)
+        if at is .Some(own) { r.open[own].touched = now }
+        if !is_send && at.is_some() { r.prune(now) }
+        at.is_some()
+    }
+    if !is_known { return refused("403 Forbidden", "unknown room") }
+    if !is_send { return p.wait(.Host { room: id }) }
+    let .Some(letter) = sent else { return refused("400 Bad Request", "message must be a JSON object") }
+    if !letter.is_object() { return refused("400 Bad Request", "message must be a JSON object") }
+    let to = (letter.text_at("to") ?? "").to_owned()
+    let data = if letter.get("data") is .Some(own) { own.encode() } else { "null" }
+    let is_there = p.rooms.with_mutex { mut r =>
+        let found = false
+        if r.open.find_index({ own => own.id == id }) is .Some(room) {
+            if r.open[room].peers.find_index({ own => own.id == to }) is .Some(peer) {
+                leave(mut r.open[room].peers[peer].inbox, message("host", data))
+                r.wake()
+                found = true
+            }
+        }
+        found
+    }
+    if is_there { done("{}") } else { refused("404 Not Found", "unknown phone") }
+}
+
+/// Opens a room, or goes on with the one whose secret the page kept.
+priv fn Phone.open_room(p: Phone, wanted: gui.json.Value) -> Reply needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    let fresh = Room { id: new_secret(), host: new_secret(), join: new_secret(), touched: now }
+    let (id, secret) = ((wanted.text_at("room") ?? "").to_owned(), (wanted.text_at("host") ?? "").to_owned())
+    let room = p.rooms.with_mutex { mut r =>
+        r.prune(now)
+        let at = r.of_host(id, secret) ?? u64.MAX
+        if at == u64.MAX {
+            if r.open.len() >= MAX_ROOMS {
+                let oldest = r.open[0].touched
+                for own in r.open { oldest = std.num.min(oldest, own.touched) }
+                let oldest_id = r.open[r.open.find_index({ own => own.touched == oldest }) ?? 0].id.clone()
+                r.open = [own.clone() for own in r.open if own.id != oldest_id]
+            }
+            r.open.push(fresh.clone())
+            at = r.open.len() - 1
+        }
+        r.open[at].touched = now
+        // Those were for an earlier page; this one asks every phone again.
+        r.open[at].inbox.clear()
+        r.open[at].clone()
+    }
+    let url = "https://${p.host()}:${p.port}/#${room.id}.${room.join}"
+    let peers = [quoted(peer.id) for peer in room.peers]
+    done("{\"room\":${quoted(room.id)},\"host\":${quoted(room.host)},\"url\":${quoted(url)},\"address\":${quoted(p.ip.text())},\"qr\":${quoted(qr_picture(url, 240))},\"peers\":[${std.text.join(peers, ",")}]}")
+}
+
+/// What a phone gets: a file of the page, an answer, or nothing.
+pub enum PhoneAnswer { File { mime: str, name: str }, Said(Reply), Unknown }
+
+/// Answers a phone. Only what comes from the page that this server gave it counts.
+fn Phone.answer(p: Phone, request: Request, body: [u8]) -> PhoneAnswer needs { std.sys.Clock, std.sys.Random } {
+    let authority = "${p.host()}:${p.port}"
+    if !request.has_plain_target() || request.only("Host") != .Some(authority.clone()) { return .Said(refused("400 Bad Request", "invalid Host")) }
+    let path = request.path()
+    if path.starts_with(PHONE_PREFIX) {
+        let is_ours = match request.single("Origin") {
+            .Absent => true
+            .One(origin) => origin == "https://$authority"
+            .Several => false
+        }
+        if !is_ours || request.only("Alchemii-Phone") != .Some("1") || !request.fetched_here() { return .Said(refused("403 Forbidden", "cross-origin request")) }
+        let route = path[PHONE_PREFIX.len()..].clone()
+        return .Said(match "${request.method} $route" {
+            "POST join" => p.join(gui.json.Value.parse(body) ?? .Null)
+            "POST send" => p.take_letter(request, gui.json.Value.parse(body) ?? .Null)
+            "GET recv" => p.give_letters(request)
+            _ => refused("404 Not Found", "unknown phone route")
+        })
+    }
+    if request.method != "GET" && request.method != "HEAD" { return .Unknown }
+    match path {
+        "/" | "/index.html" => .File { mime: "text/html; charset=utf-8", name: "remote.html" }
+        "/remote.mjs" | "/phone-link.mjs" | "/remote-boot.js" => .File { mime: "text/javascript; charset=utf-8", name: path[1..].clone() }
+        _ => .Unknown
+    }
+}
+
+/// Lets a phone in, or in again.
+priv fn Phone.join(p: Phone, wanted: gui.json.Value) -> Reply needs { std.sys.Clock, std.sys.Random } {
+    if wanted.text_at("room").is_none() || wanted.text_at("join").is_none() { return refused("400 Bad Request", "missing room") }
+    let (id, secret) = ((wanted.text_at("room") ?? "").to_owned(), (wanted.text_at("join") ?? "").to_owned())
+    let (old, token) = ((wanted.text_at("peer") ?? "").to_owned(), (wanted.text_at("token") ?? "").to_owned())
+    let name = first_letters(wanted.text_at("name") ?? "Phone", 40)
+    let now = std.sys.Clock.now()
+    let fresh = new_secret()
+    let (problem, peer, own) = p.rooms.with_mutex { mut r =>
+        r.prune(now)
+        let at = r.open.find_index({ room => room.id == id && is_same(room.join, secret) }) ?? u64.MAX
+        if at == u64.MAX {
+            (1u8, "", "")
+        } else {
+            let known = r.open[at].peers.find_index({ peer => peer.id == old && is_same(peer.token, token) }) ?? u64.MAX
+            if known == u64.MAX && r.open[at].peers.len() >= MAX_PEERS {
+                (2u8, "", "")
+            } else {
+                if known == u64.MAX {
+                    r.open[at].peers.push(Peer { id: "p${r.open[at].next_peer}", token: fresh.clone(), seen: now })
+                    r.open[at].next_peer += 1
+                    known = r.open[at].peers.len() - 1
+                }
+                r.open[at].peers[known].seen = now
+                r.open[at].peers[known].inbox.clear()
+                let peer = r.open[at].peers[known].clone()
+                leave(mut r.open[at].inbox, message(peer.id, "{\"t\":\"join\",\"name\":${quoted(name)}}"))
+                r.wake()
+                (0u8, peer.id.clone(), peer.token.clone())
+            }
+        }
+    }
+    match problem {
+        0 => done("{\"peer\":${quoted(peer)},\"token\":${quoted(own)}}")
+        1 => refused("404 Not Found", "This link has expired. Scan the code on the game screen again.")
+        _ => refused("409 Conflict", "Four phones are already connected.")
+    }
+}
+
+/// Whether the phone that asks is in its room, and with `letter`, leaves that for the page.
+priv fn Phone.is_in(p: Phone, request: Request, letter: Option<str>) -> bool needs { std.sys.Clock } {
+    let (id, peer, secret) = (request.only("Alchemii-Room") ?? "", request.only("Alchemii-Peer") ?? "", request.only("Alchemii-Token") ?? "")
+    let now = std.sys.Clock.now()
+    p.rooms.with_mutex { mut r =>
+        let found = r.of_peer(id, peer, secret)
+        if found is .Some((room, known)) {
+            r.open[room].peers[known].seen = now
+            if letter is .Some(data) {
+                leave(mut r.open[room].inbox, message(peer, data))
+                r.wake()
+            }
+        }
+        found.is_some()
+    }
+}
+
+priv fn Phone.take_letter(p: Phone, request: Request, letter: gui.json.Value) -> Reply needs { std.sys.Clock } {
+    if !p.is_in(request, .None) { return refused("410 Gone", "room or phone closed") }
+    if !letter.is_object() { return refused("400 Bad Request", "message must be a JSON object") }
+    let _ = p.is_in(request, .Some(letter.encode()))
+    done("{}")
+}
+
+priv fn Phone.give_letters(p: Phone, request: Request) -> Reply needs { std.sys.Clock } {
+    if !p.is_in(request, .None) { return refused("410 Gone", "room or phone closed") }
+    p.wait(.Peer { room: request.only("Alchemii-Room") ?? "", peer: request.only("Alchemii-Peer") ?? "" })
+}
+
+/// Whether an address is on the local network: private, of the link, shared by a provider, which overlay
+/// networks use too, or local in IPv6. Others get no answer (spec 06b section 5.3).
+fn is_nearby(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(own) => is_nearby_v4(own.octets())
+        .V6(own) => {
+            let o = own.octets()
+            let is_v4 = o[10] == 0xFF && o[11] == 0xFF
+            for byte in o[..10] { is_v4 = is_v4 && byte == 0 }
+            if is_v4 { return is_nearby_v4([o[12], o[13], o[14], o[15]]) }
+            o[0] & 0xFE == 0xFC || (o[0] == 0xFE && o[1] & 0xC0 == 0x80)
+        }
+    }
+}
+
+priv fn is_private_v4(o: [u8; 4]) -> bool { o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168) }
+
+priv fn is_nearby_v4(o: [u8; 4]) -> bool { is_private_v4(o) || (o[0] == 169 && o[1] == 254) || (o[0] == 100 && o[1] >= 64 && o[1] < 128) }
+
+/// Whether phones can reach this computer at the address at all.
+fn can_serve(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(own) => {
+            let o = own.octets()
+            o != [0, 0, 0, 0] && o[0] != 127 && !(o[0] >= 224 && o[0] < 240)
+        }
+        .V6(own) => own != std.sys.Ipv6Addr.UNSPECIFIED && own != std.sys.Ipv6Addr.LOCALHOST && own.octets()[0] != 0xFF
+    }
+}
+
+/// This computer's address for phones: a private one of Wi-Fi or Ethernet before one of a bridge, and of
+/// those the one that packets to the world leave from. Tunnels such as a VPN's often have that, but no phones.
+fn local_address() -> Option<std.sys.IpAddr> needs { System } {
+    let raw: [u8; 4] = [0; 4]
+    let has_route = System.route(mut raw) == 0 && raw != [0, 0, 0, 0] && raw[0] != 127
+    let list: Vec<u8> = Vec.zeroed_u8(5 * 64)
+    let count = System.addresses(mut list).to_u64()
+    let best: Option<[u8; 6]> = .None
+    for i in 0..count {
+        let e = list[i * 5..i * 5 + 5]
+        let own: [u8; 4] = [e[0], e[1], e[2], e[3]]
+        if !is_private_v4(own) { continue }
+        // What comes first is better.
+        let rank: [u8; 6] = [1 - e[4], if has_route && own == raw { 0 } else { 1 }, own[0], own[1], own[2], own[3]]
+        if best is .Some(other) { if is_before(rank, other) { best = .Some(rank) } } else { best = .Some(rank) }
+    }
+    if best is .Some(rank) { return .Some(.V4(std.sys.Ipv4Addr.from_octets([rank[2], rank[3], rank[4], rank[5]]))) }
+    if has_route { .Some(.V4(std.sys.Ipv4Addr.from_octets(raw))) } else { .None }
+}
+
+priv fn is_before(a: [u8; 6], b: [u8; 6]) -> bool {
+    for i in 0..6u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+test "only peers of the local network are accepted" {
+    for (text, near) in [
+        ("192.168.1.20", true), ("10.0.0.3", true), ("172.20.1.1", true), ("169.254.3.4", true), ("100.101.2.3", true), ("fe80::1", true), ("fd00::5", true)
+        ("8.8.8.8", false), ("100.128.0.1", false), ("127.0.0.1", false), ("2001:db8::1", false), ("::ffff:8.8.8.8", false)
+    ] { assert is_nearby(std.sys.IpAddr.parse(text)?) == near }
+}
+
+test "rooms pair phones and pass on messages" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let rooms = std.sync.Shared.new_mutex<Rooms>(Rooms.new())
+        let p = Phone { ip: .V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])), port: 8001, rooms }
+        let first = gui.json.Value.parse(std.bytes.of_str(p.open_room(.Null).body)) ?? .Null
+        let id = (first.text_at("room") ?? "").to_owned()
+        let url = (first.text_at("url") ?? "").to_owned()
+        assert url.starts_with("https://192.168.1.20:8001/#$id.") && (first.text_at("qr") ?? "").starts_with("<?xml")
+        let secret = std.text.split(url, ".")[4].clone()
+        let wrong = gui.json.Value.parse(std.bytes.of_str("{\"room\":\"$id\",\"join\":\"wrong\"}")) ?? .Null
+        assert p.join(wrong).status == "404 Not Found"
+        let right = gui.json.Value.parse(std.bytes.of_str("{\"room\":\"$id\",\"join\":\"$secret\",\"name\":\"Pixel\"}")) ?? .Null
+        assert p.join(right).status == "200 OK"
+        assert p.wait(.Host { room: id.clone() }).body == "[{\"from\":\"p1\",\"data\":{\"t\":\"join\",\"name\":\"Pixel\"}}]"
+        // The page that knows the secret gets its room and its phones again, another gets another room.
+        let host = (first.text_at("host") ?? "").to_owned()
+        let again = gui.json.Value.parse(std.bytes.of_str(p.open_room(gui.json.Value.parse(std.bytes.of_str("{\"room\":\"$id\",\"host\":\"$host\"}")) ?? .Null).body)) ?? .Null
+        assert again.text_at("room") == .Some(id) && again.list_at("peers").is_some()
+        let other = gui.json.Value.parse(std.bytes.of_str(p.open_room(gui.json.Value.parse(std.bytes.of_str("{\"room\":\"$id\",\"host\":\"x\"}")) ?? .Null).body)) ?? .Null
+        assert other.text_at("room") != .Some(id)
+        std.sync.Shared.release_mutex_with(move rooms) { move r => Rooms.close(move r) }
+    }
+}

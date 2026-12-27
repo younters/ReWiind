@@ -1,0 +1,484 @@
+/// Address translation by the block address translation registers (spec 01 section 4), and the
+/// tables that answer for them at once. Each table has an entry for every 128 KiB page.
+namespace machine
+
+/// An entry of a page that is not mapped to plain memory.
+pub const NO_PAGE: u32 = 0xffff_ffff
+priv const PAGES: u64 = 32768
+priv const PAGE_BYTES: u32 = 0x2_0000
+priv const PAGE_SHIFT: u32 = 17
+
+/// Bits of `Record.fast_mem_mask`. The lowest four let compiled code read MEM1, write MEM1, read
+/// MEM2 and write MEM2 without the tables.
+pub const READ1: u8 = 1
+pub const WRITE1: u8 = 2
+pub const READ2: u8 = 4
+pub const WRITE2: u8 = 8
+pub const FIFO_MAPPED: u8 = 16
+/// Loads may go straight to MEM1 or MEM2 once they have looked at the pending copies. Unlike
+/// `READ1` and `READ2` these stay set while copies are pending.
+pub const CHECKED_READ1: u8 = 32
+pub const CHECKED_READ2: u8 = 64
+/// Data accesses are not translated, no line is reserved and MEM1 has its usual size. No other bit is set with it. It is for
+/// the runtime alone, so `Private.mask` has it and `Record.fast_mem_mask` does not.
+pub const UNTRANSLATED: u8 = 128
+/// The bytes of MEM2 that these bits cover: those that both direct-boot layouts share (spec 03a
+/// section 5). The rest takes the exact way.
+pub const MEM2_FAST_BYTES: u64 = 0x0340_0000
+
+/// What cache instructions can do in a page without looking further.
+pub const CACHE_PROBE: u8 = 1
+pub const CACHE_INVALIDATE: u8 = 2
+pub const CACHE_ZERO: u8 = 4
+
+/// Cause bits in DSISR and SRR1.
+pub const NO_TRANSLATION: u32 = 0x4000_0000
+pub const NO_EXECUTE: u32 = 0x1000_0000
+pub const PROTECTION: u32 = 0x0800_0000
+pub const DIRECT_STORE: u32 = 0x0400_0000
+priv const STORE: u32 = 0x0200_0000
+
+/// How many earlier data tables are kept, each about 288 KiB.
+priv const SPARES: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Purpose { Load, Store, Fetch }
+
+/// Where an access goes, or why it can't.
+@derive(Copy, Eq, Show)
+pub enum Mapped {
+    /// The physical address, and the page's WIMG bits in place.
+    To { physical: u32, attributes: u32 }
+    Denied(u32)
+    /// No BAT register covers the address.
+    Uncovered
+}
+
+/// The registers and settings that a table was built from.
+@derive(Eq)
+pub struct BatKey {
+    user: bool
+    /// HID4 turns on the second set of registers.
+    eight: bool
+    /// Data only: HID2 has the locked cache on, or the gather pipe, and where the pipe is.
+    locked: bool
+    gather: bool
+    gather_address: u32
+    registers: [u32; 16]
+}
+
+fn BatKey.new() -> BatKey {
+    BatKey { user: false, eight: false, locked: false, gather: false, gather_address: 0, registers: [0; 16] }
+}
+
+/// The number of the first register of a pair.
+@inline
+priv fn bat_index(pair: u64, instruction: bool) -> u64 {
+    let base: u64 = if instruction { 528 } else { 536 }
+    // The second four pairs are 32 registers on.
+    base + (pair & 3) * 2 + (pair >> 2) * 32
+}
+
+@inline
+priv fn eight_pairs(cpu: ppc.Cpu, profile: hw_dsp.Profile) -> bool {
+    profile == .Wii && cpu.spr[1011] & 0x0200_0000 != 0
+}
+
+priv fn bat_registers(cpu: ppc.Cpu, profile: hw_dsp.Profile, instruction: bool) -> [u32; 16] {
+    let registers = [0u32; 16]
+    for pair in 0..(if profile == .Wii { 8u64 } else { 4u64 }) {
+        let index = bat_index(pair, instruction)
+        registers[pair * 2] = cpu.spr[index]
+        registers[pair * 2 + 1] = cpu.spr[index + 1]
+    }
+    registers
+}
+
+/// One pair of registers that is on.
+@derive(Copy)
+struct Block {
+    start: u32
+    physical: u32
+    /// Selects the address bits within the block.
+    within: u32
+    /// The protection bits: 0 none, 2 all, else reading.
+    access: u32
+    attributes: u32
+}
+
+@inline
+priv fn block(upper: u32, lower: u32, user: bool) -> Option<Block> {
+    if upper & (if user { 1u32 } else { 2u32 }) == 0 { return .None }
+    let length = (upper >> 2) & 0x7ff
+    // A length that is not a run of ones is boundedly undefined. The block is off then.
+    if length & (length + 1) != 0 { return .None }
+    let within = (length << PAGE_SHIFT) | (PAGE_BYTES - 1)
+    .Some(Block {
+        start: upper & ~within
+        physical: lower & ~within
+        within
+        access: lower & 3
+        attributes: lower & 0x78
+    })
+}
+
+@inline
+pub fn storage_fault(address: u32, cause: u32, purpose: Purpose) -> ppc.Fault {
+    .Storage {
+        address
+        cause: cause | (if purpose == .Store { STORE } else { 0 })
+        instruction: purpose == .Fetch
+    }
+}
+
+/// Translates through the registers alone. With translation off everything maps to itself.
+pub fn bat_translate(cpu: ppc.Cpu, profile: hw_dsp.Profile, effective: u32, purpose: Purpose) -> Mapped {
+    let instruction = purpose == .Fetch
+    if cpu.msr & (if instruction { ppc.MSR_IR } else { ppc.MSR_DR }) == 0 {
+        return .To { physical: effective, attributes: 0 }
+    }
+    let user = cpu.msr & ppc.MSR_PR != 0
+    for pair in 0..(if eight_pairs(cpu, profile) { 8u64 } else { 4u64 }) {
+        let index = bat_index(pair, instruction)
+        let .Some(found) = block(cpu.spr[index], cpu.spr[index + 1], user) else { continue }
+        if (effective & ~found.within) != found.start { continue }
+        if found.access == 0 || (purpose == .Store && found.access != 2) { return .Denied(PROTECTION) }
+        if instruction && found.attributes & 8 != 0 { return .Denied(NO_EXECUTE) }
+        return .To { physical: found.physical | (effective & found.within), attributes: found.attributes }
+    }
+    .Uncovered
+}
+
+/// The physical address of each data page, for loads and for stores.
+pub struct DataTables {
+    pub read: Vec<u32>
+    pub write: Vec<u32>
+    /// `CACHE_*` bits for each page.
+    pub cache: Vec<u8>
+    /// The bits of `fast_mem_mask` that the mapping allows.
+    pub mask: u8
+    /// Whether the device registers are at 0xcc000000.
+    pub registers_mapped: bool
+    /// The same for those that only the Wii has.
+    pub own_registers_mapped: bool
+}
+
+fn DataTables.new() -> DataTables {
+    DataTables {
+        read: std.Vec.filled(PAGES, NO_PAGE)
+        write: std.Vec.filled(PAGES, NO_PAGE)
+        cache: std.Vec.filled(PAGES, 0u8)
+        mask: 0
+        registers_mapped: false
+        own_registers_mapped: false
+    }
+}
+
+struct Spare {
+    key: BatKey
+    tables: DataTables
+    /// When it was put aside, counted in changes of the mapping.
+    since: u64
+}
+
+/// The data tables of the current mapping, and of earlier ones: a game that goes back and forth
+/// between two swaps buffers instead of building.
+///
+/// Compiled code has the address of `tables.cache`, and the runtime those of `tables.read` and
+/// `tables.write`. So the cache table never moves, and `moved` tells to publish the other two.
+pub struct DataMap {
+    pub tables: DataTables
+    /// Whether `key` is what the registers say.
+    pub valid: bool
+    pub moved: bool
+    pub key: BatKey
+    priv built: bool
+    priv spares: Vec<Spare>
+    /// Tables built from nothing, and taken from a spare.
+    pub builds: u64
+    pub swaps: u64
+}
+
+pub fn DataMap.new() -> DataMap {
+    DataMap {
+        tables: DataTables.new(), valid: false, moved: true, key: BatKey.new(), built: false, spares: []
+        builds: 0, swaps: 0
+    }
+}
+
+/// Brings the tables in line with the registers. Returns whether the mapping may have changed.
+pub fn DataMap.sync(mut map: DataMap, cpu: ppc.Cpu, memory: hw_dsp.Memory, profile: hw_dsp.Profile) -> bool {
+    let key = BatKey {
+        user: cpu.msr & ppc.MSR_PR != 0
+        eight: eight_pairs(cpu, profile)
+        locked: cpu.spr[920] & ppc.HID2_LCE != 0
+        gather: cpu.spr[920] & HID2_WPE != 0
+        gather_address: cpu.spr[921]
+        registers: bat_registers(cpu, profile, false)
+    }
+    if map.valid && key == map.key { return false }
+    map.valid = true
+    if map.built && key == map.key { return true }
+    if !(map.built && map.take_spare(key)) {
+        map.tables.build(key, memory.mem1.len(), memory.mem2.len())
+        map.built = true
+        map.builds += 1
+    }
+    map.key = key
+    true
+}
+
+pub const HID2_WPE: u32 = 0x4000_0000
+
+/// Puts the live tables aside, and the spare of `key` in their place. Without one it returns false
+/// and leaves the oldest spare's tables there, to be built anew.
+fn DataMap.take_spare(mut map: DataMap, key: BatKey) -> bool {
+    let found = false
+    let index: u64 = 0
+    for i in 0..map.spares.len() {
+        if map.spares[i].key == key {
+            found = true
+            index = i
+            break
+        }
+        if map.spares[i].since < map.spares[index].since { index = i }
+    }
+    if !found && map.spares.len() < SPARES {
+        index = map.spares.len()
+        map.spares.push(Spare { key: BatKey.new(), tables: DataTables.new(), since: 0 })
+    }
+    std.mem.swap(mut map.tables.read, mut map.spares[index].tables.read)
+    std.mem.swap(mut map.tables.write, mut map.spares[index].tables.write)
+    std.mem.swap(mut map.tables.mask, mut map.spares[index].tables.mask)
+    std.mem.swap(mut map.tables.registers_mapped, mut map.spares[index].tables.registers_mapped)
+    std.mem.swap(mut map.tables.own_registers_mapped, mut map.spares[index].tables.own_registers_mapped)
+    // The address of the cache table is in compiled code's hands: only its contents move.
+    for i in 0..PAGES {
+        let other = map.spares[index].tables.cache[i]
+        map.spares[index].tables.cache[i] = map.tables.cache[i]
+        map.tables.cache[i] = other
+    }
+    map.spares[index].key = map.key.clone()
+    map.spares[index].since = map.builds + map.swaps
+    map.moved = true
+    if found { map.swaps += 1 }
+    found
+}
+
+fn DataTables.build(mut tables: DataTables, key: BatKey, mem1: u64, mem2: u64) {
+    refill(mut tables.read, NO_PAGE)
+    refill(mut tables.write, NO_PAGE)
+    refill(mut tables.cache, CACHE_PROBE | CACHE_INVALIDATE)
+    tables.registers_mapped = false
+    tables.own_registers_mapped = false
+    let port_mapped = false
+    // The lowest pair wins, so it comes last.
+    for back in 0..(if key.eight { 8u64 } else { 4u64 }) {
+        let pair = (if key.eight { 7u64 } else { 3u64 }) - back
+        let .Some(found) = block(key.registers[pair * 2], key.registers[pair * 2 + 1], key.user) else { continue }
+        let access = found.access
+        for i in 0..=(found.within >> PAGE_SHIFT) {
+            let page = ((found.start >> PAGE_SHIFT) + i).to_u64()
+            let physical = found.physical | (i << PAGE_SHIFT)
+            if page == 0xcc00_8000 >> 17 {
+                port_mapped = access == 2 && physical == 0x0c00_0000
+                tables.registers_mapped = access != 0 && physical == 0x0c00_0000
+            }
+            if page == 0xcd00_0000 >> 17 { tables.own_registers_mapped = access != 0 && physical == 0x0d00_0000 }
+            let ram = physical.to_u64() + PAGE_BYTES.to_u64() <= mem1
+                || (physical >= MEM2_BASE && (physical - MEM2_BASE).to_u64() + PAGE_BYTES.to_u64() <= mem2)
+            let cache: u8 = 0
+            if ram && access != 0 { cache |= CACHE_PROBE }
+            if access == 2 { cache |= CACHE_INVALIDATE }
+            if ram && access == 2 && found.attributes & 0x60 == 0 { cache |= CACHE_ZERO }
+            tables.cache[page] = cache
+            let piped = key.gather && found.attributes & 0x20 != 0
+                && key.gather_address & ~(PAGE_BYTES - 1) == physical
+            tables.read[page] = if ram && access != 0 { physical } else { NO_PAGE }
+            tables.write[page] = if ram && access == 2 && !piped { physical } else { NO_PAGE }
+        }
+    }
+    if key.locked {
+        let page: u64 = 0xe000_0000 >> 17
+        tables.read[page] = NO_PAGE
+        tables.write[page] = NO_PAGE
+        tables.cache[page] = 0
+    }
+    let mask: u8 = if port_mapped { FIFO_MAPPED } else { 0 }
+    if mem1 == MEM1_BYTES {
+        if usual(tables.read, 0x4000, 0, MEM1_BYTES) { mask |= READ1 }
+        if usual(tables.write, 0x4000, 0, MEM1_BYTES) { mask |= WRITE1 }
+    }
+    if mem2 == MEM2_BYTES {
+        if usual(tables.read, 0x4800, MEM2_BASE, MEM2_FAST_BYTES) { mask |= READ2 }
+        if usual(tables.write, 0x4800, MEM2_BASE, MEM2_FAST_BYTES) { mask |= WRITE2 }
+    }
+    tables.mask = mask
+}
+
+/// Whether the cached and the uncached pages from `first` on both map memory in order.
+priv fn usual(table: Vec<u32>, first: u64, physical: u32, bytes: u64) -> bool {
+    for i in 0..bytes >> 17 {
+        let expected = physical + (i.to_u32() << PAGE_SHIFT)
+        if table[first + i] != expected || table[first + 0x2000 + i] != expected { return false }
+    }
+    true
+}
+
+/// The physical address of each page of instructions, and what that says about whole regions.
+pub struct CodeMap {
+    pub read: Vec<u32>
+    pub valid: bool
+    /// Advances with each change.
+    pub generation: u64
+    /// Whether every alias of memory maps its bank in order from the start, so that a region
+    /// bound inside the bank needs no check at its entry.
+    pub contiguous: bool
+    /// Where an alias of MEM2 that stops short of the bank ends. A region across it needs checks.
+    pub mem2_cut: Option<u32>
+    priv key: BatKey
+}
+
+pub fn CodeMap.new() -> CodeMap {
+    CodeMap {
+        read: std.Vec.filled(PAGES, NO_PAGE), valid: false, generation: 0, contiguous: false, mem2_cut: .None
+        key: BatKey.new()
+    }
+}
+
+/// Brings the table in line with the registers. Returns whether it changed.
+pub fn CodeMap.sync(mut map: CodeMap, cpu: ppc.Cpu, memory: hw_dsp.Memory, profile: hw_dsp.Profile) -> bool {
+    let key = BatKey {
+        user: cpu.msr & ppc.MSR_PR != 0
+        eight: eight_pairs(cpu, profile)
+        locked: false
+        gather: false
+        gather_address: 0
+        registers: bat_registers(cpu, profile, true)
+    }
+    if map.valid && key == map.key { return false }
+    map.generation = map.generation.wrapping_add(1)
+    refill(mut map.read, NO_PAGE)
+    for back in 0..(if key.eight { 8u64 } else { 4u64 }) {
+        let pair = (if key.eight { 7u64 } else { 3u64 }) - back
+        let .Some(found) = block(key.registers[pair * 2], key.registers[pair * 2 + 1], key.user) else { continue }
+        let runs = found.access != 0 && found.attributes & 8 == 0
+        for i in 0..=(found.within >> PAGE_SHIFT) {
+            map.read[((found.start >> PAGE_SHIFT) + i).to_u64()] = if runs { found.physical | (i << PAGE_SHIFT) } else { NO_PAGE }
+        }
+    }
+    map.key = key
+    map.valid = true
+    map.find_aliases(memory.mem1.len(), memory.mem2.len())
+    true
+}
+
+/// Whether `physical` is in main memory of these sizes.
+@inline
+priv fn in_memory(physical: u32, mem1: u64, mem2: u64) -> bool {
+    physical.to_u64() < mem1 || physical.wrapping_sub(MEM2_BASE).to_u64() < mem2
+}
+
+fn CodeMap.find_aliases(mut map: CodeMap, mem1: u64, mem2: u64) {
+    map.contiguous = false
+    map.mem2_cut = .None
+    let cut: Option<u32> = .None
+    let page: u64 = 0
+    while page < PAGES {
+        let physical = map.read[page]
+        if !in_memory(physical, mem1, mem2) {
+            page += 1
+            continue
+        }
+        let second = physical >= MEM2_BASE
+        let base = if second { MEM2_BASE } else { 0 }
+        let count = (if second { mem2 } else { mem1 }) >> 17
+        let run: u64 = 0
+        while run < count && page + run < PAGES && map.read[page + run] == base + (run.to_u32() << PAGE_SHIFT) { run += 1 }
+        if run == 0 { return }
+        if run < count {
+            // Only a part of MEM2 from its start, with nothing right after it.
+            let end = base + (run.to_u32() << PAGE_SHIFT)
+            let next = if page + run < PAGES { map.read[page + run] } else { NO_PAGE }
+            if !second || in_memory(next, mem1, mem2) { return }
+            if cut is .Some(other) && other != end { return }
+            cut = .Some(end)
+        }
+        page += run
+    }
+    map.contiguous = true
+    map.mem2_cut = cut
+}
+
+/// The physical address of an instruction, by the table alone.
+@inline
+pub fn CodeMap.address(map: CodeMap, cpu: ppc.Cpu, effective: u32) -> Option<u32> {
+    if effective & 3 != 0 { return .None }
+    if cpu.msr & ppc.MSR_IR == 0 { return .Some(effective) }
+    let base = map.read[(effective >> PAGE_SHIFT).to_u64()]
+    if base == NO_PAGE { .None } else { .Some(base | (effective & (PAGE_BYTES - 1))) }
+}
+
+/// Whether compiled code may go from one address to the other as if both were physical: the
+/// mapping moves them by the same distance.
+pub fn CodeMap.links(map: CodeMap, cpu: ppc.Cpu, from: u32, to: u32) -> bool {
+    if cpu.msr & ppc.MSR_IR == 0 { return true }
+    let source = map.read[(from >> PAGE_SHIFT).to_u64()]
+    if (from ^ to) < PAGE_BYTES {
+        // The page table maps 4 KiB, a BAT register the whole 128 KiB.
+        return (from ^ to) < 0x1000 || !page_table_active(cpu) || source != NO_PAGE
+    }
+    let target = map.read[(to >> PAGE_SHIFT).to_u64()]
+    source != NO_PAGE && target != NO_PAGE
+        && target.wrapping_sub(to & ~(PAGE_BYTES - 1)) == source.wrapping_sub(from & ~(PAGE_BYTES - 1))
+}
+
+/// The registers as the system menu leaves them for a title.
+pub fn map_boot_memory(mut cpu: ppc.Cpu, profile: hw_dsp.Profile) {
+    for pair in 0..(if profile == .Wii { 8u64 } else { 4u64 }) {
+        for instruction in [false, true] {
+            let (upper, lower): (u32, u32) = match pair {
+                0 => (0x8000_1fff, 0x0000_0002)
+                1 if !instruction => (0xc000_1fff, 0x0000_002a)
+                4 => (0x9000_1fff, 0x1000_0002)
+                5 if !instruction => (0xd000_1fff, 0x1000_002a)
+                _ => (0, 0)
+            }
+            let index = bat_index(pair, instruction)
+            cpu.spr[index] = upper
+            cpu.spr[index + 1] = lower
+        }
+    }
+    if profile == .Wii { cpu.spr[1011] = 0x8200_0000 }
+}
+
+test "the boot mapping gives every shortcut" {
+    let cpu = ppc.Cpu.new()
+    cpu.msr = ppc.MSR_IR | ppc.MSR_DR
+    map_boot_memory(mut cpu, .Wii)
+    let memory = hw_dsp.Memory.new(.Wii)
+    let data = DataMap.new()
+    let code = CodeMap.new()
+    assert data.sync(cpu, memory, .Wii)
+    assert !data.sync(cpu, memory, .Wii)
+    assert data.tables.mask & 15 == 15
+    assert code.sync(cpu, memory, .Wii) && code.contiguous
+    assert code.address(cpu, 0x8000_3100) == .Some(0x3100)
+    assert bat_translate(cpu, .Wii, 0x9000_0010, .Store) == .To { physical: 0x1000_0010, attributes: 0 }
+}
+
+test "going back to a mapping swaps its tables in" {
+    let cpu = ppc.Cpu.new()
+    cpu.msr = ppc.MSR_DR
+    map_boot_memory(mut cpu, .GameCube)
+    let memory = hw_dsp.Memory.new(.GameCube)
+    let data = DataMap.new()
+    data.sync(cpu, memory, .GameCube)
+    cpu.spr[537] = 0
+    data.sync(cpu, memory, .GameCube)
+    assert data.tables.read[0x4000] == NO_PAGE && data.tables.cache[0x4000] == 0
+    cpu.spr[537] = 2
+    data.sync(cpu, memory, .GameCube)
+    assert data.builds == 2 && data.swaps == 1
+    assert data.tables.read[0x4000] == 0 && data.tables.cache[0x4000] == 7
+}

@@ -1,0 +1,125 @@
+/// Free memory on Linux, and what follows it while a game runs: the disc's cache gives memory back that the
+/// game, its picture and other programs take after the start.
+namespace desktop
+
+/// What the cache keeps for a while after the game was refused memory.
+priv const STARVED_BUDGET: u64 = 8 << 20
+priv const STARVED_NS: u64 = 30_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+/// Between two looks at the refusals. The driver is asked again for about two seconds.
+priv const LOOK_NS: u64 = 200_000_000
+
+/// How often the graphics driver refused memory so far.
+pub service MemoryRefusals {
+    fn count_refusals() -> u64
+}
+
+pub layer NoRefusals: MemoryRefusals {
+    fn count_refusals() -> u64 { 0 }
+}
+
+/// The C library keeps the small blocks that a program frees, unless it is asked for them.
+pub shareable extern service SpareBlocks {
+    fn give_back(keep: u64) -> i32 = "malloc_trim"
+}
+/// Worth asking for.
+priv const TRIM_BYTES: u64 = 16 << 20
+
+/// `name`'s number of bytes in the text of `/proc/meminfo`, where it stands in KiB.
+priv fn meminfo_bytes(text: str, name: str) -> Option<u64> {
+    for line in text.lines() {
+        if line.starts_with(name) {
+            let kib = number_after(line, name)?
+            return if kib > u64.MAX >> 10 { .None } else { .Some(kib << 10) }
+        }
+    }
+    .None
+}
+
+/// The text of a small file of the kernel's. Such a file has no size of its own, so one read takes all of it.
+fn read_system_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.with_capacity(READ_AT_ONCE)
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        let taken = try std.sys.Fs.read_at(file, 0, READ_AT_ONCE, mut text)
+        std.sys.Fs.close(move file)?
+        let _ = taken?
+    } catch { std.sys.IoError { .. } => return .None }
+    .Some(str.from_utf8_lossy(text.view_of()))
+}
+
+fn linux_memory(name: str) -> Option<u64> needs { std.sys.Fs } { meminfo_bytes(read_system_file("/proc/meminfo")?, name) }
+
+priv const READ_AT_ONCE: u64 = 16 << 10
+
+/// Whether so little memory is free that a window's pictures, `picture` bytes each, should shrink. `now` is
+/// whether they are small already. Graphics drivers refuse memory while about an eighth of it is still free,
+/// and small pictures give about five large ones back.
+pub fn short_for_pictures(now: bool, picture: u64) -> bool needs { std.sys.Fs } {
+    let (free, total) = (linux_memory("MemAvailable:"), linux_memory("MemTotal:"))
+    free is .Some(own) && total is .Some(all) && pictures_short(now, picture, own, all)
+}
+
+priv fn pictures_short(now: bool, picture: u64, free: u64, total: u64) -> bool { free < total / 8 + picture * (if now { 10 } else { 4 }) }
+
+/// The budget after a look at memory: `available` bytes are free and the cache holds `held`. `refused` is
+/// when the game was last refused memory.
+priv fn followed_budget(now: u64, refused: Option<u64>, available: u64, held: u64) -> u64 {
+    if refused is .Some(at) && now.saturating_sub(at) < STARVED_NS { STARVED_BUDGET } else { automatic_budget(.Some(available + held)) }
+}
+
+/// Lets the budget of the cache follow free memory until `stops` is closed. When the game was refused memory,
+/// the cache gives up what it can at once, before the next try.
+pub fn DiscCache.follow_memory(c: DiscCache, cache: std.sync.Shared<disc.ReadCache>, stops: std.sync.Channel<bool>)
+    needs { MemoryRefusals, SpareBlocks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !c.follows { return }
+    let refused: Option<u64> = .None
+    let known = MemoryRefusals.count_refusals()
+    let looks = 0u64
+    let last = std.sys.Clock.now()
+    loop {
+        if stops.recv_timeout(LOOK_NS) is .Err(.Closed) { return }
+        let count = MemoryRefusals.count_refusals()
+        let now = std.sys.Clock.now()
+        if count == known && now - last < SECOND_NS { continue }
+        if count != known { refused = .Some(now) }
+        known = count
+        last = now
+        let .Some(available) = linux_memory("MemAvailable:") else { return }
+        let held = std.sync.Shared.with(cache) { all => all.stats().bytes }
+        let budget = followed_budget(now, refused, available, held)
+        let given_up = std.sync.Shared.with(cache) { all => all.set_limit(budget) }
+        if std.os.target() is .Linux && given_up >= TRIM_BYTES { let _ = SpareBlocks.give_back(0) }
+        if c.logs && looks % 10 == 0 {
+            std.sys.Stdio.eprintln("memory: ${available >> 20} MB available, disc cache ${held.saturating_sub(given_up) >> 20} of ${budget >> 20} MB, ${given_up >> 20} MB given up")
+        }
+        looks += 1
+    }
+}
+
+test "free memory is read from the kernel's list" {
+    let text = "MemTotal:        7761920 kB\nMemFree:          200000 kB\nMemAvailable:    3145728 kB\n"
+    assert meminfo_bytes(text, "MemAvailable:") == .Some(3 << 30) && meminfo_bytes(text, "MemTotal:") == .Some(7_761_920 << 10)
+    assert meminfo_bytes(text, "Swap:") is .None && meminfo_bytes("MemTotal: none", "MemTotal:") is .None
+    provide { std.sys.MemFs } {
+        assert linux_memory("MemAvailable:") is .None && !short_for_pictures(false, 1 << 40)
+        let _ = try std.sys.Fs.make_dir_all("/proc")
+        let _ = try std.sys.Fs.write("/proc/meminfo", std.bytes.of_str(text))
+        assert linux_memory("MemAvailable:") == .Some(3 << 30)
+        assert !short_for_pictures(false, 32 << 20) && short_for_pictures(false, 1 << 30)
+    }
+}
+
+test "pictures shrink near the drivers' limit and grow only with room for large ones" {
+    let (picture, total) = (32u64 << 20, 7580u64 << 20)
+    assert !pictures_short(false, picture, 1180 << 20, total) && pictures_short(false, picture, 1050 << 20, total)
+    // What the small pictures gave back does not make them large again.
+    assert pictures_short(true, picture, 1215 << 20, total) && !pictures_short(true, picture, 1340 << 20, total)
+}
+
+test "the cache stays small for a while after memory was refused" {
+    let now = 100u64 * SECOND_NS
+    assert followed_budget(now, .None, 16 << 30, 0) == 1 << 30
+    assert followed_budget(now, .Some(now - 29 * SECOND_NS), 16 << 30, 0) == STARVED_BUDGET
+    assert followed_budget(now, .Some(now - 30 * SECOND_NS), 2 << 30, 700 << 20) == 700 << 20
+}

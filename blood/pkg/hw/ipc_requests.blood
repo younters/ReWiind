@@ -1,0 +1,590 @@
+/// Taking a request: reading its block, finding who answers it, and planning when.
+namespace hw
+
+priv const MEM2_START: u32 = 0x1000_0000
+
+/// The most outputs a built-in request has, and one more.
+priv const MOST_OUTPUTS: u64 = 8
+
+/// `text` in quotation marks, with what cannot be printed escaped, for the log.
+priv fn quoted(text: str) -> str {
+    let out: str = "\""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let c: u32 = next.c
+        match c {
+            0 => out.push("\\0")
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            _ => {
+                if c < 0x20 || c >= 0x7f && c <= 0xa0 || c == 0xad { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else {
+                    out.push(text[at..at + next.len])
+                }
+            }
+        }
+        at += next.len
+    }
+    out.push("\"")
+    out
+}
+
+/// The text up to the first zero byte.
+fn text_at(memory: wii.services.RequestMemory, address: u32) -> Option<str> {
+    let bytes = memory.regions[if address >= MEM2_START { 1 } else { 0 }].bytes
+    let start = (if address >= MEM2_START { address - MEM2_START } else { address }).to_u64()
+    let end = start
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    if end >= bytes.len() { return .None }
+    let text = memory.read(address, end + 1 - start)?
+    try { .Some(std.text.from_utf8_slice(text[..end - start])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The entries of a vectored request: those of the inputs, then those of the outputs.
+fn vector_table(memory: wii.services.RequestMemory, address: u32, inputs: u32, outputs: u32) -> Option<Vec<u8>> {
+    let size = (inputs.to_u64() + outputs.to_u64()) * 8
+    if size > u32.MAX.to_u64() { return .None }
+    .Some(memory.read(address, size)?.to_vec())
+}
+
+/// Guest memory for `act`, which answers a request or looks at one.
+@inline
+fn reading<S: render.Sink, T>(cx: hw_dsp.Context<Board<S>>, act: |wii.services.RequestMemory| -> T) -> T {
+    let regions = [
+        wii.services.Region { start: 0, bytes: cx.memory.mem1.all() }
+        wii.services.Region { start: MEM2_START, bytes: cx.memory.mem2.all() }
+    ]
+    let missing: Vec<(u64, u64)> = if cx.machine.checks_requests { cx.machine.graphics[0].output().missing_bytes() } else { [] }
+    act(wii.services.RequestMemory { regions, missing, compared: cx.machine.compared_requests })
+}
+
+/// The words of a request's block that mean something to every service.
+fn block_words(memory: wii.services.RequestMemory, address: u32) -> Option<[u32; 8]> {
+    let bytes = memory.read(address, 64)?
+    let words: [u32; 8] = [0; 8]
+    for i in 0..8u64 { words[i] = word_at(bytes, i) }
+    .Some(words)
+}
+
+fn result_only(result: i32) -> wii.services.Response { wii.services.Response { result } }
+priv fn unsupported(result: i32) -> wii.services.Response { wii.services.Response { result, unsupported: true } }
+
+/// Finishes the frame copies that a request may read.
+fn Transport.resolve_request_copies<S: render.Sink>(
+    t: Transport,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    address: u32,
+) needs { Host } {
+    if !cx.machine.graphics[0].output().has_pending_copies() { return }
+    // The block comes first: it tells what else is read.
+    await_read(mut cx, address, 64)
+    let block: [u32; 7] = [0; 7]
+    let found = false
+    if cx.memory.read(address, 64) is .Some(bytes) {
+        for i in 0..7u64 { block[i] = word_at(bytes, i) }
+        found = true
+    }
+    // When the renderer gave no copy of something, everything is finished.
+    if found && cx.probe(address, 64).is_some() && t.finish_named(mut cx, services, block) {
+        cx.machine.requests_past_copies += 1
+        return
+    }
+    cx.resolve_all_copies()
+    while hw_dsp.Machine.awaits_copies(cx.machine) {
+        gx.Answers.wait()
+        cx.resolve_all_copies()
+    }
+}
+
+/// Finishes the copies under what `block` names for reading. The services get no other memory
+/// (`wii.services.RequestMemory`), and what they answer finishes the copies under it when it is stored, as any
+/// write does. Returns false for requests that this does not know, and where the renderer gave no copy.
+fn Transport.finish_named<S: render.Sink>(t: Transport, mut cx: hw_dsp.Context<Board<S>>, services: Services, block: [u32; 7]) -> bool needs { Host } {
+    if block[0] == 1 { return finish_path(mut cx, block[3]) }
+    let .Some(seat) = t.seat(block[2].to_i32()) else { return false }
+    let path = t.descriptors[seat].path
+    // Nobody knows what a host reads.
+    if Outlet.serves_path(path) { return false }
+    match block[0] {
+        // A read of a file only stores.
+        2 | 3 | 5 => true
+        4 => finish_input(mut cx, block[3], block[4])
+        // The console's own drive reads its input when it starts, perhaps after another transfer ends.
+        6 => services.is_own_drive(path) || finish_input(mut cx, block[4], block[5])
+        7 => {
+            if services.is_bluetooth(path) { return resolve_bluetooth_copies(mut cx, block[3], block[4], block[5], block[6]) }
+            let (inputs, all) = (block[4].to_u64(), block[4].to_u64() + block[5].to_u64())
+            if all > MOST_VECTORS { return false }
+            if !finish_input(mut cx, block[6], (all * 8).to_u32()) { return false }
+            let table: Vec<u8> = (cx.memory.read(block[6], all * 8) ?? []).to_vec()
+            if table.len() != all * 8 { return true }
+            for i in 0..inputs { if !finish_input(mut cx, word_at(table, i * 2), word_at(table, i * 2 + 1)) { return false } }
+            // The menu's launch of a disc reads the disc's identifier.
+            finish_input(mut cx, DISC_IDENTIFIER, 4)
+        }
+        _ => false
+    }
+}
+
+priv const MOST_VECTORS: u64 = 64
+priv const DISC_IDENTIFIER: u32 = 0x3180
+
+/// Finishes the copies under a buffer that goes in with a request. Some services look at its first words however short it is.
+fn finish_input<S: render.Sink>(mut cx: hw_dsp.Context<Board<S>>, address: u32, length: u32) -> bool needs { Host } {
+    for size in [length.to_u64(), 8, 4] {
+        await_read(mut cx, address, size)
+        if cx.memory.read(address, size).is_some() && cx.probe(address, size).is_none() { return false }
+    }
+    true
+}
+
+/// Finishes the copies under a path, whose end only its bytes tell.
+fn finish_path<S: render.Sink>(mut cx: hw_dsp.Context<Board<S>>, address: u32) -> bool needs { Host } {
+    for part in 0..16u32 {
+        let from = address.wrapping_add(part * 64)
+        await_read(mut cx, from, 64)
+        let .Some(bytes) = cx.probe(from, 64) else { return false }
+        if bytes.any({ byte => byte == 0 }) { return !reading(cx) { memory => if text_at(memory, address) is .Some(path) { Outlet.serves_path(path) } else { false } } }
+    }
+    false
+}
+
+/// Takes the request that waits, and answers that it was taken.
+fn Transport.acknowledge<S: render.Sink>(
+    mut t: Transport,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) needs { Host } {
+    let .Some(due) = t.ack else { return }
+    t.ack = .None
+    let address = due.address
+    // The restarted system software announces itself with an acknowledgement that belongs to no
+    // request (spec 03b section 4).
+    if address == RESTARTED {
+        t.control |= ACK
+        return
+    }
+    t.control = t.control & ~EXECUTE | ACK
+
+    let pending = Pending { address, observation: Observation { seen: cx.machine.transport.on } }
+    t.resolve_request_copies(mut cx, services, address)
+    let guarded = reading(cx) { memory => t.guard(memory, services, address) }
+    let reply_floor = cx.time.saturating_add(micros(cx.hz, 100))
+    let args: [u32; 5] = [0; 5]
+    if reading(cx, { memory => block_words(memory, address) }) is .Some(block) {
+        pending.valid_block = true
+        pending.command = block[0]
+        pending.fd = block[2].to_i32()
+        for i in 0..5u64 { args[i] = block[i + 3] }
+        pending.number = args[0]
+    }
+    if !pending.valid_block {
+        t.schedule_response(move pending, reply_floor, mut cx)
+        return
+    }
+
+    let path: Option<str> = .None
+    if pending.command == 1 {
+        path = reading(cx) { memory => text_at(memory, args[0]) }
+        pending.description = "open path=${if path is .Some(text) { quoted(text) } else { "<invalid>" }} mode=${args[1]}"
+    } else {
+        pending.description = "command=${pending.command} fd=${pending.fd}"
+        if t.seat(pending.fd) is .Some(seat) {
+            pending.generation = t.descriptors[seat].generation
+            let own = t.descriptors[seat].path.clone()
+            if services.builtin(own).is_some() || !Outlet.serves_path(own) { pending.description.push(" path=${quoted(own)}") }
+            path = .Some(move own)
+        }
+    }
+
+    let table: Vec<u8> = []
+    if pending.command == 7 {
+        pending.description.push(" request=${args[0]} inputs=${args[1]} outputs=${args[2]}")
+        let found = reading(cx) { memory => vector_table(memory, args[3], args[1], args[2]) }
+        if move found is .Some(entries) { table = move entries } else {
+            // Without its table there is no request.
+            t.observe(mut pending, path, .None, cx, services)
+            if t.unknown_drive_call(mut pending, path, services) {
+                t.drive_waiting.push_back(DriveRequest { pending: move pending, call: .Invalid, reply_floor })
+                t.start_drive(mut cx, services, disc_present)
+                return
+            }
+            t.schedule_response(move pending, reply_floor, mut cx)
+            return
+        }
+    }
+    let split = if pending.command == 7 { args[1].to_u64() * 8 } else { 0u64 }
+    let first = wii.services.Buffer { address: args[0], length: args[1] }
+    let call: Option<Call> = match pending.command {
+        1 => .Some(.Open { mode: args[1] })
+        2 => .Some(.Close)
+        3 => .Some(.Read(first))
+        4 => .Some(.Write(first))
+        5 => .Some(.Seek { offset: args[0].to_i32(), origin: args[1] })
+        6 => .Some(.Control {
+            number: args[0],
+            input: wii.services.Buffer { address: args[1], length: args[2] },
+            output: wii.services.Buffer { address: args[3], length: args[4] },
+        })
+        7 => .Some(.VectoredControl { number: args[0], inputs: Vectors { entries: table[..split] }, outputs: Vectors { entries: table[split..] } })
+        _ => .None
+    }
+    match call {
+        .Some(.Open { mode }) => pending.open_mode = mode
+        .Some(.Read(_)) | .Some(.Write(_)) => pending.description.push(" length=${first.length}")
+        .Some(.Control { input, output, .. }) => pending.description.push(" request=${args[0]} input=${input.length} output=${output.length}")
+        .Some(.VectoredControl { inputs, outputs, .. }) => pending.description.push(" input_bytes=${inputs.total()} output_bytes=${outputs.total()}")
+        _ => {}
+    }
+    t.observe(mut pending, path, call, cx, services)
+
+    if t.unknown_drive_call(mut pending, path, services) {
+        t.drive_waiting.push_back(DriveRequest { pending: move pending, call: drive_call(call), reply_floor })
+        t.start_drive(mut cx, services, disc_present)
+        return
+    }
+    if move guarded is .Some(response) { pending.response = .Wii(move response) } else if path is .Some(name) && call is .Some(request) { t.answer(mut pending, name, request, mut cx, services, disc_present) }
+    t.schedule_response(move pending, reply_floor, mut cx)
+}
+
+/// Marks a command that no service knows, and returns whether the request is for the console's own
+/// drive, which then takes it.
+fn Transport.unknown_drive_call(t: Transport, mut pending: Pending, path: Option<str>, services: Services) -> bool needs { Host } {
+    let .Some(name) = path else { return false }
+    let own = services.builtin(name).is_some() || services.is_bluetooth(name)
+    if own && (pending.command < 1 || pending.command > 7) { pending.description.push(" unsupported") }
+    if !services.is_own_drive(name) { return false }
+    pending.drive = true
+    if pending.command == 1 { pending.open_path = .Some(DRIVE_PATH) }
+    true
+}
+
+priv fn drive_call(call: Option<Call>) -> DriveCall {
+    let .Some(request) = call else { return .Invalid }
+    match request {
+        .Open { .. } | .Close => .OpenClose
+        .Control { input, output, .. } => .Control { inputs: [input], outputs: [output] }
+        // More buffers cannot match any request that the drive knows.
+        .VectoredControl { inputs, outputs, .. } => .Control { inputs: inputs.first(4), outputs: outputs.first(MOST_OUTPUTS) }
+        _ => .Unsupported
+    }
+}
+
+/// Has the request answered by the service or the file at `path`.
+fn Transport.answer<S: render.Sink>(
+    mut t: Transport,
+    mut pending: Pending,
+    path: str,
+    call: Call,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) needs { Host } {
+    let opens = pending.command == 1
+    if Outlet.serves_path(path) {
+        if opens { pending.open_path = .Some(path.clone()) }
+        pending.response = .Host(Outlet.answer_request(path, call))
+    } else if services.is_bluetooth(path) {
+        if opens {
+            pending.open_path = .Some(path.clone())
+            pending.response = .Host(.Immediate(0))
+        } else {
+            let transfer = reading(cx) { memory => bluetooth_transfer(call, memory) }
+            if move transfer is .Some(valid) { pending.response = .Bluetooth(move valid) }
+        }
+    } else if services.builtin(path) is .Some(service) {
+        if opens { pending.open_path = .Some(path.clone()) }
+        let response = t.builtin(service, call, cx, services, disc_present)
+        if response.unsupported { pending.description.push(" unsupported") }
+        pending.response = .Wii(move response)
+    } else if opens {
+        if !t.wii.is_empty() && !path.starts_with("/dev/") {
+            pending.open_path = .Some(path.clone())
+            pending.response = .Host(.Immediate(0))
+        } else { pending.response = .Host(.Immediate(-6)) }
+    } else if t.seat(pending.fd) is .Some(seat) {
+        if t.descriptors[seat].file is .Some(file) { pending.response = .Wii(reading(cx) { memory => t.use_file(file, call, memory) }) }
+    }
+}
+
+/// Notes the request for the report.
+fn Transport.observe<S: render.Sink>(
+    t: Transport,
+    mut pending: Pending,
+    path: Option<str>,
+    call: Option<Call>,
+    cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+) needs { Host } {
+    if !cx.machine.transport.on { return }
+    let seat = t.seat(pending.fd)
+    let kind: Option<ServiceKind> = .None
+    if path is .Some(name) {
+        let is_file = if seat is .Some(at) { t.descriptors[at].file.is_some() } else { false }
+        if name == FILES_PATH { kind = .Some(.FileSystem) } else if name == TITLES_PATH { kind = .Some(.Titles) } else if !t.wii.is_empty()
+            && !name.starts_with("/dev/") && (pending.command == 1 && !services.has_device(name) || is_file) {
+            kind = .Some(.FileSystem)
+        }
+    }
+    let numbered = pending.command == 6 || pending.command == 7
+    pending.observation.key = RequestKey { path: path.clone(), command: .Some(pending.command), request: if numbered { .Some(pending.number) } else { .None } }
+    let .Some(which) = kind else { return }
+    if !cx.machine.transport.wants_details(which) { return }
+    let opened_mode: Option<u32> = .None
+    if seat is .Some(at) { opened_mode = t.descriptors[at].mode }
+    let details = RequestDetails {
+        request_cycle: cx.time
+        mode: if pending.command == 1 { .Some(pending.open_mode) } else { opened_mode }
+        fd: pending.fd
+        back_chain: cx.machine.back_chain.clone()
+        kind: which
+    }
+    let named: Option<(u32, bool, wii.services.Buffer)> = .None
+    match call {
+        .Some(.Read(buffer)) => details.output_sizes = [buffer.length]
+        .Some(.Write(buffer)) => details.input_sizes = [buffer.length]
+        .Some(.Seek { offset, origin }) => details.seek = .Some((offset, origin))
+        .Some(.Control { number, input, output }) => {
+            details.input_sizes = [input.length]
+            details.output_sizes = [output.length]
+            named = .Some((number, false, input))
+        }
+        .Some(.VectoredControl { number, inputs, outputs }) => {
+            details.input_sizes = [inputs.at(i).length for i in 0..inputs.len()]
+            details.output_sizes = [outputs.at(i).length for i in 0..outputs.len()]
+            if inputs.len() != 0 { named = .Some((number, true, inputs.at(0))) }
+        }
+        _ => {}
+    }
+    if path == .Some(FILES_PATH) && named is .Some((number, vectored, input)) && services.environment is .Some(environment) {
+        details.paths = reading(cx) { memory =>
+            wii.services.fs_request_paths(number, vectored, input, wii.services.RequestContext { memory, environment, time: cx.time, hz: cx.hz, disc_present: false })
+        }
+    }
+    pending.observation.details = .Some(move details)
+}
+
+/// Starts the oldest request that waits for the drive, when it is free.
+fn Transport.start_drive<S: render.Sink>(
+    mut t: Transport,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) needs { Host } {
+    if t.drive_active != 0 { return }
+    let .Some(request) = t.drive_waiting.pop_front() else { return }
+    let DriveRequest { pending, call, reply_floor } = move request
+    let response = if pending.command != 1 && !t.is_open(pending, DRIVE_PATH) { result_only(-4) } else {
+        match call {
+            .OpenClose => result_only(0)
+            .Invalid => result_only(-4)
+            .Unsupported => unsupported(-4)
+            .Control { inputs, outputs } => {
+                // Spec 03b section 5: the command is in the first input. A frame copy can land there
+                // before a request that waited starts.
+                if !inputs.is_empty() && cx.machine.graphics[0].output().has_pending_copies() {
+                    let input = inputs[0]
+                    if input.length >= 0x20 && cx.memory.read(input.address, input.length.to_u64()) is .Some(_) { await_read(mut cx, input.address, 0x20) }
+                }
+                let control = wii.services.Control { number: pending.number, vectored: pending.command == 7, inputs, outputs }
+                t.control_service(.Di, control, cx, services, disc_present)
+            }
+        }
+    }
+    if response.unsupported { pending.description.push(" unsupported") }
+    pending.response = .Wii(move response)
+    t.drive_active = 1
+    t.schedule_response(move pending, reply_floor, mut cx)
+}
+
+/// Logs what became of a request, and has the report count it.
+priv fn conclude<S: render.Sink>(mut board: Board<S>, observation: Observation, result: i32, time: u64, message: str) needs { Host } {
+    if board.transport.on && observation.seen { board.transport.record(observation, result, time, message) }
+    Outlet.log_request(message)
+}
+
+/// Plans a request's completion, or keeps the request until what it waits for happens.
+fn Transport.schedule_response<S: render.Sink>(
+    mut t: Transport,
+    move pending: Pending,
+    reply_floor: u64,
+    mut cx: hw_dsp.Context<Board<S>>,
+) needs { Host } {
+    let (delay, effect): (u64, wii.services.Effect) = match pending.response {
+        .Host(.Delayed { microseconds, .. }) => (micros(cx.hz, microseconds), .None)
+        .Wii(response) => (response.delay, response.effect)
+        _ => (0, .None)
+    }
+    let due = std.num.max(cx.time.saturating_add(delay), reply_floor)
+    if pending.command == 2 { t.release_kept(pending, due) }
+    match effect {
+        .ReloadIos => {
+            // The request gets no answer: the system software restarts (spec 03b section 4).
+            t.reload_ios()
+            t.ack = .Some(Acknowledgement { time: cx.time.saturating_add(micros(cx.hz, RELOAD_TIME)), address: RESTARTED })
+            conclude(mut cx.machine, pending.observation, 0, cx.time, "ipc time=${cx.time} ${pending.description} reload")
+            return
+        }
+        .Launch(title) => {
+            cx.machine.requests.launch = .Some(title)
+            conclude(mut cx.machine, pending.observation, 0, cx.time, "ipc time=${cx.time} ${pending.description} launch=${std.text.fmt_hex_u64(title, 16)}")
+            return
+        }
+        .LaunchDisc(code) => {
+            cx.machine.requests.launch_disc = .Some(code)
+            Outlet.log_request("ipc time=${cx.time} ${pending.description} launch disc=${escaped(code)}")
+            return
+        }
+        .FormatRefused(at) => {
+            cx.machine.requests.format_refused = .Some(at)
+            Outlet.log_line("ipc time=${cx.time} format refused at ${at.text()}")
+            return
+        }
+        .Read(_) => {
+            t.reads.push(WiiRead { id: t.next_read, held: HeldRequest { due, pending: move pending } })
+            t.next_read += 1
+            cx.machine.requests.yield_now = true
+            return
+        }
+        .Event(_) => {
+            if t.event.is_empty() {
+                t.event.push(HeldRequest { due, pending: move pending })
+                return
+            }
+            pending.response = .Wii(result_only(-6))
+        }
+        .WaitCover => {
+            t.cover.push(HeldRequest { due, pending: move pending })
+            return
+        }
+        .UntilClose => {
+            pending.answer_with() { mut response => response.effect = .None }
+            t.kept.push(HeldRequest { due, pending: move pending })
+            return
+        }
+        .Release => t.release_event(0, due)
+        _ => {}
+    }
+    t.queue(due, move pending)
+}
+
+/// Answers at `due` the requests that waited until the descriptor of `closing` closes.
+priv fn Transport.release_kept(mut t: Transport, closing: Pending, due: u64) {
+    let waiting = std.mem.take(mut t.kept)
+    for held in move waiting {
+        if held.pending.fd == closing.fd && held.pending.generation == closing.generation {
+            let HeldRequest { pending, .. } = move held
+            t.queue(due, move pending)
+        } else { t.kept.push(move held) }
+    }
+}
+
+/// Bytes as text, with what cannot be printed escaped.
+priv fn escaped(bytes: [u8]) -> str {
+    let out: str = ""
+    for byte in bytes {
+        match byte {
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            34 => out.push("\\\"")
+            39 => out.push("\\'")
+            92 => out.push("\\\\")
+            _ => if byte >= 0x20 && byte < 0x7f { out.push(std.text.from_utf8_lossy([byte])) } else { out.push("\\x${std.text.fmt_hex_u64(byte.to_u64(), 2)}") }
+        }
+    }
+    out
+}
+
+fn Transport.builtin<S: render.Sink>(
+    mut t: Transport,
+    service: wii.services.Service,
+    call: Call,
+    cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) -> wii.services.Response {
+    let closes = call is .Close
+    if service == .Fs && !closes && !t.wii.is_empty() && t.wii[0].fs_shutdown { return result_only(-119) }
+    match call {
+        .Open { .. } | .Close => result_only(0)
+        .Control { number, input, output } => {
+            t.control_service(service, wii.services.Control { number, vectored: false, inputs: [input], outputs: [output] }, cx, services, disc_present)
+        }
+        .VectoredControl { number, inputs, outputs } => {
+            // More buffers cannot match any request that a service knows.
+            let (sent, wanted) = (inputs.first(4), outputs.first(MOST_OUTPUTS))
+            t.control_service(service, wii.services.Control { number, vectored: true, inputs: sent, outputs: wanted }, cx, services, disc_present)
+        }
+        _ => unsupported(-4)
+    }
+}
+
+fn Transport.control_service<S: render.Sink>(
+    mut t: Transport,
+    service: wii.services.Service,
+    call: wii.services.Control,
+    cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) -> wii.services.Response {
+    let .Some(environment) = services.environment else { return result_only(-4) }
+    assert !t.wii.is_empty()
+    // An installed title has no disc, but the menu may have the owner's choice.
+    let chosen = environment.disc.is_menu() && environment.disc.raw_size != 0
+        && cx.time >= environment.disc.inserted_ms.to_u64() * cx.hz.to_u64() / 1000
+    let present = disc_present && (environment.disc.installed_title.is_none() || chosen)
+    reading(cx) { memory => t.wii[0].control(service, call, wii.services.RequestContext { memory, environment, time: cx.time, hz: cx.hz, disc_present: present }) }
+}
+
+/// What a file operation gives, with an answer in guest memory unless that is empty.
+priv fn with_answer(result: i32, address: u32, move data: Vec<u8>) -> wii.services.Response {
+    let response = result_only(result)
+    if !data.is_empty() { response.writes.push(wii.services.Write { address, data: move data }) }
+    response
+}
+
+/// An operation on an open file.
+fn Transport.use_file(mut t: Transport, file: wii.storage.Handle, call: Call, memory: wii.services.RequestMemory) -> wii.services.Response {
+    if call is .Close { return result_only(0) }
+    if t.wii[0].fs_shutdown { return result_only(-119) }
+    try {
+        match call {
+            .Read(buffer) => {
+                if buffer.length != 0 && !memory.holds(buffer.address, buffer.length.to_u64()) { return result_only(-4) }
+                let data = t.wii[0].storage.read(file, buffer.length)?
+                with_answer(data.len().to_i32(), buffer.address, move data)
+            }
+            .Write(buffer) => {
+                if buffer.length == 0 { return result_only(t.wii[0].storage.write(file, [])?.to_i32()) }
+                let .Some(data) = memory.read(buffer.address, buffer.length.to_u64()) else { return result_only(-4) }
+                result_only(t.wii[0].storage.write(file, data)?.to_i32())
+            }
+            .Seek { offset, origin } => {
+                let from: wii.storage.Origin = match origin {
+                    0 => .Start
+                    1 => .Current
+                    2 => .End
+                    _ => return result_only(-101)
+                }
+                result_only(t.wii[0].storage.seek(file, offset, from)?.to_i32())
+            }
+            .Control { number, input, output } => {
+                if number != 0x0b { return unsupported(-4) }
+                if output.length < 8 { return result_only(-101) }
+                if input.length != 0 && !memory.holds(input.address, input.length.to_u64())
+                    || !memory.holds(output.address, output.length.to_u64()) { return result_only(-4) }
+                let (size, position) = t.wii[0].storage.position(file)?
+                let data = bytes_of(size).to_vec()
+                data.append_copy(bytes_of(position).to_vec())
+                with_answer(0, output.address, move data)
+            }
+            _ => unsupported(-4)
+        }
+    } catch { error => result_only(error.code()) }
+}

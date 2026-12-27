@@ -1,0 +1,317 @@
+/// Loads and stores of the general registers.
+///
+/// An access to MEM1 through the BAT registers goes there in place. The others go to `elsewhere.blood`
+/// or a helper. The address is in `T4` until the end, and the offset in MEM1 in `T6`.
+namespace jit
+
+/// Puts the address into `T4`.
+fn Lowering.address(mut c: Lowering, address: ppc.Address) {
+    let .Some(base) = address.base else {
+        let from = c.operand(address.offset, T4)
+        if from != T4 { c.a.mov32(T4, from) }
+        return
+    }
+    let start = c.read(base)
+    if address.offset is .Imm(number) {
+        if number == 0 { return c.a.mov32(T4, start) }
+        if number < 4096 { return c.a.add32_imm(T4, start, number) }
+        if negated(number) < 4096 { return c.a.sub32_imm(T4, start, negated(number)) }
+    }
+    let offset = c.operand(address.offset, T5)
+    c.a.add32(T4, start, offset)
+}
+
+@derive(Copy)
+struct Width {
+    bytes: u32
+    /// Whether the least significant byte comes first.
+    reversed: bool
+}
+
+fn width_of(kind: ppc.TransferKind) -> Width {
+    match kind {
+        .Unsigned(bytes) => Width { bytes: bytes.to_u32(), reversed: false }
+        .Reverse(bytes) => Width { bytes: bytes.to_u32(), reversed: true }
+        _ => Width { bytes: 2, reversed: false }
+    }
+}
+
+/// Changes between the order of the register and of memory.
+fn Assembler.swap(mut a: Assembler, rd: u32, rn: u32, width: Width) {
+    if width.bytes == 1 || width.reversed { return }
+    if width.bytes == 2 { a.rev16(rd, rn) } else { a.rev32(rd, rn) }
+}
+
+fn Assembler.load_bytes(mut a: Assembler, rt: u32, base: u32, offset: u32, bytes: u32) {
+    match bytes {
+        1 => a.ldrb_reg(rt, base, offset)
+        2 => a.ldrh_reg(rt, base, offset)
+        4 => a.ldr32_reg(rt, base, offset)
+        _ => a.ldr64_reg(rt, base, offset)
+    }
+}
+
+fn Assembler.store_bytes(mut a: Assembler, rt: u32, base: u32, offset: u32, bytes: u32) {
+    match bytes {
+        1 => a.strb_reg(rt, base, offset)
+        2 => a.strh_reg(rt, base, offset)
+        4 => a.str32_reg(rt, base, offset)
+        _ => a.str64_reg(rt, base, offset)
+    }
+}
+
+/// The register that an access with update moves.
+fn moved_base(transfer: ppc.Transfer) -> Option<u8> { if transfer.update { transfer.address.base } else { .None } }
+
+fn Lowering.memory(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
+    c.flags = .None
+    c.address(transfer.address)
+    if transfer.kind == .Multiple { c.multiple(transfer, pc, ran) }
+    else if !is_scalar(transfer.kind) { c.float_memory(transfer, pc, ran) }
+    else if transfer.store { c.store(transfer, pc, ran) }
+    else { c.load(transfer, pc, ran) }
+}
+
+fn Lowering.multiple(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
+    // The helper uses the registers in the record.
+    c.flush_and_forget()
+    let abort = c.a.label()
+    let overlaps = if !transfer.store && transfer.address.base is .Some(base) { base >= transfer.register } else { false }
+    if overlaps { c.a.b(abort) }
+    else if c.setting.multiples_in_place {
+        let (call, resume) = (c.a.label(), c.a.label())
+        c.multiple_in_mem1(transfer, call)
+        c.a.bind(resume)
+        c.stubs.push(.Multiple(SlowMultiple { label: call, resume, abort, first: transfer.register, store: transfer.store }))
+    } else { c.call_multiple(transfer.register, transfer.store, abort) }
+    c.push_abort(abort, pc, ran, NO_CHANGES)
+}
+
+fn Lowering.call_multiple(mut c: Lowering, first: u8, store: bool, abort: Label) {
+    c.before_call(0)
+    c.a.mov64(X0, R_RECORD)
+    c.a.mov32(X1, T4)
+    c.a.mov_imm32(X2, first.to_u32())
+    c.a.mov_imm32(X3, if store { 1 } else { 0 })
+    c.call(c.setting.helpers.multiple)
+    c.a.mov32(T5, X0)
+    c.after_call(0)
+    c.a.cbz32(T5, abort)
+}
+
+/// Copies the registers from the first on between the record and MEM1. Goes to `call`, with nothing changed, if the
+/// address is not in MEM1 through the BAT registers or not aligned, if a frame copy may cover a load, or if someone
+/// watches a block of a store, as those are only told of up to 32 bytes.
+fn Lowering.multiple_in_mem1(mut c: Lowering, transfer: ppc.Transfer, call: Label) {
+    let count = 32 - transfer.register.to_u32()
+    let bytes = count * 4
+    c.a.tst32_imm(T4, 3)
+    c.a.b_if(.Ne, call)
+    c.offset_in_mem1(bytes, if transfer.store { WRITE_BIT } else { c.read_bit() }, call)
+    if transfer.store {
+        c.a.lsr64_imm(T7, T6, 8)
+        c.a.ldrh_reg(T7, R_WATCHED, T7)
+        c.a.test_watched(bytes, call)
+        let (mark, marked) = (c.a.label(), c.a.label())
+        c.a.cbnz64(R_CHANGED, mark)
+        c.a.bind(marked)
+        c.stubs.push(.MarkPages(MarkPages { label: mark, resume: marked, bytes }))
+    } else { c.check_copies(call) }
+    c.a.add64(T7, R_MEM1, T6)
+    c.a.add64_imm(T8, R_RECORD, c.gpr(transfer.register))
+    let (from, to) = if transfer.store { (T8, T7) } else { (T7, T8) }
+    c.a.copy_swapped(from, to, count)
+}
+
+/// Copies words, and changes the order of the bytes in each. Changes `RAW` and `V0`.
+fn Assembler.copy_swapped(mut a: Assembler, from: u32, to: u32, words: u32) {
+    let at: u32 = 0
+    while words * 4 - at >= 16 {
+        a.simd_memory(V_LDR_Q, V0, from, at, 16)
+        a.simd(V_REV32_16B, V0, V0, 0)
+        a.simd_memory(V_STR_Q, V0, to, at, 16)
+        at += 16
+    }
+    if words & 2 != 0 {
+        a.ldr64(RAW, from, at)
+        a.rev32_pair(RAW, RAW)
+        a.str64(RAW, to, at)
+        at += 8
+    }
+    if words & 1 != 0 {
+        a.ldr32(RAW, from, at)
+        a.rev32(RAW, RAW)
+        a.str32(RAW, to, at)
+    }
+}
+
+fn Lowering.store(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
+    let width = width_of(transfer.kind)
+    let value = c.read(transfer.register)
+    let live = c.guests.live()
+    let changed = c.guests.changed()
+    let (abort, leave, slow, done, direct) = (c.a.label(), c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    c.stubs.push(.Leave(Leave { label: leave, pc, ran, base: moved_base(transfer), changed }))
+    c.push_abort(abort, pc, ran, changed)
+    c.find_place(transfer, width.bytes, slow, direct)
+    let bytes = if width.bytes == 1 || width.reversed { value } else { T8 }
+    c.a.swap(T8, value, width)
+    c.a.store_bytes(bytes, R_MEM1, T6, width.bytes)
+    c.after_store(width.bytes, done, live)
+    c.a.bind(done)
+    if moved_base(transfer) is .Some(base) { let _ = c.write_from(base, T4) }
+    c.stubs.push(.Store(SlowStore { label: slow, direct, resume: done, abort, leave, ran, width, value, live }))
+}
+
+fn Lowering.load(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
+    let width = width_of(transfer.kind)
+    let live = c.guests.live()
+    let changed = c.guests.changed()
+    let (abort, slow, done, direct) = (c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    let (call, plain) = (c.a.label(), c.a.label())
+    c.push_abort(abort, pc, ran, changed)
+    c.find_place(transfer, width.bytes, slow, direct)
+    c.check_copies(call)
+    c.a.bind(plain)
+    c.a.load_bytes(T5, R_MEM1, T6, width.bytes)
+    c.a.swap(T5, T5, width)
+    c.a.bind(done)
+    if transfer.kind == .SignedHalf { c.a.sxth32(T5, T5) }
+    let _ = c.write_from(transfer.register, T5)
+    if moved_base(transfer) is .Some(base) { let _ = c.write_from(base, T4) }
+    c.stubs.push(.Load(SlowLoad { label: slow, call, direct, plain, resume: done, abort, width, live }))
+}
+
+/// The bit of the memory mask that allows stores to MEM1.
+const WRITE_BIT: u32 = 1
+
+fn Lowering.read_bit(c: Lowering) -> u32 { c.at.checked_read1.trailing_zeros() }
+
+/// Puts the offset in MEM1 of the address into `T6`, and goes on at `direct`, which it binds. `slow` looks everywhere.
+fn Lowering.find_place(mut c: Lowering, transfer: ppc.Transfer, bytes: u32, slow: Label, direct: Label) {
+    let mapped = if transfer.store { WRITE_BIT } else { c.read_bit() }
+    if c.setting.registers.is_some() && (c.setting.layout.pages_first == .Always || c.known.leads_to_page(transfer.address)) {
+        let other = c.a.label()
+        // Games have what BAT registers map in the upper half.
+        c.a.tbnz(T4, 31, other)
+        c.a.tbz(R_MASK, mapped, slow)
+        c.offset_through_page(bytes, transfer.store, slow)
+        c.stubs.push(.Mapped(Mapped { label: other, direct, slow, bytes, mapped }))
+    } else { c.offset_in_mem1(bytes, mapped, slow) }
+    c.a.bind(direct)
+}
+
+/// What a block can tell about the general registers when it is compiled. This only chooses which way comes first.
+@derive(Copy)
+struct Known {
+    values: [u32; 32]
+    /// A bit for each register that the block has changed to something else.
+    unknown: u32
+}
+
+fn Known.value(known: Known, value: ppc.Value) -> Option<u32> {
+    match value {
+        .Reg(guest) => if known.unknown & (1u32 << guest.to_u32()) == 0 { .Some(known.values[guest.to_u64()]) } else { .None }
+        .Imm(number) => .Some(number)
+        .Carry | .Moving => .None
+    }
+}
+
+fn Known.address(known: Known, address: ppc.Address) -> Option<u32> {
+    let .Some(offset) = known.value(address.offset) else { return .None }
+    let .Some(base) = address.base else { return .Some(offset) }
+    if known.value(.Reg(base)) is .Some(start) { .Some(start.wrapping_add(offset)) } else { .None }
+}
+
+/// What the block has loaded itself counts as a pointer into a page.
+fn Known.leads_to_page(known: Known, address: ppc.Address) -> bool { (known.address(address) ?? 0) < 0x8000_0000 }
+
+fn Known.set(mut known: Known, guest: u8, value: u32) {
+    known.values[guest.to_u64()] = value
+    known.unknown &= ~(1u32 << guest.to_u32())
+}
+
+fn Known.follow(mut known: Known, insn: Insn) {
+    let result: Option<(u8, u32)> = .None
+    if insn.op is .Assign(a) && a.op is .Add | .Or && !a.carry_in && known.value(a.a) is .Some(x) && known.value(a.b) is .Some(y) {
+        result = .Some((a.dst, if a.op == .Add { x.wrapping_add(y) } else { x | y }))
+    }
+    if insn.op is .Memory(t) && moved_base(t) is .Some(base) && known.address(t.address) is .Some(address) { result = .Some((base, address)) }
+    known.unknown |= Used.of([insn.clone()]).written
+    if result is .Some(r) { known.set(r.0, r.1) }
+}
+
+/// Puts the offset in MEM1 of the address into `T6`. Goes to `slow` if it is not there, or `mapped`
+/// is not set in the memory mask.
+fn Lowering.offset_in_mem1(mut c: Lowering, bytes: u32, mapped: u32, slow: Label) {
+    c.a.tbz(R_MASK, mapped, slow)
+    c.a.and32_imm(T6, T4, 0xbfff_ffff)
+    c.a.eor32_imm(T6, T6, 0x8000_0000)
+    c.a.mov_imm32(T7, 0x0180_0000)
+    if bytes != 1 { c.a.sub32_imm(T7, T7, bytes) }
+    c.a.cmp32(T6, T7)
+    c.a.b_if(if bytes == 1 { .Cs } else { .Hi }, slow)
+}
+
+/// Goes to `call` if a pending frame copy may cover the load at `T6`. The mask's first bit is only
+/// set while none is pending. Otherwise the marks of this line and the next decide, as a load
+/// touches no other.
+fn Lowering.check_copies(mut c: Lowering, call: Label) {
+    let read = c.a.label()
+    c.a.tbnz(R_MASK, 0, read)
+    c.a.ldr64_far(T7, R_RECORD, c.at.copy_lines, T8)
+    c.a.lsr32_imm(T8, T6, c.at.copy_line_shift)
+    // The marks end with a zero byte.
+    c.a.ldrh_reg(T7, T7, T8)
+    c.a.cbnz32(T7, call)
+    c.a.bind(read)
+}
+
+/// What follows a store at `T6`: the marks of changed pages, and a call if someone watches the
+/// block, which then goes to `resume`.
+fn Lowering.after_store(mut c: Lowering, bytes: u32, resume: Label, live: u32) {
+    let (watched, mark, marked) = (c.a.label(), c.a.label(), c.a.label())
+    c.a.cbnz64(R_CHANGED, mark)
+    c.a.bind(marked)
+    c.stubs.push(.MarkPages(MarkPages { label: mark, resume: marked, bytes }))
+    c.a.lsr64_imm(T7, T6, 8)
+    c.a.ldrh_reg(T7, R_WATCHED, T7)
+    c.a.test_watched(bytes, watched)
+    c.stubs.push(.Watched(Watched { label: watched, resume, bytes, constants: c.float_constants, live }))
+}
+
+/// Goes to `watched` if a 32-byte block of the store at `T6` is. `T7` has two bytes of the bits, from
+/// the one for the first block on.
+fn Assembler.test_watched(mut a: Assembler, bytes: u32, watched: Label) {
+    a.lsr32_imm(T8, T6, 5)
+    a.and32_imm(T8, T8, 7)
+    a.lsrv32(T7, T7, T8)
+    if bytes == 1 { a.tbnz(T7, 0, watched) } else {
+        // A store of more than 8 bytes is aligned to 4.
+        let blocks = if bytes <= 8 { 2 } else { (bytes + 27) / 32 + 1 }
+        a.tst32_imm(T7, (1u32 << blocks) - 1)
+        a.b_if(.Ne, watched)
+    }
+}
+
+/// Puts the offset in MEM1 of an address that the page table maps into `T6`. Goes to `miss` if the
+/// table of direct pages does not have it, with only `T6` to `T8` changed. An access that crosses
+/// into the next page misses, as its last byte has another page.
+fn Lowering.offset_through_page(mut c: Lowering, bytes: u32, store: bool, miss: Label) {
+    let pages = c.setting.layout.pages
+    c.a.ldr64_far(T7, R_RECORD, pages.pointer, T8)
+    c.a.ubfx32(T8, T4, 12, DIRECT_PAGE_BITS)
+    c.a.add64_shifted(T7, T7, T8, 4)
+    c.a.ldr32(T8, T7, pages.direct + if store { 4 } else { 0 })
+    c.a.add32_imm(T6, T4, bytes - 1)
+    c.a.lsr32_imm(T6, T6, 12)
+    c.a.add32_imm(T6, T6, 1)
+    c.a.cmp32(T6, T8)
+    c.a.b_if(.Ne, miss)
+    c.a.ldr32(T6, T7, pages.direct + 8)
+    c.a.bfi32(T6, T4, 0, 12)
+}
+
+/// The table has 64 entries of four words: the page number plus one where loads may go to MEM1,
+/// the same for stores, the page's offset there, and one unused.
+const DIRECT_PAGE_BITS: u32 = 6

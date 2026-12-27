@@ -1,0 +1,420 @@
+/// Integer arithmetic, comparisons and the condition register.
+namespace jit
+
+/// Who can still see a condition field after an instruction wrote it.
+@derive(Copy, Eq)
+enum Seen {
+    Later
+    Never
+    /// Only the exits before it is overwritten. The flags stay as they are until then.
+    AtSideExits
+}
+
+/// Whether the instruction overwrites the whole field without using it.
+fn overwrites(op: ppc.Op, field: u8) -> bool {
+    match op {
+        .Compare { field: written, .. } => written == field
+        .Assign(assign) => assign.record && field == 0
+        .Rotate { record, .. } => record && field == 0
+        .CrField { dst, src } => dst == field && src != field
+        .Special { special, .. } => match special {
+            .CrMask(mask) => mask.to_u32() & (0x80u32 >> field.to_u32()) != 0
+            .XerToCr(written) => written == field
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether the field must be right when the instruction starts: it uses the field, or can leave the
+/// block in the middle.
+fn exposes(op: ppc.Op, field: u8) -> bool {
+    match op {
+        .Memory(_) | .Float(_) => true
+        .Cache { kind, .. } => kind != .Touch
+        .Special { special, .. } => match special {
+            .Msr | .Cr => true
+            .Spr(number) => is_plain_spr(number) || is_gqr(number) || number is 268 | 269 | HID0
+            _ => false
+        }
+        .CrBit { dst, a, b, .. } => dst / 4 == field || a / 4 == field || b / 4 == field
+        .CrField { src, .. } => src == field
+        _ => false
+    }
+}
+
+/// Whether the host's flags, or XER[SO], may be others after the instruction.
+fn changes_flags(op: ppc.Op) -> bool {
+    match op {
+        .Compare { .. } => true
+        .Assign(a) => a.carry_in || a.carry_out || a.overflow || a.record || a.op is .Div | .DivUnsigned
+        .Rotate { record, .. } => record
+        .Special { special, write, .. } => special is .XerToCr(_) || (special == .Spr(1) && write)
+        _ => false
+    }
+}
+
+fn seen_after(insns: [Insn], index: u64, written: Compared) -> Seen {
+    let exits = false
+    let flags_hold = true
+    for i in index + 1..insns.len() {
+        let op: view ppc.Op = insns[i].op
+        if overwrites(op, written.field) { return if exits { .AtSideExits } else { .Never } }
+        if exposes(op, written.field) { return .Later }
+        if op is .Branch(b) {
+            if i + 1 == insns.len() { return .Later }
+            if always(b) { continue }
+            if !flags_hold { return .Later }
+            if tests_condition(b) && b.condition >> 2 == written.field && cond_untaken(b, written.signed).is_none() { return .Later }
+            exits = true
+        } else if changes_flags(op) { flags_hold = false }
+    }
+    .Later
+}
+
+/// Puts the comparison that the flags are of into the condition register. Leaves the flags.
+fn Lowering.store_condition(mut c: Lowering, compared: Compared) {
+    c.condition_from_flags(if compared.signed { .Lt } else { .Cc })
+    c.a.ldr32(T6, R_RECORD, c.at.xer)
+    c.a.orr32_shifted(T5, T5, T6, .Right, 31)
+    c.a.ldr32(T7, R_RECORD, c.at.cr)
+    c.a.bfi32(T7, T5, 28 - compared.field.to_u32() * 4, 4)
+    c.a.str32(T7, R_RECORD, c.at.cr)
+}
+
+/// Puts LT, GT or EQ as the bits of a condition field into `T5`.
+fn Lowering.condition_from_flags(mut c: Lowering, less: Cond) {
+    c.a.mov_imm32(T5, 8)
+    c.a.mov_imm32(T6, 4)
+    c.a.csel32(T5, T5, T6, less)
+    c.a.mov_imm32(T6, 2)
+    c.a.csel32(T5, T6, T5, .Eq)
+}
+
+/// Notes what the flags are of, and writes the condition field if anything can see it.
+fn Lowering.note_compared(mut c: Lowering, compared: Compared, insns: [Insn], index: u64) {
+    let seen = seen_after(insns, index, compared)
+    if seen == .Later { c.store_condition(compared) } else { c.dead_fields += 1 }
+    c.deferred = if seen == .AtSideExits { .Some(compared) } else { .None }
+    c.flags = .Some(compared)
+}
+
+/// Compares a result with 0, for CR0.
+fn Lowering.record(mut c: Lowering, result: u32, insns: [Insn], index: u64) {
+    c.a.cmp32_imm(result, 0)
+    c.note_compared(Compared { field: 0, signed: true }, insns, index)
+}
+
+fn Lowering.compare(mut c: Lowering, a: ppc.Value, b: ppc.Value) {
+    let left = c.operand(a, T0)
+    if b is .Imm(number) {
+        if number < 4096 { return c.a.cmp32_imm(left, number) }
+        if negated(number) < 4096 { return c.a.cmn32_imm(left, negated(number)) }
+    }
+    let right = c.operand(b, T1)
+    c.a.cmp32(left, right)
+}
+
+fn Lowering.assign(mut c: Lowering, op: ppc.Assign, insns: [Insn], index: u64) {
+    let result = match c.assign_plain(op) {
+        .Some(result) => result
+        .None => c.assign_any(op)
+    }
+    if op.record { c.record(result, insns, index) }
+}
+
+/// The operations that are one instruction whatever their operands are.
+fn Assembler.combine(mut a: Assembler, op: ppc.Alu, rd: u32, x: u32, y: u32) {
+    match op {
+        .Mul => a.mul32(rd, x, y)
+        .MulHigh => {
+            a.smull(rd, x, y)
+            a.lsr64_imm(rd, rd, 32)
+        }
+        .MulHighUnsigned => {
+            a.umull(rd, x, y)
+            a.lsr64_imm(rd, rd, 32)
+        }
+        .And => a.and32(rd, x, y)
+        .AndNot => a.bic32(rd, x, y)
+        .Or => a.orr32(rd, x, y)
+        .OrNot => a.orn32(rd, x, y)
+        .Xor => a.eor32(rd, x, y)
+        .Eqv => a.eon32(rd, x, y)
+        .Nand => {
+            a.and32(rd, x, y)
+            a.mvn32(rd, rd)
+        }
+        .Nor => {
+            a.orr32(rd, x, y)
+            a.mvn32(rd, rd)
+        }
+        .Add => a.add32(rd, x, y)
+        // PowerPC subtracts the first operand from the second.
+        .Sub => a.sub32(rd, y, x)
+        .ExtendByte => a.sxtb32(rd, x)
+        .ExtendHalf => a.sxth32(rd, x)
+        .LeadingZeros => a.clz32(rd, x)
+        .Div | .DivUnsigned | .Shl | .Shr | .Sar => { assert false }
+    }
+}
+
+/// The value that an addition or `or` only moves, if it does: one operand is 0, or both are the
+/// same register.
+fn moved(op: ppc.Assign) -> Option<ppc.Value> {
+    if !(op.op is .Add | .Or) { return .None }
+    if op.a == .Imm(0) && op.b != .Carry { return .Some(op.b) }
+    if op.b == .Imm(0) && op.a != .Carry { return .Some(op.a) }
+    if op.op == .Or && op.a == op.b && op.a is .Reg(_) { return .Some(op.a) }
+    .None
+}
+
+/// An operation without carry and overflow, which leaves the flags. Gives the host register of the
+/// result, or `None` for a division, which it does not do.
+fn Lowering.assign_plain(mut c: Lowering, op: ppc.Assign) -> Option<u32> {
+    if op.carry_in || op.carry_out || op.overflow || op.op is .Div | .DivUnsigned { return .None }
+    if moved(op) is .Some(value) {
+        if value is .Imm(number) {
+            let to = c.write(op.dst)
+            c.a.mov_imm32(to, number)
+            return .Some(to)
+        }
+        let from = c.operand(value, T0)
+        return .Some(c.write_from(op.dst, from))
+    }
+    if op.b is .Imm(number) { if c.assign_constant(op, number) is .Some(to) { return .Some(to) } }
+    if op.a is .Imm(number) && number < 4096 && op.op is .Add | .Sub {
+        let y = c.operand(op.b, T1)
+        let to = c.write(op.dst)
+        if op.op == .Add { c.a.add32_imm(to, y, number) } else { c.a.sub32_imm(to, y, number) }
+        return .Some(to)
+    }
+    let x = c.operand(op.a, T0)
+    if op.op is .ExtendByte | .ExtendHalf | .LeadingZeros {
+        let to = c.write(op.dst)
+        c.a.combine(op.op, to, x, x)
+        return .Some(to)
+    }
+    let y = c.operand(op.b, T1)
+    match op.op {
+        .Shl | .Sar => {
+            c.a.shift_by(op.op, T2, x, y)
+            .Some(c.write_from(op.dst, T2))
+        }
+        .Shr => {
+            c.a.and32_imm(T5, y, 63)
+            let to = c.write(op.dst)
+            c.a.lsrv64(to, x, T5)
+            .Some(to)
+        }
+        _ => {
+            let to = c.write(op.dst)
+            c.a.combine(op.op, to, x, y)
+            .Some(to)
+        }
+    }
+}
+
+/// The same with a constant that fits the instruction.
+fn Lowering.assign_constant(mut c: Lowering, op: ppc.Assign, number: u32) -> Option<u32> {
+    let fits = match op.op {
+        .Add => number < 4096 || negated(number) < 4096
+        .And | .Or | .Xor => mask_bits(number).is_some()
+        .Shl | .Shr | .Sar => true
+        _ => false
+    }
+    if !fits { return .None }
+    let x = c.operand(op.a, T0)
+    let to = c.write(op.dst)
+    match op.op {
+        .Add => { if number < 4096 { c.a.add32_imm(to, x, number) } else { c.a.sub32_imm(to, x, negated(number)) } }
+        .And => c.a.and32_imm(to, x, number)
+        .Or => c.a.orr32_imm(to, x, number)
+        .Xor => c.a.eor32_imm(to, x, number)
+        _ => c.a.shift_constant(op.op, to, x, number & 63)
+    }
+    .Some(to)
+}
+
+fn Assembler.shift_constant(mut a: Assembler, op: ppc.Alu, rd: u32, rn: u32, shift: u32) {
+    if shift == 0 {
+        if rd != rn { a.mov32(rd, rn) }
+    } else if op == .Sar { a.asr32_imm(rd, rn, if shift < 32 { shift } else { 31 }) }
+    else if shift >= 32 { a.movz32(rd, 0) }
+    else if op == .Shl { a.lsl32_imm(rd, rn, shift) }
+    else { a.lsr32_imm(rd, rn, shift) }
+}
+
+/// Shifts by the low six bits of `rm`, which stay in `T5`, or in `T6` for `Sar`, whose operand is
+/// then in `T5`.
+fn Assembler.shift_by(mut a: Assembler, op: ppc.Alu, rd: u32, rn: u32, rm: u32) {
+    if op == .Sar {
+        a.sxtw64(T5, rn)
+        a.and32_imm(T6, rm, 63)
+        a.asrv64(rd, T5, T6)
+    } else {
+        a.and32_imm(T5, rm, 63)
+        if op == .Shl { a.lslv64(rd, rn, T5) } else { a.lsrv64(rd, rn, T5) }
+    }
+}
+
+/// Any operation, with its effect on XER. The result is in `T2` first, the carry in `T3` and the
+/// overflow in `T4`.
+fn Lowering.assign_any(mut c: Lowering, op: ppc.Assign) -> u32 {
+    c.flags = .None
+    c.deferred = .None
+    let x = c.operand(op.a, T0)
+    let y = c.operand(op.b, T1)
+    let (carry, overflow) = (ZR, ZR)
+    match op.op {
+        .Add | .Sub => {
+            c.add_with_flags(op, x, y)
+            if op.carry_out {
+                c.a.cset32(T3, .Cs)
+                carry = T3
+            }
+            if op.overflow {
+                c.a.cset32(T4, .Vs)
+                overflow = T4
+            }
+        }
+        .Mul if op.overflow => {
+            c.a.smull(T2, x, y)
+            c.a.sxtw64(T5, T2)
+            c.a.cmp64(T2, T5)
+            c.a.cset32(T4, .Ne)
+            overflow = T4
+        }
+        .Div => {
+            c.divide(x, y, op.overflow)
+            overflow = T4
+        }
+        .DivUnsigned => {
+            c.a.udiv32(T2, x, y)
+            if op.overflow {
+                c.a.cmp32_imm(y, 0)
+                c.a.cset32(T4, .Eq)
+                overflow = T4
+            }
+        }
+        .Shl | .Shr => c.a.shift_by(op.op, T2, x, y)
+        .Sar => {
+            c.a.shift_by(.Sar, T2, x, y)
+            if op.carry_out {
+                // Whether a negative number lost a one.
+                c.a.lslv64(T7, T2, T6)
+                c.a.cmp64(T7, T5)
+                c.a.cset32(T3, .Ne)
+                c.a.cmp32_imm(x, 0)
+                c.a.csel32(T3, T3, ZR, .Lt)
+                carry = T3
+            }
+        }
+        _ => c.a.combine(op.op, T2, x, y)
+    }
+    if op.carry_out || op.overflow {
+        c.a.ldr32(T5, R_RECORD, c.at.xer)
+        if op.carry_out { c.a.bfi32(T5, carry, 29, 1) }
+        if op.overflow {
+            c.a.bfi32(T5, overflow, 30, 1)
+            if overflow != ZR { c.a.orr32_shifted(T5, T5, overflow, .Left, 31) }
+        }
+        c.a.str32(T5, R_RECORD, c.at.xer)
+    }
+    c.write_from(op.dst, T2)
+}
+
+/// A sum or difference in `T2`, with the flags of the host, which are those of PowerPC.
+fn Lowering.add_with_flags(mut c: Lowering, op: ppc.Assign, x: u32, y: u32) {
+    let add = op.op == .Add
+    if op.carry_in {
+        c.a.ldr32(T5, R_RECORD, c.at.xer)
+        c.a.ubfx32(T5, T5, 29, 1)
+        c.a.cmp32_imm(T5, 1)
+        return if add { c.a.adcs32(T2, x, y) } else { c.a.sbcs32(T2, y, x) }
+    }
+    if add {
+        if op.b is .Imm(number) && number < 4096 { return c.a.adds32_imm(T2, x, number) }
+        c.a.adds32(T2, x, y)
+    } else {
+        if op.a is .Imm(number) && number < 4096 { return c.a.subs32_imm(T2, y, number) }
+        c.a.subs32(T2, y, x)
+    }
+}
+
+/// A signed quotient in `T2`: the sign of the dividend where there is none (spec 01 section 3).
+fn Lowering.divide(mut c: Lowering, x: u32, y: u32, overflow: bool) {
+    let (fits, none, done) = (c.a.label(), c.a.label(), c.a.label())
+    c.a.cbz32(y, none)
+    c.a.mov_imm32(T5, 0x8000_0000)
+    c.a.cmp32(x, T5)
+    c.a.b_if(.Ne, fits)
+    c.a.cmn32_imm(y, 1)
+    c.a.b_if(.Eq, none)
+    c.a.bind(fits)
+    c.a.sdiv32(T2, x, y)
+    if overflow { c.a.mov_imm32(T4, 0) }
+    c.a.b(done)
+    c.a.bind(none)
+    c.a.asr32_imm(T2, x, 31)
+    if overflow { c.a.mov_imm32(T4, 1) }
+    c.a.bind(done)
+}
+
+fn Lowering.rotate(mut c: Lowering, dst: u8, src: u8, shift: ppc.Value, mask: u32, insert: bool) -> u32 {
+    let from = c.read(src)
+    let turned = T0
+    if shift is .Imm(left) {
+        let right = (32 - (left & 31)) & 31
+        if right == 0 { turned = from } else { c.a.ror32_imm(T0, from, right) }
+    } else {
+        let left = c.operand(shift, T1)
+        c.a.neg32(T1, left)
+        c.a.rorv32(T0, from, T1)
+    }
+    if mask == 0xffff_ffff { return c.write_from(dst, turned) }
+    if mask == 0 {
+        if insert { return c.read(dst) }
+        let to = c.write(dst)
+        c.a.movz32(to, 0)
+        return to
+    }
+    let direct = mask_bits(mask).is_some()
+    if direct { c.a.and32_imm(T0, turned, mask) } else {
+        c.a.mov_imm32(T1, mask)
+        c.a.and32(T0, turned, T1)
+    }
+    if !insert { return c.write_from(dst, T0) }
+    let old = c.read(dst)
+    if direct { c.a.and32_imm(T2, old, ~mask) } else { c.a.bic32(T2, old, T1) }
+    let to = c.write(dst)
+    c.a.orr32(to, T2, T0)
+    to
+}
+
+/// Another instruction writes a condition field.
+fn Lowering.forget_field(mut c: Lowering, field: u8) {
+    if c.flags is .Some(compared) && compared.field == field { c.flags = .None }
+    if c.deferred is .Some(compared) && compared.field == field { c.deferred = .None }
+}
+
+/// `table` has the result for each pair of bits.
+fn Lowering.condition_bit(mut c: Lowering, dst: u8, a: u8, b: u8, table: u8) {
+    c.forget_field(dst / 4)
+    c.a.ldr32(T0, R_RECORD, c.at.cr)
+    c.a.ubfx32(T1, T0, 31 - a.to_u32(), 1)
+    c.a.ubfx32(T2, T0, 31 - b.to_u32(), 1)
+    c.a.orr32_shifted(T2, T2, T1, .Left, 1)
+    c.a.mov_imm32(T3, table.to_u32())
+    c.a.lsrv32(T3, T3, T2)
+    c.a.bfi32(T0, T3, 31 - dst.to_u32(), 1)
+    c.a.str32(T0, R_RECORD, c.at.cr)
+}
+
+fn Lowering.condition_field(mut c: Lowering, dst: u8, src: u8) {
+    c.forget_field(dst)
+    c.a.ldr32(T0, R_RECORD, c.at.cr)
+    c.a.ubfx32(T1, T0, 28 - src.to_u32() * 4, 4)
+    c.a.bfi32(T0, T1, 28 - dst.to_u32() * 4, 4)
+    c.a.str32(T0, R_RECORD, c.at.cr)
+}

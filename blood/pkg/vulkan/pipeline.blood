@@ -1,0 +1,184 @@
+/// SPIR-V modules, descriptor layouts and graphics pipelines for dynamic rendering.
+///
+/// All pipelines draw triangle lists without culling into one colour target and an optional D32
+/// depth attachment. Viewport and scissor are dynamic; depth compare and write are baked in.
+namespace vulkan
+
+/// Pipelines keep no reference to the module; its words name their constants and inputs.
+@derive(std.Default)
+pub struct ShaderModule { pub handle: u64 = 0, pub words: Vec<u32> = Vec.new() }
+
+/// Creates a module from SPIR-V words (at most version 1.3).
+pub fn Core.create_module(mut c: Core, words: [u32]) -> ShaderModule needs { Vk, std.Unsafe } fails { Error } {
+    check_spirv(words)?
+    let d = c.device
+    let errors = d.validation_errors()
+    let size = words.len() * 4
+    let code = Vk.malloc(size)
+    defer Vk.free(code)
+    let _ = Vk.words_in(code, words, size)
+    c.scratch.clear()
+    let handle = d.make(d.procs.create_module, c.scratch.put(ShaderModuleCreateInfo { size, code }))?
+    if d.validation_errors() != errors {
+        d.destroy(d.procs.destroy_module, handle)
+        fail invalid("shader module rejected by validation")
+    }
+    ShaderModule { handle, words: words.to_vec() }
+}
+
+/// One descriptor set layout (set 0) and the pipeline layout around it.
+@derive(Copy)
+pub struct Layout { pub set: u64 = 0, pub pipeline: u64 = 0 }
+
+priv fn descriptor_type(ty: gfx.BindingType) -> u32 {
+    match ty {
+        .Texture { .. } => DESCRIPTOR_IMAGE
+        .Sampler => DESCRIPTOR_SAMPLER
+        .Uniform { dynamic } => if dynamic { DESCRIPTOR_DYNAMIC_UNIFORM } else { DESCRIPTOR_UNIFORM }
+    }
+}
+
+pub fn Core.create_layout(mut c: Core, bindings: [gfx.Binding]) -> Layout needs { Vk, std.Unsafe } fails { Error } {
+    let d = c.device
+    let native = Vec.with_capacity<SetLayoutBinding>(bindings.len())
+    for b in bindings {
+        native.push(SetLayoutBinding { binding: b.binding, ty: descriptor_type(b.ty), stages: STAGE_VERTEX | STAGE_FRAGMENT })
+    }
+    c.scratch.clear()
+    let info = SetLayoutCreateInfo { count: native.len().to_u32(), bindings: c.scratch.put_all(native) }
+    let set = d.make(d.procs.create_set_layout, c.scratch.put(info))?
+    errdefer d.destroy(d.procs.destroy_set_layout, set)
+    let pipeline = d.make(d.procs.create_pipeline_layout, c.scratch.put(PipelineLayoutCreateInfo { sets: c.scratch.put(set) }))?
+    Layout { set, pipeline }
+}
+
+/// No pipeline or pending command may use the layouts any more.
+pub fn Layout.destroy(l: Layout, d: Device) needs { Vk } {
+    d.destroy(d.procs.destroy_pipeline_layout, l.pipeline)
+    d.destroy(d.procs.destroy_set_layout, l.set)
+}
+
+/// A pipeline and the layout its sets are made with. A handle of 0 marks an empty table slot.
+@derive(Copy, std.Default)
+pub struct Pipeline { pub handle: u64 = 0, pub layout: Layout = Layout {} }
+
+/// `VkBlendFactor` by `gfx.BlendFactor`. The operations have equal numbers.
+priv const FACTORS: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18]
+
+/// `VkFormat` and byte size by `gfx.VertexFormat`.
+priv const VERTEX_FORMATS: [u32; 4] = [109, 106, 103, RGBA8]
+priv const VERTEX_SIZES: [u32; 4] = [16, 12, 8, 4]
+
+priv fn has_nul(name: str) -> bool {
+    let bytes: [u8] = name
+    for byte in bytes { if byte == 0 { return true } }
+    false
+}
+
+/// The specialization of the fragment stage: its address, or 0 without constants.
+priv fn put_constants(scratch: Scratch, words: [u32], constants: [gfx.Constant]) -> u64 needs { std.Unsafe } fails { Error } {
+    if constants.len() == 0 { return 0 }
+    let entries = Vec.with_capacity<SpecializationEntry>(constants.len())
+    let data = Vec.with_capacity<u32>(constants.len())
+    for constant in constants {
+        let found = spec_constant(words, constant.name, constant.value)?
+        for e in entries { if e.id == found.id { fail invalid("duplicate specialization constant") } }
+        entries.push(SpecializationEntry { id: found.id, offset: data.len().to_u32() * 4 })
+        data.push(found.bits)
+    }
+    scratch.put(SpecializationInfo {
+        count: entries.len().to_u32(), entries: scratch.put_all(entries), size: data.len() * 4, data: scratch.put_all(data)
+    })
+}
+
+/// The inputs the entry point reads, of those the vertex layout offers: the renderer packs one
+/// layout for several shaders.
+priv fn vertex_attributes(device: Device, words: [u32], entry: str, layout: gfx.VertexLayout) -> Vec<VertexAttribute> fails { Error } {
+    let limits = device.limits
+    let stride = layout.stride
+    if stride % 4 != 0 || stride > limits.max_vertex_stride { fail invalid("vertex stride") }
+    if stride == 0 && layout.attributes.len() != 0 && !device.features.zero_vertex_stride { fail unsupported("zero vertex stride") }
+    let interfaces = vertex_interfaces(words, entry)?
+    let used = Vec.new<VertexAttribute>()
+    for a in layout.attributes {
+        let taken = false
+        for u in used { if u.location == a.location { taken = true } }
+        let size = VERTEX_SIZES[a.format.index()]
+        if a.location >= limits.max_vertex_attributes || a.offset % 4 != 0 || a.offset > limits.max_vertex_offset
+            || (stride != 0 && a.offset + size > stride) || taken {
+            fail invalid("vertex attribute")
+        }
+        if has_vertex_input(words, interfaces, a.location) {
+            used.push(VertexAttribute { location: a.location, format: VERTEX_FORMATS[a.format.index()], offset: a.offset })
+        }
+    }
+    used
+}
+
+/// Compiles `desc`. Takes no lock, so other threads may go on using the device.
+pub fn compile(device: Device, module: ShaderModule, layout: Layout, desc: gfx.PipelineDesc) -> Pipeline needs { Vk, std.Unsafe } fails { Error } {
+    let scratch = Scratch.new()
+    defer scratch.close()
+    let samples = desc.samples
+    if samples != 1 && samples != 2 && samples != 4 && samples != 8 { fail invalid("pipeline sample count") }
+    if desc.format is .Depth32f { fail invalid("colour target format") }
+    if has_nul(desc.vertex_entry) || has_nul(desc.fragment_entry) { fail invalid("entry point name") }
+    let stages = scratch.put_all([
+        ShaderStageCreateInfo { stage: STAGE_VERTEX, module: module.handle, name: scratch.put_text(desc.vertex_entry) }
+        ShaderStageCreateInfo {
+            stage: STAGE_FRAGMENT, module: module.handle, name: scratch.put_text(desc.fragment_entry)
+            constants: put_constants(scratch, module.words, desc.constants)?
+        }
+    ])
+    let input = VertexInputState { binding_count: 0, bindings: 0, attribute_count: 0, attributes: 0 }
+    if desc.vertex is .Some(vertex) {
+        let attributes = vertex_attributes(device, module.words, desc.vertex_entry, vertex)?
+        input = VertexInputState {
+            binding_count: 1, bindings: scratch.put(VertexBinding { stride: vertex.stride })
+            attribute_count: attributes.len().to_u32(), attributes: scratch.put_all(attributes)
+        }
+    }
+    let sample_shading = uses_sample_rate_shading(module.words)
+    if sample_shading && !device.features.sample_rate_shading { fail unsupported("sample-rate shading") }
+    let depth = desc.depth ?? gfx.DepthState {}
+    let has_depth = desc.depth is .Some(_)
+    let attachment = BlendAttachment { write_mask: desc.write_mask & gfx.WRITE_ALL }
+    if desc.blend is .Some(b) {
+        attachment = BlendAttachment {
+            enabled: 1
+            colour_src: FACTORS[b.color.src_factor.index()], colour_dst: FACTORS[b.color.dst_factor.index()]
+            colour_op: b.color.operation.index().to_u32()
+            alpha_src: FACTORS[b.alpha.src_factor.index()], alpha_dst: FACTORS[b.alpha.dst_factor.index()]
+            alpha_op: b.alpha.operation.index().to_u32()
+            write_mask: attachment.write_mask
+        }
+    }
+    // Viewport and scissor.
+    let dynamic: [u32; 2] = [0, 1]
+    let info = scratch.put(GraphicsPipelineCreateInfo {
+        next: scratch.put(PipelineTargets { colours: scratch.put(vk_format(desc.format)), depth: if has_depth { DEPTH32F } else { 0 } })
+        stages
+        vertex_input: scratch.put(input)
+        assembly: scratch.put(InputAssemblyState {})
+        viewport: scratch.put(ViewportState {})
+        rasterization: scratch.put(RasterizationState {})
+        multisample: scratch.put(MultisampleState { samples, sample_shading: if sample_shading && samples > 1 { 1 } else { 0 } })
+        depth_stencil: scratch.put(DepthStencilState {
+            tested: if has_depth { 1 } else { 0 }, write: if depth.write { 1 } else { 0 }, compare: depth.compare.index().to_u32()
+        })
+        blend: scratch.put(ColourBlendState {
+            // Vulkan numbers the operations as GX does; 0, GX's clear, stands for none.
+            logic: if desc.logic_op != 0 { 1 } else { 0 }, logic_op: desc.logic_op, attachments: scratch.put(attachment)
+        })
+        dynamic: scratch.put(DynamicState { count: 2, states: scratch.put(dynamic) })
+        layout: layout.pipeline
+    })
+    let errors = device.validation_errors()
+    let handle: u64 = 0
+    device.check(Vk.create_pipeline(device.procs.create_pipelines, device.handle, 0, 1, info, 0, mut handle))?
+    if device.validation_errors() != errors {
+        device.destroy(device.procs.destroy_pipeline, handle)
+        fail invalid("pipeline rejected by validation")
+    }
+    Pipeline { handle, layout }
+}

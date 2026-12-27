@@ -1,0 +1,139 @@
+/// The DMA engines that the CPU starts: auxiliary RAM and the audio stream.
+namespace hw_dsp
+
+fn Unit.start_aux<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    u.invalidate_horizon()
+    u.aux_queue.push(u.aux_regs)
+    if u.aux_until is .None {
+        u.begin_aux(cx.time, cx.hz)
+        if u.aux_until == .Some(cx.time) { u.finish_aux(mut cx) }
+    }
+}
+
+/// Plans the end of the first queued transfer, at 80 million bytes per second.
+fn Unit.begin_aux(mut u: Unit, time: u64, hz: u32) {
+    let blocks = ((u.aux_queue[0].count & ~TO_MAIN) / 32).to_u64()
+    u.aux_until = .Some(time.saturating_add(div_ceil(blocks * hz.to_u64(), 2_500_000)))
+}
+
+fn Unit.finish_aux<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    let transfer = u.aux_queue[0]
+    let _ = u.aux_queue.try_remove(0)
+    let requested = (transfer.count & ~TO_MAIN).to_u64()
+    let copied = std.num.min(requested, cx.room(transfer.main))
+    let start = transfer.aux.to_u64()
+    let backed = std.num.min(copied, u.aux.len().saturating_sub(start))
+    if copied != 0 {
+        if transfer.count & TO_MAIN != 0 {
+            if cx.prepare_write(transfer.main, copied) {
+                let target = cx.memory.range_mut(transfer.main, copied)
+                if backed != 0 { std.slice.copy_bytes(mut target, u.aux[start..start + backed]) }
+                for i in backed..copied { target[i] = 0 }
+            }
+        } else if backed != 0 {
+            cx.resolve_copies(transfer.main, backed)
+            u.fill_aux(start, transfer.main, backed, mut cx)
+        }
+    }
+    if copied < requested {
+        u.invalid_aux_transfers += 1
+        let end = transfer.main.to_u64() + copied
+        Machine.log_line(mut cx.machine, "DSP auxiliary DMA stopped at unmapped main memory ${hex(end.to_u32(), 8)}")
+    }
+    u.control |= AUX_IRQ
+    u.aux_until = .None
+    u.aux_regs = AuxTransfer {
+        main: transfer.main.wrapping_add(copied.to_u32()) & cx.address_mask(),
+        aux: transfer.aux.wrapping_add(copied.to_u32()),
+        count: 0,
+    }
+    if !u.aux_queue.is_empty() {
+        u.aux_regs = u.aux_queue[0]
+        u.begin_aux(cx.time, cx.hz)
+    }
+}
+
+/// Copies main memory to auxiliary RAM.
+fn Unit.fill_aux<M: Machine>(mut u: Unit, start: u64, source: u32, len: u64, mut cx: Context<M>) {
+    u.settle(mut cx)
+    cx.memory.changes.mark(.Aux, start, len)
+    if u.changes_played_samples(start, cx.bytes(source, len)) {
+        // The native voice read these samples ahead of the interpreter. See whether that one has
+        // still to read a changed one.
+        let state = u.take_history(mut cx, cx.time)
+        let step = u.next_step ?? 0
+        let hit = pending_sample_read(mut state[0], start, cx.bytes(source, len), step, cx.hz)
+        u.history.push(History.from_state(move state, cx.time))
+        if hit {
+            u.catch_up(mut cx, cx.time)
+            u.hand_off(.AuxiliaryTransfer, cx.time, 0)
+        }
+    }
+    if !u.history.is_empty() { u.history[0].note_aux(cx.time, start, cx.bytes(source, len)) }
+    let target = u.aux.slice_mut(start, start + len)
+    let _ = std.slice.copy_bytes(mut target, cx.bytes(source, len))
+}
+
+/// Whether the new bytes change any that the native voice in progress has read.
+fn Unit.changes_played_samples(u: Unit, start: u64, incoming: [u8]) -> bool {
+    let .Some(range) = u.source_range else { return false }
+    let first = std.num.max(range.first, start)
+    let end = std.num.min(range.second + 1, start + incoming.len())
+    first < end && !std.slice.eq(u.aux[first..end], incoming[first - start..end - start])
+}
+
+fn Unit.begin_audio_block<M: Machine>(mut u: Unit, mut cx: Context<M>, rate: u32) {
+    if u.audio_hle is .Some(playback) {
+        let runs = u.program == .Executing || u.play_program.is_some()
+        let native = false
+        u.with_selection({ selection => native = selection.is_native() })
+        u.audio_hle = .Some(if native && runs {
+            Playback { native_frames: playback.native_frames + 8, interpreted_frames: playback.interpreted_frames }
+        } else {
+            Playback { native_frames: playback.native_frames, interpreted_frames: playback.interpreted_frames + 8 }
+        })
+    }
+    AudioDma.send_block(mut u.audio, mut cx, rate)
+}
+
+/// Starts the buffer from the registers again, with an interrupt.
+fn Unit.reload_audio<M: Machine>(mut u: Unit, mut cx: Context<M>, rate: u32) {
+    u.audio.cursor = u.audio.address
+    u.audio.remaining = u.audio.control & ~PLAY
+    // The end of a block that a stop left running does not count for this load.
+    u.audio.boundary = .None
+    u.control |= AUDIO_IRQ
+    if u.audio.remaining != 0 { u.begin_audio_block(mut cx, rate) }
+}
+
+fn Unit.advance_audio<M: Machine>(mut u: Unit, mut cx: Context<M>, rate: u32) {
+    u.audio.boundary = .None
+    // Only a damaged saved state has a boundary with nothing left. Rust's release build wraps there.
+    u.audio.remaining = u.audio.remaining.wrapping_sub(1)
+    if u.audio.control & PLAY == 0 {
+        u.audio.remaining = 0
+    } else if u.audio.remaining == 0 {
+        u.reload_audio(mut cx, rate)
+    } else {
+        u.begin_audio_block(mut cx, rate)
+    }
+}
+
+/// Plays the next 32 bytes, and plans the block after them.
+fn AudioDma.send_block<M: Machine>(mut audio: AudioDma, mut cx: Context<M>, rate: u32) {
+    let samples: [[i16; 2]; 8] = [[0; 2]; 8]
+    let len = std.num.min(cx.room(audio.cursor), 32)
+    cx.prepare_read(audio.cursor, len)
+    let bytes = cx.bytes(audio.cursor, len)
+    for i in 0..16u64 {
+        let high: u8 = if i * 2 < len { bytes[i * 2] } else { 0 }
+        let low: u8 = if i * 2 + 1 < len { bytes[i * 2 + 1] } else { 0 }
+        samples[i / 2][i % 2] = (high.to_u16() << 8 | low.to_u16()).to_i16()
+    }
+    Machine.play_audio_block(mut cx.machine, AudioBlock { time: cx.time, rate, samples })
+    audio.cursor = audio.cursor.wrapping_add(32)
+    let duration = 96_000 / rate.to_u64() * 8 * cx.hz.to_u64()
+    let rounded = duration + 95_999 - audio.rounding
+    audio.rounding = 95_999 - rounded % 96_000
+    audio.boundary = .Some(cx.time.saturating_add(rounded / 96_000))
+}

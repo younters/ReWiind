@@ -1,0 +1,364 @@
+/// Finding hot code and gathering its instructions into a block.
+namespace jit
+
+const LONGEST: u64 = 64
+/// The same for a block that goes on past a conditional branch, and how many of those it may have.
+const LONGEST_PAST_BRANCH: u64 = 32
+const MOST_SIDE_EXITS: u64 = 6
+
+/// How far `compile_at` may go.
+@derive(Copy, Eq)
+enum Effort {
+    /// Only bring back a retired block with the same instructions.
+    Reuse
+    /// Compile, unless something ends the block early that later runs may lift.
+    Early
+    Full
+}
+
+/// Why a block ends where it does.
+@derive(Copy, Eq)
+enum End { Branch, Length, Page, Bound, Bindable, Unfetched, Unsupported }
+
+struct Gathered {
+    insns: Vec<Insn>
+    words: Vec<u32>
+    ranges: Vec<Range>
+    around: Range
+    loads: u64
+    stores: u64
+    bindable: bool
+    end: End
+    /// The address after the last instruction that was taken.
+    next: u32
+}
+
+/// The last word of a line that may start a section. The next one, in another line, can rule that out
+/// only once the block has it too, so that a change of either retires the block.
+@derive(Copy)
+struct Undecided { physical: u32, address: u32, word: u32 }
+
+/// Counts an instruction that the interpreter ran while blocks are on.
+@inline
+pub fn Jit.count_interpreted(mut j: Jit, op: ppc.Op) { if j.counts_kinds { j.stats.eval_ops[eval_kind(op)] += 1 } }
+
+/// The same before a `note_run` of the instruction.
+@inline
+pub fn Jit.note_interpreted(mut j: Jit, op: ppc.Op) {
+    j.count_interpreted(op)
+    j.interpreted = op
+}
+
+/// Counts a run of undiscovered code at `address`, after the interpreter ran the instruction there
+/// without a fault or a change of MSR other than EE. Compiles the code once it is hot.
+pub fn Jit.note_run<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32) needs { CodePages } {
+    if address & 3 != 0 || !m.bats_are_current() { return }
+    let keys = m.code_keys(mut cpu)
+    let interior = j.interior == address
+    let starts = j.continues == address
+    if m.block_limits().time >= j.split_at {
+        j.split_at = NEVER
+        j.continues = cpu.pc
+    }
+    j.interior = if j.takes(j.interpreted) && !(j.interpreted is .Branch(_)) { address.wrapping_add(4) } else { NO_ADDRESS }
+    if interior && !starts { return }
+    j.stats.hot_notes += 1
+    let found = j.find(address, keys)
+    if found is .Some(block) && j.is_mapped(mut m, mut cpu, block) { return }
+    // A block that was retired, or left behind by a change of the mapping or the bound sections.
+    let known = j.retired.contains(address) || found.is_none() && j.live.contains(address)
+    if known && j.compile_at(mut m, mut cpu, address, keys, .Reuse, .None) { return }
+
+    let i = j.warm.claim(address)
+    if j.warm.entries[i].count == REFUSED {
+        j.stats.uncompilable_hits += 1
+        return
+    }
+    j.warm.entries[i].count += 1
+    let count = j.warm.entries[i].count
+    let effort: Effort = if count >= j.warm.threshold { .Full } else { .Early }
+    if effort == .Early && (count != j.warm.again || !j.seen.contains(address)) { return }
+    if effort == .Full { j.warm.entries[i].count = 0 }
+    if j.compile_at(mut m, mut cpu, address, keys, effort, .None) {
+        let i = j.warm.claim(address)
+        j.warm.entries[i].count = 0
+    }
+}
+
+/// Whether blocks made from now on can hold the instruction.
+fn Jit.takes(j: Jit, op: ppc.Op) -> bool { is_supported(op) || j.adoption.on && is_hid0(op) }
+
+/// Whether a block may run now: always if a BAT register maps it, as its keys cover that. A paged one
+/// only if the instruction TLB maps it to where it was compiled from. The access fills the TLB and
+/// sets R, as the fetch does (spec 01 section 4), and leaves a fault to the interpreter.
+fn Jit.is_mapped<M: Console + ?Discard>(j: Jit, mut m: M, mut cpu: ppc.Cpu, block: u64) -> bool {
+    if !j.blocks[block].paged { return true }
+    let (address, physical) = (j.blocks[block].address, j.blocks[block].physical)
+    let page = code_page(address, physical)
+    if m.code_word(cpu, page.slot) == page.value { return true }
+    if m.code_through_page(cpu, address).is_none() { m.touch_code_page(mut cpu, address) }
+    if m.code_through_page(cpu, address) != .Some(physical) { return false }
+    m.set_code_word(page.slot, page.value)
+    true
+}
+
+/// Takes instructions from `start` on, from lines that the instruction cache has. Only follows
+/// branches forward, so that no block runs past a place where the machine may need a service.
+///
+/// A block never covers an entry of a bound section, or an address where a section could bind at the next
+/// look. So a block that is found hides nothing from the dispatcher but instructions that it would interpret.
+/// The exception is a function that the `Jit` adopts, in the range `own`: its instructions are those that its
+/// recompiled code was made from. `hid0` lets it hold accesses to HID0.
+fn gather<M: Console + ?Discard>(m: M, cpu: ppc.Cpu, start: u32, physical: u32, paged: bool, own: Option<Range>, hid0: bool) -> Gathered {
+    let g = Gathered {
+        insns: [], words: [], ranges: [], around: NOWHERE_PHYSICAL, loads: 0, stores: 0, bindable: false, end: .Branch, next: start
+    }
+    // A paged block stays in its page, another in the 128 KiB that a BAT register maps at least.
+    let span: u32 = if paged { 0x1000 } else { 0x2_0000 }
+    let undecided: Option<Undecided> = .None
+    let side_exits: u64 = 0
+    let at = physical
+    loop {
+        if g.insns.len() >= (if side_exits > 0 { LONGEST_PAST_BRANCH } else { LONGEST }) {
+            g.end = .Length
+            break
+        }
+        let (word, next): (u32, Option<u32>) = (0, .None)
+        if own is .Some(range) {
+            let there: Option<u32> = if at >= range.start && at < range.end { m.own_word(at) } else { .None }
+            let .Some(there) = there else {
+                g.end = .Bound
+                break
+            }
+            word = there
+        } else {
+            if m.is_bound_code(at) {
+                g.end = .Bound
+                break
+            }
+            let .Some(line) = m.code_line(at & ~31) else {
+                g.end = .Unfetched
+                break
+            }
+            let slot = ((at & 31) >> 2).to_u64()
+            word = line[slot]
+            if slot < 7 { next = .Some(line[slot + 1]) }
+        }
+        // Where a section is bound, no other binds before its lines are given up.
+        match if own.is_some() || m.is_passed_over(at) { Probe.Never } else { m.probe_section(at, g.next, word, next) } {
+            .Never => {}
+            .Missed => {
+                if next.is_some() || undecided.is_some() { g.bindable = true }
+                if next.is_none() { undecided = .Some(Undecided { physical: at, address: g.next, word }) }
+            }
+            .Open => {
+                g.end = .Bindable
+                break
+            }
+        }
+        let op = ppc.lower(word)
+        if !is_supported(op) && !(hid0 && is_hid0(op)) {
+            g.end = .Unsupported
+            break
+        }
+        g.take(at, word, op)
+        if undecided is .Some(u) && u.physical != at {
+            undecided = .None
+            let decided = u.physical.wrapping_add(4) == at && m.probe_section(u.physical, u.address, u.word, .Some(word)) == .Never
+            if !decided { g.bindable = true }
+        }
+
+        if op is .Branch(b) {
+            g.end = .Branch
+            let target = b.direct(g.next)
+            if always(b) {
+                let .Some(to) = target else { break }
+                if to <= g.next || to & 3 != 0 { break }
+                let there: Option<u32> = if !paged { m.code_through_bat(cpu, to) }
+                    else if to ^ g.next < 0x1000 { .Some(at & ~0xfff | to & 0xfff) }
+                    else { .None }
+                let .Some(there) = there else { break }
+                g.next = to
+                at = there
+                continue
+            }
+            let back = if target is .Some(to) { to <= g.next } else { false }
+            if back || side_exits >= MOST_SIDE_EXITS || g.insns.len() >= LONGEST_PAST_BRANCH { break }
+            side_exits += 1
+        }
+        g.end = .Page
+        if g.next > 0xffff_fffb || (g.next + 4) ^ g.next >= span { break }
+        g.next += 4
+        at = at.wrapping_add(4)
+    }
+    if g.insns.len() != 0 && g.insns[g.insns.len() - 1].op is .Branch(_) { g.end = .Branch }
+    if undecided.is_some() { g.bindable = true }
+    g
+}
+
+fn Gathered.take(mut g: Gathered, physical: u32, word: u32, op: ppc.Op) {
+    if op is .Memory(t) && is_scalar(t.kind) {
+        let bit = 1u64 << g.insns.len()
+        if t.store { g.stores |= bit } else { g.loads |= bit }
+    }
+    let end = physical.saturating_add(4)
+    g.around = g.around.with(Range { start: physical, end })
+    let last = g.ranges.len()
+    if last != 0 && g.ranges[last - 1].end == physical { g.ranges[last - 1].end = end }
+    else { g.ranges.push(Range { start: physical, end }) }
+    g.words.push(word)
+    g.insns.push(Insn { pc: g.next, op: op })
+}
+
+/// Whether later runs may take the block further.
+fn Gathered.is_cut_short(g: Gathered) -> bool { g.end is .Bindable | .Unfetched }
+
+/// What came of a look for an old block.
+enum Old { Back, Lost, None }
+
+/// Makes a block at `address`, or brings an old one back. False if there is none to run.
+@inline(never)
+fn Jit.compile_at<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, keys: Keys, effort: Effort, own: Option<Range>) -> bool needs { CodePages } {
+    let direct = m.code_through_bat(cpu, address)
+    let paged = direct.is_none()
+    let place = if paged { m.code_through_page(cpu, address) } else { direct }
+    let .Some(physical) = place else { return false }
+    j.invalidate(0, 0, m.probes_forgotten())
+    let g = gather(m, cpu, address, physical, paged, own, j.adoption.on)
+    match j.look_for_old(g, address, physical, paged, keys) {
+        .Back | .Lost => return true
+        .None => {}
+    }
+    if effort == .Reuse || effort == .Early && g.is_cut_short() { return false }
+    if g.insns.is_empty() {
+        j.refuse_start(address, g.end)
+        return false
+    }
+
+    if !j.ensure_entry_code() { return false }
+    let gqrs: [u32; 8] = [0; 8]
+    for i in 0..8 { gqrs[i] = cpu.spr[912 + i] }
+    let code = compile_block(g.insns, Setting {
+        layout: j.layout, helpers: j.helpers, elsewhere: j.elsewhere, page_lookup: m.has_page_table(cpu)
+        code_page: if paged { .Some(code_page(address, physical)) } else { .None }, gqrs
+        // With little-endian accesses on, which the block's keys hold, they are an alignment exception.
+        registers: if j.layout.pages_first != .Never && m.has_page_table(cpu) { .Some(cpu.gpr) } else { .None }
+        multiples_in_place: j.multiples_in_place && cpu.msr & LITTLE_ENDIAN == 0
+    })
+    // A block for the same address under other keys goes first.
+    if j.live.get_cloned(address) is .Some(old) && !j.retire_one(old) { return false }
+    let .Some(start) = j.place(code.words) else { return false }
+
+    let exits: Vec<BlockExit> = []
+    for exit in code.exits { exits.push(BlockExit { exit, linked: false }) }
+    j.count_compiled(g, code)
+    let block = j.blocks.len()
+    let (end, next) = (g.end, g.next)
+    j.cool_interior(g.insns, end, next)
+    if j.names_code { j.note_name(start, code.words.len(), "jit_block_${std.text.fmt_hex_u64(address.to_u64(), 8)}_n${g.insns.len()}_g${j.fills}") }
+    let Gathered { words, ranges, around, loads, stores, bindable, insns, .. } = move g
+    j.blocks.push(Block {
+        address, words, ranges, around, length: insns.len().to_u32(), unlinked: exits.len().to_u32(), loads, stores, keys
+        epoch: j.epoch, entry: start + code.entry * 4, checked: start, exits, successors: [.None, .None], alive: true
+        bindable, paged, physical
+    })
+    if bindable {
+        j.bindable += 1
+        j.stats.bindable_blocks += 1
+    }
+    let _ = j.seen.insert(address)
+    j.publish(block)
+    true
+}
+
+/// Brings the last block of the address back if it has the same instructions in the same place. Else
+/// makes sure that nobody finds it again, unless `g` may only be shorter for now.
+fn Jit.look_for_old(mut j: Jit, g: Gathered, address: u32, physical: u32, paged: bool, keys: Keys) -> Old needs { CodePages } {
+    let old = match j.retired.get_cloned(address) {
+        .Some(block) => Option.Some(block)
+        .None => j.live.get_cloned(address)
+    }
+    let .Some(old) = old else { return .None }
+    let same = j.blocks[old].words == g.words && j.blocks[old].ranges == g.ranges
+        && j.blocks[old].physical == physical && j.blocks[old].paged == paged
+    let live = j.live.get_cloned(address)
+    if same {
+        if live is .Some(block) && !j.retire_one(block) { return .Lost }
+        try {
+            j.revive(old, keys, g.bindable)?
+            return .Back
+        } catch { Dropped { .. } => return .Lost }
+    }
+    if g.is_cut_short() && starts_with(j.blocks[old].words, g.words) { return .None }
+    let _ = j.retired.remove(address)
+    if live is .Some(block) && j.blocks[block].keys != keys {
+        if !j.retire_one(block) { return .Lost }
+        let _ = j.retired.remove(address)
+    }
+    .None
+}
+
+fn starts_with(words: [u32], start: [u32]) -> bool {
+    if start.len() > words.len() { return false }
+    for i in 0..start.len() { if words[i] != start[i] { return false } }
+    true
+}
+
+/// Puts the code of a block into the buffer, which may drop all others to make room.
+fn Jit.place(mut j: Jit, words: [u32]) -> Option<u64> needs { CodePages } {
+    for again in 0..2 {
+        try { return .Some(j.buffer.emit(words)?) } catch {
+            BufferError.Full => { if again == 0 { j.invalidate_all() } }
+            BufferError.Refused => return .None
+            BufferError.Unprotected => {
+                j.drop_all()
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Notes a hot address that no block can start at.
+fn Jit.refuse_start(mut j: Jit, address: u32, end: End) {
+    if end is .Bound | .Bindable { j.stats.compile_skip_bound += 1 } else {
+        j.stats.uncompilable_starts += 1
+        j.stats.fallbacks += 1
+    }
+    // The dispatcher's next look decides whether a section binds there: try again then. All else is
+    // forgiven by the invalidation that a change brings.
+    if end != .Bindable { j.warm.refuse(address) }
+}
+
+/// Code goes on where a block stopped short, and is as hot as its start. The instructions inside a
+/// block, up to its first branch, are no starts, so their counts go.
+fn Jit.cool_interior(mut j: Jit, insns: [Insn], end: End, next: u32) {
+    if end is .Length | .Page | .Unfetched {
+        j.continues = next
+        j.warm.nearly_hot(next)
+    }
+    for i in 1..insns.len() {
+        if insns[i - 1].op is .Branch(_) { break }
+        j.warm.cool(insns[i].pc)
+    }
+}
+
+fn Jit.count_compiled(mut j: Jit, g: Gathered, code: Code) {
+    j.stats.blocks_compiled += 1
+    j.stats.instructions_compiled += g.insns.len()
+    j.stats.code_bytes_compiled += code.words.len() * 4
+    j.stats.fused_branches += code.fused_branches.to_u64()
+    j.stats.dead_cr_elided += code.dead_fields.to_u64()
+    j.stats.side_exits_compiled += code.side_exits.to_u64()
+    if code.superblock { j.stats.superblocks_compiled += 1 }
+    if code.pinned_loop { j.stats.pinned_loops_compiled += 1 }
+    match g.end {
+        .Branch => { j.stats.compile_stop_branch += 1 }
+        .Length => { j.stats.compile_stop_max_len += 1 }
+        .Page => { j.stats.compile_stop_page_cross += 1 }
+        .Bound => { j.stats.compile_stop_bound_aot += 1 }
+        .Bindable => { j.stats.compile_stop_bindable += 1 }
+        .Unfetched => { j.stats.compile_stop_unfetched += 1 }
+        .Unsupported => { j.stats.compile_stop_unsupported += 1 }
+    }
+}

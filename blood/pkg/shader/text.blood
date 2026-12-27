@@ -1,0 +1,660 @@
+/// The WGSL and MSL emitter. Expressions are spans of one append-only scratch buffer, so building
+/// one never allocates; only finished statements go to the output.
+namespace shader
+
+pub struct Text {
+    out: Vec<u8>
+    scratch: Vec<u8>
+    dialect: Dialect
+    indent: u64
+    features: NativeFeatures
+}
+
+pub fn Text.new(dialect: Dialect, indent: u64, features: NativeFeatures) -> Text {
+    Text { out: Vec.with_capacity<u8>(16384), scratch: Vec.with_capacity<u8>(32768), dialect, indent, features }
+}
+
+/// Emits after `out`, whose storage it takes over.
+pub fn Text.continue_from(move out: Vec<u8>, dialect: Dialect, indent: u64, features: NativeFeatures) -> Text {
+    Text { out: move out, scratch: Vec.with_capacity<u8>(32768), dialect, indent, features }
+}
+
+pub fn Text.finish(move em: Text) -> Vec<u8> {
+    let Text { out, .. } = move em
+    out
+}
+
+pub fn Text.push_raw(mut em: Text, text: str) { em.out.push_str(text) }
+
+@inline
+priv fn Text.wgsl(em: Text) -> bool { em.dialect is .Wgsl }
+
+/// `wgsl` or `msl`, by the dialect.
+@inline
+priv fn Text.pick(em: Text, wgsl: str, msl: str) -> str { if em.dialect is .Wgsl { wgsl.clone() } else { msl.clone() } }
+
+priv fn scalar_name(kind: Kind, dialect: Dialect) -> str {
+    match kind {
+        .Boolean => "bool"
+        .I32 => if dialect is .Wgsl { "i32" } else { "int" }
+        .U32 => if dialect is .Wgsl { "u32" } else { "uint" }
+        .F32 => if dialect is .Wgsl { "f32" } else { "float" }
+    }
+}
+
+priv fn push_type(mut out: Vec<u8>, t: Ty, dialect: Dialect) {
+    let scalar = scalar_name(t.scalar, dialect)
+    if t.width == 1 {
+        out.push_str(scalar)
+    } else if dialect is .Wgsl {
+        out.push_str("vec")
+        out.push_u64(t.width.to_u64())
+        out.push_byte('<')
+        out.push_str(scalar)
+        out.push_byte('>')
+    } else {
+        out.push_str(scalar)
+        out.push_u64(t.width.to_u64())
+    }
+}
+
+/// The shortest decimal that reads back as `value`, always with a point and never an exponent.
+priv fn push_float(mut out: Vec<u8>, value: f32) {
+    let printed: str = ""
+    std.text.push_f32_shortest(mut printed, value)
+    let negative = printed.byte(0) == '-'
+    let digits = Vec.with_capacity<u8>(16)
+    let point: i64 = -1
+    let exponent: i64 = 0
+    for at in (if negative { 1u64 } else { 0u64 })..printed.len() {
+        let c = printed.byte(at)
+        if c == '.' {
+            point = digits.len().to_i64()
+        } else if c == 'e' {
+            let down = printed.byte(at + 1) == '-'
+            for i in at + 1..printed.len() {
+                let digit = printed.byte(i)
+                if digit >= '0' && digit <= '9' { exponent = exponent * 10 + (digit - '0').to_i64() }
+            }
+            if down { exponent = -exponent }
+            break
+        } else {
+            digits.push(c)
+        }
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let whole = point + exponent
+    if negative { out.push_byte('-') }
+    if whole <= 0 {
+        out.push_str("0.")
+        for _ in 0..-whole { out.push_byte('0') }
+        out.push_bytes(digits)
+        return
+    }
+    for at in 0..whole { out.push_byte(if at < digits.len().to_i64() { digits[at.to_u64()] } else { '0' }) }
+    out.push_byte('.')
+    if whole >= digits.len().to_i64() { out.push_byte('0') }
+    for at in whole..digits.len().to_i64() { out.push_byte(digits[at.to_u64()]) }
+}
+
+@inline
+priv fn Text.mark(em: Text) -> u64 { em.scratch.len() }
+
+/// The expression written since `start`.
+@inline
+priv fn Text.since(em: Text, t: Ty, start: u64) -> Val {
+    Val { ty: t, id: start.to_u32(), len: (em.scratch.len() - start).to_u32() }
+}
+
+@inline
+priv fn Text.put(mut em: Text, v: Val) {
+    let end = em.scratch.len()
+    em.scratch.resize_u8(end + v.len.to_u64(), 0)
+    em.scratch.copy_within(end, v.id.to_u64(), v.len.to_u64())
+}
+
+@inline
+priv fn Text.put_str(mut em: Text, text: str) { em.scratch.push_str(text) }
+
+@inline
+priv fn Text.put_int(mut em: Text, value: u32) { em.scratch.push_u64(value.to_u64()) }
+
+fn Text.word(mut em: Text, t: Ty, text: str) -> Val {
+    let start = em.mark()
+    em.put_str(text)
+    em.since(t, start)
+}
+
+/// `name(a, b, ..)`.
+priv fn Text.call(mut em: Text, t: Ty, name: str, args: [Val]) -> Val {
+    let start = em.mark()
+    em.put_str(name)
+    em.finish_call(t, start, args, ", ")
+}
+
+priv fn Text.finish_call(mut em: Text, t: Ty, start: u64, args: [Val], separator: str) -> Val {
+    em.scratch.push_byte('(')
+    for i in 0..args.len() {
+        if i != 0 { em.put_str(separator) }
+        em.put(args[i])
+    }
+    em.scratch.push_byte(')')
+    em.since(t, start)
+}
+
+/// A conversion or constructor call of `t`.
+priv fn Text.construct(mut em: Text, t: Ty, args: [Val], separator: str) -> Val {
+    let start = em.mark()
+    push_type(mut em.scratch, t, em.dialect)
+    em.finish_call(t, start, args, separator)
+}
+
+priv fn Text.infix(mut em: Text, t: Ty, a: Val, op: str, b: Val) -> Val {
+    let start = em.mark()
+    em.put(a)
+    em.put_str(op)
+    em.put(b)
+    em.since(t, start)
+}
+
+priv fn Text.arithmetic(mut em: Text, a: Val, op: str, b: Val) -> Val {
+    em.infix(a.ty.of_width(std.num.max(a.ty.width, b.ty.width)), a, op, b)
+}
+
+priv fn Text.member(mut em: Text, t: Ty, v: Val, letters: [u8]) -> Val {
+    let start = em.mark()
+    em.put(v)
+    em.scratch.push_byte('.')
+    em.scratch.push_bytes(letters)
+    em.since(t, start)
+}
+
+/// `name` followed by a number.
+fn Text.numbered(mut em: Text, t: Ty, name: str, index: u32) -> Val {
+    let start = em.mark()
+    em.put_str(name)
+    em.put_int(index)
+    em.since(t, start)
+}
+
+/// Starts a statement; `say`, `show` and `end` continue it.
+priv fn Text.begin(mut em: Text, text: str) {
+    for _ in 0..em.indent { em.out.push_byte(' ') }
+    em.out.push_str(text)
+}
+
+@inline
+priv fn Text.say(mut em: Text, text: str) { em.out.push_str(text) }
+
+@inline
+priv fn Text.show(mut em: Text, v: Val) { em.out.push_bytes(em.scratch[v.id.to_u64()..(v.id + v.len).to_u64()]) }
+
+@inline
+priv fn Text.end(mut em: Text) { em.out.push_str(";\n") }
+
+priv fn Text.line(mut em: Text, text: str) {
+    em.begin(text)
+    em.out.push_byte('\n')
+}
+
+@inline
+priv fn Var.name(v: Var) -> Val { Val { ty: v.ty, id: v.id, len: v.len } }
+
+impl Emit for Text {
+    fn int(mut em: Text, value: i32) -> Val {
+        let start = em.mark()
+        em.scratch.push_i64(value.to_i64())
+        em.since(I32, start)
+    }
+    fn uint(mut em: Text, value: u32) -> Val {
+        let start = em.mark()
+        em.put_int(value)
+        em.scratch.push_byte('u')
+        em.since(U32, start)
+    }
+    fn float(mut em: Text, value: f32) -> Val {
+        let start = em.mark()
+        push_float(mut em.scratch, value)
+        em.since(F32, start)
+    }
+    fn boolean(mut em: Text, value: bool) -> Val { em.word(BOOL, if value { "true" } else { "false" }) }
+    fn int_hex(mut em: Text, value: i32) -> Val {
+        let start = em.mark()
+        em.put_str("0x")
+        em.scratch.push_hex(value.to_u64(), 0, .Lower)
+        em.since(I32, start)
+    }
+    fn splat(mut em: Text, t: Ty, v: Val) -> Val { em.construct(t, [v], "") }
+    fn vec(mut em: Text, t: Ty, parts: [Val]) -> Val { em.construct(t, parts, ", ") }
+    fn vec_compact(mut em: Text, t: Ty, parts: [Val]) -> Val { em.construct(t, parts, ",") }
+    fn paren(mut em: Text, v: Val) -> Val { em.call(v.ty, "", [v]) }
+
+    fn swizzle(mut em: Text, v: Val, letters: str) -> Val { em.member(v.ty.of_width(letters.len().to_u32()), v, letters) }
+    fn component(mut em: Text, v: Val, letter: u8) -> Val { em.member(v.ty.of_width(1), v, [letter]) }
+    fn component_at(mut em: Text, v: Val, index: u32, letters: str) -> Val { em.component(v, letters.byte(index.to_u64())) }
+    fn swizzle_packed(mut em: Text, v: Val, swap: u32) -> Val {
+        let names: [u8; 4] = ['r', 'g', 'b', 'a']
+        em.member(v.ty.of_width(4), v, [
+            names[(swap & 3).to_u64()], names[((swap >> 2) & 3).to_u64()]
+            names[((swap >> 4) & 3).to_u64()], names[((swap >> 6) & 3).to_u64()]
+        ])
+    }
+
+    fn to_float(mut em: Text, v: Val) -> Val { em.construct(v.ty.of_kind(.F32), [v], "") }
+    fn to_int(mut em: Text, v: Val) -> Val {
+        let t = v.ty.of_kind(.I32)
+        if em.wgsl() { return em.construct(t, [v], "") }
+        em.call(t, match t.width {
+            1 => "float_to_int"
+            2 => "float_to_int2"
+            3 => "float_to_int3"
+            _ => "float_to_int4"
+        }, [v])
+    }
+    fn int_to_uint(mut em: Text, v: Val) -> Val { em.construct(v.ty.of_kind(.U32), [v], "") }
+    fn float_to_uint(mut em: Text, v: Val) -> Val { em.int_to_uint(v) }
+    fn negated_to_uint(mut em: Text, v: Val) -> Val {
+        let start = em.mark()
+        em.put_str(em.pick("u32(-", "0u - uint("))
+        em.put(v)
+        em.scratch.push_byte(')')
+        em.since(U32, start)
+    }
+    fn from_bits(mut em: Text, bits: Val) -> Val { em.bitcast(bits.ty.of_kind(.F32), bits) }
+    fn to_bits(mut em: Text, value: Val) -> Val { em.bitcast(value.ty.of_kind(.U32), value) }
+
+    fn add(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " + ", b) }
+    fn sub(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " - ", b) }
+    fn mul(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " * ", b) }
+    fn scale_vec(mut em: Text, a: Val, b: Val) -> Val { if em.wgsl() { em.mul(a, b) } else { em.call(a.ty, "imul", [a, b]) } }
+    fn div(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " / ", b) }
+    fn rem(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " % ", b) }
+    fn bit_and(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " & ", b) }
+    fn bit_or(mut em: Text, a: Val, b: Val) -> Val { em.arithmetic(a, " | ", b) }
+    fn bit_or_list(mut em: Text, parts: [Val]) -> Val {
+        let joined = parts[0]
+        for i in 1..parts.len() { joined = em.infix(joined.ty, joined, " | ", parts[i]) }
+        joined
+    }
+    fn logic_xor(mut em: Text, a: Val, b: Val) -> Val { em.paren(em.infix(a.ty, a, " ^ ", b)) }
+    fn shl(mut em: Text, a: Val, b: Val) -> Val { if em.wgsl() { em.infix(a.ty, a, " << ", b) } else { em.call(a.ty, "shl", [a, b]) } }
+    fn shr(mut em: Text, a: Val, b: Val) -> Val { if em.wgsl() { em.infix(a.ty, a, " >> ", b) } else { em.call(a.ty, "shr", [a, b]) } }
+    fn compare(mut em: Text, op: Compare, a: Val, b: Val) -> Val {
+        em.infix(Ty { scalar: .Boolean, width: std.num.max(a.ty.width, b.ty.width) }, a, match op {
+            .Eq => " == "
+            .Ne => " != "
+            .Lt => " < "
+            .Le => " <= "
+            .Gt => " > "
+            .Ge => " >= "
+        }, b)
+    }
+    fn logical(mut em: Text, op: Logic, a: Val, b: Val) -> Val {
+        em.infix(a.ty, a, match op {
+            .And => " && "
+            .Or => " || "
+            .Ne => " != "
+            .Eq => " == "
+        }, b)
+    }
+    fn negate(mut em: Text, v: Val) -> Val { em.call(v.ty, "!", [v]) }
+    fn select(mut em: Text, on_false: Val, on_true: Val, condition: Val) -> Val {
+        em.call(on_false.ty, "select", [on_false, on_true, condition])
+    }
+    fn clamp(mut em: Text, x: Val, lo: Val, hi: Val) -> Val { em.call(x.ty, "clamp", [x, lo, hi]) }
+    fn min(mut em: Text, a: Val, b: Val) -> Val { em.call(a.ty, "min", [a, b]) }
+    fn max(mut em: Text, a: Val, b: Val) -> Val { em.call(a.ty, "max", [a, b]) }
+    fn floor(mut em: Text, x: Val) -> Val { em.call(x.ty, "floor", [x]) }
+    fn round(mut em: Text, x: Val) -> Val { em.call(x.ty, em.pick("round", "rint"), [x]) }
+    fn abs(mut em: Text, x: Val) -> Val { em.call(x.ty, "abs", [x]) }
+    fn exp2(mut em: Text, x: Val) -> Val { em.call(x.ty, "exp2", [x]) }
+    fn pow(mut em: Text, x: Val, exponent: Val) -> Val { em.call(x.ty, "pow", [x, exponent]) }
+    fn dot(mut em: Text, a: Val, b: Val) -> Val {
+        em.call(a.ty.of_width(1), if (a.ty.scalar is .I32) && !em.wgsl() { "idot" } else { "dot" }, [a, b])
+    }
+    fn dpdx(mut em: Text, x: Val) -> Val { em.call(x.ty, em.pick("dpdxCoarse", "dfdx"), [x]) }
+    fn dpdy(mut em: Text, x: Val) -> Val { em.call(x.ty, em.pick("dpdyCoarse", "dfdy"), [x]) }
+    fn zero_nan(mut em: Text, x: Val) -> Val { em.call(F32, "zero_nan", [x]) }
+    fn coord24(mut em: Text, x: Val) -> Val { em.call(I32X2, "coord24", [x]) }
+    fn regular_texels(mut em: Text, stq: Val, size: Val) -> Val { em.call(F32X2, "regular_texels", [stq, size]) }
+    fn normalize_depth(mut em: Text, z: Val) -> Val {
+        if em.wgsl() { em.div(em.to_float(z), em.float(16777215.0)) } else { em.call(F32, "normalize_depth", [z]) }
+    }
+
+    fn texture_size(mut em: Text, map: u32) -> Val {
+        let start = em.mark()
+        if em.wgsl() {
+            em.put_str("vec2<f32>(textureDimensions(map")
+            em.put_int(map)
+            em.put_str("))")
+        } else {
+            em.put_str("float2(map")
+            em.put_int(map)
+            em.put_str(".get_width(), map")
+            em.put_int(map)
+            em.put_str(".get_height())")
+        }
+        em.since(F32X2, start)
+    }
+    fn lod16(mut em: Text, dx: Val, dy: Val, divisor: Val, scale: Val, bias: Val, mode: Val) -> Val {
+        em.call(I32, "lod16", [dx, dy, divisor, scale, bias, mode])
+    }
+    fn quantized_sample(mut em: Text, map: u32, uv: Val, lod: Val, mode: Val) -> Val {
+        em.call(F32X4, "sample_lod", [
+            em.numbered(F32, "map", map), em.numbered(F32, "sampler", map), em.numbered(F32, "min", map), uv, lod, mode
+        ])
+    }
+    fn sample_level(mut em: Text, map: u32, uv: Val) -> Val {
+        let image = em.numbered(F32, "map", map)
+        let sampler = em.numbered(F32, "sampler", map)
+        if em.wgsl() { return em.call(F32X4, "textureSampleLevel", [image, sampler, uv, em.float(0.0)]) }
+        let start = em.mark()
+        em.put(image)
+        em.put_str(".sample(")
+        em.put(sampler)
+        em.put_str(", ")
+        em.put(uv)
+        em.put_str(", level(0.0))")
+        em.since(F32X4, start)
+    }
+    fn sample_sloped(mut em: Text, map: u32, uv: Val, dx: Val, dy: Val) -> Val {
+        let image = em.numbered(F32, "map", map)
+        let sampler = em.numbered(F32, "sampler", map)
+        if em.wgsl() { return em.call(F32X4, "textureSampleGrad", [image, sampler, uv, dx, dy]) }
+        let slopes = em.call(F32, "gradient2d", [dx, dy])
+        let start = em.mark()
+        em.put(image)
+        em.put_str(".sample")
+        em.finish_call(F32X4, start, [sampler, uv, slopes], ", ")
+    }
+    fn sample_direct(mut em: Text, map: u32, uv: Val, first: Val, second: Val) -> Val {
+        let name = "sample_direct$map"
+        if em.wgsl() { return em.call(F32X4, name, [uv, first, second]) }
+        em.call(F32X4, name, [
+            uv, first, second, em.word(F32, "u"), em.numbered(F32, "map", map), em.numbered(F32, "sampler", map)
+            em.numbered(F32, "min", map), em.numbered(F32, "replacement", map)
+        ])
+    }
+    fn anisotropic(mut em: Text, map: u32, uv: Val, dx: Val, dy: Val, anisotropy: u32, size: Val) -> Val {
+        em.call(F32X4, "anisotropic", [
+            em.numbered(F32, "map", map), em.numbered(F32, "sampler", map), uv, dx, dy, em.float(anisotropy.to_f32()), size
+        ])
+    }
+    fn uniform(mut em: Text, field: UniformField) -> Val {
+        em.word(field.ty(), match field {
+            .Colours => "u.colours"
+            .Constants => "u.constants"
+            .Matrices => "u.matrices"
+            .CoordSizes => "u.coord_sizes"
+            .MapSizes => "u.map_sizes"
+            .AlphaRefs => "u.alpha_refs"
+            .FogParams => "u.fog_params"
+            .FogZ => "u.fog_z"
+            .FogColour => "u.fog_colour"
+            .ZOffset => "u.z_offset"
+        })
+    }
+    fn uniform_at(mut em: Text, field: UniformField, index: u32) -> Val {
+        let start = em.mark()
+        em.uniform(field)
+        em.scratch.push_byte('[')
+        em.put_int(index)
+        em.scratch.push_byte(']')
+        em.since(if field is .ZOffset { I32 } else { field.ty() }, start)
+    }
+    fn input_raster(mut em: Text, index: u32) -> Val { em.numbered(F32X4, "in.raster", index) }
+    fn input_stq(mut em: Text, index: u32) -> Val { em.numbered(F32X3, "in.stq", index) }
+    fn input_position_z(mut em: Text) -> Val { em.word(F32, "in.position.z") }
+    fn input_sample_depth(mut em: Text) -> Val { em.word(F32, "in.sample_depth") }
+
+    fn let_value(mut em: Text, name: str, value: Val) -> Val {
+        em.begin(em.pick("let ", "auto "))
+        em.say(name)
+        em.say(" = ")
+        em.show(value)
+        em.end()
+        em.word(value.ty, name)
+    }
+    fn declare_var(mut em: Text, name: str, t: Ty, init: Option<Val>) -> Var {
+        if init is .Some(value) {
+            em.begin(em.pick("var ", "auto "))
+            em.say(name)
+            em.say(" = ")
+            em.show(value)
+        } else if em.wgsl() {
+            em.begin("var ")
+            em.say(name)
+            em.say(": ")
+            push_type(mut em.out, t, em.dialect)
+        } else {
+            em.begin("")
+            push_type(mut em.out, t, em.dialect)
+            em.say(" ")
+            em.say(name)
+        }
+        em.end()
+        let name = em.word(t, name)
+        Var { ty: t, id: name.id, len: name.len }
+    }
+    fn load_var(mut em: Text, v: Var) -> Val { v.name() }
+    fn assign_var(mut em: Text, v: Var, value: Val) { em.assign(v.name(), value) }
+    fn add_assign(mut em: Text, v: Var, value: Val) {
+        if em.wgsl() {
+            em.begin("")
+            em.show(v.name())
+            em.say(" += ")
+            em.show(value)
+            em.end()
+        } else {
+            em.assign(v.name(), em.call(v.ty, "iadd", [v.name(), value]))
+        }
+    }
+    fn set_component(mut em: Text, v: Var, letter: u8, value: Val) { em.assign(em.component(v.name(), letter), value) }
+    fn comment(mut em: Text, text: str) {
+        em.begin("// ")
+        em.say(text)
+        em.say("\n")
+    }
+    fn block_start(mut em: Text) {
+        em.line("{")
+        em.indent += 4
+    }
+    fn block_end(mut em: Text) {
+        em.indent -= 4
+        em.line("}")
+    }
+    fn if_start(mut em: Text, condition: Val) { em.open_block("if (", condition) }
+    fn else_if_start(mut em: Text) { em.indent -= 4 }
+    fn else_if_cond(mut em: Text, condition: Val) { em.open_block("} else if (", condition) }
+    fn else_start(mut em: Text) {
+        em.indent -= 4
+        em.line("} else {")
+        em.indent += 4
+    }
+    fn end_if(mut em: Text) { em.block_end() }
+    fn discard_always(mut em: Text) { em.line(em.pick("if (true) { discard; }", "if (true) { discard_fragment(); }")) }
+    fn discard(mut em: Text) { em.line(em.pick("discard;", "discard_fragment();")) }
+    fn loop_begin(mut em: Text, counter: Var, limit: Val) -> LoopToken {
+        em.open_block("while (", em.compare(.Lt, counter.name(), limit))
+        LoopToken {}
+    }
+    fn loop_increment_begin(mut em: Text, token: LoopToken) {}
+    fn loop_increment_end(mut em: Text, token: LoopToken) { em.block_end() }
+
+    fn return_outputs(mut em: Text, colour: Val, depth: Option<Val>) {
+        if em.features.dual_source {
+            em.assign(em.word(F32X4, "out_dual.colour"), colour)
+            if depth is .Some(d) { em.assign(em.word(F32, "out_dual.depth"), d) }
+            em.line("return out_dual;")
+        } else if depth is .Some(d) {
+            if em.wgsl() {
+                em.return_value(em.call(F32, "FragmentOut", [colour, d]))
+            } else {
+                em.line("FragmentOut result_out;")
+                em.assign(em.word(F32X4, "result_out.colour"), colour)
+                em.assign(em.word(F32, "result_out.depth"), d)
+                em.line("return result_out;")
+            }
+        } else if em.features.ordered_fetch {
+            em.begin("return FragmentOut{")
+            em.show(colour)
+            em.say("}")
+            em.end()
+        } else {
+            em.return_value(colour)
+        }
+    }
+    fn logic_op(em: Text) -> u32 { em.features.logic_op }
+    fn dual_source(em: Text) -> bool { em.features.dual_source }
+    fn declare_dual(mut em: Text) { em.line("FragmentOut out_dual;") }
+    fn store_secondary(mut em: Text, value: Val) { em.assign(em.word(F32X4, "out_dual.secondary"), value) }
+    fn logic_previous(mut em: Text) -> Val { em.word(F32X4, "destination") }
+
+    fn image_load(mut em: Text, binding: u32, at: Val, sample: Option<Val>) -> Val {
+        let image = em.numbered(F32, "image", binding)
+        if em.wgsl() {
+            let index = match sample {
+                .Some(sample) => sample
+                .None => em.int(0)
+            }
+            return em.call(F32X4, "textureLoad", [image, em.construct(I32X2, [at], ""), em.construct(I32, [index], "")])
+        }
+        let at = em.construct(U32X2, [at], "")
+        let start = em.mark()
+        em.put(image)
+        em.put_str(".read")
+        match sample {
+            .Some(sample) => em.finish_call(F32X4, start, [at, sample], ", ")
+            .None => em.finish_call(F32X4, start, [at], "")
+        }
+    }
+    fn image_sample(mut em: Text, binding: u32, uv: Val, explicit: bool) -> Val {
+        let image = em.numbered(F32, "image", binding)
+        let sampler = em.word(F32, "image_sampler")
+        if em.wgsl() {
+            if explicit { return em.call(F32X4, "textureSampleLevel", [image, sampler, uv, em.float(0.0)]) }
+            return em.call(F32X4, "textureSample", [image, sampler, uv])
+        }
+        let level = em.word(F32, "level(0.0)")
+        let start = em.mark()
+        em.put(image)
+        em.put_str(".sample")
+        if explicit { em.finish_call(F32X4, start, [sampler, uv, level], ", ") } else { em.finish_call(F32X4, start, [sampler, uv], ", ") }
+    }
+    fn image_gather(mut em: Text, binding: u32, uv: Val, channel: u32) -> Val {
+        let start = em.mark()
+        if em.wgsl() {
+            em.put_str("textureGather(")
+            em.put_int(channel)
+            em.put_str(", image")
+            em.put_int(binding)
+            em.put_str(", image_sampler, ")
+            em.put(uv)
+        } else {
+            em.put_str("image")
+            em.put_int(binding)
+            em.put_str(".gather(image_sampler, ")
+            em.put(uv)
+            em.put_str(", int2(0), component::")
+            em.scratch.push_byte("xyzw".byte(channel.to_u64()))
+        }
+        em.put_str(")")
+        em.since(F32X4, start)
+    }
+    fn image_height(mut em: Text) -> Val { em.word(U32, em.pick("textureDimensions(image0).y", "image0.get_height()")) }
+    fn image_dimensions(mut em: Text, binding: u32, multisampled: bool) -> Val {
+        let image = em.numbered(F32, "image", binding)
+        if em.wgsl() { return em.call(U32X2, "textureDimensions", [image]) }
+        let start = em.mark()
+        em.put_str("uint2(")
+        em.put(image)
+        em.put_str(".get_width(), ")
+        em.put(image)
+        em.put_str(".get_height())")
+        em.since(U32X2, start)
+    }
+    fn image_samples(mut em: Text) -> Val { em.word(U32, em.pick("textureNumSamples(image0)", "image0.get_num_samples()")) }
+    fn copy_depth(mut em: Text, at: Val) -> Val {
+        let start = em.mark()
+        em.put_str(em.pick("textureLoad(image1, vec2<i32>(", "image1.read("))
+        em.put(at)
+        em.put_str(em.pick("), 0)", ")"))
+        let value = em.since(F32, start)
+        let z = em.let_value("z", em.float_to_uint(em.round(em.mul(value, em.float(16777215.0)))))
+        let mask = em.uint(255)
+        let r = em.shr(z, em.uint(16))
+        let g = em.bit_and(em.paren(em.shr(z, em.uint(8))), mask)
+        em.vec(U32X4, [r, g, em.bit_and(z, mask), mask])
+    }
+    fn copy_signed_min(mut em: Text, x: Val, y: Val) -> Val {
+        em.construct(U32, [em.min(em.construct(I32, [x], ""), em.construct(I32, [y], ""))], "")
+    }
+    fn constant_bool(mut em: Text, index: u32, name: str, fallback: bool) -> Val {
+        em.specialised(BOOL, index, name, em.boolean(fallback))
+    }
+    fn constant_uint(mut em: Text, index: u32, name: str, fallback: u32) -> Val {
+        em.specialised(U32, index, name, em.uint(fallback))
+    }
+    fn vertex_output(mut em: Text, position: Val, uv: Option<Val>) {
+        let .Some(uv) = uv else {
+            em.return_value(position)
+            return
+        }
+        em.begin(em.pick("return Vertex(", "return {"))
+        em.show(position)
+        em.say(", ")
+        em.show(uv)
+        em.say(em.pick(")", "}"))
+        em.end()
+    }
+}
+
+priv fn Text.assign(mut em: Text, place: Val, value: Val) {
+    em.begin("")
+    em.show(place)
+    em.say(" = ")
+    em.show(value)
+    em.end()
+}
+
+priv fn Text.return_value(mut em: Text, value: Val) {
+    em.begin("return ")
+    em.show(value)
+    em.end()
+}
+
+priv fn Text.open_block(mut em: Text, keyword: str, condition: Val) {
+    em.begin(keyword)
+    em.show(condition)
+    em.say(") {\n")
+    em.indent += 4
+}
+
+priv fn Text.bitcast(mut em: Text, t: Ty, value: Val) -> Val {
+    let start = em.mark()
+    em.put_str(em.pick("bitcast<", "as_type<"))
+    push_type(mut em.scratch, t, em.dialect)
+    em.scratch.push_byte('>')
+    em.finish_call(t, start, [value], "")
+}
+
+priv fn Text.specialised(mut em: Text, t: Ty, index: u32, name: str, fallback: Val) -> Val {
+    if em.wgsl() {
+        em.begin("override ")
+        em.say(name)
+        em.say(": ")
+        push_type(mut em.out, t, em.dialect)
+        em.say(" = ")
+        em.show(fallback)
+        em.end()
+        return em.word(t, name)
+    }
+    em.begin("constant ")
+    push_type(mut em.out, t, em.dialect)
+    em.say(" $name [[function_constant($index)]];\n")
+    let start = em.mark()
+    em.put_str("(is_function_constant_defined($name) ? $name : ")
+    em.put(fallback)
+    em.put_str(")")
+    em.since(t, start)
+}

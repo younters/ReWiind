@@ -1,0 +1,343 @@
+/// What the interpreter would need to take over from native lists: its state at the end of an earlier
+/// one, and every input since. Repeating them gives the processor's state at a later time.
+///
+/// Only one list is ever repeated. The early AX program carries nothing from list to list in the
+/// processor but the scratch words of the last voice (02c 4.1.1), so its state at the end of any list
+/// is that at the end of another with those words changed. Memory that it writes before it reads
+/// keeps older values then.
+namespace hw_dsp
+
+/// Bytes of samples to keep for lists that read them again.
+const SAMPLE_LIMIT: u64 = 4 << 20
+
+/// The DMA inputs of the DSP in order. Transfers that read the same bytes again share them.
+struct Journal {
+    inputs: Vec<Input> = []
+    samples: Vec<Vec<u8>> = []
+    /// The next input to replay.
+    next: u64 = 0
+}
+
+/// A transfer from main memory to the DSP's data memory. `sample` is an index into `samples`.
+@derive(Copy)
+struct Input {
+    address: u32
+    offset: u64
+    sample: u64
+}
+
+/// Gives the program the inputs of the journal in place of a transfer. Returns the bytes transferred.
+fn Journal.replay(mut journal: Journal, address: u32, offset: u16, length: u16, mut words: [u16], to_main: bool) -> u64 {
+    let start = offset.to_u64()
+    let size = std.num.min(round_up(length.to_u64(), 4), words.len().saturating_sub(start) * 2)
+    if to_main || size == 0 { return size }
+    // A late voice update can shift the interpreter's own timing, so match the transfers in order.
+    // One that the native list never made leaves data memory alone.
+    if journal.next >= journal.inputs.len() { return 0 }
+    let input = journal.inputs[journal.next]
+    if input.address != address || input.offset != start || journal.samples[input.sample].len() != size { return 0 }
+    for i in 0..size / 2 { words[start + i] = std.bytes.load_u16_be(journal.samples[input.sample], i * 2) }
+    journal.next += 1
+    size
+}
+
+priv enum Change {
+    Write { offset: u32, width: u8, word: u32 }
+    Drain
+    Aux { start: u64, bytes: Vec<u8> }
+}
+
+priv struct TimedChange {
+    time: u64
+    change: Change
+}
+
+struct History {
+    /// The device when the record began.
+    initial: Vec<Unit> = []
+    started_at: u64 = 0
+    /// Set when `initial` is the state at the end of a list: then the cycles from there to its next step.
+    list_end: Option<u64> = .None
+    /// What the last list left in the scratch words, when that is not in `initial`.
+    scratch: Option<DelayScratch> = .None
+    saved_bytes: u64 = 0
+    journal: Journal = Journal {}
+    changes: Vec<TimedChange> = []
+    /// The last sample for each address and length.
+    latest: std.Map<u64, u64>
+}
+
+fn History.from_state(move initial: Vec<Unit>, time: u64) -> History {
+    History { initial: move initial, started_at: time, latest: std.Map.new<u64, u64>() }
+}
+
+/// Begins a record at the slot after `cycle`. `core` is the unit's processor.
+fn History.new(u: Unit, core: dsp.Core, cycle: u64) -> History {
+    let initial = Unit {
+        core: [core.clone()],
+        aux: u.aux.clone(),
+        registers: u.registers.clone(),
+        program: .Executing,
+        control: u.control,
+        next_step: .Some(cycle + PERIOD),
+        to_dsp: u.to_dsp,
+        to_high: u.to_high,
+        to_low: u.to_low,
+        last_mail: u.last_mail,
+        from_dsp: u.from_dsp.clone(),
+    }
+    History.from_state([move initial], cycle)
+}
+
+fn History.note_write(mut h: History, time: u64, offset: u32, width: u8, word: u32) {
+    h.changes.push(TimedChange { time, change: .Write { offset, width, word } })
+}
+
+fn History.note_drain(mut h: History, time: u64) { h.changes.push(TimedChange { time, change: .Drain }) }
+
+fn History.note_aux(mut h: History, time: u64, start: u64, bytes: [u8]) {
+    h.saved_bytes += bytes.len()
+    h.changes.push(TimedChange { time, change: .Aux { start, bytes: bytes.to_vec() } })
+}
+
+/// Records a transfer from main memory. `relax_delay` clears a voice's initial time delay, which the
+/// native list plays without.
+fn History.note_sample(mut h: History, address: u32, offset: u64, bytes: [u8], relax_delay: bool) {
+    let voice = relax_delay && offset == 0xb80 && bytes.len() == 192
+    let updates = relax_delay && offset == 0x3c0 && bytes.len() == 128
+    let key = address.to_u64() << 32 | bytes.len()
+    let known = h.latest.get_cloned(key)
+    // Most transfers read the same bytes again, so compare before copying.
+    if !updates && known is .Some(sample) {
+        if same_sample(h.journal.samples[sample].view_of(), bytes, voice) {
+            h.journal.inputs.push(Input { address, offset, sample })
+            return
+        }
+    }
+    let kept = bytes.to_vec()
+    if voice {
+        kept[0x36] = 0
+        kept[0x37] = 0
+    }
+    if updates {
+        h.clear_delay_updates(mut kept)
+        if known is .Some(sample) {
+            if std.slice.eq(h.journal.samples[sample].view_of(), kept.view_of()) {
+                h.journal.inputs.push(Input { address, offset, sample })
+                return
+            }
+        }
+    }
+    h.saved_bytes += kept.len()
+    let sample = h.journal.samples.len()
+    h.journal.samples.push(move kept)
+    let _ = h.latest.put(key, sample)
+    h.journal.inputs.push(Input { address, offset, sample })
+}
+
+/// Whether `stored` is what recording `bytes` would store. In a `voice` the delay is cleared.
+priv fn same_sample(stored: [u8], bytes: [u8], voice: bool) -> bool {
+    if !voice { return std.slice.eq(stored, bytes) }
+    stored[0x36] == 0 && stored[0x37] == 0 && std.slice.eq(stored[0..0x36], bytes[0..0x36])
+        && std.slice.eq(stored[0x38..192], bytes[0x38..192])
+}
+
+/// Clears the delay in the update records that the voice applies.
+fn History.clear_delay_updates(h: History, mut records: Vec<u8>) {
+    let counts: [u64; 5] = [0; 5]
+    for i in 0..5u64 { counts[i] = h.voice_word(0x22 + i).to_u64() }
+    let limit = records.len() / 4
+    let at: u64 = 0
+    for i in 0..5u64 {
+        let end = std.num.min(at + counts[i], limit)
+        for record in at..end {
+            let target = std.bytes.load_u16_be(records, record * 4)
+            let value = std.bytes.load_u16_be(records, record * 4 + 2)
+            if target == 0x1b {
+                records[record * 4 + 2] = 0
+                records[record * 4 + 3] = 0
+            } else if target >= 0x22 && target <= 0x26 {
+                counts[(target - 0x22).to_u64()] = value.to_u64()
+            }
+        }
+        at = end
+    }
+}
+
+/// A word of the current voice. A save in the middle of a voice leaves it in the first state.
+fn History.voice_word(h: History, word: u64) -> u16 {
+    let count = h.journal.inputs.len()
+    if count != 0 {
+        let input = h.journal.inputs[count - 1]
+        if input.offset == 0xb80 { return std.bytes.load_u16_be(h.journal.samples[input.sample], word * 2) }
+    }
+    if h.initial.is_empty() || h.initial[0].core.is_empty() { return 0 }
+    h.initial[0].core[0].data_memory()[0xb80 + word]
+}
+
+/// Starts the record again at the end of the native list that finished at `time`. `initial` is the state
+/// at the end of an earlier list, `after` it.
+fn History.start_after_list(mut h: History, u: Unit, scratch: DelayScratch, after: u64, time: u64) {
+    let state = std.mem.take(mut h.initial)
+    for item in h.changes {
+        if item.change is .Aux { start, bytes } {
+            let target = state[0].aux.slice_mut(start, start + bytes.len())
+            let _ = std.slice.copy_bytes(mut target, bytes)
+        }
+    }
+    h.changes.clear()
+    h.journal.inputs.clear()
+    if h.saved_bytes > SAMPLE_LIMIT {
+        h.journal.samples.clear()
+        h.latest.clear()
+        h.saved_bytes = 0
+    }
+    state[0].control = u.control
+    state[0].to_dsp = u.to_dsp
+    state[0].to_high = u.to_high
+    state[0].to_low = u.to_low
+    state[0].last_mail = u.last_mail
+    state[0].from_dsp = u.from_dsp.clone()
+    state[0].next_step = .Some(time + after)
+    h.initial = move state
+    h.scratch = .Some(scratch.clone())
+    h.started_at = time
+}
+
+/// Repeats the record up to `time`.
+fn History.recover(move h: History, time: u64, hz: u32) -> Vec<Unit> {
+    let History { initial, journal, changes, scratch, .. } = move h
+    let state = move initial
+    if scratch is .Some(left) { left.put_into(mut state[0].core[0]) }
+    state[0].replaying = true
+    state[0].journal = move journal
+    let cx = private_context(hz)
+    for item in changes {
+        if item.time > time { break }
+        cx.time = item.time
+        sync_unit(mut state, mut cx)
+        match item.change {
+            .Write { offset, width, word } => {
+                let _ = state[0].write(offset, width, word, mut cx, 32_000)
+            }
+            .Drain => {
+                let _ = state[0].read(6, 2)
+            }
+            .Aux { start, bytes } => {
+                let target = state[0].aux.slice_mut(start, start + bytes.len())
+                std.slice.copy_bytes(mut target, bytes)
+            }
+        }
+    }
+    cx.time = time
+    sync_unit(mut state, mut cx)
+    state[0].replaying = false
+    state[0].journal = Journal {}
+    state
+}
+
+/// Starts the record again at the end of a native list. The first list of a stretch began in the middle
+/// of the program's work, so only that one is repeated.
+fn Unit.finish_record<M: Machine>(mut u: Unit, mut cx: Context<M>, scratch: DelayScratch, time: u64) {
+    if u.history.is_empty() { return }
+    // Without `play_audio` the processor's whole state is to be exact, and the tests with Rust run a program
+    // of their own that keeps more than the real one. Both repeat every list like Rust, twice a second.
+    let repeats_all = u.lists_as_rust || !u.play_audio
+    if repeats_all && time.saturating_sub(u.history[0].started_at) < cx.hz.to_u64() / 2 { return }
+    if u.history[0].list_end is .Some(after) {
+        let .Some(taken) = u.history.try_pop() else { return }
+        let record = move taken
+        record.start_after_list(u, scratch, after, time)
+        u.history.push(move record)
+        return
+    }
+    let state = u.take_history(mut cx, time)
+    let next = state[0].next_step
+    let record = History.from_state(move state, time)
+    if !repeats_all && next is .Some(step) { record.list_end = .Some(step - time) }
+    u.history.push(move record)
+}
+
+/// Ends the record and gives the state at `time`.
+fn Unit.take_history<M: Machine>(mut u: Unit, mut cx: Context<M>, time: u64) -> Vec<Unit> {
+    let .Some(history) = u.history.try_pop() else { return [] }
+    if history.scratch.is_some() { u.has_older_words = true }
+    history.recover(time, cx.hz)
+}
+
+/// Gives the processor the state it would have at `time` without the native list. The mailboxes
+/// stay: the CPU has already seen them.
+fn Unit.catch_up<M: Machine>(mut u: Unit, mut cx: Context<M>, time: u64) {
+    if u.history.is_empty() { return }
+    u.invalidate_horizon()
+    let state = u.take_history(mut cx, time)
+    u.core = std.mem.take(mut state[0].core)
+    u.registers = std.mem.take(mut state[0].registers)
+    u.next_step = state[0].next_step
+    u.wait_period = state[0].wait_period
+    u.wait_counts_as_execution = state[0].wait_counts_as_execution
+    u.dry.wait_phase = state[0].dry.wait_phase
+}
+
+/// Finds out whether the processor reads one of the marked auxiliary bytes.
+struct SampleWatch {
+    start: u64
+    changed: Vec<bool>
+    hit: std.sync.Atomic<bool>
+}
+
+@inline
+fn SampleWatch.note_read(watch: SampleWatch, address: u64) {
+    if address >= watch.start && address - watch.start < watch.changed.len() && watch.changed[address - watch.start] {
+        watch.hit.store(true, .Relaxed)
+    }
+}
+
+fn SampleWatch.was_read(watch: SampleWatch) -> bool { watch.hit.load(.Relaxed) }
+
+/// Whether the rest of the current voice, up to `deadline`, reads a byte that `incoming` changes.
+/// The voice reads nothing from main memory between its update records and its writeback.
+priv fn pending_sample_read(mut state: Unit, start: u64, incoming: [u8], deadline: u64, hz: u32) -> bool {
+    let changed = [state.aux[start + i] != incoming[i] for i in 0..incoming.len()]
+    let probe: Vec<Unit> = [Unit {
+        core: state.core.clone(),
+        registers: state.registers.clone(),
+        aux: std.mem.take(mut state.aux),
+        control: state.control,
+        program: .Executing,
+        next_step: state.next_step,
+        to_high: state.to_high,
+        to_low: state.to_low,
+        to_dsp: state.to_dsp,
+        from_dsp: state.from_dsp.clone(),
+        replaying: true,
+        sample_watch: [SampleWatch { start, changed: move changed, hit: std.sync.Atomic.new(false) }],
+    }]
+    let cx = private_context(hz)
+    cx.time = deadline
+    sync_unit(mut probe, mut cx)
+    state.aux = std.mem.take(mut probe[0].aux)
+    probe[0].sample_watch[0].was_read()
+}
+
+test "a record starts again at the end of a list with its samples, mails and scratch" {
+    let first = Unit.new()
+    first.core.push(dsp.Core.new())
+    first.aux = std.Vec.filled(64, 0u8)
+    first.next_step = .Some(130)
+    let record = History.from_state([move first], 100)
+    record.note_aux(150, 8, [1, 2, 3, 4])
+    record.note_write(160, 0, 2, 0x1234)
+    record.note_sample(0x100, 0x3c0, std.Vec.filled(16, 9u8), false)
+    let now = Unit.new()
+    now.to_dsp = .Some(5)
+    now.from_dsp.push(7)
+    record.start_after_list(now, DelayScratch { address: 0xce0, words: std.Vec.filled(SLICE, -2i16) }, 30, 200)
+    assert record.changes.is_empty() && record.journal.inputs.is_empty() && record.started_at == 200
+    // It repeats nothing here, as the next step comes later.
+    let state = record.recover(210, 486_000_000)
+    let data = state[0].core[0].data_memory()
+    assert data[SCRATCH_ADDRESS] == 0xce0 && data[0xcdf] == 0 && data[0xce0] == 0xfffe && data[0xcff] == 0xfffe && data[0xd00] == 0
+    assert state[0].next_step == .Some(230) && state[0].to_dsp == .Some(5) && std.slice.eq(state[0].from_dsp, [7])
+    assert std.slice.eq(state[0].aux[7..13], [0, 1, 2, 3, 4, 0])
+}

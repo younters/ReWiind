@@ -1,0 +1,750 @@
+/// Running the guest: the loop that looks for compiled code and interprets what has none, and the
+/// accounting after each instruction.
+///
+/// The machine never calls compiled code itself, since that code calls back into the machine. Where
+/// it must run next, these functions return a dispatch id, and `entry.blood` makes the call.
+namespace machine
+
+/// So many instructions after the last service, the next one comes.
+pub const SERVICE_INTERVAL: u16 = 2048
+
+/// What sent a block to the interpreter.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Origin {
+    Other
+    /// Its cycles did not fit before the next event or the end of the slice.
+    Budget
+    /// One of its guards failed.
+    BlockAbort
+    /// It is the rest of a block after a device access.
+    Device
+}
+
+/// How an `rfi` or `isync` of a direct Play function went on.
+pub struct ContinueCounts {
+    pub in_place: u64 = 0
+    /// By `RfiUnwind`.
+    pub unwound: [u64; 7] = [0; 7]
+    /// The bits besides EE and RI that sent an `rfi` back.
+    pub msr_bits: u32 = 0
+}
+
+/// What the run did, for statistics.
+pub struct RunCounts {
+    /// Instructions that had no compiled code, in all and by reason.
+    pub interpreted: u64 = 0
+    pub missing: FallbackCounts = FallbackCounts {}
+    /// Instructions in compiled code that the interpreter ran, by `instruction_kind`.
+    pub unopened: KindCounts
+    /// Floating-point ones that the interpreter ran exactly.
+    pub exact_floats: u64 = 0
+    pub lookups_from_code: u64 = 0
+    pub boundary_runs: u64 = 0
+    pub boundary_instructions: u64 = 0
+    /// By `Origin`.
+    pub boundary_origins: [u64; 4] = [0; 4]
+    pub idle_skipped: u64 = 0
+    pub fast_idle_loops: u64 = 0
+    pub fast_idle_instructions: u64 = 0
+    pub rfi: ContinueCounts = ContinueCounts {}
+    pub isync: ContinueCounts = ContinueCounts {}
+    /// Services of direct functions: blocks that stayed or unwound, then the same for transfers.
+    pub block_services: [u64; 4] = [0; 4]
+}
+
+pub fn RunCounts.new() -> RunCounts { RunCounts { unopened: KindCounts.new() } }
+
+/// Counts by `instruction_kind`.
+pub struct KindCounts {
+    /// A kind and its count for each slot. A kind is in one of `NEIGHBOURS` slots from its own on, the first that was free.
+    priv slots: Vec<u64>
+    /// The other kinds.
+    priv others: std.Map<u32, u64>
+}
+
+priv const KIND_BITS: u32 = 9
+priv const NEIGHBOURS: u64 = 8
+
+pub fn KindCounts.new() -> KindCounts { KindCounts { slots: std.Vec.filled(2u64 << KIND_BITS, 0u64), others: std.Map.new() } }
+
+@inline
+fn KindCounts.count(mut counts: KindCounts, kind: u32) {
+    let slot = (kind.wrapping_mul(0x9e37_79b1) >> (32 - KIND_BITS)).to_u64() * 2
+    for _ in 0..NEIGHBOURS {
+        if counts.slots[slot + 1] == 0 { counts.slots[slot] = kind.to_u64() }
+        if counts.slots[slot] == kind.to_u64() {
+            counts.slots[slot + 1] += 1
+            return
+        }
+        slot = (slot + 2) % (2u64 << KIND_BITS)
+    }
+    counts.others.insert(kind, (counts.others.get_cloned(kind) ?? 0) + 1)
+}
+
+/// Every kind with its count.
+pub fn KindCounts.all(counts: KindCounts) -> Vec<(u32, u64)> {
+    let all: Vec<(u32, u64)> = [(kind, counts.others.get_cloned(kind) ?? 0) for kind in counts.others.keys()]
+    for i in 0..(counts.slots.len() / 2) {
+        if counts.slots[i * 2 + 1] != 0 { all.push((counts.slots[i * 2].to_u32(), counts.slots[i * 2 + 1])) }
+    }
+    all
+}
+
+test "kinds that share a slot are counted apart" {
+    let counts = KindCounts.new()
+    for kind in 0..2000u32 { for _ in 0..=(kind % 3) { counts.count(kind << 1) } }
+    let all = counts.all()
+    all.sort()
+    assert all.len() == 2000
+    for i in 0..2000u64 { assert all[i] == (i.to_u32() << 1, i % 3 + 1) }
+}
+
+/// The part of a word that names its instruction.
+pub fn instruction_kind(word: u32) -> u32 {
+    let primary = word >> 26
+    if !(primary == 4 || primary == 19 || primary == 31 || primary == 59 || primary == 63) { return word & 0xfc00_0000 }
+    let extended = (word >> 1) & 0x3ff
+    let special = primary == 31 && (extended == 339 || extended == 371 || extended == 467)
+    word & (0xfc00_07fe | (if special { 0x001f_f800u32 } else { 0u32 }))
+}
+
+/// Counts an instruction of compiled code that the interpreter runs.
+pub fn Machine.count_unopened<S: render.Sink>(mut machine: Machine<S>, word: u32) {
+    machine.counts.missing.not_open_coded += 1
+    machine.counts.unopened.count(instruction_kind(word))
+}
+
+// Checks around an instruction.
+
+/// Whether the run may go on at the program counter.
+@inline
+pub fn Machine.may_run<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, deadline: u64) -> bool {
+    machine.flow.time < deadline && !machine.ends_now() && machine.stop_pc != .Some(cpu.pc)
+}
+
+/// Whether the run returns to the host before the next instruction.
+@inline
+pub fn Machine.ends_now<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.stop.is_some() || machine.yielded || machine.renderer_full
+}
+
+@inline
+pub fn Machine.excepted_now<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.last_exception is .Some(last) && last.time == machine.flow.time
+}
+
+/// What compiled code relies on across an instruction or a service.
+@derive(Copy)
+pub struct Before {
+    pub pc: u32
+    pub msr: u32
+    pub visibility: u64
+}
+
+@inline
+pub fn Machine.before<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu) -> Before {
+    Before { pc: cpu.pc, msr: cpu.msr, visibility: machine.visibility }
+}
+
+/// Whether nothing but the program counter changed, and that to `target`.
+@inline
+pub fn Machine.undisturbed<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, before: Before, target: u32) -> bool {
+    !machine.excepted_now() && cpu.pc == target && cpu.msr == before.msr && machine.visibility == before.visibility
+        && !machine.ends_now()
+}
+
+/// The same, and the run may go on there.
+@inline
+pub fn Machine.continues<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, before: Before, target: u32, deadline: u64) -> bool {
+    machine.undisturbed(cpu, before, target) && machine.flow.time < deadline && machine.stop_pc != .Some(target)
+}
+
+// Accounting.
+
+@inline
+pub fn Machine.cost<S: render.Sink>(machine: Machine<S>) -> u64 { machine.config.cycles_per_instruction.to_u64() }
+
+/// Accounts instructions of compiled code. The clock follows at the next sync.
+@inline
+pub fn Machine.retire<S: render.Sink>(mut machine: Machine<S>, executed: u32) {
+    let cycles = executed.to_u64() * machine.cost()
+    machine.flow.time += cycles
+    machine.flow.pending_cycles += cycles
+    machine.flow.translated += executed.to_u64()
+}
+
+/// Accounts one instruction, and leaves the clock to the caller.
+@inline
+fn Machine.account<S: render.Sink>(mut machine: Machine<S>, pc: u32, cost: u64) {
+    let before = machine.flow.time
+    machine.flow.time = before.saturating_add(cost)
+    machine.flow.interval = machine.flow.interval.saturating_add(1)
+    if machine.report.sampling { machine.report.sample(pc, before, machine.flow.time, cost, 1, machine.config.core_hz) }
+}
+
+/// Accounts the instruction at `before.pc`, deals with its error, and serves what is due.
+pub fn Machine.finish_instruction<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, before: Before, word: u32, move error: Option<ppc.Error>
+) needs { hw.Host } {
+    machine.sync_clock(mut cpu)
+    let cost = machine.cost()
+    machine.account(before.pc, cost)
+    machine.advance_clock(mut cpu, cost)
+    machine.finish_accounted(mut cpu, before, word, error)
+}
+
+/// The rest of `finish_instruction`, once its time is accounted.
+fn Machine.finish_accounted<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, before: Before, word: u32, move error: Option<ppc.Error>
+) needs { hw.Host } {
+    match error {
+        .Some(failure) => {
+            machine.sync_clock(mut cpu)
+            machine.instruction_failed(mut cpu, failure, before.pc, word)
+        }
+        .None => { machine.handler = .None }
+    }
+    if machine.flow.interval >= SERVICE_INTERVAL || machine.flow.time >= machine.device_due() || cpu.pc <= before.pc
+        || (before.msr ^ cpu.msr) & ppc.MSR_EE != 0 { machine.service(mut cpu) }
+    machine.follow_msr(cpu, before.msr ^ cpu.msr)
+    machine.flow.limits_dirty = true
+}
+
+/// Brings the address maps in line with the bits of the MSR that changed.
+@inline
+fn Machine.follow_msr<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, changed: u32) {
+    if !machine.data.valid || changed & ppc.MSR_PR != 0 { machine.sync_data_map(cpu) }
+    else if changed & ppc.MSR_DR != 0 { machine.update_mask(cpu) }
+    if !machine.instructions.valid || changed & ppc.MSR_PR != 0 { machine.sync_code_map(cpu) }
+    else if changed & ppc.MSR_IR != 0 { machine.refresh_entry_check(cpu) }
+}
+
+/// Runs one lowered instruction. Returns what it failed with.
+pub fn Machine.evaluate<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<ppc.Error> needs { hw.Host } {
+    if machine.fast_float && op is .Float(_) { machine.counts.exact_floats += 1 }
+    let several = op is .Memory(transfer) && (transfer.kind is .Multiple || transfer.kind is .String(_))
+    if several { return machine.evaluate_several(mut cpu, op) }
+    let pc = cpu.pc
+    let error = machine.evaluate_once(mut cpu, op)
+    if machine.answer(mut cpu) { return machine.evaluate_again(mut cpu, op) }
+    machine.do_work(mut cpu, pc)
+    error
+}
+
+/// The rest of `evaluate` after its first answer. Apart, because in a loop with the first try the
+/// compiler works out the fields of every kind of instruction ahead of each one.
+@inline(never)
+fn Machine.evaluate_again<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<ppc.Error> needs { hw.Host } {
+    let pc = cpu.pc
+    loop {
+        let error = machine.evaluate_once(mut cpu, op)
+        if machine.answer(mut cpu) { continue }
+        machine.do_work(mut cpu, pc)
+        return error
+    }
+}
+
+@inline(always)
+fn Machine.evaluate_once<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<ppc.Error> {
+    try {
+        ppc.evaluate(mut machine, mut cpu, op)?
+        .None
+    } catch { error => .Some(error) }
+}
+
+/// `evaluate` for a load or store of several registers. A load may have changed some before it met a
+/// hardware register.
+@inline(never)
+fn Machine.evaluate_several<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<ppc.Error> needs { hw.Host } {
+    let (registers, pc) = (cpu.gpr, cpu.pc)
+    loop {
+        let error = machine.evaluate_once(mut cpu, op)
+        if machine.answer(mut cpu) {
+            cpu.gpr = registers
+            continue
+        }
+        machine.do_work(mut cpu, pc)
+        return error
+    }
+}
+
+/// Runs an instruction of compiled code. Returns whether straight-line code goes on at `expected`.
+pub fn Machine.run_compiled<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, word: u32, expected: u32, op: ppc.Op
+) -> bool needs { hw.Host } {
+    if !machine.may_run(cpu, deadline) { return false }
+    let before = machine.before(cpu)
+    machine.flow.translated += 1
+    let error = machine.evaluate(mut cpu, op)
+    machine.finish_compiled(mut cpu, before, deadline, word, expected, error)
+}
+
+fn Machine.finish_compiled<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, before: Before, deadline: u64, word: u32, expected: u32
+    move error: Option<ppc.Error>
+) -> bool needs { hw.Host } {
+    machine.finish_instruction(mut cpu, before, word, error)
+    machine.continues(cpu, before, expected, deadline) && machine.instructions.links(cpu, before.pc, expected)
+}
+
+// The interpreter's loop.
+
+/// Lines outside every section whose instructions had no compiled code, so that the next ones there
+/// skip translation and search.
+priv const KNOWN_LINES: u64 = 4096
+priv const LINE_VERSIONS: u64 = 65536
+
+@derive(Copy)
+pub struct KnownLine {
+    effective: u32
+    physical: u32
+    /// The epoch of the mapping, and the MSR bits that select it.
+    mapping: u64
+    generation: u64
+    probe_epoch: u64
+    version: u32
+    /// The instructions of the line that are known.
+    slots: u8
+}
+
+pub struct KnownLines {
+    priv lines: Vec<KnownLine>
+    /// Advances when a line, or a miss in it, no longer holds. Lines share them.
+    priv versions: Vec<u32>
+}
+
+priv const UNKNOWN: KnownLine = KnownLine {
+    effective: 1, physical: 0, mapping: 0, generation: 0, probe_epoch: 0, version: 0, slots: 0
+}
+
+pub fn KnownLines.new() -> KnownLines {
+    KnownLines { lines: std.Vec.filled(KNOWN_LINES, UNKNOWN), versions: std.Vec.filled(LINE_VERSIONS, 0u32) }
+}
+
+@inline
+fn KnownLines.version(known: KnownLines, physical: u32) -> u32 { known.versions[(physical >> 5).to_u64() % LINE_VERSIONS] }
+
+pub fn KnownLines.forget(mut known: KnownLines, physical: u32) {
+    let at = (physical >> 5).to_u64() % LINE_VERSIONS
+    known.versions[at] = known.versions[at].wrapping_add(1)
+}
+
+pub fn KnownLines.clear(mut known: KnownLines) { refill(mut known.lines, UNKNOWN) }
+
+/// What the searches for a line now depend on, apart from its own bytes.
+@inline
+fn Machine.known_state<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, physical: u32) -> KnownLine {
+    KnownLine {
+        effective: cpu.pc & ~31
+        physical: physical & ~31
+        mapping: (machine.mapping_epoch << 32) | (cpu.msr & (ppc.MSR_IR | ppc.MSR_PR)).to_u64()
+        generation: machine.code.generation
+        probe_epoch: machine.code.probe_epoch
+        version: machine.known.version(physical)
+        slots: 0
+    }
+}
+
+@inline
+fn KnownLine.agrees(line: KnownLine, now: KnownLine) -> bool {
+    line.effective == now.effective && line.physical == now.physical && line.mapping == now.mapping
+        && line.generation == now.generation && line.probe_epoch == now.probe_epoch && line.version == now.version
+}
+
+@inline
+priv fn known_slot(pc: u32) -> u8 { 1u8 << ((pc >> 2) & 7).to_u8() }
+
+/// The physical address of an instruction that surely has no compiled code.
+@inline
+fn Machine.known_missing<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu) -> Option<u32> {
+    let line = machine.known.lines[(cpu.pc >> 5).to_u64() % KNOWN_LINES]
+    if line.effective != cpu.pc & ~31 || line.slots & known_slot(cpu.pc) == 0 || cpu.pc & 3 != 0 { return .None }
+    if machine.force_fallback || machine.coverage.on || !machine.instructions.valid { return .None }
+    if !line.agrees(machine.known_state(cpu, line.physical)) { return .None }
+    // Without a block address, the page must still be in the TLB, or a fetch would change its R bit.
+    if machine.instructions.address(cpu, cpu.pc) is .Some(_) { return .Some(line.physical | (cpu.pc & 31)) }
+    // The epoch is the same, so there is still no block address either.
+    match machine.tlb.translate(cpu, machine.devices.cx.memory, cpu.pc, .Fetch, true) {
+        .To { physical, .. } => if physical & ~31 == line.physical { .Some(physical) } else { .None }
+        _ => .None
+    }
+}
+
+fn Machine.remember_missing<S: render.Sink>(mut machine: Machine<S>, before: KnownLine, cpu: ppc.Cpu, pc: u32) {
+    // What the instruction itself changed counts too, so the state from before it must still hold.
+    if machine.coverage.on || pc & 3 != 0 { return }
+    let line = before.physical
+    if machine.code.line_entries(line).is_some() { return }
+    if (cpu.msr & (ppc.MSR_IR | ppc.MSR_PR)).to_u64() != before.mapping & 0xffff_ffff
+        || machine.mapping_epoch << 32 != before.mapping & ~0xffff_ffff || machine.code.generation != before.generation
+        || machine.code.probe_epoch != before.probe_epoch || machine.known.version(line) != before.version { return }
+    let at = (pc >> 5).to_u64() % KNOWN_LINES
+    if !machine.known.lines[at].agrees(before) { machine.known.lines[at] = before }
+    machine.known.lines[at].slots |= known_slot(pc)
+}
+
+/// Prepares a run up to `deadline`.
+pub fn Machine.begin_run<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) needs { hw.Host } {
+    machine.flow.clock.decrementer_deadline = 0
+    machine.yielded = false
+    machine.renderer_full = false
+    machine.sync_data_map(cpu)
+    machine.sync_code_map(cpu)
+    machine.before_devices(machine.flow.time)
+    let line = machine.devices.interrupt()
+    machine.devices.look_at_switches()
+    machine.after_devices(cpu)
+    if line != machine.line { machine.schedule_dirty = true }
+    if !machine.started || machine.device_due() <= machine.flow.time {
+        machine.started = true
+        machine.service(mut cpu)
+    }
+    if machine.start_worker(cpu) { machine.refresh_schedule(mut cpu) }
+    machine.refresh_all_limits(mut cpu, deadline)
+}
+
+/// What `run_until_entry` gives instead of a dispatch id when a block of the JIT can run, and when the run is over.
+const BLOCK_HERE: u32 = 0xffff_ffff
+const ENDED: u32 = 0
+
+/// Interprets until compiled code can run or the run ends. `blocks` is ready after `BLOCK_HERE`.
+fn Machine.run_until_entry<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut blocks: jit.Run, deadline: u64) -> u32 needs { hw.Host, BlockMemory } {
+    while machine.flow.time < deadline && !machine.yielded && !machine.renderer_full && machine.stop_pc != .Some(cpu.pc) {
+        if machine.stop.is_some() { break }
+        let id = machine.step(mut cpu, mut blocks, deadline)
+        if id != 0 { return id }
+    }
+    ENDED
+}
+
+/// Ends a run after `ENDED`, and tells why it is over.
+fn Machine.end_run<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) -> Stop needs { hw.Host } {
+    if machine.stop.is_none() { machine.catch_up_processor(mut cpu) }
+    machine.sync_clock(mut cpu)
+    match machine.stop { .Some(stop) => stop.clone(), .None => .Budget }
+}
+
+/// Interprets the next instruction, or returns the dispatch id of its compiled code.
+fn Machine.step<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut blocks: jit.Run, deadline: u64) -> u32 needs { hw.Host, BlockMemory } {
+    let bound = machine.blocks.on && machine.in_bound_line(cpu)
+    if machine.known_missing(cpu) is .Some(physical) {
+        if machine.blocks.on && !bound && !machine.blocks_pass_over(cpu.pc) && machine.find_block(mut cpu, mut blocks, deadline) { return BLOCK_HERE }
+        if machine.blocks.on { machine.interpret(mut cpu, physical, .NotDiscovered, deadline) } else { machine.interpret_line(mut cpu, physical, deadline) }
+        return 0
+    }
+    let pc = cpu.pc
+    let failure: Option<ppc.Error> = .None
+    let physical: u32 = 0
+    try {
+        physical = machine.fetch_address(cpu)?
+        if !machine.force_fallback {
+            let id = machine.code.entry_at(physical)
+            if id == BOUNDARY && machine.blocks.on && !machine.blocks_pass_over(cpu.pc) && machine.find_block(mut cpu, mut blocks, deadline) { return BLOCK_HERE }
+            if id != 0 { return id }
+        }
+        if machine.blocks.on && !bound && !machine.blocks_pass_over(cpu.pc) && machine.find_block(mut cpu, mut blocks, deadline) { return BLOCK_HERE }
+        let _ = machine.fetch_decoded(cpu, pc, physical)?
+    } catch { error => { failure = .Some(error) } }
+    if failure is .Some(_) {
+        machine.failed_fetch(mut cpu, failure)
+        return 0
+    }
+    let missing: Missing = .Forced
+    if !machine.force_fallback {
+        let word = machine.fetched_word(physical)
+        try { return machine.find_compiled(cpu, physical, word)? } catch { NotCompiled { reason } => { missing = reason } }
+    }
+    let known = machine.known_state(cpu, physical)
+    let guard = call_guard(machine.flow.call_epoch, cpu.msr)
+    let paged = machine.blocks.on && machine.instructions.address(cpu, pc).is_none()
+    machine.note_missing(pc, physical, missing)
+    machine.interpret(mut cpu, physical, missing, deadline)
+    if missing is .NotDiscovered {
+        machine.remember_missing(known, cpu, pc)
+        if machine.blocks.on && !bound { machine.remember_bound_line(pc, physical, guard, paged) }
+    }
+    0
+}
+
+/// The word of an instruction that `fetch_decoded` just found.
+@inline
+fn Machine.fetched_word<S: render.Sink>(machine: Machine<S>, physical: u32) -> u32 {
+    machine.lines.words[line_slot(physical & ~31) * 8 + ((physical & 31) >> 2).to_u64()]
+}
+
+/// Runs instructions that surely have no compiled code, from the program counter on to at most the end of its line. It
+/// stops where `step` could find anything else than the next one of them.
+fn Machine.interpret_line<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, physical: u32, deadline: u64) needs { hw.Host, BlockMemory } {
+    let .Some(first) = machine.lines.decoded(physical) else { return machine.interpret(mut cpu, physical, .NotDiscovered, deadline) }
+    let slot = (cpu.pc >> 5).to_u64() % KNOWN_LINES
+    let cost = machine.cost()
+    let at = first
+    while true {
+        let before = machine.before(cpu)
+        let expected = before.pc.wrapping_add(4)
+        let word = machine.lines.words[at]
+        let error = machine.evaluate_boundary(mut cpu, machine.lines.ops[at])
+        machine.counts.interpreted += 1
+        machine.counts.missing.count(.NotDiscovered)
+        machine.account(before.pc, cost)
+        machine.flow.pending_cycles += cost
+        // As in `run_block`.
+        if error.is_none() && cpu.pc == expected && cpu.msr == before.msr && machine.visibility == before.visibility
+            && machine.flow.interval < SERVICE_INTERVAL && machine.flow.time < machine.device_due() && expected & 31 != 0
+            && machine.data.valid && machine.instructions.valid {
+            machine.handler = .None
+            let line = machine.known.lines[slot]
+            if line.slots & known_slot(expected) != 0 && machine.flow.time < deadline && !machine.ends_now() && machine.stop_pc != .Some(expected)
+                && line.agrees(machine.known_state(cpu, physical)) {
+                at += 1
+                continue
+            }
+            machine.sync_clock(mut cpu)
+            machine.flow.limits_dirty = true
+            return
+        }
+        machine.sync_clock(mut cpu)
+        let failed = error.is_some()
+        machine.finish_accounted(mut cpu, before, word, error)
+        if machine.shortcuts && cpu.pc != expected && cpu.lr == expected { machine.library_after_link(mut cpu, word, deadline) }
+        if !failed && cpu.pc <= before.pc { machine.note_interpreted_loop(mut cpu, deadline) }
+        return
+    }
+}
+
+/// Runs an instruction that has no compiled code.
+fn Machine.interpret<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, physical: u32, missing: Missing, deadline: u64) needs { hw.Host, BlockMemory } {
+    let before = machine.before(cpu)
+    let counts = machine.blocks.on && missing is .NotDiscovered && !machine.in_bound_line(cpu)
+    machine.counts.interpreted += 1
+    machine.counts.missing.count(missing)
+    let word: u32 = 0
+    let error: Option<ppc.Error> = .None
+    try {
+        let at = machine.fetch_decoded(cpu, before.pc, physical)?
+        word = machine.lines.words[at]
+        let op = machine.lines.ops[at]
+        if machine.blocks.on { machine.blocks.jit[0].note_interpreted(op) }
+        error = machine.evaluate(mut cpu, op)
+    } catch { failure => { error = .Some(failure) } }
+    let ran = error.is_none()
+    machine.finish_instruction(mut cpu, before, word, error)
+    if counts && ran { machine.count_for_blocks(mut cpu, before) }
+    let next = before.pc.wrapping_add(4)
+    if machine.shortcuts && cpu.pc != next && cpu.lr == next { machine.library_after_link(mut cpu, word, deadline) }
+}
+
+/// The instruction at the program counter could not be fetched.
+fn Machine.failed_fetch<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, move failure: Option<ppc.Error>) needs { hw.Host } {
+    let .Some(error) = failure else { return }
+    machine.sync_clock(mut cpu)
+    let cost = machine.cost()
+    machine.account(cpu.pc, cost)
+    machine.advance_clock(mut cpu, cost)
+    machine.instruction_failed(mut cpu, error, cpu.pc, 0)
+    if machine.flow.interval >= SERVICE_INTERVAL || machine.flow.time >= machine.device_due() { machine.service(mut cpu) }
+    machine.flow.limits_dirty = true
+}
+
+/// Completes the disc read that ended the last run. `bytes` is `.None` when the disc could not be
+/// read. Fails with the reason that ends the run.
+pub fn Machine.complete_read<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, bytes: Option<Vec<u8>>, move problem: str) needs { hw.Host } fails { Refused } {
+    let .Some(stop) = machine.stop.clone() else { fail Refused { reason: "no pending disc read" } }
+    let .Waiting(request) = stop else { fail Refused { reason: "no pending disc read" } }
+    let reason: Option<str> = .None
+    match bytes {
+        .None => { reason = .Some(problem) }
+        .Some(data) => {
+            if data.len() != request.size.to_u64() {
+                reason = .Some("disc read expected ${request.size} bytes, received ${data.len()}")
+            } else if !machine.write_physical(cpu, request.address, data) {
+                reason = .Some("unmapped physical range ${hex(request.address)}+${hex(request.size)}")
+            }
+        }
+    }
+    machine.before_devices(machine.flow.time)
+    let taken = machine.devices.complete_read(reason.is_none())
+    machine.finish_devices(mut cpu)
+    if taken {
+        machine.stop = .None
+        machine.service(mut cpu)
+        return
+    }
+    match reason {
+        .None => { machine.stop = .None }
+        .Some(text) => {
+            machine.set_stop(.Fatal(text.clone()))
+            fail Refused { reason: text }
+        }
+    }
+}
+
+/// Takes what a disc read for the Wii's system software gave, or `.None` when it failed. Returns
+/// false when none has this number.
+pub fn Machine.complete_wii_read<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, id: u64, move data: Option<Vec<u8>>) -> bool needs { hw.Host } {
+    machine.before_devices(machine.flow.time)
+    let taken = machine.devices.complete_wii_read(id, move data)
+    machine.finish_devices(mut cpu)
+    taken
+}
+
+// Blocks of compiled code on the interpreter.
+
+/// Runs the instruction at the program counter of a block that is entered in its middle, close to a
+/// deadline, or after a failed access. Returns whether it ran without a fault.
+pub fn Machine.boundary_step<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, unopened: bool) -> bool needs { hw.Host } {
+    if !machine.may_run(cpu, deadline) { return false }
+    let before = machine.before(cpu)
+    let word: u32 = 0
+    let error: Option<ppc.Error> = .None
+    try {
+        let physical = machine.fetch_address(cpu)?
+        let at = machine.fetch_decoded(cpu, before.pc, physical)?
+        word = machine.lines.words[at]
+        if unopened { machine.count_unopened(word) }
+        let op = machine.lines.ops[at]
+        // Nobody counts a run for blocks after an unopened one.
+        if machine.blocks.on { if unopened { machine.blocks.jit[0].count_interpreted(op) } else { machine.blocks.jit[0].note_interpreted(op) } }
+        error = machine.evaluate(mut cpu, op)
+    } catch { failure => { error = .Some(failure) } }
+    let ran = error.is_none()
+    machine.flow.translated += 1
+    machine.finish_instruction(mut cpu, before, word, error)
+    ran
+}
+
+/// How many instructions of the next block would abort too, so that it can stay here. Through
+/// compiled code it could skip an idle loop, or pass a point of observation in another way.
+fn Machine.chained_block<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, deadline: u64, cost: u64) -> u32 {
+    let room = machine.device_due().saturating_sub(machine.flow.time)
+    if room > 24 || machine.flow.entry_check_needed || machine.flow.time >= deadline || machine.held_up()
+        || machine.handler.is_some() { return 0 }
+    let entries = 1u32 << machine.code.region_bits
+    let id = machine.dispatch_id(cpu, cpu.pc)
+    if id < entries || (id - entries).to_u64() >= machine.block_lengths.len() { return 0 }
+    let length = machine.block_lengths[(id - entries).to_u64()].to_u32()
+    if length.to_u64() * cost < room { 0 } else { length }
+}
+
+/// Runs an instruction of a block. Those that touch many registers have a short way.
+@inline
+fn Machine.evaluate_boundary<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<ppc.Error> needs { hw.Host } {
+    if op is .Special { reg, special: .Msr, write: true } {
+        if cpu.msr & ppc.MSR_PR != 0 { return .Some(.Fault(ppc.PRIVILEGED)) }
+        cpu.msr = cpu.gpr[reg.to_u64()] & ppc.MSR_MASK
+        cpu.pc = cpu.pc.wrapping_add(4)
+        return .None
+    }
+    if op is .Memory(transfer) && transfer.kind is .Multiple {
+        let address = transfer.address.get(cpu)
+        let first = transfer.register.to_u32()
+        let whole = match transfer.address.base { .Some(base) => base < transfer.register, .None => true }
+        let done = if transfer.store { machine.store_multiple(cpu, address, first) } else {
+            whole && machine.load_multiple(mut cpu, address, first)
+        }
+        if done {
+            cpu.pc = cpu.pc.wrapping_add(4)
+            return .None
+        }
+    }
+    machine.evaluate(mut cpu, op)
+}
+
+/// The loads of a waiting loop as its block runs on the interpreter: whether each gives the same
+/// value until the block ends.
+pub struct Observed {
+    pub block: u32
+    /// The slots of the loads in the block.
+    pub sites: Vec<u8>
+    pub widths: Vec<u8>
+    pub addresses: Vec<u32>
+    /// How many loads have their address.
+    pub captured: u64
+    pub stable: bool
+    pub start: u64
+    pub end: u64
+}
+
+fn Machine.observe<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, op: ppc.Op, mut observed: Observed) {
+    if !observed.stable || observed.captured >= observed.sites.len() { return }
+    let index = observed.captured
+    if cpu.pc != observed.block.wrapping_add(observed.sites[index].to_u32() * 4) { return }
+    let .Memory(load) = op else {
+        observed.stable = false
+        return
+    }
+    let address = load.address.get(cpu)
+    observed.addresses[index] = address
+    observed.captured = index + 1
+    observed.stable = machine.steady_beyond(cpu, address, observed.widths[index], observed.start, observed.end)
+}
+
+pub fn Observed.none() -> Observed {
+    Observed { block: 0, sites: [], widths: [], addresses: [], captured: 0, stable: false, start: 0, end: 0 }
+}
+
+/// Runs `count` instructions of a block, and with `chain` also the blocks after it that would abort.
+/// The caller refreshes the limits, which also syncs the clock.
+pub fn Machine.boundary_run<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, count: u32, chain: bool, mut observed: Observed
+) needs { hw.Host } {
+    let started = machine.flow.translated
+    if machine.may_run(cpu, deadline) { machine.run_block(mut cpu, deadline, count, chain, mut observed) }
+    machine.counts.boundary_runs += 1
+    machine.counts.boundary_instructions += machine.flow.translated - started
+    machine.counts.boundary_origins[std.arena.Ordinal.index(machine.origin)] += 1
+    machine.origin = .Other
+}
+
+fn Machine.run_block<S: render.Sink>(
+    mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, count: u32, chain: bool, mut observed: Observed
+) needs { hw.Host } {
+    let cost = machine.cost()
+    let remaining = count
+    // Where the next instruction is, if it is in the line of the last one and nothing since then can have changed that.
+    let ahead = NEVER
+    while remaining != 0 {
+        remaining -= 1
+        let before = machine.before(cpu)
+        let expected = before.pc.wrapping_add(4)
+        let word: u32 = 0
+        let branch = false
+        let error: Option<ppc.Error> = .None
+        try {
+            let at = ahead
+            if at == NEVER {
+                let physical = machine.fetch_address(cpu)?
+                at = machine.fetch_decoded(cpu, before.pc, physical)?
+            }
+            ahead = if expected & 31 != 0 { at + 1 } else { NEVER }
+            word = machine.lines.words[at]
+            let op = machine.lines.ops[at]
+            branch = op is .Branch(_)
+            if observed.stable { machine.observe(cpu, op, mut observed) }
+            error = machine.evaluate_boundary(mut cpu, op)
+        } catch { failure => { error = .Some(failure) } }
+        machine.flow.translated += 1
+        machine.account(before.pc, cost)
+        machine.flow.pending_cycles += cost
+        let failed = error.is_some()
+        let after = machine.flow.time
+        if !failed && cpu.pc == expected && cpu.msr == before.msr && machine.visibility == before.visibility
+            && machine.flow.interval < SERVICE_INTERVAL && after < machine.device_due() && expected > before.pc
+            && machine.data.valid && machine.instructions.valid {
+            machine.handler = .None
+            if after >= deadline || machine.ends_now() || machine.stop_pc == .Some(expected)
+                || ((before.pc ^ expected) >= 0x1000 && !machine.instructions.links(cpu, before.pc, expected)) { return }
+            if chain && remaining == 0 { remaining = machine.chained_block(cpu, deadline, cost) }
+            continue
+        }
+        ahead = NEVER
+        let took_branch = remaining == 0 && !failed && cpu.pc != expected && branch
+        machine.finish_accounted(mut cpu, before, word, error)
+        if !machine.continues(cpu, before, cpu.pc, deadline) { return }
+        if cpu.pc != expected {
+            if !chain || !took_branch { return }
+            remaining = machine.chained_block(cpu, deadline, cost)
+        } else if !machine.instructions.links(cpu, before.pc, expected) { return }
+        else if chain && remaining == 0 { remaining = machine.chained_block(cpu, deadline, cost) }
+    }
+}

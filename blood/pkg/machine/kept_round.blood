@@ -1,0 +1,730 @@
+/// Keeping proved rounds of a wait whose round reads the time (the second proof of `period.blood`).
+///
+/// A wait often comes back with the same registers and memory, and only the time differs. So a proved round is
+/// kept with its path and what it started from, and with the few instructions whose inputs come from the time base.
+/// When everything else is as it was, running those at another time gives what the whole round would. They also
+/// show whether the branches go the same way and the round restores what it changed.
+///
+/// What a kept round holds for is checked each time in `KeptRound.holds`. Anything that can't be told from the kept
+/// values gives `Later.Unsure`, and the whole round runs. The values, skips and counts are those of the whole proof.
+namespace machine
+
+/// Rounds kept. A round that divides the time takes another path for almost every quotient, so a wait may have dozens.
+priv const KEPT_ROUNDS: u64 = 128
+/// Instructions that depend on the time in a kept round.
+priv const TIMED_STEPS: u64 = 1024
+/// Proofs in a row that no kept round served before keeping pauses, and for how many proofs. It doubles.
+priv const UNSERVED: u32 = 12
+/// Words that may differ at once to count, those that may vary in a kept round, how often they must have differed, and
+/// how many are counted.
+priv const WORDS_THAT_VARY: u64 = 8
+priv const VARYING_WORDS: u64 = 16
+priv const DIFFERENCES: u32 = 8
+priv const WORDS_WATCHED: u64 = 32
+/// Registers that may differ at once to count as varying.
+priv const REGISTERS_THAT_VARY: u32 = 4
+priv const FIRST_REST: u64 = 64
+priv const LONGEST_REST: u64 = 0x1_0000
+
+/// Places that instructions read and write, as bits: the general registers, then these.
+priv const CR_PLACE: u64 = 32
+priv const CARRY: u64 = 40
+priv const OVERFLOWS: u64 = 41
+priv const LINK: u64 = 42
+priv const COUNT: u64 = 43
+priv const PLACE_COUNT: u64 = 44
+priv const ALL_CR: u64 = 0xff << 32
+priv const ALL_XER: u64 = 3 << 40
+
+@derive(Copy)
+priv struct Touches { reads: u64, writes: u64 }
+
+@inline
+priv fn bit(place: u64) -> u64 { 1u64 << place }
+
+@inline
+priv fn cr_bit(index: u8) -> u64 { bit(CR_PLACE + (index / 4).to_u64()) }
+
+priv fn value_place(value: ppc.Value) -> u64 {
+    match value {
+        .Reg(register) => bit(register.to_u64())
+        .Imm(_) | .Moving => 0
+        .Carry => bit(CARRY)
+    }
+}
+
+priv fn flag_bit(on: bool, place: u64) -> u64 { if on { bit(place) } else { 0 } }
+
+/// What an instruction reads and writes, if a kept round can have it. Exact for what it writes.
+priv fn flow_of(op: ppc.Op) -> Option<Touches> {
+    match op {
+        .Assign(assign) => .Some(Touches {
+            reads: value_place(assign.a) | value_place(assign.b) | flag_bit(assign.carry_in, CARRY) | flag_bit(assign.record, OVERFLOWS)
+            writes: bit(assign.dst.to_u64()) | flag_bit(assign.carry_out, CARRY) | flag_bit(assign.overflow, OVERFLOWS) | flag_bit(assign.record, CR_PLACE)
+        })
+        .Compare { field, a, b, .. } => .Some(Touches { reads: value_place(a) | value_place(b) | bit(OVERFLOWS), writes: bit(CR_PLACE + field.to_u64()) })
+        .Rotate { dst, src, shift, insert, record, .. } => .Some(Touches {
+            reads: bit(src.to_u64()) | value_place(shift) | flag_bit(insert, dst.to_u64()) | flag_bit(record, OVERFLOWS)
+            writes: bit(dst.to_u64()) | flag_bit(record, CR_PLACE)
+        })
+        .Branch(b) => {
+            let counts = b.options & 4 == 0
+            .Some(Touches {
+                reads: (if b.options & 16 == 0 { cr_bit(b.condition) } else { 0u64 }) | flag_bit(counts || b.target is .Count, COUNT) | flag_bit(b.target is .Link, LINK)
+                writes: flag_bit(b.link, LINK) | flag_bit(counts, COUNT)
+            })
+        }
+        .CrBit { dst, a, b, .. } => .Some(Touches { reads: cr_bit(a) | cr_bit(b) | cr_bit(dst), writes: cr_bit(dst) })
+        .CrField { dst, src } => .Some(Touches { reads: bit(CR_PLACE + src.to_u64()), writes: bit(CR_PLACE + dst.to_u64()) })
+        .Memory(transfer) => memory_flow(transfer)
+        .Special { reg, special, write } => {
+            let register = bit(reg.to_u64())
+            match special {
+                .Spr(number) => {
+                    let place = match number {
+                        1 => ALL_XER
+                        8 => bit(LINK)
+                        9 => bit(COUNT)
+                        _ => 0u64
+                    }
+                    .Some(if write { Touches { reads: register, writes: place } } else { Touches { reads: place, writes: register } })
+                }
+                .Msr => .Some(if write { Touches { reads: register, writes: 0 } } else { Touches { reads: 0, writes: register } })
+                .Cr => .Some(Touches { reads: ALL_CR, writes: register })
+                .CrMask(mask) => {
+                    let fields: u64 = 0
+                    for i in 0..8u64 { if mask & (0x80u8 >> i.to_u8()) != 0 { fields |= bit(CR_PLACE + i) } }
+                    .Some(Touches { reads: register, writes: fields })
+                }
+                .XerToCr(field) => .Some(Touches { reads: ALL_XER, writes: ALL_XER | bit(CR_PLACE + field.to_u64()) })
+                .Segment(_) | .SegmentIndirect(_) => .None
+            }
+        }
+        .Cache { kind: .Touch, .. } | .Noop { supervisor: false } | .InstructionSync | .ReturnFromInterrupt => .Some(Touches { reads: 0, writes: 0 })
+        _ => .None
+    }
+}
+
+priv fn memory_flow(transfer: ppc.Transfer) -> Option<Touches> {
+    let registers: u64 = match transfer.kind {
+        .Unsigned(_) | .SignedHalf | .Reverse(_) => bit(transfer.register.to_u64())
+        .Multiple => (0xffff_ffffu32 << transfer.register).to_u64()
+        .Float(_) => 0
+        _ => return .None
+    }
+    let base: u64 = if transfer.address.base is .Some(register) { bit(register.to_u64()) } else { 0 }
+    let updated: u64 = if transfer.update { base } else { 0 }
+    let address = base | value_place(transfer.address.offset)
+    .Some(if transfer.store { Touches { reads: address | registers, writes: updated } } else { Touches { reads: address, writes: updated | registers } })
+}
+
+/// What a place holds. A condition field comes as its low four bits.
+priv fn place_value(cpu: ppc.Cpu, place: u64) -> u32 {
+    if place < CR_PLACE { return cpu.gpr[place] }
+    if place < CARRY { return (cpu.cr >> (28 - 4 * (place - CR_PLACE).to_u32())) & 15 }
+    match place {
+        CARRY => cpu.xer & ppc.XER_CA
+        OVERFLOWS => cpu.xer & ~ppc.XER_CA
+        LINK => cpu.lr
+        _ => cpu.ctr
+    }
+}
+
+@inline
+priv fn put_place(mut cpu: ppc.Cpu, place: u64, value: u32) {
+    if place < CR_PLACE {
+        cpu.gpr[place] = value
+        return
+    }
+    if place < CARRY { return cpu.condition((place - CR_PLACE).to_u8(), value) }
+    match place {
+        CARRY => { cpu.xer = (cpu.xer & ~ppc.XER_CA) | value }
+        OVERFLOWS => { cpu.xer = (cpu.xer & ppc.XER_CA) | value }
+        LINK => { cpu.lr = value }
+        _ => { cpu.ctr = value }
+    }
+}
+
+/// An instruction that depends on the time.
+priv enum Timed {
+    /// Reads the lower time base.
+    Clock { register: u64, executed: u32 }
+    Load { register: u64, slot: u64 }
+    Store { register: u64, slot: u64 }
+    Compute(ppc.Op)
+    /// The round goes on at `next`. It is the instruction `at` of the path.
+    Turn { op: ppc.Op, pc: u32, next: u32, at: u64 }
+}
+
+@derive(Copy)
+priv struct Patch { place: u64, value: u32 }
+
+priv struct TimedStep {
+    /// Values that don't depend on the time go to their places first: those up to here.
+    patches: u64
+    /// Registers that change for the first time here.
+    fresh: u32
+    /// Registers that get the value they have since the start.
+    still: u32
+    what: Timed
+}
+
+/// Bytes of a word, as memory has to have them.
+@derive(Copy, Eq)
+priv struct HeldWord { word: u32, bytes: u32, mask: u32 }
+
+@derive(Copy)
+priv struct FirstValue { register: u64, value: u32 }
+
+struct KeptRound {
+    /// The registers at its start. One item: they are too many to move around with the rest.
+    start: Vec<ppc.Cpu>
+    cost: u64
+    path: Vec<PathStep>
+    /// In the order of the round, and sorted without doubles.
+    stores: Vec<ppc.Access>
+    places: Vec<ppc.Access>
+    visibility: u64
+    mapping: u64
+    lines: Vec<WalkedLine>
+    /// Registers that may hold anything at the start, as when a wait began. What the round computes from them is computed
+    /// anew each time, like what comes from the time.
+    free: u32
+    /// General registers with the same value at the start, those that the round reads first, and those it writes.
+    same: u32
+    live: u32
+    written: u32
+    /// Others are written first, with a value that the start does not have there.
+    unlike: Vec<FirstValue>
+    sprs: Vec<u16>
+    counts: bool
+    floats: bool
+    held: Vec<HeldWord>
+    /// Lines of memory that it touches.
+    touched: Vec<u32>
+    /// The upper time base, between the first and the last read of it.
+    upper: u32
+    upper_reads: Option<(u32, u32)>
+    steps: Vec<TimedStep>
+    patches: Vec<Patch>
+    /// The words that hold something of the time, those that still do at the end, and those that varied from
+    /// round to round and are read again each time.
+    slots: Vec<u32>
+    first_slots: Vec<u64>
+    last_slots: Vec<u64>
+    /// Places that depend on the time at the end.
+    last_timed: u64
+    /// The general registers at the end.
+    gpr: [u32; 32]
+    /// When it served last, by `Keeping.clock`.
+    used: u64
+}
+
+/// What the round does at another time.
+@derive(Copy, Eq)
+enum Later {
+    Same
+    /// It does not restore what it changed.
+    Differs
+    /// Another path: the instruction `at` goes on at `pc`.
+    Leaves { at: u64, pc: u32 }
+    /// Only the whole round tells.
+    Unsure
+}
+
+@derive(Copy)
+priv struct Differing { word: u32, times: u32 }
+
+/// The kept rounds.
+pub struct Keeping {
+    kept: Vec<KeptRound> = []
+    /// The one in use: the last that was kept or served.
+    at: u64 = 0
+    clock: u64 = 0
+    /// Registers and words for the instructions that depend on the time.
+    cpu: Vec<ppc.Cpu> = []
+    words: Vec<u32> = []
+    unserved: u32 = 0
+    /// Words that differed from those of the first kept round, how often, and those that rounds are kept without.
+    differed: Vec<Differing> = []
+    varying: Vec<u32> = []
+    /// How often each register differed, those that rounds are kept without, and those that they can't be kept without.
+    moved: [u32; 32] = [0; 32]
+    free: u32 = 0
+    needed: u32 = 0
+    resting: u64 = 0
+    rest: u64 = 0
+    pub served: u64 = 0
+    /// With those that were kept for this very proof.
+    used: u64 = 0
+    pub made: u64 = 0
+    pub missed: u64 = 0
+    pub checked: u64 = 0
+    pub wrong: u64 = 0
+}
+
+/// Memory is no part of what `evaluate` does here.
+priv struct NoMemory {}
+
+impl ppc.State for NoMemory {
+    fn load(mut s: NoMemory, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn store(mut s: NoMemory, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check(mut s: NoMemory, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_store_translation(s: NoMemory, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_zero(s: NoMemory, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn reserve_line(mut s: NoMemory, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn conditional_store(mut s: NoMemory, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    // XER, LR and CTR alone depend on the time, or are read by what does.
+    fn read_spr(mut s: NoMemory, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } { if register == 1 { cpu.xer } else if register == 8 { cpu.lr } else { cpu.ctr } }
+    fn write_spr(mut s: NoMemory, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        if register == 1 { cpu.xer = value } else if register == 8 { cpu.lr = value } else { cpu.ctr = value }
+    }
+    fn invalidate(mut s: NoMemory, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn translation_changed(mut s: NoMemory, mut cpu: ppc.Cpu) {}
+}
+
+// Making one.
+
+/// Follows a proved round once more.
+priv struct Keeper {
+    kept: KeptRound
+    timed: u64 = 0
+    changed: u32 = 0
+    /// What the places hold when only the instructions that depend on the time ran.
+    holds: [Option<u32>; 44] = [.None; 44]
+    timed_words: Vec<bool> = []
+    /// The line of memory that it touched last, or no line.
+    last_touched: u32 = 1
+    varying: Vec<u32>
+}
+
+fn Keeper.patch(mut k: Keeper, cpu: ppc.Cpu, reads: u64) {
+    let left = reads & ~k.timed
+    while left != 0 {
+        let place = left.trailing_zeros()
+        left &= left - 1
+        let value = place_value(cpu, place)
+        if k.holds[place] == .Some(value) { continue }
+        k.kept.patches.push(Patch { place, value })
+        k.holds[place] = .Some(value)
+    }
+}
+
+fn Keeper.put(mut k: Keeper, move what: Timed, writes: u64) {
+    let fresh = (writes & 0xffff_ffff).to_u32() & ~k.changed
+    k.kept.steps.push(TimedStep { patches: k.kept.patches.len(), fresh, still: 0, what })
+    k.timed |= writes
+    let left = writes
+    while left != 0 {
+        k.holds[left.trailing_zeros()] = .None
+        left &= left - 1
+    }
+}
+
+/// The slot of a word that depends on the time.
+fn Keeper.timed_word(k: Keeper, word: u32) -> Option<u64> {
+    for i in 0..k.kept.slots.len() { if k.kept.slots[i] == word && k.timed_words[i] { return .Some(i) } }
+    .None
+}
+
+/// Whether the registers here can't be those of the start, whatever the time is.
+fn Keeper.surely_differs(k: Keeper, cpu: ppc.Cpu) -> bool {
+    let places = k.kept.live.to_u64() | ALL_CR | ALL_XER | bit(LINK)
+    let left = places & ~k.timed
+    while left != 0 {
+        let place = left.trailing_zeros()
+        left &= left - 1
+        if place_value(cpu, place) != place_value(k.kept.start[0], place) { return true }
+    }
+    false
+}
+
+/// Notes a load or store of `register`. Returns false when it can't be kept.
+fn Keeper.access<S: render.Sink>(mut k: Keeper, proof: Proof<S>, cpu: ppc.Cpu, access: ppc.Access, store: bool, register: Option<u64>) -> bool {
+    let .Some(physical) = proof.machine.quiet_memory(cpu, access, store) else { return false }
+    let end = physical.to_u64() + access.width.to_u64()
+    let word = physical & ~3
+    let whole = access.width == 4 && physical == word && register.is_some()
+    let timed_value = store && register is .Some(r) && k.timed & bit(r) != 0
+    if timed_value && !whole { return false }
+    while word.to_u64() < end {
+        let line = word & ~31
+        if line != k.last_touched {
+            if !k.kept.touched.contains(line) { k.kept.touched.push(line) }
+            k.last_touched = line
+        }
+        let mask: u32 = 0
+        for i in 0..4u32 {
+            let at = word.to_u64() + i.to_u64()
+            if at >= physical.to_u64() && at < end { mask |= 0xff00_0000u32 >> (8 * i) }
+        }
+        let slot = k.timed_word(word)
+        if slot.is_none() && k.varying.contains(word) && !proof.written.any({ overlay => overlay.word == word }) && !k.kept.slots.contains(word) {
+            slot = .Some(k.kept.slots.len())
+            k.kept.first_slots.push(k.kept.slots.len())
+            k.kept.slots.push(word)
+            k.timed_words.push(true)
+        }
+        if store {
+            if timed_value {
+                let .Some(r) = register else { return false }
+                if slot.is_none() {
+                    slot = .Some(k.kept.slots.len())
+                    k.kept.slots.push(word)
+                    k.timed_words.push(true)
+                }
+                k.put(.Store { register: r, slot: slot ?? 0 }, 0)
+            } else if slot is .Some(at) {
+                if mask != EVERY { return false }
+                k.timed_words[at] = false
+            }
+        } else if slot is .Some(at) {
+            let .Some(r) = register else { return false }
+            if !whole { return false }
+            k.put(.Load { register: r, slot: at }, bit(r))
+        } else {
+            let written: u32 = 0
+            for i in 0..proof.written.len() { if proof.written[i].word == word { written = proof.written[i].mask } }
+            k.hold(HeldWord { word, bytes: proof.machine.ram_word(word), mask: mask & ~written })
+        }
+        word += 4
+    }
+    true
+}
+
+fn Keeper.hold(mut k: Keeper, held: HeldWord) {
+    if held.mask == 0 { return }
+    let held = HeldWord { word: held.word, bytes: held.bytes & held.mask, mask: held.mask }
+    if !k.kept.held.contains(held) { k.kept.held.push(held) }
+}
+
+/// Follows an instruction that `proof` is about to run. Returns the places that it leaves with something of the
+/// time, or `.None` when the round can't be kept.
+fn Keeper.follow<S: render.Sink>(mut k: Keeper, proof: Proof<S>, cpu: ppc.Cpu, op: ppc.Op, flow: Touches, next: u32) -> Option<u64> {
+    if op is .Memory(transfer) {
+        let address = (address_bits(transfer.address)).to_u64()
+        if address & k.timed != 0 { return .None }
+        let at = transfer.address.get(cpu)
+        let before = k.timed
+        // What a load brings from elsewhere doesn't depend on the time.
+        if !transfer.store { k.timed &= ~flow.writes }
+        if transfer.kind is .Multiple {
+            for r in transfer.register.to_u64()..32 {
+                let access = ppc.Access { address: at.wrapping_add((r - transfer.register.to_u64()).to_u32() * 4), width: 4 }
+                if !k.access(proof, cpu, access, transfer.store, .Some(r)) { return .None }
+            }
+        } else {
+            let (width, register): (u8, Option<u64>) = match transfer.kind {
+                .Unsigned(width) => (width, .Some(transfer.register.to_u64()))
+                .Reverse(width) => (width, .None)
+                .SignedHalf => (2, .None)
+                .Float(width) => (width, .None)
+                _ => return .None
+            }
+            if transfer.store && register.is_none() && flow.reads & ~address & before != 0 { return .None }
+            if !k.access(proof, cpu, ppc.Access { address: at, width }, transfer.store, register) { return .None }
+        }
+        if transfer.kind is .Float(_) { k.kept.floats = true }
+        return .Some(k.timed & flow.writes)
+    }
+    if op is .Special { reg, special: .Spr(number), write } {
+        if number == TIME_BASE_LOWER {
+            k.put(.Clock { register: reg.to_u64(), executed: proof.executed }, bit(reg.to_u64()))
+            return .Some(bit(reg.to_u64()))
+        }
+        if number == TIME_BASE_UPPER {
+            k.kept.upper_reads = .Some((if k.kept.upper_reads is .Some(reads) { reads.0 } else { proof.executed }, proof.executed))
+        } else if number != 1 && number != 8 && number != 9 {
+            if write && flow.reads & k.timed != 0 { return .None }
+            if !k.kept.sprs.contains(number) { k.kept.sprs.push(number) }
+        }
+    }
+    if op is .Special { special: .Msr, write: true, .. } && flow.reads & k.timed != 0 { return .None }
+    if op is .ReturnFromInterrupt { for number in [26u16, 27] { if !k.kept.sprs.contains(number) { k.kept.sprs.push(number) } } }
+    if (flow.reads | flow.writes) & bit(COUNT) != 0 { k.kept.counts = true }
+    if flow.reads & k.timed == 0 { return .Some(0) }
+    k.patch(cpu, flow.reads)
+    if op is .Branch(_) { k.put(.Turn { op, pc: cpu.pc, next, at: proof.executed.to_u64() }, flow.writes) } else { k.put(.Compute(op), flow.writes) }
+    .Some(flow.writes)
+}
+
+/// Keeps the round that starts at `start` and was just proved to take `path`.
+fn Machine.keep_round<S: render.Sink>(machine: Machine<S>, start: ppc.Cpu, path: Vec<PathStep>, stores: Vec<ppc.Access>, varying: Vec<u32>, free: u32) -> Option<KeptRound> {
+    if page_table_active(start) || machine.devices.cx.memory.reservation.is_some() { return .None }
+    let proof: Proof<S> = Proof.new(machine, 0, true)
+    let cpu = start.clone()
+    let k = Keeper { kept: KeptRound {
+        start: [start.clone()].to_vec(), cost: machine.cost(), path: [], stores: stores.clone(), places: sorted_places(stores)
+        visibility: machine.visibility, mapping: machine.mapping_epoch, lines: [], free, same: 0, live: 0, written: 0, unlike: [], sprs: [], counts: false
+        floats: false, held: [], touched: [], upper: (machine.flow.clock.time_base >> 32).to_u32(), upper_reads: .None, steps: [], patches: [], slots: [], first_slots: []
+        last_slots: [], last_timed: 0, gpr: [0; 32], used: 0
+    }, timed: free.to_u64(), varying: varying.clone() }
+    let last_line: u32 = 1
+    for i in 0..path.len() {
+        // Where a round comes by its start before its end, it must be sure not to end there at another time.
+        if cpu.pc != path[i].pc || (i != 0 && cpu.pc == start.pc && !k.surely_differs(cpu)) { return .None }
+        let first_step = k.kept.steps.len()
+        let .Some(physical) = machine.code_place(cpu, cpu.pc) else { return .None }
+        let line = physical & ~31
+        // Most instructions are in the line of the one before.
+        if line != last_line && !k.kept.lines.any({ known => known.physical == line }) { k.kept.lines.push(WalkedLine { physical: line, version: machine.known.version(line) }) }
+        last_line = line
+        let .Some(flow) = flow_of(path[i].op) else { return .None }
+        let next = if i + 1 < path.len() { path[i + 1].pc } else { start.pc }
+        let reads = path[i].uses.reads & ~k.changed
+        k.kept.live |= reads
+        k.kept.same |= reads & ~free
+        let before = cpu.gpr
+        let .Some(timed) = k.follow(proof, cpu, path[i].op, flow, next) else { return .None }
+        k.timed = (k.timed & ~flow.writes) | timed
+        if k.kept.steps.len() > TIMED_STEPS { return .None }
+        try { proof.step(mut cpu, path[i].op, path[i].uses)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return .None }
+        let left = (flow.writes & 0xffff_ffff).to_u32()
+        k.kept.written |= left
+        left &= ~k.changed
+        while left != 0 {
+            let r = left.trailing_zeros().to_u64()
+            left &= left - 1
+            if before[r] != cpu.gpr[r] {
+                k.changed |= 1u32 << r.to_u32()
+                if timed & bit(r) == 0 { k.kept.unlike.push(FirstValue { register: r, value: cpu.gpr[r] }) }
+            } else {
+                let computed = timed & bit(r) != 0
+                if computed {
+                    // It counts as not written, now and later.
+                    let last = k.kept.steps.len() - 1
+                    for at in first_step..last + 1 { k.kept.steps[at].fresh &= ~(1u32 << r.to_u32()) }
+                    k.kept.steps[last].still |= 1u32 << r.to_u32()
+                }
+                if !computed || free & 1u32 << r.to_u32() == 0 {
+                    k.kept.same |= 1u32 << r.to_u32()
+                    // So it depends on the time no more.
+                    k.timed &= ~bit(r)
+                    k.holds[r] = .Some(cpu.gpr[r])
+                }
+            }
+        }
+    }
+    if !proof.restored(cpu, start) { return .None }
+    for i in 0..proof.written.len() {
+        let Overlay { word, bytes, mask } = proof.written[i]
+        if k.timed_word(word) is .Some(slot) {
+            if !k.kept.last_slots.contains(slot) { k.kept.last_slots.push(slot) }
+        } else { k.hold(HeldWord { word, bytes, mask }) }
+    }
+    k.kept.last_timed = k.timed
+    k.kept.gpr = cpu.gpr
+    let Keeper { kept, .. } = move k
+    kept.path = path.clone()
+    .Some(kept)
+}
+
+fn sorted_places(stores: Vec<ppc.Access>) -> Vec<ppc.Access> {
+    let sorted = stores.clone()
+    sorted.sort_unstable_by { a, b => a.address.cmp(b.address).then(a.width.cmp(b.width)) }
+    sorted.dedup()
+    sorted
+}
+
+// Using one.
+
+/// Whether all but the time is as it was when the round was kept.
+fn KeptRound.holds<S: render.Sink>(mut kept: KeptRound, machine: Machine<S>, cpu: ppc.Cpu) -> bool {
+    if kept.cost != machine.cost() || kept.start[0].msr != cpu.msr || kept.start[0].cr != cpu.cr || kept.start[0].xer != cpu.xer || kept.start[0].lr != cpu.lr { return false }
+    if kept.counts && kept.start[0].ctr != cpu.ctr { return false }
+    let left = kept.same
+    while left != 0 {
+        let r = left.trailing_zeros().to_u64()
+        left &= left - 1
+        if kept.start[0].gpr[r] != cpu.gpr[r] { return false }
+    }
+    for i in 0..kept.unlike.len() { if cpu.gpr[kept.unlike[i].register] == kept.unlike[i].value { return false } }
+    for i in 0..kept.sprs.len() { if kept.start[0].spr[kept.sprs[i].to_u64()] != cpu.spr[kept.sprs[i].to_u64()] { return false } }
+    if kept.floats && kept.start[0].fpr != cpu.fpr { return false }
+    // Translation, the locked cache and the gather pipe.
+    for i in 528..576u64 { if kept.start[0].spr[i] != cpu.spr[i] { return false } }
+    if page_table_active(cpu) || kept.start[0].spr[1011] != cpu.spr[1011] || kept.start[0].spr[920] != cpu.spr[920] || kept.start[0].spr[921] != cpu.spr[921] { return false }
+    if machine.devices.cx.memory.reservation.is_some() || !kept.has_code(machine) { return false }
+    for i in 0..kept.held.len() { if (machine.ram_word(kept.held[i].word) ^ kept.held[i].bytes) & kept.held[i].mask != 0 { return false } }
+    if machine.devices.copies_pending() {
+        for i in 0..kept.touched.len() { if machine.copy_near(kept.touched[i], 32) { return false } }
+    }
+    true
+}
+
+/// Whether the instructions are those of the path.
+fn KeptRound.has_code<S: render.Sink>(mut kept: KeptRound, machine: Machine<S>) -> bool {
+    if kept.visibility == machine.visibility { return true }
+    if kept.mapping != machine.mapping_epoch { return false }
+    for i in 0..kept.lines.len() { if machine.known.version(kept.lines[i].physical) != kept.lines[i].version { return false } }
+    kept.visibility = machine.visibility
+    true
+}
+
+/// Runs what depends on the time for a round that starts `ahead` cycles from now, and leaves the registers in `cpu`.
+/// It counts only while `holds` does.
+fn KeptRound.later<S: render.Sink>(kept: KeptRound, machine: Machine<S>, start: ppc.Cpu, ahead: u64, mut cpu: ppc.Cpu, mut words: Vec<u32>) -> Later {
+    let clock = machine.flow.clock
+    if kept.upper_reads is .Some((first, last)) {
+        for executed in [first, last] {
+            if (clock.time_base_after(ahead + executed.to_u64() * kept.cost) >> 32).to_u32() != kept.upper { return .Unsure }
+        }
+    }
+    while words.len() < kept.slots.len() { words.push(0) }
+    for slot in kept.first_slots { words[slot] = machine.ram_word(kept.slots[slot]) }
+    let free = kept.free
+    while free != 0 {
+        let r = free.trailing_zeros().to_u64()
+        free &= free - 1
+        cpu.gpr[r] = start.gpr[r]
+    }
+    let nothing = NoMemory {}
+    let patched: u64 = 0
+    for i in 0..kept.steps.len() {
+        while patched < kept.steps[i].patches {
+            put_place(mut cpu, kept.patches[patched].place, kept.patches[patched].value)
+            patched += 1
+        }
+        match kept.steps[i].what {
+            .Clock { register, executed } => { cpu.gpr[register] = (clock.time_base_after(ahead + executed.to_u64() * kept.cost) & 0xffff_ffff).to_u32() }
+            .Load { register, slot } => { cpu.gpr[register] = words[slot] }
+            .Store { register, slot } => { words[slot] = cpu.gpr[register] }
+            .Compute(op) => { try { ppc.evaluate(mut nothing, mut cpu, op)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return .Unsure } }
+            .Turn { op, pc, next, at } => {
+                cpu.pc = pc
+                try { ppc.evaluate(mut nothing, mut cpu, op)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return .Unsure }
+                if cpu.pc != next { return .Leaves { at, pc: cpu.pc } }
+            }
+        }
+        let fresh = kept.steps[i].fresh
+        while fresh != 0 {
+            let r = fresh.trailing_zeros().to_u64()
+            fresh &= fresh - 1
+            // The whole proof takes a register that gets the value it has for one that was not written.
+            if cpu.gpr[r] == start.gpr[r] { return .Unsure }
+        }
+        let still = kept.steps[i].still
+        while still != 0 {
+            let r = still.trailing_zeros().to_u64()
+            still &= still - 1
+            if cpu.gpr[r] != start.gpr[r] { return .Unsure }
+        }
+    }
+    let left = kept.last_timed & (0xffff_ffff_0000_0000 | kept.live.to_u64())
+    while left != 0 {
+        let place = left.trailing_zeros()
+        left &= left - 1
+        if place_value(cpu, place) != place_value(start, place) { return .Differs }
+    }
+    for i in 0..kept.last_slots.len() {
+        let slot = kept.last_slots[i]
+        if machine.ram_word(kept.slots[slot]) != words[slot] { return .Differs }
+    }
+    .Same
+}
+
+/// The general registers at the end of the round that `later` ran.
+fn KeptRound.registers(kept: KeptRound, start: ppc.Cpu, cpu: ppc.Cpu) -> [u32; 32] {
+    let gpr = start.gpr
+    let left = kept.written
+    while left != 0 {
+        let r = left.trailing_zeros().to_u64()
+        left &= left - 1
+        gpr[r] = if kept.last_timed & bit(r) != 0 { cpu.gpr[r] } else { kept.gpr[r] }
+    }
+    gpr
+}
+
+/// Whether the paths are the same up to the instruction `at`, after which this one goes on at `pc`.
+fn KeptRound.branches(kept: KeptRound, path: Vec<PathStep>, at: u64, pc: u32) -> bool {
+    if at + 1 >= kept.path.len() || kept.path[at + 1].pc != pc { return false }
+    for i in 0..at + 1 { if kept.path[at - i].pc != path[at - i].pc { return false } }
+    true
+}
+
+/// Finds a kept round that starts here and ends as it did, and makes it the one in use.
+///
+/// Rounds of one wait mostly differ in their paths alone. So once one of them has left its path, only those are tried that
+/// go on as it did.
+fn Machine.find_kept<S: render.Sink>(machine: Machine<S>, mut keeping: Keeping, start: ppc.Cpu) -> bool {
+    if keeping.resting != 0 {
+        keeping.resting -= 1
+        return false
+    }
+    if keeping.cpu.is_empty() { keeping.cpu.push(ppc.Cpu.new()) }
+    // The round that left its path last, and where.
+    let left: Option<(u64, u64, u32)> = .None
+    let count = keeping.kept.len()
+    for step in 0..count {
+        // The one in use first.
+        let i = if keeping.at + step < count { keeping.at + step } else { keeping.at + step - count }
+        if keeping.kept[i].start[0].pc != start.pc { continue }
+        if left is .Some((other, at, pc)) { if !keeping.kept[i].branches(keeping.kept[other].path, at, pc) { continue } }
+        if !keeping.kept[i].holds(machine, start) { continue }
+        match keeping.kept[i].later(machine, start, 0, mut keeping.cpu[0], mut keeping.words) {
+            .Same => {
+                keeping.use_round(i)
+                keeping.unserved = 0
+                keeping.rest = 0
+                keeping.served += 1
+                return true
+            }
+            .Leaves { at, pc } => { left = .Some((i, at, pc)) }
+            .Differs | .Unsure => {}
+        }
+    }
+    keeping.missed += 1
+    if !keeping.kept.is_empty() && keeping.kept[keeping.at].start[0].pc == start.pc {
+        let words: Vec<u32> = [held.word for held in keeping.kept[keeping.at].held if (machine.ram_word(held.word) ^ held.bytes) & held.mask != 0]
+        if words.len() <= WORDS_THAT_VARY { for word in words { keeping.note_differing(word) } }
+        let differ = registers_changed(keeping.kept[keeping.at].start[0].gpr, start.gpr) & keeping.kept[keeping.at].same & ~keeping.needed
+        if differ.popcount() <= REGISTERS_THAT_VARY {
+            for r in 0..32u64 {
+                if differ & 1u32 << r.to_u32() == 0 { continue }
+                keeping.moved[r] = keeping.moved[r].saturating_add(1)
+                if keeping.moved[r] == DIFFERENCES { keeping.free |= 1u32 << r.to_u32() }
+            }
+        }
+    }
+    keeping.unserved += 1
+    if keeping.unserved >= UNSERVED {
+        keeping.unserved = 0
+        keeping.rest = least(most(keeping.rest * 2, FIRST_REST), LONGEST_REST)
+        keeping.resting = keeping.rest
+    }
+    false
+}
+
+/// Counts a word that keeps rounds from being used again.
+fn Keeping.note_differing(mut keeping: Keeping, word: u32) {
+    for i in 0..keeping.differed.len() {
+        if keeping.differed[i].word != word { continue }
+        keeping.differed[i].times = keeping.differed[i].times.saturating_add(1)
+        if keeping.differed[i].times == DIFFERENCES {
+            // Those of a wait that is over make room.
+            if keeping.varying.len() == VARYING_WORDS { let _ = keeping.varying.remove(0) ?? 0 }
+            keeping.varying.push(word)
+        }
+        return
+    }
+    if keeping.differed.len() == WORDS_WATCHED { keeping.differed.clear() }
+    keeping.differed.push(Differing { word, times: 1 })
+}
+
+fn Keeping.use_round(mut keeping: Keeping, at: u64) {
+    keeping.clock += 1
+    keeping.at = at
+    keeping.kept[at].used = keeping.clock
+}
+
+/// Keeps a round, in place of the one that served longest ago when there are too many.
+fn Keeping.keep(mut keeping: Keeping, move round: KeptRound) {
+    keeping.made += 1
+    let at = keeping.kept.len()
+    if at < KEPT_ROUNDS { keeping.kept.push(move round) } else {
+        at = 0
+        for i in 1..KEPT_ROUNDS { if keeping.kept[i].used < keeping.kept[at].used { at = i } }
+        keeping.kept[at] = move round
+    }
+    keeping.use_round(at)
+}

@@ -1,0 +1,576 @@
+/// The specialised fragment logic: TEV for one key, in any dialect.
+namespace shader
+
+/// Values the stages share. An entry the key does not use stays `NO_VAL`.
+priv struct Fragment {
+    options: ModuleOptions
+    direct_maps: u32
+    lod_free_maps: u32
+    dx: [Val; 8]
+    dy: [Val; 8]
+    st: [Val; 8]
+    indirect: [Val; 4]
+    raster: [Val; 2]
+    regs: [Var; 4]
+    coords: [Var; 16]
+    z_texel: Var
+}
+
+/// The colour or alpha inputs of one stage, besides the registers.
+@derive(Copy)
+priv struct Sources { texture: Val, raster: Val, konst_colour: Val, konst_alpha: Val }
+
+@inline
+priv fn has(mask: u32, index: u32) -> bool { mask & (1u32 << index) != 0 }
+
+/// An integer for the alpha lane, or the same one in each component of the colour lane.
+priv fn lane<E: Emit>(mut em: E, alpha: bool, value: i32) -> Val {
+    if alpha { em.int(value) } else { em.ints(I32X3, value) }
+}
+
+priv fn lane_shift<E: Emit>(mut em: E, alpha: bool, value: u32) -> Val {
+    if alpha { em.uint(value) } else { em.uints(U32X3, value) }
+}
+
+/// `(v.letter << shift)`.
+priv fn byte_lane<E: Emit>(mut em: E, v: Val, letter: u8, shift: u32) -> Val {
+    em.paren(em.shl(em.component(v, letter), em.uint(shift)))
+}
+
+/// One, two or three components of a colour as one number, for the packed comparisons.
+priv fn packed<E: Emit>(mut em: E, value: Val, scale: u32) -> Val {
+    match scale {
+        0 => em.component(value, 'r')
+        1 => em.paren(em.bit_or_list([byte_lane(mut em, value, 'g', 8), em.component(value, 'r')]))
+        _ => em.paren(em.bit_or_list([
+            byte_lane(mut em, value, 'b', 16), byte_lane(mut em, value, 'g', 8), em.component(value, 'r')
+        ]))
+    }
+}
+
+priv fn operation<E: Emit>(mut em: E, word: u32, alpha: bool, args: [Val; 4], colour_args: [Val; 4]) -> Val {
+    let bias = field(word, 16, 3)
+    let subtract = field(word, 18, 1) != 0
+    let scale = field(word, 20, 3)
+    let clamped = field(word, 19, 1) != 0
+    let a = args[0]
+    let b = args[1]
+    let c = args[2]
+    let d = args[3]
+    let result = if bias == 3 {
+        let relation: Compare = if subtract { .Eq } else { .Gt }
+        let selected = if scale == 3 {
+            em.compare(relation, a, b)
+        } else {
+            em.compare(relation, packed(mut em, colour_args[0], scale), packed(mut em, colour_args[1], scale))
+        }
+        em.add(d, em.select(lane(mut em, alpha, 0), c, selected))
+    } else {
+        let factor = em.add(c, em.paren(em.shr(c, lane_shift(mut em, alpha, 7))))
+        let blend = em.let_value(if alpha { "alpha_blend" } else { "colour_blend" }, factor)
+        let left = em.mul(a, em.paren(em.sub(lane(mut em, alpha, 256), blend)))
+        let mix = em.let_value(if alpha { "alpha_mix" } else { "colour_mix" }, em.add(left, em.mul(b, blend)))
+        let offset = lane(mut em, alpha, if bias == 0 { 0 } else if bias == 1 { 128 } else { -128 })
+        let eight = lane_shift(mut em, alpha, 8)
+        if scale == 3 {
+            let term = em.paren(em.shr(mix, eight))
+            let base = em.add(d, offset)
+            em.shr(em.paren(if subtract { em.sub(base, term) } else { em.add(base, term) }), lane_shift(mut em, alpha, 1))
+        } else {
+            let amount = lane_shift(mut em, alpha, scale)
+            let round = lane(mut em, alpha, if subtract { 127 } else { 128 })
+            let left = em.paren(em.shl(em.paren(em.add(d, offset)), amount))
+            let right = em.paren(em.shr(em.paren(em.add(em.paren(em.shl(mix, amount)), round)), eight))
+            if subtract { em.sub(left, right) } else { em.add(left, right) }
+        }
+    }
+    let low = lane(mut em, alpha, if clamped { 0 } else { -1024 })
+    let high = lane(mut em, alpha, if clamped { 255 } else { 1023 })
+    em.let_value(if alpha { "alpha_result" } else { "colour_result" }, em.clamp(result, low, high))
+}
+
+priv fn wrap_axis<E: Emit>(mut em: E, base: Val, axis: u8, mode: u32) -> Val {
+    match mode {
+        0 => em.component(base, axis)
+        6 => em.int(0)
+        _ => em.bit_and(em.component(base, axis), em.int(((32768u32 >> (mode - 1)) - 1).to_i32()))
+    }
+}
+
+/// How one texture sample takes its level of detail.
+@derive(Copy)
+priv struct Filter { anisotropy: u32, replacement: bool, lod_free: bool }
+
+/// Samples `map` at 7-fraction-bit texel coordinates, as 0..255 integers.
+priv fn sample<E: Emit>(mut em: E, f: Fragment, map: u32, source: Option<u32>, coord: Val, shifts: [u32; 2], filter: Filter) -> Val {
+    let scaled = em.paren(em.div(em.to_float(coord), em.float(128.0)))
+    let inverse_size = em.swizzle(em.uniform_at(.MapSizes, map), "zw")
+    let position = em.mul(scaled, inverse_size)
+    // Each biases word packs four signed bytes.
+    let packed_biases = em.uniform_at(.ZOffset, 1 + map / 4)
+    let bias = em.shr(em.paren(em.shl(packed_biases, em.uint(24 - (map % 4) * 8))), em.uint(24))
+    let divisor = em.vec(F32X2, [em.float((1u32 << shifts[0]).to_f32()), em.float((1u32 << shifts[1]).to_f32())])
+    let scale = em.component(em.uniform(.FogParams), 'z')
+    let dx = em.floats(F32X2, 0.0)
+    let dy = dx
+    if source is .Some(index) {
+        dx = f.dx[index.to_u64()]
+        dy = f.dy[index.to_u64()]
+    }
+    let texel = if filter.anisotropy > 1 && ((source is .Some(_)) || filter.replacement) {
+        let sharpening = em.exp2(em.div(em.to_float(bias), em.float(16.0)))
+        if source is .Some(_) {
+            dx = em.div(em.mul(em.mul(em.mul(dx, inverse_size), scale), sharpening), divisor)
+            dy = em.div(em.mul(em.mul(em.mul(dy, inverse_size), scale), sharpening), divisor)
+        }
+        if filter.replacement {
+            em.sample_direct(map, position, dx, dy)
+        } else {
+            em.anisotropic(map, position, dx, dy, filter.anisotropy, em.texture_size(map))
+        }
+    } else if filter.lod_free && !filter.replacement {
+        em.sample_level(map, position)
+    } else {
+        let mode = em.float_to_uint(em.component(em.uniform_at(.CoordSizes, map), 'z'))
+        let lod = if filter.lod_free { em.int(0) } else { em.lod16(dx, dy, divisor, scale, bias, mode) }
+        if filter.replacement { em.sample_direct(map, position, lod, mode) } else { em.quantized_sample(map, position, lod, mode) }
+    }
+    // Every sampled format is normalized (or depth in [0, 1]), and a mip blend or anisotropic
+    // average of samples stays in that range.
+    em.bounded_to_int(em.round(em.mul(texel, em.float(255.0))))
+}
+
+priv fn sample_stage<E: Emit>(mut em: E, f: Fragment, index: u64, stage: Stage, anisotropy: u32, replacement: bool) -> Val {
+    let .Some(map) = stage.texture else { return em.ints(I32X4, 255) }
+    let source: Option<u32> = match stage.coord {
+        .Some(coord) => coord.source
+        .None => .None
+    }
+    let filter = Filter { anisotropy, replacement, lod_free: has(f.lod_free_maps, map) }
+    sample(mut em, f, map, source, em.load_var(f.coords[index]), [0, 0], filter)
+}
+
+priv fn alpha_input<E: Emit>(mut em: E, select: u32, f: Fragment, from: Sources) -> Val {
+    match select {
+        4 => em.component(from.texture, 'a')
+        5 => em.component(from.raster, 'a')
+        6 => from.konst_alpha
+        7 => em.int(0)
+        _ => em.component(em.load_var(f.regs[select.to_u64()]), 'a')
+    }
+}
+
+priv fn colour_input<E: Emit>(mut em: E, select: u32, f: Fragment, from: Sources) -> Val {
+    match select {
+        8 => em.swizzle(from.texture, "rgb")
+        9 => em.splat(I32X3, em.component(from.texture, 'a'))
+        10 => em.swizzle(from.raster, "rgb")
+        11 => em.splat(I32X3, em.component(from.raster, 'a'))
+        12 => em.ints(I32X3, 255)
+        13 => em.ints(I32X3, 128)
+        14 => from.konst_colour
+        15 => em.ints(I32X3, 0)
+        _ => {
+            let reg = em.load_var(f.regs[(select / 2).to_u64()])
+            if select % 2 == 0 { em.swizzle(reg, "rgb") } else { em.splat(I32X3, em.component(reg, 'a')) }
+        }
+    }
+}
+
+/// A constant fraction, or one of the constant colours or their components.
+priv fn konst<E: Emit>(mut em: E, select: u32, colour: bool) -> Val {
+    let fractions: [i32; 8] = [255, 223, 191, 159, 128, 96, 64, 32]
+    if select >= 16 {
+        let c = em.component_at(em.uniform_at(.Constants, select % 4), (select - 16) / 4, "rgba")
+        return if colour { em.splat(I32X3, c) } else { c }
+    }
+    if colour && select >= 12 { return em.splat(I32X3, em.swizzle(em.uniform_at(.Constants, select - 12), "rgb")) }
+    lane(mut em, !colour, if select < 8 { fractions[select.to_u64()] } else { 0 })
+}
+
+priv fn coordinate<E: Emit>(mut em: E, f: Fragment, index: u64, coord: Coordinate) {
+    let base = em.let_value("base_coord", match coord.source {
+        .None => em.ints(I32X2, 0)
+        .Some(source) => f.st[source.to_u64()]
+    })
+    let wrapped = [wrap_axis(mut em, base, 'x', coord.wrap[0]), wrap_axis(mut em, base, 'y', coord.wrap[1])]
+    let result = em.declare_var("coord", I32X2, .Some(em.vec(I32X2, wrapped)))
+    if coord.offset is .Some(offset) { indirect_offset(mut em, f, result, base, offset) }
+    if coord.add_previous { em.add_assign(result, em.load_var(f.coords[index - 1])) }
+    let value = em.load_var(result)
+    if coord.add_previous || (coord.offset is .Some(_)) { value = em.coord24(value) }
+    em.assign_var(f.coords[index], value)
+}
+
+/// Adds an indirect sample, through one of the matrices, to `result`.
+priv fn indirect_offset<E: Emit>(mut em: E, f: Fragment, result: Var, base: Val, offset: Offset) {
+    let texel = match offset.sample {
+        .None => em.ints(I32X3, 0)
+        .Some(slot) => f.indirect[slot.to_u64()]
+    }
+    let bias: i32 = if offset.format == 0 { -128 } else { 1 }
+    let parts = [
+        em.int(if has(offset.bias, 0) { bias } else { 0 }), em.int(if has(offset.bias, 1) { bias } else { 0 })
+        em.int(if has(offset.bias, 2) { bias } else { 0 })
+    ]
+    let mask: i32 = match offset.format {
+        0 => 255
+        1 => 31
+        2 => 15
+        _ => 7
+    }
+    let masked = em.paren(em.bit_and(texel, em.ints(I32X3, mask)))
+    let ind = em.let_value("ind", em.add(masked, em.vec(I32X3, parts)))
+    let first = 2 * offset.matrix
+    let matrix_s = em.let_value("matrix_s", em.uniform_at(.Matrices, first))
+    let delta = if offset.kind == 0 {
+        let matrix_t = em.let_value("matrix_t", em.uniform_at(.Matrices, first + 1))
+        let dots = [em.dot(em.swizzle(matrix_s, "xyz"), ind), em.dot(em.swizzle(matrix_t, "xyz"), ind)]
+        em.shr(em.vec(I32X2, dots), em.uints(U32X2, 3))
+    } else {
+        em.shr(em.paren(em.scale_vec(base, em.component_at(ind, offset.kind - 1, "xyzw"))), em.uints(U32X2, 8))
+    }
+    delta = em.let_value("delta", delta)
+    let exponent = em.let_value("exponent", em.component(matrix_s, 'w'))
+    em.if_start(em.compare(.Lt, exponent, em.int(0)))
+    em.add_assign(result, em.shr(delta, em.splat(U32X2, em.negated_to_uint(exponent))))
+    em.else_if_start()
+    em.else_if_cond(em.compare(.Lt, exponent, em.int(24)))
+    em.add_assign(result, em.shl(delta, em.splat(U32X2, em.int_to_uint(exponent))))
+    em.end_if()
+}
+
+priv fn raster_input<E: Emit>(mut em: E, f: Fragment, raster: Raster, bump: Option<Bump>) -> Val {
+    let sampled = NO_VAL
+    if raster.channel == 5 || raster.channel == 6 {
+        sampled = em.let_value("bump", match bump {
+            .None => em.int(0)
+            .Some(b) => em.bit_and(em.component_at(f.indirect[b.sample.to_u64()], b.component - 1, "xyzw"), em.int(b.mask.to_i32()))
+        })
+    }
+    em.let_value("raster", match raster.channel {
+        0 | 1 => em.swizzle_packed(f.raster[raster.channel.to_u64()], raster.swap)
+        5 => em.splat(I32X4, sampled)
+        6 => em.splat(I32X4, em.bit_or(sampled, em.paren(em.shr(sampled, em.uint(5)))))
+        _ => em.ints(I32X4, 0)
+    })
+}
+
+/// One TEV stage. `capture_z` keeps its texel for the Z texture.
+priv fn stage_body<E: Emit>(mut em: E, mut f: Fragment, index: u64, stage: Stage, capture_z: bool) {
+    if stage.coord is .Some(_) { f.coords[index] = em.declare_var("coord$index", I32X2, .None) }
+    em.comment("TEV stage $index")
+    em.block_start()
+    if stage.coord is .Some(coord) { coordinate(mut em, f, index, coord) }
+    let textured = (stage.texture_swap is .Some(_)) && (stage.texture is .Some(_))
+    let map = stage.texture ?? 0
+    let use_anisotropy = textured && has(f.options.anisotropic_maps, map)
+    let replacement = textured && has(f.direct_maps, map)
+    let anisotropy = if use_anisotropy { f.options.anisotropy } else { 1 }
+    let texel = em.let_value("texel", sample_stage(mut em, f, index, stage, anisotropy, replacement))
+    if capture_z {
+        em.assign_var(f.z_texel, if use_anisotropy || replacement { sample_stage(mut em, f, index, stage, 1, false) } else { texel })
+    }
+    let texture = em.let_value("texture", match stage.texture_swap {
+        .None => texel
+        .Some(swap) => em.swizzle_packed(texel, swap)
+    })
+    let from = Sources { texture, raster: NO_VAL, konst_colour: NO_VAL, konst_alpha: NO_VAL }
+    if stage.raster is .Some(raster) { from.raster = raster_input(mut em, f, raster, stage.bump) }
+    if stage.konst_colour is .Some(select) { from.konst_colour = em.let_value("konst_colour", konst(mut em, select, true)) }
+    if stage.konst_alpha is .Some(select) { from.konst_alpha = em.let_value("konst_alpha", konst(mut em, select, false)) }
+    let colour_names: [str; 4] = ["colour_a", "colour_b", "colour_c", "colour_d"]
+    let alpha_names: [str; 4] = ["alpha_a", "alpha_b", "alpha_c", "alpha_d"]
+    let colour_selectors = selectors(stage.colour, false)
+    let alpha_selectors = selectors(stage.alpha, true)
+    let colour_args: [Val; 4] = [NO_VAL; 4]
+    let alpha_args: [Val; 4] = [NO_VAL; 4]
+    for i in 0..4 {
+        // The first three inputs are unsigned bytes; the last keeps its sign and range.
+        let colour = colour_input(mut em, colour_selectors[i], f, from)
+        if i < 3 { colour = em.bit_and(colour, em.ints(I32X3, 255)) }
+        colour_args[i] = em.let_value(colour_names[i], colour)
+        let alpha = alpha_input(mut em, alpha_selectors[i], f, from)
+        if i < 3 { alpha = em.bit_and(alpha, em.int(255)) }
+        alpha_args[i] = em.let_value(alpha_names[i], alpha)
+    }
+    let colour_result = operation(mut em, stage.colour, false, colour_args, colour_args)
+    let alpha_result = operation(mut em, stage.alpha, true, alpha_args, colour_args)
+    let colour_out = f.regs[field(stage.colour, 22, 3).to_u64()]
+    let alpha_out = f.regs[field(stage.alpha, 22, 3).to_u64()]
+    em.assign_var(colour_out, em.vec(I32X4, [colour_result, em.component(em.load_var(colour_out), 'a')]))
+    em.assign_var(alpha_out, em.vec(I32X4, [em.swizzle(em.load_var(alpha_out), "rgb"), alpha_result]))
+    em.block_end()
+}
+
+priv fn alpha_comparison<E: Emit>(mut em: E, result: Val, op: u32, which: u32) -> Val {
+    let relation: Compare = match op {
+        0 => return em.boolean(false)
+        7 => return em.boolean(true)
+        1 => .Lt
+        2 => .Eq
+        3 => .Le
+        4 => .Gt
+        5 => .Ne
+        _ => .Ge
+    }
+    em.compare(relation, em.component(result, 'a'), em.component_at(em.uniform(.AlphaRefs), which, "xyzw"))
+}
+
+priv fn alpha_test<E: Emit>(mut em: E, alpha: AlphaTest, result: Val) {
+    let .Compare { first, second, logic } = alpha else { return }
+    let a = alpha_comparison(mut em, result, first, 0)
+    let b = alpha_comparison(mut em, result, second, 1)
+    let op: Logic = match logic {
+        0 => .And
+        1 => .Or
+        2 => .Ne
+        _ => .Eq
+    }
+    em.if_start(em.negate(em.logical(op, em.paren(a), em.paren(b))))
+    em.discard()
+    em.end_if()
+}
+
+priv fn fog_blend<E: Emit>(mut em: E, fog: Fog, result: Val, z: Val) -> Val {
+    let params = em.uniform(.FogParams)
+    let fog_a = em.let_value("fog_a", em.zero_nan(em.component(params, 'x')))
+    let fog_c = em.let_value("fog_c", em.zero_nan(em.component(params, 'y')))
+    let eye = if fog.orthographic {
+        em.let_value("eye_z", em.div(em.mul(fog_a, em.to_float(z)), em.float(16777215.0)))
+    } else {
+        let fog_z = em.uniform(.FogZ)
+        let magnitude = em.component(fog_z, 'x')
+        let shifted = em.paren(em.shr(z, em.int_to_uint(em.component(fog_z, 'y'))))
+        let denominator = em.let_value("denominator", em.sub(magnitude, shifted))
+        let eye_z = em.declare_var("eye_z", F32, .Some(em.float(1.0)))
+        em.if_start(em.compare(.Ne, denominator, em.int(0)))
+        em.assign_var(eye_z, em.div(em.mul(fog_a, em.float(16777215.0)), em.to_float(denominator)))
+        em.end_if()
+        em.load_var(eye_z)
+    }
+    let one = em.float(1.0)
+    let f = em.let_value("f", em.clamp(em.zero_nan(em.sub(eye, fog_c)), em.float(0.0), one))
+    let minus_eight = em.float(-8.0)
+    let amount = match fog.kind {
+        4 => em.sub(one, em.exp2(em.mul(minus_eight, f)))
+        5 => em.sub(one, em.exp2(em.mul(em.mul(minus_eight, f), f)))
+        6 => em.exp2(em.mul(minus_eight, em.paren(em.sub(one, f))))
+        7 => {
+            let inverse = em.paren(em.sub(one, f))
+            em.exp2(em.mul(em.mul(minus_eight, inverse), inverse))
+        }
+        _ => f
+    }
+    let known = em.zero_nan(amount)
+    let factor = em.let_value("factor", em.to_int(em.floor(em.mul(em.float(256.0), known))))
+    let rgb = em.swizzle(result, "rgb")
+    let rest = em.paren(em.sub(em.int(256), factor))
+    let fog_rgb = em.swizzle(em.uniform(.FogColour), "rgb")
+    let blended = em.paren(em.add(em.mul(rgb, rest), em.mul(fog_rgb, factor)))
+    em.let_value("fogged", em.shr(blended, em.uints(U32X3, 8)))
+}
+
+/// The two-operand logic operations that blending cannot do.
+priv fn logic_colour<E: Emit>(mut em: E, op: u32, src: Val) -> Val {
+    let dst = em.let_value("dst_bits", em.to_int(em.round(em.mul(em.logic_previous(), em.float(255.0)))))
+    let mask = em.ints(I32X4, 255)
+    match op {
+        1 => em.bit_and(src, dst)
+        2 => em.bit_and(src, em.logic_xor(dst, mask))
+        4 => em.bit_and(em.logic_xor(src, mask), dst)
+        6 => em.logic_xor(src, dst)
+        7 => em.bit_or(src, dst)
+        8 => em.logic_xor(em.paren(em.bit_or(src, dst)), mask)
+        9 => em.logic_xor(em.logic_xor(src, dst), mask)
+        11 => em.bit_or(src, em.logic_xor(dst, mask))
+        13 => em.bit_or(em.logic_xor(src, mask), dst)
+        14 => em.logic_xor(em.paren(em.bit_and(src, dst)), mask)
+        _ => {
+            assert false
+            src
+        }
+    }
+}
+
+/// Repeats the top `width` bits of an 8-bit value below themselves.
+pub fn widen<E: Emit>(mut em: E, v: Val, width: u32) -> Val {
+    let shift = em.uint(8 - width)
+    let n = em.paren(em.shr(v, shift))
+    em.paren(em.bit_or(em.paren(em.shl(n, shift)), em.paren(em.shr(n, em.uint(2 * width - 8)))))
+}
+
+/// The texel coordinates the key reads: their gradients, and 7 fraction bits in 24-bit integers.
+priv fn coordinates<E: Emit>(mut em: E, mut f: Fragment, coords: u32) {
+    for index in 0u32..8 {
+        if !has(coords, index) { continue }
+        let at = index.to_u64()
+        let stq = em.input_stq(index)
+        let size = em.swizzle(em.uniform_at(.CoordSizes, index), "xy")
+        let texels = em.let_value("texels$index", em.regular_texels(stq, size))
+        f.dx[at] = em.let_value("dx$index", em.dpdx(texels))
+        f.dy[at] = em.let_value("dy$index", em.dpdy(texels))
+        f.st[at] = em.let_value("st$index", em.coord24(em.to_int(em.floor(em.mul(texels, em.float(128.0))))))
+    }
+}
+
+/// The Z texel as a 24-bit depth, before any bias.
+priv fn z_texel<E: Emit>(mut em: E, texel: Val, format: u32) -> Val {
+    match format {
+        0 => em.component(texel, 'a')
+        1 => em.paren(em.bit_or_list([byte_lane(mut em, texel, 'a', 8), em.component(texel, 'r')]))
+        _ => em.paren(em.bit_or_list([
+            byte_lane(mut em, texel, 'r', 16), byte_lane(mut em, texel, 'g', 8), em.component(texel, 'b')
+        ]))
+    }
+}
+
+/// Moves the pixel's 24 bits to the channels of RGBA6 from RGB8, or the other way round.
+priv fn repack<E: Emit>(mut em: E, pixel: Var, to_rgba6: bool) {
+    let loaded = em.load_var(pixel)
+    let parts = Vec.with_capacity<Val>(4)
+    if to_rgba6 {
+        for source in [(114u8, 16u32), (103, 8), (98, 0)] { parts.push(word_part(mut em, loaded, source.0, 0, source.1)) }
+    } else {
+        for source in [(114u8, 18u32), (103, 12), (98, 6), (97, 0)] { parts.push(word_part(mut em, loaded, source.0, 2, source.1)) }
+    }
+    let word = em.let_value("word", em.bit_or_list(parts))
+    let shifts: [u32; 4] = if to_rgba6 { [18, 12, 6, 0] } else { [16, 8, 0, 0] }
+    let channels: [Val; 4] = [NO_VAL; 4]
+    for i in 0..4 {
+        let moved = em.paren(em.shr(word, em.uint(shifts[i])))
+        let channel = em.bit_and(moved, em.int(if to_rgba6 { 63 } else { 255 }))
+        channels[i] = if to_rgba6 { em.shl(em.paren(channel), em.uint(2)) } else { channel }
+    }
+    em.assign_var(pixel, em.vec(I32X4, channels))
+}
+
+/// A channel at its place in the EFB's word, without its lowest `dropped` bits.
+priv fn word_part<E: Emit>(mut em: E, pixel: Val, letter: u8, dropped: u32, place: u32) -> Val {
+    let value = em.component(pixel, letter)
+    if dropped != 0 { value = em.paren(em.shr(value, em.uint(dropped))) }
+    if place != 0 { value = em.paren(em.shl(value, em.uint(place))) }
+    value
+}
+
+/// Rounds a colour to what the embedded framebuffer keeps in BP pixel format `format`.
+priv fn truncate_pixel<E: Emit>(mut em: E, pixel: Var, format: u32) {
+    if format == 1 {
+        let value = em.load_var(pixel)
+        let kept = em.paren(em.bit_and(value, em.ints(I32X4, 252)))
+        em.assign_var(pixel, em.bit_or(kept, em.paren(em.shr(value, em.uints(U32X4, 6)))))
+        return
+    }
+    if format == 2 {
+        let value = em.load_var(pixel)
+        let mask = em.vec_compact(I32X4, [em.int(248), em.int(252), em.int(248), em.int(0)])
+        let kept = em.paren(em.bit_and(value, mask))
+        let shift = em.vec_compact(U32X4, [em.uint(5), em.uint(6), em.uint(5), em.uint(0)])
+        em.assign_var(pixel, em.bit_or(kept, em.paren(em.shr(value, shift))))
+    }
+    em.set_component(pixel, 'a', em.int(255))
+}
+
+pub fn fragment_body<E: Emit>(mut em: E, key: Key, options: ModuleOptions) {
+    let efb = options.efb
+    let used = used_maps(key)
+    let writes_depth = writes_frag_depth(key, efb)
+    let f = Fragment {
+        options, direct_maps: if options.replacements { key.direct_colour_maps() } else { 0 }, lod_free_maps: key.lod_free_maps
+        dx: [NO_VAL; 8], dy: [NO_VAL; 8], st: [NO_VAL; 8], indirect: [NO_VAL; 4], raster: [NO_VAL; 2]
+        regs: [NO_VAR; 4], coords: [NO_VAR; 16], z_texel: NO_VAR
+    }
+    if key.alpha is .Fail { em.discard_always() }
+    coordinates(mut em, mut f, used.coords)
+    for slot in 0..4 {
+        let .Some(indirect) = key.indirect[slot] else { continue }
+        let base = match indirect.coord {
+            .Some(coord) => f.st[coord.to_u64()]
+            .None => em.ints(I32X2, 0)
+        }
+        let shift = em.vec(U32X2, [em.uint(indirect.shifts[0]), em.uint(indirect.shifts[1])])
+        let filter = Filter { anisotropy: 1, replacement: false, lod_free: has(key.lod_free_maps, indirect.map) }
+        let texel = sample(mut em, f, indirect.map, indirect.coord, em.shr(base, shift), indirect.shifts, filter)
+        f.indirect[slot] = em.let_value("indirect$slot", em.swizzle(texel, "abg"))
+    }
+    let rasters = VertexInputs.of(key).rasters
+    for index in 0u32..2 {
+        if !has(rasters, index) { continue }
+        let whole = em.to_int(em.floor(em.input_raster(index)))
+        f.raster[index.to_u64()] = em.let_value("raster$index", em.bit_and(whole, em.ints(I32X4, 255)))
+    }
+    for index in 0u32..4 {
+        f.regs[index.to_u64()] = em.declare_var("reg$index", I32X4, .Some(em.uniform_at(.Colours, index)))
+    }
+    if key.z_texture is .Some(_) { f.z_texel = em.declare_var("z_texel", I32X4, .None) }
+    let count = key.stages.len()
+    for index in 0..count {
+        stage_body(mut em, mut f, index, key.stages[index], (key.z_texture is .Some(_)) && index + 1 == count)
+    }
+    let last = key.stages[count - 1]
+    let rgb = em.swizzle(em.load_var(f.regs[field(last.colour, 22, 3).to_u64()]), "rgb")
+    let alpha = em.component(em.load_var(f.regs[field(last.alpha, 22, 3).to_u64()]), 'a')
+    let result = em.let_value("result", em.bit_and(em.vec(I32X4, [rgb, alpha]), em.ints(I32X4, 255)))
+    alpha_test(mut em, key.alpha, result)
+
+    let adds_z = match key.z_texture {
+        .Some(texture) => texture.op == 1
+        .None => false
+    }
+    let needs_z = (key.fog is .Some(_)) || efb.truncate_depth
+    let fragment_z = NO_VAL
+    if needs_z || adds_z {
+        let input = if options.multisampled && writes_depth { em.input_sample_depth() } else { em.input_position_z() }
+        let scaled = em.mul(em.clamp(input, em.float(0.0), em.float(1.0)), em.float(16777215.0))
+        let whole = em.to_int(em.add(scaled, em.float(0.5)))
+        fragment_z = em.let_value("fragment_z", em.min(em.int_hex(0xffffff), whole))
+    }
+    let z = NO_VAL
+    if key.z_texture is .Some(texture) {
+        let sum = em.add(z_texel(mut em, em.load_var(f.z_texel), texture.format), em.component(em.uniform(.ZOffset), 'x'))
+        if adds_z { sum = em.add(sum, fragment_z) }
+        z = em.let_value("z", em.bit_and(em.paren(sum), em.int_hex(0xffffff)))
+    } else if needs_z {
+        z = em.let_value("z", fragment_z)
+    }
+    let shaded = result
+    if key.fog is .Some(fog) {
+        shaded = em.vec(I32X4, [fog_blend(mut em, fog, result, z), em.component(result, 'a')])
+    }
+    let pixel = em.declare_var("pixel", I32X4, .Some(shaded))
+    if efb.logic_constant is .Some(value) {
+        em.assign_var(pixel, em.ints(I32X4, value.to_i32()))
+    } else if efb.invert_source {
+        em.assign_var(pixel, em.sub(em.ints(I32X4, 255), em.load_var(pixel)))
+    }
+    if efb.repack { repack(mut em, pixel, efb.format == Option.Some(1)) }
+    if em.logic_op() != 0 { em.assign_var(pixel, logic_colour(mut em, em.logic_op(), em.load_var(pixel))) }
+    if efb.constant_alpha { em.set_component(pixel, 'a', em.component(em.uniform(.AlphaRefs), 'z')) }
+    if efb.format is .Some(format) { truncate_pixel(mut em, pixel, format) }
+
+    let output = em.div(em.to_float(em.load_var(pixel)), em.float(255.0))
+    if em.dual_source() {
+        // Blending reads the original alpha while the target stores its own.
+        let original = em.let_value("original", output)
+        em.declare_dual()
+        em.store_secondary(original)
+        let stored = widen(mut em, em.int_to_uint(em.component(em.uniform(.AlphaRefs), 'z')), 6)
+        let alpha = em.div(em.to_float(stored), em.float(255.0))
+        output = em.vec(F32X4, [em.swizzle(original, "rgb"), alpha])
+    }
+    if !writes_depth {
+        em.return_outputs(output, .None)
+        return
+    }
+    let depth = if efb.colour_from_depth {
+        let value = em.load_var(pixel)
+        em.paren(em.bit_or_list([
+            byte_lane(mut em, value, 'r', 16), byte_lane(mut em, value, 'g', 8), em.component(value, 'b')
+        ]))
+    } else if efb.truncate_depth {
+        em.paren(em.bit_and(z, em.int_hex(0xffff00)))
+    } else {
+        z
+    }
+    em.return_outputs(output, .Some(em.normalize_depth(depth)))
+}

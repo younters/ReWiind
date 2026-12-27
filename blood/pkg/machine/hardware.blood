@@ -1,0 +1,338 @@
+/// Calls of the devices, and the schedule of what is due when.
+namespace machine
+
+/// What stands in for the index of a deadline when there is none.
+pub const NO_DEVICE: u64 = 18
+/// The deadline at which the system software takes a request.
+priv const REQUEST_EVENT: u64 = 5
+
+priv const NO_REQUESTS: hw.Requests = hw.Requests {}
+
+@inline
+pub fn Machine.device_due<S: render.Sink>(machine: Machine<S>) -> u64 {
+    if machine.first_due == NO_DEVICE { NEVER } else { machine.due[machine.first_due] }
+}
+
+/// The earliest deadline apart from the DSP's processor.
+@inline
+fn Machine.other_due<S: render.Sink>(machine: Machine<S>) -> u64 {
+    if machine.first_device == NO_DEVICE { NEVER } else { machine.due[machine.first_device] }
+}
+
+/// Comes before every call that may change a device, at the cycle `time`.
+@inline
+pub fn Machine.before_devices<S: render.Sink>(mut machine: Machine<S>, time: u64) {
+    machine.cancel(GATHER)
+    machine.devices.cx.time = time
+}
+
+/// Comes after a block for the graphics port that changed no cause of an interrupt and no deadline.
+/// The graphics hardware asks for nothing else that `after_devices` looks at.
+@inline
+pub fn Machine.after_block<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    if machine.devices.renderer_full() { machine.renderer_full = true }
+    if machine.yielded || machine.renderer_full { machine.suspend() }
+    machine.update_mask(cpu)
+}
+
+/// Comes after any other, and does what the devices asked for.
+@inline
+pub fn Machine.after_devices<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) {
+    let requests = machine.devices.cx.machine.requests
+    if requests != NO_REQUESTS {
+        machine.devices.cx.machine.requests = NO_REQUESTS
+        if requests.yield_now { machine.yielded = true }
+        if requests.format_refused is .Some(path) { machine.set_stop(.FormatRefused(path.text())) }
+        else if requests.launch_disc is .Some(code) { machine.set_stop(.LaunchDisc(code)) }
+        else if requests.launch is .Some(title) { machine.set_stop(.Launch(title)) }
+        else if requests.stop is .Some((action, argument)) { machine.set_stop(.Stm(action, argument)) }
+    }
+    if machine.devices.renderer_full() { machine.renderer_full = true }
+    if machine.yielded || machine.renderer_full { machine.suspend() }
+    machine.devices.refresh_interrupt()
+    machine.line = machine.devices.interrupt()
+    machine.update_mask(cpu)
+}
+
+/// Follows a call after which any deadline can be another.
+pub fn Machine.finish_devices<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) needs { hw.Host } {
+    machine.after_devices(cpu)
+    machine.start_worker(cpu)
+    machine.refresh_schedule(mut cpu)
+}
+
+/// Asks the devices for their deadlines. `after_devices` has already asked for the interrupt line.
+pub fn Machine.refresh_schedule<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) {
+    machine.cancel(GATHER)
+    let deadlines = machine.devices.next_events()
+    deadlines[PROCESSOR_DEADLINE] = machine.clamp_processor(mut cpu, deadlines[PROCESSOR_DEADLINE])
+    let first = machine.first_device
+    // What was served has no deadline until it gets its next one here.
+    let search = first != NO_DEVICE && machine.due[first] == NEVER
+    for index in 0..DEADLINES {
+        if machine.due[index] == deadlines[index] { continue }
+        machine.set_due(index, deadlines[index])
+        if index == PROCESSOR_DEADLINE { continue }
+        if index == first { search = true } else if deadlines[index] != NEVER && (first == NO_DEVICE || machine.due_before(index, first)) { first = index }
+    }
+    machine.schedule_dirty = false
+    if search { return machine.find_first_due() }
+    machine.first_device = first
+    machine.include_processor()
+}
+
+/// Finds the earliest deadlines. Equal ones go in the order they were set.
+pub fn Machine.find_first_due<S: render.Sink>(mut machine: Machine<S>) {
+    let first = NO_DEVICE
+    for index in 0..DEADLINES {
+        if index == PROCESSOR_DEADLINE || machine.due[index] == NEVER { continue }
+        if first == NO_DEVICE || machine.due_before(index, first) { first = index }
+    }
+    machine.first_device = first
+    machine.include_processor()
+}
+
+@inline
+fn Machine.due_before<S: render.Sink>(machine: Machine<S>, a: u64, b: u64) -> bool {
+    machine.due[a] < machine.due[b] || (machine.due[a] == machine.due[b] && machine.due_ids[a] < machine.due_ids[b])
+}
+
+@inline
+fn Machine.include_processor<S: render.Sink>(mut machine: Machine<S>) {
+    let first = machine.first_device
+    let processor = machine.due[PROCESSOR_DEADLINE] != NEVER
+        && (first == NO_DEVICE || machine.due_before(PROCESSOR_DEADLINE, first))
+    machine.first_due = if processor { PROCESSOR_DEADLINE } else { first }
+}
+
+/// Sets a deadline. One that stays the same keeps its place among equal ones.
+@inline
+fn Machine.set_due<S: render.Sink>(mut machine: Machine<S>, index: u64, deadline: u64) {
+    if machine.due[index] == deadline { return }
+    machine.cancel(ENABLE)
+    machine.due[index] = deadline
+    if deadline != NEVER { machine.due_ids[index] = machine.take_id() }
+}
+
+pub fn Machine.take_id<S: render.Sink>(mut machine: Machine<S>) -> u64 {
+    let id = machine.next_id
+    machine.next_id += 1
+    id
+}
+
+/// Adds an event from outside.
+pub fn Machine.schedule<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, time: u64, event: Event) {
+    machine.cancel(QUIET)
+    machine.flow.clock.decrementer_deadline = 0
+    let id = machine.take_id()
+    let at = machine.events.len()
+    machine.events.push(ScheduledEvent { time, id, event })
+    while at > 0 && machine.events[at - 1].time > time {
+        machine.events.swap(at - 1, at)
+        at -= 1
+    }
+    machine.reclamp_processor(mut cpu)
+    machine.flow.limits_dirty = true
+}
+
+// The DSP's processor.
+
+/// How it ran.
+@derive(Copy)
+priv struct ProcessorRun {
+    /// Its own next deadline, or `NEVER`.
+    next: u64
+    /// Whether another deadline or the interrupt line may have changed.
+    changed: bool
+}
+
+/// Runs it as its deadline comes, or earlier when the CPU looks at it.
+pub fn Machine.run_processor_deadline<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, time: u64) needs { hw.Host } {
+    if machine.devices.cx.memory.tracked() {
+        machine.before_devices(time)
+        machine.advance_worker(cpu, false)
+        return machine.refresh_schedule(mut cpu)
+    }
+    let run = machine.call_processor(cpu, time)
+    if run.changed || machine.schedule_dirty { return machine.refresh_schedule(mut cpu) }
+    let next = machine.clamp_processor(mut cpu, run.next)
+    machine.set_due(PROCESSOR_DEADLINE, next)
+    machine.include_processor()
+}
+
+@inline
+fn Machine.call_processor<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, time: u64) -> ProcessorRun needs { hw.Host } {
+    machine.before_devices(time)
+    let next_device = machine.other_due()
+    let (next, changed) = machine.devices.run_sound(next_device)
+    machine.after_devices(cpu)
+    ProcessorRun { next, changed }
+}
+
+/// Runs it up to `time` for a load of compiled code. Returns whether that code must return after
+/// the load, to compute the deadlines anew with a clock in sync.
+pub fn Machine.run_processor_for_poll<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, time: u64) -> bool needs { hw.Host } {
+    let mask = machine.flow.mask
+    let run = machine.call_processor(cpu, time)
+    run.changed || run.next != machine.due[PROCESSOR_DEADLINE] || machine.schedule_dirty
+        || mask != machine.flow.mask || machine.held_up()
+}
+
+/// Collects the quantum of a DSP on a worker, and starts the next one with `launch`.
+fn Machine.advance_worker<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, launch: bool) needs { hw.Host } {
+    let failure: Option<str> = .None
+    if machine.devices.advance_quantum(mut machine.executor, launch) is .Err(reason) { failure = .Some(reason) }
+    machine.after_devices(cpu)
+    if failure is .Some(reason) { machine.set_stop(.Fatal(reason)) }
+}
+
+/// Starts the worker's next quantum if it waits for that. Returns whether it did.
+pub fn Machine.start_worker<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu) -> bool needs { hw.Host } {
+    if !machine.devices.cx.memory.tracked() || !machine.devices.sound.quantum_ready() { return false }
+    machine.before_devices(machine.flow.time)
+    machine.advance_worker(cpu, true)
+    true
+}
+
+/// Waits for the worker, before the state is saved or it goes.
+pub fn Machine.drain_worker<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) needs { hw.Host } {
+    if !machine.devices.cx.memory.tracked() { return }
+    machine.before_devices(machine.flow.time)
+    machine.advance_worker(cpu, false)
+    machine.refresh_schedule(mut cpu)
+}
+
+/// While each step of the DSP is due at its own cycle, the CPU is serviced at every one, and takes
+/// an interrupt at the first step after it became pending (spec 05 section 4). The DSP runs in
+/// batches all the same, so its deadline comes back to the step where such a service could do
+/// something: at once with an interrupt pending, else at the decrementer's underflow or the next
+/// event, rounded down to a step.
+fn Machine.clamp_processor<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> u64 {
+    let .Some(step) = machine.devices.sound_slot(machine.flow.time) else { return deadline }
+    if deadline <= step { return deadline }
+    let enabled = cpu.msr & ppc.MSR_EE != 0
+    let limit = NEVER
+    if machine.resets || (enabled && machine.interrupt_waits()) { limit = 0 } else if enabled {
+        machine.sync_clock(mut cpu)
+        limit = machine.decrementer_deadline(cpu)
+    }
+    if !machine.events.is_empty() { limit = least(limit, machine.events[0].time) }
+    // An instruction across a step is serviced at its end.
+    limit = limit.saturating_sub(machine.config.cycles_per_instruction.to_u64())
+    if limit <= step { return step }
+    least(deadline, step.saturating_add((limit - step) / PROCESSOR_STEP * PROCESSOR_STEP))
+}
+
+/// Brings the DSP's deadline forward after a change of what `clamp_processor` reads.
+pub fn Machine.reclamp_processor<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) {
+    let deadline = machine.due[PROCESSOR_DEADLINE]
+    if deadline == NEVER { return }
+    let clamped = machine.clamp_processor(mut cpu, deadline)
+    if clamped >= deadline { return }
+    machine.set_due(PROCESSOR_DEADLINE, clamped)
+    machine.include_processor()
+    machine.flow.limits_dirty = true
+}
+
+/// At the end of a run, brings a DSP that steps with the CPU to where single steps would have.
+pub fn Machine.catch_up_processor<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) needs { hw.Host } {
+    let due = machine.due[PROCESSOR_DEADLINE]
+    if due == NEVER || due <= machine.flow.time { return }
+    let .Some(step) = machine.devices.sound_step() else { return }
+    if step > machine.flow.time { return }
+    machine.before_devices(machine.flow.time)
+    machine.devices.catch_up_sound()
+    machine.after_devices(cpu)
+    machine.refresh_schedule(mut cpu)
+}
+
+// Interrupts and events.
+
+/// Serves everything that is due between two instructions, and takes an interrupt.
+pub fn Machine.service<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) needs { hw.Host } {
+    machine.sync_clock(mut cpu)
+    if machine.stop.is_some() { return }
+    machine.flow.interval = 0
+    if (machine.device_due() <= machine.flow.time || !machine.events.is_empty()) && !machine.serve_due(mut cpu) { return }
+    // The changed pages of this boundary's devices go with the new quantum.
+    if machine.start_worker(cpu) { machine.refresh_schedule(mut cpu) }
+    if machine.resets {
+        machine.resets = false
+        machine.exception(mut cpu, .Reset, cpu.pc)
+    } else if cpu.msr & ppc.MSR_EE != 0 {
+        if machine.external || machine.line { machine.exception(mut cpu, .External, cpu.pc) }
+        else if machine.flow.clock.decrementer_pending != 0 {
+            machine.flow.clock.decrementer_pending = 0
+            machine.exception(mut cpu, .Decrementer, cpu.pc)
+        }
+    }
+    machine.reclamp_processor(mut cpu)
+}
+
+/// Runs what is due. It may ask for a disc read.
+fn Machine.run_event<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, index: u64) -> Option<hw.ReadRequest> needs { hw.Host } {
+    if index == REQUEST_EVENT && machine.devices.cx.machine.transport.on {
+        machine.devices.cx.machine.back_chain = machine.back_chain(cpu, 16)
+    }
+    machine.devices.run_event(index)
+}
+
+/// Returns false when the run ends.
+fn Machine.serve_due<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu) -> bool needs { hw.Host } {
+    loop {
+        let now = machine.flow.time
+        let index = if machine.device_due() <= now { machine.first_due } else { NO_DEVICE }
+        if machine.event_comes_first(index) {
+            let event = machine.events[0].event
+            machine.drop_first_event()
+            match event {
+                .External(level) => {
+                    machine.external = level
+                    machine.cancel(ENABLE)
+                }
+                .Reset => {
+                    machine.resets = true
+                    machine.cancel(QUIET)
+                }
+            }
+            continue
+        }
+        if index == NO_DEVICE || machine.yielded { return true }
+        let time = machine.due[index]
+        machine.due[index] = NEVER
+        if index == PROCESSOR_DEADLINE { machine.run_processor_deadline(mut cpu, time) } else {
+            let worker = machine.devices.cx.memory.tracked()
+            machine.before_devices(time)
+            let request = machine.run_event(cpu, index)
+            if worker {
+                machine.after_devices(cpu)
+                machine.refresh_schedule(mut cpu)
+            } else { machine.finish_devices(mut cpu) }
+            if request is .Some(read) {
+                machine.set_stop(.Waiting(read))
+                return false
+            }
+        }
+        if machine.stop.is_some() { return false }
+        if machine.devices.frame_shown || hw.Outlet.interrupts() {
+            machine.devices.frame_shown = false
+            if hw.Outlet.wants_control() {
+                machine.yielded = true
+                machine.suspend()
+            }
+        }
+    }
+}
+
+fn Machine.event_comes_first<S: render.Sink>(machine: Machine<S>, index: u64) -> bool {
+    if machine.events.is_empty() { return false }
+    let first = machine.events[0]
+    if first.time > machine.flow.time { return false }
+    index == NO_DEVICE || first.time < machine.due[index]
+        || (first.time == machine.due[index] && first.id < machine.due_ids[index])
+}
+
+fn Machine.drop_first_event<S: render.Sink>(mut machine: Machine<S>) {
+    for i in 1..machine.events.len() { machine.events[i - 1] = machine.events[i] }
+    machine.events.truncate(machine.events.len() - 1)
+}

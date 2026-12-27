@@ -1,0 +1,343 @@
+/// The GPU-free back end. It runs nothing, completes each submission at once, fills read slots
+/// with zeros, and hashes every list in a canonical form: ids renumbered in order of first use,
+/// ring spans replaced by the bytes they hold, and the uniform bytes each draw sees. Two lists
+/// that ask the GPU for the same work hash the same, whatever ids and ring offsets the renderer
+/// happened to use. A submitted list may name no texture that was let go: that traps in a test, as with
+/// a real device, and is counted in a player's program, where nothing is drawn with it.
+namespace gfx
+
+priv struct Slot { size: u32 = 0, state: ReadState = .Idle, bytes: Vec<u8> = Vec.new() }
+
+pub struct Null {
+    textures: Ids<Texture>
+    samplers: Ids<Sampler>
+    pipelines: Ids<Pipeline>
+    shaders: Ids<Shader>
+    read_ids: Ids<ReadSlot>
+    slots: Vec<Slot>
+    settled: std.VecDeque<Settlement>
+    /// Let go since the last `release_deferred`.
+    releases: Vec<Texture>
+    /// Whether a list that names a texture let go before traps.
+    traps: bool
+    /// How often one did, if it does not.
+    pub lost: u64
+    submitted: u64
+    /// The canonical hash of the last submitted list.
+    pub last_hash: u64
+    /// A hash over every list submitted so far.
+    pub running_hash: u64
+}
+
+pub fn Null.new() -> Null {
+    Null {
+        textures: Ids.new(), samplers: Ids.new(), pipelines: Ids.new(), shaders: Ids.new(), read_ids: Ids.new()
+        slots: Vec.new(), settled: std.VecDeque.new(), releases: Vec.new(), traps: true, lost: 0, submitted: 0, last_hash: 0, running_hash: 0
+    }
+}
+
+/// For a player's program, which goes on.
+pub fn Null.for_players() -> Null { Null { traps: false, ..Null.new() } }
+
+priv fn Null.slot(gpu: Null, id: ReadSlot) -> u64 {
+    assert gpu.read_ids.valid(id)
+    id.slot()
+}
+
+pub fn Null.about(gpu: Null) -> Kind {
+    Kind { language: .Wgsl, blocking_wait: true, mapped_rings: false, background_compile: false, presenter_thread: false }
+}
+pub fn Null.caps(gpu: Null) -> Caps { Caps {} }
+pub fn Null.limit(gpu: Null, which: Limit) -> u32 {
+    match which {
+        .MaxTextureSize => 8192
+        .UniformAlignment => 256
+    }
+}
+pub fn Null.create_texture(mut gpu: Null, desc: TextureDesc) -> Texture { gpu.textures.alloc() }
+pub fn Null.release_texture(mut gpu: Null, id: Texture, destroy: bool) { if !id.is_none() { gpu.releases.push(id) } }
+pub fn Null.surface_format(gpu: Null) -> Option<Format> { .Some(.Bgra8) }
+pub fn Null.acquire_surface(mut gpu: Null) -> Texture { gpu.textures.alloc() }
+pub fn Null.release_surface(mut gpu: Null, id: Texture) { gpu.textures.release(id) }
+pub fn Null.create_sampler(mut gpu: Null, desc: SamplerDesc) -> Sampler { gpu.samplers.alloc() }
+pub fn Null.release_sampler(mut gpu: Null, id: Sampler) { if !id.is_none() { gpu.samplers.release(id) } }
+pub fn Null.create_shader(mut gpu: Null, code: ShaderCode) -> Shader { gpu.shaders.alloc() }
+pub fn Null.destroy_shader(mut gpu: Null, id: Shader) { if !id.is_none() { gpu.shaders.release(id) } }
+pub fn Null.create_pipeline(mut gpu: Null, desc: PipelineDesc) -> Pipeline { gpu.pipelines.alloc() }
+pub fn Null.create_pipeline_async(mut gpu: Null, desc: PipelineDesc, ticket: u64) {
+    let id = gpu.pipelines.alloc()
+    gpu.settled.push_back(Settlement { ticket, value: id.bits })
+}
+/// The pipelines there are now, for tests.
+pub fn Null.live_pipelines(gpu: Null) -> u64 { gpu.pipelines.live.to_u64() }
+pub fn Null.release_pipeline(mut gpu: Null, id: Pipeline) { if !id.is_none() { gpu.pipelines.release(id) } }
+pub fn Null.push_error_scope(mut gpu: Null, filter: ErrorFilter) {}
+pub fn Null.pop_error_scope(mut gpu: Null, ticket: u64) { gpu.settled.push_back(Settlement { ticket }) }
+pub fn Null.on_submitted_work_done(mut gpu: Null, ticket: u64) { gpu.settled.push_back(Settlement { ticket }) }
+pub fn Null.next_settlement(mut gpu: Null) -> Option<Settlement> {
+    gpu.settled.pop_front()
+}
+pub fn Null.release_deferred(mut gpu: Null) {
+    for id in gpu.releases { gpu.textures.release(id) }
+    gpu.releases.clear()
+}
+pub fn Null.create_read_slot(mut gpu: Null, size: u32) -> ReadSlot {
+    let id = gpu.read_ids.alloc()
+    while gpu.slots.len() <= id.slot() { gpu.slots.push(Slot {}) }
+    gpu.slots[id.slot()] = Slot { size }
+    id
+}
+pub fn Null.destroy_read_slot(mut gpu: Null, id: ReadSlot) {
+    gpu.slots[gpu.slot(id)] = Slot {}
+    gpu.read_ids.release(id)
+}
+pub fn Null.read_size(gpu: Null, id: ReadSlot) -> u32 { gpu.slots[gpu.slot(id)].size }
+pub fn Null.read_state(mut gpu: Null, id: ReadSlot) -> ReadState { gpu.slots[gpu.slot(id)].state }
+pub fn Null.take_read(mut gpu: Null, id: ReadSlot) -> Vec<u8> {
+    let at = gpu.slot(id)
+    gpu.slots[at].state = .Idle
+    std.mem.take(mut gpu.slots[at].bytes)
+}
+pub fn Null.on_read(mut gpu: Null, id: ReadSlot, ticket: u64) { gpu.settled.push_back(Settlement { ticket }) }
+pub fn Null.submit(mut gpu: Null, list: List) -> u64 {
+    gpu.submitted += 1
+    let (hash, textures) = read_list(list)
+    for bits in textures {
+        if gpu.textures.valid(Texture { bits }) { continue }
+        assert !gpu.traps
+        gpu.lost += 1
+    }
+    gpu.last_hash = hash
+    let running = std.crypto.Sha256.new()
+    let hashes: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut hashes, 0, gpu.running_hash)
+    std.bytes.store_u64_le_slice(mut hashes, 8, gpu.last_hash)
+    running.update(hashes)
+    gpu.running_hash = first_word(running.finish())
+    let at: u64 = 0
+    while next_record(list.words, mut at) is .Some(record) {
+        if record is .Read(read) {
+            let slot = gpu.slot(read.slot)
+            let bytes = Vec.new<u8>()
+            bytes.resize_u8(gpu.slots[slot].size.to_u64(), 0)
+            gpu.slots[slot].bytes = move bytes
+            gpu.slots[slot].state = .Ready
+        }
+    }
+    gpu.submitted
+}
+pub fn Null.completed(mut gpu: Null) -> u64 { gpu.submitted }
+pub fn Null.poll(mut gpu: Null, block: bool) {}
+pub fn Null.wait(mut gpu: Null, serial: u64) { assert serial <= gpu.submitted }
+
+/// The null back end over a `Null` the caller keeps, so it can read the hashes.
+pub layer NullGpu(gpu: std.sync.Shared<std.sync.Mutex<Null>>): Gpu {
+    fn about() -> Kind { gpu.with_mutex { mut g => g.about() } }
+    fn caps() -> Caps { gpu.with_mutex { mut g => g.caps() } }
+    fn limit(which: Limit) -> u32 { gpu.with_mutex { mut g => g.limit(which) } }
+    fn create_texture(desc: TextureDesc) -> Texture { gpu.with_mutex { mut g => g.create_texture(desc) } }
+    fn release_texture(id: Texture, destroy: bool) { gpu.with_mutex { mut g => g.release_texture(id, destroy) } }
+    fn surface_format() -> Option<Format> { gpu.with_mutex { mut g => g.surface_format() } }
+    fn acquire_surface() -> Texture { gpu.with_mutex { mut g => g.acquire_surface() } }
+    fn release_surface(id: Texture) { gpu.with_mutex { mut g => g.release_surface(id) } }
+    fn create_sampler(desc: SamplerDesc) -> Sampler { gpu.with_mutex { mut g => g.create_sampler(desc) } }
+    fn release_sampler(id: Sampler) { gpu.with_mutex { mut g => g.release_sampler(id) } }
+    fn create_shader(code: ShaderCode) -> Shader { gpu.with_mutex { mut g => g.create_shader(code) } }
+    fn destroy_shader(id: Shader) { gpu.with_mutex { mut g => g.destroy_shader(id) } }
+    fn create_pipeline(desc: PipelineDesc) -> Pipeline { gpu.with_mutex { mut g => g.create_pipeline(desc) } }
+    fn create_pipeline_async(desc: PipelineDesc, ticket: u64) { gpu.with_mutex { mut g => g.create_pipeline_async(desc, ticket) } }
+    fn release_pipeline(id: Pipeline) { gpu.with_mutex { mut g => g.release_pipeline(id) } }
+    fn push_error_scope(filter: ErrorFilter) { gpu.with_mutex { mut g => g.push_error_scope(filter) } }
+    fn pop_error_scope(ticket: u64) { gpu.with_mutex { mut g => g.pop_error_scope(ticket) } }
+    fn on_submitted_work_done(ticket: u64) { gpu.with_mutex { mut g => g.on_submitted_work_done(ticket) } }
+    fn next_settlement() -> Option<Settlement> { gpu.with_mutex { mut g => g.next_settlement() } }
+    fn release_deferred() { gpu.with_mutex { mut g => g.release_deferred() } }
+    fn create_read_slot(size: u32) -> ReadSlot { gpu.with_mutex { mut g => g.create_read_slot(size) } }
+    fn destroy_read_slot(id: ReadSlot) { gpu.with_mutex { mut g => g.destroy_read_slot(id) } }
+    fn read_size(id: ReadSlot) -> u32 { gpu.with_mutex { mut g => g.read_size(id) } }
+    fn read_state(id: ReadSlot) -> ReadState { gpu.with_mutex { mut g => g.read_state(id) } }
+    fn take_read(id: ReadSlot) -> Vec<u8> { gpu.with_mutex { mut g => g.take_read(id) } }
+    fn on_read(id: ReadSlot, ticket: u64) { gpu.with_mutex { mut g => g.on_read(id, ticket) } }
+    fn submit(list: List) -> u64 { gpu.with_mutex { mut g => g.submit(list) } }
+    fn completed() -> u64 { gpu.with_mutex { mut g => g.completed() } }
+    fn give_way() {}
+    fn rest() {}
+    fn poll(block: bool) { gpu.with_mutex { mut g => g.poll(block) } }
+    fn wait(serial: u64) { gpu.with_mutex { mut g => g.wait(serial) } }
+}
+
+priv fn first_word(digest: [u8; 32]) -> u64 { std.bytes.load_u64_le(digest, 0) }
+
+/// Numbers ids of one kind in order of first use within a list.
+priv struct Renumber { seen: Map<u32, u32> = Map.new() }
+
+priv fn Renumber.get(mut r: Renumber, word: u32) -> u32 {
+    if word == 0 { return 0 }
+    if r.seen.lookup(word) is .Some(known) { return known }
+    let next = r.seen.len().to_u32() + 1
+    r.seen.insert(word, next)
+    next
+}
+
+/// Gathers the canonical bytes, so the hash sees few large pieces.
+priv struct Canon {
+    sha: std.crypto.Sha256
+    pending: Vec<u8>
+    textures: Renumber = Renumber {}
+    pipelines: Renumber = Renumber {}
+    samplers: Renumber = Renumber {}
+    slots: Renumber = Renumber {}
+}
+
+priv fn Canon.flush(mut c: Canon) {
+    c.sha.update(c.pending)
+    c.pending.clear()
+}
+
+priv fn Canon.words(mut c: Canon, values: [u32]) {
+    for value in values { c.pending.push_u32_le(value) }
+    if c.pending.len() >= 4096 { c.flush() }
+}
+
+priv fn Canon.bytes(mut c: Canon, bytes: [u8]) {
+    c.flush()
+    c.sha.update(bytes)
+}
+
+priv fn Canon.floats(mut c: Canon, values: [f32]) { for value in values { c.words([value.to_bits()]) } }
+
+priv fn Canon.rect(mut c: Canon, r: Rect) { c.words([r.x, r.y, r.width, r.height]) }
+
+/// Hashes an entry whose resource is `id`.
+priv fn Canon.entry(mut c: Canon, e: Entry, a: u32) {
+    let id = match e.kind {
+        .Texture => c.textures.get(e.id)
+        .Sampler => c.samplers.get(e.id)
+        .Uniform | .Params => 0
+    }
+    c.words([e.binding, e.kind.index().to_u32(), id, a, e.b])
+}
+
+/// Nothing may draw outside a pass's area. It changes no pixel, so it is not hashed.
+priv fn inside(area: Rect, r: Rect) -> bool { area.is_empty() || area.around(r) == area }
+
+/// The canonical hash of `list`, reading its host spans.
+pub fn list_hash(list: List) -> u64 { read_list(list).0 }
+
+/// The hash, and the textures the list names.
+priv fn read_list(list: List) -> (u64, Vec<u32>) {
+    let c = Canon { sha: std.crypto.Sha256.new(), pending: Vec.with_capacity<u8>(8192) }
+    let uniform: Option<Entry> = .None
+    let uniform_offset: u32 = 0
+    let host = list.host
+    let area = Rect { width: 0, height: 0 }
+    let at: u64 = 0
+    while at < list.words.len() {
+        c.pending.push_byte((list.words[at] & 0xff).to_u8())
+        let .Some(record) = next_record(list.words, mut at) else { break }
+        match record {
+            .Texture { id, desc } => {
+                c.words([
+                    c.textures.get(id.bits), desc.width, desc.height, desc.levels, desc.samples
+                    desc.format.index().to_u32(), desc.roles & 31
+                ])
+            }
+            .Destroy { id } => c.words([c.textures.get(id.bits)])
+            .Upload(u) => {
+                c.words([c.textures.get(u.texture.bits), u.level])
+                c.rect(u.rect)
+                c.words([u.bytes_per_row])
+                c.bytes(host.range(.Upload, u.chunk, u.offset, upload_size(u.rect, u.bytes_per_row)))
+            }
+            .Pass(p) => {
+                area = p.area
+                let clears = p.colour_start is .Clear
+                let depth = if p.depth_start is .Clear { p.clear_depth } else { 0.0 }
+                let colour_id = c.textures.get(p.colour.bits)
+                c.words([
+                    colour_id, p.colour_mip, c.textures.get(p.depth.bits), p.colour_start.index().to_u32()
+                    p.colour_end.index().to_u32(), p.depth_start.index().to_u32(), p.depth_end.index().to_u32(), depth.to_bits()
+                ])
+                for value in p.clear_colour {
+                    let bits: u64 = if clears { value.to_bits() } else { 0 }
+                    c.words([(bits & 0xffffffff).to_u32(), (bits >> 32).to_u32()])
+                }
+            }
+            .EndPass => {}
+            .Pipeline { id, depth } => c.words([c.pipelines.get(id.bits), depth.word()])
+            .Bind { entries } => {
+                uniform = .None
+                for i in 0..entries.len() {
+                    let e = entries.at(i)
+                    assert !(e.kind is .Params)
+                    // A uniform entry's chunk is where the renderer happened to write.
+                    if e.kind is .Uniform {
+                        uniform = .Some(e)
+                        c.entry(e, 0)
+                    } else {
+                        c.entry(e, e.a)
+                    }
+                }
+            }
+            .Uniforms { offset } => { uniform_offset = offset }
+            .Geometry(g) => {
+                c.words([g.vertex_size, g.index_size, bit(g.index_chunk != 0)])
+                c.bytes(host.range(.Vertex, g.vertex_chunk, g.vertex_offset, g.vertex_size.to_u64()))
+                if g.index_chunk != 0 { c.bytes(host.range(.Index, g.index_chunk - 1, g.index_offset, g.index_size.to_u64())) }
+            }
+            .Scissor(rect) => {
+                assert inside(area, rect)
+                c.rect(rect)
+            }
+            .Viewport { viewport } => c.floats(viewport)
+            .Draw(d) => {
+                c.words([d.first, d.count, bit(d.indexed)])
+                if uniform is .Some(e) { c.bytes(host.range(.Uniform, e.a, uniform_offset, e.b.to_u64())) }
+            }
+            .DrawSplit(split) => {
+                let d = split.draw
+                c.words([d.first, d.count, bit(d.indexed), split.passes])
+                for i in 0..split.passes.to_u64() {
+                    c.words([c.pipelines.get(split.pipelines[i].pipeline.bits), split.pipelines[i].depth.word()])
+                }
+                if uniform is .Some(e) { c.bytes(host.range(.Uniform, e.a, uniform_offset, e.b.to_u64())) }
+            }
+            .CopyTexture(t) => {
+                let source = c.textures.get(t.source.bits)
+                c.words([source, t.source_mip, c.textures.get(t.dest.bits), t.dest_mip, t.width, t.height])
+            }
+            .Read(r) => {
+                c.words([c.textures.get(r.texture.bits), r.mip, r.aspect.index().to_u32()])
+                c.rect(r.rect)
+                c.words([c.slots.get(r.slot.bits), r.offset, r.bytes_per_row])
+            }
+            .Fill(f) => {
+                assert inside(area, f.rect)
+                c.rect(f.rect)
+                c.words([c.pipelines.get(f.pipeline.bits), f.depth.word()])
+                c.words(f.params)
+            }
+            .Blit(b) => {
+                c.words([c.textures.get(b.target.bits), b.target_mip, c.pipelines.get(b.pipeline.bits), bit(b.viewport is .Some(_))])
+                c.floats(b.viewport ?? [0.0; 4])
+                for i in 0..b.entries.len() { c.entry(b.entries.at(i), b.entries.at(i).a) }
+                c.words(b.params)
+            }
+            .Copy(copied) => {
+                let dest = c.textures.get(copied.dest.bits)
+                let colour = c.textures.get(copied.colour.bits)
+                c.words([dest, colour, c.textures.get(copied.depth.bits), c.pipelines.get(copied.pipeline.bits)])
+                c.words(copied.params)
+            }
+            .Present(p) => {
+                let target = c.textures.get(p.target.bits)
+                let top = c.textures.get(p.top.bits)
+                c.words([target, c.pipelines.get(p.pipeline.bits), c.samplers.get(p.sampler.bits), top, c.textures.get(p.bottom.bits)])
+                c.floats(p.viewport)
+            }
+        }
+    }
+    c.flush()
+    let textures = c.textures.seen.keys_view().to_vec()
+    (first_word(c.sha.finish()), textures)
+}

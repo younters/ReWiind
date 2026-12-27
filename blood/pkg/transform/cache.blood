@@ -1,0 +1,473 @@
+/// GX vertex transformation, lighting and clipping (spec 04a).
+namespace transform
+
+/// Vertices prepared before their primitives are put together.
+const BLOCK: u64 = 48
+
+/// A change for presentation only, made before clipping and the viewport projection.
+@derive(Copy)
+pub struct HorizontalMapping {
+    /// Multiplies the horizontal clip numerator.
+    pub clip_scale: f32
+    /// Multiplies the viewport's horizontal coordinates.
+    pub viewport_scale: f32
+    /// Moves them after that, in EFB pixels.
+    pub viewport_shift: f32
+}
+
+/// What `Cache.begin` found of a draw.
+@derive(Copy, Eq)
+pub enum FastPass {
+    /// The draw needs the exact transform; nothing was done.
+    Exact
+    /// Of this many vertices, no triangle is left to pack.
+    Done(u64)
+    /// Of this many vertices, triangles are left for `Cache.finish`.
+    Pending(u64)
+}
+
+@derive(Copy)
+struct PendingFast {
+    plan: FastPlan
+    count: u64
+    /// Whether every triangle is kept and every vertex belongs to one.
+    every: bool
+}
+
+/// The projection of the last fast draw, with the stamps and the device size it was worked out for.
+@derive(Copy)
+struct KeptPlan { stamps: [u64; 2], size: [u32; 2], plan: Option<FastPlan> }
+
+/// Transforms the draws of a renderer, keeping what the registers of one mean for the next.
+pub struct Cache {
+    priv draw: Setup = Setup.new()
+    priv slots: Vec<Prepared> = Vec.new()
+    priv scratch: ClipScratch = ClipScratch.new()
+    priv stats: Statistics = Statistics {}
+    // The fast transform's: the positions, the triangles kept and those for the exact transform, the
+    // vertices packed (a mask for each group), the place of each among them, and their bytes when the
+    // draw then repeats them for each triangle.
+    priv points: Vec<FastGroup> = Vec.new()
+    priv kept: Vec<[u32; 3]> = Vec.new()
+    priv kept_count: u64 = 0
+    priv exact: Vec<[u32; 3]> = Vec.new()
+    priv alive: Vec<u8> = Vec.new()
+    priv places: Vec<u32> = Vec.new()
+    priv packed: Vec<u8> = Vec.new()
+    /// The vertices of the triangles for the exact transform.
+    priv handed: Vec<gx.Vertex> = Vec.new()
+    priv pending: Option<PendingFast> = .None
+    priv kept_plan: Option<KeptPlan> = .None
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+/// What the transform has done so far.
+pub fn Cache.statistics(t: Cache) -> Statistics { t.stats }
+
+/// Without reuse each draw sets everything up afresh, for tests that compare the two.
+pub fn Cache.set_setup_reuse(mut t: Cache, reuse: bool) { t.draw.recompute = !reuse }
+
+/// Passes the visible shapes of a draw to `shapes`. With a `device` size in EFB pixels each point has its
+/// `PointRef.device` position.
+pub fn Cache.emit_shapes<S: Shapes>(mut t: Cache, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], horizontal: Option<HorizontalMapping>, device: Option<[f32; 2]>, mut shapes: S) {
+    if vertices.is_empty() { return }
+    t.draw.update(state, vertices, mut t.stats)
+    t.stats.count(t.draw, primitive, vertices.len())
+    let projection = t.draw.projection
+    let viewport = t.draw.viewport
+    viewport.device = device
+    if horizontal is .Some(mapping) {
+        projection[0] *= mapping.clip_scale
+        projection[1] *= mapping.clip_scale
+        viewport.scale[0] *= mapping.viewport_scale
+        viewport.origin[0] = (viewport.origin[0] - viewport.offset[0]) * mapping.viewport_scale + mapping.viewport_shift
+        viewport.offset[0] = 0.0
+    }
+    // A block is prepared, then assembled. What is first in the slots are the vertices before the block
+    // that its primitives still need: `carried` of them.
+    let (per_shape, most_carried): (u64, u64) = match primitive {
+        .Triangles => (3, 0)
+        .Quads => (4, 0)
+        .Lines => (2, 0)
+        .TriangleStrip | .TriangleFan => (1, 2)
+        .LineStrip => (1, 1)
+        .Points => (1, 0)
+    }
+    let count = vertices.len() - vertices.len() % per_shape
+    if most_carried == 2 && count < 2 { return }
+    let needed = (if count < BLOCK { count } else { BLOCK }) + 2
+    grow(mut t.slots, needed, Prepared {})
+    let (done, carried): (u64, u64) = (0, 0)
+    while done < count {
+        let next = if count - done < BLOCK { count - done } else { BLOCK }
+        let filled = carried + next
+        t.prepare(state, projection, viewport, vertices[done..done + next], carried)
+        match primitive {
+            .Triangles => {
+                for n in 0..next / 3 {
+                    emit_triangle(viewport, t.slots, 3 * n, 3 * n + 1, 3 * n + 2, mut t.scratch, mut shapes)
+                }
+            }
+            .Quads => {
+                for n in 0..next / 4 {
+                    emit_triangle(viewport, t.slots, 4 * n, 4 * n + 1, 4 * n + 2, mut t.scratch, mut shapes)
+                    emit_triangle(viewport, t.slots, 4 * n, 4 * n + 2, 4 * n + 3, mut t.scratch, mut shapes)
+                }
+            }
+            .TriangleStrip => {
+                // The number in the draw of the vertex in the first slot.
+                let start = done - carried
+                for j in 2..filled {
+                    let odd = (start + j) & 1
+                    emit_triangle(viewport, t.slots, j - 2, j - 1 + odd, j - odd, mut t.scratch, mut shapes)
+                }
+            }
+            .TriangleFan => {
+                for j in 2..filled { emit_triangle(viewport, t.slots, 0, j - 1, j, mut t.scratch, mut shapes) }
+            }
+            .Lines => {
+                for n in 0..next / 2 { emit_line(viewport, t.slots, 2 * n, 2 * n + 1, mut shapes) }
+            }
+            .LineStrip => {
+                for j in 1..filled { emit_line(viewport, t.slots, j - 1, j, mut shapes) }
+            }
+            .Points => {
+                for j in 0..filled {
+                    if t.slots[j].valid && t.slots[j].outside == 0 { Shapes.point(mut shapes, viewport.point(t.slots, j)) }
+                }
+            }
+        }
+        done += next
+        if done == count { return }
+        // A fan keeps its first vertex.
+        for n in 0..most_carried {
+            if primitive == .TriangleFan && n == 0 { continue }
+            let slot = t.slots[filled - most_carried + n]
+            t.slots[n] = slot
+        }
+        carried = most_carried
+    }
+}
+
+/// Prepares a block into the slots from `first` on.
+priv fn Cache.prepare(mut t: Cache, state: gx.State, projection: [f32; 6], viewport: Viewport, vertices: [gx.Vertex], first: u64) {
+    let groups = groups_of(vertices.len())
+    t.stats.blocks += 1
+    t.stats.lane_groups += groups
+    t.stats.spare_lanes += groups * LANES - vertices.len()
+    if viewport.device is .Some(_) { t.stats.device_vertices += vertices.len() }
+    t.draw.prepare_block(state, projection, viewport, vertices, mut t.slots[first..first + vertices.len()])
+}
+
+/// Whether the order of a draw's triangles can show beyond triangles of equal depth: it blends or
+/// combines them with the picture, or the depth test does not choose among them.
+priv fn ordered(state: gx.State) -> bool {
+    let tests_and_writes: u32 = 0x11
+    state.bp(0x41) & 3 != 0 || state.bp(0x40) & tests_and_writes != tests_and_writes
+}
+
+/// The first pass of the fast transform of a triangle draw, for a device of `size` EFB pixels: the
+/// positions alone, and which triangles are kept, dropped, or left to the exact transform. Nothing of
+/// it depends on what a vertex carries, so that can be chosen once the draw is known to pack anything.
+/// A `Pending` draw is packed by `Cache.finish` before the cache transforms anything else.
+///
+/// Unlike the exact transform this one leaves the division by w and the clipping of what is left of each
+/// triangle to the GPU, does not snap positions to sixteenths of a pixel, works out only the colours and
+/// coordinates asked for (and those they read), and fuses its multiply-adds. The caller limits drawing to
+/// `viewport_bounds`, which the GX x and y clip planes keep.
+///
+/// `Exact` is for draws that need the exact transform: lines and points, positions that are not finite,
+/// and depth ranges reaching outside the device's.
+pub fn Cache.begin(mut t: Cache, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], size: [f32; 2]) -> FastPass {
+    t.begin_run(state, primitive, vertices, [], size)
+}
+
+/// `Cache.begin` of the draws that `counts` divides `vertices` into, or of one draw when it
+/// is empty. They are packed as they would be one after another. That is not so when the exact transform
+/// takes a part of one: such a run is all left to the caller, to be drawn one by one.
+pub fn Cache.begin_run(mut t: Cache, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], counts: [u16], size: [f32; 2]) -> FastPass {
+    t.pending = .None
+    let run = !counts.is_empty()
+    let count = match primitive {
+        .Triangles => if run { vertices.len() } else { vertices.len() - vertices.len() % 3 }
+        .Quads => if run { vertices.len() } else { vertices.len() - vertices.len() % 4 }
+        .TriangleStrip | .TriangleFan => if run || vertices.len() >= 3 { vertices.len() } else { 0 }
+        _ => return t.fall_back(run, vertices.len())
+    }
+    if count == 0 { return .Done(0) }
+    let used = vertices[..count]
+    t.draw.update(state, used, mut t.stats)
+    let culling = t.draw.viewport.culling
+    let draws = if run { counts.len() } else { 1 }
+    if culling == 3 {
+        t.stats.fast_culled_draws += draws
+        return .Done(0)
+    }
+    let .Some(plan) = t.plan_for(size) else { return t.fall_back(run, count) }
+    plan.side_ratio = t.draw.side_ratio()
+
+    // Every group is written before it is read, so the points only grow.
+    let groups = groups_of(count)
+    grow(mut t.points, groups, FastGroup {})
+    if !t.draw.fast_positions(state, plan, used, mut t.points[..groups]) { return t.fall_back(run, count) }
+
+    t.kept_count = 0
+    t.exact.clear()
+    t.handed.clear()
+    let triangles: u64 = 0
+    if run {
+        for own in counts { triangles += triangle_count(primitive, own.to_u64()) }
+    } else {
+        triangles = triangle_count(primitive, count)
+    }
+    // Otherwise every vertex is outside one plane, and so is every triangle.
+    if outside_all(t.points[..groups]) == 0 {
+        t.sort(primitive, count, counts, triangles, groups, Choice.new(plan, culling))
+        // The exact transform's triangles are drawn after the rest of their draw, so a draw of which it
+        // takes some but not all goes to it whole when that could show.
+        if !t.exact.is_empty() && (run || (t.kept_count != 0 && ordered(state))) { return t.fall_back(run, count) }
+        for corners in t.exact {
+            for corner in corners { t.handed.push(used[corner.to_u64()]) }
+        }
+    }
+    let whole = t.kept_count == triangles
+    if run {
+        for own in counts {
+            let own = own.to_u64()
+            t.stats.count(t.draw, primitive, own)
+            let complete = match primitive {
+                .Triangles => own % 3 == 0
+                .Quads => own % 4 == 0
+                _ => own >= 3
+            }
+            if !complete { whole = false }
+        }
+    } else {
+        t.stats.count(t.draw, primitive, count)
+    }
+    t.stats.fast_draws += draws
+    t.stats.fast_vertices += count
+    t.stats.fast_dropped_triangles += triangles - t.kept_count - t.exact.len()
+    if t.kept_count == 0 && t.handed.is_empty() { return .Done(count) }
+    t.pending = .Some(PendingFast { plan, count, every: whole })
+    .Pending(count)
+}
+
+priv fn groups_of(vertices: u64) -> u64 { (vertices + LANES - 1) / LANES }
+
+/// Makes `v` at least `length` long.
+priv fn grow<T: Copy>(mut v: Vec<T>, length: u64, value: T) {
+    while v.len() < length { v.push(value.clone()) }
+}
+
+/// Leaves a draw to the exact transform. The draws of a run count as they are drawn one by one.
+priv fn Cache.fall_back(mut t: Cache, run: bool, count: u64) -> FastPass {
+    if !run {
+        t.stats.fast_fallback_draws += 1
+        t.stats.fast_fallback_vertices += count
+    }
+    .Exact
+}
+
+/// Sorts all triangles into `kept` and `exact`.
+priv fn Cache.sort(mut t: Cache, primitive: gx.Primitive, count: u64, counts: [u16], triangles: u64, groups: u64, choice: Choice) {
+    // One more, for a triangle written past the end but not kept.
+    grow(mut t.kept, triangles + 1, [0; 3])
+    let end: u64 = 0
+    if counts.is_empty() {
+        end = sort_triangles(primitive, 0, count, t.points[..groups], choice, mut t.kept, 0, mut t.exact)
+    } else {
+        let base: u64 = 0
+        for own in counts {
+            end = sort_triangles(primitive, base, own.to_u64(), t.points[..groups], choice, mut t.kept, end, mut t.exact)
+            base += own.to_u64()
+        }
+    }
+    t.kept_count = end
+}
+
+/// The projection to the device for the draw just updated, kept while its registers stay the same.
+priv fn Cache.plan_for(mut t: Cache, size: [f32; 2]) -> Option<FastPlan> {
+    let stamps = [t.draw.versions[5], t.draw.versions[6]]
+    let bits = [size[0].to_bits(), size[1].to_bits()]
+    if !t.draw.recompute && t.kept_plan is .Some(held) && held.stamps[0] == stamps[0] && held.stamps[1] == stamps[1] && held.size[0] == bits[0] && held.size[1] == bits[1] {
+        t.stats.fast_plan_reuses += 1
+        return held.plan
+    }
+    let plan = t.draw.fast_plan(size)
+    t.kept_plan = .Some(KeptPlan { stamps, size: bits, plan })
+    plan
+}
+
+/// The second pass, for the draw that `Cache.begin` just found `Pending`, with the same
+/// `state`, `primitive` and `vertices`: appends the triangles kept to `vertex_bytes` in the layout of
+/// `output`, whose device is the one the first pass was given, and for indexed strips, fans and quads
+/// their indices to `index_bytes`, counting vertices from the start of `vertex_bytes`, which must end at a
+/// whole vertex. Returns the vertices transformed.
+///
+/// `Cache.emit_exact` must follow.
+pub fn Cache.finish(mut t: Cache, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], output: FastOutput, mut vertex_bytes: Vec<u8>, mut index_bytes: Vec<u8>) -> u64 {
+    assert t.pending is .Some(_)
+    let .Some(pending) = t.pending else { return 0 }
+    t.pending = .None
+    let count = pending.count
+    t.stats.fast_exact_triangles += t.exact.len()
+    if t.kept_count == 0 { return count }
+    let plan = pending.plan
+    t.draw.plan_outputs(mut plan, output)
+    let packed = t.place_vertices(primitive, count, pending.every)
+    t.stats.fast_packed_vertices += packed
+    let stride = output.stride()
+    let groups = groups_of(count)
+    let own = vertices[..count]
+    let start = vertex_bytes.len()
+    if primitive == .Triangles || output.indexed {
+        vertex_bytes.resize_u8(start + packed * stride, 0)
+        t.draw.fast_attributes(state, plan, own, t.points[..groups], t.alive, mut vertex_bytes[start..])
+        if primitive == .Triangles { return count }
+        let base = (start / stride).to_u32()
+        let to = index_bytes.len()
+        index_bytes.resize_u8(to + t.kept_count * 12, 0)
+        if pending.every {
+            for corners in t.kept[..t.kept_count] {
+                store_triangle(mut index_bytes, to, base + corners[0], base + corners[1], base + corners[2])
+                to += 12
+            }
+        } else {
+            for corners in t.kept[..t.kept_count] {
+                store_triangle(mut index_bytes, to, base + t.places[corners[0].to_u64()], base + t.places[corners[1].to_u64()], base + t.places[corners[2].to_u64()])
+                to += 12
+            }
+        }
+        return count
+    }
+    t.packed.resize_u8(packed * stride, 0)
+    t.draw.fast_attributes(state, plan, own, t.points[..groups], t.alive, mut t.packed)
+    vertex_bytes.reserve(t.kept_count * 3 * stride)
+    for corners in t.kept[..t.kept_count] {
+        for corner in corners {
+            let at = (if pending.every { corner } else { t.places[corner.to_u64()] }).to_u64() * stride
+            vertex_bytes.push_bytes(t.packed[at..at + stride])
+        }
+    }
+    count
+}
+
+@inline(always)
+priv fn store_triangle(mut out: [u8], at: u64, a: u32, b: u32, c: u32) {
+    std.bytes.store_u64_le_slice(mut out, at, a.to_u64() | (b.to_u64() << 32))
+    std.bytes.store_u32_le_slice(mut out, at + 8, c)
+}
+
+/// Marks the vertices of the triangles kept in `alive`, and unless that is every vertex gives each its
+/// place among them. Returns how many there are.
+priv fn Cache.place_vertices(mut t: Cache, primitive: gx.Primitive, count: u64, every: bool) -> u64 {
+    let groups = groups_of(count)
+    t.alive.clear()
+    if every {
+        t.alive.resize_u8(groups, 15)
+        t.alive[groups - 1] = 15u8 >> (groups * LANES - count).to_u8()
+        return count
+    }
+    t.alive.resize_u8(groups, 0)
+    for corners in t.kept[..t.kept_count] {
+        for corner in corners { t.alive[corner.to_u64() / LANES] |= 1u8 << (corner % 4).to_u8() }
+    }
+    // The vertices of a triangle list are the corners in order, and need no places.
+    let places = primitive != .Triangles
+    if places { grow(mut t.places, count, 0) }
+    let place: u64 = 0
+    for group in 0..groups {
+        let mask = t.alive[group]
+        if !places {
+            place += mask.popcount().to_u64()
+            continue
+        }
+        while mask != 0 {
+            t.places[group * LANES + mask.trailing_zeros().to_u64()] = place.to_u32()
+            mask &= mask - 1
+            place += 1
+        }
+    }
+    place
+}
+
+/// Passes the triangles that `Cache.finish` left out through the exact transform to
+/// `shapes`, to be drawn after the rest of the draw: those reaching in front of the near plane or behind
+/// the eye (and past the far plane, if the GPU's planes do not match the depth range). The GPU would clip
+/// them too, but would interpolate their colours along the cut edges in screen space, which is far off
+/// when a corner is near or behind the eye.
+pub fn Cache.emit_exact<S: Shapes>(mut t: Cache, state: gx.State, size: [f32; 2], mut shapes: S) {
+    if t.handed.is_empty() { return }
+    let handed = std.mem.take(mut t.handed)
+    // The triangles keep the order of their corners, so a list of them winds and culls as they did.
+    t.emit_shapes(state, .Triangles, handed, .None, .Some(size), mut shapes)
+    handed.clear()
+    t.handed = move handed
+}
+
+/// The GX viewport's rectangle as left, top, right and bottom EFB pixels, in the coordinates of the
+/// scissor offset: what the GX x and y clip planes keep. None when it is not finite.
+pub fn viewport_bounds(state: gx.State) -> Option<[f32; 4]> {
+    let scale = vector3(state, 0x101a)
+    let origin = vector3(state, 0x101d)
+    let offset = scissor_offset(state)
+    let bounds: [f32; 4] = [0.0; 4]
+    for axis in 0..2u64 {
+        let centre = origin[axis] - offset[axis]
+        let half = scale[axis].abs()
+        bounds[axis] = centre - half
+        bounds[axis + 2] = centre + half
+    }
+    for bound in bounds {
+        if !bound.is_finite() { return .None }
+    }
+    .Some(bounds)
+}
+
+/// Whether every vertex is inside the clip volume, so that the GPU can transform the draw without
+/// clipping anything whose attributes it would interpolate differently.
+pub fn inside_clip_volume(state: gx.State, vertices: [gx.Vertex]) -> bool {
+    if vertices.is_empty() { return false }
+    let p = vector6(state, 0x1020)
+    let orthographic = state.xf(0x1026) & 1 != 0
+    let matrix = MatrixCache.positions()
+    let _ = matrix.prepare(state, vertices[0].position_matrix & 63)
+    for vertex in vertices {
+        matrix.select(state, vertex.position_matrix & 63)
+        let x = row_times(matrix.rows.of[0], vertex.position)
+        let y = row_times(matrix.rows.of[1], vertex.position)
+        let z = row_times(matrix.rows.of[2], vertex.position)
+        let clip = if orthographic {
+            [p[0] * x + p[1], p[2] * y + p[3], p[4] * z + p[5], 1.0]
+        } else {
+            [p[0] * x + p[1] * z, p[2] * y + p[3] * z, p[4] * z + p[5], -z]
+        }
+        let w = clip[3]
+        if !(w.is_finite() && w >= 1e-6 && clip[0].abs() <= w && clip[1].abs() <= w && clip[2] >= -w && clip[2] <= 0.0) { return false }
+    }
+    true
+}
+
+priv fn row_times(row: [f32; 4], v: [f32; 3]) -> f32 { 0.0 + row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * 1.0 }
+
+/// A visible primitive in screen space that owns its points.
+@derive(Copy)
+pub enum Shape { Triangle([Point; 3]), Line([Point; 2]), Point(Point) }
+
+struct Owned { shapes: Vec<Shape> }
+
+impl Shapes for Owned {
+    fn triangle(mut s: Owned, a: PointRef, b: PointRef, c: PointRef) { s.shapes.push(.Triangle([a.to_point(), b.to_point(), c.to_point()])) }
+    fn line(mut s: Owned, a: PointRef, b: PointRef) { s.shapes.push(.Line([a.to_point(), b.to_point()])) }
+    fn point(mut s: Owned, a: PointRef) { s.shapes.push(.Point(a.to_point())) }
+}
+
+/// The visible shapes of one draw, in drawing order.
+pub fn transform(state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex]) -> Vec<Shape> {
+    let owned = Owned { shapes: Vec.new() }
+    let cache = Cache.new()
+    cache.emit_shapes(state, primitive, vertices, .None, .None, mut owned)
+    owned.shapes
+}

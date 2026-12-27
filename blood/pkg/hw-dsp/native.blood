@@ -1,0 +1,226 @@
+/// The early AX program without its processor: it waits for a list's mails at the cycles of the
+/// program's own polls, then does the list in step with the DSP.
+namespace hw_dsp
+
+/// What the program waits for. The list's transfer follows its address by itself.
+@derive(Copy, Eq)
+priv enum Inbox {
+    Task
+    Size
+    Address(u16)
+    Dma { address: u32, length: u16 }
+}
+
+/// When the program takes a mail that the CPU stores at `store`, having waited since `anchor`. It
+/// reads the high half every three DSP clocks; a store on the cycle of a read comes after it.
+fn Inbox.take_at(inbox: Inbox, anchor: u64, store: u64) -> u64 {
+    let (minimum, read_to_take): (u64, u64) = match inbox {
+        .Task => (60, 24)
+        .Size => (102, 30)
+        _ => (30, 18)
+    }
+    let first = anchor + minimum
+    let earliest = store + read_to_take + 1
+    first + div_ceil(earliest.saturating_sub(first), 18) * 18
+}
+
+fn Unit.waiting_for_native_mail(u: Unit) -> bool {
+    let .Some(waiting) = u.inbox else { return false }
+    u.to_dsp is .None && !(waiting.0 is .Dma { .. })
+}
+
+/// The bytes that a voice read from auxiliary RAM.
+priv struct RangedSamples {
+    bytes: [u8]
+    first: std.sync.Atomic<u64>
+    last: std.sync.Atomic<u64>
+}
+
+impl accelerator.Memory for RangedSamples {
+    @inline
+    fn read_byte(memory: RangedSamples, address: u32) -> u8 {
+        let at = address.to_u64()
+        if at < memory.first.load(.Relaxed) { memory.first.store(at, .Relaxed) }
+        if at > memory.last.load(.Relaxed) { memory.last.store(at, .Relaxed) }
+        if at < memory.bytes.len() { memory.bytes[at] } else { 0 }
+    }
+
+    @inline
+    fn read_run(memory: RangedSamples, address: u32, count: u64) -> Option<[u8]> {
+        let .Some(run) = run_of(memory.bytes, address, count) else { return .None }
+        let at = address.to_u64()
+        if at < memory.first.load(.Relaxed) { memory.first.store(at, .Relaxed) }
+        if at + count - 1 > memory.last.load(.Relaxed) { memory.last.store(at + count - 1, .Relaxed) }
+        .Some(run)
+    }
+
+    fn write_byte(mut memory: RangedSamples, address: u32, value: u8) {}
+}
+
+/// Hands the list back to the interpreter just before the slot at `cycle`.
+fn Unit.give_up_list<M: Machine>(mut u: Unit, mut cx: Context<M>, mut cores: Vec<dsp.Core>, reason: Fallback, cycle: u64) {
+    u.catch_up(mut cx, cycle - 1)
+    u.return_core(mut cores)
+    u.hand_off(reason, cycle, 0)
+}
+
+/// Takes the processor that `catch_up` left in the unit.
+fn Unit.return_core(mut u: Unit, mut cores: Vec<dsp.Core>) {
+    if !u.core.is_empty() { cores = std.mem.take(mut u.core) }
+}
+
+/// Whether the next step reads main memory that the renderer still owes. Nothing has changed then but
+/// that it was asked.
+fn Unit.list_waits<M: Machine>(u: Unit, mut cx: Context<M>, cycle: u64) -> bool {
+    if !Machine.defers_copies(cx.machine) { return false }
+    cx.time = cycle
+    let mask = cx.address_mask()
+    if u.inbox is .Some(waiting) {
+        return if waiting.0 is .Dma { address, length } { cx.must_wait(address & mask, length.to_u64()) } else { false }
+    }
+    let .Some(transfer) = u.native_list[0].transfer() else { return false }
+    if transfer.to_main { return false }
+    let address = transfer.address & mask
+    if cx.must_wait(address, transfer.len) { return true }
+    // A voice of Melee's program also has a buffer checked, whose address came with the voice.
+    if !u.native_list[0].melee || !(u.native_list[0].phase is .Voice) { return false }
+    let .Some(voice) = cx.read(address, transfer.len) else { return false }
+    let delays = std.bytes.load_u16_be(voice, 0x36) != 0
+    let buffer = std.bytes.load_u32_be(voice, 0x38) & mask
+    delays && cx.must_wait(buffer, 64)
+}
+
+/// Takes the awaited mail or list. Returns the cycle to go on at, or `.None` when `next_step` says it.
+fn Unit.take_native_mail<M: Machine>(
+    mut u: Unit,
+    mut cx: Context<M>,
+    mut cores: Vec<dsp.Core>,
+    inbox: Inbox,
+    cycle: u64,
+    target: u64,
+) -> Option<u64> {
+    cx.time = cycle
+    if inbox is .Dma { address, length } {
+        let physical = address & cx.address_mask()
+        cx.prepare_read(physical, length.to_u64())
+        match List.read(cx.read(physical, length.to_u64()), length, u.play_audio) {
+            .Err(reason) => {
+                u.give_up_list(mut cx, mut cores, reason, cycle)
+                return .Some(cycle)
+            }
+            .Ok(list) => {
+                if !u.history.is_empty() {
+                    u.history[0].note_sample(physical, 0xc00, cx.bytes(physical, length.to_u64()), false)
+                }
+                u.begin_list(list.clone())
+            }
+        }
+        u.inbox = .None
+        return .Some(cycle + 31 * PERIOD)
+    }
+    let mail = u.to_dsp ?? 0
+    let refused: Option<Fallback> = match inbox {
+        .Task => if mail != 0xcdd1_0003 { .Some(.UnsupportedTask) } else { .None }
+        .Size => if mail >> 16 != 0xbabe { .Some(.UnknownMail) } else { .None }
+        .Address(length) =>
+            list_ahead(cx, mail, length, AuxSamples { bytes: u.aux }, cores[0].coefficients(), u.play_audio, u.lists_as_rust)
+        _ => .None
+    }
+    if refused is .Some(reason) {
+        u.give_up_list(mut cx, mut cores, reason, cycle)
+        return .Some(cycle)
+    }
+    u.to_dsp = .None
+    u.execution.cpu_mail_taken += 1
+    let next: Inbox = match inbox {
+        .Task => .Size
+        .Size => .Address(mail.to_u16())
+        .Address(length) => .Dma { address: mail, length }
+        _ => inbox
+    }
+    u.inbox = .Some((next, cycle))
+    if next is .Dma { .. } { return .Some(cycle + 8 * PERIOD) }
+    u.next_step = next_cycle(target)
+    .None
+}
+
+/// Does the next step of the native list, and notes what it read.
+fn Unit.transfer_step<M: Machine>(mut u: Unit, mut cx: Context<M>, core: dsp.Core) -> Option<Publication> {
+    let transfer = u.native_list[0].transfer()
+    let samples = RangedSamples {
+        bytes: u.aux,
+        first: std.sync.Atomic.new(u64.MAX),
+        last: std.sync.Atomic.new(0u64),
+    }
+    let done = u.native_list[0].service(mut cx, samples, core.coefficients(), u.lists_as_rust)
+    let (first, last) = (samples.first.load(.Relaxed), samples.last.load(.Relaxed))
+    if done is .None { return .None }
+    if transfer is .Some(dma) {
+        if !dma.to_main && !u.history.is_empty() {
+            let address = dma.address & cx.address_mask()
+            let relax_delay = !u.native_list[0].melee
+            u.history[0].note_sample(address, dma.local, cx.bytes(address, dma.len), relax_delay)
+        }
+    }
+    u.source_range = if first <= last { .Some(Pair { first, second: last }) } else { .None }
+    done
+}
+
+/// Does the next step of the native list. Returns the cycle to go on at, or `.None` when
+/// `next_step` says it.
+fn Unit.list_step<M: Machine>(
+    mut u: Unit,
+    mut cx: Context<M>,
+    mut cores: Vec<dsp.Core>,
+    cycle: u64,
+    target: u64,
+) -> Option<u64> {
+    if u.native_list.is_empty() { return .Some(cycle) }
+    cx.time = cycle
+    let transfer = u.native_list[0].transfer()
+    if !u.ahead.expected.is_empty() && transfer is .Some(dma) {
+        u.check_early_read(cx, dma.address & cx.address_mask(), dma.len)
+    }
+    let done = u.transfer_step(mut cx, cores[0])
+    let .Some(publication) = done else {
+        u.native_list.clear()
+        u.give_up_list(mut cx, mut cores, .UnsupportedTransfer, cycle)
+        return .Some(cycle)
+    }
+    match publication {
+        .Next(slots) => .Some(cycle + PERIOD * slots.to_u64())
+        .Mail => {
+            u.send_mail(0x5cd1_0002)
+            .Some(cycle + PERIOD)
+        }
+        .Interrupt => {
+            let .Some(list) = u.native_list.try_pop() else { return .None }
+            u.finish_list(mut cx, mut cores, list, cycle, target)
+            u.next_step
+        }
+    }
+}
+
+/// Publishes the finished list, and waits for the next one or leaves that to the interpreter.
+fn Unit.finish_list<M: Machine>(
+    mut u: Unit,
+    mut cx: Context<M>,
+    mut cores: Vec<dsp.Core>,
+    list: List,
+    cycle: u64,
+    target: u64,
+) {
+    u.delay_scratch = .Some(list.scratch.clone())
+    u.with_selection({ selection => selection.complete_block() })
+    u.signal_cpu()
+    if list.uncovered || u.uncovered_access {
+        u.catch_up(mut cx, cycle)
+        u.return_core(mut cores)
+        u.arriving_at_poll = .Some(list.delayed_voices)
+        u.leave_native()
+        return
+    }
+    u.finish_record(mut cx, list.scratch, cycle)
+    u.inbox = .Some((.Task, cycle))
+    u.next_step = next_cycle(target)
+}

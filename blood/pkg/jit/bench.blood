@@ -1,0 +1,807 @@
+/// A small console for the comparison with the Rust machine: MEM1 through the BAT registers of the
+/// boot, the time base and the decrementer, exceptions, the instruction cache, and one bound section
+/// whose instructions run one by one, as in exact recompiled code. No hardware and no page table.
+///
+/// It also shows how a program runs blocks: the machine and the `Jit` are in a `std.hot` box, taken
+/// out for each step and each helper, and in it while a block runs.
+namespace jit.abi
+
+const MEM1_BYTES: u64 = 0x0180_0000
+/// The core runs at 12 times the time base.
+const TICK: u64 = 12
+const PAGE_WORDS: u64 = 1024 + 64 * 4
+/// The memory mask for a guest with data translation on: loads and stores of MEM1 in place.
+const MEM1_IN_PLACE: u32 = 0x23
+const FOREVER: u64 = 0xffff_ffff_ffff_ffff
+
+struct Console {
+    mem1: Vec<u8>
+    lines: std.Map<u32, [u32; 8]>
+    watched: Vec<u64>
+    pages: Vec<u32>
+    /// Lines that `icbi` dropped in this instruction.
+    dropped: Vec<u32>
+    time: u64
+    /// Cycles that the time base does not have yet, and those since its last tick.
+    pending: u64
+    fraction: u64
+    ticks: u64
+    interval: u32
+    back_limit: u64
+    limits_dropped: bool
+    decrementer_due: bool
+    /// Whether the program is at the start of an exception handler.
+    at_handler: bool
+    exception_time: u64
+    started: bool
+    stopped: bool
+    /// What every address is to the bound sections.
+    probe: jit.Probe
+    /// The physical addresses of the bound section.
+    section: Section
+    /// The instructions that it was made from, for blocks in its place. Rust's tests give none.
+    originals: Vec<u32>
+    /// A bit for each 4 KiB page of MEM1 that a store changed, as long as they are tracked.
+    changed: Vec<u64>
+    tracks: bool
+}
+
+/// `toggles` is where the section starts or ends the tracking of changed pages. Before `first_entry` it has no entries.
+@derive(Copy)
+struct Section { start: u32, end: u32, first_entry: u32, toggles: u32 }
+
+/// What blocks see. Rust makes it, and it must not move.
+@repr(C)
+pub struct Record {
+    cpu: ppc.Cpu
+    mask: u32
+    spare: u32
+    pages: u64
+    mem2: u64
+    watched2: u64
+    copy_lines: u64
+    held: u64
+    // For a chain's `mtmsr` and doubles in place, which only some tests have.
+    time: u64
+    back_limit: u64
+    enabled_until: u64
+    msr_writes: u64
+    quiet: u32
+    cost: u32
+    float_ops: u64
+}
+
+const RECORD_AT: u32 = 4832
+const LAYOUT: jit.Layout = jit.Layout {
+    at: jit.Offsets {
+        gpr: 0, fpr: 128, pc: 640, cr: 644, lr: 648, ctr: 652, xer: 656, fpscr: 660, msr: 664, spr: 668
+        fast_mem_mask: RECORD_AT, checked_read1: 0x20, checked_read2: 0x40, mem2_bytes: 0x0400_0000, copy_line_shift: 10
+        mem1_copy_lines: 0x6000, mem2: RECORD_AT + 16, watched2: RECORD_AT + 24, copy_lines: RECORD_AT + 32
+    }
+    enable: .None
+    target_bits: 12, pages_first: .Never
+    play: .None
+    pages: jit.PageOffsets { pointer: RECORD_AT + 8, code_pages: 0, direct: 4096 }
+}
+
+const ENABLE: jit.EnableOffsets = jit.EnableOffsets {
+    time: RECORD_AT + 48, back_limit: RECORD_AT + 56, until: RECORD_AT + 64, writes: RECORD_AT + 72, quiet: RECORD_AT + 80
+    cost: RECORD_AT + 84, float_ops: RECORD_AT + 88
+}
+
+struct Held {
+    console: Console
+    jit: jit.Jit
+    on: bool
+    /// The section was bound.
+    section_ran: bool = false
+    /// How often the box was opened, and a `Trip` with the count when it was made.
+    leases: u64 = 0
+    trip: jit.Trip = jit.NO_TRIP
+    trip_from: u64 = 0
+    /// The chain that `return_to_blocks` made ready. `next_chain` must make the same one.
+    told: Option<(jit.Call, jit.Chain)> = .None
+}
+
+const KEY: std.hot.BoxKey<Vec<Held>> = std.hot.box_key<Vec<Held>>()
+
+extern service Places {
+    fn of_bytes(items: [u8]) -> u64 = "alchemii_jit_address";
+    fn of_words(items: [u32]) -> u64 = "alchemii_jit_address";
+    fn of_doublewords(items: [u64]) -> u64 = "alchemii_jit_address";
+}
+
+@inline(never)
+fn is_away<T>() -> T {
+    assert false
+    is_away()
+}
+
+@inline
+fn on_loan<R>(mut record: Record, f: |mut Vec<Held>, mut Record| -> R) -> R {
+    match std.hot.try_box_lease(record.held, KEY) {
+        .Claimed { value } => {
+            let (lease, held) = value
+            held[0].leases += 1
+            let result = f(mut held, mut record)
+            record.mask = held[0].console.mask(record.cpu)
+            std.hot.box_restore(move lease, move held)
+            result
+        }
+        .Invalid => is_away()
+        .Busy => is_away()
+    }
+}
+
+// Memory and time.
+
+fn Console.new() -> Console {
+    Console {
+        mem1: std.Vec.zeroed_u8(MEM1_BYTES), lines: std.Map.new(), watched: std.Vec.filled(MEM1_BYTES / 2048 + 1, 0)
+        pages: std.Vec.filled(PAGE_WORDS, 0), dropped: [], time: 0, pending: 0, fraction: 0, ticks: 0, interval: 0
+        back_limit: 0, limits_dropped: true, decrementer_due: false, at_handler: false, exception_time: FOREVER
+        started: false, stopped: false, probe: .Never
+        section: Section { start: 0, end: 0, first_entry: 0, toggles: 0 }, originals: [], changed: std.Vec.filled(MEM1_BYTES / 4096 / 64, 0), tracks: false
+    }
+}
+
+fn Console.mask(c: Console, cpu: ppc.Cpu) -> u32 { if cpu.msr & ppc.MSR_DR != 0 { MEM1_IN_PLACE } else { 0 } }
+
+/// The offset in MEM1 of a data access.
+fn Console.data(c: Console, cpu: ppc.Cpu, address: u32, bytes: u64) -> Option<u64> {
+    let offset = (if cpu.msr & ppc.MSR_DR == 0 { address } else { (address & 0xbfff_ffff).wrapping_sub(0x8000_0000) }).to_u64()
+    if offset + bytes <= MEM1_BYTES { .Some(offset) } else { .None }
+}
+
+fn Console.reach(c: Console, cpu: ppc.Cpu, access: ppc.Access, write: bool) -> u64 fails { ppc.Error } {
+    let ppc.Access { address, width } = access
+    let .Some(offset) = c.data(cpu, address, width.to_u64()) else {
+        let cause: u32 = if write { 0x4200_0000 } else { 0x4000_0000 }
+        fail ppc.Error.Fault(.Storage { address, cause, instruction: false })
+    }
+    offset
+}
+
+fn Console.read(c: Console, offset: u64, bytes: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..bytes { value = (value << 8) | c.mem1[offset + i].to_u64() }
+    value
+}
+
+fn Console.write(mut c: Console, offset: u64, value: u64, bytes: u64) {
+    if c.tracks {
+        for at in [offset, offset + bytes - 1] { c.changed[at >> 18] |= 1u64 << ((at >> 12) & 63) }
+    }
+    for i in 0..bytes { c.mem1[offset + i] = ((value >> (8 * (bytes - 1 - i))) & 0xff).to_u8() }
+}
+
+fn Console.sync(mut c: Console, mut cpu: ppc.Cpu) {
+    let cycles = c.fraction + c.pending
+    c.pending = 0
+    c.fraction = cycles % TICK
+    let ticks = cycles / TICK
+    if ticks == 0 { return }
+    c.ticks = c.ticks.wrapping_add(ticks)
+    if ticks > cpu.spr[22].to_u64() { c.decrementer_due = true }
+    cpu.spr[22] = cpu.spr[22].wrapping_sub((ticks & 0xffff_ffff).to_u32())
+}
+
+fn Console.refresh(mut c: Console, mut cpu: ppc.Cpu, deadline: u64) {
+    c.limits_dropped = false
+    c.sync(mut cpu)
+    c.back_limit = if c.stopped || c.at_handler { 0 } else if cpu.msr & ppc.MSR_EE == 0 { deadline }
+        else if c.decrementer_due { 0 }
+        else { std.num.min(deadline, c.time + (cpu.spr[22].to_u64() + 1) * TICK - c.fraction) }
+}
+
+// Exceptions.
+
+fn alignment_bits(word: u32) -> u32 {
+    let registers = (word >> 16) & 0x3ff
+    if word >> 26 == 31 { registers | ((word & 6) << 14) | ((word & 0x40) << 8) | ((word & 0x780) << 3) }
+    else { registers | ((word >> 12) & 0x4000) | ((word >> 17) & 0x3c00) }
+}
+
+fn Console.raise(mut c: Console, mut cpu: ppc.Cpu, fault: ppc.Fault, pc: u32, word: u32) {
+    let old = cpu.msr
+    let bits: u32 = 0
+    let resume = pc
+    let vector: u32 = match fault {
+        .Storage { address, cause, instruction } => {
+            if instruction { bits = cause } else {
+                cpu.spr[19] = address
+                cpu.spr[18] = cause
+            }
+            if instruction { 0x400 } else { 0x300 }
+        }
+        .Alignment(address) => {
+            cpu.spr[19] = address
+            cpu.spr[18] = alignment_bits(word)
+            0x600
+        }
+        .Program(cause) => {
+            bits = cause
+            0x700
+        }
+        .FloatingPointUnavailable => 0x800
+        .Decrementer => 0x900
+        .SystemCall => {
+            resume = pc.wrapping_add(4)
+            0xc00
+        }
+        .MachineCheck(_) | .External | .Reset => {
+            c.stopped = true
+            0
+        }
+    }
+    cpu.spr[26] = resume
+    cpu.spr[27] = (old & 0x87c0_ffff) | bits
+    cpu.msr = (old & 0x0001_1040) | ((old >> 16) & 1)
+    cpu.pc = vector
+    c.at_handler = true
+    c.back_limit = 0
+    c.exception_time = c.time
+}
+
+fn Console.serve(mut c: Console, mut cpu: ppc.Cpu) {
+    c.sync(mut cpu)
+    c.interval = 0
+    if cpu.msr & ppc.MSR_EE != 0 && c.decrementer_due {
+        c.decrementer_due = false
+        let pc = cpu.pc
+        c.raise(mut cpu, .Decrementer, pc, 0)
+    }
+}
+
+// Instructions.
+
+fn code_offset(cpu: ppc.Cpu, address: u32) -> Option<u32> {
+    let physical = if cpu.msr & ppc.MSR_IR == 0 { address } else { address.wrapping_sub(0x8000_0000) }
+    if physical.to_u64() + 4 <= MEM1_BYTES { .Some(physical) } else { .None }
+}
+
+fn Console.fetch(mut c: Console, physical: u32) -> u32 {
+    let line = physical & ~31
+    if !c.lines.contains(line) {
+        let words: [u32; 8] = [0; 8]
+        for i in 0..8 { words[i] = c.read(line.to_u64() + i * 4, 4).to_u32() }
+        c.lines.insert(line, words)
+    }
+    let .Some(words) = c.lines.get_cloned(line) else { return 0 }
+    words[((physical & 31) >> 2).to_u64()]
+}
+
+impl ppc.State for Console {
+    fn load(mut c: Console, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } {
+        c.read(c.reach(cpu, access, false)?, access.width.to_u64())
+    }
+    fn store(mut c: Console, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {
+        let offset = c.reach(cpu, store.access, true)?
+        c.write(offset, store.value, store.access.width.to_u64())
+    }
+    fn check(mut c: Console, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {
+        let _ = c.reach(cpu, access, write)?
+    }
+    fn check_cache_store_translation(c: Console, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        let _ = c.reach(cpu, ppc.Access { address, width: 1 }, true)?
+    }
+    fn check_cache_zero(c: Console, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        let _ = c.reach(cpu, ppc.Access { address, width: 1 }, true)?
+        // No caching through the second BAT register.
+        if cpu.msr & ppc.MSR_DR != 0 && address >= 0xc000_0000 { fail ppc.Error.Fault(.Alignment(address)) }
+    }
+    fn reserve_line(mut c: Console, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail ppc.Error.Fatal("no lwarx here") }
+    fn conditional_store(mut c: Console, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } {
+        fail ppc.Error.Fatal("no stwcx. here")
+    }
+    fn read_spr(mut c: Console, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        c.sync(mut cpu)
+        match register {
+            1 => cpu.xer
+            8 => cpu.lr
+            9 => cpu.ctr
+            268 => (c.ticks & 0xffff_ffff).to_u32()
+            269 => (c.ticks >> 32).to_u32()
+            _ => {
+                if cpu.msr & ppc.MSR_PR != 0 { fail ppc.Error.Fault(ppc.PRIVILEGED) }
+                cpu.spr[register.to_u64()]
+            }
+        }
+    }
+    fn write_spr(mut c: Console, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        c.sync(mut cpu)
+        match register {
+            1 => { cpu.xer = value & ppc.XER_WRITE_MASK }
+            8 => { cpu.lr = value }
+            9 => { cpu.ctr = value }
+            _ => {
+                if cpu.msr & ppc.MSR_PR != 0 { fail ppc.Error.Fault(ppc.PRIVILEGED) }
+                if register == 22 && cpu.spr[22] >> 31 == 0 && value >> 31 != 0 { c.decrementer_due = true }
+                cpu.spr[register.to_u64()] = if register >= 912 && register <= 919 { value & 0x3f07_3f07 } else { value }
+            }
+        }
+    }
+    fn invalidate(mut c: Console, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } {
+        let line = c.reach(cpu, ppc.Access { address, width: 1 }, false)?.to_u32() & ~31
+        let _ = c.lines.remove(line)
+        c.dropped.push(line)
+    }
+    fn translation_changed(mut c: Console, mut cpu: ppc.Cpu) {}
+}
+
+impl jit.Console for Console {
+    fn bats_are_current(c: Console) -> bool { true }
+    fn code_keys(mut c: Console, mut cpu: ppc.Cpu) -> jit.Keys {
+        jit.Keys { msr: cpu.msr & (ppc.MSR_IR | ppc.MSR_PR), bats: 0, code: 0 }
+    }
+    fn code_through_bat(c: Console, cpu: ppc.Cpu, address: u32) -> Option<u32> { code_offset(cpu, address) }
+    fn code_through_page(c: Console, cpu: ppc.Cpu, address: u32) -> Option<u32> { .None }
+    fn touch_code_page(mut c: Console, mut cpu: ppc.Cpu, address: u32) {}
+    fn code_word(mut c: Console, cpu: ppc.Cpu, slot: u32) -> u32 { c.pages[slot.to_u64()] }
+    fn set_code_word(mut c: Console, slot: u32, value: u32) { c.pages[slot.to_u64()] = value }
+    fn has_page_table(c: Console, cpu: ppc.Cpu) -> bool { false }
+    fn code_line(c: Console, physical: u32) -> Option<[u32; 8]> { c.lines.get_cloned(physical) }
+    fn is_bound_code(c: Console, physical: u32) -> bool { physical >= c.section.first_entry && physical < c.section.end }
+    fn is_passed_over(c: Console, physical: u32) -> bool { physical >= c.section.start && physical < c.section.first_entry }
+    fn built_code(c: Console, physical: u32) -> Option<jit.Built> {
+        if c.is_bound_code(physical) { .Some(jit.Built { entry: (physical - c.section.start) / 4 }) } else { .None }
+    }
+    fn own_word(c: Console, physical: u32) -> Option<u32> { c.originals.get_cloned(((physical - c.section.start) / 4).to_u64()) }
+    fn is_shortcut(c: Console, address: u32, physical: u32, loops: [(u32, u32)]) -> bool { false }
+    fn probe_section(c: Console, physical: u32, address: u32, word: u32, next: Option<u32>) -> jit.Probe { c.probe }
+    fn probes_forgotten(c: Console) -> u64 { 0 }
+
+    fn block_limits(c: Console) -> jit.Limits {
+        jit.Limits { time: c.time, hardware_due: FOREVER, back_limit: c.back_limit, cycles_per_instruction: 1, interval: c.interval }
+    }
+    fn renew_limits(mut c: Console, mut cpu: ppc.Cpu, deadline: u64) { if c.limits_dropped { c.refresh(mut cpu, deadline) } }
+    fn memory_mask(c: Console, cpu: ppc.Cpu) -> u32 { c.mask(cpu) }
+    fn clears_interrupts_quietly(c: Console) -> bool { true }
+    fn marks_pages(c: Console) -> bool { c.tracks }
+    fn pass_block_time(mut c: Console, instructions: u64, interval: u32) {
+        c.time += instructions
+        c.pending += instructions
+        c.interval = interval
+        if instructions != 0 { c.at_handler = false }
+    }
+    fn drop_limits(mut c: Console) { c.limits_dropped = true }
+    fn note_step_arrival(mut c: Console, mut cpu: ppc.Cpu, deadline: u64) -> bool { false }
+    fn wants_stop(c: Console) -> bool { c.stopped }
+    fn finish_block_run(mut c: Console, mut cpu: ppc.Cpu) { c.sync(mut cpu) }
+
+    fn load_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> Option<u64> {
+        let .Some(offset) = c.data(cpu, address, bytes.to_u64()) else { return .None }
+        .Some(c.read(offset, bytes.to_u64()))
+    }
+    fn load_pair_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, register: u8, gqr: u8, single: bool) -> bool {
+        c.interpret(mut cpu, .Quantized { gqr, single }, address, register, false)
+    }
+    fn move_multiple_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, first: u8, write: bool) -> bool {
+        c.data(cpu, address, (32 - first.to_u64()) * 4).is_some() && c.interpret(mut cpu, .Multiple, address, first, write)
+    }
+    fn note_block_store(mut c: Console, cpu: ppc.Cpu, offset: u32, bytes: u32) { assert false }
+    fn arm_locked_cache(mut c: Console, cpu: ppc.Cpu, address: u32) {}
+    fn time_base_after(c: Console, instructions: u32) -> u64 {
+        c.ticks.wrapping_add((c.fraction + c.pending + instructions.to_u64()) / TICK)
+    }
+    fn write_msr_for_block(mut c: Console, mut cpu: ppc.Cpu, instructions: u32, value: u32) -> bool {
+        if cpu.msr & ppc.MSR_PR != 0 || (cpu.msr ^ value) & ~ppc.MSR_EE != 0 { return false }
+        if value & ~cpu.msr & ppc.MSR_EE != 0 {
+            let due = (cpu.spr[22].to_u64() + 1) * TICK - c.fraction
+            if c.decrementer_due || c.pending + instructions.to_u64() >= due { return false }
+            c.back_limit = std.num.min(c.back_limit, c.time - c.pending + due)
+        }
+        cpu.msr = value
+        true
+    }
+}
+
+fn Console.follow(mut c: Console, mut cpu: ppc.Cpu, follow: jit.Follow) -> bool {
+    let .Service(deadline) = follow else { return c.no_port() }
+    let (msr, pc) = (cpu.msr, cpu.pc)
+    c.serve(mut cpu)
+    c.refresh(mut cpu, deadline)
+    if cpu.msr != msr { c.limits_dropped = true }
+    !(c.stopped || cpu.pc != pc || cpu.msr != msr || c.exception_time == c.time)
+}
+
+fn Console.no_port(c: Console) -> bool {
+    assert false
+    false
+}
+
+fn Console.put(mut c: Console, cpu: ppc.Cpu, store: jit.PlainStore) -> jit.Stored {
+    let bytes = store.bytes.to_u64()
+    let .Some(offset) = c.data(cpu, store.address, bytes) else { return .Refused }
+    c.write(offset, store.value, bytes)
+    .Memory
+}
+
+fn Console.put_pair(mut c: Console, mut cpu: ppc.Cpu, store: jit.PairStore) -> jit.Stored {
+    let kind: ppc.TransferKind = .Quantized { gqr: store.gqr, single: store.single }
+    if c.interpret(mut cpu, kind, store.address, store.register, true) { .Memory } else { .Refused }
+}
+
+/// Runs an access in the interpreter, but for the program counter.
+fn Console.interpret(mut c: Console, mut cpu: ppc.Cpu, kind: ppc.TransferKind, address: u32, register: u8, store: bool) -> bool {
+    let pc = cpu.pc
+    let access = ppc.Address { base: .None, offset: .Imm(address) }
+    let ran = try {
+        ppc.evaluate(mut c, mut cpu, .Memory(ppc.Transfer { kind, address: access, register, store, update: false }))?
+        true
+    } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => false }
+    cpu.pc = pc
+    ran
+}
+
+// Running.
+
+enum Step {
+    /// The time is up, or the console stopped.
+    Over
+    Again
+    /// Run the blocks of the given run.
+    Blocks
+}
+
+fn Held.step(mut h: Held, mut cpu: ppc.Cpu, mut run: jit.Run, places: jit.Places, deadline: u64) -> Step needs { jit.System, jit.CodePages } {
+    if h.console.time >= deadline || h.console.stopped { return .Over }
+    if h.is_in_section(cpu) {
+        // Its first instruction binds the section, after the dispatcher found no block there.
+        if h.on && !h.section_ran { assert !h.jit.start(mut h.console, mut cpu, mut run, places, deadline) }
+        h.section_ran = true
+        h.run_section(mut cpu, deadline)
+        return .Again
+    }
+    if h.on {
+        if h.jit.start(mut h.console, mut cpu, mut run, places, deadline) { return .Blocks }
+    }
+    h.interpret_one(mut cpu)
+    .Again
+}
+
+fn Held.is_in_section(h: Held, cpu: ppc.Cpu) -> bool {
+    code_offset(cpu, cpu.pc) is .Some(physical) && cpu.pc & 3 == 0 && jit.Console.is_bound_code(h.console, physical)
+}
+
+/// Runs the bound section until it is left, or something else is due.
+fn Held.run_section(mut h: Held, mut cpu: ppc.Cpu, deadline: u64) needs { jit.CodePages } {
+    while h.is_in_section(cpu) && h.console.time < deadline && !h.console.stopped {
+        let (pc, msr) = (cpu.pc, cpu.msr)
+        if code_offset(cpu, pc) == .Some(h.console.section.toggles) { h.console.toggle(mut cpu) }
+        let unchanged = h.run_one(mut cpu, false)
+        if !unchanged || cpu.pc != pc.wrapping_add(4) || cpu.msr != msr || h.console.exception_time == h.console.time { return }
+    }
+}
+
+/// Starts or ends the tracking of changed pages. At the end a register has a sum of them.
+fn Console.toggle(mut c: Console, mut cpu: ppc.Cpu) {
+    if c.tracks {
+        let at: u32 = 0
+        for word in c.changed {
+            let sum = ((word ^ (word >> 32)) & 0xffff_ffff).to_u32()
+            cpu.gpr[27] = cpu.gpr[27].rotate_left(1) ^ sum ^ at
+            at += 1
+        }
+        std.slice.fill(mut c.changed, 0)
+    }
+    c.tracks = !c.tracks
+}
+
+fn Held.interpret_one(mut h: Held, mut cpu: ppc.Cpu) needs { jit.CodePages } { let _ = h.run_one(mut cpu, h.on) }
+
+/// Runs an instruction, which the `Jit` hears of if it is one that the dispatcher `interprets`. False if
+/// it dropped lines of the instruction cache.
+fn Held.run_one(mut h: Held, mut cpu: ppc.Cpu, interprets: bool) -> bool needs { jit.CodePages } {
+    let (pc, old) = (cpu.pc, cpu.msr)
+    let .Some(physical) = code_offset(cpu, pc) else {
+        h.console.stopped = true
+        return false
+    }
+    let word = h.console.fetch(physical)
+    let op = ppc.lower(word)
+    if interprets { h.jit.note_interpreted(op) }
+    let fault: Option<ppc.Fault> = try {
+        ppc.evaluate(mut h.console, mut cpu, op)?
+        .None
+    } catch {
+        ppc.Error.Fault(fault) => .Some(fault)
+        ppc.Error.Fatal(_) => {
+            h.console.stopped = true
+            .None
+        }
+    }
+    for line in h.console.dropped { h.jit.invalidate(line, line + 32, 0) }
+    let unchanged = h.console.dropped.is_empty()
+    h.console.dropped.clear()
+    h.console.sync(mut cpu)
+    h.console.time += 1
+    h.console.interval += 1
+    h.console.pending += 1
+    h.console.sync(mut cpu)
+    if fault is .Some(fault) { h.console.raise(mut cpu, fault, pc, word) } else { h.console.at_handler = false }
+    if h.console.interval >= 2048 || cpu.pc <= pc || (old ^ cpu.msr) & ppc.MSR_EE != 0 { h.console.serve(mut cpu) }
+    h.console.limits_dropped = true
+    if interprets && fault.is_none() && !h.console.stopped && (cpu.msr ^ old) & ~ppc.MSR_EE == 0 {
+        h.jit.note_run(mut h.console, mut cpu, pc)
+    }
+    unchanged
+}
+
+fn run_blocks(mut record: Record, mut run: jit.Run, deadline: u64) needs { std.Unsafe, jit.System, jit.CodePages, jit.Blocks, Places } {
+    loop {
+        let call = on_loan(mut record) { mut held, mut record =>
+            held[0].console.arm_enable(mut record)
+            held[0].next_chain(mut record.cpu, mut run)
+        }
+        let .Some(call) = call else { break }
+        jit.Blocks.enter(call.entry_code, mut run.chain, call.block)
+        let settled = on_loan(mut record) { mut held, mut record =>
+            held[0].console.back_limit = record.back_limit
+            held[0].jit.count_direct(jit.Direct { msr_writes: record.msr_writes, float_ops: record.float_ops, ..jit.NO_DIRECT })
+            held[0].settle(mut record.cpu, mut run)
+        }
+        while settled is .Built(_) {
+            settled = on_loan(mut record) { mut held, mut record =>
+                held[0].run_section(mut record.cpu, deadline)
+                let changed = held[0].console.changed_pages()
+                held[0].after_built(mut record.cpu, mut run, changed, deadline)
+            }
+        }
+        if settled == .Over { break }
+    }
+}
+
+fn Held.next_chain(mut h: Held, mut cpu: ppc.Cpu, mut run: jit.Run) -> Option<jit.Call> needs { jit.System } {
+    let call = h.jit.next_chain(h.console, cpu, mut run)
+    if h.told is .Some(told) {
+        let (expected, chain) = told
+        assert call is .Some(made) && made.entry_code == expected.entry_code && made.block == expected.block
+        assert run.chain.targets == chain.targets && run.chain.admitted == chain.admitted && run.chain.unserviced == chain.unserviced
+        assert run.chain.mask == chain.mask && run.chain.quiet == chain.quiet && run.chain.interval == chain.interval
+        h.told = .None
+    }
+    h.make_trip(mut cpu)
+    call
+}
+
+/// What `write_msr_for_block` would find, for a chain that starts now.
+fn Console.arm_enable(c: Console, mut record: Record) {
+    record.time = c.time
+    record.back_limit = c.back_limit
+    record.enabled_until = c.time - c.pending + (record.cpu.spr[22].to_u64() + 1) * TICK - c.fraction
+    record.msr_writes = 0
+    record.float_ops = 0
+    record.quiet = if c.decrementer_due { 0 } else { 1 }
+    record.cost = 1
+}
+
+fn Held.make_trip(mut h: Held, mut cpu: ppc.Cpu) needs { jit.System } {
+    h.trip = h.jit.trip(mut h.console, mut cpu, FOREVER)
+    h.trip_from = h.leases
+}
+
+fn Held.time_base(mut h: Held, before: u64, upper: u32) -> u32 { jit.time_base(mut h.jit, h.console, before, upper) }
+
+/// Asks a `Trip` first, renewed if anything opened the box since it was made. Its answer must be the same.
+fn Held.settle(mut h: Held, mut cpu: ppc.Cpu, mut run: jit.Run) -> jit.Settled needs { jit.CodePages, std.Unsafe } {
+    let holds = h.trip_from + 1 == h.leases || h.trip.entry_code != 0 && h.jit.renew_trip(h.console, mut h.trip, 0, 0, FOREVER)
+    let told: Option<(jit.Built, u32)> = if holds { run.settle_to_built(h.trip, cpu, h.console.time, h.console.back_limit) } else { .None }
+    if told.is_some() { run.forget_settle() }
+    let settled = h.jit.settle(mut h.console, mut cpu, mut run) { mut c, mut cpu, move what => c.follow(mut cpu, what) }
+    if told is .Some((built, interval)) { assert settled == .Built(built) && h.console.interval == interval }
+    settled
+}
+
+fn Held.after_built(mut h: Held, mut cpu: ppc.Cpu, mut run: jit.Run, changed_pages: u64, deadline: u64) -> jit.Settled needs { jit.System, std.Unsafe } {
+    // The section drops the limits, which `after_built` would renew only later.
+    if h.console.time < deadline { jit.Console.renew_limits(mut h.console, mut cpu, deadline) }
+    h.make_trip(mut cpu)
+    let c = h.console
+    let call = run.return_to_blocks(h.trip, cpu, c.time, c.back_limit, c.interval, c.mask(cpu), changed_pages)
+    if call is .Some(call) {
+        h.told = .Some((call, run.chain))
+        run.forget_return()
+    }
+    let settled = h.jit.after_built(mut h.console, mut cpu, mut run, changed_pages)
+    assert h.told.is_none() || settled == .Blocks
+    settled
+}
+
+fn Console.changed_pages(c: Console) -> u64 needs { Places } { if c.tracks { Places.of_doublewords(c.changed) } else { 0 } }
+
+fn run(mut record: Record, at: u64, budget: u64) needs { std.Unsafe, jit.System, jit.CodePages, jit.Blocks, Places } {
+    let deadline = on_loan(mut record) { mut held, mut record =>
+        let deadline = held[0].console.time + budget
+        if !held[0].console.started {
+            held[0].console.started = true
+            held[0].console.serve(mut record.cpu)
+        }
+        held[0].console.refresh(mut record.cpu, deadline)
+        deadline
+    }
+    let blocks = jit.Run.new()
+    loop {
+        let step = on_loan(mut record) { mut held, mut record =>
+            let places = jit.Places {
+                record: at, mem1: Places.of_bytes(held[0].console.mem1)
+                watched1: Places.of_doublewords(held[0].console.watched), changed_pages: held[0].console.changed_pages()
+            }
+            held[0].step(mut record.cpu, mut blocks, places, deadline)
+        }
+        match step {
+            .Over => break
+            .Again => {}
+            .Blocks => {
+                run_blocks(mut record, mut blocks, deadline)
+                let on = on_loan(mut record) { mut held, mut record => held[0].jit.finish(mut held[0].console, mut record.cpu, blocks) }
+                if !on { on_loan(mut record) { mut held, mut record => held[0].interpret_one(mut record.cpu) } }
+            }
+        }
+    }
+    on_loan(mut record) { mut held, mut record => held[0].console.sync(mut record.cpu) }
+}
+
+// What Rust calls. `at` is the record's address.
+
+@export("alchemii_jit_test_start")
+pub fn test_start(mut record: Record, helpers: [u64], blocks: bool, runs: u16) {
+    let console = Console.new()
+    let compiler = jit.Jit.new(LAYOUT, jit.Helpers {
+        load: helpers[0], store: helpers[1], store_hook: helpers[2], multiple: helpers[3], float_transfer: helpers[4]
+        paired_transfer: helpers[5], float_op: helpers[6], cache_op: helpers[7], time_base: helpers[8], write_msr: helpers[9]
+    })
+    compiler.set_threshold(runs)
+    compiler.count_kinds(true)
+    compiler.call_for_multiples()
+    provide { Places } { record.pages = Places.of_words(console.pages) }
+    let held: Vec<Held> = []
+    held.push(Held { console, jit: compiler, on: blocks })
+    record.held = std.hot.box_new_shared(move held)
+}
+
+/// Has the blocks do without a call what those of a game do.
+@export("alchemii_jit_test_work_in_place")
+pub fn test_work_in_place(mut record: Record) {
+    on_loan(mut record) { mut held, mut _record => held[0].jit.work_in_place(ENABLE) }
+}
+
+/// Watches the 32 bytes at an offset in MEM1. Only a store of several registers may touch them, as the console has
+/// nobody to tell of the others.
+@export("alchemii_jit_test_watch")
+pub fn test_watch(mut record: Record, offset: u64) {
+    on_loan(mut record) { mut held, mut _record => held[0].console.watched[offset >> 11] |= 1u64 << ((offset >> 5) & 63) }
+}
+
+/// Binds the section at these physical addresses.
+@export("alchemii_jit_test_bind")
+pub fn test_bind(mut record: Record, start: u32, end: u32, toggles: u32) {
+    on_loan(mut record) { mut held, mut _record => held[0].console.section = Section { start, end, first_entry: start, toggles } }
+}
+
+@export("alchemii_jit_test_write")
+pub fn test_write(mut record: Record, offset: u64, bytes: [u8]) {
+    on_loan(mut record) { mut held, mut _record =>
+        for i in 0..bytes.len() { held[0].console.mem1[offset + i] = bytes[i] }
+    }
+}
+
+@export("alchemii_jit_test_read")
+pub fn test_read(mut record: Record, offset: u64, mut bytes: [u8]) {
+    on_loan(mut record) { mut held, mut _record =>
+        for i in 0..bytes.len() { bytes[i] = held[0].console.mem1[offset + i] }
+    }
+}
+
+/// 1, or 2 if the console stopped.
+@export("alchemii_jit_test_run")
+pub fn test_run(mut record: Record, at: u64, budget: u64) -> u32 {
+    provide { std.Unsafe, jit.System, Places } {
+        provide { jit.Blocks, jit.SystemPages } { run(mut record, at, budget) }
+    }
+    on_loan(mut record) { mut held, mut _record => if held[0].console.stopped { 2 } else { 1 } }
+}
+
+/// Makes the code buffer full once it holds what it holds now.
+@export("alchemii_jit_test_fill")
+pub fn test_fill(mut record: Record) {
+    on_loan(mut record) { mut held, mut _record =>
+        let used = held[0].jit.code_bytes()
+        held[0].jit.limit_code(.Some(used))
+    }
+}
+
+/// The time, the time base, the interval, and `jit.Stats`. Gives how many.
+@export("alchemii_jit_test_report")
+pub fn test_report(mut record: Record, mut out: [u64]) -> u64 {
+    let list = on_loan(mut record) { mut held, mut _record =>
+        let c = held[0].console
+        let list: Vec<u64> = [c.time, c.ticks, c.fraction, c.interval.to_u64()]
+        list.append_copy(held[0].jit.stats().list())
+        list
+    }
+    for i in 0..list.len() { out[i] = list[i] }
+    list.len()
+}
+
+@export("alchemii_jit_test_end")
+pub fn test_end(mut record: Record) {
+    on_loan(mut record) { mut held, mut _record =>
+        provide { jit.System } { provide { jit.SystemPages } { held[0].jit.release() } }
+    }
+    let _ = std.hot.try_box_claim<Vec<Held>>(record.held)
+    record.held = 0
+}
+
+// The helpers.
+
+@export("alchemii_jit_test_load")
+pub fn test_load(mut record: Record, address: u32, bytes: u32) -> u64 {
+    on_loan(mut record) { mut held, mut record => jit.load(mut held[0].jit, mut held[0].console, mut record.cpu, address, bytes) }
+}
+
+@export("alchemii_jit_test_store")
+pub fn test_store(mut record: Record, address: u32, value: u32, how: u32, before: u64) -> u32 {
+    on_loan(mut record) { mut held, mut record =>
+        jit.store(mut held[0].jit, mut held[0].console, mut record.cpu, address, value, how, before) { mut c, mut cpu, move what =>
+            c.put(cpu, what)
+        }
+    }
+}
+
+@export("alchemii_jit_test_store_hook")
+pub fn test_store_hook(mut record: Record, offset: u32, bytes: u32) {
+    on_loan(mut record) { mut held, mut record => jit.store_hook(mut held[0].jit, mut held[0].console, record.cpu, offset, bytes) }
+}
+
+@export("alchemii_jit_test_multiple")
+pub fn test_multiple(mut record: Record, address: u32, first: u32, write: u32) -> u32 {
+    on_loan(mut record) { mut held, mut record =>
+        jit.multiple(mut held[0].jit, mut held[0].console, mut record.cpu, address, first, write)
+    }
+}
+
+@export("alchemii_jit_test_float_transfer")
+pub fn test_float_transfer(mut record: Record, address: u32, reg: u32, how: u32, before: u64) -> u32 {
+    on_loan(mut record) { mut held, mut record =>
+        jit.float_transfer(mut held[0].jit, mut held[0].console, mut record.cpu, address, reg, how, before) { mut c, mut cpu, move what =>
+            c.put(cpu, what)
+        }
+    }
+}
+
+@export("alchemii_jit_test_paired_transfer")
+pub fn test_paired_transfer(mut record: Record, address: u32, reg: u32, how: u32, before: u64) -> u32 {
+    on_loan(mut record) { mut held, mut record =>
+        jit.paired_transfer(mut held[0].jit, mut held[0].console, mut record.cpu, address, reg, how, before) { mut c, mut cpu, move what =>
+            c.put_pair(mut cpu, what)
+        }
+    }
+}
+
+@export("alchemii_jit_test_float_op")
+pub fn test_float_op(mut record: Record, packed: u64) -> u32 {
+    on_loan(mut record) { mut held, mut record => jit.float_op(mut held[0].jit, mut record.cpu, packed) }
+}
+
+@export("alchemii_jit_test_cache_op")
+pub fn test_cache_op(mut record: Record, address: u32, kind: u32) -> u32 {
+    on_loan(mut record) { mut held, mut record =>
+        jit.cache_op(mut held[0].jit, mut held[0].console, mut record.cpu, address, kind)
+    }
+}
+
+@export("alchemii_jit_test_time_base")
+pub fn test_time_base(mut record: Record, before: u64, upper: u32) -> u32 {
+    on_loan(mut record) { mut held, mut _record => held[0].time_base(before, upper) }
+}
+
+@export("alchemii_jit_test_write_msr")
+pub fn test_write_msr(mut record: Record, executed: u64, value: u32) -> u64 {
+    on_loan(mut record) { mut held, mut record =>
+        held[0].console.back_limit = record.back_limit
+        let answer = jit.write_msr(mut held[0].jit, mut held[0].console, mut record.cpu, executed, value)
+        record.back_limit = held[0].console.back_limit
+        answer
+    }
+}

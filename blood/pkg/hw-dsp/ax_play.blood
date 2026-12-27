@@ -1,0 +1,327 @@
+/// GameCube AX lists for play mode: a whole list is rendered when its mail arrives (spec 02c
+/// sections 4 and 8).
+namespace hw_dsp
+
+@derive(std.Json, std.Default)
+struct Limiter {
+    gain: u32
+    remaining: u16
+}
+
+/// Lowers the samples below `threshold`, and lets the gain recover over `release` calls.
+fn Limiter.apply(mut limiter: Limiter, mut samples: [i32], threshold: u16, release: u16) {
+    let unity: u32 = 1 << 16
+    let peak: u32 = 0
+    for sample in samples {
+        let size = magnitude(sample)
+        if size > peak { peak = size }
+    }
+    if peak > threshold.to_u32() {
+        let limit = ((threshold.to_u64() << 16) / peak.to_u64()).to_u32()
+        limiter.gain = if limiter.remaining == 0 { limit } else { std.num.min(limiter.gain, limit) }
+        limiter.remaining = release
+    } else if limiter.remaining != 0 {
+        let missing = unity - std.num.min(limiter.gain, unity)
+        limiter.gain += div_ceil(missing.to_u64(), limiter.remaining.to_u64()).to_u32()
+        limiter.remaining -= 1
+    } else {
+        return
+    }
+    let gain = std.num.min(limiter.gain, unity).to_i64()
+    for i in 0..samples.len() { samples[i] = ((samples[i].to_i64() * gain) >> 16).to_i32() }
+}
+
+@inline @overflow(wrap)
+priv fn magnitude(sample: i32) -> u32 { if sample < 0 { 0u32 - sample.to_u32() } else { sample.to_u32() } }
+
+@derive(std.Json, std.Default)
+struct Ax {
+    /// The size of the list that the next mail points to.
+    size: Option<u16>
+    previous_voice: Option<Vec<i16>>
+    @std.Json(default) limiter: Limiter
+}
+
+fn Ax.fits(ax: Ax) -> bool { if ax.previous_voice is .Some(samples) { samples.len() == SLICE } else { true } }
+
+/// Adds big-endian samples to the planes from `start`.
+@overflow(wrap)
+priv fn add_planes(mut planes: [i32], start: u64, bytes: [u8]) {
+    check_range(start, bytes.len() / 4, planes.len())
+    for i in 0..bytes.len() / 4 { planes[start + i] = add_limited(planes[start + i], std.bytes.load_i32_be(bytes, i * 4)) }
+}
+
+@inline
+priv fn step_towards(position: u16, target: u16) -> u16 {
+    if position < target { position + 1 } else if position > target { position - 1 } else { position }
+}
+
+fn Ax.render_voice<M: Machine, S: accelerator.Memory>(
+    mut ax: Ax,
+    revision: Revision,
+    mut cx: Context<M>,
+    samples: S,
+    coefficients: [u16],
+    mut planes: [i32],
+    mut voice: [u16],
+    update_count: u64,
+    mut notes: Vec<str>,
+) fails { Refused } {
+    let updates: [u16; 64] = [0; 64]
+    if update_count != 0 {
+        let bytes = ax_read(mut cx, pair_at(voice, 0x27), update_count * 4)?
+        for i in 0..update_count * 2 { updates[i] = std.bytes.load_u16_be(bytes, i * 2) }
+    }
+    let history: [i16; 32] = [0; 32]
+    let output: [i16; 32] = [0; 32]
+    let (left, right): ([i16; 32], [i16; 32]) = ([0; 32], [0; 32])
+    let active = false
+    let delay_buffer: Option<u32> = .None
+    let at: u64 = 0
+    for slice in 0..5u64 {
+        let end = at + voice[0x22 + slice].to_u64() * 2
+        if end > updates.len() { fail refuse("slice update count") }
+        while at < end {
+            let index = updates[at].to_u64()
+            if index < voice.len() {
+                voice[index] = updates[at + 1]
+            } else {
+                notes.push("AX update word ${hex_min(index.to_u32(), 2)}")
+            }
+            at += 2
+        }
+        let delayed = voice[0x1b] != 0
+        if delayed {
+            let address = pair_at(voice, 0x1c)
+            if delay_buffer != .Some(address) {
+                let bytes = ax_read(mut cx, address, 64)?
+                for i in 0..SLICE { history[i] = std.bytes.load_i16_be(bytes, i * 2) }
+                delay_buffer = .Some(address)
+            }
+        }
+        if voice[7] == 0 { continue }
+        let timing = SliceTiming {}
+        let decoding: Decoding = if revision == .Early { .Early } else { .Later }
+        if !decode_samples(mut voice, samples, coefficients, mut timing, decoding, mut output) {
+            fail refuse("voice source or converter")
+        }
+        if delayed {
+            delayed_side(history, output, std.num.min(voice[0x1e].to_u64(), SLICE), mut left)
+            delayed_side(history, output, std.num.min(voice[0x1f].to_u64(), SLICE), mut right)
+            play_mix(revision, mut planes, slice, mut voice, left, right)
+            for side in 0..2u64 { voice[0x1e + side] = step_towards(voice[0x1e + side], voice[0x20 + side]) }
+        } else {
+            play_mix(revision, mut planes, slice, mut voice, output, output)
+        }
+        history = output
+        active = true
+    }
+    if active { ax.previous_voice = .Some(history.to_vec()) }
+    let .Some(address) = delay_buffer else { return }
+    if ax.previous_voice is .Some(previous) {
+        let words: [u16; 32] = [0; 32]
+        for i in 0..SLICE { words[i] = previous[i].to_u16() }
+        ax_write_words(mut cx, address, words)?
+    } else {
+        ax_write_samples(mut cx, address, planes[0..16])?
+    }
+}
+
+priv fn play_mix(revision: Revision, mut planes: [i32], slice: u64, mut voice: [u16], left: [i16], right: [i16]) {
+    if revision == .Early {
+        mix_early(mut planes, slice, mut voice, left, right)
+    } else {
+        mix_later(mut planes, slice, mut voice, left, right)
+    }
+}
+
+/// Renders the chain of voices from `next`. A voice that fails adds nothing.
+fn Ax.voices<M: Machine, S: accelerator.Memory>(
+    mut ax: Ax,
+    revision: Revision,
+    mut cx: Context<M>,
+    samples: S,
+    coefficients: [u16],
+    mut planes: Vec<i32>,
+    next: u32,
+    mut notes: Vec<str>,
+) fails { Refused } {
+    let visited: Vec<u32> = []
+    let voice = std.Vec.filled(if revision == .Early { 96u64 } else { 98 }, 0u16)
+    let before = std.Vec.filled(planes.len(), 0i32)
+    let pointer = next
+    while pointer != 0 {
+        let current = pointer & cx.address_mask()
+        if !insert_sorted(mut visited, current) { fail refuse("cyclic voice chain") }
+        load_words(ax_read(mut cx, current, voice.len() * 2)?, mut voice)
+        pointer = pair_at(voice, 0)
+        let update_count: u64 = 0
+        for slice in 0..5u64 { update_count += voice[0x22 + slice].to_u64() }
+        if update_count > 32 {
+            notes.push("AX voice: slice update count")
+            continue
+        }
+        if voice[7] != 0 || voice[0x1b] != 0 || update_count != 0 {
+            std.slice.copy_from(mut before, planes)
+            let failure = try {
+                ax.render_voice(revision, mut cx, samples, coefficients, mut planes, mut voice, update_count, mut notes)?
+                Option<str>.None
+            } catch {
+                Refused { reason } => .Some(reason)
+            }
+            if failure is .Some(reason) {
+                notes.push("AX voice: $reason")
+                std.slice.copy_from(mut planes, before)
+                continue
+            }
+            pointer = pair_at(voice, 0)
+        }
+        ax_write_words(mut cx, current, voice)?
+    }
+}
+
+/// Where the operands of a play command start and end. `command_at` leaves out a few commands
+/// whose timing is unknown.
+priv fn play_command_at(revision: Revision, list: [u16], at: u64) -> Option<Command> {
+    let opcode = list[at]
+    if opcode == 0x08 {
+        if at + 11 > list.len() { return .None }
+        return .Some(Command { opcode, operands: at + 1, next: at + 11 })
+    }
+    if opcode >= 0x0a && opcode <= 0x0c { return .Some(Command { opcode, operands: at + 1, next: at + 1 }) }
+    command_at(revision, list, at)
+}
+
+/// Renders a list. `notes` collects what it had to leave out.
+fn Ax.render<M: Machine, S: accelerator.Memory>(
+    mut ax: Ax,
+    revision: Revision,
+    mut cx: Context<M>,
+    samples: S,
+    coefficients: [u16],
+    address: u32,
+    size: u16,
+    mut notes: Vec<str>,
+) {
+    let planes = std.Vec.filled(PLANES * FRAME, 0i32)
+    let voice_address: u32 = 0
+    let visited: Vec<(u32, u16)> = []
+    let (segment, length) = (address, size)
+    loop {
+        let place = (segment & cx.address_mask(), length)
+        for earlier in visited {
+            if earlier == place {
+                notes.push("AX cyclic continuation")
+                return
+            }
+        }
+        visited.push(place)
+        let words: Vec<u16> = []
+        try {
+            let bytes = ax_read(mut cx, segment, round_up(length.to_u64(), 4))?
+            words = std.Vec.filled(bytes.len() / 2, 0u16)
+            load_words(bytes, mut words)
+        } catch {
+            Refused { .. } => {
+                notes.push("AX unmapped list")
+                return
+            }
+        }
+        let continued = false
+        let at: u64 = 0
+        while at < words.len() {
+            let .Some(command) = play_command_at(revision, words, at) else {
+                notes.push("AX command ${hex_min(words[at].to_u32(), 2)}: unknown layout or truncated operands")
+                return
+            }
+            at = command.next
+            let (opcode, operands) = (command.opcode, words[command.operands..])
+            if opcode == 0x0f { return }
+            if opcode == 0x0d && operands[2] >= 32 && operands[2] % 32 == 0 {
+                segment = pair_at(operands, 0)
+                length = operands[2]
+                continued = true
+                break
+            }
+            if opcode >= 0x0a && opcode <= 0x0c { continue }
+            if opcode == 0x08 || opcode == 0x0d {
+                notes.push("AX command ${hex_min(opcode.to_u32(), 2)}: uncovered operands")
+            } else if opcode == 0x12 {
+                let main = planes.slice_mut(0, 2 * FRAME)
+                ax.limiter.apply(mut main, operands[0], operands[1])
+            } else if opcode == 0x02 {
+                voice_address = pair_at(operands, 0)
+            } else {
+                try {
+                    if opcode == 0x03 {
+                        ax.voices(revision, mut cx, samples, coefficients, mut planes, voice_address, mut notes)?
+                    } else {
+                        plane_command(opcode, operands, mut cx, mut planes)?
+                    }
+                } catch {
+                    Refused { reason } => notes.push("AX command ${hex_min(opcode.to_u32(), 2)}: $reason")
+                }
+            }
+        }
+        if !continued {
+            notes.push("AX missing list end")
+            return
+        }
+    }
+}
+
+priv fn plane_command<M: Machine>(opcode: u16, operands: [u16], mut cx: Context<M>, mut planes: Vec<i32>) fails { Refused } {
+    let pointer = pair_at(operands, 0)
+    match opcode {
+        0 => ramp_planes(ax_read(mut cx, pointer, 64)?, FRAME, mut planes)
+        1 => {
+            let input = ax_read(mut cx, pointer, PLANES * PLANE_BYTES)?
+            for i in 0..PLANES * FRAME {
+                let gain = operands[2 + i / (FRAME * 3)].to_i64()
+                let sum = planes[i].to_i64() + ((std.bytes.load_i32_be(input, i * 4).to_i64() * gain) >> 15)
+                planes[i] = limit32(sum)
+            }
+        }
+        4 | 5 => {
+            ax_write(mut cx, pointer, export_planes(planes, opcode.to_u64() - 3))?
+            add_planes(mut planes, 0, ax_read(mut cx, pair_at(operands, 2), 3 * PLANE_BYTES)?)
+        }
+        6 => ax_write(mut cx, pointer, export_planes(planes, 0))?
+        7 | 0x11 => {
+            let input = ax_read(mut cx, pointer, PLANE_BYTES)?
+            for i in 0..FRAME {
+                let value = std.bytes.load_i32_be(input, i * 4)
+                planes[i] = if opcode == 7 { value } else { subtract_limited(0i32, value) }
+                planes[FRAME + i] = value
+                planes[2 * FRAME + i] = 0
+            }
+        }
+        9 => add_planes(mut planes, 0, ax_read(mut cx, pointer, 3 * PLANE_BYTES)?)
+        0x0e => {
+            ax_write_samples(mut cx, pointer, planes[2 * FRAME..3 * FRAME])?
+            let stereo = stereo_output(planes)
+            for slice in 0..5u64 {
+                let offset = slice * 128
+                ax_write(mut cx, pair_at(operands, 2).wrapping_add(offset.to_u32()), stereo[offset..offset + 128])?
+            }
+        }
+        0x10 => {
+            ax_write_samples(mut cx, pointer, planes[6 * FRAME..8 * FRAME])?
+            let input = ax_read(mut cx, pair_at(operands, 2), 2 * PLANE_BYTES)?
+            for i in 0..2 * FRAME {
+                let value = std.bytes.load_i32_be(input, i * 4)
+                planes[6 * FRAME + i] = value
+                planes[i] = if i < FRAME { add_limited(planes[i], value) } else { subtract_limited(planes[i], value) }
+            }
+        }
+        0x13 => {
+            ax_write(mut cx, pointer, export_planes(planes, 1))?
+            ax_write_samples(mut cx, pair_at(operands, 2), planes[8 * FRAME..9 * FRAME])?
+            let returned: [u64; 4] = [0, 1, 6, 7]
+            for i in 0..4u64 {
+                add_planes(mut planes, returned[i] * FRAME, ax_read(mut cx, pair_at(operands, 4 + i * 2), PLANE_BYTES)?)
+            }
+        }
+        _ => {}
+    }
+}

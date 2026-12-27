@@ -1,0 +1,392 @@
+/// Whole-program call-graph register-effect summary and SCC analysis for Play Codegen v2
+/// (spec 05 §10.3).
+namespace recompiler
+
+/// What a region and its transitive callees may read or write, whether it can be called
+/// directly (`@alchemii_play_f<id>`), and whether it is part of a call-graph cycle and so needs
+/// a host stack depth check.
+@derive(Copy, Eq, Show, std.Default)
+pub struct FuncSummary {
+    pub gpr_read: u32
+    pub gpr_write: u32
+    pub fpr_read: u32
+    pub fpr_write: u32
+    pub cr_read: bool
+    pub cr_write: bool
+    pub lr_read: bool
+    pub lr_write: bool
+    pub ctr_read: bool
+    pub ctr_write: bool
+    pub xer_read: bool
+    pub xer_write: bool
+    pub writes_fp_ctrl: bool
+    pub writes_gqr: u8
+    pub may_change_mem_mask: bool
+    pub has_indirect_or_slow: bool
+    pub is_leaf: bool
+    /// Whether the region makes any call, and its guest instructions in blocks reachable from
+    /// block 0 (counters only; `insn_count` is all blocks).
+    pub has_call: bool
+    pub reach_insns: u64
+    pub in_cycle: bool
+    pub direct_callable: bool
+    /// Whether direct calls may enter at any block (`enters_blocks`), not only the first.
+    pub any_entry: bool
+    pub insn_count: u64
+    /// Why the effect sets are conservative, as `WHY_*` bits, including callees' reasons.
+    /// Used only by the overhead counters.
+    pub why: u8
+}
+
+pub const WHY_SLOW: u8 = 1
+pub const WHY_TAIL: u8 = 2
+pub const WHY_UNRESOLVED: u8 = 4
+pub const WHY_NONDIRECT: u8 = 8
+
+/// A region without a direct function that a direct function may run in place: one that
+/// makes no calls, so it adds at most its own host frame.
+pub fn FuncSummary.runs_in_place(f: FuncSummary) -> bool { !f.direct_callable && !f.has_call }
+
+fn FuncSummary.set_conservative(mut f: FuncSummary) {
+    f.gpr_read = 0xffff_ffff
+    f.gpr_write = 0xffff_ffff
+    f.fpr_read = 0xffff_ffff
+    f.fpr_write = 0xffff_ffff
+    f.cr_read = true
+    f.cr_write = true
+    f.lr_read = true
+    f.lr_write = true
+    f.ctr_read = true
+    f.ctr_write = true
+    f.xer_read = true
+    f.xer_write = true
+    f.writes_fp_ctrl = true
+    f.writes_gqr = 0xff
+    f.may_change_mem_mask = true
+    f.has_indirect_or_slow = true
+}
+
+/// A path that never returns normally to a direct caller: it returns to dispatch first,
+/// after every frame has published its registers. It doesn't widen the effect sets.
+priv fn FuncSummary.mark_opaque(mut f: FuncSummary, why: u8) {
+    f.has_indirect_or_slow = true
+    f.why |= why
+}
+
+/// Whether the callee added anything.
+priv fn FuncSummary.merge_callee(mut f: FuncSummary, callee: FuncSummary) -> bool {
+    let before = f
+    f.gpr_read |= callee.gpr_read
+    f.gpr_write |= callee.gpr_write
+    f.fpr_read |= callee.fpr_read
+    f.fpr_write |= callee.fpr_write
+    f.cr_read = f.cr_read || callee.cr_read
+    f.cr_write = f.cr_write || callee.cr_write
+    f.lr_read = f.lr_read || callee.lr_read
+    f.lr_write = f.lr_write || callee.lr_write
+    f.ctr_read = f.ctr_read || callee.ctr_read
+    f.ctr_write = f.ctr_write || callee.ctr_write
+    f.xer_read = f.xer_read || callee.xer_read
+    f.xer_write = f.xer_write || callee.xer_write
+    f.writes_fp_ctrl = f.writes_fp_ctrl || callee.writes_fp_ctrl
+    f.writes_gqr |= callee.writes_gqr
+    f.may_change_mem_mask = f.may_change_mem_mask || callee.may_change_mem_mask
+    f.why |= callee.why
+    f != before
+}
+
+/// Whether a direct call may enter a region at any block: none of them is an entry that the
+/// runtime's library routines may take.
+pub fn enters_blocks(links: [Links]) -> bool { links.all({ link => link.library_options == 0 }) }
+
+/// The compiled region a linked entry is in, when it is one.
+priv fn region_of(id: Option<u32>) -> Option<u64> {
+    if id is .Some(entry) && entry >= 1u32 << PLAY_REGION_BLOCK_BITS {
+        return .Some(((entry >> PLAY_REGION_BLOCK_BITS) - 1).to_u64())
+    }
+    .None
+}
+
+/// The regions a region calls, and those it leaves for without returning. Direct tail
+/// transfers return to this region's caller, so their effects are this region's effects too.
+/// Calls also feed the cycle analysis; tails don't.
+priv struct Edges {
+    calls: Vec<u64>
+    tails: Vec<u64>
+}
+
+/// What the first look at a region says besides its summary.
+priv struct Scan {
+    s: FuncSummary
+    edges: Edges
+    slow_block: bool
+    external_tail: bool
+    /// How many regions there are.
+    total: u64
+}
+
+priv fn Scan.see_memory(mut x: Scan, op: ppc.Transfer) {
+    let bit = gpr_bit(op.register)
+    match op.kind {
+        .Float(_) | .Quantized { .. } => {
+            x.s.fpr_read |= bit
+            if !op.store { x.s.fpr_write |= bit }
+        }
+        .FloatInteger => x.s.fpr_read |= bit
+        .Multiple => {
+            let mask = from_register(op.register)
+            if op.store { x.s.gpr_read |= mask } else { x.s.gpr_write |= mask }
+        }
+        _ => {}
+    }
+    if can_exit_for_device_access(op) { x.s.may_change_mem_mask = true }
+}
+
+priv fn Scan.see_float(mut x: Scan, op: ppc.Float) {
+    x.s.fpr_read |= float_read_mask(op)
+    if float_writes_fpr(op) { x.s.fpr_write |= gpr_bit(op.dst) }
+    if op.op is .WriteStatus(_) | .SetStatusBit(_) | .MoveStatusField | .StatusImmediate { x.s.writes_fp_ctrl = true }
+}
+
+priv fn Scan.see_branch(mut x: Scan, branch: ppc.Branch, inside: bool, link: Links, entered: [bool]) {
+    if branch.link && !(branch.target is .Relative(4)) {
+        x.s.has_call = true
+        let mask = (1u32 << PLAY_REGION_BLOCK_BITS) - 1
+        let callee = region_of(link.branch) ?? 0
+        if branch.target is .Relative(_) && link.branch is .Some(id) && id > mask
+            && (id & mask == 0 || (callee < entered.len && entered[callee])) {
+            if callee < x.total { x.edges.calls.push(callee) } else { x.s.mark_opaque(WHY_UNRESOLVED) }
+        } else if (branch.target is .Count | .Link) || link.branch.is_none() {
+            // Any direct function can run behind a call through LR or CTR, or to code the
+            // translation has no link to.
+            x.s.set_conservative()
+            x.s.why |= WHY_UNRESOLVED
+        } else {
+            // Other static calls without a direct callee unwind.
+            x.s.mark_opaque(WHY_UNRESOLVED)
+        }
+    } else if !branch.link && !inside && !(branch.target is .Link) {
+        // Tail branch or indirect branch out of region. Only a
+        // resolved direct target continues without unwinding.
+        x.leaves(link.branch)
+        // The target is looked up. Any direct function can run behind it and return to this region's caller.
+        if branch.target is .Count | .Absolute(_) { x.s.set_conservative() }
+    }
+}
+
+priv fn Scan.leaves(mut x: Scan, link: Option<u32>) {
+    x.external_tail = true
+    x.s.mark_opaque(WHY_TAIL)
+    if region_of(link) is .Some(callee) && callee < x.total { x.edges.tails.push(callee) }
+}
+
+priv fn Scan.see_block(mut x: Scan, block: RegionBlock, link: Links, entered: [bool]) {
+    if !uses_block_body(block) {
+        x.slow_block = true
+        if inline_cache(block) is .Some(_) {
+            // Its slow path unwinds; the inline path goes on like any block, so an
+            // external fallthrough is a tail transfer (checked below).
+            x.s.may_change_mem_mask = true
+        } else if block.insns[0].op is .ReturnFromInterrupt | .InstructionSync {
+            // `play_direct_rfi` goes on in whatever direct function holds the target,
+            // which can return normally to a direct caller.
+            x.s.set_conservative()
+            x.s.why |= WHY_SLOW
+            return
+        } else {
+            // A slow block records an abort and unwinds every direct frame.
+            x.s.mark_opaque(WHY_SLOW)
+            return
+        }
+    }
+    for ins in block.insns {
+        match ins.op {
+            .Memory(op) => x.see_memory(op)
+            .Float(op) => x.see_float(op)
+            .Special { special: .Msr, write: true, .. } => {
+                x.s.writes_fp_ctrl = true
+                x.s.may_change_mem_mask = true
+            }
+            .Special { special: .Spr(spr), write: true, .. } => {
+                if spr >= 912 && spr <= 919 { x.s.writes_gqr |= 1u8 << (spr - 912).to_u8() }
+                if spr == 920 { x.s.writes_fp_ctrl = true }
+            }
+            .Branch(branch) => x.see_branch(branch, block.branch_target is .Some(_), link, entered)
+            _ => {}
+        }
+    }
+    let count = block.insns.len()
+    let goes = count > 0 && block.insns[count - 1].op is .Branch(b) && !b.link && b.options & 20 == 20
+    if block.fallthrough_target is .None && !goes { x.leaves(link.fallthrough) }
+}
+
+priv fn idles(region_: CompiledRegion, links: Vec<Links>) -> bool {
+    for i in 0..region_.blocks.len() {
+        if links[i].idle_call || links[i].idle_period != 0 || links[i].idle_leaf { return true }
+        let block = region_.blocks[i]
+        if block.fast && block.branch_target is .Some(to) && to.to_u64() == i && idle_shape(block.insns) is .None
+            && fast_idle_loop(block.insns) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Local effects and `direct_callable` eligibility of a region. `entered` says for each region whether
+/// calls may enter it at any block.
+priv fn scan(region_: CompiledRegion, links: Vec<Links>, total: u64, entered: [bool]) -> Scan {
+    let locals = RegionLocals.analyze(region_)
+    let x = Scan {
+        s: FuncSummary {
+            gpr_read: locals.gpr_used, gpr_write: locals.gpr_written, cr_read: locals.cr_used
+            cr_write: locals.cr_written, lr_read: locals.lr_used, lr_write: locals.lr_written
+            ctr_read: locals.ctr_used, ctr_write: locals.ctr_written, xer_read: locals.xer_used
+            xer_write: locals.xer_written, insn_count: region_.instruction_count(), ..FuncSummary.default()
+        }
+        edges: Edges { calls: [], tails: [] }, slow_block: false, external_tail: false, total
+    }
+    for i in 0..region_.blocks.len() { x.see_block(region_.blocks[i], links[i], entered) }
+    let calls = x.s.has_call
+    // A leaf that only reads LR on `blr` doesn't need the caller to store LR
+    // if it never moves LR to a GPR or modifies LR.
+    if !calls && !x.s.has_indirect_or_slow && !x.s.lr_write {
+        let reads_lr = region_.blocks.any({ b => b.insns.any({ i => i.op is .Special { special: .Spr(8), write: false, .. } }) })
+        if !reads_lr { x.s.lr_read = false }
+    }
+    x.s.reach_insns = reachable_instructions(region_)
+    x.s.is_leaf = !calls && !x.slow_block && !x.external_tail && !x.s.has_indirect_or_slow
+    x.s.any_entry = enters_blocks(links)
+    let library = links.len() != 0 && links[0].library_options != 0 && region_.blocks.len() <= 3
+    x.s.direct_callable = !region_.blocks.is_empty() && uses_block_body(region_.blocks[0]) && !(library && !calls)
+        && !idles(region_, links)
+    x
+}
+
+/// The regions of a list that can be called directly, once each.
+priv fn callable(list: Vec<u64>, summaries: Vec<FuncSummary>) -> Vec<u64> {
+    let kept = list.filter({ callee => summaries[callee].direct_callable })
+    kept.sort_unstable()
+    kept.dedup()
+    kept
+}
+
+/// `runs_regions`: the backend's functions run a region without a direct function in place
+/// (`FuncSummary.runs_in_place`) and go on after it, where others always unwind.
+pub fn summarize(compiled: [CompiledRegion], links: [Vec<Links>], runs_regions: bool) -> Vec<FuncSummary> {
+    let n = compiled.len
+    let summaries: Vec<FuncSummary> = []
+    let edges: Vec<Edges> = []
+    let entered = [enters_blocks(all) for all in links]
+    for i in 0..n {
+        let x = scan(compiled[i], links[i], n, entered)
+        summaries.push(x.s)
+        edges.push(move x.edges)
+    }
+    if runs_regions {
+        for i in 0..n {
+            let outside = links[i].any({ link =>
+                (region_of(link.branch) is .Some(a) && a < n && summaries[a].runs_in_place())
+                    || (region_of(link.fallthrough) is .Some(b) && b < n && summaries[b].runs_in_place())
+            })
+            if outside {
+                summaries[i].set_conservative()
+                summaries[i].why |= WHY_NONDIRECT
+            }
+        }
+    }
+    // Drop edges to non-direct-callable targets: calls and tails to them unwind.
+    for i in 0..n {
+        for callee in edges[i].calls {
+            if !summaries[callee].direct_callable { summaries[i].mark_opaque(WHY_NONDIRECT) }
+        }
+        edges[i] = Edges { calls: callable(edges[i].calls, summaries), tails: callable(edges[i].tails, summaries) }
+    }
+    // Fixed-point propagation of callee read/write sets into callers.
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            for list in [edges[i].calls.view_of(), edges[i].tails.view_of()] {
+                for callee in list {
+                    if callee == i { continue }
+                    let effects = summaries[callee]
+                    if summaries[i].merge_callee(effects) { changed = true }
+                }
+            }
+        }
+    }
+    mark_cycles(edges, mut summaries)
+    for i in 0..n { if summaries[i].has_indirect_or_slow { summaries[i].in_cycle = true } }
+    summaries
+}
+
+/// Guest instructions in the blocks reachable from block 0 through in-region branches and
+/// fallthroughs.
+priv fn reachable_instructions(region_: CompiledRegion) -> u64 {
+    let seen: Vec<bool> = Vec.filled(region_.blocks.len(), false)
+    let work: Vec<u64> = [0]
+    let total: u64 = 0
+    while work.try_pop() is .Some(index) {
+        if index >= seen.len() || seen[index] { continue }
+        seen[index] = true
+        total += region_.blocks[index].insns.len()
+        if region_.blocks[index].branch_target is .Some(to) { work.push(to.to_u64()) }
+        if region_.blocks[index].fallthrough_target is .Some(to) { work.push(to.to_u64()) }
+    }
+    total
+}
+
+priv const UNSEEN: u32 = 0xffff_ffff
+
+/// A region being visited, and how many of its calls have been.
+@derive(Copy)
+priv struct Visit { node: u64, next: u64 }
+
+/// Tarjan's strongly connected components, without recursion so deep call graphs never
+/// overflow the stack.
+priv fn mark_cycles(edges: Vec<Edges>, mut summaries: Vec<FuncSummary>) {
+    let n = edges.len()
+    let index: u32 = 0
+    let indices: Vec<u32> = Vec.filled(n, UNSEEN)
+    let low: Vec<u32> = Vec.filled(n, 0)
+    let on_stack: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    let visits: Vec<Visit> = []
+    for start in 0..n {
+        if indices[start] != UNSEEN { continue }
+        visits.push(Visit { node: start, next: 0 })
+        while !visits.is_empty() {
+            let top = visits.len() - 1
+            let v = visits[top].node
+            if visits[top].next == 0 && indices[v] == UNSEEN {
+                indices[v] = index
+                low[v] = index
+                index += 1
+                stack.push(v)
+                on_stack[v] = true
+            }
+            if visits[top].next < edges[v].calls.len() {
+                let w = edges[v].calls[visits[top].next]
+                visits[top].next += 1
+                if indices[w] == UNSEEN { visits.push(Visit { node: w, next: 0 }) }
+                else if on_stack[w] { low[v] = std.num.min(low[v], indices[w]) }
+                continue
+            }
+            let _ = visits.try_pop()
+            if low[v] == indices[v] {
+                let from = stack.len()
+                while true {
+                    from -= 1
+                    on_stack[stack[from]] = false
+                    if stack[from] == v { break }
+                }
+                if stack.len() - from > 1 || edges[v].calls.contains(v) {
+                    for i in from..stack.len() { summaries[stack[i]].in_cycle = true }
+                }
+                stack.truncate(from)
+            }
+            if top > 0 {
+                let parent = visits[top - 1].node
+                low[parent] = std.num.min(low[parent], low[v])
+            }
+        }
+    }
+}

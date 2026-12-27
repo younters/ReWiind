@@ -1,0 +1,492 @@
+/// Decoded instructions: only the operands that execution uses.
+namespace dsp
+
+const INSTRUCTION_WORDS: u64 = 4096
+
+/// What can stop a dry run or a prefix before an instruction: bits 0 to 3 for an access through
+/// that address register, which may point at IFX, then these.
+const DRY_SHORT_ADDRESS: u8 = 0x10
+const DRY_STOP: u8 = 0x20
+const DRY_POLL_BRANCH: u8 = 0x40
+
+@derive(Copy)
+priv struct Instruction {
+    operand: u16
+    main: MainOp
+    length: u8
+    extension: Extension
+    input: ParallelInput
+    dry_flags: u8
+    /// In decoded IRAM, the address after the straight run that starts here: that of the first
+    /// instruction on the way that is not straight. Equal to the instruction's own address when it
+    /// is not straight itself.
+    run_end: u16
+    /// Its arm in `run_straight`.
+    handler: u16
+}
+
+@derive(Copy, Eq)
+priv enum AddressStep { Stay, Decrement, Increment, Indexed }
+
+/// The low or high half of auxiliary register 0 or 1.
+@derive(Copy)
+priv enum AuxiliaryHalf { Low(bool), High(bool) }
+
+@derive(Copy)
+priv enum AccumulatorHalf { Low(bool), Middle(bool) }
+
+@derive(Copy)
+priv enum AccumulatorSource { RegisterMiddle(AuxiliaryHalf), Auxiliary(bool), Accumulator(bool), Product }
+
+@derive(Copy)
+priv enum Logic { Xor, And, Or, Not }
+
+@derive(Copy)
+priv enum MainOp {
+    Unassigned(u16)
+    Halt
+    AddressIndex { address: u8, source: u8, subtract: bool }
+    LoopRegister { register: u8, single: bool }
+    LoopImmediate { count: u8, single: bool }
+    If(u8)
+    Call(u8)
+    Return { condition: u8, interrupt: bool }
+    JumpRegister { condition: u8, source: u8, call: bool }
+    Indirect { address: u8, register: u8, store: bool, step: AddressStep }
+    LoadInstruction { address: u8, destination: u8, step: AddressStep }
+    LoadSignedImmediate { register: u8, value: i8 }
+    ArithmeticImmediate { destination: u8, compare: bool, short: Option<i8> }
+    LogicImmediate { destination: u8, op: Logic }
+    TestImmediate { destination: u8, all: bool }
+    Nop
+    Jump(u8)
+    MultiplyAx { source: bool, destination: bool, operation: u8 }
+    MultiplyX { s: bool, t: bool, destination: bool, operation: u8 }
+    MultiplyC { s: bool, t: bool, destination: bool, operation: u8 }
+    Address { address: u8, step: AddressStep }
+    MoveRegister { source: u8, destination: u8 }
+    LoadImmediate(u8)
+    LoadAbsolute(u8)
+    StoreAbsolute(u8)
+    StoreImmediate(u16)
+    LoadShort { register: u8, offset: u8 }
+    StoreShort { register: u8, offset: u8 }
+    Logic { op: Logic, destination: u8, source: u8 }
+    ShiftRegister { destination: u8, source: u8, logical: bool }
+    Shift { destination: u8, amount: i8, logical: bool }
+    Add { destination: u8, source: AccumulatorSource, subtract: bool }
+    Move { destination: u8, source: AccumulatorSource }
+    AddLow { destination: u8, source: u8 }
+    AdjustAccumulator { destination: u8, middle: bool, subtract: bool }
+    Negate(u8)
+    NegateProduct(u8)
+    Clear(u8)
+    Compare
+    Square
+    ClearProduct
+    TestProduct
+    TestHigh(u8)
+    Status { bit: u16, set: bool }
+    TestAccumulator { destination: u8, absolute: bool }
+    CompareHigh { destination: u8, source: u8 }
+    AddAxProduct { source: bool, subtract: bool }
+    AddCrossProduct { s: bool, t: bool, subtract: bool }
+    AddAccumulatorProduct { s: bool, t: bool, subtract: bool }
+    RoundAdd { destination: u8, source: u8 }
+    Round { destination: u8, source: AccumulatorSource }
+}
+
+/// What an extension needs of the state before the main operation.
+@derive(Copy)
+priv enum ParallelInput { None, Accumulator(AccumulatorHalf), SaturationMode }
+
+/// The second operation of a parallel instruction.
+@derive(Copy)
+priv enum Extension {
+    None
+    Address { address: u8, step: AddressStep }
+    Move(AuxiliaryHalf)
+    Store { address: u8, indexed: bool }
+    Load { address: u8, target: AuxiliaryHalf, indexed: bool }
+    /// `overlap` holds the bits of the target that the main operation writes too.
+    LoadAccumulator { address: u8, target: AccumulatorHalf, indexed: bool, overlap: Overlap }
+    LoadStore { first: bool, target: AuxiliaryHalf, index0: bool, index3: bool }
+    Pair { address: u8, first_high: bool, second_high: bool, indexed: bool, index3: bool }
+    PairAx { address: bool, target: bool, indexed: bool, index3: bool }
+}
+
+@derive(Copy, Eq)
+priv enum Overlap { None, Middle, Full }
+
+@inline(always)
+priv fn within(word: u16, first: u16, last: u16) -> bool { word >= first && word <= last }
+
+@inline
+priv fn instruction_len(word: u16) -> u16 {
+    let two = within(word, 0x0060, 0x009f) || within(word, 0x00c0, 0x00ff) || within(word, 0x1100, 0x11ff)
+        || within(word, 0x1600, 0x16ff) || word & 0xfff0 == 0x0290 || word & 0xfff0 == 0x02b0
+        || (word & 0xfe1f == 0x0200 && word & 0x00e0 <= 0x00c0)
+    if two { 2u16 } else { 1u16 }
+}
+
+priv fn auxiliary_half(bits: u8) -> AuxiliaryHalf {
+    if bits & 2 == 0 { .Low(bits & 1 != 0) } else { .High(bits & 1 != 0) }
+}
+
+priv fn accumulator_half(bits: u8) -> AccumulatorHalf {
+    if bits & 2 == 0 { .Low(bits & 1 != 0) } else { .Middle(bits & 1 != 0) }
+}
+
+priv fn address_step(mode: u8) -> AddressStep {
+    match mode & 3 {
+        0 => .Stay
+        1 => .Decrement
+        2 => .Increment
+        _ => .Indexed
+    }
+}
+
+priv fn accumulator_source(word: u16, destination: u8) -> AccumulatorSource {
+    let form = (word >> 8) & 15
+    if form < 8 {
+        .RegisterMiddle(auxiliary_half((word >> 9).to_u8()))
+    } else if form < 12 {
+        .Auxiliary(word & 0x0200 != 0)
+    } else if form < 14 {
+        .Accumulator(destination == 0)
+    } else {
+        .Product
+    }
+}
+
+/// The accumulator that a main operation writes and how much of it.
+priv fn main_accumulator_write(word: u16) -> (u8, Overlap) {
+    let d = ((word >> 8) & 1).to_u8()
+    let r = ((word >> 11) & 1).to_u8()
+    let group = word >> 12
+    let form = (word >> 8) & 15
+    if group == 3 {
+        let shifts = word & 0xfc80 == 0x3480 || word & 0xfc80 == 0x3880 || word & 0xfc80 == 0x3c80
+        return (d, if shifts { .Full } else { .Middle })
+    }
+    if group >= 4 && group <= 7 { return (d, .Full) }
+    if group == 8 && (form == 1 || form == 9) { return (r, .Full) }
+    if (group == 9 || group == 10) && form & 7 == 1 { return (r, .Full) }
+    if group >= 9 && group <= 13 && form & 6 != 0 { return (d, .Full) }
+    if group == 15 && form != 2 && form != 3 && form != 6 && form != 7 { return (d, .Full) }
+    (0, .None)
+}
+
+priv fn decode_extension(bits: u8, word: u16) -> (Extension, ParallelInput) {
+    let address = bits & 3
+    let indexed = bits & 4 != 0
+    if bits < 0x10 {
+        let step = address_step(bits >> 2)
+        return (if step is .Stay { .None } else { .Address { address, step } }, .None)
+    }
+    if bits < 0x20 {
+        return (.Move(auxiliary_half(bits >> 2)), .Accumulator(accumulator_half(address)))
+    }
+    if bits < 0x40 {
+        return (.Store { address, indexed }, .Accumulator(accumulator_half(bits >> 3)))
+    }
+    if bits < 0x60 {
+        return (.Load { address, target: auxiliary_half(bits >> 3), indexed }, .None)
+    }
+    if bits < 0x80 {
+        let target = accumulator_half(bits >> 3)
+        let (written, amount) = main_accumulator_write(word)
+        let overlap = if written == (bits >> 3) & 1 { amount } else { Overlap.None }
+        return (
+            .LoadAccumulator { address, target, indexed, overlap },
+            if target is .Middle(_) { .SaturationMode } else { .None },
+        )
+    }
+    if bits < 0xc0 {
+        return (
+            .LoadStore {
+                first: bits & 2 != 0,
+                target: auxiliary_half(bits >> 4),
+                index0: bits & 4 != 0,
+                index3: bits & 8 != 0,
+            },
+            .Accumulator(.Middle(bits & 1 != 0)),
+        )
+    }
+    let high = bits & 0x20 != 0
+    let second = bits & 0x10 != 0
+    let index3 = bits & 8 != 0
+    if address == 3 {
+        (.PairAx { address: high, target: second, indexed, index3 }, .None)
+    } else {
+        (.Pair { address, first_high: high, second_high: second, indexed, index3 }, .None)
+    }
+}
+
+/// Groups 9 to 13 multiply unless bits 8 to 10 say otherwise.
+priv fn decode_multiply(word: u16, group: u8) -> Option<MainOp> {
+    if group < 9 || group > 13 || word & 0x0700 == 0x0100 { return .None }
+    let destination = word & 0x0100 != 0
+    let t = word & 0x0800 != 0
+    let s = group & 1 != 0
+    let operation = ((word >> 9) & 3).to_u8()
+    if group == 9 { return .Some(.MultiplyAx { source: t, destination, operation }) }
+    if group < 12 { return .Some(.MultiplyX { s, t, destination, operation }) }
+    .Some(.MultiplyC { s, t, destination, operation })
+}
+
+priv fn decode_main(word: u16) -> MainOp {
+    let group = (word >> 12).to_u8()
+    if decode_multiply(word, group) is .Some(multiply) { return multiply }
+    if group >= 3 { return decode_extended(word, group) }
+    let low = word.to_u8()
+    let register = low & 31
+    let condition = low & 15
+    let second = word & 0x0100 != 0
+    let d = ((word >> 8) & 1).to_u8()
+    if group == 2 {
+        if word < 0x2800 { return .LoadShort { register: 24 + ((word >> 8) & 7).to_u8(), offset: low } }
+        if word < 0x2a00 { return .StoreShort { register: 16 + d, offset: low } }
+        if word < 0x2c00 { return .Unassigned(word) }
+        return .StoreShort { register: 28 + ((word >> 8) & 3).to_u8(), offset: low }
+    }
+    if group == 1 {
+        if word < 0x1200 { return .LoopImmediate { count: low, single: word < 0x1100 } }
+        if word < 0x1400 { return .Status { bit: 0x40u16 << (word & 7), set: second } }
+        if word < 0x1600 {
+            let operation = (word >> 6) & 3
+            let immediate = (word & 0x3f).to_i8()
+            let amount = if operation & 1 == 0 || immediate == 0 { immediate } else { immediate - 64 }
+            return .Shift { destination: d, amount, logical: operation < 2 }
+        }
+        if word < 0x1700 { return .StoreImmediate(0xff00 | word & 0xff) }
+        if word < 0x1800 {
+            return .JumpRegister { condition, source: (low >> 5) & 7, call: word & 0x10 != 0 }
+        }
+        if word < 0x1c00 {
+            let step = address_step(d * 2 + (low >> 7))
+            return .Indirect { address: (low >> 5) & 3, register, store: word & 0x0200 != 0, step }
+        }
+        return .MoveRegister { source: register, destination: ((word >> 5) & 31).to_u8() }
+    }
+    if word >= 0x0800 { return .LoadSignedImmediate { register: 24 + ((word >> 8) & 7).to_u8(), value: word.to_i8() } }
+    if word >= 0x0400 {
+        return .ArithmeticImmediate { destination: d, compare: word >= 0x0600, short: .Some(word.to_i8()) }
+    }
+    if word >= 0x0200 { return decode_immediate(word, d) }
+    if word == 0 { return .Nop }
+    if word == 0x0021 { return .Halt }
+    if within(word, 0x0004, 0x0007) { return .Address { address: low & 3, step: .Decrement } }
+    if within(word, 0x0008, 0x000b) { return .Address { address: low & 3, step: .Increment } }
+    if within(word, 0x000c, 0x000f) { return .AddressIndex { address: low & 3, source: low & 3, subtract: true } }
+    if within(word, 0x0010, 0x001f) {
+        return .AddressIndex { address: low & 3, source: (low >> 2) & 3, subtract: false }
+    }
+    if within(word, 0x0040, 0x007f) { return .LoopRegister { register, single: word < 0x0060 } }
+    if within(word, 0x0080, 0x009f) { return .LoadImmediate(register) }
+    if within(word, 0x00c0, 0x00df) { return .LoadAbsolute(register) }
+    if within(word, 0x00e0, 0x00ff) { return .StoreAbsolute(register) }
+    .Unassigned(word)
+}
+
+/// Words 0x0200 to 0x03ff: long immediates and conditional control flow.
+priv fn decode_immediate(word: u16, d: u8) -> MainOp {
+    let condition = word.to_u8() & 15
+    match word & 0xfff0 {
+        0x0270 => { return .If(condition) }
+        0x0290 => { return .Jump(condition) }
+        0x02b0 => { return .Call(condition) }
+        0x02d0 => { return .Return { condition, interrupt: false } }
+        0x02f0 => { return .Return { condition, interrupt: true } }
+        0x0210 | 0x0310 => {
+            let step = address_step(condition >> 2)
+            return .LoadInstruction { address: condition & 3, destination: 30 + d, step }
+        }
+        _ => {}
+    }
+    if word == 0x02ca || word == 0x02cb {
+        return .ShiftRegister { destination: 0, source: 31, logical: word == 0x02ca }
+    }
+    match word & 0xfeff {
+        0x0200 => .ArithmeticImmediate { destination: d, compare: false, short: .None }
+        0x0280 => .ArithmeticImmediate { destination: d, compare: true, short: .None }
+        0x0220 => .LogicImmediate { destination: d, op: .Xor }
+        0x0240 => .LogicImmediate { destination: d, op: .And }
+        0x0260 => .LogicImmediate { destination: d, op: .Or }
+        0x02a0 => .TestImmediate { destination: d, all: false }
+        0x02c0 => .TestImmediate { destination: d, all: true }
+        _ => .Unassigned(word)
+    }
+}
+
+/// The main operations of groups 3 to 15, which carry an extension.
+priv fn decode_extended(word: u16, group: u8) -> MainOp {
+    let d = ((word >> 8) & 1).to_u8()
+    let s = ((word >> 9) & 1).to_u8()
+    let r = ((word >> 11) & 1).to_u8()
+    let form = (word >> 8) & 15
+    match group {
+        3 => decode_logic(word, d, s)
+        4 | 5 => .Add { destination: d, source: accumulator_source(word, d), subtract: group == 5 }
+        6 => .Move { destination: d, source: accumulator_source(word, d) }
+        7 => if form < 4 {
+            .AddLow { destination: d, source: s }
+        } else if form < 12 {
+            .AdjustAccumulator { destination: d, middle: form & 2 == 0, subtract: form >= 8 }
+        } else if form < 14 {
+            .Negate(d)
+        } else {
+            .NegateProduct(d)
+        }
+        8 => match form {
+            0 | 8 => .Nop
+            1 | 9 => .Clear(r)
+            2 => .Compare
+            3 => .Square
+            4 => .ClearProduct
+            5 => .TestProduct
+            6 | 7 => .TestHigh(d)
+            10 => .Status { bit: 0x2000, set: false }
+            11 => .Status { bit: 0x2000, set: true }
+            12 => .Status { bit: UNSIGNED, set: false }
+            13 => .Status { bit: UNSIGNED, set: true }
+            14 => .Status { bit: SATURATE, set: false }
+            _ => .Status { bit: SATURATE, set: true }
+        }
+        9 => .Shift { destination: r, amount: -16, logical: false }
+        10 | 11 => .TestAccumulator { destination: r, absolute: group == 10 }
+        12 | 13 => .CompareHigh { destination: r, source: group & 1 }
+        14 => if r == 0 {
+            .AddCrossProduct { s: s != 0, t: d != 0, subtract: word & 0x0400 != 0 }
+        } else {
+            .AddAccumulatorProduct { s: s != 0, t: d != 0, subtract: word & 0x0400 != 0 }
+        }
+        _ => match form {
+            0 | 1 => .Shift { destination: d, amount: 16, logical: false }
+            2 | 3 | 6 | 7 => .AddAxProduct { source: d != 0, subtract: form >= 6 }
+            4 | 5 => .Shift { destination: d, amount: -16, logical: true }
+            8 | 9 | 10 | 11 => .RoundAdd { destination: d, source: s }
+            12 | 13 => .Round { destination: d, source: .Accumulator(d != 0) }
+            _ => .Round { destination: d, source: .Product }
+        }
+    }
+}
+
+priv fn decode_logic(word: u16, destination: u8, s: u8) -> MainOp {
+    let auxiliary = 26 + s
+    let other = 31 - destination
+    match word & 0xfe80 {
+        0x3080 => { return .Logic { op: .Xor, destination, source: other } }
+        0x3280 => { return .Logic { op: .Not, destination, source: other } }
+        0x3c00 => { return .Logic { op: .And, destination, source: other } }
+        0x3e00 => { return .Logic { op: .Or, destination, source: other } }
+        0x3c80 => { return .ShiftRegister { destination, source: other, logical: true } }
+        0x3e80 => { return .ShiftRegister { destination, source: other, logical: false } }
+        _ => {}
+    }
+    match word & 0xfc80 {
+        0x3000 => .Logic { op: .Xor, destination, source: auxiliary }
+        0x3400 => .Logic { op: .And, destination, source: auxiliary }
+        0x3800 => .Logic { op: .Or, destination, source: auxiliary }
+        0x3480 => .ShiftRegister { destination, source: auxiliary, logical: true }
+        0x3880 => .ShiftRegister { destination, source: auxiliary, logical: false }
+        _ => .Nop
+    }
+}
+
+/// The bits of the address registers that an extension reads or writes memory through.
+priv fn extension_addresses(extension: Extension) -> u8 {
+    match extension {
+        .None | .Address { .. } | .Move(_) => 0
+        .Store { address, .. } => 1u8 << address
+        .Load { address, .. } => 1u8 << address
+        .LoadAccumulator { address, .. } => 1u8 << address
+        .LoadStore { .. } => 9
+        .Pair { address, .. } => 8 | 1u8 << address
+        .PairAx { address, .. } => if address { 10u8 } else { 9u8 }
+    }
+}
+
+priv fn decode(word: u16, following: u16) -> Instruction {
+    let group = word >> 12
+    let length = instruction_len(word).to_u8()
+    let bits = if group < 3 { 0u8 } else if group == 3 { word.to_u8() & 0x7f } else { word.to_u8() }
+    let (extension, input) = decode_extension(bits, word)
+    let operand = if length == 2 { following } else { 0u16 }
+    let main = decode_main(word)
+    let main_flags: u8 = match main {
+        .LoadAbsolute(_) | .StoreAbsolute(_) => if operand >= 0xff00 { DRY_STOP } else { 0u8 }
+        .StoreImmediate(_) | .Halt => DRY_STOP
+        .LoadShort { .. } | .StoreShort { .. } => DRY_SHORT_ADDRESS
+        .Indirect { address, .. } => 1u8 << address
+        _ => 0
+    }
+    let dry_flags = main_flags | extension_addresses(extension)
+    Instruction { operand, main, length, extension, input, dry_flags, run_end: 0, handler: handler_of(main, extension) }
+}
+
+/// Whether a prefix may run the instruction inside a straight run: it can't stop a prefix for good,
+/// leaves the PC at the next instruction, raises no event, and touches neither the stacks (which
+/// hold the loop state) nor the exception state. An IFX access through an address register or the
+/// short page is still possible, so its handler checks for one.
+priv fn is_straight(instruction: Instruction) -> bool {
+    if instruction.dry_flags & (DRY_STOP | DRY_POLL_BRANCH) != 0 { return false }
+    match instruction.main {
+        .Unassigned(_) | .Halt | .LoopRegister { .. } | .LoopImmediate { .. } | .If(_) | .Call(_)
+            | .Return { .. } | .JumpRegister { .. } | .Jump(_) => false
+        .MoveRegister { source, destination } => !is_stack(source) && !is_stack(destination)
+        .LoadImmediate(register) => !is_stack(register)
+        .LoadAbsolute(register) => !is_stack(register)
+        .StoreAbsolute(register) => !is_stack(register)
+        .LoadShort { register, .. } => !is_stack(register)
+        .StoreShort { register, .. } => !is_stack(register)
+        .Indirect { register, .. } => !is_stack(register)
+        _ => true
+    }
+}
+
+@inline(always)
+priv fn is_stack(register: u8) -> bool { register & 0x1c == 12 }
+
+/// Instruction memory with what is derived from it, rebuilt on first use after a change.
+priv struct InstructionMemory {
+    words: Vec<u16>
+    decoded: Vec<Instruction> = []
+    polling: Vec<Option<PollAnalysis>> = []
+}
+
+priv fn forget_decoded(mut memory: InstructionMemory) {
+    memory.decoded.clear()
+    memory.polling.clear()
+}
+
+@inline(always)
+priv fn word_or_zero(words: [u16], index: u64) -> u16 { if index < words.len() { words[index] } else { 0u16 } }
+
+/// Decodes the whole memory.
+@cold
+priv fn decode_all(mut memory: InstructionMemory) {
+    let count = memory.words.len()
+    let words = memory.words.view_of()[0..if count < INSTRUCTION_WORDS { count } else { INSTRUCTION_WORDS }]
+    let decoded = Vec.with_capacity<Instruction>(INSTRUCTION_WORDS)
+    for index in 0..INSTRUCTION_WORDS {
+        let instruction = decode(word_or_zero(words, index), word_or_zero(words, index + 1))
+        if instruction.main is .Jump(_) && instruction.operand <= index
+            && poll_shape(instruction.operand, index.to_u16(), words) is .Some(_) {
+            instruction.dry_flags |= DRY_POLL_BRANCH
+        }
+        decoded.push(instruction)
+    }
+    let index = INSTRUCTION_WORDS
+    while index > 0 {
+        index -= 1
+        let instruction = decoded[index]
+        let next = index + instruction.length.to_u64()
+        let run_end = index.to_u16()
+        if is_straight(instruction) {
+            run_end = if next < INSTRUCTION_WORDS { decoded[next].run_end } else { next.to_u16() }
+        }
+        decoded[index].run_end = run_end
+    }
+    memory.decoded = move decoded
+}

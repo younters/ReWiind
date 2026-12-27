@@ -1,0 +1,1010 @@
+/// What a renderer is told: draws with the textures they use, copies, and presented fields. A copy
+/// can stay with the renderer until something reads its bytes in RAM, so this also knows which
+/// bytes of RAM are not there yet.
+namespace hw_graphics
+
+/// Who draws.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// The software renderer alone. The sink gets nothing.
+    Software
+    /// The software renderer, whose copies and frame buffer the guest reads. The sink gets the
+    /// same commands.
+    Mirror
+    /// The sink. The guest reads its copies and its frame buffer.
+    External
+}
+
+/// The fields between looks for cached textures that have gone stale while watched.
+const STALE_CHECK_FIELDS: u32 = 32
+/// Bounds what a copy that is overwritten bit by bit costs, before it is read back.
+const MAX_SKIPPED: u64 = 32
+/// Display copies remembered to find where a field's lines come from.
+const DISPLAY_COPIES: u64 = 16
+/// A field in more parts than this is shown from RAM.
+const MAX_BANDS: u64 = 8
+const CLEAR_BLOCKS: u64 = 128
+const NO_ADDRESS: u32 = 0xffff_ffff
+
+/// A copy whose pixels only the sink has.
+struct PendingCopy {
+    range: render.Range
+    rows: CopyRows
+    control: u32
+    /// Of the depth buffer.
+    depth: bool
+    /// The size of the picture that the sink keeps.
+    size: [u32; 2]
+    /// The width in the frame buffer, halved if the copy is.
+    width: u32
+    /// The format and size of the texture that it is.
+    view_as: Option<(u32, [u32; 2])>
+    /// Parts of its range that later writes have replaced, in order, none of them touching.
+    skipped: Vec<Extent> = []
+}
+
+@inline
+fn PendingCopy.extent(c: PendingCopy) -> Extent {
+    let start = c.range.address.to_u64()
+    Extent { start, end: start + c.range.bytes }
+}
+
+@inline
+priv fn PendingCopy.pixels(c: PendingCopy) -> u64 { c.size[0].to_u64() * c.size[1].to_u64() }
+
+/// Whether a row of the copy, replaced or not, has bytes in `extent`.
+priv fn PendingCopy.rows_touch(c: PendingCopy, extent: Extent) -> bool {
+    let base = c.range.address.to_u64()
+    if extent.start >= extent.end || extent.end <= base || extent.start >= base + c.rows.span() { return false }
+    if c.rows.are_tight() { return true }
+    // The last row that begins before the end of the extent also reaches furthest into it.
+    let row = std.num.min((extent.end - 1 - base) / c.rows.stride, c.rows.last)
+    extent.start < base + row * c.rows.stride + c.rows.bytes
+}
+
+/// Whether `extent` has bytes that RAM lacks because of this copy.
+fn PendingCopy.touches(c: PendingCopy, extent: Extent) -> bool {
+    if !c.rows_touch(extent) { return false }
+    if c.skipped.is_empty() { return true }
+    let own = c.extent()
+    let start = std.num.max(extent.start, own.start)
+    let end = std.num.min(extent.end, own.end)
+    let first = c.skipped.view_of().partition_point { span => span.end <= start }
+    for i in first..c.skipped.len() {
+        let span = c.skipped[i]
+        if span.start >= end { break }
+        if start < span.start && c.rows_touch(Extent { start, end: span.start }) { return true }
+        start = std.num.max(start, span.end)
+    }
+    start < end && c.rows_touch(Extent { start, end })
+}
+
+/// The skipped spans that `from..to` meets or touches.
+priv fn PendingCopy.near_skipped(c: PendingCopy, from: u64, to: u64) -> (u64, u64) {
+    let spans = c.skipped.view_of()
+    (spans.partition_point { span => span.end < from }, spans.partition_point { span => span.start <= to })
+}
+
+/// The bytes that RAM lacks because of the copies, each piece from its first address to before the second. For checks.
+pub fn Output.missing_bytes<S>(out: Output<S>) -> Vec<(u64, u64)> {
+    let pieces: Vec<(u64, u64)> = []
+    for i in 0..out.copies.len() {
+        let rows = out.copies[i].rows
+        let base = out.copies[i].range.address.to_u64()
+        for row in rows.first()..=rows.last {
+            let start = base + row * rows.stride
+            let end = start + rows.bytes
+            for span in out.copies[i].skipped {
+                if span.end <= start || span.start >= end { continue }
+                if start < span.start { pieces.push((start, span.start)) }
+                start = span.end
+                if start >= end { break }
+            }
+            if start < end { pieces.push((start, end)) }
+        }
+    }
+    pieces
+}
+
+/// A write replaced the bytes of `extent`.
+priv fn PendingCopy.skip(mut c: PendingCopy, extent: Extent) {
+    let own = c.extent()
+    let start = std.num.max(extent.start, own.start)
+    let end = std.num.min(extent.end, own.end)
+    if start >= end { return }
+    let (first, last) = c.near_skipped(start, end)
+    let merged = if first == last { Extent { start, end } } else {
+        Extent { start: std.num.min(c.skipped[first].start, start), end: std.num.max(c.skipped[last - 1].end, end) }
+    }
+    replace_range(mut c.skipped, first, last, [merged])
+}
+
+/// A copy to the display, whether or not RAM has its pixels.
+@derive(Copy)
+priv struct DisplayCopy { range: render.Range, stride: u32, width: u64, rows: u32 }
+
+/// The copy's row at `address`, for a line of the copy's width.
+priv fn DisplayCopy.row_at(c: DisplayCopy, address: u32, width: u64) -> Option<u32> {
+    if address < c.range.address || width != c.width || c.stride.to_u64() < width * 2 || c.stride == 0 { return .None }
+    let offset = address - c.range.address
+    if offset % c.stride == 0 && offset / c.stride < c.rows { .Some(offset / c.stride) } else { .None }
+}
+
+/// The RAM that a texture of the last draw came from, when it did.
+@derive(Copy)
+priv struct DrawnRange { used: bool = false, base: u32 = 0, total: u64 = 0, generation: u64 = 0 }
+
+/// Counts for the host's statistics.
+@derive(Copy, Eq, Show)
+pub struct WatchStatistics {
+    /// Rebuilds of the watched blocks after textures went.
+    pub rebuilds: u64
+    pub mem1_blocks: u64
+    pub mem2_blocks: u64
+    /// Draws whose textures were confirmed unchanged instead of captured again.
+    pub revalidations: u64
+    pub disarms: u64
+    pub rearms: u64
+    pub runs: u64
+    pub run_blocks: u64
+    /// Copies read back because a draw or the command FIFO needed their bytes.
+    pub copy_resolves: u64
+}
+
+/// An address for each of `CLEAR_BLOCKS` slots. They are not a `Vec`: a struct that holds a `Vec` of
+/// cells is copied whole wherever an `@inline` function borrows it.
+priv struct ClearBlocks { rows: [ClearRow; 8] }
+
+priv struct ClearRow { cells: [std.cell.Cell<u32>; 16] }
+
+priv fn ClearBlocks.new() -> ClearBlocks {
+    ClearBlocks { rows: [clear_row(), clear_row(), clear_row(), clear_row(), clear_row(), clear_row(), clear_row(), clear_row()] }
+}
+
+priv fn clear_row() -> ClearRow {
+    ClearRow { cells: [
+        no_block(), no_block(), no_block(), no_block(), no_block(), no_block(), no_block(), no_block(),
+        no_block(), no_block(), no_block(), no_block(), no_block(), no_block(), no_block(), no_block(),
+    ] }
+}
+
+@inline
+priv fn no_block() -> std.cell.Cell<u32> { std.cell.Cell.new(NO_ADDRESS) }
+
+@inline
+priv fn ClearBlocks.get(blocks: ClearBlocks, slot: u64) -> u32 { blocks.rows[slot / 16 & 7].cells[slot & 15].get() }
+
+@inline
+priv fn ClearBlocks.set(blocks: ClearBlocks, slot: u64, address: u32) { blocks.rows[slot / 16 & 7].cells[slot & 15].set(address) }
+
+pub struct Output<S> {
+    sink: S
+    priv mode: Mode
+    /// Whether the sink gets commands now.
+    captures: bool = true
+    generations: Generations
+    /// Whether to look for the picture's shape, for the window.
+    detects_aspect: bool = false
+    aspect: AspectDetection = AspectDetection {}
+    priv keys_textures: bool
+    priv textures: TextureCache = TextureCache {}
+    priv next_image: u64 = 0
+    /// Changes when texture memory is loaded.
+    priv tmem_generation: u64 = 0
+
+    /// In the order they were made.
+    priv copies: Vec<PendingCopy> = []
+    priv display_copies: Vec<DisplayCopy> = []
+    priv pending_pixels: u64 = 0
+    priv pixel_budget: Option<u64>
+    /// The extents of `copies` by address, then what they cover together.
+    priv ordered: Vec<Extent> = []
+    priv covered: Vec<Extent> = []
+    /// The outer bounds of the merged extents, for the common disjoint-range test.
+    priv copy_bounds: Extent = Extent {}
+    /// Blocks known to have no pending bytes though their lines are marked.
+    priv clear_blocks: ClearBlocks
+    /// For each vertex format the version of the CP registers whose arrays lie clear of all copies.
+    priv clear_arrays: [u64; 8] = [0; 8]
+    /// Copy lines that `clear_free_lines` found in use, by their low bits, one more than each. Good until the copies change.
+    priv used_lines: [u32; 16] = [0; 16]
+
+    /// The BP registers of the last draw, or 0 when its textures must be captured again.
+    priv drawn_registers: u64 = 0
+    priv drawn_epoch: u64 = 0
+    priv drawn_tmem: u64 = 0
+    priv drawn_ranges: [DrawnRange; 8] = [DrawnRange {}; 8]
+    priv inputs: render.Inputs = render.Inputs {}
+
+    priv stale_check_fields: u32 = 0
+    priv rebuilds: u64 = 0
+    priv revalidations: u64 = 0
+    priv copy_resolves: u64 = 0
+    /// Pictures that `Unit.blacken` left black in RAM, the oldest first, and how often one was still black.
+    priv blackened: Vec<Blackened> = []
+    priv still_black: u64 = 0
+}
+
+fn Output.new<S: render.Sink>(mode: Mode, move sink: S, mem1: u64, mem2: u64) -> Output<S> {
+    let active = mode != .Software
+    let follows_copies = active && render.Sink.tracks_copy_dependencies(sink)
+    Output {
+        mode
+        keys_textures: render.Sink.captures_texture_keys(sink)
+        pixel_budget: render.Sink.pending_copy_pixel_budget(sink)
+        generations: if active { Generations.new(mem1, mem2, follows_copies) } else { Generations {} }
+        clear_blocks: ClearBlocks.new()
+        sink: move sink
+    }
+}
+
+fn Output.watch_draws<S: render.Sink>(mut out: Output<S>, mem1: u64, mem2: u64) {
+    if out.active() { return }
+    out.mode = .Mirror
+    out.captures = false
+    out.generations = Generations.new(mem1, mem2, render.Sink.tracks_copy_dependencies(out.sink))
+}
+
+@inline
+pub fn Output.active<S>(out: Output<S>) -> bool { out.mode != .Software }
+
+@inline
+fn Output.external<S>(out: Output<S>) -> bool { out.mode == .External }
+
+/// Forgets what depends on RAM, after a state is loaded.
+fn Output.restore<S: render.Sink>(mut out: Output<S>, mut marks: hw_dsp.Marks) {
+    if !out.active() { return }
+    render.Sink.took_state(mut out.sink)
+    out.inputs = render.Inputs {}
+    out.drawn_ranges = [DrawnRange {}; 8]
+    out.textures.clear()
+    out.textures.free_dropped(out.inputs.images)
+    out.textures.evicted = false
+    for copy in out.copies { render.Sink.release_copy(mut out.sink, copy.range) }
+    out.copies.clear()
+    out.pending_pixels = 0
+    out.copies_changed(mut marks)
+    for extent in out.covered { mark_copy_extent(mut marks, extent, false) }
+    out.ordered.clear()
+    out.merge_extents()
+    out.tmem_generation += 1
+    out.generations.invalidate(mut marks)
+    out.aspect = AspectDetection { console_only: out.aspect.console_only }
+}
+
+fn Output.publish_live_copies<S: render.Sink>(mut out: Output<S>) {
+    if out.generations.follows_copies {
+        render.Sink.submit(mut out.sink, .LiveCopyGenerations(out.generations.provenance.live_generations()), out.textures.packets)
+    }
+}
+
+// Where pending copies are.
+
+@inline
+priv fn copy_line(address: u32) -> u64 { bank_offset(address) / COPY_LINE + (if in_mem2(address) { MEM1_COPY_LINES } else { 0 }) }
+
+/// Marks or clears the copy lines, and the copy bits of the pages, of an extent.
+priv fn mark_copy_extent(mut marks: hw_dsp.Marks, extent: Extent, set: bool) {
+    if extent.start >= extent.end { return }
+    let (first, last) = (extent.start.to_u32(), std.num.min(extent.end - 1, u32.MAX.to_u64()).to_u32())
+    let (line, end) = (copy_line(first), std.num.min(copy_line(last), COPY_LINES - 1) + 1)
+    if line < end {
+        let lines = marks.copy_lines.slice_mut(line, end)
+        std.slice.fill(mut lines, if set { 1u8 } else { 0u8 })
+    }
+    for page in watch_page(first)..=std.num.min(watch_page(last), WATCH_PAGES - 1) {
+        marks.pages[page] = if set { marks.pages[page] | 2 } else { marks.pages[page] & ~2u8 }
+    }
+}
+
+@inline
+priv fn watch_page(address: u32) -> u64 { bank_offset(address) / WATCH_PAGE + (if in_mem2(address) { MEM1_WATCH_PAGES } else { 0 }) }
+
+/// The last draw's textures may come from copies, and a store to a block that a new copy covers
+/// must reach the hooks again.
+@inline
+priv fn Output.copies_changed<S>(mut out: Output<S>, mut marks: hw_dsp.Marks) {
+    out.drawn_registers = 0
+    out.generations.rearm(mut marks)
+}
+
+@inline
+priv fn before(a: Extent, b: Extent) -> bool { a.start < b.start || (a.start == b.start && a.end < b.end) }
+
+priv fn Output.add_copy<S: render.Sink>(mut out: Output<S>, move copy: PendingCopy, mut marks: hw_dsp.Marks) {
+    let extent = copy.extent()
+    out.pending_pixels += copy.pixels()
+    out.copies.push(move copy)
+    out.copies_changed(mut marks)
+    mark_copy_extent(mut marks, extent, true)
+    let at = out.ordered.view_of().partition_point { other => before(other, extent) }
+    replace_range(mut out.ordered, at, at, [extent])
+    out.merge_extents()
+}
+
+priv fn Output.remove_copy<S: render.Sink>(mut out: Output<S>, index: u64, mut marks: hw_dsp.Marks) {
+    let extent = out.copies[index].extent()
+    out.pending_pixels -= out.copies[index].pixels()
+    let _ = out.copies.try_remove(index)
+    out.copies_changed(mut marks)
+    mark_copy_extent(mut marks, extent, false)
+    let at = out.ordered.view_of().partition_point { other => before(other, extent) }
+    replace_range(mut out.ordered, at, at + 1, [])
+    out.merge_extents()
+    // Other copies can share a page with it, though no byte.
+    let start = extent.start / WATCH_PAGE * WATCH_PAGE
+    let end = div_ceil(extent.end, WATCH_PAGE) * WATCH_PAGE
+    let first = out.covered.view_of().partition_point { other => other.end <= start }
+    for i in first..out.covered.len() {
+        let other = out.covered[i]
+        if other.start >= end { break }
+        mark_copy_extent(mut marks, Extent { start: std.num.max(start, other.start), end: std.num.min(end, other.end) }, true)
+    }
+}
+
+/// The copy's bytes are of no more use to the guest.
+priv fn Output.discard_copy<S: render.Sink>(mut out: Output<S>, index: u64, mut marks: hw_dsp.Marks) {
+    let range = out.copies[index].range
+    out.remove_copy(index, mut marks)
+    render.Sink.release_copy(mut out.sink, range)
+}
+
+/// Indexed draws can name arrays of megabytes, so their test must not depend on the number of
+/// lines or copies.
+priv fn Output.merge_extents<S>(mut out: Output<S>) {
+    for i in 0..CLEAR_BLOCKS { out.clear_blocks.set(i, NO_ADDRESS) }
+    out.clear_arrays = [0; 8]
+    out.used_lines = [0; 16]
+    out.covered.clear()
+    for extent in out.ordered {
+        let count = out.covered.len()
+        if count != 0 && extent.start <= out.covered[count - 1].end {
+            out.covered[count - 1].end = std.num.max(out.covered[count - 1].end, extent.end)
+        } else { out.covered.push(extent) }
+    }
+    let count = out.covered.len()
+    out.copy_bounds = if count == 0 { Extent {} } else {
+        Extent { start: out.covered[0].start, end: out.covered[count - 1].end }
+    }
+}
+
+@inline
+pub fn Output.has_pending_copies<S>(out: Output<S>) -> bool { !out.copies.is_empty() }
+
+/// Whether a pending copy's range meets these bytes. Gaps between its rows count.
+@inline
+pub fn Output.copy_range_overlaps<S>(out: Output<S>, address: u32, bytes: u64) -> bool {
+    let count = out.covered.len()
+    if count == 0 { return false }
+    let start = address.to_u64()
+    let end = start.saturating_add(bytes)
+    if start < out.covered[0].end { return out.covered[0].start < end }
+    if start >= out.covered[count - 1].end { return false }
+    let index = out.covered.view_of().partition_point { other => other.end <= start }
+    index < count && out.covered[index].start < end
+}
+
+/// A cheap test that is never wrong when it says no.
+@inline
+pub fn Output.copy_line_marked<S>(out: Output<S>, marks: hw_dsp.Marks, address: u32, bytes: u64) -> bool {
+    if !out.near_copies(address, bytes) { return false }
+    if bytes > COPY_LINE { return out.copy_range_overlaps(address, bytes) }
+    let first = std.num.min(copy_line(address), COPY_LINES - 1)
+    if marks.copy_lines[first] != 0 { return true }
+    if bytes <= COPY_LINE - address.to_u64() % COPY_LINE { return false }
+    let last = std.num.min(copy_line(address.saturating_add((bytes - 1).to_u32())), COPY_LINES - 1)
+    marks.copy_lines[last] != 0
+}
+
+@inline
+priv fn Output.near_copies<S>(out: Output<S>, address: u32, bytes: u64) -> bool {
+    let start = address.to_u64()
+    start < out.copy_bounds.end && start.saturating_add(bytes) > out.copy_bounds.start
+}
+
+/// Whether a copy line marks any part of the bytes.
+priv fn Output.any_copy_line<S>(out: Output<S>, marks: hw_dsp.Marks, address: u32, bytes: u64) -> bool {
+    if !out.near_copies(address, bytes) { return false }
+    let last = std.num.min(copy_line(address.saturating_add(bytes.saturating_sub(1).to_u32())), COPY_LINES - 1)
+    for line in copy_line(address)..=last {
+        if marks.copy_lines[line] != 0 { return true }
+    }
+    false
+}
+
+/// Whether RAM lacks any of these bytes.
+@inline
+pub fn Output.copy_pending<S>(out: Output<S>, marks: hw_dsp.Marks, address: u32, bytes: u64) -> bool {
+    out.copy_line_marked(marks, address, bytes) && out.has_pending_bytes(address, bytes)
+}
+
+/// Code can load thousands of times beside a pending copy, in its lines. A whole block found clear
+/// is remembered; one with pending bytes needs the exact test each time.
+@inline(never)
+priv fn Output.has_pending_bytes<S>(out: Output<S>, address: u32, bytes: u64) -> bool {
+    let offset = address.to_u64() % BLOCK
+    if bytes <= BLOCK - offset {
+        let base = address - offset.to_u32()
+        let slot = base.to_u64() / BLOCK % CLEAR_BLOCKS
+        if out.clear_blocks.get(slot) == base { return false }
+        if !out.copy_range_overlaps(base, BLOCK) || !out.touches_copy(base, BLOCK) {
+            out.clear_blocks.set(slot, base)
+            return false
+        }
+        if bytes == BLOCK { return true }
+    }
+    out.touches_copy(address, bytes)
+}
+
+priv fn Output.touches_copy<S>(out: Output<S>, address: u32, bytes: u64) -> bool {
+    let extent = extent_at(address, bytes)
+    let index = out.copies.len()
+    while index > 0 {
+        index -= 1
+        if out.copies[index].touches(extent) { return true }
+    }
+    false
+}
+
+@inline
+priv fn extent_at(address: u32, bytes: u64) -> Extent { Extent { start: address.to_u64(), end: address.to_u64().saturating_add(bytes) } }
+
+/// Whether indexed arrays may reach a pending copy.
+fn Output.arrays_meet_copies<S>(mut out: Output<S>, arrays: gx.VertexArrays, mut memo: gx.IndexMemo) -> bool {
+    if out.copies.is_empty() { return false }
+    let version = arrays.cp_version()
+    let format = (arrays.format() & 7).to_u64()
+    if version != 0 && out.clear_arrays[format] == version { return false }
+    let (meets, clear_for_format) = arrays.may_overlap_classified(mut memo) { address, bytes => out.copy_range_overlaps(address, bytes) }
+    if clear_for_format { out.clear_arrays[format] = version }
+    meets
+}
+
+// Finishing copies: reading their pixels from the sink into RAM.
+
+/// Returns false, having changed nothing, if the sink does not have the pixels.
+fn Output.finish_copy<S: render.Sink>(mut out: Output<S>, index: u64, mut guest: hw_dsp.Memory) -> bool {
+    let range = out.copies[index].range
+    let .Some(pixels) = render.Sink.read_copy(mut out.sink, range) else { return false }
+    render.Sink.release_copy(mut out.sink, range)
+    out.textures.drop_overlapping(out.copies[index].extent())
+    let copy = out.copies[index]
+    encode_kept(copy, pixels) { address, bytes => store_unskipped(copy.skipped, address, bytes, mut guest) }
+    // These stores leave no stamp, as the copy had its own when it was made.
+    out.blackened.clear()
+    out.remove_copy(index, mut guest.marks)
+    true
+}
+
+/// Stores the bytes that no later write has replaced.
+priv fn store_unskipped(skipped: [Extent], address: u32, bytes: [u8], mut guest: hw_dsp.Memory) {
+    let start = address.to_u64()
+    let end = start + bytes.len()
+    let current = start
+    let first = skipped.partition_point { span => span.end <= start }
+    for i in first..skipped.len() {
+        let span = skipped[i]
+        if span.start >= end { break }
+        if current < span.start { guest.store_copied(current.to_u32(), bytes[current - start..span.start - start]) }
+        current = std.num.max(current, span.end)
+    }
+    if current < end { guest.store_copied(current.to_u32(), bytes[current - start..]) }
+}
+
+/// Finishes the copies that `range` (an address and a length) needs, or all of them. With
+/// `overwrite` the range is about to be written, so its own bytes are not needed.
+@cold
+fn Output.finish_copies<S: render.Sink>(mut out: Output<S>, range: Option<(u32, u64)>, overwrite: bool, mut guest: hw_dsp.Memory) -> bool {
+    render.Sink.begin_read(mut out.sink, guest.time)
+    let finished = false
+    let index: u64 = 0
+    let extent = if range is .Some(r) { extent_at(r.0, r.1) } else { Extent { start: 0, end: u64.MAX } }
+    while index < out.copies.len() {
+        if range.is_none() || out.copies[index].touches(extent) {
+            if overwrite && range.is_some() {
+                let own = out.copies[index].extent()
+                if extent.start <= own.start && extent.end >= own.end {
+                    out.discard_copy(index, mut guest.marks)
+                    finished = true
+                    continue
+                }
+                out.drawn_registers = 0
+                out.copies[index].skip(extent)
+            }
+            if out.finish_copy(index, mut guest) {
+                finished = true
+                continue
+            }
+        }
+        index += 1
+    }
+    if range is .Some(read) && !overwrite { out.clear_free_lines(read.0, read.1, mut guest.marks) }
+    finished
+}
+
+/// Clears the marks of the copy lines of a read that no pending copy has bytes in. The lines of a copy are marked from its first
+/// byte to its last, but its rows can leave wide gaps, and the program may have replaced its bytes. Where it keeps other
+/// things, each load would ask again.
+priv fn Output.clear_free_lines<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut marks: hw_dsp.Marks) {
+    if bytes == 0 || bytes > COPY_LINE { return }
+    let first = address - (address.to_u64() % COPY_LINE).to_u32()
+    for start in [first, first.saturating_add(COPY_LINE.to_u32())] {
+        let line = copy_line(start)
+        if start.to_u64() >= address.to_u64() + bytes || line >= COPY_LINES { return }
+        let name = line.to_u32() + 1
+        if marks.copy_lines[line] == 0 || out.used_lines[line % 16] == name { continue }
+        if out.touches_copy(start, COPY_LINE) { out.used_lines[line % 16] = name } else { marks.copy_lines[line] = 0 }
+    }
+}
+
+@inline
+pub fn Output.defers_answers<S: render.Sink>(out: Output<S>) -> bool { render.Sink.defers_answers(out.sink) }
+
+/// Whether finishing a copy has to be tried again after `gx.Answers.wait`.
+@inline
+pub fn Output.awaits_answer<S: render.Sink>(out: Output<S>) -> bool { render.Sink.defers_answers(out.sink) && render.Sink.awaits_answer(out.sink) }
+
+/// Finishes the copies that a read of `range` needs, or all of them, with the renderer's answers.
+@cold
+fn Output.await_copies<S: render.Sink>(mut out: Output<S>, range: Option<(u32, u64)>, mut guest: hw_dsp.Memory) -> bool needs { gx.Answers } {
+    let finished = out.finish_copies(range, false, mut guest)
+    while out.awaits_answer() {
+        gx.Answers.wait()
+        if out.finish_copies(range, false, mut guest) { finished = true }
+    }
+    finished
+}
+
+/// Like `finish_copies_for_gx`. Returns whether an answer is missing.
+fn Output.awaits_range<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) -> bool {
+    if !render.Sink.defers_answers(out.sink) || out.copies.is_empty() { return false }
+    out.finish_copies_for_gx(address, bytes, mut guest)
+    out.awaits_answer()
+}
+
+/// Before a register write, a draw or the command processor reads RAM.
+@inline
+fn Output.finish_copies_for_gx<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) {
+    if out.copies.is_empty() || !out.copy_pending(guest.marks, address, bytes) || !guest.spans(address, bytes) { return }
+    if out.finish_copies(.Some((address, bytes)), false, mut guest) { out.copy_resolves += 1 }
+}
+
+/// Stores of the processor that replace bytes of pending copies: each copy keeps its other bytes
+/// pending instead of being read back now. Older generations can still own bytes beside newer
+/// ones, so every copy touched remembers the write. Returns false, having changed nothing, if one
+/// of them cannot be kept so.
+priv fn Output.keep_overwritten<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut marks: hw_dsp.Marks) -> bool {
+    if !out.has_pending_bytes(address, bytes) { return true }
+    let extent = extent_at(address, bytes)
+    for copy in out.copies {
+        let own = copy.extent()
+        let covers = extent.start <= own.start && extent.end >= own.end
+        if !covers && copy.touches(extent) {
+            if copy.skipped.is_empty() {
+                if !render.Sink.retains_overlapping_copies(out.sink, copy.size) { return false }
+            } else {
+                let (first, last) = copy.near_skipped(std.num.max(extent.start, own.start), std.num.min(extent.end, own.end))
+                if copy.skipped.len() - (last - first) + 1 > MAX_SKIPPED { return false }
+            }
+        }
+    }
+    let index = out.copies.len()
+    while index > 0 {
+        index -= 1
+        if out.copies[index].touches(extent) {
+            let own = out.copies[index].extent()
+            let covers = extent.start <= own.start && extent.end >= own.end
+            if !covers {
+                out.drawn_registers = 0
+                out.copies[index].skip(extent)
+            }
+            if covers || !out.copies[index].touches(own) { out.discard_copy(index, mut marks) }
+        }
+    }
+    true
+}
+
+// Writes to RAM.
+
+/// Writes RAM as a DMA or a copy does. Returns false, having done nothing, outside RAM.
+fn Output.write_ram<S: render.Sink>(mut out: Output<S>, address: u32, data: [u8], mut guest: hw_dsp.Memory) -> bool {
+    if !out.prepare_write(address, data.len(), mut guest) { return false }
+    guest.store_bytes(address, data)
+    true
+}
+
+/// Everything about a DMA's write but the store. Returns false outside RAM.
+fn Output.prepare_write<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) -> bool {
+    if !guest.spans(address, bytes) { return false }
+    if out.active() && out.generations.write(guest.marks, address, bytes) && out.copy_line_marked(guest.marks, address, bytes) {
+        let _ = out.finish_copies(.Some((address, bytes)), true, mut guest)
+    }
+    guest.note_change(address, bytes)
+    guest.drop_reservation(address, bytes)
+    true
+}
+
+/// Writes one aligned block of the command FIFO.
+@inline
+fn Output.write_block<S: render.Sink>(mut out: Output<S>, address: u32, block: [u8; 32], mut guest: hw_dsp.Memory) -> bool {
+    if address % 32 != 0 { return out.write_ram(address, block, mut guest) }
+    if !guest.spans(address, BLOCK) { return false }
+    guest.store_bytes(address, block)
+    guest.note_change(address, BLOCK)
+    guest.drop_reservation(address, BLOCK)
+    if out.active() && out.generations.write_block(guest.marks, address) && out.copy_line_marked(guest.marks, address, BLOCK) {
+        let _ = out.finish_copies(.Some((address, BLOCK)), true, mut guest)
+    }
+    true
+}
+
+/// Notes a store of the processor to a marked block, before or after it is made: `size` bytes at
+/// `offset` in a bank. True if `overwrite_copies` must follow for the same bytes.
+fn Output.note_store<S: render.Sink>(mut out: Output<S>, mem2: bool, offset: u64, size: u64, mut marks: hw_dsp.Marks) -> bool {
+    if !out.active() { return false }
+    out.generations.stamp_store(mem2, offset, size)
+    let address = bank_base(mem2) + offset.to_u32()
+    if out.copy_line_marked(marks, address, size) { return true }
+    // Stores next to a copy must go on reaching the hooks, and provenance needs every write.
+    if out.generations.follows_copies { return false }
+    let first = offset / BLOCK
+    let last = if offset % BLOCK + size > BLOCK { first + 1 } else { first }
+    let start = first.saturating_sub(DISARM_REACH) * BLOCK
+    let bytes = (last + 1 + DISARM_REACH) * BLOCK - start
+    if out.copy_line_marked(marks, bank_base(mem2) + start.to_u32(), bytes) { return false }
+    out.disarm_blocks(mem2, first, last, mut marks)
+    false
+}
+
+/// Notes a write of the processor, before it is made. Unlike `prepare_write` it leaves the
+/// reservation and the changed pages to the caller. True if `overwrite_copies` must follow.
+@inline
+fn Output.note_write<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, marks: hw_dsp.Marks) -> bool {
+    out.active() && out.generations.write(marks, address, bytes) && out.copy_line_marked(marks, address, bytes)
+}
+
+@cold
+fn Output.overwrite_copies<S: render.Sink>(mut out: Output<S>, address: u32, bytes: u64, mut guest: hw_dsp.Memory) {
+    if !out.keep_overwritten(address, bytes, mut guest.marks) { let _ = out.finish_copies(.Some((address, bytes)), true, mut guest) }
+}
+
+/// `note_write` for each block of a range that starts and ends with one. Returns false, having done nothing, when they
+/// must be noted one by one.
+fn Output.note_blocks<S>(mut out: Output<S>, address: u32, bytes: u64, marks: hw_dsp.Marks) -> bool {
+    if !out.active() { return true }
+    !out.any_copy_line(marks, address, bytes) && out.generations.write_each(marks, blocks_of(address, bytes))
+}
+
+/// Disarms blocks `first..=last`, just stamped. A guest that fills memory in order, as a video
+/// decoder does with a texture, has the rest of its page stamped and disarmed at once.
+@inline
+priv fn Output.disarm_blocks<S>(mut out: Output<S>, mem2: bool, first: u64, last: u64, mut marks: hw_dsp.Marks) {
+    for block in first..=last { out.generations.disarm(mut marks, mem2, block) }
+    let end = out.generations.run_end(marks, mem2, last)
+    if end == last + 1 { return }
+    let start = (last + 1).saturating_sub(DISARM_REACH) * BLOCK
+    let bytes = (end + DISARM_REACH) * BLOCK - start
+    if out.copy_line_marked(marks, bank_base(mem2) + start.to_u32(), bytes) { return }
+    out.generations.stamp_run(mut marks, mem2, last + 1, end)
+}
+
+/// Notes a host copy or fill (spec 05b sections 2.1 and 2.2) that writes every byte of
+/// `start..end` in a bank, block after block, downwards with `descending`. The result is that of
+/// noting each store. Returns false, having done nothing, when the stores must be noted one by one.
+fn Output.note_fill<S>(mut out: Output<S>, mem2: bool, start: u64, end: u64, descending: bool, mut marks: hw_dsp.Marks) -> bool {
+    if !out.active() || start >= end { return false }
+    let (first, last) = (start / BLOCK, (end - 1) / BLOCK)
+    let .Some(block) = first_marked(marks, mem2, first, last, descending) else { return true }
+    let reach = first.saturating_sub(DISARM_REACH) * BLOCK
+    if out.any_copy_line(marks, bank_base(mem2) + reach.to_u32(), (last + 1 + DISARM_REACH) * BLOCK - reach) { return false }
+    if out.generations.follows_copies {
+        out.generations.write_marked_runs(marks, mem2, start, end)
+        return true
+    }
+    // The first store to an armed block does all that its later ones would.
+    while true {
+        out.generations.stamp_store(mem2, block * BLOCK, 1)
+        out.disarm_blocks(mem2, block, block, mut marks)
+        if block == (if descending { first } else { last }) { break }
+        let next = if descending { first_marked(marks, mem2, first, block - 1, true) } else { first_marked(marks, mem2, block + 1, last, false) }
+        let .Some(found) = next else { break }
+        block = found
+    }
+    true
+}
+
+// Copies.
+
+/// Makes room for a copy whose destination meets pending ones.
+@cold
+fn Output.prepare_copy<S: render.Sink>(mut out: Output<S>, copy: render.Copy, rows: CopyRows, mut guest: hw_dsp.Memory) {
+    let new = extent_at(copy.destination, rows.span())
+    let keeps_both = render.Sink.retains_overlapping_copies(out.sink, copy.retained_size())
+    let tight = rows.are_tight()
+    // Often each frame's copy replaces the one before it in full. Until that has lost any bytes, no
+    // other copy has bytes in its range.
+    if tight {
+        let index = out.copies.len()
+        while index > 0 {
+            index -= 1
+            if out.copies[index].rows.are_tight() && out.copies[index].extent() == new {
+                if out.copies[index].skipped.is_empty() {
+                    out.discard_copy(index, mut guest.marks)
+                    return
+                }
+                break
+            }
+        }
+    }
+    let index: u64 = 0
+    while index < out.copies.len() {
+        if !out.copies[index].touches(new) || !(tight || out.copies[index].touched_by_rows(copy.destination, rows)) {
+            index += 1
+            continue
+        }
+        if rows_cover(copy.destination, rows, out.copies[index]) {
+            out.discard_copy(index, mut guest.marks)
+            continue
+        }
+        if !keeps_both && out.finish_copy(index, mut guest) { continue }
+        // Both stay, or the sink declined. The old copy keeps the bytes that the new one leaves.
+        out.drawn_registers = 0
+        if tight { out.copies[index].skip(new) } else {
+            for row in 0..=rows.last { out.copies[index].skip(extent_at(copy.destination + (row * rows.stride).to_u32(), rows.bytes)) }
+        }
+        if !out.copies[index].touches(out.copies[index].extent()) {
+            out.discard_copy(index, mut guest.marks)
+            continue
+        }
+        index += 1
+    }
+}
+
+priv fn PendingCopy.touched_by_rows(c: PendingCopy, destination: u32, rows: CopyRows) -> bool {
+    for row in 0..=rows.last {
+        if c.touches(extent_at(destination + (row * rows.stride).to_u32(), rows.bytes)) { return true }
+    }
+    false
+}
+
+/// Whether the rows of a new copy replace every row of an old one.
+priv fn rows_cover(destination: u32, rows: CopyRows, old: PendingCopy) -> bool {
+    let (last, bytes): (u64, u64) = if old.rows.are_tight() { (0, old.range.bytes) } else { (old.rows.last, old.rows.bytes) }
+    for row in 0..=last {
+        let start = old.range.address.to_u64() + row * old.rows.stride
+        if start < destination.to_u64() { return false }
+        let offset = start - destination.to_u64()
+        let covered = if rows.are_tight() { offset + bytes <= rows.span() } else {
+            offset / rows.stride <= rows.last && offset % rows.stride + bytes <= rows.bytes
+        }
+        if !covered { return false }
+    }
+    true
+}
+
+/// Keeps a copy pending. Its range must be marked.
+fn Output.track_copy<S: render.Sink>(mut out: Output<S>, copy: render.Copy, range: render.Range, rows: CopyRows, mut guest: hw_dsp.Memory) {
+    let size = copy.retained_size()
+    let pending = PendingCopy {
+        range, rows, size
+        control: copy.control
+        depth: PixelFormat.read(copy.state) == .Depth
+        width: if copy.control & HALF_SIZE != 0 { halved(copy.rect.width) } else { copy.rect.width }
+        view_as: copy.texture_view()
+    }
+    let (limit, budget): (u64, u64) = match out.pixel_budget {
+        .Some(pixels) => (1024, pixels)
+        .None => (64, u64.MAX)
+    }
+    let index: u64 = 0
+    while index < out.copies.len() && (out.copies.len() >= limit || out.pending_pixels + pending.pixels() > budget) {
+        if !out.finish_copy(index, mut guest) { index += 1 }
+    }
+    out.add_copy(move pending, mut guest.marks)
+}
+
+/// Marks a finished or pending copy's bytes as written now, and gives their generation. A pending
+/// copy's bytes reach RAM only when it is finished, which drops the textures that it meets: those
+/// whose bytes RAM held before this still have them after it.
+fn Output.mark_copy<S>(mut out: Output<S>, destination: u32, rows: CopyRows, frame: bool, pending: bool, mut marks: hw_dsp.Marks) -> render.Range {
+    let extent = extent_at(destination, rows.span())
+    let held: Vec<u64> = []
+    if pending {
+        for index in 0..out.textures.extents.len() {
+            if out.textures.extents[index].overlaps(extent) {
+                let (base, total, content) = (out.textures.entries[index].key.base, out.textures.entries[index].total, out.textures.entries[index].content)
+                if out.generations.unchanged(base, total, content) { held.push(index) }
+            }
+        }
+    }
+    out.generations.mark_copy(mut marks, destination, rows, frame)
+    let range = out.generations.watch_range(mut marks, destination, rows.span())
+    for index in held {
+        out.textures.entries[index].content = out.generations.of_range(out.textures.entries[index].key.base, out.textures.entries[index].total)
+    }
+    range
+}
+
+// Pictures that RAM shows black.
+
+/// Games change between two or three buffers.
+priv const BLACKENED: u64 = 4
+
+/// The rows of a picture, and the generation that they had once they were black.
+@derive(Copy)
+struct Blackened { destination: u32, rows: CopyRows, generation: u64 }
+
+/// Whether the rows are still black from the last time, and nothing wrote to them or between them.
+fn Output.is_black<S>(mut out: Output<S>, destination: u32, rows: CopyRows) -> bool {
+    for picture in out.blackened {
+        if picture.destination != destination || picture.rows != rows { continue }
+        let same = out.generations.unchanged(destination, rows.span(), picture.generation)
+        if same { out.still_black += 1 }
+        return same
+    }
+    false
+}
+
+/// Whether `is_black` still holds after a write was prepared, which can make a pending copy store its other bytes.
+@inline
+fn Output.stays_black<S>(out: Output<S>) -> bool { !out.blackened.is_empty() }
+
+/// Remembers a picture that is black, in RAM that is watched. `generation` is the latest of its bytes.
+fn Output.note_black<S>(mut out: Output<S>, destination: u32, rows: CopyRows, generation: u64) {
+    let picture = Blackened { destination, rows, generation }
+    for index in 0..out.blackened.len() {
+        if out.blackened[index].destination == destination {
+            out.blackened[index] = picture
+            return
+        }
+    }
+    if out.blackened.len() == BLACKENED { let _ = out.blackened.try_remove(0) }
+    out.blackened.push(picture)
+}
+
+// Fields on the display.
+
+fn Output.note_display_copy<S>(mut out: Output<S>, copy: render.Copy) {
+    let .Some(range) = copy.range else { return }
+    if copy.control & TO_DISPLAY == 0 { return }
+    let size = copy.retained_size()
+    if out.display_copies.len() == DISPLAY_COPIES { let _ = out.display_copies.try_remove(0) }
+    out.display_copies.push(DisplayCopy { range, stride: copy.stride, width: size[0].to_u64(), rows: size[1] })
+}
+
+/// A field in RAM: `stride` bytes from one line to the next.
+@derive(Copy)
+struct FieldPlace { address: u32, width: u64, height: u64, stride: u64 }
+
+@inline
+fn FieldPlace.bytes(f: FieldPlace) -> u64 { (f.height - 1) * f.stride + f.width * 2 }
+
+/// Whether the sink can show one of its pending copies as this field.
+fn Output.keeps_field<S: render.Sink>(out: Output<S>, field: FieldPlace) -> bool {
+    if !render.Sink.presents_retained_frames(out.sink) { return false }
+    let extent = extent_at(field.address, field.bytes())
+    for copy in out.copies {
+        if copy.control & TO_DISPLAY != 0 && copy.touches(extent) {
+            let step = copy.rows.stride
+            if field.address < copy.range.address || step == 0 { return false }
+            let offset = (field.address - copy.range.address).to_u64()
+            return step >= copy.rows.bytes && field.stride >= step && copy.width.to_u64() == field.width
+                && offset % step == 0 && field.stride % step == 0
+                && (offset + (field.height - 1) * field.stride) / step <= copy.rows.last
+                && copy.range.generation == out.generations.of_range(field.address, field.bytes())
+        }
+    }
+    false
+}
+
+/// The display copies that a field's lines come from, or nothing when a line was written since its
+/// copy or never was in one. Copies can supply a field in parts, and one can reach into the next
+/// buffer.
+fn Output.field_bands<S: render.Sink>(out: Output<S>, field: FieldPlace) -> Vec<render.Band> {
+    let bands: Vec<render.Band> = []
+    if !render.Sink.presents_retained_frames(out.sink) { return bands }
+    for line in 0..field.height {
+        let .Some((copy, row)) = out.line_source(field.address + (line * field.stride).to_u32(), field.width) else { return [] }
+        let count = bands.len()
+        if count != 0 && bands[count - 1].copy == copy {
+            let band = bands[count - 1]
+            if band.lines == 1 { band.step = row.saturating_sub(band.first) }
+            let follows = row == band.first + band.lines * band.step
+            if follows { band.lines += 1 }
+            bands[count - 1] = band
+            if follows { continue }
+        }
+        if count == MAX_BANDS { return [] }
+        bands.push(render.Band { copy, first: row, step: 1, lines: 1 })
+    }
+    bands
+}
+
+priv fn Output.line_source<S>(out: Output<S>, address: u32, width: u64) -> Option<(render.Range, u32)> {
+    let generation = out.generations.of_range(address, width * 2)
+    let index = out.display_copies.len()
+    while index > 0 {
+        index -= 1
+        let copy = out.display_copies[index]
+        if copy.range.generation == generation && copy.row_at(address, width) is .Some(row) { return .Some((copy.range, row)) }
+    }
+    .None
+}
+
+/// Whether the sink surely still has the copies of `bands`: it keeps one at least until RAM has
+/// its pixels.
+fn Output.keeps_bands<S>(out: Output<S>, bands: [render.Band]) -> bool {
+    if bands.is_empty() { return false }
+    for band in bands {
+        if !out.copies.any({ copy => copy.range == band.copy }) { return false }
+    }
+    true
+}
+
+/// Once per field: stops watching the RAM of textures that went, or that RAM no longer matches.
+fn Output.end_field<S>(mut out: Output<S>, mut marks: hw_dsp.Marks) {
+    if !out.active() { return }
+    out.stale_check_fields += 1
+    let stale = false
+    if out.stale_check_fields >= STALE_CHECK_FIELDS {
+        out.stale_check_fields = 0
+        for entry in out.textures.entries {
+            if entry.live && !entry.unwatched && is_stale(out.generations, entry) {
+                stale = true
+                break
+            }
+        }
+    }
+    if out.textures.evicted || stale {
+        out.textures.evicted = false
+        out.rebuild_watches(mut marks)
+    }
+}
+
+/// Whether writes changed the texture's bytes since both generations it is used at. Stamps only
+/// grow, so it stays stale until it is captured again.
+priv fn is_stale(generations: Generations, entry: CachedTexture) -> bool {
+    !entry.key.preloaded && !generations.unchanged(entry.key.base, entry.total, entry.content)
+        && !generations.unchanged(entry.key.base, entry.total, entry.ram)
+}
+
+priv fn Output.rebuild_watches<S>(mut out: Output<S>, mut marks: hw_dsp.Marks) {
+    let ranges: Vec<(u32, u64)> = []
+    for index in 0..out.textures.entries.len() {
+        if out.textures.entries[index].live {
+            let stale = is_stale(out.generations, out.textures.entries[index])
+            out.textures.entries[index].unwatched = stale
+            if !stale && !out.textures.entries[index].key.preloaded { ranges.push((out.textures.entries[index].key.base, out.textures.entries[index].total)) }
+        }
+    }
+    for range in out.drawn_ranges {
+        if range.used { ranges.push((range.base, range.total)) }
+    }
+    for copy in out.copies { ranges.push((copy.range.address, copy.range.bytes)) }
+    out.generations.rebuild_watches(mut marks, ranges)
+    out.rebuilds += 1
+}
+
+pub fn Output.watch_statistics<S>(out: Output<S>, marks: hw_dsp.Marks) -> WatchStatistics {
+    let (mem1_blocks, mem2_blocks): (u64, u64) = if out.active() { out.generations.watched_blocks(marks) } else { (0, 0) }
+    let counts = out.generations.counts
+    WatchStatistics {
+        rebuilds: out.rebuilds, mem1_blocks, mem2_blocks, revalidations: out.revalidations
+        disarms: counts.disarms, rearms: counts.rearms, runs: counts.runs, run_blocks: counts.run_blocks
+        copy_resolves: out.copy_resolves
+    }
+}
+
+@inline
+fn Output.submit_command<S: render.Sink>(mut out: Output<S>, move command: render.Command) {
+    render.Sink.submit(mut out.sink, move command, out.textures.packets)
+}
+
+/// Textures from texture memory must be looked at again.
+@inline
+fn Output.texture_memory_changed<S>(mut out: Output<S>) { out.tmem_generation += 1 }
+
+fn Output.copy_resolves<S>(out: Output<S>) -> u64 { out.copy_resolves }
+
+/// How often a picture was still black in RAM, so that its bytes were not compared.
+pub fn Output.still_black<S>(out: Output<S>) -> u64 { out.still_black }

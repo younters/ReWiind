@@ -1,0 +1,283 @@
+/// The functions that blocks call for what they do not do in place.
+///
+/// Exported functions cannot be generic, so a program exports one for each field of `Helpers` with
+/// the C signature given here. It takes the machine and the `Jit`, calls the function, and gives both
+/// back. No helper may raise an exception: a refused instruction runs again in the interpreter, from
+/// the start.
+namespace jit
+
+/// `uint64_t load(record, uint32_t address, uint32_t bytes)`: the value, or all ones to refuse.
+pub fn load<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> u64 {
+    let loaded = m.load_for_block(mut cpu, address, bytes)
+    m.arm_locked_cache(cpu, address)
+    if loaded is .Some(value) {
+        j.stats.mem_load_slow_ok += 1
+        return value
+    }
+    j.stats.mem_load_abort += 1
+    REFUSED_LOAD
+}
+
+const REFUSED_LOAD: u64 = 0xffff_ffff_ffff_ffff
+
+/// The time of the instruction after `before` others of the chain, which the machine's time does not
+/// have yet.
+fn time_after<M: Console + ?Discard>(m: M, before: u64) -> u64 {
+    let limits = m.block_limits()
+    limits.time + before * limits.cycles_per_instruction
+}
+
+/// What a store helper gives: 0 to refuse, 1 to go on, 2 to end the chain after the store.
+fn Jit.store_result(mut j: Jit, stored: Stored) -> u32 {
+    if stored is .Port | .PortEnds { j.stats.mem_store_port += 1 }
+    match stored {
+        .Refused => 0
+        .Memory | .Port => 1
+        .PortEnds => 2
+    }
+}
+
+/// `uint32_t store(record, uint32_t address, uint32_t value, uint32_t how, uint64_t before)`. `how` is
+/// the width, plus 256 if the least significant byte comes first.
+pub fn store<M: Console + ?Discard>(
+    mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, value: u32, how: u32, before: u64
+    put: |mut M, mut ppc.Cpu, move PlainStore| -> Stored
+) -> u32 {
+    let bytes = how & 0xff
+    let ordered = if how >> 8 == 0 { value } else if bytes == 2 { value.swap_bytes() >> 16 } else { value.swap_bytes() }
+    let time = time_after(m, before)
+    let result = j.store_result(put(mut m, mut cpu, PlainStore { address, value: ordered.to_u64(), bytes, time }))
+    m.arm_locked_cache(cpu, address)
+    if result == 0 { j.stats.mem_store_abort += 1 } else {
+        j.stats.mem_store_slow_ok += 1
+        if m.marks_pages() { j.marking_stores_slow += 1 }
+    }
+    result
+}
+
+/// `void store_hook(record, uint32_t offset, uint32_t bytes)`, after a store in place to a watched
+/// block of MEM1.
+pub fn store_hook<M: Console + ?Discard>(mut j: Jit, mut m: M, cpu: ppc.Cpu, offset: u32, bytes: u32) {
+    j.stats.mem_store_watched += 1
+    m.note_block_store(cpu, offset, bytes)
+}
+
+/// `uint32_t multiple(record, uint32_t address, uint32_t first, uint32_t write)`: 0 to refuse.
+pub fn multiple<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, first: u32, write: u32) -> u32 {
+    if m.move_multiple_for_block(mut cpu, address, first.to_u8(), write != 0) {
+        j.stats.mem_multiple_ok += 1
+        1
+    } else {
+        j.stats.mem_multiple_abort += 1
+        0
+    }
+}
+
+/// `uint32_t float_transfer(record, uint32_t address, uint32_t reg, uint32_t how, uint64_t before)`.
+/// `how` is the width, plus 256 for a store, plus 65536 for `stfiwx`. Gives what `store` does.
+pub fn float_transfer<M: Console + ?Discard>(
+    mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, reg: u32, how: u32, before: u64
+    put: |mut M, mut ppc.Cpu, move PlainStore| -> Stored
+) -> u32 {
+    let result: u32 = 0
+    if cpu.msr & ppc.MSR_FP != 0 && address & 3 == 0 {
+        let single = how & 0xff == 4
+        let whole = how >> 16 != 0
+        let bits = cpu.fpr[reg.to_u64()][0]
+        if whole || how & 0x100 != 0 {
+            let value = if whole || !single { bits } else { ppc.narrow_single(bits).to_u64() }
+            let time = time_after(m, before)
+            let bytes: u32 = if whole || single { 4 } else { 8 }
+            result = j.store_result(put(mut m, mut cpu, PlainStore { address, value, bytes, time }))
+        } else if m.load_for_block(mut cpu, address, how & 0xff) is .Some(raw) {
+            if single {
+                let wide = ppc.widen_single(raw.to_u32())
+                cpu.fpr[reg.to_u64()][0] = wide
+                if cpu.paired_instructions_enabled() { cpu.fpr[reg.to_u64()][1] = wide }
+            } else { cpu.fpr[reg.to_u64()][0] = raw }
+            result = 1
+        }
+        m.arm_locked_cache(cpu, address)
+    }
+    if result == 0 { j.stats.mem_float_abort += 1 } else { j.stats.mem_float_ok += 1 }
+    result
+}
+
+/// `uint32_t paired_transfer(record, uint32_t address, uint32_t reg, uint32_t how, uint64_t before)`.
+/// `how` is the GQR, plus 8 for a single value, plus 16 for a store. Gives what `store` does.
+pub fn paired_transfer<M: Console + ?Discard>(
+    mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, reg: u32, how: u32, before: u64
+    put: |mut M, mut ppc.Cpu, move PairStore| -> Stored
+) -> u32 {
+    let (register, gqr, single) = (reg.to_u8(), (how & 7).to_u8(), how & 8 != 0)
+    let result: u32 = 0
+    if how & 16 != 0 {
+        if cpu.msr & ppc.MSR_FP != 0 && cpu.paired_instructions_enabled() {
+            let time = time_after(m, before)
+            result = j.store_result(put(mut m, mut cpu, PairStore { address, register, gqr, single, time }))
+        }
+    } else if m.load_pair_for_block(mut cpu, address, register, gqr, single) { result = 1 }
+    m.arm_locked_cache(cpu, address)
+    if result == 0 { j.stats.op_psq_abort += 1 } else { j.stats.op_psq_ok += 1 }
+    result
+}
+
+/// `uint32_t float_op(record, uint64_t op)`, with `pack_float`'s operation: 0 to refuse.
+pub fn float_op(mut j: Jit, mut cpu: ppc.Cpu, packed: u64) -> u32 {
+    if run_float(mut cpu, packed) {
+        j.stats.op_float_ok += 1
+        return 1
+    }
+    j.stats.op_float_abort += 1
+    0
+}
+
+/// `float_op` without the counts. False, having changed nothing, to refuse.
+pub fn run_float(mut cpu: ppc.Cpu, packed: u64) -> bool {
+    let op = unpack_float(packed)
+    if cpu.msr & ppc.MSR_FP != 0 && (op.precision != .Pair || cpu.paired_instructions_enabled()) {
+        // An enabled exception may leave some of these changed.
+        let to = (op.dst & 31).to_u64()
+        let (fpscr, cr, value) = (cpu.fpscr, cpu.cr, cpu.fpr[to])
+        let ran = try {
+            ppc.float.evaluate(mut cpu, op)?
+            true
+        } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => false }
+        if ran { return true }
+        cpu.fpscr = fpscr
+        cpu.cr = cr
+        cpu.fpr[to] = value
+    }
+    false
+}
+
+/// What a program did for blocks without these functions.
+@repr(C)
+@derive(Copy)
+pub struct Direct {
+    pub loads: u64
+    pub stores: u64
+    pub multiples: u64
+    pub floats: u64
+    pub pairs: u64
+    pub float_ops: u64
+    pub float_aborts: u64
+    pub msr_writes: u64
+}
+
+pub const NO_DIRECT: Direct = Direct { loads: 0, stores: 0, multiples: 0, floats: 0, pairs: 0, float_ops: 0, float_aborts: 0, msr_writes: 0 }
+
+pub fn Jit.count_direct(mut j: Jit, done: Direct) {
+    j.stats.mem_load_slow_ok += done.loads
+    j.stats.mem_store_slow_ok += done.stores
+    j.stats.mem_multiple_ok += done.multiples
+    j.stats.mem_float_ok += done.floats
+    j.stats.op_psq_ok += done.pairs
+    j.stats.op_float_ok += done.float_ops
+    j.stats.op_float_abort += done.float_aborts
+    j.stats.op_mtmsr_ok += done.msr_writes
+}
+
+/// `uint32_t cache_op(record, uint32_t address, uint32_t kind)`: 0 to refuse. The kinds are those of
+/// `cache_code`.
+pub fn cache_op<M: Console + ppc.State + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, address: u32, kind: u32) -> u32 {
+    let ran = try {
+        match kind {
+            0 => ppc.check_cache_translation(mut m, mut cpu, address, false)?
+            1 => ppc.check_cache_translation(mut m, mut cpu, address, true)?
+            2 => {
+                if cpu.msr & ppc.MSR_PR != 0 { fail ppc.Error.Fatal("dcbi is privileged") }
+                ppc.check_cache_translation(mut m, mut cpu, address, true)?
+            }
+            _ => ppc.zero_cache_line(mut m, mut cpu, address, kind == 4)?
+        }
+        true
+    } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => false }
+    if ran {
+        j.stats.op_cache_ok += 1
+        1
+    } else {
+        j.stats.op_cache_abort += 1
+        0
+    }
+}
+
+/// `uint32_t time_base(record, uint64_t before, uint32_t upper)`.
+pub fn time_base<M: Console + ?Discard>(mut j: Jit, m: M, before: u64, upper: u32) -> u32 {
+    j.stats.op_tb_reads += 1
+    let ticks = m.time_base_after((before & 0xffff_ffff).to_u32())
+    if upper != 0 { (ticks >> 32).to_u32() } else { (ticks & 0xffff_ffff).to_u32() }
+}
+
+/// `uint64_t write_msr(record, uint64_t executed, uint32_t value)`. `executed` counts the `mtmsr` too.
+/// Gives 0 to refuse, else what `finish_write_msr` reads: the new limit for branches back, which the
+/// write may have lowered to the decrementer's next interrupt, and whether MSR changed.
+pub fn write_msr<M: Console + ?Discard>(mut j: Jit, mut m: M, mut cpu: ppc.Cpu, executed: u64, value: u32) -> u64 {
+    let old = cpu.msr
+    if !m.write_msr_for_block(mut cpu, std.num.min(executed, 0xffff_ffff).to_u32(), value & ppc.MSR_MASK) {
+        j.stats.op_mtmsr_refused += 1
+        return 0
+    }
+    j.stats.op_mtmsr_ok += 1
+    pack_msr_result(unserviced(m.block_limits(), m.marks_pages()), cpu.msr != old)
+}
+
+/// No run reaches the bound: it only keeps the result in 64 bits.
+pub fn pack_msr_result(limit: u64, changed: bool) -> u64 {
+    (std.num.min(limit, 0x7fff_ffff_ffff_fffe).wrapping_add(1) << 1) | if changed { 1 } else { 0 }
+}
+
+/// The instructions that may run before a branch back needs a service.
+fn unserviced(limits: Limits, marks_pages: bool) -> u64 {
+    instructions_until(limits.time, limits.back_limit, limits.cycles_per_instruction, marks_pages)
+}
+
+@inline
+pub fn instructions_until(time: u64, back_limit: u64, cycles_per_instruction: u64, marks_pages: bool) -> u64 {
+    if marks_pages || back_limit <= time { 0 } else { back_limit.wrapping_sub(1).wrapping_sub(time) / cycles_per_instruction }
+}
+
+fn unpack_float(bits: u64) -> ppc.Float {
+    let (first, second) = (byte_at(bits, 8), byte_at(bits, 16))
+    let op: ppc.FloatOp = match bits & 0x3f {
+        0 => .Add
+        1 => .Sub
+        2 => .Mul
+        3 => .Div
+        4 => .Madd
+        5 => .Msub
+        6 => .Nmadd
+        7 => .Nmsub
+        8 => .Reciprocal
+        9 => .ReciprocalSqrt
+        10 => .Abs
+        11 => .Neg
+        12 => .Nabs
+        13 => .Move
+        14 => .Select
+        15 => .Round
+        16 => .Convert(first != 0)
+        17 => .Compare { ordered: first != 0, lane: second }
+        18 => .Merge(first, second)
+        19 => .Sum(first)
+        20 => .MulScalar(first)
+        21 => .MaddScalar(first)
+        22 => .ReadStatus
+        23 => .WriteStatus(first)
+        24 => .SetStatusBit(first != 0)
+        25 => .MoveStatusField
+        _ => .StatusImmediate
+    }
+    let precision: ppc.Precision = match (bits >> 6) & 3 {
+        1 => .Single
+        2 => .Pair
+        _ => .Double
+    }
+    ppc.Float {
+        op, precision, dst: byte_at(bits, 24), a: byte_at(bits, 32), b: byte_at(bits, 40), c: byte_at(bits, 48)
+        record: byte_at(bits, 56) != 0
+    }
+}
+
+@inline
+fn byte_at(bits: u64, at: u32) -> u8 { ((bits >> at) & 0xff).to_u8() }

@@ -1,0 +1,311 @@
+/// A back end for tests that runs nothing and logs what it is asked, in the form that
+/// crates/gpu/tests/blood has for the Rust renderer.
+///
+/// Shaders, pipelines and samplers get ids made from their contents, so two renderers name the
+/// same ones alike whatever order they make them in. Textures and read slots are numbered.
+/// Reads give invented pixels.
+namespace gpu.recorder
+
+/// What the logged device is like.
+@derive(Copy)
+pub struct Device {
+    pub language: gfx.Language
+    pub max_texture_size: u32
+    pub sample_counts: u32
+    /// Whether it applies logic operations.
+    pub logic_op: bool
+    /// Submissions complete only when something waits for them.
+    pub lazy: bool
+    /// Asynchronous pipelines, except those of the general shader, wait for `Recorder.finish_held`.
+    pub holds_pipelines: bool
+    /// The error scopes, counted from the first closed, that report exhausted memory.
+    pub failing_scopes: u32
+}
+
+priv struct Slot { size: u32, state: gfx.ReadState = .Idle, bytes: Vec<u8> = Vec.new(), serial: u64 = 0 }
+
+pub struct Recorder {
+    pub device: Device
+    pub log: Vec<u8> = Vec.new()
+    general: [u32; 2]
+    textures: u32 = 0
+    live: u32 = 0
+    released: Vec<u32> = Vec.new()
+    slots: Vec<Slot> = Vec.new()
+    reads: u32 = 0
+    settled: std.VecDeque<gfx.Settlement> = std.VecDeque.new()
+    held: Vec<gfx.Settlement> = Vec.new()
+    scopes: u32 = 0
+    submitted: u64 = 0
+    completed: u64 = 0
+}
+
+pub const TEXTURE: u32 = 1
+pub const RELEASED: u32 = 2
+pub const READ_SLOT: u32 = 3
+pub const SUBMITTED: u32 = 4
+
+pub fn Recorder.new(device: Device) -> Recorder {
+    Recorder { device, general: [text_id(shader.general_wgsl(false)), text_id(shader.general_wgsl(true))] }
+}
+
+/// Logs an event of `kind` with these words.
+pub fn Recorder.event(mut r: Recorder, kind: u32, words: [u32]) {
+    r.log.push_u32_le(kind)
+    r.log.push_u32_le(words.len.to_u32() * 4)
+    for word in words { r.log.push_u32_le(word) }
+}
+
+pub fn Recorder.bytes_event(mut r: Recorder, kind: u32, bytes: [u8]) {
+    r.log.push_u32_le(kind)
+    r.log.push_u32_le(bytes.len.to_u32())
+    r.log.push_bytes(bytes)
+}
+
+/// An id of 32 bits, never none, for these bytes (FNV-1a).
+priv fn text_id(bytes: [u8]) -> u32 {
+    let hash: u32 = 0x811c9dc5
+    for byte in bytes { hash = (hash ^ byte.to_u32()).wrapping_mul(0x01000193) }
+    hash | 1
+}
+
+priv fn words_id(words: Vec<u32>) -> u32 {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(words.len() * 4)
+    for word in words { bytes.push_u32_le(word) }
+    text_id(bytes)
+}
+
+priv fn shader_id(code: gfx.ShaderCode) -> u32 {
+    match code {
+        .Text { text } => text_id(text)
+        .SpirV { words } => {
+            let bytes: Vec<u8> = Vec.with_capacity<u8>(words.len * 4)
+            for word in words { bytes.push_u32_le(word) }
+            text_id(bytes)
+        }
+    }
+}
+
+priv fn sampler_id(s: gfx.SamplerDesc) -> u32 {
+    let words: Vec<u32> = [
+        s.address_u.index().to_u32(), s.address_v.index().to_u32(), s.mag.index().to_u32(), s.min.index().to_u32()
+        s.mipmap.index().to_u32(), s.lod_min.to_bits(), s.lod_max.to_bits(), s.max_anisotropy
+    ]
+    words_id(words)
+}
+
+priv fn kind_number(kind: gfx.PipelineKind) -> u32 {
+    match kind {
+        .Gx => 0
+        .Fill => 1
+        .Copy => 2
+        .Blit => 3
+    }
+}
+
+priv fn binding_number(ty: gfx.BindingType) -> u32 {
+    match ty {
+        .Texture { sample, multisampled } => {
+            let number: u32 = match sample {
+                .Float => 0
+                .UnfilterableFloat => 2
+                .Depth => 4
+            }
+            number + shader.flag(multisampled, 0)
+        }
+        .Sampler => 16
+        .Uniform { dynamic } => 32 + shader.flag(dynamic, 0)
+    }
+}
+
+priv fn push_component(mut words: Vec<u32>, c: gfx.BlendComponent) {
+    words.push(c.src_factor.index().to_u32())
+    words.push(c.dst_factor.index().to_u32())
+    words.push(c.operation.index().to_u32())
+}
+
+/// An id for everything the description says.
+priv fn pipeline_id(p: gfx.PipelineDesc) -> u32 {
+    let words: Vec<u32> = [
+        kind_number(p.kind), p.shader.bits, text_id(std.bytes.of_str(p.vertex_entry)), text_id(std.bytes.of_str(p.fragment_entry))
+        p.format.index().to_u32(), p.write_mask, p.samples, p.logic_op
+    ]
+    for constant in p.constants {
+        let bits = constant.value.to_bits()
+        words.push(text_id(std.bytes.of_str(constant.name)))
+        words.push((bits & 0xffffffff).to_u32())
+        words.push((bits >> 32).to_u32())
+    }
+    words.push(if p.depth is .Some(depth) { 1 + depth.word() } else { 0 })
+    if p.blend is .Some(blend) {
+        push_component(mut words, blend.color)
+        push_component(mut words, blend.alpha)
+    } else {
+        words.push(0xffff)
+    }
+    for binding in p.bindings {
+        words.push(binding.binding)
+        words.push(binding_number(binding.ty))
+    }
+    if p.vertex is .Some(vertex) {
+        words.push(vertex.stride)
+        for a in vertex.attributes {
+            words.push(a.format.index().to_u32())
+            words.push(a.offset)
+            words.push(a.location)
+        }
+    }
+    words_id(words)
+}
+
+priv fn Recorder.create_texture(mut r: Recorder, d: gfx.TextureDesc) -> gfx.Texture {
+    r.textures += 1
+    r.live += 1
+    r.event(TEXTURE, [r.textures, d.width, d.height, d.levels, d.samples, d.format.index().to_u32(), d.roles])
+    // The first generation, in the bits above the slot.
+    gfx.Texture { bits: r.textures | (1 << 20) }
+}
+
+priv fn Recorder.release_texture(mut r: Recorder, id: gfx.Texture) {
+    if id.is_none() { return }
+    r.live -= 1
+    r.released.push(id.bits)
+}
+
+/// Logs the textures released since the last time, in order of their numbers.
+pub fn Recorder.release_deferred(mut r: Recorder) {
+    if r.released.is_empty() { return }
+    let released = std.mem.take(mut r.released)
+    released.sort_unstable()
+    r.event(RELEASED, released)
+}
+
+priv fn Recorder.settle(mut r: Recorder, ticket: u64, value: u32) { r.settled.push_back(gfx.Settlement { ticket, value }) }
+
+priv fn Recorder.close_scope(mut r: Recorder, ticket: u64) {
+    r.scopes += 1
+    if r.scopes <= r.device.failing_scopes {
+        r.settled.push_back(gfx.Settlement { ticket, status: .OutOfMemory, message: "no memory" })
+    } else {
+        r.settle(ticket, 0)
+    }
+}
+
+priv fn Recorder.create_pipeline_async(mut r: Recorder, desc: gfx.PipelineDesc, ticket: u64) {
+    let general = desc.shader.bits == r.general[0] || desc.shader.bits == r.general[1]
+    let value = pipeline_id(desc)
+    if r.device.holds_pipelines && !general { r.held.push(gfx.Settlement { ticket, value }) } else { r.settle(ticket, value) }
+}
+
+/// Finishes the pipelines held back. Returns how many there were.
+pub fn Recorder.finish_held(mut r: Recorder) -> u64 {
+    r.device.holds_pipelines = false
+    let held = std.mem.take(mut r.held)
+    let count = held.len()
+    for settled in move held { r.settled.push_back(move settled) }
+    count
+}
+
+priv fn Recorder.create_read_slot(mut r: Recorder, size: u32) -> gfx.ReadSlot {
+    r.slots.push(Slot { size })
+    r.event(READ_SLOT, [r.slots.len().to_u32(), size])
+    gfx.ReadSlot { bits: r.slots.len().to_u32() | (1 << 20) }
+}
+
+priv fn slot_of(id: gfx.ReadSlot) -> u64 { (id.bits & 0xfffff).to_u64() - 1 }
+
+/// Words before invented pixels repeat. No row of a picture is a multiple of it.
+priv const PERIOD: u64 = 1021
+
+/// Invented pixels: any bytes for colour, and depths from a half to one.
+priv fn invented(size: u32, aspect: gfx.Aspect, read: u32) -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity<u8>(PERIOD * 4)
+    let state = read.wrapping_mul(0x9e3779b1) | 1
+    while block.len() < PERIOD * 4 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        block.push_u32_le(if aspect is .Depth { 0x3f000000 | (state & 0x7fffff) } else { state })
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(size.to_u64() + PERIOD * 4)
+    while out.len() < size.to_u64() { out.push_bytes(block) }
+    out.truncate(size.to_u64())
+    out
+}
+
+priv fn Recorder.submit(mut r: Recorder, list: gfx.List) -> u64 {
+    r.submitted += 1
+    let hash = gfx.list_hash(list)
+    let words: Vec<u32> = [(hash & 0xffffffff).to_u32(), (hash >> 32).to_u32()]
+    words.append_copy(list.words)
+    r.event(SUBMITTED, words)
+    let at: u64 = 0
+    while gfx.next_record(list.words, mut at) is .Some(record) {
+        if record is .Read(read) {
+            r.reads += 1
+            let slot = slot_of(read.slot)
+            r.slots[slot].bytes = invented(r.slots[slot].size, read.aspect, r.reads)
+            r.slots[slot].state = .Pending
+            r.slots[slot].serial = r.submitted
+        }
+    }
+    if !r.device.lazy { r.complete(r.submitted) }
+    r.submitted
+}
+
+priv fn Recorder.complete(mut r: Recorder, serial: u64) {
+    r.completed = std.num.max(r.completed, serial)
+    for at in 0..r.slots.len() {
+        if r.slots[at].state is .Pending && r.slots[at].serial <= r.completed { r.slots[at].state = .Ready }
+    }
+}
+
+priv fn Recorder.take_read(mut r: Recorder, id: gfx.ReadSlot) -> Vec<u8> {
+    let slot = slot_of(id)
+    r.slots[slot].state = .Idle
+    std.mem.take(mut r.slots[slot].bytes)
+}
+
+pub layer LoggedGpu(state: view std.sync.Shared<std.sync.Mutex<Recorder>>): gfx.Gpu {
+    fn about() -> gfx.Kind {
+        state.with_mutex { mut r => gfx.Kind {
+            language: r.device.language, blocking_wait: true, mapped_rings: false, background_compile: true, presenter_thread: false
+        } }
+    }
+    fn caps() -> gfx.Caps { state.with_mutex { mut r => gfx.Caps { sample_counts: r.device.sample_counts, max_texture_size: r.device.max_texture_size, logic_op: r.device.logic_op } } }
+    fn limit(which: gfx.Limit) -> u32 {
+        state.with_mutex { mut r => match which {
+            .MaxTextureSize => r.device.max_texture_size
+            .UniformAlignment => 256
+        } }
+    }
+    fn create_texture(desc: gfx.TextureDesc) -> gfx.Texture { state.with_mutex { mut r => r.create_texture(desc) } }
+    fn release_texture(id: gfx.Texture, destroy: bool) { state.with_mutex { mut r => r.release_texture(id) } }
+    fn surface_format() -> Option<gfx.Format> { .Some(.Bgra8) }
+    fn acquire_surface() -> gfx.Texture { gfx.Texture {} }
+    fn release_surface(id: gfx.Texture) {}
+    fn create_sampler(desc: gfx.SamplerDesc) -> gfx.Sampler { gfx.Sampler { bits: sampler_id(desc) } }
+    fn release_sampler(id: gfx.Sampler) {}
+    fn create_shader(code: gfx.ShaderCode) -> gfx.Shader { gfx.Shader { bits: shader_id(code) } }
+    fn destroy_shader(id: gfx.Shader) {}
+    fn create_pipeline(desc: gfx.PipelineDesc) -> gfx.Pipeline { gfx.Pipeline { bits: pipeline_id(desc) } }
+    fn create_pipeline_async(desc: gfx.PipelineDesc, ticket: u64) { state.with_mutex { mut r => r.create_pipeline_async(desc, ticket) } }
+    fn release_pipeline(id: gfx.Pipeline) {}
+    fn push_error_scope(filter: gfx.ErrorFilter) {}
+    fn pop_error_scope(ticket: u64) { state.with_mutex { mut r => r.close_scope(ticket) } }
+    fn on_submitted_work_done(ticket: u64) { state.with_mutex { mut r => r.settle(ticket, 0) } }
+    fn next_settlement() -> Option<gfx.Settlement> { state.with_mutex { mut r => r.settled.pop_front() } }
+    fn release_deferred() { state.with_mutex { mut r => r.release_deferred() } }
+    fn create_read_slot(size: u32) -> gfx.ReadSlot { state.with_mutex { mut r => r.create_read_slot(size) } }
+    fn destroy_read_slot(id: gfx.ReadSlot) {}
+    fn read_size(id: gfx.ReadSlot) -> u32 { state.with_mutex { mut r => r.slots[slot_of(id)].size } }
+    fn read_state(id: gfx.ReadSlot) -> gfx.ReadState { state.with_mutex { mut r => r.slots[slot_of(id)].state } }
+    fn take_read(id: gfx.ReadSlot) -> Vec<u8> { state.with_mutex { mut r => r.take_read(id) } }
+    fn on_read(id: gfx.ReadSlot, ticket: u64) { state.with_mutex { mut r => r.settle(ticket, 0) } }
+    fn submit(list: gfx.List) -> u64 { state.with_mutex { mut r => r.submit(list) } }
+    fn completed() -> u64 { state.with_mutex { mut r => r.completed } }
+    fn give_way() {}
+    fn rest() {}
+    fn poll(block: bool) { if block { state.with_mutex { mut r => r.complete(r.submitted) } } }
+    fn wait(serial: u64) { state.with_mutex { mut r => r.complete(serial) } }
+}

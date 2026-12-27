@@ -1,0 +1,517 @@
+/// What the emitters need to know about blocks: which run in place, which registers a region
+/// touches, idle loops, and results nothing reads.
+namespace recompiler
+
+/// Plain supervisor-only accesses on both runtime profiles (runtime/src/registers.rs).
+fn plain_spr_read(spr: u16) -> bool {
+    spr is 18 | 19 | 26 | 27 | 1008 | 1017 || (spr >= 272 && spr <= 275) || (spr >= 912 && spr <= 921)
+}
+
+pub fn plain_spr_write_mask(spr: u16) -> Option<u32> {
+    if spr is 26 | 27 || (spr >= 272 && spr <= 275) { return .Some(0xffff_ffff) }
+    if spr >= 912 && spr <= 919 { return .Some(0x3f07_3f07) }
+    .None
+}
+
+pub fn is_plain_special(op: ppc.Op) -> bool {
+    match op {
+        .Special { special: .Msr, write: false, .. } => true
+        .Special { special: .Spr(spr), write, .. } => {
+            if write { plain_spr_write_mask(spr) is .Some(_) } else { plain_spr_read(spr) }
+        }
+        _ => false
+    }
+}
+
+/// Whether the emitters write the block's instructions out, rather than call the runtime.
+pub fn uses_block_body(block: RegionBlock) -> bool {
+    if block.fast { return true }
+    if block.insns.is_empty() { return false }
+    block.insns[0].op is .Cache { kind: .Touch, .. } || (block.insns.len() == 1 && is_plain_special(block.insns[0].op))
+}
+
+/// These singleton blocks can run inline when their address and timing checks pass.
+pub fn inline_cache(block: RegionBlock) -> Option<(ppc.Cache, ppc.Address)> {
+    if block.insns.len() != 1 { return .None }
+    if block.insns[0].op is .Cache { kind, address } && kind is .Probe | .InvalidateData | .Zero {
+        return .Some((kind, address))
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct RegionLocals {
+    pub gpr_used: u32
+    pub gpr_written: u32
+    pub cr_used: bool
+    pub cr_written: bool
+    pub lr_used: bool
+    pub lr_written: bool
+    pub ctr_used: bool
+    pub ctr_written: bool
+    pub xer_used: bool
+    pub xer_written: bool
+    pub needs_reload: bool
+    pub has_direct_call: bool
+    pub has_blr: bool
+    pub has_memory: bool
+    /// A multiple-register transfer, which direct Play runs as a memory group.
+    pub has_multiple: bool
+}
+
+priv fn RegionLocals.touch(mut l: RegionLocals, reg: u8, write: bool) {
+    l.gpr_used |= gpr_bit(reg)
+    if write { l.gpr_written |= gpr_bit(reg) }
+}
+
+priv fn RegionLocals.reads(mut l: RegionLocals, value: ppc.Value) {
+    match value {
+        .Reg(r) => l.touch(r, false)
+        .Carry => l.xer_used = true
+        .Imm(_) | .Moving => {}
+    }
+}
+
+priv fn RegionLocals.records(mut l: RegionLocals) {
+    l.cr_used = true
+    l.cr_written = true
+    l.xer_used = true
+}
+
+priv fn RegionLocals.see_special(mut l: RegionLocals, reg: u8, special: ppc.Special, write: bool) {
+    match special {
+        .Spr(1) => {
+            l.touch(reg, !write)
+            l.xer_used = true
+            if write { l.xer_written = true }
+        }
+        .Spr(8) => {
+            l.touch(reg, !write)
+            l.lr_used = true
+            if write { l.lr_written = true }
+        }
+        .Spr(9) => {
+            l.touch(reg, !write)
+            l.ctr_used = true
+            if write { l.ctr_written = true }
+        }
+        .Cr => {
+            l.touch(reg, true)
+            l.cr_used = true
+        }
+        .CrMask(_) => {
+            l.touch(reg, false)
+            l.cr_used = true
+            l.cr_written = true
+        }
+        .XerToCr(_) => {
+            l.records()
+            l.xer_written = true
+        }
+        .Msr => l.touch(reg, !write)
+        .Spr(spr) => {
+            let plain = if write { plain_spr_write_mask(spr) is .Some(_) } else { spr is 268 | 269 || plain_spr_read(spr) }
+            if plain { l.touch(reg, !write) }
+        }
+        _ => {}
+    }
+}
+
+priv fn RegionLocals.see_branch(mut l: RegionLocals, branch: ppc.Branch, falls: bool) {
+    if branch.target is .Link { l.lr_used = true }
+    if branch.link {
+        l.lr_used = true
+        l.lr_written = true
+    }
+    if branch.target is .Count { l.ctr_used = true }
+    if branch.options & 4 == 0 {
+        l.ctr_used = true
+        l.ctr_written = true
+    }
+    if branch.options & 16 == 0 { l.cr_used = true }
+    if branch.link && !(branch.target is .Relative(4)) {
+        l.has_direct_call = true
+        if falls { l.needs_reload = true }
+    } else if !branch.link && branch.target is .Link {
+        l.has_blr = true
+    }
+}
+
+pub fn RegionLocals.analyze(region_: CompiledRegion) -> RegionLocals {
+    let l = RegionLocals.default()
+    let lmw_mask: u32 = 0
+    for block in region_.blocks {
+        if inline_cache(block) is .Some((kind, address)) {
+            if kind == .Zero { l.has_memory = true }
+            if address.base is .Some(base) { l.touch(base, false) }
+            if address.offset is .Reg(r) { l.touch(r, false) }
+        }
+        let falls = block.fallthrough_target is .Some(_)
+        if !uses_block_body(block) {
+            if falls { l.needs_reload = true }
+            continue
+        }
+        for ins in block.insns {
+            match ins.op {
+                .Assign(assign) => {
+                    l.reads(assign.a)
+                    l.reads(assign.b)
+                    l.touch(assign.dst, true)
+                    if assign.carry_in { l.xer_used = true }
+                    if assign.carry_out || assign.overflow {
+                        l.xer_used = true
+                        l.xer_written = true
+                    }
+                    if assign.record { l.records() }
+                }
+                .Compare { a, b, .. } => {
+                    l.reads(a)
+                    l.reads(b)
+                    l.records()
+                }
+                .Rotate { dst, src, shift, record, .. } => {
+                    l.touch(src, false)
+                    l.reads(shift)
+                    l.touch(dst, true)
+                    if record { l.records() }
+                }
+                .CrBit { .. } | .CrField { .. } => {
+                    l.cr_used = true
+                    l.cr_written = true
+                }
+                .Special { reg, special, write } => l.see_special(reg, special, write)
+                .Memory(op) => {
+                    if scalar_width(op.kind) is .Some(_) || op.kind is .Quantized { .. } { l.has_memory = true }
+                    if op.address.base is .Some(base) { l.touch(base, op.update) }
+                    if op.address.offset is .Reg(r) { l.touch(r, false) }
+                    match op.kind {
+                        .Multiple => {
+                            l.has_multiple = true
+                            if !op.store { lmw_mask |= from_register(op.register) }
+                        }
+                        .Quantized { .. } | .Float(_) | .FloatInteger => {}
+                        _ => l.touch(op.register, !op.store)
+                    }
+                }
+                .Float(op) => {
+                    if op.record || op.op is .Compare { .. } | .MoveStatusField {
+                        l.cr_used = true
+                        l.cr_written = true
+                    }
+                }
+                .Branch(branch) => l.see_branch(branch, falls)
+                _ => {}
+            }
+        }
+    }
+    // Any GPR local also loaded by lmw must be mutable so we can reload it after lmw.
+    l.gpr_written |= l.gpr_used & lmw_mask
+    l
+}
+
+pub fn gpr_bit(reg: u8) -> u32 { 1u32 << reg.to_u32() }
+
+/// The registers from `reg` to r31.
+pub fn from_register(reg: u8) -> u32 { ~(gpr_bit(reg) - 1) }
+
+/// A run of infallible instructions with the CR0 and CA results that a later instruction of
+/// the run overwrites before any read removed (spec 05 section 2, flags).
+pub fn segment_ops(ops: [Instruction]) -> Vec<ppc.Op> {
+    let output: Vec<ppc.Op> = Vec.with_capacity(ops.len)
+    let cr0_live = true
+    let ca_live = true
+    for back in 0..ops.len {
+        let op = ops[ops.len - 1 - back].op
+        match ops[ops.len - 1 - back].op {
+            .Assign(found) => {
+                let assign = found
+                if assign.record {
+                    assign.record = cr0_live
+                    cr0_live = false
+                }
+                if assign.carry_out {
+                    assign.carry_out = ca_live
+                    ca_live = false
+                }
+                if assign.carry_in || assign.a is .Carry || assign.b is .Carry { ca_live = true }
+                op = .Assign(assign)
+            }
+            .Rotate { dst, src, shift, mask, insert, record } => {
+                if record {
+                    op = .Rotate { dst, src, shift, mask, insert, record: cr0_live }
+                    cr0_live = false
+                }
+                if shift is .Carry { ca_live = true }
+            }
+            .Compare { field, a, b, .. } => {
+                let carry = a is .Carry || b is .Carry
+                if field == 0 {
+                    if !cr0_live { op = .Noop { supervisor: false } } else if carry { ca_live = true }
+                    cr0_live = false
+                } else if carry { ca_live = true }
+            }
+            .CrBit { a, b, .. } => { if a < 4 || b < 4 { cr0_live = true } }
+            .CrField { dst, src } => cr0_live = src == 0 || (dst != 0 && cr0_live)
+            .Special { special, write, .. } => match special {
+                .Cr => cr0_live = true
+                .CrMask(mask) => { if mask & 0x80 != 0 { cr0_live = false } }
+                .XerToCr(field) => {
+                    if field == 0 { cr0_live = false }
+                    ca_live = true
+                }
+                .Spr(1) => ca_live = !write
+                _ => {}
+            }
+            _ => {}
+        }
+        output.push(move op)
+    }
+    output.reverse()
+    output
+}
+
+/// A loop the machine may skip exactly (spec 05 section 5).
+@derive(Copy, Eq, Show)
+pub enum Idle {
+    /// A loop with no reads and stable register outputs after the first iteration.
+    Spin
+    /// Load, compare, branch back: nothing changes while the loaded value does not.
+    Poll { load: ppc.Transfer, size: u8 }
+}
+
+pub fn idle_shape(ops: [Instruction]) -> Option<Idle> {
+    if ops.len == 0 { return .None }
+    let .Branch(branch) = ops[ops.len - 1].op else { return .None }
+    if branch.link || branch.options & 4 == 0 { return .None }
+    let .Relative(offset) = branch.target else { return .None }
+    if (offset == 0 && ops.len == 1) || (fast_idle_loop(ops) is .Some(loads) && loads.is_empty()) {
+        return .Some(.Spin)
+    }
+    if ops.len != 3 || offset != -8 || !(ops[1].op is .Compare { .. }) { return .None }
+    let .Memory(load) = ops[0].op else { return .None }
+    let .Unsigned(size) = load.kind else { return .None }
+    if !(size is 1 | 2 | 4) || load.store || load.update || load.address.base == .Some(load.register)
+        || load.address.offset == .Reg(load.register) { return .None }
+    .Some(.Poll { load, size })
+}
+
+/// Identify one straight-line period whose outputs repeat when its loads are unchanged.
+/// Returns the load instruction indices and byte widths in execution order.
+pub fn fast_idle_loop(ops: [Instruction]) -> Option<Vec<(u64, u8)>> {
+    if ops.len == 0 || ops.len > 32 { return .None }
+    let .Branch(branch) = ops[ops.len - 1].op else { return .None }
+    if branch.link || branch.options & 4 == 0 || branch.target != .Relative(-4 * (ops.len - 1).to_i32()) { return .None }
+    stable_poll_body(ops[..ops.len - 1], ops[..0], false)
+}
+
+/// A loop that copies words one at a time.
+@derive(Copy, Eq, Show)
+pub struct WordCopyLoop {
+    pub source: u8
+    pub destination: u8
+    pub data: u8
+    pub stride: i32
+}
+
+pub fn word_copy_loop(block: RegionBlock, index: u64) -> Option<WordCopyLoop> {
+    if block.insns.len() != 3 || block.branch_target != .Some(index.to_u8()) || block.insns[2].word != 0x4200_fff8 {
+        return .None
+    }
+    let .Memory(load) = block.insns[0].op else { return .None }
+    let .Memory(store) = block.insns[1].op else { return .None }
+    let .Some(source) = load.address.base else { return .None }
+    let .Some(destination) = store.address.base else { return .None }
+    let .Imm(by) = load.address.offset else { return .None }
+    let stride = by.to_i32()
+    if load.store || !store.store || !load.update || !store.update || load.kind != .Unsigned(4)
+        || store.kind != load.kind || store.address.offset != .Imm(by) || !(stride == 4 || stride == -4)
+        || source == destination || load.register != store.register || load.register == source
+        || load.register == destination { return .None }
+    .Some(WordCopyLoop { source, destination, data: load.register, stride })
+}
+
+/// How many instructions precede the return of a small leaf whose only effects are integer
+/// register writes.
+pub fn inline_integer_leaf(region_: CompiledRegion) -> Option<u64> {
+    if region_.blocks.len() != 1 { return .None }
+    let block = region_.blocks[0]
+    let body = block.insns.len().saturating_sub(1)
+    if !block.fast || body < 1 || body > 6 || block.insns[body].word != 0x4e80_0020 { return .None }
+    for i in 0..body {
+        let simple = block.insns[i].op is .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. }
+            | .CrField { .. } | .Noop { supervisor: false }
+        if !simple { return .None }
+    }
+    .Some(body)
+}
+
+/// Whether a leaf and the block after its call wait together: the call and return affect only
+/// LR and PC, so the remaining instructions are certified in execution order.
+pub fn leaf_wait(leaf: RegionBlock, tail: RegionBlock) -> bool {
+    let (l, t) = (leaf.insns.len(), tail.insns.len())
+    if l == 0 || t == 0 || !leaf.fast || !tail.fast || 1 + l + t > 32 { return false }
+    let .Branch(ret) = leaf.insns[l - 1].op else { return false }
+    let .Branch(back) = tail.insns[t - 1].op else { return false }
+    if ret.link || ret.options & 20 != 20 || ret.target != .Link { return false }
+    if back.link || back.options & 4 == 0 || back.target != .Relative(-4 * t.to_i32()) { return false }
+    stable_poll_body(leaf.insns.view_of()[..l - 1], tail.insns.view_of()[..t - 1], true) is .Some(loads)
+        && !loads.is_empty()
+}
+
+priv fn value_bit(value: ppc.Value) -> u32 { if value is .Reg(reg) { gpr_bit(reg) } else { 0 } }
+
+priv fn cr_field(field: u8) -> u32 { 0xf000_0000u32 >> (field * 4).to_u32() }
+
+priv fn cr_bit(bit: u8) -> u32 { 1u32 << (31 - bit).to_u32() }
+
+/// What the instructions of a poll body define at some point.
+@derive(Copy)
+priv struct Changes { gpr: u32, cr: u32, carry: bool }
+
+priv fn Changes.see(mut c: Changes, ins: Instruction) {
+    // ori r0,r0,0
+    if ins.word == 0x6000_0000 { return }
+    match ins.op {
+        .Assign(assign) => {
+            c.gpr |= gpr_bit(assign.dst)
+            if assign.carry_out { c.carry = true }
+            if assign.record { c.cr |= cr_field(0) }
+        }
+        .Rotate { dst, record, .. } => {
+            c.gpr |= gpr_bit(dst)
+            if record { c.cr |= cr_field(0) }
+        }
+        .Memory(load) => c.gpr |= gpr_bit(load.register)
+        .Compare { field, .. } => c.cr |= cr_field(field)
+        .CrField { dst, .. } => c.cr |= cr_field(dst)
+        .CrBit { dst, .. } => c.cr |= cr_bit(dst)
+        _ => {}
+    }
+}
+
+/// The body is `first` and then `second`. Includes the production and consumption of carry.
+priv fn stable_poll_body(first: [Instruction], second: [Instruction], allow_carry: bool) -> Option<Vec<(u64, u8)>> {
+    let changed = Changes { gpr: 0, cr: 0, carry: false }
+    for ins in first { changed.see(ins) }
+    for ins in second { changed.see(ins) }
+    let gpr = ~changed.gpr
+    let cr = ~changed.cr
+    let carry = !changed.carry
+    let loads: Vec<(u64, u8)> = []
+    for index in 0..first.len + second.len {
+        let word = if index < first.len { first[index].word } else { second[index - first.len].word }
+        if word == 0x6000_0000 { continue }
+        let op = if index < first.len { first[index].op } else { second[index - first.len].op }
+        let gpr_read: u32 = 0
+        let gpr_write: u32 = 0
+        let cr_read: u32 = 0
+        let cr_write: u32 = 0
+        match op {
+            .Noop { supervisor: false } => continue
+            .Memory(load) if !load.store && !load.update => {
+                if load.address.offset == .Carry && !carry { return .None }
+                let width: u8 = match load.kind {
+                    .Unsigned(w) if w is 1 | 2 | 4 => w
+                    .Reverse(w) if w is 2 | 4 => w
+                    .SignedHalf => 2
+                    _ => return .None
+                }
+                if load.address.base is .Some(base) { gpr_read = gpr_bit(base) }
+                gpr_read |= value_bit(load.address.offset)
+                gpr_write = gpr_bit(load.register)
+                loads.push((index, width))
+            }
+            .Assign(assign) if (allow_carry || (!assign.carry_in && !assign.carry_out)) && !assign.overflow
+                && !(assign.op is .Div | .DivUnsigned) => {
+                if (assign.carry_in || assign.a == .Carry || assign.b == .Carry) && !carry { return .None }
+                if assign.carry_out { carry = true }
+                gpr_read = value_bit(assign.a) | value_bit(assign.b)
+                gpr_write = gpr_bit(assign.dst)
+                if assign.record { cr_write = cr_field(0) }
+            }
+            .Rotate { dst, src, shift, insert, record, .. } => {
+                if shift == .Carry && !carry { return .None }
+                gpr_read = gpr_bit(src) | value_bit(shift)
+                if insert { gpr_read |= gpr_bit(dst) }
+                gpr_write = gpr_bit(dst)
+                if record { cr_write = cr_field(0) }
+            }
+            .Compare { field, a, b, .. } => {
+                if (a == .Carry || b == .Carry) && !carry { return .None }
+                gpr_read = value_bit(a) | value_bit(b)
+                cr_write = cr_field(field)
+            }
+            .CrField { dst, src } => {
+                cr_read = cr_field(src)
+                cr_write = cr_field(dst)
+            }
+            .CrBit { dst, a, b, .. } => {
+                cr_read = cr_bit(a) | cr_bit(b)
+                cr_write = cr_bit(dst)
+            }
+            _ => return .None
+        }
+        if gpr_read & ~gpr != 0 || cr_read & ~cr != 0 { return .None }
+        gpr |= gpr_write
+        cr |= cr_write
+    }
+    .Some(loads)
+}
+
+/// Match adjacent D-form word loads. The result says whether the first load
+/// addresses the lower word.
+pub fn word_load_pair(first: ppc.Transfer, second: ppc.Transfer) -> Option<bool> {
+    for op in [first, second] {
+        if op.store || op.update || op.kind != .Unsigned(4) { return .None }
+    }
+    if first.address.base != second.address.base || first.address.base == .Some(first.register) { return .None }
+    let .Imm(a) = first.address.offset else { return .None }
+    let .Imm(b) = second.address.offset else { return .None }
+    match b.to_i32().to_i64() - a.to_i32().to_i64() {
+        4 => .Some(true)
+        -4 => .Some(false)
+        _ => .None
+    }
+}
+
+pub fn scalar_width(kind: ppc.TransferKind) -> Option<u8> {
+    match kind {
+        .Unsigned(width) | .Reverse(width) | .Float(width) => .Some(width)
+        .SignedHalf => .Some(2)
+        .FloatInteger => .Some(4)
+        _ => .None
+    }
+}
+
+pub fn can_exit_for_device_access(op: ppc.Transfer) -> bool {
+    if op.store { return op.kind != .Multiple }
+    scalar_width(op.kind) is .Some(width) && width <= 4
+}
+
+priv fn overwrites_fp_flags(op: ppc.FloatOp) -> bool {
+    op is .Add | .Sub | .Mul | .Div | .Madd | .Msub | .Nmadd | .Nmsub | .Round | .Sum(0 | 1)
+        | .MulScalar(0 | 1) | .MaddScalar(0 | 1)
+}
+
+/// `Some(false)` means a later arithmetic op kills the flags. `Some(true)` means
+/// that paired-single availability must also be established before deferring them.
+pub fn fp_flag_kills(ops: [Instruction]) -> Vec<Option<bool>> {
+    let kills: Vec<Option<bool>> = Vec.filled(ops.len, .None)
+    let next: Option<bool> = .None
+    for back in 0..ops.len {
+        let i = ops.len - 1 - back
+        match ops[i].op {
+            .Float(op) if !op.record && overwrites_fp_flags(op.op) => {
+                kills[i] = next
+                next = .Some(op.precision == .Pair)
+            }
+            .Float(op) if !op.record && op.op is .Move | .Abs | .Neg | .Nabs | .Select | .Merge(_, _) => {
+                if next is .Some(pair) { next = .Some(pair || op.precision == .Pair) }
+            }
+            .Noop { supervisor: false } | .Assign(_) | .Compare { .. } | .Rotate { .. } | .CrBit { .. }
+                | .CrField { .. } => {}
+            _ => next = .None
+        }
+    }
+    kills
+}

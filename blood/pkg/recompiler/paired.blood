@@ -1,0 +1,585 @@
+/// Runs of paired-single instructions as one vector batch, with one guard in front (spec 01).
+namespace recompiler
+
+const PAIRED_DECLARATIONS: str = r#"
+declare float @llvm.fma.f32(float, float, float)
+declare <2 x float> @llvm.fma.v2f32(<2 x float>, <2 x float>, <2 x float>)
+declare <2 x i32> @llvm.bswap.v2i32(<2 x i32>)
+"#
+
+const WIDEN_PAIR: str = r#"
+define internal <2 x i64> @widen_pair(<2 x i32> %bits) #2 {
+  %f = bitcast <2 x i32> %bits to <2 x float>
+  %wide = fpext <2 x float> %f to <2 x double>
+  %normal = bitcast <2 x double> %wide to <2 x i64>
+  %e = and <2 x i32> %bits, <i32 2139095040, i32 2139095040>
+  %special = icmp eq <2 x i32> %e, <i32 2139095040, i32 2139095040>
+  %sign = and <2 x i32> %bits, <i32 -2147483648, i32 -2147483648>
+  %sign64 = zext <2 x i32> %sign to <2 x i64>
+  %s = shl <2 x i64> %sign64, <i64 32, i64 32>
+  %frac = and <2 x i32> %bits, <i32 8388607, i32 8388607>
+  %frac64 = zext <2 x i32> %frac to <2 x i64>
+  %payload = shl <2 x i64> %frac64, <i64 29, i64 29>
+  %nan0 = or <2 x i64> %s, <i64 9218868437227405312, i64 9218868437227405312>
+  %nan = or <2 x i64> %nan0, %payload
+  %result = select <2 x i1> %special, <2 x i64> %nan, <2 x i64> %normal
+  ret <2 x i64> %result
+}
+"#
+
+/// A constant (no root) or an entry GPR plus a displacement, with guest wrapping.
+@derive(Copy)
+struct Ea { root: Option<u8>, displacement: i32 }
+
+fn Ea.add(e: Ea, displacement: u32) -> Ea {
+    Ea { root: e.root, displacement: e.displacement.wrapping_add(c32(displacement)) }
+}
+
+/// Guest bytes `first..end` past a root.
+@derive(Copy)
+struct Span { first: i32, end: i32 }
+
+fn include(span: Option<Span>, access: Span) -> Option<Span> {
+    let combined = if span is .Some(span) {
+        Span {
+            first: if access.first < span.first { access.first } else { span.first },
+            end: if access.end > span.end { access.end } else { span.end },
+        }
+    } else { access }
+    // This span touches at most two copy lines and at most two watched-map bytes.
+    if combined.end.to_i64() - combined.first.to_i64() <= 128 { .Some(combined) } else { .None }
+}
+
+/// The bytes a batch touches past one root.
+@derive(Copy)
+struct Footprint { root: Option<u8>, span: Option<Span>, loads: Option<Span>, stores: Option<Span> }
+
+enum BatchStep {
+    Gpr(u8, Ea)
+    Memory(ppc.Transfer, Ea)
+    Float(ppc.Float)
+}
+
+struct Plan {
+    steps: Vec<BatchStep>
+    /// By root, the constant one first.
+    footprints: Vec<Footprint>
+    gqrs: [u32; 8]
+    arithmetic: u64
+    exact: u64
+    quantized: u64
+}
+
+/// A register and the lane to use in both places, or none for each its own.
+@derive(Copy)
+struct LaneOperand { reg: u8, lane: Option<u32> }
+
+fn both_lanes(reg: u8) -> LaneOperand { LaneOperand { reg, lane: .None } }
+
+enum Arithmetic {
+    Binary(str, LaneOperand, LaneOperand)
+    Product { left: u8, right: LaneOperand, addend: Option<(u8, bool)> }
+}
+
+/// A pair normally uses both lanes. Scalar operands and `ps_sum` name one lane.
+fn arithmetic(op: ppc.Float) -> Option<Arithmetic> {
+    match op.op {
+        .Add => .Some(.Binary("fadd", both_lanes(op.a), both_lanes(op.b)))
+        .Sub => .Some(.Binary("fsub", both_lanes(op.a), both_lanes(op.b)))
+        .Div => .Some(.Binary("fdiv", both_lanes(op.a), both_lanes(op.b)))
+        .Sum(_) => .Some(.Binary("fadd", LaneOperand { reg: op.a, lane: .Some(0) }, LaneOperand { reg: op.b, lane: .Some(1) }))
+        .Mul => .Some(.Product { left: op.a, right: both_lanes(op.c), addend: .None })
+        .Madd => .Some(.Product { left: op.a, right: both_lanes(op.c), addend: .Some((op.b, false)) })
+        .Msub => .Some(.Product { left: op.a, right: both_lanes(op.c), addend: .Some((op.b, true)) })
+        .MulScalar(i) => .Some(.Product { left: op.a, right: LaneOperand { reg: op.c, lane: .Some(i.to_u32()) }, addend: .None })
+        .MaddScalar(i) => .Some(.Product {
+            left: op.a, right: LaneOperand { reg: op.c, lane: .Some(i.to_u32()) }, addend: .Some((op.b, false)),
+        })
+        _ => .None
+    }
+}
+
+/// The first batch of `ops` worth emitting, and how many instructions precede it.
+fn Plan.find(ops: [Instruction]) -> Option<(u64, Plan)> {
+    if !ops.any({ ins => ins.op is .Memory(op) && op.kind is .Quantized { .. } }) { return .None }
+    for start in 0..ops.len() {
+        if !(ops[start].op is .Assign(_) | .Memory(_)) { continue }
+        let plan = Plan.scan(ops[start..])
+        if plan.arithmetic >= 2 && plan.quantized != 0 { return .Some((start, move plan)) }
+    }
+    .None
+}
+
+fn Plan.len(p: Plan) -> u64 { p.steps.len() }
+
+/// The access of `op` when a batch may hold it: its bytes past the root, and the root.
+fn batch_width(op: ppc.Transfer) -> Option<i32> {
+    match op.kind {
+        .Quantized { single, .. } => .Some(if single { 4 } else { 8 })
+        .Float(4) if !op.store => .Some(4)
+        .Float(8) => .Some(8)
+        .Unsigned(4) if op.store => .Some(4)
+        _ => .None
+    }
+}
+
+/// The footprint of `root`, made where it belongs in the order.
+fn footprint_at(mut footprints: Vec<Footprint>, root: Option<u8>) -> u64 {
+    let at: u64 = 0
+    while at < footprints.len() && root_order(footprints[at].root) < root_order(root) { at += 1 }
+    if at == footprints.len() || footprints[at].root != root {
+        footprints.push(Footprint { root, span: .None, loads: .None, stores: .None })
+        let last = footprints.len() - 1
+        while last > at {
+            let before = footprints[last - 1]
+            footprints[last - 1] = footprints[last]
+            footprints[last] = before
+            last -= 1
+        }
+    }
+    at
+}
+
+fn root_order(root: Option<u8>) -> u32 { if root is .Some(reg) { reg.to_u32() + 1 } else { 0 } }
+
+fn is_single(single: [[bool; 2]; 32], operand: LaneOperand, pair: bool) -> bool {
+    let lanes = single[operand.reg.to_u64()]
+    if operand.lane is .Some(lane) { lanes[lane.to_u64()] } else { lanes[0] && (!pair || lanes[1]) }
+}
+
+/// The longest batch that starts at `ops[0]`.
+fn Plan.scan(ops: [Instruction]) -> Plan {
+    let plan = Plan { steps: [], footprints: [], gqrs: [0; 8], arithmetic: 0, exact: 0, quantized: 0 }
+    let gpr: [Ea; 32] = [Ea { root: .None, displacement: 0 }; 32]
+    for reg in 0..32u8 { gpr[reg.to_u64()] = Ea { root: .Some(reg), displacement: 0 } }
+    // Which lanes hold a value that is exactly a single.
+    let single: [[bool; 2]; 32] = [[false, false]; 32]
+    for ins in ops {
+        match ins.op {
+            .Assign(assign) => {
+                let .Imm(immediate) = assign.b else { break }
+                if assign.op != .Add || assign.carry_in || assign.carry_out || assign.overflow || assign.record { break }
+                if assign.a == .Carry { break }
+                let ea = if assign.a is .Reg(reg) { gpr[reg.to_u64()].add(immediate) } else {
+                    let value: u32 = if assign.a is .Imm(value) { value } else { 0 }
+                    Ea { root: .None, displacement: c32(value.wrapping_add(immediate)) }
+                }
+                gpr[assign.dst.to_u64()] = ea
+                plan.steps.push(.Gpr(assign.dst, ea))
+            }
+            .Memory(op) => {
+                let .Imm(displacement) = op.address.offset else { break }
+                let .Some(width) = batch_width(op) else { break }
+                let base = if op.address.base is .Some(base) { gpr[base.to_u64()] } else { Ea { root: .None, displacement: 0 } }
+                let ea = base.add(displacement)
+                if ea.displacement & 3 != 0 { break }
+                if ea.displacement > std.i32.MAX - width { break }
+                let end = ea.displacement + width
+                let at = footprint_at(mut plan.footprints, ea.root)
+                let access = Span { first: ea.displacement, end }
+                let .Some(span) = include(plan.footprints[at].span, access) else { break }
+                plan.footprints[at].span = .Some(span)
+                if op.store {
+                    plan.footprints[at].stores = include(plan.footprints[at].stores, access)
+                } else {
+                    plan.footprints[at].loads = include(plan.footprints[at].loads, access)
+                }
+                if op.kind is .Quantized { gqr, .. } {
+                    plan.gqrs[gqr.to_u64()] |= if op.store { 7 } else { 7 << 16 }
+                    plan.quantized += 1
+                }
+                if !op.store {
+                    if op.kind == .Float(8) {
+                        single[op.register.to_u64()][0] = false
+                    } else {
+                        single[op.register.to_u64()] = [true, true]
+                    }
+                }
+                if op.update { gpr[must(op.address.base).to_u64()] = ea }
+                plan.steps.push(.Memory(op, ea))
+            }
+            .Float(op) => {
+                if op.record { break }
+                let pair = op.precision == .Pair
+                let (a, b, c, dst) = (op.a.to_u64(), op.b.to_u64(), op.c.to_u64(), op.dst.to_u64())
+                let moves = op.op is .Move | .Abs | .Neg | .Nabs
+                let result: [bool; 2] = if moves {
+                    plan.exact += 1
+                    [single[b][0], if pair { single[b][1] } else { single[dst][1] }]
+                } else if pair && op.op is .Merge(first, second) {
+                    plan.exact += 1
+                    [single[a][first.to_u64()], single[b][second.to_u64()]]
+                } else {
+                    if op.precision == .Double { break }
+                    let ready = match arithmetic(op) {
+                        .Some(.Binary(_, a, b)) => is_single(single, a, pair) && is_single(single, b, pair)
+                        .Some(.Product { left, right, addend }) => {
+                            let added = if addend is .Some((reg, _)) { is_single(single, both_lanes(reg), pair) } else { true }
+                            is_single(single, both_lanes(left), pair) && is_single(single, right, pair) && added
+                        }
+                        .None => false
+                    }
+                    if !ready { break }
+                    plan.arithmetic += 1
+                    match op.op {
+                        .Sum(0) => [true, single[c][1]]
+                        .Sum(1) => [single[c][0], true]
+                        _ => [true, true]
+                    }
+                }
+                single[dst] = result
+                plan.steps.push(.Float(op))
+            }
+            _ => break
+        }
+    }
+    plan
+}
+
+fn Plan.emit(p: Plan, mut f: Func, fallback: str) {
+    let fpscr = f.mload("i32", f.lay.fpscr)
+    let controls = f.value("and i32 $fpscr, 251")
+    let bad = f.nonzero(controls)
+    let msr = f.mload("i32", f.lay.msr)
+    let fp = f.value("and i32 $msr, ${c32(ppc.MSR_FP)}")
+    let off = f.value("icmp eq i32 $fp, 0")
+    bad = f.value("or i1 $bad, $off")
+    let hid2 = f.mload("i32", f.lay.spr + 4 * 920)
+    let pse = f.value("and i32 $hid2, ${c32(ppc.HID2_PSE)}")
+    let off = f.value("icmp eq i32 $pse, 0")
+    bad = f.value("or i1 $bad, $off")
+    let kinds = "0"
+    for gqr in 0..8u32 {
+        let mask = p.gqrs[gqr.to_u64()]
+        if mask == 0 { continue }
+        // The scale fields are ignored for type zero.
+        let control = f.mload("i32", f.lay.spr + 4 * (912 + gqr))
+        let kind = f.value("and i32 $control, $mask")
+        kinds = f.value("or i32 $kinds, $kind")
+    }
+    let integer = f.nonzero(kinds)
+    bad = f.value("or i1 $bad, $integer")
+    let reads = p.footprints.any({ m => m.loads.is_some() })
+    let writes = p.footprints.any({ m => m.stores.is_some() })
+    let read_bit: u32 = if reads { f.lay.checked_read1 } else { 0 }
+    let write_bit: u32 = if writes { 2 } else { 0 }
+    let required = read_bit | write_bit
+    let mask = f.get("i32", "mem_mask")
+    let bits = f.value("and i32 $mask, $required")
+    let unavailable = f.value("icmp ne i32 $bits, $required")
+    bad = f.value("or i1 $bad, $unavailable")
+    if writes {
+        let dirty = f.mload("i64", f.lay.dsp_dirty)
+        let tracked = f.value("icmp ne i64 $dirty, 0")
+        bad = f.value("or i1 $bad, $tracked")
+    }
+
+    // The entry value of each root register, and the offset of each footprint's first byte.
+    let roots: Vec<Option<str>> = Vec.filled(32, .None)
+    let offsets: Vec<str> = []
+    for footprint in p.footprints {
+        let span = must(footprint.span)
+        let input = entry_gpr(mut f, mut roots, footprint.root)
+        let address = displaced(mut f, input, span.first)
+        let low = f.value("and i32 $address, 3")
+        let unaligned = f.nonzero(low)
+        let folded = f.value("and i32 $address, ${c32(0xbfff_ffff)}")
+        let first = f.value("sub i32 $folded, ${c32(0x8000_0000)}")
+        let len = span.end - span.first
+        let outside = f.value("icmp ugt i32 $first, ${0x0180_0000 - len}")
+        bad = f.value("or i1 $bad, $unaligned")
+        bad = f.value("or i1 $bad, $outside")
+        offsets.push(first)
+    }
+    batch_check(mut f, bad, fallback)
+    let bad = "false"
+    for at in 0..offsets.len() {
+        let footprint = p.footprints[at]
+        let first = offsets[at].clone()
+        let start = must(footprint.span).first
+        if footprint.loads is .Some(loads) {
+            let low = displaced(mut f, first, loads.first - start)
+            let high = displaced(mut f, first, loads.end - 1 - start)
+            let pending_low = f.pending_copy(low, .Fixed(false))
+            let pending_high = f.pending_copy(high, .Fixed(false))
+            let pending = f.value("or i1 $pending_low, $pending_high")
+            bad = f.value("or i1 $bad, $pending")
+        }
+        if footprint.stores is .Some(stores) {
+            let low = displaced(mut f, first, stores.first - start)
+            let high = displaced(mut f, first, stores.end - 1 - start)
+            let hit = watched(mut f, low, high)
+            bad = f.value("or i1 $bad, $hit")
+        }
+    }
+    let lanes: Vec<[Option<Lane>; 2]> = [[.None, .None] for _ in 0..32]
+    batch_check(mut f, bad, fallback)
+
+    // Snapshot every symbolic root before any instruction overwrites a local.
+    for step in p.steps {
+        if step is .Gpr(_, ea) { let _ = entry_gpr(mut f, mut roots, ea.root) }
+    }
+    let dirty: [u8; 32] = [0; 32]
+    for step in p.steps {
+        match step {
+            .Gpr(dst, ea) => {
+                let root = entry_gpr(mut f, mut roots, ea.root)
+                let value = displaced(mut f, root, ea.displacement)
+                f.write_local(.Gpr(dst), value)
+            }
+            .Float(op) => {
+                let changed = emit_float(mut f, mut lanes, op)
+                dirty[op.dst.to_u64()] |= changed
+            }
+            .Memory(op, ea) => {
+                let at: u64 = 0
+                while p.footprints[at].root != ea.root { at += 1 }
+                let offset = displaced(mut f, offsets[at], ea.displacement - must(p.footprints[at].span).first)
+                let pointer = f.guest_pointer("%mem1", offset)
+                emit_memory(mut f, mut lanes, op, pointer)
+                if !op.store { dirty[op.register.to_u64()] |= if op.kind == .Float(8) { 1 } else { 3 } }
+                if op.update {
+                    let root = entry_gpr(mut f, mut roots, ea.root)
+                    let value = displaced(mut f, root, ea.displacement)
+                    f.write_local(.Gpr(must(op.address.base)), value)
+                }
+            }
+        }
+    }
+    for r in 0..32u8 {
+        let changed = dirty[r.to_u64()]
+        if changed == 3 && lanes[r.to_u64()][0] is .Some(.Single(a)) && lanes[r.to_u64()][1] is .Some(.Single(b)) {
+            let pair = vector(mut f, "i32", a, b)
+            f.set_single_pair(r, pair)
+            continue
+        }
+        for i in 0..2u32 {
+            if changed & (1 << i.to_u8()) == 0 { continue }
+            if lanes[r.to_u64()][i.to_u64()] is .Some(lane) {
+                let value = lane.widen(mut f)
+                f.set_fpr(r, i, value)
+            }
+        }
+    }
+    f.add_fast_float_count(fpscr, p.arithmetic)
+    if p.exact != 0 { f.add_float_stat(f.lay.exact_operations, p.exact) }
+}
+
+fn batch_check(mut f: Func, bad: str, fallback: str) {
+    let next = f.label("paired_check")
+    f.br_if(bad, fallback, next, UNLIKELY)
+    f.at(next)
+}
+
+fn displaced(mut f: Func, base: str, displacement: i32) -> str { f.value("add i32 $base, $displacement") }
+
+/// The value of `root` at the start of the batch, read once.
+fn entry_gpr(mut f: Func, mut roots: Vec<Option<str>>, root: Option<u8>) -> str {
+    let .Some(reg) = root else { return "0" }
+    if roots[reg.to_u64()] is .Some(value) { return value.clone() }
+    let value = f.read_local(.Gpr(reg))
+    roots[reg.to_u64()] = .Some(value.clone())
+    value
+}
+
+/// The byte of the watched map for `address`: its index, its bits, and the block's bit in it.
+fn watched_byte(mut f: Func, map: str, address: str) -> (str, str, str) {
+    // The watched map has one bit per 32-byte block, least significant first.
+    let index = f.value("lshr i32 $address, 8")
+    let ptr = f.guest_pointer(map, index)
+    let bits = f.value("load i8, ptr $ptr, ${TBAA_MACHINE}")
+    let bits = f.value("zext i8 $bits to i32")
+    let block = f.value("lshr i32 $address, 5")
+    let bit = f.value("and i32 $block, 7")
+    (index, bits, bit)
+}
+
+fn watched(mut f: Func, low: str, high: str) -> str {
+    let map = f.mbuffer(f.lay.watched1)
+    let (first, lower, low_bit) = watched_byte(mut f, map, low)
+    let (last, upper, high_bit) = watched_byte(mut f, map, high)
+    let low_mask = f.value("shl i32 -1, $low_bit")
+    let shift = f.value("xor i32 $high_bit, 7")
+    let high_mask = f.value("lshr i32 255, $shift")
+    let left = f.value("and i32 $lower, $low_mask")
+    let right = f.value("and i32 $upper, $high_mask")
+    let same = f.value("icmp eq i32 $first, $last")
+    let both = f.value("or i32 $left, $right")
+    let overlap = f.value("and i32 $left, $high_mask")
+    let bits = f.value("select i1 $same, i32 $overlap, i32 $both")
+    f.nonzero(bits)
+}
+/// What a lane holds: the bits of a single, or of the double the register keeps.
+enum Lane {
+    Single(str)
+    Wide(str)
+}
+
+fn Lane.widen(l: Lane, mut f: Func) -> str {
+    match l {
+        .Single(bits) => f.value("call i64 @widen_single(i32 $bits)")
+        .Wide(bits) => bits.clone()
+    }
+}
+
+fn Lane.single(l: Lane) -> str {
+    match l {
+        .Single(bits) => bits.clone()
+        .Wide(_) => { assert false }
+    }
+}
+
+fn lane_of(mut f: Func, lanes: Vec<[Option<Lane>; 2]>, r: u8, i: u32) -> Lane {
+    if lanes[r.to_u64()][i.to_u64()] is .Some(lane) { return lane.clone() }
+    .Wide(f.fpr(r, i))
+}
+
+fn vector(mut f: Func, ty: str, a: str, b: str) -> str {
+    let first = f.value("insertelement <2 x $ty> poison, $ty $a, i32 0")
+    f.value("insertelement <2 x $ty> $first, $ty $b, i32 1")
+}
+
+fn batch_operand(mut f: Func, lanes: Vec<[Option<Lane>; 2]>, operand: LaneOperand, use_vector: bool) -> str {
+    let a = lane_of(mut f, lanes, operand.reg, operand.lane ?? 0).single()
+    if !use_vector { return f.value("bitcast i32 $a to float") }
+    let b = if operand.lane.is_some() { a.clone() } else { lane_of(mut f, lanes, operand.reg, 1).single() }
+    let v = vector(mut f, "i32", a, b)
+    f.value("bitcast <2 x i32> $v to <2 x float>")
+}
+
+/// Lane `i` of a move, with the sign changed as `op` says.
+fn moved_lane(mut f: Func, lanes: Vec<[Option<Lane>; 2]>, op: ppc.Float, i: u32) -> Lane {
+    match lane_of(mut f, lanes, op.b, i) {
+        .Single(bits) => .Single(signed_bits(mut f, op.op, bits, 32))
+        .Wide(bits) => .Wide(signed_bits(mut f, op.op, bits, 64))
+    }
+}
+
+fn signed_bits(mut f: Func, op: ppc.FloatOp, bits: str, width: u32) -> str {
+    let sign: i64 = if width == 32 { -0x8000_0000 } else { std.i64.MIN }
+    match op {
+        .Abs => f.value("and i$width $bits, ${~sign}")
+        .Neg => f.value("xor i$width $bits, $sign")
+        .Nabs => f.value("or i$width $bits, $sign")
+        _ => bits.clone()
+    }
+}
+
+/// Emits `op` and returns which lanes of its register changed.
+fn emit_float(mut f: Func, mut lanes: Vec<[Option<Lane>; 2]>, op: ppc.Float) -> u8 {
+    let pair = op.precision == .Pair
+    let use_vector = pair && !(op.op is .Sum(_))
+    let ty = if use_vector { "<2 x float>" } else { "float" }
+    let fma = if use_vector { "v2f32" } else { "f32" }
+    let dst = op.dst.to_u64()
+    if op.op is .Move | .Abs | .Neg | .Nabs {
+        let first = moved_lane(mut f, lanes, op, 0)
+        if !pair {
+            lanes[dst][0] = .Some(move first)
+            return 1
+        }
+        let second = moved_lane(mut f, lanes, op, 1)
+        lanes[dst] = [.Some(move first), .Some(move second)]
+        return 3
+    }
+    if op.op is .Merge(a, b) {
+        let first = lane_of(mut f, lanes, op.a, a.to_u32())
+        let second = lane_of(mut f, lanes, op.b, b.to_u32())
+        lanes[dst] = [.Some(move first), .Some(move second)]
+        return 3
+    }
+    let result = match must(arithmetic(op)) {
+        .Binary(instruction, a, b) => {
+            let a = batch_operand(mut f, lanes, a, use_vector)
+            let b = batch_operand(mut f, lanes, b, use_vector)
+            f.value("$instruction $ty $a, $b")
+        }
+        .Product { left, right, addend } => {
+            let a = batch_operand(mut f, lanes, both_lanes(left), use_vector)
+            let c = batch_operand(mut f, lanes, right, use_vector)
+            if addend is .Some((b, subtract)) {
+                let b = batch_operand(mut f, lanes, both_lanes(b), use_vector)
+                let b = if subtract { f.value("fneg $ty $b") } else { b }
+                f.value("call $ty @llvm.fma.${fma}($ty $a, $ty $c, $ty $b)")
+            } else {
+                f.value("fmul $ty $a, $c")
+            }
+        }
+    }
+    if use_vector {
+        let bits = f.value("bitcast $ty $result to <2 x i32>")
+        lanes[dst] = unpack(mut f, bits)
+        return 3
+    }
+    let bits = f.value("bitcast $ty $result to i32")
+    if op.op is .Sum(i) {
+        let other = lane_of(mut f, lanes, op.c, 1 - i.to_u32())
+        lanes[dst] = if i == 0 {
+            [.Some(.Single(bits)), .Some(move other)]
+        } else {
+            [.Some(move other), .Some(.Single(bits))]
+        }
+    } else {
+        lanes[dst] = [.Some(.Single(bits.clone())), .Some(.Single(bits))]
+    }
+    3
+}
+
+fn unpack(mut f: Func, lanes: str) -> [Option<Lane>; 2] {
+    let first = f.value("extractelement <2 x i32> $lanes, i32 0")
+    let second = f.value("extractelement <2 x i32> $lanes, i32 1")
+    [.Some(.Single(first)), .Some(.Single(second))]
+}
+
+fn stored_single(mut f: Func, lanes: Vec<[Option<Lane>; 2]>, r: u8, i: u32) -> str {
+    match lane_of(mut f, lanes, r, i) {
+        .Single(bits) => bits
+        .Wide(bits) => f.value("call i32 @quantized_single(i64 $bits)")
+    }
+}
+
+fn emit_memory(mut f: Func, mut lanes: Vec<[Option<Lane>; 2]>, op: ppc.Transfer, ptr: str) {
+    let r = op.register
+    if op.store {
+        match op.kind {
+            .Quantized { single, .. } => {
+                let a = stored_single(mut f, lanes, r, 0)
+                if single {
+                    let be = f.swap(4, a)
+                    f.line("store i32 $be, ptr $ptr, align 4, ${TBAA_GUEST}")
+                } else {
+                    let b = stored_single(mut f, lanes, r, 1)
+                    let bits = vector(mut f, "i32", a, b)
+                    let be = f.value("call <2 x i32> @llvm.bswap.v2i32(<2 x i32> $bits)")
+                    f.line("store <2 x i32> $be, ptr $ptr, align 4, ${TBAA_GUEST}")
+                }
+            }
+            .Float(8) => {
+                let bits = lane_of(mut f, lanes, r, 0).widen(mut f)
+                let be = f.swap(8, bits)
+                f.line("store i64 $be, ptr $ptr, align 4, ${TBAA_GUEST}")
+            }
+            .Unsigned(4) => {
+                let bits = f.read_local(.Gpr(r))
+                let be = f.swap(4, bits)
+                f.line("store i32 $be, ptr $ptr, align 4, ${TBAA_GUEST}")
+            }
+            _ => { assert false }
+        }
+        return
+    }
+    if op.kind == .Float(8) {
+        let be = f.value("load i64, ptr $ptr, align 4, ${TBAA_GUEST}")
+        lanes[r.to_u64()][0] = .Some(.Wide(f.swap(8, be)))
+        return
+    }
+    if op.kind is .Quantized { single: false, .. } {
+        let bits = f.load_single_pair(ptr, 1)
+        lanes[r.to_u64()] = unpack(mut f, bits)
+        return
+    }
+    let be = f.value("load i32, ptr $ptr, align 4, ${TBAA_GUEST}")
+    let bits = f.swap(4, be)
+    let other = if op.kind == .Float(4) { bits.clone() } else { "1065353216" }
+    lanes[r.to_u64()] = [.Some(.Single(bits)), .Some(.Single(other))]
+}

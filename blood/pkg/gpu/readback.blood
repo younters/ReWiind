@@ -1,0 +1,382 @@
+/// Pixels on their way back from the GPU, and what the machine reads from them.
+namespace gpu
+
+/// The row pitch of read-backs, as WebGPU requires.
+priv const ROW_ALIGNMENT: u32 = 256
+
+/// The EFB's pixels at one moment.
+@derive(Eq)
+pub struct EfbSnapshot {
+    pub colour: Vec<u8>
+    pub depth: Vec<u8>
+    /// Bytes from one row to the next, in both.
+    pub stride: u64
+    pub scale: u64
+}
+
+priv const DEPTH_ACCESS: u32 = 1 << 22
+
+/// The pixel an EFB address names.
+@inline
+priv fn efb_pixel(address: u32) -> (u32, u32) { ((address >> 2) & 1023, (address >> 12) & 1023) }
+
+pub fn EfbSnapshot.read(s: EfbSnapshot, state: gx.State, pe: [u16; 5], address: u32) -> u32 {
+    s.read_format(state.bp(0x43) & 7, pe, address)
+}
+
+pub fn EfbSnapshot.read_format(s: EfbSnapshot, format: u32, pe: [u16; 5], address: u32) -> u32 {
+    let (x, y) = efb_pixel(address)
+    if x >= render.WIDTH || y >= render.HEIGHT { return 0 }
+    let centre = s.scale / 2
+    let at = (y.to_u64() * s.scale + centre) * s.stride + (x.to_u64() * s.scale + centre) * 4
+    let depth = (std.f32.from_bits(std.bytes.load_u32_le(s.depth, at)) * 16777215.0).round().to_u32_sat()
+    if address & DEPTH_ACCESS != 0 { return if format == 2 { depth & 0xffff00 } else { depth } }
+    let rgba: [u8; 4] = [(depth >> 16).to_u8(), ((depth >> 8) & 255).to_u8(), (depth & 255).to_u8(), 255]
+    if format != 3 { rgba = quantize([s.colour[at], s.colour[at + 1], s.colour[at + 2], s.colour[at + 3]], format) }
+    let alpha: u32 = match pe[4] & 3 {
+        1 => 255
+        2 => rgba[3].to_u32()
+        _ => 0
+    }
+    (alpha << 24) | (rgba[0].to_u32() << 16) | (rgba[1].to_u32() << 8) | rgba[2].to_u32()
+}
+
+/// What an EFB read finds after a clear to zero that no draw has followed.
+pub fn cleared_value(state: gx.State, pe: [u16; 5], address: u32) -> u32 {
+    let (x, y) = efb_pixel(address)
+    if address & DEPTH_ACCESS != 0 || x >= render.WIDTH || y >= render.HEIGHT { return 0 }
+    let alpha = pe[4] & 3
+    if alpha == 1 || (alpha == 2 && state.bp(0x43) & 7 != 1) { 0xff00_0000 } else { 0 }
+}
+
+/// What came of asking for something that takes the GPU a while.
+@derive(Copy)
+pub enum Fetched<T> { Pending, Failed, Ready(T) }
+
+/// A read slot for a whole texture's first level, rows `stride` apart. `Transfer.close` destroys
+/// the slot, which also aborts a pending read.
+@derive(Copy)
+struct Transfer { slot: gfx.ReadSlot, stride: u32, height: u32 }
+
+fn row_pitch(image: Image) -> u32 { (image.desc.width * 4 + ROW_ALIGNMENT - 1) / ROW_ALIGNMENT * ROW_ALIGNMENT }
+
+fn Transfer.new(mut d: Device, image: Image) -> Transfer needs { gfx.Gpu } {
+    let stride = row_pitch(image)
+    Transfer { slot: gfx.Gpu.create_read_slot(stride * image.desc.height), stride, height: image.desc.height }
+}
+
+fn Transfer.record(t: Transfer, mut list: gfx.List, image: Image, aspect: gfx.Aspect) {
+    list.read(gfx.Read {
+        texture: image.id, mip: 0, aspect, rect: gfx.Rect { width: image.desc.width, height: image.desc.height }
+        slot: t.slot, offset: 0, bytes_per_row: row_pitch(image)
+    })
+}
+
+fn Transfer.close(t: Transfer, mut d: Device) needs { gfx.Gpu } { gfx.Gpu.destroy_read_slot(t.slot) }
+
+fn Transfer.state(t: Transfer, mut d: Device) -> gfx.ReadState needs { gfx.Gpu } { gfx.Gpu.read_state(t.slot) }
+
+/// Submits the reads recorded into `list`, at once.
+priv fn submit_reads(mut d: Device, mut list: gfx.List) -> u64 needs { gfx.Gpu } {
+    let serial = gfx.Gpu.submit(list)
+    list.reset()
+    serial
+}
+
+/// A new transfer that reads `image` with a submission of its own, and that submission's serial.
+fn read_now(mut d: Device, image: Image) -> (Transfer, u64) needs { gfx.Gpu } {
+    let transfer = Transfer.new(mut d, image)
+    let list = gfx.List.new()
+    transfer.record(mut list, image, .All)
+    (transfer, submit_reads(mut d, mut list))
+}
+
+/// Polls this often before a blocking wait, about 100 ms: Metal's checks its command buffer about once per
+/// millisecond, which delays synchronous reads and completed frames.
+priv const SPINS: u32 = 1 << 17
+
+/// Waits until the GPU has finished `serial`. Returns the polls made, and whether it had to block.
+fn wait_for_serial(mut d: Device, serial: u64) -> (u32, bool) needs { gfx.Gpu } {
+    for polls in 1..=SPINS {
+        if gfx.Gpu.completed() >= serial { return (polls, false) }
+        gfx.Gpu.give_way()
+    }
+    gfx.Gpu.wait(serial)
+    (SPINS, true)
+}
+
+/// `wait_for_serial` for the end of a field that nobody reads. It rests between most polls, as polling without a pause
+/// takes a whole core from the machine's thread.
+priv fn wait_for_field(mut d: Device, serial: u64) -> (u32, bool) needs { gfx.Gpu } {
+    for polls in 1..=RESTS {
+        if gfx.Gpu.completed() >= serial { return (polls, false) }
+        if polls < 8 { gfx.Gpu.give_way() } else { gfx.Gpu.rest() }
+    }
+    gfx.Gpu.wait(serial)
+    (RESTS, true)
+}
+
+/// About 100 ms with their rests.
+priv const RESTS: u32 = 1 << 12
+
+/// Both halves of the EFB being read.
+@derive(Copy)
+struct EfbRead { colour: Transfer, depth: Transfer, serial: u64 = 0 }
+
+fn EfbRead.new(mut d: Device, colour: Image, depth: Image) -> EfbRead needs { gfx.Gpu } {
+    let read = EfbRead { colour: Transfer.new(mut d, colour), depth: Transfer.new(mut d, depth) }
+    read.again(mut d, colour, depth)
+    read
+}
+
+/// Reads both textures again into the same slots.
+fn EfbRead.again(mut r: EfbRead, mut d: Device, colour: Image, depth: Image) needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    r.colour.record(mut list, colour, .All)
+    r.depth.record(mut list, depth, .Depth)
+    r.serial = submit_reads(mut d, mut list)
+}
+
+fn EfbRead.close(r: EfbRead, mut d: Device) needs { gfx.Gpu } {
+    r.colour.close(mut d)
+    r.depth.close(mut d)
+}
+
+fn EfbRead.completed(r: EfbRead, mut d: Device, scale: u32) -> Fetched<EfbSnapshot> needs { gfx.Gpu } {
+    for transfer in [r.colour, r.depth] {
+        match transfer.state(mut d) {
+            .Ready => {}
+            .Failed => return .Failed
+            _ => return .Pending
+        }
+    }
+    let colour = gfx.Gpu.take_read(r.colour.slot)
+    let depth = gfx.Gpu.take_read(r.depth.slot)
+    .Ready(EfbSnapshot { colour: move colour, depth: move depth, stride: r.colour.stride.to_u64(), scale: scale.to_u64() })
+}
+
+/// A retained copy being read at the guest's resolution.
+@derive(Copy)
+struct CopyRead { transfer: Transfer, size: [u32; 2], scale: u32, serial: u64 = 0 }
+
+fn CopyRead.new(mut d: Device, copy: PendingCopy, scale: u32) -> CopyRead needs { gfx.Gpu } {
+    let (transfer, serial) = read_now(mut d, copy.image)
+    CopyRead { transfer, size: copy.game_size, scale, serial }
+}
+
+fn CopyRead.completed(r: CopyRead, mut d: Device) -> Fetched<render.CopyPixels> needs { gfx.Gpu } {
+    match r.transfer.state(mut d) {
+        .Ready => {}
+        .Failed => return .Failed
+        _ => return .Pending
+    }
+    let bytes = gfx.Gpu.take_read(r.transfer.slot)
+    let width = r.size[0].to_u64()
+    let height = r.size[1].to_u64()
+    .Ready(render.CopyPixels { size: [width, height], rgba: centre_samples(bytes, r.transfer.stride.to_u64(), [width, height], r.scale.to_u64()) })
+}
+
+/// The centre pixel of each `scale` by `scale` square, four bytes each.
+priv fn centre_samples(bytes: [u8], stride: u64, size: [u64; 2], scale: u64) -> Vec<u8> {
+    let centre = scale / 2
+    let rgba = Vec.with_capacity<u8>(size[0] * size[1] * 4)
+    for y in 0..size[1] {
+        let row = (y * scale + centre) * stride
+        if scale == 1 {
+            rgba.push_bytes(bytes[row..row + size[0] * 4])
+            continue
+        }
+        let at = row + centre * 4
+        for _ in 0..size[0] {
+            rgba.push_u32_le(std.bytes.load_u32_le(bytes, at))
+            at += scale * 4
+        }
+    }
+    rgba
+}
+
+/// The displayed textures of a picture being read, for `DisplayRead.completed`.
+@derive(Copy)
+pub struct DisplayRead {
+    size: [u32; 2]
+    reduction: u32
+    top: Transfer
+    bottom: Option<Transfer>
+}
+
+/// Starts to read `picture`, reduced by `reduction` each way. None for a texture that cannot be
+/// read.
+fn DisplayRead.new(mut d: Device, picture: DisplayPicture, reduction: u32) -> Option<DisplayRead> needs { gfx.Gpu } {
+    if !readable(picture.top) { return .None }
+    let list = gfx.List.new()
+    let top = Transfer.new(mut d, picture.top)
+    let bottom: Option<Transfer> = .None
+    if picture.bottom is .Some(image) {
+        if !readable(image) {
+            top.close(mut d)
+            return .None
+        }
+        top.record(mut list, picture.top, .All)
+        let lower = Transfer.new(mut d, image)
+        lower.record(mut list, image, .All)
+        bottom = .Some(lower)
+    } else {
+        top.record(mut list, picture.top, .All)
+    }
+    let _ = submit_reads(mut d, mut list)
+    .Some(DisplayRead { size: picture.size(), reduction, top, bottom })
+}
+
+priv fn readable(image: Image) -> bool { image.desc.roles & gfx.COPY_SOURCE != 0 && image.desc.format == .Rgba8 }
+
+pub fn DisplayRead.close(r: DisplayRead, mut d: Device) needs { gfx.Gpu } {
+    r.top.close(mut d)
+    if r.bottom is .Some(bottom) { bottom.close(mut d) }
+}
+
+/// The picture's RGB rows once they have arrived.
+pub fn DisplayRead.completed(r: DisplayRead, mut d: Device) -> Fetched<Vec<u8>> needs { gfx.Gpu } {
+    gfx.Gpu.poll(false)
+    match r.top.state(mut d) {
+        .Ready => {}
+        .Failed => return .Failed
+        _ => return .Pending
+    }
+    let lower: Vec<u8> = Vec.new()
+    if r.bottom is .Some(bottom) {
+        match bottom.state(mut d) {
+            .Ready => {}
+            .Failed => return .Failed
+            _ => return .Pending
+        }
+        lower = gfx.Gpu.take_read(bottom.slot)
+    }
+    let upper = gfx.Gpu.take_read(r.top.slot)
+    let woven = r.bottom is .Some(_)
+    let stride = r.top.stride.to_u64()
+    let width = r.size[0].to_u64()
+    let height = r.size[1].to_u64()
+    let rgb = Vec.zeroed_u8(width * height * 3)
+    for y in 0..height {
+        let row = (if woven { y / 2 } else { y }) * stride
+        if woven && y % 2 != 0 {
+            pack_rgb(lower[row..row + width * 4], mut rgb, y * width * 3)
+        } else {
+            pack_rgb(upper[row..row + width * 4], mut rgb, y * width * 3)
+        }
+    }
+    .Ready(reduced(move rgb, width, r.reduction.to_u64()))
+}
+
+/// Drops the fourth byte of each pixel of a row.
+priv fn pack_rgb(rgba: [u8], mut out: Vec<u8>, at: u64) {
+    let bytes = out.slice_mut(at, at + rgba.len() / 4 * 3)
+    let to: u64 = 0
+    for pixel in 0..rgba.len() / 4 {
+        let word = std.bytes.load_u32_le(rgba, pixel * 4)
+        bytes[to] = (word & 255).to_u8()
+        bytes[to + 1] = ((word >> 8) & 255).to_u8()
+        bytes[to + 2] = ((word >> 16) & 255).to_u8()
+        to += 3
+    }
+}
+
+/// Averages squares of `n` by `n` pixels.
+pub fn reduced(move rgb: Vec<u8>, width: u64, n: u64) -> Vec<u8> {
+    if n == 1 { return rgb }
+    let area = n * n
+    let row = width * 3
+    let across = width / n * 3
+    let out = Vec.with_capacity<u8>(rgb.len() / area)
+    for square in 0..rgb.len() / (row * n) {
+        let first = square * n * row
+        for channel in 0..across {
+            let left = first + channel / 3 * 3 * n + channel % 3
+            let sum: u64 = 0
+            for y in 0..n {
+                for x in 0..n { sum += rgb[left + y * row + x * 3].to_u64() }
+            }
+            out.push(((sum + area / 2) / area).to_u8())
+        }
+    }
+    out
+}
+
+/// The frame with the pixels in `transfer`, which must be ready.
+fn Transfer.into_frame(t: Transfer, mut d: Device, move frame: render.Frame, image: Image) -> render.Frame needs { gfx.Gpu } {
+    let bytes = gfx.Gpu.take_read(t.slot)
+    let width = image.desc.width.to_u64()
+    let height = image.desc.height.to_u64()
+    frame.width = width
+    frame.height = height
+    let rgb = Vec.zeroed_u8(width * height * 3)
+    for y in 0..height {
+        let row = y * t.stride.to_u64()
+        pack_rgb(bytes[row..row + width * 4], mut rgb, y * width * 3)
+    }
+    frame.rgb = move rgb
+    frame
+}
+
+/// Unread fields finished one field behind the GPU: the end of field N waits only for field N-1,
+/// so the GPU renders field N while the caller encodes field N+1.
+@derive(Copy)
+struct FieldLag { on: bool = false, previous: Option<u64> = .None }
+
+/// How fields that are never read back waited for the GPU.
+@derive(Copy, Eq)
+pub struct FieldWaits {
+    /// Fields finished this way.
+    pub fields: u64 = 0
+    /// Non-blocking device polls made while waiting.
+    pub polls: u64 = 0
+    /// Waits that polling did not finish and that fell through to a blocking wait.
+    pub blocked: u64 = 0
+    /// Field ends one field behind the GPU marked by the field's own last submission, and those
+    /// that needed an empty submission because the field submitted nothing since the field before.
+    pub own_marks: u64 = 0
+    pub empty_marks: u64 = 0
+}
+
+/// An empty submission, which marks the end of all before it.
+priv fn mark(mut d: Device) -> u64 needs { gfx.Gpu } {
+    let list = gfx.List.new()
+    submit_reads(mut d, mut list)
+}
+
+/// Waits for the field that just ended, or with a lag only for the one before it. `submitted` is
+/// the field's last submission if it made one: it carries every command of the field so far.
+fn FieldLag.finish(mut l: FieldLag, mut d: Device, submitted: Option<u64>, mut waits: FieldWaits) needs { gfx.Gpu } {
+    waits.fields += 1
+    if !l.on {
+        let serial = mark(mut d)
+        let (polls, blocked) = wait_for_field(mut d, serial)
+        waits.polls += polls.to_u64()
+        if blocked { waits.blocked += 1 }
+        return
+    }
+    let serial: u64 = 0
+    if submitted is .Some(own) {
+        waits.own_marks += 1
+        serial = own
+    } else {
+        waits.empty_marks += 1
+        serial = mark(mut d)
+    }
+    let previous = l.previous
+    l.previous = .Some(serial)
+    if previous is .Some(before) { wait_unless_done(mut d, before, mut waits) }
+}
+
+/// Waits until the GPU has finished every field handed to `FieldLag.finish`.
+fn FieldLag.drain(mut l: FieldLag, mut d: Device, mut waits: FieldWaits) needs { gfx.Gpu } {
+    if l.previous is .Some(before) { wait_unless_done(mut d, before, mut waits) }
+    l.previous = .None
+}
+
+priv fn wait_unless_done(mut d: Device, serial: u64, mut waits: FieldWaits) needs { gfx.Gpu } {
+    if gfx.Gpu.completed() < serial {
+        waits.blocked += 1
+        gfx.Gpu.wait(serial)
+    }
+}

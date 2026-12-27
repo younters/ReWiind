@@ -1,0 +1,306 @@
+/// The devices' registers.
+namespace hw
+
+/// The offset of a register of the Wii's request controller, which takes only whole words.
+@inline(always)
+priv fn ipc_offset(address: u32, width: u8) -> Option<u32> {
+    if width != 4 || address % 4 != 0 { return .None }
+    if address >= IPC && address <= 0x0d00_0214 { return .Some(address - IPC) }
+    if address >= IPC_MIRROR && address <= 0x0d80_0214 { return .Some(address - IPC_MIRROR) }
+    .None
+}
+
+/// The Wii also has the drive, serial, external and audio registers in its own block.
+@inline(always)
+priv fn common_address(address: u32, wii: bool) -> u32 {
+    if wii && address >= 0x0d00_6000 && address <= 0x0d00_6c1f { address - 0x0100_0000 } else { address }
+}
+
+@inline(always)
+priv fn within(address: u32, start: u32, last: u32) -> bool { address >= start && address <= start + last }
+
+// The memory interface.
+
+priv fn is_memory_register(index: u64) -> bool { index <= 0x11 || index >= 0x1c && index <= 0x25 || index >= 0x32 && index <= 0x5b }
+
+priv fn read_memory_registers(bytes: [u8], offset: u32, width: u8) -> Option<u32> {
+    let (result, found) = (0u32, false)
+    let start = offset.to_u64()
+    for index in start..std.num.min(start + width.to_u64(), bytes.len()) {
+        let known = is_memory_register(index)
+        found = found || known
+        result = result << 8 | (if known { bytes[index].to_u32() } else { 0 })
+    }
+    if found { .Some(result) } else { .None }
+}
+
+priv fn write_memory_registers(mut bytes: Vec<u8>, offset: u32, width: u8, value: u32) -> bool {
+    let found = false
+    for i in 0..width.to_u64() {
+        let index = offset.to_u64() + i
+        if !is_memory_register(index) { continue }
+        found = true
+        let new = (value >> ((width.to_u64() - 1 - i) * 8).to_u32() & 255).to_u8()
+        let old = bytes[index]
+        bytes[index] = match index {
+            0x10 | 0x1c => 0
+            0x1d => new & 0x1f
+            0x1e => old
+            0x1f => old & ~(new & 0x0f)
+            _ => if index >= 0x22 && index <= 0x25 || index >= 0x32 && index <= 0x59 { 0 } else { new }
+        }
+    }
+    found
+}
+
+/// Whether an aligned access lies in registers of the DSP or the interrupt causes that a read does not
+/// change.
+@inline(always)
+pub fn is_sound_poll(address: u32, width: u8) -> bool {
+    if address % width.to_u32() != 0 { return false }
+    if within(address, INTERFACE, 3) || address == SOUND { return true }
+    (within(address, SOUND, 5) || within(address, SOUND + 10, 1)) && width < 4
+}
+
+/// Reads a register at a physical address, with every effect of the access.
+pub fn Hardware.read<S: render.Sink>(mut h: Hardware<S>, address: u32, width: u8) -> Reading needs { Host } {
+    let reading = h.do_read(address, width)
+    h.cx.machine.flush()
+    reading
+}
+
+fn Hardware.do_read<S: render.Sink>(mut h: Hardware<S>, asked: u32, width: u8) -> Reading needs { Host } {
+    if h.is_wii() && ipc_offset(asked, width) is .Some(offset) {
+        return Reading { value: .Some(h.ipc[0].read(offset)), changed: false }
+    }
+    let (time, hz) = (h.cx.time, h.cx.hz)
+    let address = common_address(asked, h.is_wii())
+    let changed = false
+    if (within(address, SOUND, 0x1ff) || within(address, INTERFACE, 3))
+        && (!is_sound_poll(address, width) || h.sound.poll_needs_sync(time, h.sound_enabled())) {
+        let step = h.sound.next_step()
+        changed = h.sync_sound() || h.sound.next_step() != step
+    }
+    if address >= FRAME_BUFFER && address <= FRAME_BUFFER_END {
+        let value: Option<u32> = if width == 4 && address & 3 == 0 { .Some(h.cx.machine.graphics[0].read_efb(address)) } else { .None }
+        return Reading { value, changed }
+    }
+    if address < COMMANDS || address > PORT_ADDRESS + 31 { return Reading { value: .None, changed } }
+    let value: Option<u32> = .None
+    if within(address, COMMANDS, 0x7f) { value = .Some(h.cx.machine.graphics[0].read(false, address - COMMANDS, width, time)) } else if within(address, PIXELS, 0xff) {
+        if h.cx.machine.graphics[0].hides_finish(address - PIXELS, width) {
+            let line = h.cx.machine.graphics[0].count_hidden_finish()
+            hw_dsp.Machine.log_line(mut h.cx.machine, line)
+        }
+        value = .Some(h.cx.machine.graphics[0].read(true, address - PIXELS, width, time))
+    } else if within(address, INTERFACE, 0xff) { value = h.read_interface(address - INTERFACE, width) } else if within(address, VIDEO, 0xff) {
+        value = h.video.read(address - VIDEO, width, time, hz, h.config.cable_type)
+    } else if within(address, MEMORY, 0x7f) { value = read_memory_registers(h.memory_registers, address - MEMORY, width) } else if within(address, SOUND, 0x1ff) {
+        h.sound.observe_read(address - SOUND, width)
+        let (word, taken) = h.sound.read(address - SOUND, width)
+        if taken { h.sound.note_mail_taken(time) }
+        changed = changed || taken
+        value = word
+    } else if within(address, DRIVE, 0x3f) { value = h.drive.read(address - DRIVE, width) } else if within(address, SERIAL, 0xff) {
+        // Reading both halves of a port's input can clear its interrupt.
+        let interrupt = h.serial.interrupt()
+        value = h.serial.read(address - SERIAL, width)
+        changed = h.serial.interrupt() != interrupt
+    } else if within(address, EXTERNAL, 0x3f) { value = h.external.read(address - EXTERNAL, width) } else if within(address, AUDIO, 0x1f) {
+        // A read counts the samples up to now, and can reach the interrupt's.
+        let (deadline, interrupt) = (h.audio.deadline(hz), h.audio.interrupt())
+        value = h.audio.read(address - AUDIO, width, time, hz)
+        changed = h.audio.deadline(hz) != deadline || h.audio.interrupt() != interrupt
+    } else if address >= PORT_ADDRESS { value = .Some(0) }
+    Reading { value, changed }
+}
+
+priv fn Hardware.read_interface<S: render.Sink>(h: Hardware<S>, offset: u32, width: u8) -> Option<u32> {
+    let causes = if offset < 4 { h.causes() } else { 0u32 }
+    read_word(offset, width) { index =>
+        match index {
+            0 => .Some(causes)
+            1 | 6 | 7 | 8 | 9 => .Some(h.interface[index])
+            3 | 4 | 5 => .Some(h.cx.machine.graphics[0].pi_register(index - 3))
+            11 => .Some(h.config.console_type)
+            _ => .None
+        }
+    }
+}
+
+/// Writes a register. Returns false when no device answers. Look at all deadlines and at
+/// `refresh_interrupt` afterwards.
+pub fn Hardware.write<S: render.Sink>(mut h: Hardware<S>, address: u32, width: u8, value: u32) -> bool needs { Host } {
+    let found = h.do_write(address, width, value)
+    h.cx.machine.flush()
+    found
+}
+
+fn Hardware.do_write<S: render.Sink>(mut h: Hardware<S>, asked: u32, width: u8, value: u32) -> bool needs { Host } {
+    let (time, hz) = (h.cx.time, h.cx.hz)
+    if h.is_wii() && ipc_offset(asked, width) is .Some(offset) {
+        h.ipc[0].write(offset, value, time, hz)
+        return true
+    }
+    if within(asked, PORT_ADDRESS, 31) {
+        let bytes = bytes_of(value)
+        let _ = h.append_port(bytes[4 - width.to_u64()..])
+        return true
+    }
+    let address = common_address(asked, h.is_wii())
+    if within(address, SOUND, 0x1ff) || within(address, INTERFACE + 4, 3) { let _ = h.sync_sound() }
+    if address >= FRAME_BUFFER && address <= FRAME_BUFFER_END {
+        if width != 4 || address & 3 != 0 { return false }
+        h.cx.machine.graphics[0].write_efb(address, value)
+        return true
+    }
+    let pixels = within(address, PIXELS, 0xff)
+    if pixels || within(address, COMMANDS, 0x7f) {
+        h.cx.memory.time = h.cx.time
+        h.cx.machine.graphics[0].write(pixels, if pixels { address - PIXELS } else { address - COMMANDS }, width, value, mut h.cx.memory)
+        take_lines(mut h.cx)
+        return true
+    }
+    if within(address, INTERFACE, 0xff) { return h.write_interface(address - INTERFACE, width, value) }
+    if within(address, VIDEO, 0xff) {
+        h.video_due = .None
+        let found = h.video.write(address - VIDEO, width, value, time, hz)
+        if !h.video.is_polling() { h.serial.cancel_polls() }
+        return found
+    }
+    if within(address, MEMORY, 0x7f) { return write_memory_registers(mut h.memory_registers, address - MEMORY, width, value) }
+    if within(address, SOUND, 0x1ff) {
+        if hw_dsp.Machine.defers_copies(h.cx.machine) {
+            if h.sound.write_input(address - SOUND, width, value, h.cx) is .Some(input) { await_read(mut h.cx, input.0, input.1) }
+        }
+        return h.sound.write(address - SOUND, width, value, mut h.cx, h.audio.dsp_rate())
+    }
+    if within(address, DRIVE, 0x3f) { return h.drive.write(address - DRIVE, width, value, h.cx, h.config) }
+    if within(address, SERIAL, 0xff) { return h.serial.write(address - SERIAL, width, value, time, hz, h.config.serial_delay_us) }
+    if within(address, EXTERNAL, 0x3f) { return h.external.write(address - EXTERNAL, width, value, mut h.cx) }
+    if within(address, AUDIO, 0x1f) { return h.audio.write(address - AUDIO, width, value, time, hz) }
+    false
+}
+
+priv fn Hardware.write_interface<S: render.Sink>(mut h: Hardware<S>, offset: u32, width: u8, value: u32) -> bool {
+    let usable: u32 = if h.is_wii() { 0x7fff } else { 0x3fff }
+    let (start, end) = (offset, offset + width.to_u32())
+    let found = false
+    while start != end {
+        let (store, next) = store_at(start, end, value)
+        start = next
+        let known = true
+        match store.index {
+            0 => h.interface[0] &= ~(store.bits & 3)
+            1 => merge(mut h.interface[1], store.mask & usable, store.bits)
+            3 | 4 | 5 => h.set_port_register(store.index - 3, store.mask, store.bits)
+            6 | 7 | 8 | 9 => merge(mut h.interface[store.index], store.mask, store.bits)
+            11 => {}
+            _ => known = false
+        }
+        found = found || known
+    }
+    found
+}
+
+fn Hardware.set_port_register<S: render.Sink>(mut h: Hardware<S>, index: u64, mask: u32, bits: u32) {
+    h.cx.memory.time = h.cx.time
+    h.cx.machine.graphics[0].write_pi(index, mask, bits, h.cx.memory)
+    take_lines(mut h.cx)
+}
+
+// Reads without an effect, for compiled code and for skipping loops that wait.
+
+/// The value of a register whose read has no effect and is right at any cycle before the next deadline.
+/// In exact mode (not `quanta`) a DSP register or the causes may need a step of the DSP first.
+@inline
+pub fn Hardware.peek<S: render.Sink>(h: Hardware<S>, address: u32, width: u8, quanta: bool) -> Option<u32> {
+    // The mailbox halves that the CPU polls most come first.
+    if quanta && width == 2 {
+        if address == SOUND { return .Some(h.sound.cpu_mail_high().to_u32()) }
+        if address == SOUND + 4 { return .Some(h.sound.dsp_mail_high().to_u32()) }
+    }
+    if width != 1 && width != 2 && width != 4 || address % width.to_u32() != 0 { return .None }
+    if within(address, INTERFACE + 4, 3) { return read_word(address - INTERFACE, width) { _ => .Some(h.interface[1]) } }
+    if !quanta && h.sound.next_step().is_some() { return .None }
+    if within(address, INTERFACE, 3) {
+        let causes = h.causes()
+        return read_word(address - INTERFACE, width) { _ => .Some(causes) }
+    }
+    if within(address, SOUND, 11) { h.sound.pure_read(address - SOUND, width) } else { .None }
+}
+
+/// The same for the registers that hold what was last written or what a device last did, and for those halves of a
+/// controller's input that a read takes no more. Not here are those of the DSP and the interrupt causes (`peek`), the
+/// sample counter, which a read brings up to date, and registers that are not known.
+pub fn Hardware.look<S: render.Sink>(h: Hardware<S>, asked: u32, width: u8) -> Option<u32> {
+    if width != 1 && width != 2 && width != 4 || asked % width.to_u32() != 0 { return .None }
+    if h.is_wii() && ipc_offset(asked, width) is .Some(offset) { return h.ipc[0].look(offset) }
+    let address = common_address(asked, h.is_wii())
+    if within(address, INTERFACE + 4, 0xfb) { return h.read_interface(address - INTERFACE, width) }
+    if within(address, MEMORY, 0x7f) { return read_memory_registers(h.memory_registers, address - MEMORY, width) }
+    if within(address, DRIVE, 0x3f) { return h.drive.read(address - DRIVE, width) }
+    if within(address, SERIAL, 0xff) { return h.serial.look(address - SERIAL, width) }
+    if within(address, EXTERNAL, 0x3f) { return h.external.read(address - EXTERNAL, width) }
+    .None
+}
+
+/// The same for the video and graphics registers whose value also depends on the cycle.
+pub fn Hardware.peek_timed<S: render.Sink>(h: Hardware<S>, address: u32, width: u8, time: u64, hz: u32) -> Option<u32> {
+    let last = address + width.to_u32() - 1
+    if address >= COMMANDS && last < COMMANDS + 0x40 { return .Some(h.cx.machine.graphics[0].read(false, address - COMMANDS, width, time)) }
+    // A read that must be reported goes the long way.
+    if address >= PIXELS && last < PIXELS + 0x10 && !h.cx.machine.graphics[0].hides_finish(address - PIXELS, width) { return .Some(h.cx.machine.graphics[0].read(true, address - PIXELS, width, time)) }
+    if address >= VIDEO && last < VIDEO + 0x80 { return h.video.read(address - VIDEO, width, time, hz, h.config.cable_type) }
+    .None
+}
+
+/// Registers that a skipped wait may poll (spec 05 section 5): the CPU-to-DSP mailbox, the high half of
+/// the DSP-to-CPU mailbox and the DSP control. A read of the low half at 6 takes the mail, so it is not
+/// one of them.
+pub fn is_mail_poll(address: u32, width: u8) -> bool {
+    match address.wrapping_sub(SOUND) {
+        0 => width == 2 || width == 4
+        2 | 4 | 10 => width == 2
+        _ => false
+    }
+}
+
+/// The time before which only the CPU or a scheduled event can change the `is_mail_poll` registers, or
+/// `.None` when nothing fixes it.
+pub fn Hardware.mail_steady_until<S>(h: Hardware<S>) -> Option<u64> { h.sound.mail_steady_until() }
+
+/// Reads for a poll that `is_sound_poll` accepts. The DSP may count it.
+pub fn Hardware.read_sound_poll<S: render.Sink>(mut h: Hardware<S>, address: u32, width: u8) -> u32 {
+    if within(address, SOUND, 11) { h.sound.observe_read(address - SOUND, width) }
+    h.peek(address, width, true) ?? 0
+}
+
+/// Whether the DSP must run up to `time` before such a poll.
+pub fn Hardware.sound_poll_due<S>(h: Hardware<S>, time: u64) -> bool {
+    h.quanta.is_none() && h.sound.poll_needs_sync(time, h.sound_enabled())
+}
+
+/// Until when repeated reads of this register all give the same value, so that a loop that waits for it
+/// can be skipped (spec 05 section 9). `.None` when a read does more than look.
+pub fn Hardware.steady_until<S: render.Sink>(h: Hardware<S>, asked: u32, width: u8, time: u64, hz: u32) -> Option<u64> {
+    let address = common_address(asked, h.is_wii())
+    if address > u32.MAX - width.to_u32() { return .None }
+    if within(address, COMMANDS, 0x7f) { return h.cx.machine.graphics[0].poll_deadline(false, address - COMMANDS, width, time) }
+    if within(address, PIXELS, 0xff) { return h.cx.machine.graphics[0].poll_deadline(true, address - PIXELS, width, time) }
+    if within(address, VIDEO, 0xff) { return h.video.poll_deadline(address - VIDEO, width, time, hz) }
+    let end = address + width.to_u32()
+    if within(address, INTERFACE, 7) && end <= INTERFACE + 8 {
+        // The causes can show a step of the DSP before it is due.
+        return .Some(if address < INTERFACE + 4 { h.sound.poll_change() ?? u64.MAX } else { u64.MAX })
+    }
+    if !within(address, SOUND, 0x1ff) { return .None }
+    for at in address - SOUND..end - SOUND {
+        // The low half of the mailbox to the CPU is not among them: reading it takes the mail.
+        match at & ~1 {
+            0 | 2 | 4 | 0x0a | 0x36 | 0x3a => {}
+            _ => return .None
+        }
+    }
+    .Some(h.sound.poll_change() ?? u64.MAX)
+}

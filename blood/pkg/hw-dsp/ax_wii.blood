@@ -1,0 +1,546 @@
+/// Wii AX lists and mixing (spec 02c section 8.6).
+namespace hw_dsp
+
+const WII_FRAME: u64 = 96
+const WII_PLANES: u64 = 12
+const WII_PLANE_BYTES: u64 = WII_FRAME * 4
+const WII_VOICE_WORDS: u64 = 155
+const REMOTE_PLANES: u64 = 8
+const REMOTE_SAMPLES: u64 = 18
+const WII_UNITY: u16 = 0x8000
+
+@derive(Copy, Eq, Show, std.Json)
+enum Numbering { Old, NewFixedVolume, New }
+
+/// How a version of the library lays out its lists and voices.
+@derive(Copy, Eq, Show, std.Json)
+struct Abi {
+    numbering: Numbering
+    voice_bytes: u16
+    updates: bool
+    biquad: bool
+    seed_bytes: u16
+    sync: bool
+}
+
+@derive(Copy, Eq)
+priv enum WiiCommand {
+    Seed
+    Add
+    SubtractLeft
+    Split
+    SetVoice
+    Voices
+    Aux(u64)
+    AuxDolby(u64)
+    Compressor
+    Output { dolby: bool }
+    Remote
+    End
+}
+
+/// The command and the count of its operands.
+fn Numbering.decode(numbering: Numbering, opcode: u16) -> Option<(WiiCommand, u64)> {
+    let old = numbering == .Old
+    let volume: u64 = if numbering == .New { 1 } else { 0 }
+    let new = if old && opcode >= 4 { opcode - 1 } else { opcode }
+    if old && opcode == 4 { return .Some((.SetVoice, 2)) }
+    match new {
+        0 => .Some((.Seed, 2))
+        1 => .Some((.Add, 2))
+        2 => .Some((.SubtractLeft, 2))
+        3 => .Some((.Split, 2))
+        4 => .Some((.Voices, if old { 0 } else { 2 }))
+        5 | 6 | 7 => .Some((.Aux(new.to_u64() - 4), 5))
+        8 | 9 => .Some((.AuxDolby(new.to_u64() - 7), 13))
+        10 => .Some((.Compressor, 4))
+        11 | 12 => .Some((.Output { dolby: new == 12 }, 4 + volume))
+        13 => .Some((.Remote, 8))
+        14 => .Some((.End, 0))
+        _ => .None
+    }
+}
+
+/// The opcode of a command that `New` numbers `new`.
+fn Numbering.opcode(numbering: Numbering, new: u16) -> u16 { if new >= 4 && numbering == .Old { new + 1 } else { new } }
+
+fn Abi.stored_words(abi: Abi) -> u64 { round_up(abi.voice_bytes.to_u64(), 4) / 2 }
+
+fn Abi.valid(abi: Abi) -> bool {
+    let bytes = abi.voice_index(WII_VOICE_WORDS) * 2
+    let stored = abi.voice_bytes.to_u64()
+    (stored == bytes || stored == round_up(bytes, 4) || stored == round_up(bytes, 32))
+        && (abi.seed_bytes == 72 || abi.seed_bytes == 120)
+}
+
+/// Where the layout stores a word of the full voice.
+fn Abi.voice_index(abi: Abi, index: u64) -> u64 {
+    index - (if !abi.updates && index >= 58 { 5u64 } else { 0 }) - (if !abi.biquad && index >= 112 { 10u64 } else { 0 })
+}
+
+/// Copies the words that the layout has between the stored voice and the full one.
+priv fn move_voice(abi: Abi, mut stored: [u16], mut voice: [u16], store: bool) {
+    let bounds: [u64; 6] = [0, 53, 58, 102, 112, WII_VOICE_WORDS]
+    for run in 0..5u64 {
+        if (run == 1 && !abi.updates) || (run == 3 && !abi.biquad) { continue }
+        let place = abi.voice_index(bounds[run])
+        for i in 0..bounds[run + 1] - bounds[run] {
+            if store { stored[place + i] = voice[bounds[run] + i] } else { voice[bounds[run] + i] = stored[place + i] }
+        }
+    }
+}
+
+@derive(std.Json)
+struct WiiAx {
+    size: Option<u16>
+    voice_list: u32 = 0
+    output_volume: u16
+    aux_volume: Vec<u16>
+    limiter: Limiter
+}
+
+fn WiiAx.new() -> WiiAx {
+    WiiAx {
+        size: .None,
+        output_volume: WII_UNITY,
+        aux_volume: std.Vec.filled(3, WII_UNITY),
+        limiter: Limiter { gain: 0, remaining: 0 },
+    }
+}
+
+fn WiiAx.fits(ax: WiiAx) -> bool { ax.aux_volume.len() == 3 }
+
+/// The planes of the main bus and the three auxiliary buses, and those of the Remote speakers.
+priv struct Mix {
+    planes: Vec<i32>
+    remote: Vec<i32>
+}
+
+/// Main memory as sample memory. When a pending frame copy covers a read, `blocked` is one more
+/// than its address: finish that copy and decode again.
+priv struct MainSamples<M> {
+    cx: view Context<M>
+    any_pending: bool
+    blocked: std.sync.Atomic<u64>
+}
+
+impl<M: Machine> accelerator.Memory for MainSamples<M> {
+    @inline
+    fn read_byte(samples: MainSamples<M>, address: u32) -> u8 {
+        let .Some(bytes) = samples.cx.memory.read(address, 1) else { return 0 }
+        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, 1, .Lines)
+            && samples.blocked.load(.Relaxed) == 0 {
+            samples.blocked.store(address.to_u64() + 1, .Relaxed)
+        }
+        bytes[0]
+    }
+
+    /// Where a copy is pending, the first byte that needs it has to be found.
+    @inline
+    fn read_run(samples: MainSamples<M>, address: u32, count: u64) -> Option<[u8]> {
+        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, count, .Lines) { return .None }
+        samples.cx.memory.read(address, count)
+    }
+
+    fn write_byte(mut samples: MainSamples<M>, address: u32, value: u8) {}
+}
+
+@inline
+priv fn sample_byte(format: u16, cursor: u32) -> Option<u32> {
+    match format {
+        0 => .Some(cursor / 2)
+        0x19 => .Some(cursor)
+        0x0a => if cursor < 0x8000_0000 { .Some(cursor * 2) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn source_mapped<M>(cx: Context<M>, format: u16, cursor: u32, end: u32) -> bool {
+    let (.Some(first), .Some(last)) = (sample_byte(format, cursor), sample_byte(format, end)) else { return false }
+    cursor <= end && cx.read(first, (last - first).to_u64() + (if format == 0x0a { 2u64 } else { 1 })) is .Some(_)
+}
+
+@inline
+priv fn apply_gain(sample: i32, gain: u16) -> i32 {
+    limit32((sample.to_i64() * gain.to_i64()) >> 15)
+}
+
+@inline
+priv fn pcm(sample: i32) -> i16 { limit16(sample).to_i16() }
+
+@inline @overflow(wrap)
+priv fn ramp(from: u16, to: u16, sample: u64) -> u16 {
+    (from.to_i32() + ((to.to_i32() - from.to_i32()) * sample.to_i32()) / WII_FRAME.to_i32()).to_u16()
+}
+
+@overflow(wrap)
+priv fn return_plane(mut planes: [i32], start: u64, values: [u8], from: u16, to: u16) {
+    check_range(start, WII_FRAME, planes.len())
+    check_range(0, WII_PLANE_BYTES, values.len())
+    for i in 0..WII_FRAME {
+        planes[start + i] = add_limited(planes[start + i], apply_gain(std.bytes.load_i32_be(values, i * 4), ramp(from, to, i)))
+    }
+}
+
+/// Whether rendering would leave the stored voice as it is and mix nothing.
+priv fn idle_voice(stored: [u8], abi: Abi) -> bool {
+    if std.bytes.load_u16_be(stored, 8 * 2) | std.bytes.load_u16_be(stored, 34 * 2) != 0 { return false }
+    !abi.updates || std.bytes.load_u16_be(stored, 53 * 2) | std.bytes.load_u16_be(stored, 54 * 2) | std.bytes.load_u16_be(stored, 55 * 2) == 0
+}
+
+/// Decodes the next samples of a voice. The source and converter state sits elsewhere in a
+/// GameCube voice, but is the same.
+@overflow(wrap)
+priv fn decode_wii_voice<M: Machine>(
+    mut voice: [u16],
+    mut cx: Context<M>,
+    coefficients: [u16],
+    mut samples: [i16],
+) fails { Refused } {
+    if voice[8] > 1 || voice[4] > 2 || voice[60] > 1 || pair_at(voice, 88) > 16 << 16 { fail refuse("voice source or converter") }
+    let format = voice[61]
+    let end = pair_at(voice, 64)
+    if sample_byte(format, end) is .None { fail refuse("invalid voice format") }
+    if !source_mapped(cx, format, pair_at(voice, 66), end)
+        || (voice[60] != 0 && !source_mapped(cx, format, pair_at(voice, 62), end)) { fail refuse("unmapped voice source") }
+    let source: [u16; 98] = [0; 98]
+    loop {
+        for i in 0..2u64 {
+            source[4 + i] = voice[4 + i]
+            source[0x32 + i] = voice[58 + i]
+        }
+        source[7] = voice[8]
+        for i in 0..38u64 { source[0x37 + i] = voice[60 + i] }
+        let memory: MainSamples<M> = MainSamples {
+            cx,
+            any_pending: Machine.any_frame_copy_pending(cx.machine),
+            blocked: std.sync.Atomic.new(0u64),
+        }
+        let timing = SliceTiming {}
+        if !decode_samples(mut source, memory, coefficients, mut timing, .Wii, mut samples) {
+            fail refuse("voice source or converter")
+        }
+        let blocked = memory.blocked.load(.Relaxed)
+        if blocked == 0 { break }
+        cx.prepare_read((blocked - 1).to_u32(), 1)
+    }
+    voice[8] = source[7]
+    for i in 0..2u64 { voice[58 + i] = source[0x32 + i] }
+    for i in 0..38u64 { voice[60 + i] = source[0x37 + i] }
+    if voice[98] != 0 || voice[102] != 0 { filter_wii_voice(mut voice, mut samples) }
+}
+
+/// The low-pass filter, then the biquad filter, where the voice has them on.
+@overflow(wrap)
+priv fn filter_wii_voice(mut voice: [u16], mut samples: [i16]) {
+    for i in 0..samples.len() {
+        let sample = samples[i]
+        if voice[98] != 0 {
+            let sum = sample.to_i64() * voice[100].to_i64() + signed(voice[99]) * signed(voice[101])
+            sample = pcm((sum >> 15).to_i32())
+            voice[99] = sample.to_u16()
+        }
+        if voice[102] != 0 {
+            let sum = sample.to_i64() * signed(voice[107])
+            for tap in 0..4u64 { sum += signed(voice[103 + tap]) * signed(voice[108 + tap]) }
+            voice[104] = voice[103]
+            voice[103] = sample.to_u16()
+            voice[106] = voice[105]
+            sample = pcm((sum >> 15).to_i32())
+            voice[105] = sample.to_u16()
+        }
+        samples[i] = sample
+    }
+}
+
+fn Mix.render_voice<M: Machine>(mut mix: Mix, mut cx: Context<M>, mut voice: [u16], abi: Abi, coefficients: [u16]) fails { Refused } {
+    let updates: [u16; 64] = [0; 64]
+    let update_count = voice[53].to_u64() + voice[54].to_u64() + voice[55].to_u64()
+    if abi.updates && update_count != 0 {
+        if update_count > 32 { fail refuse("invalid slice update count") }
+        let bytes = ax_read(mut cx, pair_at(voice, 56), update_count * 4)?
+        for i in 0..update_count * 2 { updates[i] = std.bytes.load_u16_be(bytes, i * 2) }
+    } else {
+        update_count = 0
+    }
+    if update_count == 0 && voice[34] == 0 {
+        if voice[8] == 0 { return }
+        let frame: [i16; 96] = [0; 96]
+        decode_wii_voice(mut voice, mut cx, coefficients, mut frame)?
+        mix.add_voice(mut voice, 0, frame, frame, frame)
+        return
+    }
+
+    let delay: [i16; 32] = [0; 32]
+    let samples: [i16; 32] = [0; 32]
+    let (left, right): ([i16; 32], [i16; 32]) = ([0; 32], [0; 32])
+    let delay_at: Option<u32> = .None
+    let counts: [u16; 3] = [voice[53], voice[54], voice[55]]
+    let at: u64 = 0
+    for slice in 0..3u64 {
+        let end = std.num.min(at + counts[slice].to_u64(), update_count)
+        while at < end {
+            let index = updates[at * 2].to_u64()
+            if !abi.biquad && index >= 102 { index += 10 }
+            if index >= voice.len() { fail refuse("invalid slice update word") }
+            voice[index] = updates[at * 2 + 1]
+            at += 1
+        }
+        if voice[8] == 0 { continue }
+        decode_wii_voice(mut voice, mut cx, coefficients, mut samples)?
+        if voice[34] == 0 {
+            mix.add_voice(mut voice, slice * SLICE, samples, samples, samples)
+            continue
+        }
+        let pointer = pair_at(voice, 35)
+        if delay_at != .Some(pointer) {
+            let bytes = ax_read(mut cx, pointer, 64)?
+            for i in 0..SLICE { delay[i] = std.bytes.load_i16_be(bytes, i * 2) }
+            delay_at = .Some(pointer)
+        }
+        delayed_side(delay, samples, std.num.min(voice[37].to_u64(), SLICE), mut left)
+        delayed_side(delay, samples, std.num.min(voice[38].to_u64(), SLICE), mut right)
+        for side in 0..2u64 { voice[37 + side] = step_towards(voice[37 + side], std.num.min(voice[39 + side], 32)) }
+        delay = samples
+        mix.add_voice(mut voice, slice * SLICE, left, right, samples)
+    }
+    if delay_at is .Some(pointer) {
+        let words: [u16; 32] = [0; 32]
+        for i in 0..SLICE { words[i] = delay[i].to_u16() }
+        ax_write_words(mut cx, pointer, words)?
+    }
+}
+
+/// Adds samples from `start` of the frame. The Remote speakers get them without the delay.
+fn Mix.add_voice(mut mix: Mix, mut voice: [u16], start: u64, left: [i16], right: [i16], samples: [i16]) {
+    let volume_order: [u64; 12] = [0, 1, 8, 2, 3, 9, 4, 5, 10, 6, 7, 11]
+    for plane in 0..WII_PLANES {
+        let index = volume_order[plane]
+        let channel = if plane % 3 == 1 { right } else { left }
+        add_channel(mut mix.planes, plane * WII_FRAME + start, channel, mut voice, 10 + index * 2, 41 + index)
+    }
+    if voice[112] == 0 { return }
+    for bus in 0..REMOTE_PLANES {
+        add_channel(mut mix.remote, bus * WII_FRAME + start, samples, mut voice, 114 + bus * 2, 130 + bus)
+    }
+}
+
+/// `gain` and `last` are the places of the volume with its step, and of the last contribution.
+@inline
+priv fn add_channel(mut planes: [i32], start: u64, samples: [i16], mut voice: [u16], gain: u64, last: u64) {
+    if voice[gain] == 0 && voice[gain + 1] == 0 { return }
+    let volume = voice[gain]
+    voice[last] = pcm(mix_run(mut planes, start, samples, mut volume, voice[gain + 1])).to_u16()
+    voice[gain] = volume
+}
+
+/// Renders the chain of voices from `first`. A voice that fails keeps its state.
+fn Mix.voices<M: Machine>(
+    mut mix: Mix,
+    mut cx: Context<M>,
+    first: u32,
+    abi: Abi,
+    coefficients: [u16],
+    mut notes: Vec<str>,
+) fails { Refused } {
+    let visited: Vec<u32> = []
+    let stored = std.Vec.filled(abi.stored_words() * 2, 0u8)
+    let words = std.Vec.filled(abi.stored_words(), 0u16)
+    let voice = std.Vec.filled(WII_VOICE_WORDS, 0u16)
+    let pointer = first
+    while pointer != 0 {
+        let physical = pointer & cx.address_mask()
+        if !insert_sorted(mut visited, physical) || visited.len() > 1024 { fail refuse("invalid voice chain") }
+        let _ = std.slice.copy_bytes(mut stored, ax_read(mut cx, pointer, abi.stored_words() * 2)?)
+        let next = std.bytes.load_u32_be(stored, 0)
+        if std.bytes.load_u32_be(stored, 4) & cx.address_mask() != physical {
+            notes.push("Wii AX invalid voice self pointer")
+        } else if idle_voice(stored, abi) {
+            // Most voices of a chain. The program writes them back as they are.
+            ax_write(mut cx, pointer, stored)?
+        } else {
+            load_words(stored, mut words)
+            std.slice.fill(mut voice, 0u16)
+            move_voice(abi, mut words, mut voice, false)
+            let rendered = try {
+                mix.render_voice(mut cx, mut voice, abi, coefficients)?
+                true
+            } catch {
+                Refused { reason } => {
+                    notes.push("Wii AX $reason")
+                    false
+                }
+            }
+            if rendered {
+                move_voice(abi, mut words, mut voice, true)
+                ax_write_words(mut cx, pointer, words)?
+            }
+        }
+        pointer = next
+    }
+}
+
+/// Renders a list, and returns how many sync mails it sends. `notes` collects what it had to
+/// leave out.
+fn WiiAx.render<M: Machine>(
+    mut ax: WiiAx,
+    abi: Abi,
+    mut cx: Context<M>,
+    coefficients: [u16],
+    pointer: u32,
+    length: u16,
+    mut notes: Vec<str>,
+) -> u32 {
+    if !abi.valid() {
+        notes.push("Wii AX invalid task layout")
+        return 0
+    }
+    if length == 0 || length % 4 != 0 || length > 0x800 {
+        notes.push("Wii AX invalid list length")
+        return 0
+    }
+    let words = std.Vec.filled(length.to_u64() / 2, 0u16)
+    try { load_words(ax_read(mut cx, pointer, length.to_u64())?, mut words) } catch {
+        Refused { .. } => {
+            notes.push("Wii AX unmapped list")
+            return 0
+        }
+    }
+    if list_fault(abi.numbering, words) is .Some(fault) {
+        notes.push(fault)
+        return 0
+    }
+    let mix = Mix { planes: std.Vec.filled(WII_PLANES * WII_FRAME, 0i32), remote: std.Vec.filled(REMOTE_PLANES * WII_FRAME, 0i32) }
+    let syncs: u32 = 0
+    let at: u64 = 0
+    while abi.numbering.decode(words[at]) is .Some(found) {
+        let (command, count) = found
+        if command == .End { break }
+        let operands = words[at + 1..at + 1 + count]
+        try { ax.command(abi, command, operands, mut cx, mut mix, coefficients, mut notes)? } catch {
+            Refused { reason } => notes.push("Wii AX command ${hex_min(words[at].to_u32(), 2)}: $reason")
+        }
+        if abi.sync && command is .Output { .. } { syncs += 1 }
+        at += 1 + count
+    }
+    syncs
+}
+
+/// Why a list can't be split into commands, if so. Nothing of such a list runs.
+priv fn list_fault(numbering: Numbering, words: [u16]) -> Option<str> {
+    let at: u64 = 0
+    loop {
+        if at >= words.len() { return .Some("Wii AX missing list end") }
+        let opcode = hex_min(words[at].to_u32(), 2)
+        let .Some((command, count)) = numbering.decode(words[at]) else { return .Some("Wii AX invalid command $opcode") }
+        at += 1 + count
+        if at > words.len() { return .Some("Wii AX truncated command $opcode") }
+        if command == .End { return .None }
+    }
+}
+
+fn WiiAx.command<M: Machine>(
+    mut ax: WiiAx,
+    abi: Abi,
+    command: WiiCommand,
+    args: [u16],
+    mut cx: Context<M>,
+    mut mix: Mix,
+    coefficients: [u16],
+    mut notes: Vec<str>,
+) fails { Refused } {
+    match command {
+        .SetVoice => { ax.voice_list = pair_at(args, 0) }
+        .Voices => mix.voices(mut cx, if args.len() == 0 { ax.voice_list } else { pair_at(args, 0) }, abi, coefficients, mut notes)?
+        .Seed => {
+            let bytes = ax_read(mut cx, pair_at(args, 0), abi.seed_bytes.to_u64())?
+            ramp_planes(bytes, WII_FRAME, mut mix.planes)
+            if bytes.len() >= 120 {
+                ramp_planes(bytes[72..120], WII_FRAME, mut mix.remote)
+            } else {
+                std.slice.fill(mut mix.remote, 0i32)
+            }
+        }
+        .Add | .SubtractLeft => {
+            let input = ax_read(mut cx, pair_at(args, 0), WII_PLANE_BYTES)?
+            for i in 0..WII_FRAME {
+                let value = std.bytes.load_i32_be(input, i * 4)
+                let left = mix.planes[i]
+                mix.planes[i] = if command == .Add { add_limited(left, value) } else { subtract_limited(left, value) }
+                mix.planes[WII_FRAME + i] = add_limited(mix.planes[WII_FRAME + i], value)
+            }
+        }
+        .Split => {
+            let input = ax_read(mut cx, pair_at(args, 0), 2 * WII_PLANE_BYTES)?
+            for i in 0..WII_FRAME {
+                mix.planes[i] = add_limited(mix.planes[i], std.bytes.load_i32_be(input, i * 4))
+                let right = std.bytes.load_i32_be(input, WII_PLANE_BYTES + i * 4)
+                mix.planes[WII_FRAME + i] = subtract_limited(mix.planes[WII_FRAME + i], right)
+            }
+        }
+        .Aux(bus) => {
+            let send = pair_at(args, 1)
+            if send != 0 { ax_write_samples(mut cx, send, mix.planes[bus * 3 * WII_FRAME..(bus + 1) * 3 * WII_FRAME])? }
+            let source = ax_read(mut cx, pair_at(args, 3), 3 * WII_PLANE_BYTES)?
+            for plane in 0..3u64 {
+                let values = source[plane * WII_PLANE_BYTES..(plane + 1) * WII_PLANE_BYTES]
+                return_plane(mut mix.planes, plane * WII_FRAME, values, ax.aux_volume[bus - 1], args[0])
+            }
+            ax.aux_volume[bus - 1] = args[0]
+        }
+        .AuxDolby(bus) => {
+            ax_write_samples(mut cx, pair_at(args, 1), mix.planes[bus * 3 * WII_FRAME..(bus + 1) * 3 * WII_FRAME])?
+            // The two Dolby sends export the right and surround planes of the last bus.
+            ax_write_samples(mut cx, pair_at(args, 3), mix.planes[(9 + bus) * WII_FRAME..(10 + bus) * WII_FRAME])?
+            let planes: [u64; 4] = [0, 1, 2, 9]
+            for i in 0..4u64 {
+                let source = ax_read(mut cx, pair_at(args, 5 + i * 2), WII_PLANE_BYTES)?
+                return_plane(mut mix.planes, planes[i] * WII_FRAME, source, ax.aux_volume[bus - 1], args[0])
+            }
+            ax.aux_volume[bus - 1] = args[0]
+        }
+        .Compressor => {
+            let main = mix.planes.slice_mut(0, 2 * WII_FRAME)
+            ax.limiter.apply(mut main, args[0], args[1])
+        }
+        .Output { dolby } => ax.output(abi, args, dolby, mut cx, mix)?
+        .Remote => write_remotes(args, mut cx, mix.remote)?
+        .End => {}
+    }
+}
+
+fn WiiAx.output<M: Machine>(mut ax: WiiAx, abi: Abi, args: [u16], dolby: bool, mut cx: Context<M>, mix: Mix) fails { Refused } {
+    let own_volume = abi.numbering == .New
+    let gain = if own_volume { args[0] } else { WII_UNITY }
+    let first: u64 = if own_volume { 1 } else { 0 }
+    let surround = pair_at(args, first)
+    ax_write_samples(mut cx, surround, mix.planes[2 * WII_FRAME..3 * WII_FRAME])?
+    if dolby {
+        ax_write_samples(mut cx, surround.wrapping_add(WII_PLANE_BYTES.to_u32()), mix.planes[9 * WII_FRAME..10 * WII_FRAME])?
+    }
+    let stereo = std.Vec.filled(WII_FRAME * 2, 0u16)
+    for i in 0..WII_FRAME {
+        let volume = ramp(ax.output_volume, gain, i)
+        stereo[i * 2] = pcm(apply_gain(mix.planes[WII_FRAME + i], volume)).to_u16()
+        stereo[i * 2 + 1] = pcm(apply_gain(mix.planes[i], volume)).to_u16()
+    }
+    ax.output_volume = gain
+    ax_write_words(mut cx, pair_at(args, first + 2), stereo)?
+}
+
+/// Averages each Remote speaker's two planes down to its lower rate.
+priv fn write_remotes<M: Machine>(args: [u16], mut cx: Context<M>, planes: [i32]) fails { Refused } {
+    for remote in 0..4u64 {
+        let samples: [u16; 18] = [0; 18]
+        for i in 0..REMOTE_SAMPLES {
+            let (first, last) = (i * WII_FRAME / REMOTE_SAMPLES, (i + 1) * WII_FRAME / REMOTE_SAMPLES)
+            let sum: i64 = 0
+            let left = planes[remote * 2 * WII_FRAME + first..remote * 2 * WII_FRAME + last]
+            let right = planes[(remote * 2 + 1) * WII_FRAME + first..(remote * 2 + 1) * WII_FRAME + last]
+            for value in left { sum += value.to_i64() }
+            for value in right { sum += value.to_i64() }
+            samples[i] = clamp16(sum / (last - first).to_i64()).to_u16()
+        }
+        ax_write_words(mut cx, pair_at(args, remote * 2), samples)?
+    }
+}

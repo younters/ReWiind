@@ -1,0 +1,238 @@
+/// Profile tiers for the size of play code (spec 05c). Play emits each direct region in full or
+/// compact form; profile builds use the sampled offsets and the learned entries that runs record.
+namespace recompiler
+
+/// Why a build stops.
+pub struct BuildError { pub message: str }
+
+/// Which regions take which tier (spec 05c section 4).
+@derive(Copy, Eq)
+pub enum Policy {
+    /// Every region full: the build without tiers.
+    Full
+    /// Hot regions full, cold regions compact.
+    Profile
+    /// Every region compact.
+    Compact
+}
+
+pub fn Policy.parse(text: str) -> Policy fails { BuildError } {
+    if text == "full" { return .Full }
+    if text == "profile" { return .Profile }
+    if text == "compact" { return .Compact }
+    fail BuildError { message: "--play-tiers takes full, profile or compact, not $text" }
+}
+
+pub fn Policy.name(p: Policy) -> str {
+    match p {
+        .Full => "full"
+        .Profile => "profile"
+        .Compact => "compact"
+    }
+}
+
+/// Whether the policy needs a profile that marks a region hot.
+pub fn Policy.needs_profile(p: Policy) -> bool { p == .Profile }
+
+/// The tier of a region the profile marks `hot` or not.
+fn Policy.tier(p: Policy, hot: bool) -> Tier {
+    match p {
+        .Full => .Full
+        .Profile => if hot { .Full } else { .Compact }
+        .Compact => .Compact
+    }
+}
+
+/// The policy a play build applies without `--play-tiers`: for the web with a `--play-profile`
+/// `profile`, which `check` turns into `full` where it marks no region hot. The list in the build's
+/// own cache does not ask for a smaller build by itself, because compact code is slower.
+pub fn default_policy(web: bool, profiles: bool) -> Policy { if web && profiles { .Profile } else { .Full } }
+
+fn entry_order(a: LearnedEntry, b: LearnedEntry) -> std.Ordering {
+    if a.module != b.module { return if a.module < b.module { .Less } else { .Greater } }
+    if a.section != b.section { return if a.section < b.section { .Less } else { .Greater } }
+    if a.section_sha256 != b.section_sha256 {
+        return if a.section_sha256 < b.section_sha256 { .Less } else { .Greater }
+    }
+    if a.offset != b.offset { return if a.offset < b.offset { .Less } else { .Greater } }
+    .Equal
+}
+
+/// The union of sampled-offset lists, adding the counts of equal entries, in a fixed order.
+pub fn join_profiles(lists: [Vec<LearnedEntry>]) -> Vec<LearnedEntry> {
+    let all: Vec<LearnedEntry> = []
+    for list in lists { for entry in list { all.push(entry.clone()) } }
+    all.sort_by(entry_order)
+    let out: Vec<LearnedEntry> = []
+    for entry in all {
+        let last = out.len()
+        if last > 0 && entry_order(out[last - 1], entry) == .Equal {
+            out[last - 1].count = out[last - 1].count.saturating_add(entry.count)
+        } else { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// The compiled region whose block holds the instruction `entry` names, if any: the entry's
+/// section is one of `regions` (by identity and bytes) and its offset an instruction of a
+/// compiled block there.
+fn region_at(regions: [Region], hashes: [str], program: Program, entry: LearnedEntry) -> Option<u64> {
+    let section: u64 = 0
+    while section < regions.len && !names_section(regions[section], hashes[section], entry) { section += 1 }
+    if section == regions.len || entry.offset % 4 != 0 || section >= program.regions.len() { return .None }
+    let slot = entry.offset.to_u64() / 4
+    if slot >= program.regions[section].len() { return .None }
+    let first = 1u32 << program.region_bits
+    // Interior slots of a block hold 2; the block's first slot holds its region and block.
+    let start = slot
+    while program.regions[section][start] == 2 {
+        if start == 0 || slot - start == 64 { return .None }
+        start -= 1
+    }
+    let id = program.regions[section][start]
+    if id < first { return .None }
+    let index = ((id >> program.region_bits) - 1).to_u64()
+    let block = (id & (first - 1)).to_u64()
+    if index >= program.compiled.len() || block >= program.compiled[index].blocks.len() { return .None }
+    if slot < start + program.compiled[index].blocks[block].insns.len() { .Some(index) } else { .None }
+}
+
+/// What a profile selects.
+pub struct Selection {
+    pub tiers: Vec<Tier>
+    /// Whether any region is hot.
+    pub any_hot: bool
+    /// Profile entries that name an instruction of a compiled region, and the others.
+    pub used: u64
+    pub ignored: u64
+}
+
+/// The least sampled regions stay cold while together they hold less than one part in this many of
+/// the profile's samples (spec 05c section 2).
+const COLD_PART: u64 = 200
+
+/// Which regions the profile's sample counts make hot.
+pub fn hot_by_samples(samples: [Option<u64>]) -> Vec<bool> {
+    let hot: Vec<bool> = [count.is_some() for count in samples]
+    let order: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for at in 0..samples.len {
+        if samples[at] is .Some(count) {
+            order.push((count, at))
+            total = total.saturating_add(count)
+        }
+    }
+    order.sort()
+    // Rounded up.
+    let part = total / COLD_PART + (if total % COLD_PART == 0 { 0u64 } else { 1 })
+    let cold: u64 = 0
+    for (count, at) in order {
+        cold = cold.saturating_add(count)
+        if cold >= part { break }
+        hot[at] = false
+    }
+    hot
+}
+
+/// A region is hot when the profile gives it enough of the samples or the learned entries name an
+/// instruction in it (spec 05c sections 2 and 4).
+pub fn select_tiers(policy: Policy, regions: [Region], program: Program, profile: [LearnedEntry], learned: [LearnedEntry]) -> Selection {
+    let hashes: Vec<str> = [section_hash(r.bytes) for r in regions]
+    let samples: Vec<Option<u64>> = [.None for _ in program.compiled]
+    let used: u64 = 0
+    for entry in profile {
+        if region_at(regions, hashes, program, entry) is .Some(index) {
+            samples[index] = .Some((samples[index] ?? 0).saturating_add(entry.count))
+            used += 1
+        }
+    }
+    let hot = hot_by_samples(samples)
+    for entry in learned { if region_at(regions, hashes, program, entry) is .Some(index) { hot[index] = true } }
+    Selection {
+        tiers: [policy.tier(h) for h in hot]
+        any_hot: hot.contains(true)
+        used
+        ignored: profile.len - used
+    }
+}
+
+/// `profile` needs a hot region (spec 05c section 4). Without one the web default is `full` and
+/// says how to record a profile, and a title of a site with several is built `full` and says so:
+/// both give a line to print. A build of one title with an explicit policy stops.
+pub fn Selection.check(s: Selection, policy: Policy, is_default: bool, site: bool) -> Option<str> fails { BuildError } {
+    if !policy.needs_profile() || s.any_hot { return .None }
+    let used = s.used
+    let ignored = s.ignored
+    if is_default {
+        return .Some("play tiers: no profile marks a region hot ($used profile entries used, $ignored ignored), so this build is full; a profile of this disc would make the module smaller but slower: run a native Play v2 build of this disc with --play --headless --learn-entries --report <file> and pass the sampled-offsets.json it leaves in its .cache with --play-profile <file>")
+    }
+    if site {
+        return .Some("play tiers: no profile entry names this title's translated code ($used profile entries used, $ignored ignored); this title is built as without --play-tiers (full)")
+    }
+    fail BuildError { message: "--play-tiers ${policy.name()} needs a profile that names translated code, and this build has none ($used profile entries used, $ignored ignored). Record one with a run of a Play v2 build of this disc: alchemii-game <disc> --play --headless --learn-entries --report <file> adds its samples to the list in the cache beside the executable. Then build in the same directory, or pass that list with --play-profile <file>" }
+}
+
+fn Tier.index(t: Tier) -> u64 { if t == .Compact { 1 } else { 0 } }
+pub fn Tier.name(t: Tier) -> str { if t == .Compact { "compact" } else { "full" } }
+
+/// The selection record a tiered build leaves in its cache as JSON: the policy, the entry counts,
+/// and per compiled region its tier and its blocks as `[module, section, offset, instructions]`, so
+/// a check can find the named instruction in each hot region (spec 05c section 8 item 8(b)).
+pub fn Selection.record(s: Selection, policy: Policy, regions: [Region], program: Program) -> str {
+    let blocks: Vec<str> = ["" for _ in program.compiled]
+    let first = 1u32 << program.region_bits
+    for section in 0..program.regions.len() {
+        for slot in 0..program.regions[section].len() {
+            let id = program.regions[section][slot]
+            if id < first { continue }
+            let index = ((id >> program.region_bits) - 1).to_u64()
+            let count = program.compiled[index].blocks[(id & (first - 1)).to_u64()].insns.len()
+            if !blocks[index].is_empty() { blocks[index].push(",") }
+            blocks[index].push("[${regions[section].module},${regions[section].section.index},${4 * slot},$count]")
+        }
+    }
+    let out = "{\"ignored\":${s.ignored},\"policy\":\"${policy.name()}\",\"regions\":["
+    for at in 0..s.tiers.len() {
+        if at > 0 { out.push(",") }
+        out.push("{\"blocks\":[")
+        out.push(blocks[at])
+        out.push("],\"tier\":\"")
+        out.push(s.tiers[at].name())
+        out.push("\"}")
+    }
+    out.push("],\"used\":${s.used}}")
+    out
+}
+
+/// What a tier holds.
+@derive(Copy)
+pub struct TierCount { pub regions: u64 = 0, pub instructions: u64 = 0 }
+
+/// For full and compact.
+pub fn tier_counts(program: Program, tiers: [Tier]) -> [TierCount; 2] {
+    let counts = [TierCount {}; 2]
+    for at in 0..std.num.min(program.compiled.len(), tiers.len) {
+        counts[tiers[at].index()].regions += 1
+        counts[tiers[at].index()].instructions += program.compiled[at].instruction_count()
+    }
+    counts
+}
+
+/// A list a run wrote, or none if it is not one.
+pub fn read_entries(bytes: [u8]) -> Option<Vec<LearnedEntry>> {
+    let .Some(value) = gui.json.Value.parse(bytes) else { return .None }
+    let .Some(list) = value.as_list() else { return .None }
+    let out: Vec<LearnedEntry> = []
+    for item in list {
+        let .Some(module) = item.u64_at("module") else { return .None }
+        let .Some(section) = item.u64_at("section") else { return .None }
+        let .Some(offset) = item.u64_at("offset") else { return .None }
+        let .Some(count) = item.u64_at("count") else { return .None }
+        let .Some(hash) = item.text_at("section_sha256") else { return .None }
+        if module > 0xffff_ffff || section > 255 || offset > 0xffff_ffff { return .None }
+        out.push(LearnedEntry {
+            module: module.to_u32(), section: section.to_u8(), section_sha256: hash.to_owned(), offset: offset.to_u32(), count
+        })
+    }
+    .Some(move out)
+}

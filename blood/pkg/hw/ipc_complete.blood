@@ -1,0 +1,309 @@
+/// Completing requests: their writes, the descriptors they open and close, and their results.
+namespace hw
+
+/// Completes the oldest request that is due, or else does what the Bluetooth module has to do. Returns
+/// a disc read for the host, whose end `complete_read` takes.
+fn Transport.complete<S: render.Sink>(
+    mut t: Transport,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+    disc_present: bool,
+) -> Option<ReadRequest> needs { Host } {
+    if t.pending.is_empty() || t.pending[0].time > cx.time {
+        t.run_bluetooth(mut cx, services)
+        return .None
+    }
+    let .Some(due) = t.pending.try_remove(0) else { return .None }
+    let Due { pending, .. } = move due
+    let drive = pending.drive
+    let response = std.mem.replace(mut pending.response, .Host(.Immediate(0)))
+    if response is .Bluetooth(_) {
+        if move response is .Bluetooth(transfer) { t.complete_transfer(move pending, move transfer, mut cx, services) }
+        return .None
+    }
+    match response {
+        .Wii(done) => {
+            for write in done.writes { let _ = cx.write(write.address, write.data) }
+            assert !t.wii.is_empty()
+            match done.effect {
+                .Read(read) => t.wii[0].transferred(read, done.result == 1)
+                .TransferFailed => t.wii[0].failed_transfer()
+                .DriveError(error) => {
+                    if pending.number == 0x71 || pending.number == 0x8d { t.wii[0].failed_transfer() }
+                    t.wii[0].drive_error(error)
+                }
+                .Stop(action, argument) => cx.machine.requests.stop = .Some((action, argument))
+                _ => {}
+            }
+            t.finish(move pending, done.result, mut cx, services)
+        }
+        .Bluetooth(_) => {}
+        .Host(.Immediate(result)) => t.finish(move pending, result, mut cx, services)
+        .Host(.Delayed { result, .. }) => t.finish(move pending, result, mut cx, services)
+        .Host(.DiscRead { request, success, failure }) => {
+            await_read(mut cx, request.address, request.size.to_u64())
+            if cx.memory.read(request.address, request.size.to_u64()) is .Some(_) {
+                pending.response = .Host(.DiscRead { request, success, failure })
+                t.host_pending.clear()
+                t.host_pending.push(Due { time: cx.time, pending: move pending })
+                return .Some(request)
+            }
+            t.finish(move pending, failure, mut cx, services)
+        }
+    }
+    if drive {
+        t.drive_active -= 1
+        t.start_drive(mut cx, services, disc_present)
+    }
+    .None
+}
+
+/// Tells whether the host did the read that `complete` returned.
+fn Transport.complete_read<S: render.Sink>(mut t: Transport, ok: bool, mut cx: hw_dsp.Context<Board<S>>, services: Services) -> bool needs { Host } {
+    let .Some(due) = t.host_pending.try_pop() else { return false }
+    let Due { time, pending } = move due
+    cx.time = time
+    let result: i32 = 0
+    if pending.response is .Host(.DiscRead { success, failure, .. }) { result = if ok { success } else { failure } }
+    t.finish(move pending, result, mut cx, services)
+    true
+}
+
+fn Transport.run_bluetooth<S: render.Sink>(mut t: Transport, mut cx: hw_dsp.Context<Board<S>>, services: Services) needs { Host } {
+    let radio = Outlet.has_radio()
+    if !radio {
+        // The settings are the console's; the adapter asks for them only when a Remote needs them.
+        let console = std.mem.take(mut t.wii)
+        t.bluetooth.adapter.service_link_with_picture_settings(cx.time, cx.hz) { =>
+            if console.is_empty() { services.picture_defaults } else { console[0].picture_settings(services.picture_defaults) }
+        }
+        t.wii = move console
+        t.update_lights()
+    }
+    t.deliver_packet(true, radio, mut cx, services)
+    t.deliver_packet(false, radio, mut cx, services)
+    if radio {
+        let waits = t.bluetooth.first_read(true).is_some() || t.bluetooth.first_read(false).is_some()
+        t.bluetooth.poll = if waits { .Some(cx.time + std.num.max(cx.hz / 2000, 1).to_u64()) } else { .None }
+    }
+}
+
+/// Gives an event, or else a data packet, to the first request that waits for one.
+priv fn Transport.deliver_packet<S: render.Sink>(
+    mut t: Transport,
+    event: bool,
+    radio: bool,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+) needs { Host } {
+    let .Some(index) = t.bluetooth.first_read(event) else { return }
+    let packet = if radio { Outlet.receive_from_radio(event) } else if event { t.bluetooth.adapter.take_event(cx.time) } else {
+        t.bluetooth.adapter.take_bulk(cx.time)
+    }
+    let .Some(bytes) = move packet else { return }
+    let .Some(held) = t.bluetooth.waiting.try_remove(index) else { return }
+    let HeldRequest { pending, .. } = move held
+    let (address, length): (u32, u16) = match pending.response {
+        .Bluetooth(.EventRead { address, length }) | .Bluetooth(.BulkDataRead { address, length }) => (address, length)
+        _ => (0, 0)
+    }
+    let part = bytes[..std.num.min(bytes.len(), length.to_u64())]
+    if !part.is_empty() && !cx.write(address, part) {
+        t.finish(move pending, -4, mut cx, services)
+        return
+    }
+    if radio { Outlet.note_radio_delivery(event, part) }
+    t.finish(move pending, part.len().to_i32(), mut cx, services)
+}
+
+/// Does a request to the Bluetooth module.
+fn Transport.complete_transfer<S: render.Sink>(
+    mut t: Transport,
+    move pending: Pending,
+    move transfer: BluetoothTransfer,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+) needs { Host } {
+    let waits = match transfer {
+        .EventRead { .. } | .BulkRead | .BulkDataRead { .. } | .Removal => true
+        _ => false
+    }
+    if !t.is_open(pending, BLUETOOTH_PATH) {
+        t.finish(move pending, if waits { -6 } else { -4 }, mut cx, services)
+        return
+    }
+    let radio = Outlet.has_radio()
+    if waits {
+        if radio && !(transfer is .Removal) { t.bluetooth.poll = .Some(cx.time) }
+        pending.response = .Bluetooth(move transfer)
+        t.bluetooth.waiting.push(HeldRequest { due: cx.time, pending: move pending })
+        return
+    }
+    let result: i32 = match transfer {
+        .Close => {
+            if radio {
+                t.bluetooth.poll = .None
+                Outlet.clear_radio()
+            }
+            let waiting = std.mem.take(mut t.bluetooth.waiting)
+            for held in move waiting {
+                let HeldRequest { pending: left, .. } = move held
+                t.finish(move left, -6, mut cx, services)
+            }
+            0
+        }
+        .Hci(bytes) => if radio { Outlet.send_to_radio(true, bytes) } else {
+            if t.bluetooth.adapter.command_ready(cx.time, cx.hz, bytes) is .Some(notice) {
+                let (problem, opcode) = match notice {
+                    .UnknownOpcode(code) => ("unknown opcode", code)
+                    .BadLength(code) => ("bad command length", code)
+                }
+                Outlet.log_line("bluetooth $problem ${hex_text(opcode.to_u32(), 4)}")
+            }
+            bytes.len().to_i32()
+        }
+        .BulkPacket(bytes) => if radio { Outlet.send_to_radio(false, bytes) } else {
+            if t.bluetooth.adapter.has_present_remote() {
+                t.bluetooth.adapter.bulk_out(cx.time, cx.hz, bytes)
+                t.update_lights()
+            } else { t.bluetooth.report_dropped() }
+            bytes.len().to_i32()
+        }
+        .BulkOut(length) => {
+            t.bluetooth.report_dropped()
+            length.to_i32()
+        }
+        .PassThrough(length) => length.to_i32()
+        _ => 0
+    }
+    t.finish(move pending, result, mut cx, services)
+}
+
+fn Bluetooth.report_dropped(mut b: Bluetooth) needs { Host } {
+    if b.reported_bulk { return }
+    Outlet.log_line("bluetooth dropped outgoing bulk data")
+    b.reported_bulk = true
+}
+
+/// Restarts the system software (spec 03b section 4): every descriptor closes, files included.
+fn Transport.reload_ios(mut t: Transport) {
+    assert !t.wii.is_empty()
+    t.kept.clear()
+    for descriptor in std.mem.take(mut t.descriptors) {
+        if descriptor.file is .Some(file) { t.wii[0].storage.close(file) ?? () }
+    }
+    t.wii[0].reload_ios()
+}
+
+/// Opens or closes what the request asks for, and hands its result to the program.
+fn Transport.finish<S: render.Sink>(
+    mut t: Transport,
+    move pending: Pending,
+    given: i32,
+    mut cx: hw_dsp.Context<Board<S>>,
+    services: Services,
+) needs { Host } {
+    let result = given
+    if result >= 0 {
+        if pending.open_path is .Some(path) { result = t.open_descriptor(path, pending.open_mode, services) } else if pending.command == 2 {
+            result = t.close_descriptor(pending, result)
+        }
+    }
+    conclude(mut cx.machine, pending.observation, result, cx.time, "ipc time=${cx.time} ${pending.description} result=$result")
+    let words: Vec<u8> = []
+    if pending.valid_block {
+        words = bytes_of(8).to_vec()
+        words.append_copy(bytes_of(result.to_u32()).to_vec())
+        words.append_copy(bytes_of(pending.command).to_vec())
+    }
+    t.ready.push_back(Reply { address: pending.address, words: move words })
+    t.deliver(mut cx)
+}
+
+fn Transport.close_descriptor(mut t: Transport, pending: Pending, result: i32) -> i32 {
+    let .Some(seat) = t.seat(pending.fd) else { return -4 }
+    if t.descriptors[seat].generation != pending.generation { return -4 }
+    let .Some(closed) = t.descriptors.try_remove(seat) else { return -4 }
+    let .Some(file) = closed.file else { return result }
+    try {
+        t.wii[0].storage.close(file)?
+        0
+    } catch { error => error.code() }
+}
+
+/// Opens a device or a file. Returns its descriptor, or an error.
+fn Transport.open_descriptor(mut t: Transport, path: str, mode: u32, services: Services) -> i32 needs { Host } {
+    let stored = !services.has_device(path)
+    let (titles, radios, files) = (0u64, 0u64, 0u64)
+    for descriptor in t.descriptors {
+        if descriptor.path == TITLES_PATH { titles += 1 }
+        if descriptor.path == BLUETOOTH_PATH { radios += 1 }
+        if descriptor.path == FILES_PATH || descriptor.file.is_some() { files += 1 }
+    }
+    if path == TITLES_PATH && titles >= 3 { return -1016 }
+    if services.is_bluetooth(path) && radios != 0 { return -2 }
+    let fd: i32 = 0
+    while fd < 32 && t.seat(fd).is_some() { fd += 1 }
+    if fd == 32 { return -5 }
+    let file: Option<wii.storage.Handle> = .None
+    if (stored || path == FILES_PATH) && !t.wii.is_empty() {
+        if t.wii[0].fs_shutdown { return -119 }
+        if files >= 16 { return -109 }
+        if stored {
+            if mode < 1 || mode > 3 { return -101 }
+            try {
+                file = .Some(t.wii[0].storage.open(path, wii.storage.Access { read: mode & 1 != 0, write: mode & 2 != 0 })?)
+            } catch { error => return error.code() }
+        }
+    }
+    let at = std.slice.partition_point(t.descriptors) { other => other.fd < fd }
+    insert_at(mut t.descriptors, at, Descriptor { fd, path: path.clone(), generation: .Some(t.next_generation), file, mode: .Some(mode) })
+    t.next_generation += 1
+    fd
+}
+
+/// Delivers an answer that waited until the program asked for the next one.
+fn Transport.relaunch<S: render.Sink>(mut t: Transport, mut cx: hw_dsp.Context<Board<S>>) {
+    t.relaunch_at = .None
+    t.deliver(mut cx)
+}
+
+fn Transport.deliver<S: render.Sink>(mut t: Transport, mut cx: hw_dsp.Context<Board<S>>) {
+    if t.control & REPLY != 0 || t.delivered && !t.armed { return }
+    let .Some(reply) = t.ready.pop_front() else { return }
+    if !reply.words.is_empty() { let _ = cx.write(reply.address, reply.words) }
+    t.reply = reply.address
+    t.control |= REPLY
+    t.delivered = true
+    t.armed = false
+}
+
+// For the program around the hardware.
+
+/// Starts the title in progressive scan when it can: returns the byte that its settings then have.
+fn Transport.boot_progressive(mut t: Transport, progressive: bool) -> Option<u8> {
+    if t.wii.is_empty() { .None } else { t.wii[0].boot_progressive(progressive) }
+}
+
+fn Transport.install_channel(
+    mut t: Transport,
+    title: u64,
+    metadata: [u8],
+    ticket: [u8],
+    contents: [wii.services.Content],
+) -> () fails { wii.storage.Error } {
+    assert !t.wii.is_empty()
+    // What an installed title shares with others stays where they all find it.
+    let own: Vec<wii.services.Content> = []
+    for content in contents {
+        if content.shared is .Some(sha1) { if t.wii[0].has_shared_content(sha1) { continue } }
+        own.push(move content)
+    }
+    t.wii[0].install_channel(title, metadata, ticket, own)?
+}
+
+fn Transport.unknown_extension_keys(t: Transport) -> [u64; 4] {
+    let counts: [u64; 4] = [0; 4]
+    for index in 0..4u64 { counts[index] = t.bluetooth.adapter.peers[index].remote.unknown_extension_keys() }
+    counts
+}

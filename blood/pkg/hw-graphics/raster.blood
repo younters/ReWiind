@@ -1,0 +1,455 @@
+/// Draws in software, pixel by pixel. The reference for every other renderer.
+namespace hw_graphics
+
+/// Screen positions are in 1/16 pixels.
+priv const SUBPIXELS: i64 = 16
+
+/// Pixels `left..=right`, `top..=bottom`.
+@derive(Copy)
+priv struct Bounds { left: i64, right: i64, top: i64, bottom: i64 }
+
+priv fn scissor(state: gx.State) -> Bounds {
+    let offset = state.bp(0x59)
+    let (origin_x, origin_y) = ((offset & 1023).to_i64() * 2, ((offset >> 10) & 1023).to_i64() * 2)
+    let (low, high) = (state.bp(0x20), state.bp(0x21))
+    Bounds {
+        left: std.num.max((low >> 12).to_i64() - origin_x, 0)
+        right: std.num.min((high >> 12).to_i64() - origin_x, WIDTH.to_i64() - 1)
+        top: std.num.max((low & 4095).to_i64() - origin_y, 0)
+        bottom: std.num.min((high & 4095).to_i64() - origin_y, HEIGHT.to_i64() - 1)
+    }
+}
+
+@inline
+priv fn Bounds.is_empty(b: Bounds) -> bool { b.left > b.right || b.top > b.bottom }
+
+/// How one texture coordinate goes from vertices to texels.
+@derive(Copy)
+priv struct CoordinateScale { s: f64 = 0.0, t: f64 = 0.0, line_offset: f64 = 0.0, point_offset: f64 = 0.0 }
+
+/// Everything that is the same for all pixels of a draw.
+priv struct Shading {
+    bounds: Bounds
+    scales: [CoordinateScale; 8]
+    /// The texture coordinates in use, and those whose LOD is needed, one bit each.
+    coordinates: u32
+    lods: u32
+    lookups: [Lookup; 4]
+    indirect: [Indirect; 16]
+    samplers: Vec<Sampler>
+    combiner: pixel.Combiner
+    z_mode: u32
+    early_z: bool
+    z_texture: u32
+    z_offset: u32
+    alpha: u32
+    fog: pixel.Fog
+    colour: u32
+    destination_alpha: u32
+    format: PixelFormat
+    line_width: f32
+    point_width: f32
+}
+
+priv const TEXTURE_OFFSETS: [f64; 8] = [0.0, 0.0625, 0.125, 0.25, 0.5, 1.0, 0.0, 0.0]
+
+@derive(Copy)
+struct Drawn { pixels: u64 = 0, ignored_fog_range: bool = false }
+
+fn Renderer.draw_shapes(mut r: Renderer, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], guest: hw_dsp.Memory) -> Drawn {
+    let bounds = scissor(state)
+    if bounds.is_empty() { return Drawn {} }
+    let shapes = transform.transform(state, primitive, vertices)
+    if shapes.is_empty() { return Drawn {} }
+    let shading = Shading.prepare(state, bounds, r.registers, r.tmem, guest)
+    let ignored_fog_range = state.bp(0xec) & 1 != 0 && !r.fog_range_reported
+    if ignored_fog_range { r.fog_range_reported = true }
+    r.allocate_pixels()
+    let pixels: u64 = 0
+    for shape in shapes { pixels += shading.draw(shape, mut r.pixels) }
+    Drawn { pixels, ignored_fog_range }
+}
+
+priv fn Shading.prepare(state: gx.State, bounds: Bounds, registers: pixel.Registers, tmem: [u8], guest: hw_dsp.Memory) -> Shading {
+    let combiner = pixel.Combiner.new({ register => state.bp(register) }, registers)
+    let stages = combiner.stages()
+    let lookup_limit = lookup_count(state)
+    let lookups: [Lookup; 4] = [Lookup {}; 4]
+    let indirect: [Indirect; 16] = [Indirect {}; 16]
+    let samplers: Vec<Sampler> = []
+    for _ in 0..8u64 { samplers.push(Sampler {}) }
+    let (prepared, coordinates, lods): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..stages {
+        let input = combiner.stage_input(i)
+        let stage = Indirect.read(state, i, lookup_limit)
+        indirect[i] = stage
+        let maps: [(bool, u64, u64); 2] = [(input.enabled, input.map.to_u64(), input.coordinate.to_u64()), (false, 0, 0)]
+        if stage.lookup is .Some(index) {
+            if !lookups[index].used { lookups[index] = Lookup.read(state, index) }
+            maps[1] = (true, lookups[index].map, lookups[index].coordinate)
+        }
+        for entry in maps {
+            if entry.0 {
+                let map = entry.1
+                if prepared & (1u32 << map.to_u32()) == 0 {
+                    prepared |= 1u32 << map.to_u32()
+                    samplers[map] = Sampler.prepare(state, map, tmem, guest)
+                }
+                let bit = 1u32 << entry.2.to_u32()
+                coordinates |= bit
+                if samplers[map].needs_derivatives() { lods |= bit }
+            }
+        }
+    }
+    for i in 1..stages {
+        if indirect[i].adds_previous { coordinates |= 1u32 << combiner.stage_input(i - 1).coordinate.to_u32() }
+    }
+
+    let sizes = state.bp(0x22)
+    let scales: [CoordinateScale; 8] = [CoordinateScale {}; 8]
+    for i in 0..8u64 {
+        let s = state.bp(0x30 + 2 * i.to_u8())
+        let t = state.bp(0x31 + 2 * i.to_u8())
+        scales[i] = CoordinateScale {
+            s: ((s & 65535) + 1).to_f64()
+            t: ((t & 65535) + 1).to_f64()
+            line_offset: if s & (1 << 18) != 0 { TEXTURE_OFFSETS[((sizes >> 16) & 7).to_u64()] } else { 0.0 }
+            point_offset: if s & (1 << 19) != 0 { TEXTURE_OFFSETS[((sizes >> 19) & 7).to_u64()] } else { 0.0 }
+        }
+    }
+    let early_z = state.bp(0x43) & 64 != 0
+    Shading {
+        bounds, scales, coordinates, lods, lookups, indirect, samplers, combiner
+        z_mode: state.bp(0x40)
+        early_z
+        z_texture: if early_z { 0 } else { state.bp(0xf5) }
+        z_offset: state.bp(0xf4)
+        alpha: state.bp(0xf3)
+        fog: pixel.Fog.new([state.bp(0xee), state.bp(0xef), state.bp(0xf0), state.bp(0xf1), state.bp(0xf2)])
+        colour: state.bp(0x41)
+        destination_alpha: state.bp(0x42)
+        format: PixelFormat.read(state)
+        line_width: (sizes & 255).to_f32() / 6.0
+        point_width: ((sizes >> 8) & 255).to_f32() / 6.0
+    }
+}
+
+/// `across` runs over the width of a line or the sides of a point.
+@derive(Copy)
+priv struct Corner { point: transform.Point, across: [f64; 2] = [0.0; 2] }
+
+priv fn corner(point: transform.Point, x: f32, y: f32, across: [f64; 2]) -> Corner {
+    let moved = point
+    moved.x += x
+    moved.y += y
+    Corner { point: moved, across }
+}
+
+@derive(Copy, Eq)
+priv enum ShapeKind { Triangle, Line, Point }
+
+/// Returns how many pixels were drawn.
+priv fn Shading.draw(d: Shading, shape: transform.Shape, mut pixels: Vec<Pixel>) -> u64 {
+    match shape {
+        .Triangle(points) => d.triangle([Corner { point: points[0] }, Corner { point: points[1] }, Corner { point: points[2] }], .Triangle, mut pixels)
+        .Line(ends) => {
+            if d.line_width == 0.0 { return 0 }
+            let (a, b) = (ends[0], ends[1])
+            let half = d.line_width * 0.5
+            let wide = (a.x - b.x).abs() > (a.y - b.y).abs()
+            let (x, y): (f32, f32) = if wide { (0.0, half) } else { (half, 0.0) }
+            d.quad([
+                corner(a, -x, -y, [0.0, 0.0]), corner(b, -x, -y, [0.0, 0.0]),
+                corner(b, x, y, [1.0, 1.0]), corner(a, x, y, [1.0, 1.0]),
+            ], .Line, mut pixels)
+        }
+        .Point(p) => {
+            if d.point_width == 0.0 { return 0 }
+            let half = d.point_width * 0.5
+            d.quad([
+                corner(p, -half, -half, [0.0, 0.0]), corner(p, half, -half, [1.0, 0.0]),
+                corner(p, half, half, [1.0, 1.0]), corner(p, -half, half, [0.0, 1.0]),
+            ], .Point, mut pixels)
+        }
+    }
+}
+
+priv fn Shading.quad(d: Shading, corners: [Corner; 4], kind: ShapeKind, mut pixels: Vec<Pixel>) -> u64 {
+    let first = d.triangle([corners[0], corners[1], corners[2]], kind, mut pixels)
+    first + d.triangle([corners[0], corners[2], corners[3]], kind, mut pixels)
+}
+
+/// Bounded, so that edge products fit even for a malformed viewport.
+priv fn fixed_screen(v: f32) -> i64 {
+    let limit = 268435456.0
+    let fixed = std.f64.round(v.to_f64() * 16.0)
+    (if fixed < -limit { -limit } else if fixed > limit { limit } else { fixed }).to_i64()
+}
+
+/// Texels in 1/128, wrapped to 24 bits.
+@inline
+priv fn fixed_texture(v: f64) -> i32 {
+    let fixed = std.f64.floor(v * 128.0)
+    if fixed >= -8388608.0 && fixed < 8388608.0 { return fixed.to_i32() }
+    signed24((fixed - std.f64.trunc(fixed / 16777216.0) * 16777216.0).to_i32())
+}
+
+@inline
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let quotient = a / b
+    if a % b < 0 { quotient - 1 } else { quotient }
+}
+
+/// Positive on the inner side. `bias` leaves out pixels exactly on a right or bottom edge.
+@derive(Copy)
+priv struct Edge { dx: i64, dy: i64, start: i64, bias: i64 }
+
+priv fn edge_between(from: [i64; 2], to: [i64; 2]) -> Edge {
+    let (dx, dy) = (from[1] - to[1], to[0] - from[0])
+    Edge { dx, dy, start: -dx * from[0] - dy * from[1], bias: if dx > 0 || (dx == 0 && dy > 0) { 0 } else { -1 } }
+}
+
+@inline
+priv fn Edge.at(e: Edge, x: i64, y: i64) -> i64 { e.start + e.dx * x + e.dy * y }
+
+/// Pixels `first..=last` of a row.
+@derive(Copy)
+priv struct PixelSpan { first: i64, last: i64 }
+
+priv fn Edge.clip(e: Edge, row: i64, span: PixelSpan) -> PixelSpan {
+    let constant = e.at(8, row * SUBPIXELS + 8) + e.bias
+    let slope = e.dx * SUBPIXELS
+    if slope > 0 { return PixelSpan { first: std.num.max(span.first, -floor_div(constant, slope)), last: span.last } }
+    if slope < 0 { return PixelSpan { first: span.first, last: std.num.min(span.last, floor_div(constant, -slope)) } }
+    if constant < 0 { PixelSpan { first: 1, last: 0 } } else { span }
+}
+
+priv fn Shading.triangle(d: Shading, corners: [Corner; 3], kind: ShapeKind, mut pixels: Vec<Pixel>) -> u64 {
+    let corners = corners
+    let places: [[i64; 2]; 3] = [[0; 2]; 3]
+    for i in 0..3u64 { places[i] = [fixed_screen(corners[i].point.x), fixed_screen(corners[i].point.y)] }
+    let area = edge_between(places[0], places[1]).at(places[2][0], places[2][1])
+    if area == 0 { return 0 }
+    if area < 0 {
+        corners = [corners[0], corners[2], corners[1]]
+        places = [places[0], places[2], places[1]]
+    }
+    let (left, right) = covered(places[0][0], places[1][0], places[2][0])
+    let (top, bottom) = covered(places[0][1], places[1][1], places[2][1])
+    let bounds = Bounds {
+        left: std.num.max(d.bounds.left, left), right: std.num.min(d.bounds.right, right)
+        top: std.num.max(d.bounds.top, top), bottom: std.num.min(d.bounds.bottom, bottom)
+    }
+    if bounds.is_empty() { return 0 }
+    let edges: [Edge; 3] = [edge_between(places[1], places[2]), edge_between(places[2], places[0]), edge_between(places[0], places[1])]
+    let planes = Planes.new(d, corners, edges, if area < 0 { -area } else { area }, kind)
+    let count: u64 = 0
+    // Pixels are shaded in squares of four, which share their LODs.
+    let y = bounds.top & ~1i64
+    while y <= bounds.bottom {
+        let spans: [PixelSpan; 2] = [PixelSpan { first: WIDTH.to_i64(), last: -1 }; 2]
+        for row in 0..2u64 {
+            let line = y + row.to_i64()
+            if line >= bounds.top && line <= bounds.bottom {
+                let span = PixelSpan { first: bounds.left, last: bounds.right }
+                for edge in edges { span = edge.clip(line, span) }
+                if span.first <= span.last { spans[row] = span }
+            }
+        }
+        let x = std.num.min(spans[0].first, spans[1].first) & ~1i64
+        let last = std.num.max(spans[0].last, spans[1].last)
+        while x <= last {
+            let lods = planes.lods(x.to_f64(), y.to_f64(), d.lods)
+            for row in 0..2u64 {
+                let line = y + row.to_i64()
+                let column = std.num.max(spans[row].first, x)
+                while column <= std.num.min(spans[row].last, x + 1) {
+                    let at = line.to_u64() * WIDTH + column.to_u64()
+                    let target = pixels[at]
+                    if d.shade(mut target, planes, column.to_f64(), line.to_f64(), lods) { count += 1 }
+                    pixels[at] = target
+                    column += 1
+                }
+            }
+            x += 2
+        }
+        y += 2
+    }
+    count
+}
+
+/// The first and last pixel whose centre can lie between the coordinates.
+priv fn covered(a: i64, b: i64, c: i64) -> (i64, i64) {
+    let least = std.num.min(a, std.num.min(b, c))
+    let most = std.num.max(a, std.num.max(b, c))
+    (floor_div(least + 7, SUBPIXELS), floor_div(most - 8, SUBPIXELS))
+}
+
+@inline
+priv fn unpack(rgba: [u8; 4], z_texture: u32) -> u32 {
+    let (r, g, b, a) = (rgba[0].to_u32(), rgba[1].to_u32(), rgba[2].to_u32(), rgba[3].to_u32())
+    match z_texture & 3 {
+        0 => a
+        1 => a << 8 | r
+        _ => r << 16 | g << 8 | b
+    }
+}
+
+/// Returns whether the pixel passed its tests.
+priv fn Shading.shade(d: Shading, mut target: Pixel, planes: Planes, x: f64, y: f64, lods: [[i32; 2]; 8]) -> bool {
+    let depth = planes.z.at(x, y)
+    let z = (if depth < 0.0 { 0.0 } else if depth > 16777215.0 { 16777215.0 } else { depth }).to_u32()
+    if d.early_z && !target.depth_test(d.format, d.z_mode, z) { return false }
+    let coordinates: [[i32; 2]; 8] = [[0; 2]; 8]
+    let left = d.coordinates
+    while left != 0 {
+        let i = left.trailing_zeros().to_u64()
+        left &= left - 1
+        let st = planes.textures[i].at(x, y)
+        coordinates[i] = [fixed_texture(st[0]), fixed_texture(st[1])]
+    }
+    let looked_up: [[u8; 3]; 4] = [[0; 3]; 4]
+    for i in 0..4u64 {
+        let lookup = d.lookups[i]
+        if lookup.used {
+            let st = coordinates[lookup.coordinate]
+            let lod = lods[lookup.coordinate]
+            let texel = d.samplers[lookup.map].sample([st[0] >> lookup.shift[0].to_i32(), st[1] >> lookup.shift[1].to_i32()], std.num.max(
+                lod[0].saturating_sub(lookup.shift[0].to_i32() * 16), lod[1].saturating_sub(lookup.shift[1].to_i32() * 16)))
+            looked_up[i] = [texel[3], texel[2], texel[1]]
+        }
+    }
+    let texels: [[u8; 4]; 16] = [[255; 4]; 16]
+    let bumps: [u8; 16] = [0; 16]
+    let previous: [i32; 2] = [0; 2]
+    let stages = d.combiner.stages()
+    for i in 0..stages {
+        let input = d.combiner.stage_input(i)
+        let coordinate = input.coordinate.to_u64()
+        let st = coordinates[coordinate]
+        if d.indirect[i].active {
+            let texel: [u8; 3] = if d.indirect[i].lookup is .Some(index) { looked_up[index] } else { [0; 3] }
+            let (moved, bump) = d.indirect[i].apply(st, previous, texel)
+            st = moved
+            bumps[i] = bump
+        }
+        previous = st
+        if input.enabled { texels[i] = d.samplers[input.map.to_u64()].sample(st, std.num.max(lods[coordinate][0], lods[coordinate][1])) }
+    }
+    let raster: [[u8; 4]; 2] = [[0; 4]; 2]
+    for i in 0..2u64 {
+        for c in 0..4u64 { raster[i][c] = planes.colours[i][c].at(x, y).to_u8() }
+    }
+    let rgba = d.combiner.run(raster, texels, bumps)
+    if !pixel.alpha_test(d.alpha, rgba[3]) { return false }
+    if !d.early_z {
+        let operation = (d.z_texture >> 2) & 3
+        if (operation == 1 || operation == 2) && d.z_texture & 3 != 3 {
+            z = (unpack(texels[stages - 1], d.z_texture) + d.z_offset + (if operation == 1 { z } else { 0 })) & Z24
+        }
+        if !target.depth_test(d.format, d.z_mode, z) { return false }
+    }
+    if d.format != .Depth && d.colour & 24 != 0 {
+        let rgb = d.fog.apply(z, [rgba[0], rgba[1], rgba[2]])
+        let colour = pixel.output(d.colour, d.destination_alpha, [rgb[0], rgb[1], rgb[2], rgba[3]], target.colour(d.format))
+        target.write_colour(d.format, colour, d.colour)
+    }
+    true
+}
+
+/// A value that changes evenly over the screen.
+@derive(Copy)
+priv struct Plane { start: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+@inline
+priv fn Plane.at(p: Plane, x: f64, y: f64) -> f64 { p.start + p.dx * x + p.dy * y }
+
+@derive(Copy)
+priv struct TexturePlanes { s: Plane = Plane {}, t: Plane = Plane {}, q: Plane = Plane {}, w: Plane = Plane {}, across: [Plane; 2] = [Plane {}; 2] }
+
+@inline
+priv fn TexturePlanes.at(p: TexturePlanes, x: f64, y: f64) -> [f64; 2] {
+    let q = p.q.at(x, y)
+    let divisor = if q != 0.0 { q } else { p.w.at(x, y) }
+    [p.s.at(x, y) / divisor + p.across[0].at(x, y), p.t.at(x, y) / divisor + p.across[1].at(x, y)]
+}
+
+/// The LODs in 1/16 levels, by the change of each coordinate to the next pixel.
+priv fn TexturePlanes.lod(p: TexturePlanes, x: f64, y: f64) -> [i32; 2] {
+    let (origin, right, down) = (p.at(x, y), p.at(x + 1.0, y), p.at(x, y + 1.0))
+    let lods: [i32; 2] = [0; 2]
+    for i in 0..2u64 {
+        let step = std.f64.max((right[i] - origin[i]).abs(), (down[i] - origin[i]).abs())
+        lods[i] = std.f64.floor(std.f64.log2(step) * 16.0).to_i32()
+    }
+    lods
+}
+
+priv struct Planes { z: Plane, colours: [[Plane; 4]; 2], textures: [TexturePlanes; 8] }
+
+/// The weights of the first two corners, from which a plane through three values follows.
+@derive(Copy)
+priv struct Weights { start: [f64; 2], dx: [f64; 2], dy: [f64; 2], inverse_area: f64 }
+
+@inline
+priv fn Weights.plane(w: Weights, a: f64, b: f64, c: f64) -> Plane {
+    let (p, q) = (a - c, b - c)
+    Plane {
+        start: c + (p * w.start[0] + q * w.start[1]) * w.inverse_area
+        dx: (p * w.dx[0] + q * w.dx[1]) * w.inverse_area
+        dy: (p * w.dy[0] + q * w.dy[1]) * w.inverse_area
+    }
+}
+
+priv fn Planes.new(d: Shading, corners: [Corner; 3], edges: [Edge; 3], area: i64, kind: ShapeKind) -> Planes {
+    let weights = Weights {
+        start: [edges[0].at(8, 8).to_f64(), edges[1].at(8, 8).to_f64()]
+        dx: [(edges[0].dx * SUBPIXELS).to_f64(), (edges[1].dx * SUBPIXELS).to_f64()]
+        dy: [(edges[0].dy * SUBPIXELS).to_f64(), (edges[1].dy * SUBPIXELS).to_f64()]
+        inverse_area: 1.0 / area.to_f64()
+    }
+    let (a, b, c) = (corners[0].point, corners[1].point, corners[2].point)
+    let inverse_w: [f64; 3] = [1.0 / a.w.to_f64(), 1.0 / b.w.to_f64(), 1.0 / c.w.to_f64()]
+    let planes = Planes {
+        z: weights.plane(a.z.to_f64(), b.z.to_f64(), c.z.to_f64())
+        colours: [[Plane {}; 4]; 2]
+        textures: [TexturePlanes {}; 8]
+    }
+    for i in 0..2u64 {
+        for n in 0..4u64 { planes.colours[i][n] = weights.plane(a.colours[i][n].to_f64(), b.colours[i][n].to_f64(), c.colours[i][n].to_f64()) }
+    }
+    let left = d.coordinates
+    while left != 0 {
+        let i = left.trailing_zeros().to_u64()
+        left &= left - 1
+        let scale = d.scales[i]
+        let offset = match kind {
+            .Triangle => 0.0
+            .Line => scale.line_offset
+            .Point => scale.point_offset
+        }
+        let (s, t, u) = (a.textures[i], b.textures[i], c.textures[i])
+        planes.textures[i] = TexturePlanes {
+            s: weights.plane(s[0].to_f64() * inverse_w[0] * scale.s, t[0].to_f64() * inverse_w[1] * scale.s, u[0].to_f64() * inverse_w[2] * scale.s)
+            t: weights.plane(s[1].to_f64() * inverse_w[0] * scale.t, t[1].to_f64() * inverse_w[1] * scale.t, u[1].to_f64() * inverse_w[2] * scale.t)
+            q: weights.plane(s[2].to_f64() * inverse_w[0], t[2].to_f64() * inverse_w[1], u[2].to_f64() * inverse_w[2])
+            w: weights.plane(inverse_w[0], inverse_w[1], inverse_w[2])
+            across: [
+                weights.plane(corners[0].across[0] * offset, corners[1].across[0] * offset, corners[2].across[0] * offset),
+                weights.plane(corners[0].across[1] * offset, corners[1].across[1] * offset, corners[2].across[1] * offset),
+            ]
+        }
+    }
+    planes
+}
+
+priv fn Planes.lods(p: Planes, x: f64, y: f64, mask: u32) -> [[i32; 2]; 8] {
+    let lods: [[i32; 2]; 8] = [[0; 2]; 8]
+    let left = mask
+    while left != 0 {
+        let i = left.trailing_zeros().to_u64()
+        left &= left - 1
+        lods[i] = p.textures[i].lod(x, y)
+    }
+    lods
+}

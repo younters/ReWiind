@@ -1,0 +1,279 @@
+/// Opening a game library and running it.
+namespace player
+
+extern service Loader {
+    fn dlopen(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlerror() -> Option<std.ffi.Ptr<u8>> = "dlerror"
+}
+
+const KEY: machine.Key<Tape> = machine.Key { hot: std.hot.box_key<Vec<machine.Machine<Tape>>>() }
+
+// What `machine.Addresses` calls.
+
+@c_fn("alchemii_machine_address")
+pub fn address_of(items: std.ffi.Ptr<u8>, count: std.ffi.CSize) -> u64 { items.raw() }
+
+@c_fn("alchemii_machine_record_address")
+pub fn address_of_record(record: std.ffi.Ptr<u8>) -> u64 { record.raw() }
+
+@derive(Eq, Show)
+pub struct Failed { pub reason: str }
+
+/// RTLD_NOW.
+priv const NOW: i32 = 2
+
+/// Loads the library and gives its descriptor. It stays loaded.
+priv fn open_library(path: str) -> u64 needs { Loader, std.Unsafe } fails { Failed } {
+    let library = provide { std.mem.Arena } {
+        try { Loader.dlopen(std.ffi.CStr.from_str(path)?, NOW) } catch { std.Malformed { .. } => 0 }
+    }
+    if library == 0 { fail Failed { reason: "$path cannot be loaded" } }
+    let game = Loader.dlsym(library, c"alchemii_game")
+    if game == 0 { fail Failed { reason: "$path is not a game library" } }
+    let _ = machine.connect_pages(Loader.dlsym(library, c"alchemii_direct_pages"))
+    game
+}
+
+pub enum Rendering { Software, Mirror, External }
+
+pub struct Options {
+    pub library: str = ""
+    pub disc: str = ""
+    pub fields: u64 = machine.NEVER
+    pub cycles: u64 = machine.NEVER
+    /// Prints every `step` cycles from this cycle on.
+    pub from: u64 = machine.NEVER
+    pub step: u64 = 200_000
+    pub render: Rendering = .External
+    pub interpret: bool = false
+    /// Compiles hot code that the library does not have.
+    pub jit: bool = false
+    pub registers: bool = false
+    /// Prints only the milliseconds of every 300 fields, and digests nothing.
+    pub timed: bool = false
+    pub commands: (u64, u64)
+    /// Where to write the state at a cycle.
+    pub save_time: u64 = machine.NEVER
+    pub save_path: str = ""
+}
+
+/// Everything that a session needs from the system.
+pub bundle System = { Loader, Functions, machine.Addresses, machine.Regions, std.Unsafe, jit.Blocks, machine.BlockMemory, machine.GuestViews, Files }
+bundle Files = { disc.Reading, std.os.Libc, std.sys.Fs, std.sys.Clock }
+
+fn say(line: str) needs { std.os.Libc } fails { Failed } {
+    try { std.os.print("$line\n")? } catch { std.os.Errno { .. } => fail Failed { reason: "the output is closed" } }
+}
+
+/// Plays the disc, and prints a line at each field.
+pub fn play(options: Options) -> () needs { System } fails { Failed, disc.Error } {
+    let game = open_library(options.library)?
+    let loaded = try {
+        machine.connect(game, functions())?
+        machine.read_game(game)?
+    } catch { refused => fail Failed { reason: refused.message() } }
+    let title = disc.Disc.open(options.disc)?
+    let identity = title.metadata.identity
+    if identity.identifier != loaded.identifier || identity.disc_number != loaded.disc_number || identity.revision != loaded.revision {
+        fail Failed { reason: "the library is for ${loaded.identifier}, the disc is ${identity.identifier}" }
+    }
+
+    let seen = match std.hot.try_box_new<Vec<Seen>>([Seen { digests: !options.timed }]) { .Ok(handle) => handle, .Err(_) => fail Failed { reason: "no memory" } }
+    // The record must stay where it is.
+    let records = [machine.Record.new(machine.Clock.new(loaded.config.core_hz, loaded.config.bus_hz, loaded.config.cycles_per_instruction))]
+    let mode: hw_graphics.Mode = match options.render { .Software => .Software, .Mirror => .Mirror, .External => .External }
+    provide { hw.Outlet = Watching(seen), gx.Answers = gx.AtOnce } {
+        let context = machine.hardware_context(loaded.config, mode, Tape.new(!options.timed, options.commands.0, options.commands.1))
+        // As `Settings::resolved_hardware` for `--play`.
+        let setup = boot.Setup {
+            hardware: hw.Config { video_mode: if loaded.config.pal { 1 } else { 0 }, cable_type: 1, progressive: true }
+            play: true
+        }
+        machine.start(mut records[0], machine.Machine.new(loaded.config, hw.Hardware.new(setup.hardware, [], boot.disc_size(title), move context)))
+        records[0].own.host = seen
+        set_up(mut records[0], mut title, setup, options, move loaded, Functions.unbound_region().raw())?
+        if options.jit { start_blocks(mut records[0]) }
+        run(mut records[0], mut title, seen, options)?
+        give_back(mut records[0])
+        machine.finish(mut records[0], KEY)
+    }
+}
+
+/// Puts the title and its code in the machine.
+priv fn set_up(
+    mut record: machine.Record, mut title: disc.Disc, setup: boot.Setup, options: Options, move loaded: machine.Game, unbound: u64
+) -> () needs { disc.Reading, machine.Addresses, machine.GuestViews } fails { Failed } {
+    let problem: str = machine.on_loan(mut record, KEY) { mut held, mut record =>
+        try {
+            boot.boot(mut held[0], mut record, mut title, setup)?
+            ""
+        } catch {
+            disc.Error { message, .. } => message
+            boot.Refused { reason } => reason
+        }
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+    problem = machine.on_loan(mut record, KEY) { mut held, mut record =>
+        held[0].open_view(mut record)
+        let refused = try { held[0].install(record.cpu, loaded.interface, loaded.sections)?; "" } catch { machine.WrongInterface { reason } => reason }
+        held[0].set_calls(record.cpu, loaded.functions, loaded.block_lengths, unbound)
+        held[0].set_fallback(options.interpret)
+        held[0].publish(mut record)
+        refused
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+}
+
+priv fn start_blocks(mut record: machine.Record) needs { Functions, machine.Addresses } {
+    let helpers = helpers()
+    machine.on_loan(mut record, KEY) { mut held, mut _record => held[0].start_blocks(helpers) }
+}
+
+priv fn give_back(mut record: machine.Record) needs { machine.Addresses, machine.BlockMemory, machine.GuestViews } {
+    machine.on_loan(mut record, KEY) { mut held, mut record =>
+        held[0].stop_blocks()
+        held[0].close_view(mut record)
+    }
+}
+
+/// The registers that are not in memory, in a fixed order.
+priv fn registers(cpu: ppc.Cpu) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..32 { all.push(cpu.gpr[i].to_u64()) }
+    for i in 0..32 { all.push(cpu.fpr[i][0]); all.push(cpu.fpr[i][1]) }
+    let others: [u32; 7] = [cpu.pc, cpu.cr, cpu.lr, cpu.ctr, cpu.xer, cpu.fpscr, cpu.msr]
+    for value in others { all.push(value.to_u64()) }
+    for i in 0..16 { all.push(cpu.sr[i].to_u64()) }
+    for i in 0..1024 { all.push(cpu.spr[i].to_u64()) }
+    all
+}
+
+priv fn hex16(value: u64) -> str { std.text.fmt_hex_u64(value, 16) }
+
+/// What `run` prints: the fields so far, and the line.
+priv fn describe(mut record: machine.Record, handle: u64, fields: u64) -> str needs { machine.Addresses } {
+    let hash = START
+    for value in registers(record.cpu) { hash = mix(hash, value) }
+    let time = record.time
+    let pc = std.text.fmt_hex_u64(record.cpu.pc.to_u64(), 8)
+    let translated = record.translated
+    let machine_part = machine.on_loan(mut record, KEY) { mut held, mut _record =>
+        let memory = held[0].devices.cx.memory
+        let (one, two) = (digest(START, memory.mem1.all()), digest(START, memory.mem2.all()))
+        let drawn = held[0].devices.cx.machine.graphics[0].change_sink({ mut tape => "${tape.commands} ${tape.bytes} ${hex16(tape.hash)}" })
+        "memory ${hex16(one)} ${hex16(two)} code $translated ${held[0].counts.interpreted} port ${held[0].port[0].bytes} drawn $drawn"
+    }
+    let host_part = with_seen(handle, { mut held =>
+        "pictures ${hex16(held[0].pictures)} sound ${held[0].blocks} ${hex16(held[0].sound)}"
+    })
+    "field $fields time $time pc $pc registers ${hex16(hash)} $machine_part $host_part"
+}
+
+priv fn stop_text(stop: machine.Stop) -> str {
+    match stop {
+        .Budget | .Waiting(_) => ""
+        .Halted(code) => "Halted $code"
+        .Stm(action, argument) => "Stm $action $argument"
+        .Launch(title) => "Launch $title"
+        .Fatal(reason) => "Fatal $reason"
+        .FormatRefused(path) => "FormatRefused $path"
+        .LaunchDisc(code) => "LaunchDisc ${std.bytes.load_u32_be(code[0..4], 0)}"
+    }
+}
+
+priv fn run(mut record: machine.Record, mut title: disc.Disc, handle: u64, options: Options) -> ()
+    needs { machine.BlockRunner, disc.Reading, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { Failed }
+{
+    let shown: u64 = 0
+    let started = std.sys.Clock.now()
+    let saved = false
+    loop {
+        let fine = record.time >= options.from
+        let end = options.cycles
+        if options.from > record.time { end = std.num.min(end, options.from) }
+        if options.save_time > record.time { end = std.num.min(end, options.save_time) }
+        let slice: u64 = if fine { options.step } else { 200_000 }
+        let stop = machine.run(mut record, KEY, std.num.min(end - record.time, slice))
+        complete_wii_reads(mut record, mut title)
+        let lines = with_seen(handle, { mut held => std.mem.take(mut held[0].lines) })
+        for line in lines { say("log $line")? }
+        let (notes, drawn_fields) = machine.on_loan(mut record, KEY) { mut held, mut _record =>
+            let notes = std.mem.take(mut held[0].diagnostics)
+            let (listed, fields) = held[0].devices.cx.machine.graphics[0].change_sink({ mut tape => (std.mem.take(mut tape.lines), tape.fields) })
+            for line in listed { notes.push(line.clone()) }
+            (notes, fields)
+        }
+        for line in notes { say(if std.text.starts_with(line, "command") { line.clone() } else { "note $line" })? }
+        let fields = if options.render is .External { drawn_fields } else { with_seen(handle, { mut held => held[0].fields }) }
+        let waits = stop is .Waiting(_)
+        let ends = !(stop is .Budget || waits) || fields >= options.fields || record.time >= options.cycles
+        if options.timed {
+            if ends || (fields != shown && fields % 300 == 0) {
+                say("timed $fields ${(std.sys.Clock.now() - started) / 1_000_000}")?
+                started = std.sys.Clock.now()
+            }
+            shown = fields
+        } else if fine || ends || fields != shown {
+            say(describe(mut record, handle, fields))?
+            if options.registers {
+                let text = "registers"
+                for value in registers(record.cpu) { text = "$text ${std.text.fmt_hex_u64(value, 1)}" }
+                say(text)?
+            }
+            if options.jit {
+                let counts = machine.on_loan(mut record, KEY) { mut held, mut _record => held[0].blocks.jit[0].stats() }
+                let text = "blocks"
+                for count in counts.list() { text = "$text $count" }
+                say(text)?
+            }
+            shown = fields
+        }
+        if !saved && !waits && record.time >= options.save_time {
+            save(mut record, options.save_path)?
+            saved = true
+        }
+        if stop is .Waiting(request) { complete_read(mut record, mut title, request)? }
+        else if !(stop is .Budget) { say("stop ${stop_text(stop)}")? }
+        with_seen(handle, { mut held => { held[0].frame = false } })
+        if ends { return }
+    }
+}
+
+priv fn complete_read(mut record: machine.Record, mut title: disc.Disc, request: hw.ReadRequest) -> ()
+    needs { hw.Host, machine.Addresses, disc.Reading } fails { Failed }
+{
+    let bytes: Vec<u8> = Vec.zeroed_u8(request.size.to_u64())
+    let problem = ""
+    try { title.read(request.offset, mut bytes)? } catch { disc.Error { message, .. } => problem = message }
+    let refused = machine.on_loan(mut record, KEY) { mut held, mut record =>
+        try {
+            held[0].complete_read(mut record.cpu, if problem.is_empty() { .Some(bytes) } else { .None }, problem)?
+            ""
+        } catch { machine.Refused { reason } => reason }
+    }
+    if !refused.is_empty() { fail Failed { reason: refused } }
+}
+
+priv fn complete_wii_reads(mut record: machine.Record, mut title: disc.Disc) needs { hw.Host, machine.Addresses, disc.Reading } {
+    let reads = machine.on_loan(mut record, KEY) { mut held, mut _record => held[0].devices.wii_reads() }
+    for (id, read) in reads {
+        let bytes: Vec<u8> = Vec.zeroed_u8(read.size.to_u64())
+        let done = true
+        match read.source {
+            .Raw => title.read_wii_unencrypted(read.offset, mut bytes)
+            .Partition(partition) => {
+                try { title.read_wii_partition(partition, read.offset, mut bytes)? } catch { disc.Error { .. } => done = false }
+            }
+        }
+        let data: Option<Vec<u8>> = if done { .Some(bytes) } else { .None }
+        machine.on_loan(mut record, KEY) { mut held, mut record => held[0].complete_wii_read(mut record.cpu, id, move data) }
+    }
+}
+
+priv fn save(mut record: machine.Record, path: str) -> () needs { hw.Host, machine.Addresses, std.sys.Fs } fails { Failed } {
+    let state = machine.on_loan(mut record, KEY) { mut held, mut record =>
+        try { held[0].save_state(mut record)? } catch { machine.Refused { .. } => [] }
+    }
+    try { std.sys.Fs.write(path, state)? } catch { std.sys.IoError { .. } => fail Failed { reason: "cannot write $path" } }
+}

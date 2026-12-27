@@ -1,0 +1,755 @@
+/// Dry runs: the processor runs ahead in a trial that can be undone, to find the next step whose
+/// effects the CPU could see. A later sync adopts the steps instead of running them again.
+namespace hw_dsp
+
+/// The longest dry run, in slots, and the shortest that a budget shrinks to.
+const HORIZON_STEPS: u32 = 4096
+const MIN_HORIZON_STEPS: u32 = 128
+/// The slots between the points at which a sync can adopt a part of a dry run.
+const CHECKPOINT_STEPS: u32 = 128
+
+/// The registers that a dry run can change without a hazard. Other stored registers are in the
+/// journal of writes, on top of the real ones.
+priv struct DryRegisters {
+    accelerator: accelerator.Accelerator
+    dma_control: u16
+    dsp_address: u16
+    main_high: u16
+    main_low: u16
+    out_high: u16
+}
+
+/// A write to a register. A missing old value differs from a zero when proving a recurrence.
+@derive(Copy)
+priv struct RegisterWrite {
+    address: u16
+    old: Option<u16>
+    value: u16
+}
+
+/// Stores one of the registers with a field. Returns its old value, or `.None` for any other.
+fn DryRegisters.swap(mut regs: DryRegisters, address: u16, value: u16) -> Option<u16> {
+    match address {
+        DSCR => .Some(std.mem.replace(mut regs.dma_control, value))
+        DSPA => .Some(std.mem.replace(mut regs.dsp_address, value))
+        DSMAH => .Some(std.mem.replace(mut regs.main_high, value))
+        DSMAL => .Some(std.mem.replace(mut regs.main_low, value))
+        DMBH => .Some(std.mem.replace(mut regs.out_high, value))
+        _ => .None
+    }
+}
+
+/// Undoes the writes after the first `kept`.
+fn DryRegisters.undo(mut regs: DryRegisters, mut writes: Vec<RegisterWrite>, kept: u64) {
+    let at = writes.len()
+    while at > kept {
+        at -= 1
+        let _ = regs.swap(writes[at].address, writes[at].old ?? 0)
+    }
+    writes.truncate(kept)
+}
+
+fn DryRegisters.adopt(dry: DryRegisters, mut regs: Registers, writes: [RegisterWrite]) {
+    regs.accelerator = dry.accelerator
+    regs.dma_control = dry.dma_control
+    regs.dsp_address = dry.dsp_address
+    regs.main_high = dry.main_high
+    regs.main_low = dry.main_low
+    regs.out_high = dry.out_high
+    for write in writes {
+        let has_field = match write.address {
+            DSCR | DSPA | DSMAH | DSMAL | DMBH => true
+            _ => false
+        }
+        if !has_field { regs.stored.put(write.address.to_u64(), write.value) }
+    }
+}
+
+/// The bus of a dry run. Anything that the CPU could see, or that depends on what the CPU may
+/// change, sets `hazard` instead of happening.
+priv struct DryBus {
+    registers: DryRegisters
+    /// Lent by the unit during the run.
+    stored: Table<u16>
+    aux: Vec<u8>
+    wii: bool
+    inputs: MailRegisters
+    raised: u8
+    hazard: bool
+    writes: Vec<RegisterWrite>
+    accelerator_changes: u32
+    /// The state before the current step.
+    marked_writes: u64
+    marked_accelerator: Option<accelerator.Accelerator>
+    marked_raised: u8
+    /// The processor before the current step, at 0 when `is_marked`. Its space is lent by the unit.
+    marks: Vec<dsp.Mark>
+    is_marked: bool
+}
+
+/// The mailboxes as the program reads them. They stay the same through a dry run.
+@derive(Copy)
+priv struct MailRegisters {
+    cpu_high: u16
+    cpu_low: u16
+    dsp_high: u16
+    dsp_low: u16
+}
+
+fn DryBus.keep_accelerator(mut bus: DryBus) {
+    bus.accelerator_changes += 1
+    if bus.marked_accelerator is .None { bus.marked_accelerator = .Some(bus.registers.accelerator) }
+}
+
+fn DryBus.mark_step(mut bus: DryBus) {
+    bus.marked_writes = bus.writes.len()
+    bus.marked_accelerator = .None
+    bus.marked_raised = bus.raised
+    bus.is_marked = true
+}
+
+fn DryBus.rewind_step(mut bus: DryBus) {
+    bus.registers.undo(mut bus.writes, bus.marked_writes)
+    if bus.marked_accelerator is .Some(state) { bus.registers.accelerator = state }
+    bus.marked_accelerator = .None
+    bus.raised = bus.marked_raised
+    bus.hazard = false
+}
+
+fn DryBus.stored_value(bus: DryBus, address: u16) -> Option<u16> {
+    let at = bus.writes.len()
+    while at != 0 {
+        at -= 1
+        if bus.writes[at].address == address { return .Some(bus.writes[at].value) }
+    }
+    if bus.stored.find(address.to_u64()) is .Some(seat) { .Some(bus.stored.values[seat]) } else { .None }
+}
+
+/// Whether the registers written since the write numbered `from` have their old values again.
+fn DryBus.writes_restored(bus: DryBus, from: u64) -> bool {
+    let seen: [u64; 4] = [0; 4]
+    for i in from..bus.writes.len() {
+        let write = bus.writes[i]
+        let index = (write.address & 0xff).to_u64()
+        let bit = 1u64 << (index % 64)
+        if seen[index / 64] & bit == 0 && bus.stored_value(write.address) != write.old { return false }
+        seen[index / 64] |= bit
+    }
+    true
+}
+
+impl dsp.Bus for DryBus {
+    fn read_register(mut bus: DryBus, address: u16) -> u16 {
+        if accelerator.Accelerator.owns(address) {
+            if accelerator.Accelerator.touches_memory_on_read(address) {
+                if bus.wii {
+                    // The CPU may write the samples in main memory meanwhile.
+                    bus.hazard = true
+                    return 0
+                }
+                bus.keep_accelerator()
+            }
+            let (value, overflow) = bus.registers.accelerator.read(address, AuxSamples { bytes: bus.aux })
+            if overflow is .Some(kind) { bus.raised |= 1u8 << kind.level() }
+            return value
+        }
+        match address {
+            DSCR => bus.registers.dma_control
+            DSPA => bus.registers.dsp_address
+            DSMAH => bus.registers.main_high
+            DSMAL => bus.registers.main_low
+            DIRQ | DSBL => 0
+            CMBH => bus.inputs.cpu_high
+            DMBH => bus.inputs.dsp_high
+            DMBL => bus.inputs.dsp_low
+            CMBL => {
+                // Reading a waiting mail takes it.
+                if bus.inputs.cpu_high & PENDING != 0 { bus.hazard = true }
+                bus.inputs.cpu_low
+            }
+            _ => bus.stored_value(address) ?? 0
+        }
+    }
+
+    fn write_register(mut bus: DryBus, address: u16, value: u16) {
+        if accelerator.Accelerator.owns(address) {
+            if accelerator.Accelerator.touches_memory_on_write(address) {
+                bus.hazard = true
+                return
+            }
+            bus.keep_accelerator()
+            let unused = RawWrite {}
+            let _ = bus.registers.accelerator.write(address, value, mut unused)
+            return
+        }
+        match address {
+            CMBH | CMBL => { return }
+            DMBL => {
+                bus.hazard = true
+                return
+            }
+            DIRQ => {
+                if value & 1 != 0 { bus.hazard = true }
+                return
+            }
+            _ => {}
+        }
+        let stored = if address == DSCR { value & ~4 } else if address == DMBH { value & ~PENDING } else { value }
+        let old = bus.registers.swap(address, stored)
+        if old is .None { old = bus.stored_value(address) }
+        bus.writes.push(RegisterWrite { address, old, value: stored })
+    }
+
+    fn take_interrupts(mut bus: DryBus) -> u8 {
+        let raised = bus.raised
+        bus.raised = 0
+        raised
+    }
+
+    fn dma(mut bus: DryBus, length: u16, mut instructions: [u16], mut data: [u16]) { bus.hazard = true }
+
+    fn dma_changes_instruction_memory(bus: DryBus) -> bool { false }
+}
+
+/// A dry run that a sync may adopt. Until then the processor is at `to`, while `next_step` still
+/// says `from`: adopt it or roll it back before anything else uses the processor.
+priv struct Adoptable {
+    from: u64
+    to: u64
+    registers: DryRegisters
+    trial: dsp.Trial
+}
+
+/// Storage for dry runs, and what they learned.
+priv struct DryScratch {
+    writes: Vec<RegisterWrite> = []
+    /// One at most.
+    marks: Vec<dsp.Mark> = []
+    /// `TrialEdges.recent` between runs, one at most.
+    recent: Vec<RecurrenceMark> = []
+    log: DryLog = DryLog {}
+    /// Points within the adoptable run, in order, for a sync that comes before its end.
+    checkpoints: Vec<Checkpoint> = []
+    wait_phase: Option<WaitPhase> = .None
+    budget: u32 = HORIZON_STEPS
+}
+
+/// The state between two slots of a dry run.
+priv struct Checkpoint {
+    cycle: u64
+    core: dsp.Mark
+    log: DryLogMark
+    writes: u64
+    accelerator: accelerator.Accelerator
+}
+
+/// Where the program is in a proven wait loop: at its head, or in a round that ends at `tail`.
+@derive(Copy, Eq)
+priv enum WaitPhase {
+    Head
+    Remainder { tail: u64 }
+}
+
+/// What the steps of a dry run add to the reports.
+priv struct DryLog {
+    interrupts_taken: u64 = 0
+    rom: Vec<DryRomVisit> = []
+    events: Vec<dsp.Event> = []
+}
+
+/// A visit to a ROM routine, with its record when it is the first.
+priv struct DryRomVisit {
+    address: u16
+    first: Option<RomVisit>
+}
+
+@derive(Copy)
+priv struct DryLogMark {
+    interrupts: u64 = 0
+    rom: u64 = 0
+    events: u64 = 0
+}
+
+fn DryLog.mark(log: DryLog) -> DryLogMark {
+    DryLogMark { interrupts: log.interrupts_taken, rom: log.rom.len(), events: log.events.len() }
+}
+
+fn DryLog.rewind(mut log: DryLog, mark: DryLogMark) {
+    log.interrupts_taken = mark.interrupts
+    log.rom.truncate(mark.rom)
+    log.events.truncate(mark.events)
+}
+
+/// A state that repeats every `period` slots from `start` on, until an input changes.
+@derive(Copy)
+priv struct Recurrence {
+    start: u64
+    period: u64
+}
+
+/// A state of a dry run, to compare later ones with.
+priv struct RecurrenceMark {
+    pc: u16
+    cycle: u64
+    steps: u32
+    core: dsp.Mark
+    log: DryLogMark
+    writes: u64
+    accelerator_changes: u32
+    raised: u8
+}
+
+fn RecurrenceMark.new(core: dsp.Core, bus: DryBus, log: DryLog, cycle: u64, steps: u32) -> RecurrenceMark {
+    RecurrenceMark {
+        pc: core.pc(),
+        cycle,
+        steps,
+        core: core.trial_mark(),
+        log: log.mark(),
+        writes: bus.writes.len(),
+        accelerator_changes: bus.accelerator_changes,
+        raised: bus.raised,
+    }
+}
+
+/// `RecurrenceMark.new` over an older one.
+fn RecurrenceMark.renew(mut mark: RecurrenceMark, core: dsp.Core, bus: DryBus, log: DryLog, cycle: u64, steps: u32) {
+    mark.pc = core.pc()
+    mark.cycle = cycle
+    mark.steps = steps
+    core.mark_over(mut mark.core)
+    mark.log = log.mark()
+    mark.writes = bus.writes.len()
+    mark.accelerator_changes = bus.accelerator_changes
+    mark.raised = bus.raised
+}
+
+/// Whether the state is the same as at the mark, with nothing to report in between.
+fn RecurrenceMark.repeats(mark: RecurrenceMark, core: dsp.Core, bus: DryBus, log: DryLog, cycle: u64, steps: u32) -> bool {
+    cycle - mark.cycle == (steps - mark.steps).to_u64() * PERIOD && log.rom.len() == mark.log.rom
+        && log.events.len() == mark.log.events && log.interrupts_taken == mark.log.interrupts
+        && bus.accelerator_changes == mark.accelerator_changes && bus.raised == mark.raised
+        && core.trial_matches(mark.core) && bus.writes_restored(mark.writes)
+}
+
+/// Samples states at backward edges, at doubling distances. Every loop has such an edge, so a sample
+/// taken in the loop repeats once it is kept for a whole period. A prefix stops where the next
+/// sample is due or the last one may repeat, and counts the edges between.
+priv struct TrialEdges {
+    recent: Vec<RecurrenceMark>
+    /// Whether `recent` has the sample of this run, at 0, and not only space.
+    has_recent: bool = false
+    count: u32 = 0
+    next_sample: u32 = 1
+}
+
+impl dsp.EdgeFilter for TrialEdges {
+    @inline
+    fn stop(mut edges: TrialEdges, core: dsp.Core) -> bool {
+        if edges.count + 1 == edges.next_sample { return true }
+        if edges.has_recent && edges.recent[0].pc == core.pc() && core.state_matches(edges.recent[0].core) { return true }
+        edges.count += 1
+        false
+    }
+
+    /// A state can equal the sample's only when its loop counter does, so repeats at the sample's PC
+    /// stop before the one that leaves that counter.
+    @inline
+    fn passable(mut edges: TrialEdges, core: dsp.Core, repeats: u32) -> u32 {
+        let passable = std.num.min(repeats, edges.next_sample - edges.count - 1)
+        if edges.has_recent && edges.recent[0].pc == core.pc() {
+            let equal_after = core.loop_counter().wrapping_sub(edges.recent[0].core.loop_counter()).to_u32()
+            if equal_after != 0 && equal_after <= passable { passable = equal_after - 1 }
+        }
+        passable
+    }
+
+    @inline
+    fn passed(mut edges: TrialEdges, count: u32) { edges.count += count }
+}
+
+/// Stops at every edge, or at none.
+priv struct AllEdges { stops: bool }
+
+impl dsp.EdgeFilter for AllEdges {
+    @inline
+    fn stop(mut edges: AllEdges, core: dsp.Core) -> bool { edges.stops }
+
+    @inline
+    fn passable(mut edges: AllEdges, core: dsp.Core, repeats: u32) -> u32 { if edges.stops { 0 } else { repeats } }
+}
+
+@derive(Copy, Eq)
+priv enum DryStep {
+    Done
+    /// A sync would treat this step differently. It is undone.
+    Stop
+    /// Nothing of this run can be used.
+    Abort
+}
+
+/// What a dry run found. Without `usable`, it has nothing to adopt.
+@derive(Copy)
+priv struct TrialResult {
+    usable: bool
+    to: u64
+    /// The state at `to` repeats after so many slots.
+    period: Option<u64>
+    steps: u32
+}
+
+fn Unit.rollback_trial(mut u: Unit) {
+    let .Some(run) = u.adoptable.try_pop() else { return }
+    u.core[0].end_trial(run.trial)
+}
+
+/// Forgets the horizon after a change to the DSP's state or to anything that a step reads.
+fn Unit.invalidate_horizon(mut u: Unit) {
+    u.rollback_trial()
+    u.horizon = .None
+    u.recurrence = .None
+    u.dry.wait_phase = .None
+    if !u.running_program() { u.dry.budget = HORIZON_STEPS }
+}
+
+fn DryScratch.increase_budget(mut dry: DryScratch) { dry.budget = std.num.min(2 * dry.budget, HORIZON_STEPS) }
+
+/// Shrinks the next runs when a sync cuts this one short.
+fn DryScratch.reduce_budget(mut dry: DryScratch, from: u64, time: u64) {
+    let elapsed = time.saturating_sub(from) / PERIOD + 1
+    let wanted = std.num.clamp(2 * elapsed, MIN_HORIZON_STEPS.to_u64(), HORIZON_STEPS.to_u64())
+    dry.budget = std.num.min(dry.budget, wanted.to_u32())
+}
+
+/// The cycle of the first step from `step` on that could do something the CPU sees before its next
+/// access to the DSP. Steps before it touch only what the CPU reaches through registers, and those
+/// accesses bring the DSP up to date first.
+fn Unit.find_horizon(mut u: Unit, step: u64, wii: bool, device_event: u64) -> u64 {
+    // A device event syncs the DSP, so running past the next one is wasted.
+    let slots = device_event.saturating_sub(step) / PERIOD + 1
+    let budget = std.num.min(slots, u.dry.budget.to_u64()).to_u32()
+    let horizon = u.dry_run(step, wii, budget) ?? step
+    u.horizon = .Some(horizon)
+    u.horizon_from = .Some(step)
+    horizon
+}
+
+fn Unit.dry_run(mut u: Unit, step: u64, wii: bool, budget: u32) -> Option<u64> {
+    u.rollback_trial()
+    if u.core.is_empty() { return .None }
+    // Its list leaves the unit, not the core, whose bytes would be copied.
+    let cores = std.mem.take(mut u.core)
+    let log = std.mem.replace(mut u.dry.log, DryLog {})
+    log.rewind(DryLogMark {})
+    let checkpoints = std.mem.take(mut u.dry.checkpoints)
+    checkpoints.clear()
+    let writes = std.mem.take(mut u.dry.writes)
+    writes.clear()
+    let bus = DryBus {
+        registers: DryRegisters {
+            accelerator: u.registers.accelerator,
+            dma_control: u.registers.dma_control,
+            dsp_address: u.registers.dsp_address,
+            main_high: u.registers.main_high,
+            main_low: u.registers.main_low,
+            out_high: u.registers.out_high,
+        },
+        stored: std.mem.replace(mut u.registers.stored, Table.new<u16>()),
+        aux: std.mem.take(mut u.aux),
+        wii,
+        inputs: MailRegisters {
+            cpu_high: u.cpu_mail_high(),
+            cpu_low: u.to_low,
+            dsp_high: u.dsp_mail_high(),
+            dsp_low: u.dsp_mail_low(),
+        },
+        raised: 0,
+        hazard: false,
+        writes: move writes,
+        accelerator_changes: 0,
+        marked_writes: 0,
+        marked_accelerator: .None,
+        marked_raised: 0,
+        marks: std.mem.take(mut u.dry.marks),
+        is_marked: false,
+    }
+    let edges = TrialEdges { recent: std.mem.take(mut u.dry.recent) }
+    let trial = cores[0].begin_trial()
+    let result = trial_steps(mut cores[0], mut bus, u.execution.irom, mut log, mut checkpoints, mut edges, step, budget)
+    let DryBus { registers, stored, aux, writes: made, marks, .. } = move bus
+    u.dry.marks = move marks
+    u.dry.recent = std.mem.take(mut edges.recent)
+    u.registers.stored = move stored
+    u.aux = move aux
+    if result.usable && result.to > step {
+        u.adoptable.push(Adoptable { from: step, to: result.to, registers: move registers, trial: move trial })
+    } else {
+        cores[0].end_trial(trial)
+    }
+    u.core = move cores
+    u.dry.log = move log
+    u.dry.checkpoints = move checkpoints
+    u.dry.writes = move made
+    u.statistics.runs += 1
+    u.statistics.steps += result.steps.to_u64()
+    if !result.usable { return .None }
+    let .Some(period) = result.period else {
+        u.recurrence = .None
+        return .Some(result.to)
+    }
+    u.recurrence = .Some(Recurrence { start: result.to, period })
+    u.dry.increase_budget()
+    .Some(u64.MAX)
+}
+
+/// Runs from `step` until a step that a sync would treat differently, a proven period, or the budget.
+priv fn trial_steps(
+    mut core: dsp.Core,
+    mut bus: DryBus,
+    known_rom: Table<RomVisit>,
+    mut log: DryLog,
+    mut checkpoints: Vec<Checkpoint>,
+    mut edges: TrialEdges,
+    step: u64,
+    budget: u32,
+) -> TrialResult {
+    // Only the CPU raises level 7, so without it now, no step can take it.
+    let external = core.pending(7)
+    let cycle = step
+    let first = RecurrenceMark.new(core, bus, log, cycle, 0)
+    let completed: u32 = 0
+    // A prefix that stopped before a slot leaves that slot to the next pass.
+    let step_next = false
+    let next_checkpoint = CHECKPOINT_STEPS
+    while completed < budget {
+        if completed >= next_checkpoint {
+            checkpoints.push(Checkpoint {
+                cycle,
+                core: core.trial_mark(),
+                log: log.mark(),
+                writes: bus.writes.len(),
+                accelerator: bus.registers.accelerator,
+            })
+            next_checkpoint = completed + CHECKPOINT_STEPS
+        }
+        let previous = core.pc()
+        let ran: u32 = 0
+        if external || step_next {
+            step_next = false
+        } else {
+            let available = (u64.MAX - cycle) / PERIOD
+            let limit = std.num.min((std.num.min(budget, next_checkpoint) - completed).to_u64(), available).to_u32()
+            let (count, last, event, stopped) = core.run_iram_prefix(mut bus, limit, first.pc, mut edges)
+            ran = count
+            step_next = ran != 0 && stopped
+            if ran != 0 {
+                previous = last
+                cycle += ran.to_u64() * PERIOD
+                completed += ran
+                match event {
+                    .None => {}
+                    .Unassigned { .. } | .StackRange { .. } => log.events.push(event)
+                    _ => { bus.hazard = true }
+                }
+                // Nothing in a prefix should stop a run, and it could not be undone alone.
+                if bus.hazard { return TrialResult { usable: false, to: cycle, period: .None, steps: completed } }
+            }
+        }
+        if ran == 0 {
+            completed += 1
+            let done = if previous >= 0x8000 && previous <= 0x8fff {
+                dry_rom_step(mut core, mut bus, known_rom, mut log, mut cycle, external)
+            } else {
+                dry_instruction(mut core, mut bus, mut log, mut cycle, external)
+            }
+            if done != .Done {
+                return TrialResult { usable: done == .Stop, to: cycle, period: .None, steps: completed }
+            }
+        }
+        // It stopped after a slot without an edge, or after an edge that it counted.
+        if step_next { continue }
+        let pc = core.pc()
+        let backward = pc <= previous
+        // After the first backward edge, a forward one can return to the start from below.
+        if !backward && (edges.count == 0 || pc != first.pc) { continue }
+        if pc == first.pc && first.repeats(core, bus, log, cycle, completed) {
+            log.rewind(first.log)
+            return TrialResult { usable: true, to: first.cycle, period: .Some(completed.to_u64()), steps: completed }
+        }
+        if !backward { continue }
+        if edges.has_recent && pc == edges.recent[0].pc && edges.recent[0].repeats(core, bus, log, cycle, completed) {
+            // The state is also the one at the sample, so adopt it there, without the reports since.
+            log.rewind(edges.recent[0].log)
+            let period = (completed - edges.recent[0].steps).to_u64()
+            return TrialResult { usable: true, to: edges.recent[0].cycle, period: .Some(period), steps: completed }
+        }
+        edges.count += 1
+        if edges.count == edges.next_sample {
+            if edges.recent.is_empty() { edges.recent.push(RecurrenceMark.new(core, bus, log, cycle, completed)) }
+            else { edges.recent[0].renew(core, bus, log, cycle, completed) }
+            edges.has_recent = true
+            edges.next_sample = edges.next_sample.saturating_mul(2)
+        }
+    }
+    TrialResult { usable: true, to: cycle, period: .None, steps: budget }
+}
+
+/// One step, with the reports that a sync would make for it.
+priv fn dry_instruction(mut core: dsp.Core, mut bus: DryBus, mut log: DryLog, mut cycle: u64, external: bool) -> DryStep {
+    let pc = core.pc()
+    let external_pending = external && core.pending(7)
+    let log_mark = log.mark()
+    bus.is_marked = false
+    let marks = std.mem.take(mut bus.marks)
+    let (event, may_poll) = core.step_dry(mut bus, mut marks) { _state, mut bus => bus.mark_step() }
+    bus.marks = move marks
+    let result: DryStep = if bus.hazard {
+        .Stop
+    } else if !(event is .None) {
+        finish_dry_event(mut core, mut log, mut cycle, event)
+    } else if may_poll && core.pc() <= pc && dry_poll_wait(mut core, bus, pc) {
+        .Stop
+    } else {
+        advance_cycle(mut cycle, 1)
+    }
+    if result != .Stop {
+        if external_pending && !core.pending(7) { log.interrupts_taken += 1 }
+        return result
+    }
+    // A step that stops without a mark can only be undone with the whole run.
+    if !bus.is_marked { return .Abort }
+    core.rewind(bus.marks[0])
+    bus.rewind_step()
+    log.rewind(log_mark)
+    .Stop
+}
+
+/// Whether the program is now in a wait loop, which a sync schedules in its own way.
+priv fn dry_poll_wait(mut core: dsp.Core, bus: DryBus, pc: u16) -> bool {
+    let inputs = dsp.PollInputs {
+        cpu_mail_high: bus.inputs.cpu_high,
+        dsp_mail_high: bus.inputs.dsp_high,
+        dma_control: bus.registers.dma_control,
+        aram_dma_mask: bus.stored_value(AMDM) ?? 0,
+    }
+    core.poll_period(pc, { => inputs }).is_some()
+}
+
+priv fn finish_dry_event(mut core: dsp.Core, mut log: DryLog, mut cycle: u64, event: dsp.Event) -> DryStep {
+    match event {
+        .Rom { address } => {
+            let .Some(routine) = dsp.RomRoutine.at(address) else { return .Stop }
+            if routine is .Loader | .SwitchProgram { return .Stop }
+            core.mix(routine)
+            core.rom_return()
+            advance_cycle(mut cycle, routine.instructions().to_u64())
+        }
+        .Halted => .Stop
+        .None => advance_cycle(mut cycle, 1)
+        _ => {
+            log.events.push(event)
+            advance_cycle(mut cycle, 1)
+        }
+    }
+}
+
+@inline
+priv fn advance_cycle(mut cycle: u64, slots: u64) -> DryStep {
+    if cycle > u64.MAX - slots * PERIOD { return .Abort }
+    cycle += slots * PERIOD
+    .Done
+}
+
+/// A step in the ROM's address range. A first visit is recorded with the state before the step.
+priv fn dry_rom_step(
+    mut core: dsp.Core,
+    mut bus: DryBus,
+    known_rom: Table<RomVisit>,
+    mut log: DryLog,
+    mut cycle: u64,
+    external: bool,
+) -> DryStep {
+    let visit: Option<DryRomVisit> = .None
+    if core.instruction_address() is .Some(address) {
+        let seen = known_rom.contains(address.to_u64()) || std.slice.any(log.rom, { visit => visit.address == address })
+        visit = .Some(DryRomVisit { address, first: if seen { .None } else { .Some(first_visit(core, cycle)) } })
+    }
+    let result = dry_instruction(mut core, mut bus, mut log, mut cycle, external)
+    if result != .Stop {
+        if move visit is .Some(entry) { log.rom.push(DryRomVisit { address: entry.address, first: entry.first.clone() }) }
+    }
+    result
+}
+
+priv fn first_visit(core: dsp.Core, cycle: u64) -> RomVisit {
+    RomVisit {
+        count: 0,
+        first_cycle: cycle,
+        caller: core.caller(),
+        call_stack: core.call_stack(),
+        registers: [core.register(i.to_u8()) for i in 0..32u64],
+    }
+}
+
+/// Adopts the whole run. Returns the cycle it reached.
+fn Unit.commit_dry_run<M: Machine>(mut u: Unit, mut cx: Context<M>) -> u64 {
+    let .Some(run) = u.adoptable.try_pop() else { return u64.MAX }
+    if u.recurrence is .None { u.dry.increase_budget() }
+    u.core[0].commit_trial()
+    run.registers.adopt(mut u.registers, u.dry.writes)
+    u.execution.instructions += (run.to - run.from) / PERIOD
+    u.report_dry_run(mut cx)
+    run.to
+}
+
+/// Adopts the run up to the last checkpoint before the sync's time. Returns the cycle it reached.
+fn Unit.commit_dry_checkpoint<M: Machine>(mut u: Unit, mut cx: Context<M>) -> u64 {
+    let .Some(run) = u.adoptable.try_pop() else { return u64.MAX }
+    let time = cx.time
+    let reached = std.slice.partition_point(u.dry.checkpoints) { point => point.cycle - PERIOD <= time }
+    u.dry.checkpoints.truncate(reached)
+    let .Some(point) = u.dry.checkpoints.try_pop() else { return u64.MAX }
+    u.core[0].rewind(point.core)
+    u.core[0].commit_trial()
+    let registers = move run.registers
+    registers.undo(mut u.dry.writes, point.writes)
+    registers.accelerator = point.accelerator
+    registers.adopt(mut u.registers, u.dry.writes)
+    u.execution.instructions += (point.cycle - run.from) / PERIOD
+    u.dry.log.rewind(point.log)
+    u.report_dry_run(mut cx)
+    point.cycle
+}
+
+/// Makes the reports of the adopted steps.
+fn Unit.report_dry_run<M: Machine>(mut u: Unit, mut cx: Context<M>) {
+    let log = std.mem.replace(mut u.dry.log, DryLog {})
+    u.execution.cpu_interrupts_taken += log.interrupts_taken
+    for visit in log.rom {
+        let address = visit.address.to_u64()
+        if visit.first is .Some(first) {
+            if !u.execution.irom.contains(address) { u.execution.irom.put(address, first.clone()) }
+        }
+        if u.execution.irom.find(address) is .Some(seat) { u.execution.irom.values[seat].count += 1 }
+    }
+    for event in log.events { u.report_event(event, mut cx) }
+    log.rewind(DryLogMark {})
+    u.dry.log = move log
+}
+
+/// Notes the first use of each unassigned instruction word, and each wrapped stack.
+fn Unit.report_event<M: Machine>(mut u: Unit, event: dsp.Event, mut cx: Context<M>) {
+    match event {
+        .Unassigned { address, word } => {
+            if u.execution.unassigned.contains(word.to_u64()) { return }
+            u.execution.unassigned.put(word.to_u64(), address)
+            Machine.log_line(mut cx.machine, "DSP unassigned word ${hex(word.to_u32(), 4)} at ${hex(address.to_u32(), 4)}")
+        }
+        .StackRange { register } => {
+            if insert_sorted(mut u.execution.stack_range, register.to_u32()) {
+                Machine.log_line(mut cx.machine, "DSP stack register $register wrapped")
+            }
+        }
+        _ => {}
+    }
+}

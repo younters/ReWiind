@@ -1,0 +1,468 @@
+/// Condition fields as the two numbers that were compared, in Play v2 direct functions.
+///
+/// Every compare makes four bits of the condition register, and that takes some six instructions. The branch behind it
+/// needs none of them, and mostly the next compare overwrites them. But a block may end its slice before it starts, and
+/// that rare way out writes the whole register: at a block with two ways in, such as the head of a loop, the word had to be
+/// complete on both. So a compare leaves its operands in locals, and the four bits are made where somebody reads them.
+///
+/// `Func.fields.held` has the fields that are operands here; the local `cr` has the others, and what the held ones were
+/// before. `want` says for each block which fields its ways in should leave as operands. It is only a guess at what is
+/// cheap: every edge brings the fields into the state that the block expects. A way in that has a field in the word sets
+/// `WORD` in its first operand, and who makes the bits looks there.
+///
+/// The fourth bit of a field is a copy of the summary overflow bit at the compare. It is read when the bits are made, so
+/// whatever may change that bit makes them first.
+namespace recompiler
+
+/// In the first operand, which has 64 bits for this: the field is in the word.
+priv const WORD: str = "4294967296"
+const ALL_FIELDS: u32 = 0xff
+
+@derive(std.Default)
+struct Fields {
+    on: bool
+    held: u32
+    /// Those of them compared in this block: they are no `WORD`.
+    here: u32
+    /// Those of them compared as signed numbers.
+    signed: u32
+    want: Vec<u32>
+    want_signed: Vec<u32>
+    /// All that need locals.
+    any: u32
+    /// Whether the instruction being written has replaced a field that was held: before its end nothing may leave the function,
+    /// for nobody has the bits any more.
+    replacing: bool
+    /// At the shared abort, where each way there has left its own register with the summary overflow bit.
+    joined: bool
+}
+
+priv fn field_bit(field: u8) -> u32 { 1u32 << field.to_u32() }
+
+/// What an instruction does with the fields: those whose bits it reads, those it replaces, and the one it leaves as
+/// operands, with whether they are signed. `all` if the summary overflow bit may change.
+@derive(Copy, std.Default)
+priv struct FieldUse { reads: u32, writes: u32, compared: Option<(u8, bool)>, all: bool }
+
+priv fn field_use(op: ppc.Op) -> FieldUse {
+    let none = FieldUse.default()
+    match op {
+        .Compare { field, signed, .. } => FieldUse { compared: .Some((field, signed)), ..none }
+        .Assign(assign) => FieldUse { compared: if assign.record { .Some((0, true)) } else { .None }, all: assign.overflow, ..none }
+        .Rotate { record: true, .. } => FieldUse { compared: .Some((0, true)), ..none }
+        .CrBit { dst, a, b, .. } => FieldUse { reads: field_bit(dst / 4) | field_bit(a / 4) | field_bit(b / 4), ..none }
+        .CrField { dst, src } => FieldUse { reads: field_bit(src), writes: field_bit(dst), ..none }
+        .Special { special: .Cr, write, .. } => if write { FieldUse { writes: ALL_FIELDS, ..none } } else { FieldUse { reads: ALL_FIELDS, ..none } }
+        .Special { special: .CrMask(mask), .. } => {
+            let writes: u32 = 0
+            for field in 0..8u8 { if mask.to_u32() & (0x80u32 >> field.to_u32()) != 0 { writes |= field_bit(field) } }
+            FieldUse { writes, ..none }
+        }
+        .Special { special: .XerToCr(field), .. } => FieldUse { writes: field_bit(field), all: true, ..none }
+        .Special { special: .Spr(1), write: true, .. } => FieldUse { all: true, ..none }
+        .Float(op) if op.op is .Compare { .. } => FieldUse { writes: field_bit(op.dst >> 2), ..none }
+        .Float(op) if op.record || op.op is .MoveStatusField => FieldUse { all: true, ..none }
+        .Branch(branch) if branch.options & 16 == 0 => FieldUse { reads: field_bit(branch.condition / 4), ..none }
+        _ => none
+    }
+}
+
+/// What a block does with the fields that it finds, and which it leaves as operands.
+@derive(Copy, std.Default)
+priv struct BlockFields { reads: u32, writes: u32, made: u32, signed: u32, compared: u32, all: bool, leaves: bool }
+
+priv fn block_fields(block: RegionBlock) -> BlockFields {
+    let b = BlockFields.default()
+    for ins in block.insns {
+        let use = field_use(ins.op)
+        b.reads |= use.reads & ~b.writes
+        if use.all {
+            b.all = true
+            b.made = 0
+        }
+        b.writes |= use.writes
+        b.made &= ~(use.writes | use.reads)
+        if use.compared is .Some((field, signed)) {
+            let bit = field_bit(field)
+            b.compared |= bit
+            b.writes |= bit
+            b.made |= bit
+            b.signed = if signed { b.signed | bit } else { b.signed & ~bit }
+        }
+    }
+    if block.insns.len() == 0 { return b }
+    if block.last_op() is .Branch(branch) {
+        // The branch behind a compare takes its operands.
+        if branch.options & 16 == 0 {
+            let bit = field_bit(branch.condition / 4)
+            for ins in block.insns[..block.insns.len() - 1] {
+                let use = field_use(ins.op)
+                if use.writes & bit != 0 { b.made &= ~bit }
+                if use.compared is .Some((field, _)) && field_bit(field) == bit { b.made |= bit }
+            }
+        }
+        if branch.link {
+            b.all = true
+            b.made = 0
+        }
+        b.leaves = block.branch_target.is_none()
+    }
+    b.leaves = b.leaves || block.fallthrough_target.is_none()
+    b
+}
+
+/// Decides for each block which fields should come as operands: those that some way in has compared, if the block and
+/// what follows overwrite them before anybody reads the bits. A way out of the function reads them all.
+fn fields_plan(unit: CompiledRegion) -> Fields {
+    let count = unit.blocks.len()
+    let blocks = [block_fields(block) for block in unit.blocks]
+    let next: Vec<Vec<u64>> = [direct_successors(unit.blocks, index) for index in 0..count]
+    let read: Vec<u32> = [b.reads for b in blocks]
+    let left: Vec<u32> = [(if b.leaves || b.all { ALL_FIELDS } else { 0u32 }) & ~b.writes for b in blocks]
+    let changed = true
+    while changed {
+        changed = false
+        for back in 0..count {
+            let index = count - 1 - back
+            for to in next[index] {
+                let reads = read[index] | (read[to] & ~blocks[index].writes)
+                let leaves = left[index] | (left[to] & ~blocks[index].writes)
+                if reads != read[index] || leaves != left[index] { changed = true }
+                read[index] = reads
+                left[index] = leaves
+            }
+        }
+    }
+    let plan = Fields { on: true, want: Vec.filled(count, 0u32), want_signed: Vec.filled(count, 0u32), ..Fields.default() }
+    let mixed: Vec<u32> = Vec.filled(count, 0u32)
+    changed = true
+    while changed {
+        changed = false
+        for index in 0..count {
+            let b = blocks[index]
+            let passed = if b.all { 0u32 } else { plan.want[index] & ~(b.writes | b.reads) }
+            let held = passed | b.made
+            let signed = (plan.want_signed[index] & passed) | (b.signed & b.made)
+            for to in next[index] {
+                let wanted = held & ~read[to] & ~left[to]
+                let both = wanted & plan.want[to] & (signed ^ plan.want_signed[to])
+                let gone = mixed[to] | both
+                let new = (plan.want[to] | wanted) & ~gone
+                if new != plan.want[to] || gone != mixed[to] {
+                    plan.want_signed[to] = (plan.want_signed[to] & plan.want[to]) | (signed & wanted & ~plan.want[to])
+                    plan.want[to] = new
+                    mixed[to] = gone
+                    changed = true
+                }
+            }
+        }
+    }
+    for index in 0..count { plan.any |= plan.want[index] | blocks[index].compared }
+    plan
+}
+
+/// The locals, with every field in the word.
+fn Func.fields_allocas(mut f: Func) {
+    if f.fields.any == 0 { return }
+    f.line("%abort_held = alloca i32")
+    f.line("%abort_xer = alloca i32")
+    f.set("i32", "abort_held", "0")
+    for field in 0..8u8 {
+        if f.fields.any & field_bit(field) == 0 { continue }
+        f.line("%c${field}a = alloca i64")
+        f.line("%c${field}b = alloca i32")
+        f.set("i64", "c${field}a", WORD)
+        f.set("i32", "c${field}b", "0")
+    }
+}
+
+fn Func.fields_enter_block(mut f: Func, index: u64) {
+    if !f.fields.on { return }
+    f.fields.held = f.fields.want[index]
+    f.fields.signed = f.fields.want_signed[index]
+    f.fields.here = 0
+    f.fields.replacing = false
+}
+
+fn Func.hold_field(mut f: Func, field: u8, a: str, b: str, signed: bool) {
+    let bit = field_bit(field)
+    let wide = f.value("zext i32 $a to i64")
+    f.set("i64", "c${field}a", wide)
+    f.set("i32", "c${field}b", b)
+    f.fields.held |= bit
+    f.fields.here |= bit
+    f.fields.signed = if signed { f.fields.signed | bit } else { f.fields.signed & ~bit }
+    f.precise.dirty |= DIRTY_CR
+}
+
+/// The condition register with the bits of these fields made. Changes no local.
+fn Func.condition_word(mut f: Func, fields: u32) -> str {
+    let word = f.read_local(.Cr)
+    for field in 0..8u8 {
+        let bit = field_bit(field)
+        if f.fields.held & fields & bit == 0 { continue }
+        let wide = f.get("i64", "c${field}a")
+        let a = f.value("trunc i64 $wide to i32")
+        let b = f.get("i32", "c${field}b")
+        let made = f.placed_field(word, field, a, b, f.fields.signed & bit != 0)
+        word = if f.fields.here & bit != 0 { made } else {
+            let there = f.value("icmp uge i64 $wide, $WORD")
+            f.value("select i1 $there, i32 $word, i32 $made")
+        }
+    }
+    word
+}
+
+/// Makes the bits of these fields in the word, on this path only: what is held stays as it is for others.
+fn Func.write_fields(mut f: Func, fields: u32) {
+    if f.fields.held & fields == 0 { return }
+    let word = f.condition_word(fields)
+    f.set("i32", "cr", word)
+}
+
+/// On the way to the shared abort: says which fields are held, for there the bits are made for all such ways.
+fn Func.leave_fields(mut f: Func) {
+    if f.fields.any == 0 { return }
+    // No compiler takes this line (`Func.misfit`).
+    if f.fields.replacing { f.text.push("  misfit in block ${f.block}: leaves the function while it replaces a field\n") }
+    f.set("i32", "abort_held", "${f.fields.held | ((f.fields.held & f.fields.signed) << 8)}")
+    // Whether the machine or a local has this register depends on the way.
+    let xer = if f.fields.held == 0 { "poison" } else { f.read_local(.Xer) }
+    f.set("i32", "abort_xer", xer)
+    for field in 0..8u8 {
+        if f.fields.any & ~f.fields.held & field_bit(field) == 0 { continue }
+        f.set("i64", "c${field}a", "poison")
+        f.set("i32", "c${field}b", "poison")
+    }
+}
+
+/// At the shared abort: makes the bits of the fields that the way there held.
+fn Func.join_fields(mut f: Func) {
+    if f.fields.any == 0 { return }
+    f.fields.joined = true
+    let held = f.get("i32", "abort_held")
+    let word = f.get("i32", "cr")
+    for field in 0..8u8 {
+        if f.fields.any & field_bit(field) == 0 { continue }
+        let wide = f.get("i64", "c${field}a")
+        let b = f.get("i32", "c${field}b")
+        // Signed numbers compare like others with the top bits turned.
+        let signed = f.value("shl i32 $held, ${23 - field.to_u32()}")
+        let turn = f.value("and i32 $signed, ${c32(0x8000_0000)}")
+        let a = f.value("trunc i64 $wide to i32")
+        let a = f.value("xor i32 $a, $turn")
+        let b = f.value("xor i32 $b, $turn")
+        let made = f.placed_field(word, field, a, b, false)
+        let mine = f.value("and i32 $held, ${field_bit(field)}")
+        let mine = f.nonzero(mine)
+        let operands = f.value("icmp ult i64 $wide, $WORD")
+        // Not an `and`: the operands of a field that this way did not hold are poison, and so would be the answer.
+        let take = f.value("select i1 $mine, i1 $operands, i1 false")
+        word = f.value("select i1 $take, i32 $made, i32 $word")
+    }
+    f.fields.joined = false
+    f.set("i32", "cr", word)
+}
+
+/// `word` with the bits of a comparison in this field.
+priv fn Func.placed_field(mut f: Func, word: str, field: u8, a: str, b: str, signed: bool) -> str {
+    let bits = ppc.recipe.compared(mut f, a.clone(), b.clone(), signed)
+    let shift = 28 - 4 * field.to_u32()
+    let placed = if shift == 0 { bits } else { f.value("shl i32 $bits, $shift") }
+    let others = f.value("and i32 $word, ${c32(~(15u32 << shift))}")
+    f.value("or i32 $placed, $others")
+}
+
+fn Func.settle_fields(mut f: Func, fields: u32) {
+    f.write_fields(fields)
+    f.fields.held &= ~fields
+}
+
+/// Before an instruction: the bits it reads are made, and what it replaces is held no longer.
+fn Func.prepare_fields(mut f: Func, op: ppc.Op) {
+    f.arrive()
+    f.fields.replacing = false
+    if f.fields.held == 0 { return }
+    let use = field_use(op)
+    f.settle_fields(if use.all { ALL_FIELDS } else { use.reads })
+    f.fields.replacing = f.fields.held & use.writes != 0
+    f.fields.held &= ~use.writes
+}
+
+/// Which fields are held here, those compared in this block, and those that are signed.
+@derive(Copy)
+struct FieldState { held: u32, here: u32, signed: u32 }
+
+fn Func.field_state(f: Func) -> FieldState { FieldState { held: f.fields.held, here: f.fields.here, signed: f.fields.signed } }
+
+/// Where a second way through the same instructions starts.
+fn Func.take_field_state(mut f: Func, state: FieldState) {
+    f.fields.held = state.held
+    f.fields.here = state.here
+    f.fields.signed = state.signed
+}
+
+/// Before a way joins another that ended with `other`: leaves the fields as that one did.
+fn Func.join_field_state(mut f: Func, other: FieldState) {
+    let mine = f.field_state()
+    if other.held == 0 && mine.held == 0 { return }
+    f.write_fields(mine.held & ~(other.held & ~(mine.signed ^ other.signed)))
+    let lacking = other.held & ~(mine.held & ~(mine.signed ^ other.signed))
+    f.mark_fields(lacking)
+    f.take_field_state(FieldState { here: other.here & mine.here & ~lacking, ..other })
+}
+
+/// The held fields that block `to` does not want as they are.
+priv fn Func.unwanted(f: Func, to: u64) -> u32 {
+    f.fields.held & ~(f.fields.want[to] & ~(f.fields.signed ^ f.fields.want_signed[to]))
+}
+
+/// On the way to a block: leaves the fields as it wants them.
+fn Func.fields_edge(mut f: Func, label: str) {
+    if !f.fields.on { return }
+    let .Some(to) = block_of_label(label) else { return }
+    let lose = f.unwanted(to)
+    f.write_fields(lose)
+    f.mark_fields(f.fields.want[to] & ~(f.fields.held & ~lose))
+}
+
+priv fn Func.mark_fields(mut f: Func, fields: u32) {
+    for field in 0..8u8 { if fields & field_bit(field) != 0 { f.set("i64", "c${field}a", WORD) } }
+}
+
+/// Whether the way to a block has anything to do.
+fn Func.fields_differ(f: Func, label: str) -> bool {
+    if !f.fields.on { return false }
+    let .Some(to) = block_of_label(label) else { return false }
+    f.unwanted(to) != 0 || f.fields.want[to] & ~f.fields.held != 0
+}
+
+/// Before a branch: makes the bits that no way on wants as operands, once for all ways.
+fn Func.settle_for(mut f: Func, targets: [u64]) {
+    if f.fields.held == 0 { return }
+    let lose = f.fields.held
+    for to in targets { lose &= f.unwanted(to) }
+    f.settle_fields(lose)
+}
+
+/// Before a jump to one of several blocks.
+fn Func.fields_for_all(mut f: Func, targets: [u64]) {
+    if !f.fields.on { return }
+    let (lose, want): (u32, u32) = (0, 0)
+    for to in targets {
+        lose |= f.unwanted(to)
+        want |= f.fields.want[to]
+    }
+    f.settle_fields(lose)
+    f.mark_fields(want & ~f.fields.held)
+}
+
+/// The test of a branch on a field that this block compared: bit 0 is less, 1 greater and 2 equal.
+fn Func.held_condition(mut f: Func, condition: u8, expected: bool) -> Option<str> {
+    let (field, which) = (condition / 4, condition % 4)
+    let bit = field_bit(field)
+    if f.fields.held & f.fields.here & bit == 0 || which == 3 { return .None }
+    let wide = f.get("i64", "c${field}a")
+    let a = f.value("trunc i64 $wide to i32")
+    let b = f.get("i32", "c${field}b")
+    let sign = if f.fields.signed & bit != 0 { "s" } else { "u" }
+    let cond_test = match (which, expected) {
+        (0, true) => "${sign}lt"
+        (0, false) => "${sign}ge"
+        (1, true) => "${sign}gt"
+        (1, false) => "${sign}le"
+        (_, true) => "eq"
+        _ => "ne"
+    }
+    .Some(f.value("icmp $cond_test i32 $a, $b"))
+}
+
+/// Memory and supervisor registers that give any value.
+@derive(Copy)
+priv struct AnyState { random: u64 }
+
+priv fn AnyState.next(mut s: AnyState) -> u64 {
+    s.random = s.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    s.random ^ (s.random >> 31)
+}
+
+impl ppc.State for AnyState {
+    fn load(mut s: AnyState, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } { s.next() }
+    fn store(mut s: AnyState, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {}
+    fn check(mut s: AnyState, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {}
+    fn check_cache_store_translation(s: AnyState, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {}
+    fn check_cache_zero(s: AnyState, cpu: ppc.Cpu, address: u32) fails { ppc.Error } {}
+    fn reserve_line(mut s: AnyState, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } {}
+    fn conditional_store(mut s: AnyState, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } { s.next() & 1 != 0 }
+    fn read_spr(mut s: AnyState, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        match register {
+            1 => cpu.xer
+            8 => cpu.lr
+            9 => cpu.ctr
+            _ => 7
+        }
+    }
+    fn write_spr(mut s: AnyState, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } { if register == 1 { cpu.xer = value } }
+    fn invalidate(mut s: AnyState, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } {}
+    fn translation_changed(mut s: AnyState, mut cpu: ppc.Cpu) {}
+}
+
+/// The machine after `op`, if it does not fault.
+priv fn after(op: ppc.Op, state: AnyState, cpu: ppc.Cpu) -> Option<ppc.Cpu> {
+    let (state, cpu) = (state, cpu.clone())
+    try { ppc.evaluate(mut state, mut cpu, op)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return .None }
+    .Some(cpu)
+}
+
+test "the interpreter changes and reads no condition field that field_use does not name" {
+    let random = AnyState { random: 1 }
+    let (changed, reading, seen): (u64, u64, u64) = (0, 0, 0)
+    for form in 0..64 * 2048u32 {
+        // The others are told apart by the first six bits alone.
+        if !(form >> 11 is 4 | 19 | 31 | 59 | 63) && form & 2047 >= 32 { continue }
+        // More of mtspr, for one of its registers has the bit.
+        for _ in 0..(if form == 31 << 11 | 467 << 1 { 400u32 } else { 12 }) {
+            // Many words are only valid with zeros in one of the three operands, or below a field's number.
+            let kept: u32 = 0
+            for part in 0..3u32 { kept |= [0u32, 31, 1, 28][random.next() & 3] << (5 * part) }
+            let word = form >> 11 << 26 | (random.next().to_u32() & kept) << 11 | (form & 2047)
+            let op = ppc.lower(word)
+            if !can_batch_op(op) && !(op is .Branch(_)) { continue }
+            seen += 1
+            let use = field_use(op)
+            let named = use.writes | (if use.compared is .Some((field, _)) { field_bit(field) } else { 0u32 })
+            let cpu = ppc.Cpu.new()
+            for n in 0..32u64 {
+                cpu.gpr[n] = random.next().to_u32() >> (random.next().to_u32() & 31)
+                cpu.fpr[n] = [random.next(), random.next()]
+            }
+            cpu.msr = ppc.MSR_FP
+            cpu.spr[920] = ppc.HID2_PSE
+            cpu.cr = random.next().to_u32()
+            cpu.xer = random.next().to_u32() & 0xe000_007f
+            cpu.lr = random.next().to_u32()
+            cpu.ctr = random.next().to_u32() & 3
+            let .Some(end) = after(op, random, cpu) else { continue }
+            if (end.xer ^ cpu.xer) >> 31 != 0 { assert use.all }
+            for field in 0..8u8 {
+                let shift = 28 - 4 * field.to_u32()
+                if ((end.cr ^ cpu.cr) >> shift) & 15 != 0 {
+                    changed += 1
+                    assert use.all || (named | use.reads) & field_bit(field) != 0
+                }
+                // The same with other bits in this field.
+                let other = cpu.clone()
+                other.cr ^= 15u32 << shift
+                let .Some(there) = after(op, random, other) else { assert false }
+                let same = there.gpr == end.gpr && there.pc == end.pc && there.xer == end.xer && there.fpscr == end.fpscr && (there.cr ^ end.cr) & ~(15u32 << shift) == 0
+                    // What it replaces is the same whatever was there; what it keeps is what was there.
+                    && (((there.cr ^ end.cr) >> shift) & 15 == (if named & field_bit(field) != 0 { 0u32 } else { 15u32 }))
+                if !same {
+                    reading += 1
+                    assert use.all || use.reads & field_bit(field) != 0
+                }
+            }
+        }
+    }
+    assert seen > 20000 && changed > 1000 && reading > 1000
+}

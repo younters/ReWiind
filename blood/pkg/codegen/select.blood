@@ -1,0 +1,1093 @@
+/// Chooses machine instructions. Each block is walked backwards, so an instruction is chosen only
+/// once something already chosen reads it, and a reader may absorb what it reads.
+namespace codegen
+
+/// An operand and the bit its register goes to.
+@derive(Copy)
+struct Slot { vreg: VReg, constraint: Constraint = .Register, def: bool = false, bit: u8 = NOWHERE }
+
+const RD: u8 = 0
+const RN: u8 = 5
+const RA: u8 = 10
+const RM: u8 = 16
+
+/// A definition, and uses at each place.
+fn rd(r: VReg) -> Slot { Slot { vreg: r, def: true, bit: RD } }
+fn rt(r: VReg) -> Slot { Slot { vreg: r, bit: RD } }
+fn rn(r: VReg) -> Slot { Slot { vreg: r, bit: RN } }
+fn rm(r: VReg) -> Slot { Slot { vreg: r, bit: RM } }
+fn ra(r: VReg) -> Slot { Slot { vreg: r, bit: RA } }
+
+/// A use with no place in the word.
+fn hidden(r: VReg) -> Slot { Slot { vreg: r } }
+
+/// A definition in the register of operand 0.
+fn rd_reused(r: VReg) -> Slot { Slot { vreg: r, constraint: .Reuse(0), def: true, bit: RD } }
+
+fn use_in(r: VReg, at: u8) -> Slot { Slot { vreg: r, constraint: .Fixed(at) } }
+fn def_in(r: VReg, at: u8) -> Slot { Slot { vreg: r, constraint: .Fixed(at), def: true } }
+
+/// 64-bit forms of integer instructions, and 128-bit forms of vector ones.
+const WIDE: u32 = 1 << 31
+const QUAD: u32 = 1 << 30
+
+/// How a load gives its value straight to its only reader.
+@derive(Copy)
+enum Absorbed {
+    /// Sign-extended, to 64 bits or 32.
+    Signed(VReg, bool)
+    /// Into a float register.
+    Float(VReg)
+}
+
+/// Something cheap to make again rather than keep.
+@derive(Copy)
+enum Made { Constant(u32), Base(VReg, i64) }
+
+@derive(Copy)
+struct Retired { reg: VReg, made: Made }
+
+/// A register for an address near another that loads and stores reach from.
+@derive(Copy)
+struct Near { base: VReg, offset: i64, reg: VReg }
+
+/// A register another block makes a constant in.
+@derive(Copy)
+struct Shared { maker: u32, value: u32, reg: VReg }
+
+/// A comparison only when `when` holds; otherwise the flags say the result is `value`.
+@derive(Copy)
+struct Chain { when: Cond, value: bool }
+
+const NO_REG: VReg = VReg { id: NONE, class: .Int }
+
+struct Select {
+    f: Func
+    m: Machine
+    /// Of each symbol, whether it is a function that restores every register.
+    preserving: Vec<bool>
+    /// Of each value, or `NO_REG`.
+    regs: Vec<VReg>
+    /// Readers of each value, over the whole function.
+    readers: Vec<u32>
+    /// The operands of every chosen instruction.
+    pool: Vec<Operand>
+    /// The instructions of the block, last first.
+    out: Vec<MInst>
+    /// The instructions being chosen for one value, in order.
+    now: Vec<MInst>
+    /// Registers of the constants of `Machine.known`.
+    names: Map<u64, VReg>
+    /// Constants since the last call going backwards, one register each: of each value, and the
+    /// values that have one.
+    constants: Vec<VReg>
+    live: Vec<u32>
+    /// Constants another block has made that the block being walked reads.
+    kept: Vec<Kept>
+    /// Those that a block still to be walked makes for others.
+    shared: Vec<Shared>
+    /// Like `constants`.
+    near: Vec<Near>
+    /// Constants and bases whose region has ended.
+    retired: Vec<Retired>
+    absorbed: Map<u32, Absorbed>
+    pairs: Map<u32, (VReg, VReg)>
+    slots: Vec<u32>
+    cold: bool = false
+    /// `Order.flags`.
+    flags: bool
+    /// Of each value, whether it is read from the machine where it is needed (`read_from_homes`).
+    homes: Vec<bool>
+    /// Whether this function may leave through a jump to another.
+    tails: bool
+    refused: Option<str> = .None
+}
+
+fn class_of(ty: Ty) -> Class { if ty.is_int() { .Int } else { .Float } }
+
+fn takes_one_word(value: u64) -> bool { integer_steps(value).count == 1 }
+
+fn condition_of(cc: Cc) -> Cond {
+    match cc {
+        .Eq => IF_EQ
+        .Ne => IF_NE
+        .Ult => IF_LO
+        .Ule => IF_LS
+        .Ugt => IF_HI
+        .Uge => IF_HS
+        .Slt => IF_LT
+        .Sle => IF_LE
+        .Sgt => IF_GT
+        .Sge => IF_GE
+    }
+}
+
+/// The condition after a float comparison, where one says it.
+fn float_condition_of(cc: Fcc) -> Option<Cond> {
+    match cc.bits {
+        1 => .Some(IF_MI)
+        2 => .Some(IF_EQ)
+        4 => .Some(IF_GT)
+        8 => .Some(IF_VS)
+        3 => .Some(IF_LS)
+        6 => .Some(IF_GE)
+        9 => .Some(IF_LT)
+        // The opposite of one of those.
+        14 => .Some(IF_MI.not())
+        13 => .Some(IF_NE)
+        11 => .Some(IF_LE)
+        7 => .Some(IF_VC)
+        12 => .Some(IF_HI)
+        _ => .None
+    }
+}
+
+/// Flags that make `cond` true.
+fn flags_for(cond: Cond) -> u32 {
+    match cond.code {
+        // Zero.
+        0 | 9 | 13 => 4
+        // Carry.
+        2 | 8 => 2
+        // Negative.
+        4 | 11 => 8
+        // Overflow.
+        6 => 1
+        _ => 0
+    }
+}
+
+/// Where an argument goes.
+@derive(Copy)
+enum Destination { Register(u8), Stack(u32) }
+
+/// Where each argument goes, and the bytes of stack they take.
+fn destinations(types: [Ty]) -> (Vec<Destination>, u32) {
+    let (ints, floats, stack) = (0u8, 0u8, 0u32)
+    let list: Vec<Destination> = Vec.with_capacity(types.len)
+    for ty in types {
+        if ty.is_int() && ints < 8 {
+            list.push(.Register(ints))
+            ints += 1
+        } else if !ty.is_int() && floats < 8 {
+            list.push(.Register(vector_register(floats)))
+            floats += 1
+        } else {
+            let size = ty.bytes()
+            stack = (stack + size - 1) / size * size
+            list.push(.Stack(stack))
+            stack += size
+        }
+    }
+    (list, stack)
+}
+
+fn round_up_16(n: u32) -> u32 { (n + 15) & ~15u32 }
+
+/// The successors a terminator ends with, their arguments, and the constants each edge makes.
+struct End {
+    succs: Vec<u32>
+    args: Vec<Vec<VReg>>
+    constants: Vec<Vec<MInst>>
+}
+
+fn End.new() -> End { End { succs: [], args: [], constants: [] } }
+
+/// A block between two others that each have other ways.
+struct Split { to: u32, args: Vec<VReg>, constants: Vec<MInst>, freq: f32 }
+
+/// How often a block that counts as rare runs.
+const RARELY: f32 = 0.02
+
+pub fn select(move f: Func, freq: [f32], preserves: bool, move preserving: Vec<bool>, flags: bool, move homes: Vec<bool>) -> Machine fails { Refused } {
+    let rpo = f.rpo()
+    let place_of = Vec.filled(f.blocks.len(), NONE)
+    for i in 0..rpo.len() { place_of[rpo[i].to_u64()] = i.to_u32() }
+    let readers = Vec.filled(f.insts.len(), 0u32)
+    let slot_used = Vec.filled(f.slots.len(), false)
+    for b in rpo {
+        for v in f.blocks[b.to_u64()].insts {
+            f.for_each_use(v) { a => readers[a.to_u64()] += 1 }
+            let i = f.at(v)
+            if i.op is .SlotAddr { slot_used[i.imm.to_u64()] = true }
+        }
+        f.for_each_term_use(b) { a => readers[a.to_u64()] += 1 }
+    }
+    let slots: Vec<u32> = Vec.with_capacity(f.slots.len())
+    let slot_bytes: u32 = 0
+    for n in 0..f.slots.len() {
+        slots.push(slot_bytes)
+        if slot_used[n] { slot_bytes += round_up_16(f.slots[n]) }
+    }
+    let count = f.insts.len()
+    let blocks = f.blocks.len()
+    let s = Select {
+        flags
+        homes: move homes
+        f: move f
+        m: Machine.new(slot_bytes)
+        preserving: move preserving
+        regs: Vec.filled(count, NO_REG)
+        readers: move readers
+        pool: Vec.with_capacity(count * 3)
+        out: [], now: [], names: Map.new()
+        constants: Vec.filled(count, NO_REG)
+        live: [], kept: [], shared: [], near: [], retired: []
+        absorbed: Map.new(), pairs: Map.new()
+        slots: move slots
+        tails: !preserves
+    }
+    s.m.own = s.f.own
+    let numbers = Vec.filled(count, NONE)
+    s.m.accesses = accesses_of(s.f, rpo, mut numbers)
+    let often = Vec.from_fn(blocks, { b => if b < freq.len { freq[b] } else { 1.0 } })
+    // A value's readers all come after its block in this order, so walking it backwards sees them
+    // first. What goes around a loop does so through parameters.
+    let kept = s.constants_kept(rpo, often)
+    let lists: Vec<Vec<MInst>> = Vec.from_fn(rpo.len(), { _ => [] })
+    let ends: Vec<End> = Vec.from_fn(rpo.len(), { _ => End.new() })
+    for back in 0..rpo.len() {
+        let i = rpo.len() - 1 - back
+        let b = rpo[i]
+        s.cold = often[b.to_u64()] < RARELY
+        std.mem.swap(mut s.kept, mut kept[b.to_u64()])
+        s.start(b)
+        ends[i] = s.terminator(b, place_of)
+        s.done()
+        let left = s.f.blocks[b.to_u64()].insts.len()
+        while left > 0 {
+            left -= 1
+            let v = s.f.blocks[b.to_u64()].insts[left]
+            s.value(v)
+            if numbers[v.to_u64()] != NONE { s.number(numbers[v.to_u64()]) }
+            s.done()
+        }
+        if i == 0 {
+            s.arguments()
+            s.done()
+        }
+        if s.refused is .Some(why) { fail refuse("$why") }
+        let list = s.constants_in()
+        drop_repeated_tests(mut list, s.pool)
+        pair_accesses(mut list, mut s.pool)
+        lists[i] = move list
+    }
+    s.assemble(rpo, often, lists, mut ends)
+    let Select { m, .. } = move s
+    if !m.fields.is_empty() { load_changed(mut m) }
+    m
+}
+
+/// Says which access what was just chosen makes.
+priv fn Select.number(mut s: Select, number: u32) {
+    for n in 0..s.now.len() { if !(s.now[n].access is .Nothing) { s.now[n].access_first = number } }
+}
+
+/// What `plan_constants` says, with what it asks about calls.
+fn Select.constants_kept(s: Select, rpo: [u32], often: [f32]) -> Vec<Vec<Kept>> {
+    let count = s.f.blocks.len()
+    let rare = Vec.from_fn(count, { b => often[b] < RARELY })
+    let through = Vec.filled(count, true)
+    let after = Vec.filled(count, 0u64)
+    for b in rpo {
+        let n = b.to_u64()
+        let insts: view Vec<u32> = s.f.blocks[n].insts
+        for at in 0..insts.len() {
+            let i = s.f.at(insts[at])
+            if i.op is .Call && s.is_call(i.imm.to_u32(), rare[n]) {
+                through[n] = false
+                after[n] = at + 1
+            }
+        }
+    }
+    plan_constants(s.f, rpo, rare, through, after)
+}
+
+/// Puts the blocks' instructions one after another, with blocks of their own for the edges between
+/// a block with other ways out and one with other ways in.
+fn Select.assemble(mut s: Select, rpo: [u32], often: [f32], lists: [Vec<MInst>], mut ends: Vec<End>) {
+    let count = rpo.len
+    let entries = Vec.filled(count, 0u32)
+    entries[0] = 1
+    for end in ends {
+        for to in end.succs { entries[to.to_u64()] += 1 }
+    }
+    let splits: Vec<Split> = []
+    for i in 0..count {
+        if ends[i].succs.len() < 2 { continue }
+        let here = often[rpo[i].to_u64()]
+        for n in 0..ends[i].succs.len() {
+            let to = ends[i].succs[n]
+            if entries[to.to_u64()] <= 1 { continue }
+            let there = often[rpo[to.to_u64()].to_u64()]
+            ends[i].succs[n] = (count + splits.len()).to_u32()
+            let split = Split { to, args: [], constants: [], freq: std.num.min(here, there) }
+            std.mem.swap(mut split.args, mut ends[i].args[n])
+            std.mem.swap(mut split.constants, mut ends[i].constants[n])
+            splits.push(move split)
+        }
+    }
+    let params: Vec<Vec<VReg>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let list: Vec<VReg> = []
+        if i > 0 {
+            for n in 0..s.f.blocks[rpo[i].to_u64()].params.len() {
+                let p = s.f.blocks[rpo[i].to_u64()].params[n]
+                list.push(s.reg(p))
+            }
+        }
+        params.push(move list)
+    }
+    for i in 0..count {
+        let start = s.m.insts.len().to_u32()
+        s.append(lists[i])
+        // The branch names its targets by what the edges became.
+        let last = s.m.insts.len() - 1
+        match s.m.insts[last].kind {
+            .Jump(_) => { s.m.insts[last].kind = .Jump(ends[i].succs[0]) }
+            .If(check, _, _) => { s.m.insts[last].kind = .If(check, ends[i].succs[0], ends[i].succs[1]) }
+            .Switch(table) => { s.m.tables[table.to_u64()] = ends[i].succs.clone() }
+            _ => {}
+        }
+        let block = MBlock {
+            start, end: s.m.insts.len().to_u32(), succs: ends[i].succs.clone(), preds: [], params: [], args: []
+            freq: often[rpo[i].to_u64()]
+        }
+        std.mem.swap(mut block.params, mut params[i])
+        std.mem.swap(mut block.args, mut ends[i].args)
+        s.m.blocks.push(move block)
+    }
+    for split in splits {
+        let start = s.m.insts.len().to_u32()
+        s.append(split.constants)
+        s.m.insts.push(MInst { kind: .Jump(split.to), word: 0, first: s.m.operands.len().to_u32() })
+        s.m.blocks.push(MBlock {
+            start, end: s.m.insts.len().to_u32(), succs: [split.to], preds: [], params: []
+            args: [split.args.clone()], freq: split.freq
+        })
+    }
+    for b in 0..s.m.blocks.len() {
+        for n in 0..s.m.blocks[b].succs.len() {
+            let to = s.m.blocks[b].succs[n]
+            s.m.blocks[to.to_u64()].preds.push(b.to_u32())
+        }
+    }
+}
+
+/// Copies instructions, with their operands, to the machine's list.
+priv fn Select.append(mut s: Select, list: [MInst]) {
+    for i in list {
+        let inst = i
+        inst.first = s.m.operands.len().to_u32()
+        for o in s.pool[i.first.to_u64()..(i.first + i.count).to_u64()] { s.m.operands.push(o) }
+        s.m.insts.push(inst)
+    }
+}
+
+/// Whether a word sets the flags.
+priv fn sets_flags(word: u32) -> bool {
+    // adds and subs, ands, conditional compares, float compares.
+    word & 0x3f00_0000 == 0x2b00_0000
+        || word & 0x3f00_0000 == 0x3100_0000
+        || word & 0x7f80_0000 == 0x7200_0000
+        || word & 0x7f00_0000 == 0x6a00_0000
+        || word & 0x3fe0_0000 == 0x3a40_0000
+        || word & 0xff20_fc07 == 0x1e20_2000
+        || word & 0xff20_0c00 == 0x1e20_0400
+}
+
+/// Drops a comparison the flags already hold.
+priv fn drop_repeated_tests(mut list: Vec<MInst>, pool: [Operand]) {
+    let last: Option<MInst> = .None
+    let kept: u64 = 0
+    for n in 0..list.len() {
+        let inst = list[n]
+        if inst.access is .All { last = .None }
+        let repeated = false
+        if inst.kind is .Word && sets_flags(inst.word) {
+            // A conditional comparison reads the flags it replaces.
+            if inst.word & 0x3fe0_0000 == 0x3a40_0000 || inst.word & 0xff20_0c00 == 0x1e20_0400 {
+                last = .None
+            } else {
+                repeated = last is .Some(l) && same_test(l, inst, pool)
+                last = .Some(inst)
+            }
+        }
+        if repeated { continue }
+        list[kept] = inst
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+priv fn same_test(a: MInst, b: MInst, pool: [Operand]) -> bool {
+    if a.word != b.word || a.at != b.at || a.count != b.count { return false }
+    for n in 0..a.count {
+        if pool[(a.first + n).to_u64()] != pool[(b.first + n).to_u64()] { return false }
+    }
+    true
+}
+
+/// The scaled-offset load of a type, and its size's log.
+fn Select.load_word(mut s: Select, ty: Ty) -> (u32, u32) {
+    match ty {
+        .I1 | .I8 => (0x3940_0000, 0)
+        .I16 => (0x7940_0000, 1)
+        .I32 => (0xb940_0000, 2)
+        .F32 => (0xbd40_0000, 2)
+        .I64 => (0xf940_0000, 3)
+        .F64 | .V2F32 | .V2I32 => (0xfd40_0000, 3)
+        .V2F64 | .V2I64 => (0x3dc0_0000, 4)
+        .Void | .Pair => {
+            if s.refused.is_none() { s.refused = .Some("memory access of ${ty.name()}") }
+            (0, 0)
+        }
+    }
+}
+
+fn Select.store_word(mut s: Select, ty: Ty) -> (u32, u32) {
+    let (word, log) = s.load_word(ty)
+    // The opc field's load bit; 128-bit accesses use the next size up.
+    (word & ~(1u32 << 22), log)
+}
+
+fn Select.fresh(mut s: Select, class: Class) -> VReg {
+    s.m.vregs += 1
+    VReg { id: s.m.vregs - 1, class }
+}
+
+fn Select.int(mut s: Select) -> VReg { s.fresh(.Int) }
+fn Select.float(mut s: Select) -> VReg { s.fresh(.Float) }
+
+@inline
+fn Select.i(s: Select, v: u32) -> Inst { s.f.insts[v.to_u64()] }
+
+@inline
+fn Select.ty(s: Select, v: u32) -> Ty { s.f.insts[v.to_u64()].ty }
+
+@inline
+fn Select.once(s: Select, v: u32) -> bool { s.readers[v.to_u64()] == 1 }
+
+/// Whether nothing asked for `v` in a register.
+@inline
+fn Select.unread(s: Select, v: u32) -> bool { s.regs[v.to_u64()] == NO_REG }
+
+fn Select.fail_on(mut s: Select, what: str, v: u32) {
+    if s.refused is .Some(_) { return }
+    let i = s.i(v)
+    let (op, ty) = (i.op.name(), i.ty.name())
+    // A call's arguments are not here, and a constant's hold bits.
+    let from = if i.arg_count() > 0 { "Some(${s.ty(i.args[0]).name()})" } else { "None" }
+    s.refused = .Some("$what: $op $ty of $from")
+}
+
+/// Whether the bits of `v`'s register above its type are zero.
+fn Select.clean(s: Select, v: u32) -> bool {
+    let i = s.i(v)
+    if i.ty is .I1 | .I64 { return true }
+    let narrow = i.ty.bits() < 32
+    match i.op {
+        .Const | .Load | .Zext | .Lshr => true
+        .Param | .Call | .Undef | .Part | .Trunc => false
+        .And if narrow => s.clean(i.args[0]) || s.clean(i.args[1])
+        .Or if narrow => s.clean(i.args[0]) && s.clean(i.args[1])
+        .Xor if narrow => s.clean(i.args[0]) && s.clean(i.args[1])
+        .Select if narrow => s.clean(i.args[1]) && s.clean(i.args[2])
+        .Bswap if narrow => i.ty is .I16 && s.clean(i.args[0])
+        _ => !narrow
+    }
+}
+
+/// The value whose register `v` is: conversions that change no bit share one.
+fn Select.root(s: Select, v: u32) -> u32 {
+    let at = v
+    while true {
+        let i = s.i(at)
+        let a = i.args[0]
+        let same = match i.op {
+            .Trunc => !(i.ty is .I1) && !i.ty.is_vector()
+            .Bitcast => class_of(i.ty) == class_of(s.ty(a))
+            .Zext => !i.ty.is_vector() && s.clean(a)
+            .Sext => i.ty == s.ty(a)
+            .Lane => i.imm == 0 && !i.ty.is_int()
+            .SetLane => i.imm == 0 && !s.ty(i.args[1]).is_int() && s.i(a).op is .Undef
+            _ => false
+        }
+        if !same { return at }
+        at = if i.op is .SetLane { i.args[1] } else { a }
+    }
+    at
+}
+
+fn Op.is_constant(op: Op) -> bool { op is .Const | .Undef | .SlotAddr }
+
+fn Select.reg(mut s: Select, value: u32) -> VReg {
+    let v = s.root(value)
+    let i = s.i(v)
+    if i.op.is_constant() { return s.constant_reg(v, class_of(i.ty)) }
+    if i.op is .Part {
+        let (first, second) = s.pair(i.args[0], v)
+        return if i.imm & 1 == 0 { first } else { second }
+    }
+    if !s.unread(v) { return s.regs[v.to_u64()] }
+    if i.ty is .Pair | .Void { s.fail_on("register", v) }
+    let r = s.fresh(class_of(i.ty))
+    s.regs[v.to_u64()] = r
+    r
+}
+
+priv fn Select.constant_reg(mut s: Select, v: u32, class: Class) -> VReg {
+    let known = s.constants[v.to_u64()]
+    if known != NO_REG { return known }
+    if maker_of(s.kept, v) is .Some(maker) {
+        // Its maker comes later in this walk, and makes it if anyone asked.
+        for other in s.shared {
+            if other.maker == maker && other.value == v { return other.reg }
+        }
+        let r = s.fresh(class)
+        s.shared.push(Shared { maker, value: v, reg: r })
+        return r
+    }
+    let r = s.fresh(class)
+    s.constants[v.to_u64()] = r
+    s.live.push(v)
+    r
+}
+
+/// Whether a call in a rare block, or not, may change registers of the caller.
+fn Select.is_call(s: Select, call: u32, rare: bool) -> bool {
+    let info: view CallInfo = s.f.calls[call.to_u64()]
+    let .Sym(sym) = info.callee else { return true }
+    if info.own { return true }
+    if s.preserving[sym.to_u64()] { return false }
+    if !rare && !info.cold { return true }
+    let (_, stack) = destinations(s.types(info.args))
+    stack != 0
+}
+
+fn Select.types(s: Select, values: [u32]) -> Vec<Ty> { Vec.from_fn(values.len, { n => s.ty(values[n]) }) }
+
+/// Begins the walk of a block, from its end: what later blocks read is wanted there.
+priv fn Select.start(mut s: Select, b: u32) {
+    let kept: u64 = 0
+    for n in 0..s.shared.len() {
+        let one = s.shared[n]
+        if one.maker == b {
+            s.constants[one.value.to_u64()] = one.reg
+            s.live.push(one.value)
+        } else {
+            s.shared[kept] = one
+            kept += 1
+        }
+    }
+    s.shared.truncate(kept)
+}
+
+/// The registers of a pair's two elements.
+fn Select.pair(mut s: Select, v: u32, reader: u32) -> (VReg, VReg) {
+    let i = s.i(v)
+    if i.op is .MkPair {
+        let first = s.reg(i.args[0])
+        return (first, s.reg(i.args[1]))
+    }
+    if i.op is .Call && s.pairs.lookup(v) is .Some(known) { return known }
+    if !(i.op is .Call) { s.fail_on("pair", reader) }
+    let first = s.int()
+    let both = (first, s.int())
+    if i.op is .Call { s.pairs.insert(v, both) }
+    both
+}
+
+/// An upper bound on the bits `v` has set, by what makes it.
+fn Select.width(s: Select, v: u32) -> u32 {
+    let i = s.i(v)
+    let full = i.ty.bits()
+    match i.op {
+        .Zext => std.num.min(s.width(i.args[0]), s.ty(i.args[0]).bits())
+        .Trunc => std.num.min(s.width(i.args[0]), full)
+        .And => {
+            let mask = if s.f.as_const(i.args[1]) is .Some(m) { 64 - m.leading_zeros().to_u32() } else { full }
+            std.num.min(mask, s.width(i.args[0]))
+        }
+        .Lshr => {
+            let (n, from) = ((s.f.as_const(i.args[1]) ?? 0).to_u32(), s.width(i.args[0]))
+            if from > n { from - n } else { 0 }
+        }
+        _ => full
+    }
+}
+
+/// The register of `v`, with the bits above its type zero.
+fn Select.zreg(mut s: Select, v: u32) -> VReg {
+    let r = s.reg(v)
+    if s.clean(v) { return r }
+    let d = s.int()
+    match s.ty(v) {
+        .I8 => s.rr(0x1200_1c00, d, r)
+        .I16 => s.rr(0x1200_3c00, d, r)
+        .I32 => s.word(0x2a00_03e0, [rd(d), rm(r)])
+        _ => s.fail_on("extension", v)
+    }
+    d
+}
+
+/// `zreg` where the comparison reads the bits above the type.
+fn Select.compared(mut s: Select, v: u32) -> VReg { if s.ty(v).bits() >= 32 { s.reg(v) } else { s.zreg(v) } }
+
+/// The register of `v`, sign-extended to 32 bits at least.
+fn Select.sreg(mut s: Select, v: u32) -> VReg {
+    let r = s.reg(v)
+    let bits = s.ty(v).bits()
+    if bits >= 32 { return r }
+    let d = s.int()
+    s.rr(0x1300_0000 | (bits - 1) << 10, d, r)
+    d
+}
+
+/// The register of `v`, or the zero register for zero.
+fn Select.z(mut s: Select, v: u32) -> VReg { if s.ty(v).is_int() && s.f.is_const(v, 0) { ZERO } else { s.reg(v) } }
+
+fn Select.push(mut s: Select, kind: Kind, word: u32, slots: [Slot]) {
+    let inst = MInst { kind, word, first: s.pool.len().to_u32() }
+    for slot in slots {
+        if slot.vreg == ZERO {
+            inst.word |= 31u32 << slot.bit.to_u32()
+            continue
+        }
+        if inst.count < 4 { inst.at[inst.count.to_u64()] = slot.bit }
+        s.pool.push(Operand { vreg: slot.vreg, constraint: slot.constraint, def: slot.def })
+        inst.count += 1
+    }
+    let calls = kind is .Call(_) | .CallReg | .ColdCall(_, _, _)
+    if calls { inst.access = .All }
+    if calls || kind is .Tail(_) | .TailReg { inst.moves = s.m.moves.len().to_u32() - 1 }
+    s.now.push(inst)
+}
+
+fn Select.word(mut s: Select, word: u32, slots: [Slot]) { s.push(.Word, word, slots) }
+fn Select.rrr(mut s: Select, word: u32, d: VReg, n: VReg, m: VReg) { s.push(.Word, word, [rd(d), rn(n), rm(m)]) }
+fn Select.rr(mut s: Select, word: u32, d: VReg, n: VReg) { s.push(.Word, word, [rd(d), rn(n)]) }
+
+/// `d` starts as `old` and `n` goes into part of it.
+fn Select.into(mut s: Select, word: u32, d: VReg, old: VReg, n: VReg) {
+    s.push(.Word, word, [hidden(old), rd_reused(d), rn(n)])
+}
+
+/// Moves what was chosen for one value to the block's list.
+fn Select.done(mut s: Select) {
+    let left = s.now.len()
+    while left > 0 {
+        left -= 1
+        s.out.push(s.now[left])
+    }
+    s.now.clear()
+}
+
+/// Ends the region in which constants share registers, but for those `mine` names: they are
+/// cheaper to make again than to keep across a call.
+priv fn Select.retire(mut s: Select, mine: [Operand]) {
+    let kept: u64 = 0
+    for n in 0..s.live.len() {
+        let v = s.live[n]
+        let r = s.constants[v.to_u64()]
+        if reads(mine, r) {
+            s.live[kept] = v
+            kept += 1
+        } else {
+            s.retired.push(Retired { reg: r, made: .Constant(v) })
+            s.constants[v.to_u64()] = NO_REG
+        }
+    }
+    s.live.truncate(kept)
+    kept = 0
+    for n in 0..s.near.len() {
+        let near = s.near[n]
+        if reads(mine, near.reg) {
+            s.near[kept] = near
+            kept += 1
+        } else {
+            s.retired.push(Retired { reg: near.reg, made: .Base(near.base, near.offset) })
+        }
+    }
+    s.near.truncate(kept)
+}
+
+priv fn reads(operands: [Operand], r: VReg) -> bool {
+    for o in operands {
+        if o.vreg.id == r.id { return true }
+    }
+    false
+}
+
+/// Constants asked for by a call itself belong to the code before it, those asked for earlier in
+/// this walk to the code after it.
+priv fn Select.retire_before(mut s: Select) {
+    let mine: Vec<Operand> = []
+    for i in s.now {
+        for o in s.pool[i.first.to_u64()..(i.first + i.count).to_u64()] { mine.push(o) }
+    }
+    s.retire(mine)
+}
+
+/// An instruction that only defines `r`.
+fn Select.defining(mut s: Select, kind: Kind, r: VReg) -> MInst {
+    s.pool.push(Operand { vreg: r, constraint: .Register, def: true })
+    MInst { kind, word: 0, at: [RD, NOWHERE, NOWHERE, NOWHERE], first: s.pool.len().to_u32() - 1, count: 1 }
+}
+
+/// The instruction that makes a constant.
+fn Select.constant(mut s: Select, v: u32, r: VReg) -> MInst {
+    let i = s.i(v)
+    let kind: Kind = match i.op {
+        .SlotAddr => .Slot(s.slots[i.imm.to_u64()])
+        .Undef => .Empty
+        .Const => if i.ty.is_int() { .Int(i.imm.to_u64()) }
+            else { .Float(i.imm.to_u64(), s.f.high_bits(v), i.ty.bits() == 128) }
+        _ => {
+            s.fail_on("constant", v)
+            .Empty
+        }
+    }
+    s.defining(kind, r)
+}
+
+priv fn Select.make(mut s: Select, one: Retired) -> MInst {
+    match one.made {
+        .Constant(v) => s.constant(v, one.reg)
+        .Base(base, offset) => {
+            let first = s.pool.len().to_u32()
+            s.pool.push(Operand { vreg: one.reg, constraint: .Register, def: true })
+            s.pool.push(Operand { vreg: base, constraint: .Register, def: false })
+            let word = 0x9140_0000 | (offset >> 12).to_u32() << 10
+            MInst { kind: .Word, word, at: [RD, RN, NOWHERE, NOWHERE], first, count: 2 }
+        }
+    }
+}
+
+/// The block's instructions in order, with each constant's before its first reader.
+priv fn Select.constants_in(mut s: Select) -> Vec<MInst> {
+    s.retire([])
+    let list: Vec<MInst> = Vec.with_capacity(s.out.len() + s.retired.len())
+    // Which of `retired` makes each register: its index plus one.
+    let from = Vec.filled(if s.retired.is_empty() { 0 } else { s.m.vregs.to_u64() }, 0u32)
+    for n in 0..s.retired.len() { from[s.retired[n].reg.id.to_u64()] = n.to_u32() + 1 }
+    let left = s.out.len()
+    while left > 0 {
+        left -= 1
+        let inst = s.out[left]
+        if !from.is_empty() {
+            for n in 0..inst.count {
+                let id = s.pool[(inst.first + n).to_u64()].vreg.id.to_u64()
+                let which = from[id]
+                if which == 0 { continue }
+                from[id] = 0
+                list.push(s.make(s.retired[which.to_u64() - 1]))
+            }
+            // Those only the edge's arguments read.
+            if left == 0 {
+                for id in 0..from.len() {
+                    if from[id] == 0 { continue }
+                    let one = s.retired[from[id].to_u64() - 1]
+                    if one.made is .Constant(v) { list.push(s.constant(v, one.reg)) }
+                }
+            }
+        }
+        list.push(inst)
+    }
+    s.out.clear()
+    s.retired.clear()
+    list
+}
+
+/// A register for an argument with a fixed place: constants are made right there.
+priv fn Select.placed(mut s: Select, v: u32) -> VReg {
+    let root = s.root(v)
+    let i = s.i(root)
+    if i.op.is_constant() {
+        let r = s.fresh(class_of(i.ty))
+        let made = s.constant(root, r)
+        s.now.push(made)
+        return r
+    }
+    if s.ty(v).bits() < 32 && !s.clean(v) { return s.zreg(v) }
+    let r = s.reg(v)
+    if s.once(root) && !(i.op is .Param) { return r }
+    // A copy, so the value itself may live anywhere.
+    let copy = s.fresh(r.class)
+    s.copy_reg(copy, r)
+    copy
+}
+
+fn Select.copy_reg(mut s: Select, d: VReg, n: VReg) {
+    if n.class is .Int { s.word(0xaa00_03e0, [rd(d), rm(n)]) } else { s.word(0x4ea0_1c00, [rd(d), rn(n), rm(n)]) }
+}
+
+/// Whether `r` is an operand of the instruction.
+priv fn Select.names_register(s: Select, i: MInst, r: VReg) -> bool {
+    for o in s.pool[i.first.to_u64()..(i.first + i.count).to_u64()] {
+        if o.vreg == r { return true }
+    }
+    false
+}
+
+priv fn Select.arguments(mut s: Select) {
+    let params = s.f.blocks[0].params.clone()
+    let (places, _) = destinations(s.types(params))
+    let fixed: Vec<Slot> = []
+    let loads: Vec<(VReg, u32, Ty)> = []
+    if !s.tails {
+        for at in places {
+            if at is .Register(r) { s.m.free |= one(r) }
+        }
+    }
+    let copies: Vec<(VReg, VReg)> = []
+    let first: u64 = if s.f.own { 1 } else { 0 }
+    if s.m.own || s.m.calls_own { s.m.machine = s.reg(params[0]).id }
+    for n in first..params.len() {
+        let r = s.reg(params[n])
+        match places[n] {
+            .Register(at) => {
+                if s.m.calls {
+                    let copy = s.fresh(r.class)
+                    copies.push((r, copy))
+                    fixed.push(def_in(copy, at))
+                } else {
+                    fixed.push(def_in(r, at))
+                }
+            }
+            .Stack(offset) => loads.push((r, offset, s.ty(params[n])))
+        }
+    }
+    s.push(.Empty, 0, fixed)
+    if s.f.own {
+        // `pin` gives it the register it is in.
+        let machine = s.reg(params[0])
+        s.push(.Empty, 0, [rd(machine)])
+    }
+    for (r, copy) in copies { s.copy_reg(r, copy) }
+    for (r, offset, ty) in loads {
+        let (word, log) = s.load_word(ty)
+        // Just before what reads it first, if that is here: all at once they may take more registers
+        // than there are. `out` runs backwards.
+        let reader = s.out.len()
+        while reader > 0 && !s.names_register(s.out[reader - 1], r) { reader -= 1 }
+        s.push(.GetArg(offset), word | log, [rd(r)])
+        if reader > 0 && s.now.try_pop() is .Some(load) { s.out.insert(reader, load) catch { std.NotFound => assert false } }
+    }
+}
+
+/// Notes where the arguments in registers come from and reads them. The next call pushed takes the
+/// list.
+priv fn Select.moves(mut s: Select, args: [u32], places: [Destination], own: bool, mut slots: Vec<Slot>) {
+    let list: Vec<ArgumentMove> = Vec.with_capacity(args.len)
+    // The machine is in x28 all the time.
+    let first: u64 = if own { 1 } else { 0 }
+    if own && (args.len == 0 || s.root(args[0]) != s.f.blocks[0].params[0]) && s.refused is .None { s.refused = .Some("a call for another machine") }
+    for n in first..args.len {
+        let .Register(to) = places[n] else { continue }
+        let a = args[n]
+        let i = s.i(s.root(a))
+        if i.op is .Undef {
+            list.push(ArgumentMove { to, from: .Nothing })
+            continue
+        }
+        if i.op is .Const && i.ty.is_int() {
+            list.push(ArgumentMove { to, from: .Int(i.imm.to_u64() & s.ty(a).mask()) })
+            continue
+        }
+        let r = if s.ty(a).bits() < 32 { s.zreg(a) } else { s.reg(a) }
+        list.push(ArgumentMove { to, from: .Operand(slots.len().to_u32()) })
+        slots.push(Slot { vreg: r, constraint: .Any })
+    }
+    s.m.moves.push(move list)
+}
+
+fn Select.call(mut s: Select, call: u32, result: u32, ty: Ty) {
+    let args = s.f.calls[call.to_u64()].args.clone()
+    let callee = s.f.calls[call.to_u64()].callee
+    let own = s.f.calls[call.to_u64()].own
+    let (places, stack) = destinations(s.types(args))
+    s.m.outgoing = std.num.max(s.m.outgoing, round_up_16(stack))
+    for n in 0..args.len() {
+        let .Stack(offset) = places[n] else { continue }
+        let (word, log) = s.store_word(s.ty(args[n]))
+        let r = s.z(args[n])
+        // Its place in the word is known when it is emitted.
+        if r == ZERO { s.push(.PutArg(offset), word | log, []) } else { s.push(.PutArg(offset), word | log, [hidden(r)]) }
+    }
+    let slots: Vec<Slot> = []
+    if callee is .Value(target) {
+        // Not where an argument goes.
+        let r = s.reg(target)
+        slots.push(Slot { vreg: r, constraint: .Fixed(9), bit: RN })
+    }
+    s.moves(args, places, own, mut slots)
+    let wanted = result != NONE
+    let returned: Returns = match ty {
+        .Void => .Nothing
+        .Pair => .Pair
+        .I1 | .I8 | .I16 | .I32 | .I64 => .Int
+        .F32 | .F64 | .V2F32 | .V2I32 | .V2F64 | .V2I64 => .Float
+    }
+    let after: Option<(VReg, VReg)> = .None
+    if ty is .Pair && wanted {
+        let (first, second) = s.pair(result, result)
+        slots.push(def_in(first, 0))
+        slots.push(def_in(second, 1))
+    } else if wanted && (s.readers[result.to_u64()] > 0 || !(returned is .Nothing)) {
+        let r = s.reg(result)
+        let at = if ty.is_int() { 0u8 } else { vector_register(0) }
+        if s.readers[result.to_u64()] > 1 {
+            let copy = s.fresh(r.class)
+            slots.push(def_in(copy, at))
+            after = .Some((r, copy))
+        } else {
+            slots.push(def_in(r, at))
+        }
+    }
+    if callee is .Sym(sym) && !s.is_call(call, s.cold) {
+        let used = wanted && s.readers[result.to_u64()] > 0
+        s.push(.ColdCall(sym, if used { returned } else { .Nothing }, !s.preserving[sym.to_u64()]), 0, slots)
+        s.now[s.now.len() - 1].change = if s.f.calls[call.to_u64()].keeps { .Nothing } else { .Anything }
+    } else {
+        if callee is .Sym(sym) { s.push(.Call(sym), 0, slots) } else { s.push(.CallReg, 0xd63f_0000, slots) }
+        s.now[s.now.len() - 1].change = if s.f.calls[call.to_u64()].keeps { .Nothing } else { .Anything }
+        if own {
+            s.now[s.now.len() - 1].own = true
+            s.m.calls_own = true
+        }
+        s.m.calls = true
+        s.retire_before()
+    }
+    if after is .Some((r, copy)) { s.copy_reg(r, copy) }
+}
+
+/// The arguments of an edge and the constants it makes itself.
+priv fn Select.edge_arguments(mut s: Select, values: [u32], many: bool) -> (Vec<VReg>, Vec<MInst>) {
+    let made: Vec<MInst> = []
+    let list: Vec<VReg> = Vec.with_capacity(values.len)
+    for a in values {
+        let root = s.root(a)
+        let i = s.i(root)
+        if i.op is .Const && i.ty.is_int() && (many || s.cold || takes_one_word(i.imm.to_u64())) {
+            list.push(s.known(i.imm.to_u64()))
+        } else if many && i.op.is_constant() {
+            // A split edge makes its own constants.
+            let r = s.fresh(class_of(i.ty))
+            made.push(s.constant(root, r))
+            list.push(r)
+        } else {
+            list.push(s.reg(a))
+        }
+    }
+    (list, made)
+}
+
+priv fn Select.terminator(mut s: Select, b: u32, place_of: [u32]) -> End {
+    let end = End.new()
+    let n = b.to_u64()
+    let count = s.f.blocks[n].edges.len()
+    for e in 0..count {
+        end.succs.push(place_of[s.f.blocks[n].edges[e].to.to_u64()])
+        let values = s.f.blocks[n].edges[e].args.clone()
+        let (list, made) = s.edge_arguments(values, count > 1)
+        end.args.push(move list)
+        end.constants.push(move made)
+    }
+    match s.f.blocks[n].term {
+        .Jump => s.push(.Jump(0), 0, [])
+        .If(v, _) => {
+            if s.flags && s.subtracted(b, v) is .Some(check) {
+                s.push(.If(check, 0, 0), 0, [])
+                return end
+            }
+            let (check, reg) = s.branch_check(v)
+            if reg == NO_REG { s.push(.If(check, 0, 0), 0, []) } else { s.push(.If(check, 0, 0), 0, [rt(reg)]) }
+        }
+        .Switch(v) => {
+            let cases = s.f.blocks[n].cases.clone()
+            return s.table_jump(v, cases, end)
+        }
+        .Ret(v) => {
+            if v == NONE {
+                s.push(.Ret, 0, [])
+            } else if s.ty(v) is .Pair {
+                let (first, second) = s.pair(v, v)
+                s.push(.Ret, 0, [use_in(first, 0), use_in(second, 1)])
+            } else {
+                let at = if s.ty(v).is_int() { 0u8 } else { vector_register(0) }
+                let r = s.placed(v)
+                s.push(.Ret, 0, [use_in(r, at)])
+            }
+        }
+        .Tail(call) => s.tail(call)
+        .Unreachable => s.push(.Trap, 0, [])
+    }
+    end
+}
+
+/// The name of a constant on the ways out of blocks.
+priv fn Select.known(mut s: Select, value: u64) -> VReg {
+    if s.names.lookup(value) is .Some(r) { return r }
+    let r = s.int()
+    s.names.insert(value, r)
+    s.m.known.insert(r.id, value)
+    r
+}
+
+priv fn Select.tail(mut s: Select, call: u32) {
+    let args = s.f.calls[call.to_u64()].args.clone()
+    let callee = s.f.calls[call.to_u64()].callee
+    let (places, stack) = destinations(s.types(args))
+    let own = s.f.calls[call.to_u64()].own
+    if own != s.f.own {
+        if s.refused is .None { s.refused = .Some("a tail call by another convention") }
+        return
+    }
+    if stack != 0 || !s.tails {
+        if s.refused is .None { s.refused = .Some("a tail call with arguments on the stack") }
+        return
+    }
+    let slots: Vec<Slot> = []
+    if callee is .Value(target) {
+        // Not a register the epilogue restores.
+        let r = s.reg(target)
+        slots.push(Slot { vreg: r, constraint: .Fixed(9), bit: RN })
+    }
+    s.moves(args, places, own, mut slots)
+    if callee is .Sym(sym) { s.push(.Tail(sym), 0, slots) } else { s.push(.TailReg, 0xd61f_0000, slots) }
+}
+
+/// A table over the cases, which `lower_switches` has made dense. `old` has the default's edge,
+/// then one per case; the result the default's, then one per index.
+priv fn Select.table_jump(mut s: Select, v: u32, cases: [u64], old: End) -> End {
+    let (low, high) = (0u64, 0u64)
+    for n in 0..cases.len {
+        low = if n == 0 { cases[n] } else { std.num.min(low, cases[n]) }
+        high = std.num.max(high, cases[n])
+    }
+    let index = s.zreg(v)
+    if low != 0 {
+        let d = s.int()
+        if low < 4096 {
+            s.rr(0x5100_0000 | low.to_u32() << 10, d, index)
+        } else {
+            let c = s.int()
+            let made = s.defining(.Int(low), c)
+            s.now.push(made)
+            s.rrr(0x4b00_0000, d, index, c)
+        }
+        index = d
+    }
+    let ways = Vec.filled(high - low + 2, 0u64)
+    for n in 0..cases.len { ways[cases[n] - low + 1] = n + 1 }
+    let end = End.new()
+    for way in ways {
+        end.succs.push(old.succs[way])
+        end.args.push(old.args[way].clone())
+        end.constants.push(old.constants[way].clone())
+    }
+    s.m.tables.push([])
+    s.push(.Switch(s.m.tables.len().to_u32() - 1), 0, [rt(index)])
+    end
+}

@@ -1,0 +1,736 @@
+/// An emulated Remote: its buttons, motion, pointer, memory and reports.
+namespace wii.remote
+
+pub const LEFT: u16 = 0x0100
+pub const RIGHT: u16 = 0x0200
+pub const DOWN: u16 = 0x0400
+pub const UP: u16 = 0x0800
+pub const PLUS: u16 = 0x1000
+pub const TWO: u16 = 0x0001
+pub const ONE: u16 = 0x0002
+pub const B: u16 = 0x0004
+pub const A: u16 = 0x0008
+pub const MINUS: u16 = 0x0010
+pub const HOME: u16 = 0x0080
+priv const ALL_BUTTONS: u16 = 0x1F9F
+
+@derive(Eq)
+pub struct Input {
+    pub buttons: u16 = 0
+    pub acceleration: [f32; 3] = [0.0, 0.0, 1.0]
+    pub pointer: Option<Pointer> = .None
+    pub battery: u8 = 200
+    pub extension: extension.Input = extension.Input {}
+}
+
+pub const EEPROM_SIZE: u64 = 0x1700
+/// Reports that may wait to be sent to the guest.
+priv const MAX_QUEUED: u64 = 64
+priv const SPEAKER_REGISTERS: u64 = 10
+priv const CAMERA_REGISTERS: u64 = 0x34
+
+/// IR reference points for a camera with no lens offset (spec 03c §1): (128, 672), (896, 672),
+/// (896, 96) and (128, 96), centred on raw (512, 384) like the synthetic projection.
+priv const IR_POINTS: [u8; 11] = [0x80, 0xA0, 0x8B, 0x80, 0xA0, 0x80, 0x60, 0x30, 0x80, 0x60, 0x10]
+/// The points earlier versions stored: one sample camera's, centred on raw (543.75, 401).
+priv const SAMPLE_IR_POINTS: [u8; 11] = [0xA1, 0xAA, 0x8B, 0x99, 0xAE, 0x9E, 0x78, 0x30, 0xA7, 0x74, 0xD3]
+priv const ACCELERATION: [u8; 10] = [0x80, 0x80, 0x80, 0x00, 0x9A, 0x9A, 0x9A, 0x00, 0x40, 0xE3]
+
+/// One part of the answer to a read.
+@derive(Copy)
+priv struct ReadPacket {
+    size_and_error: u8
+    address: u16
+    data: [u8; 16]
+}
+
+priv enum QueuedReport {
+    /// A whole report but for its buttons.
+    Template(Vec<u8>)
+    /// The parts of a read's answer that are not sent yet.
+    Read(std.VecDeque<ReadPacket>)
+    /// An access the real Remote's own accessory answers.
+    Accessory { id: u64, read: bool }
+}
+
+pub linear struct Remote {
+    priv input: Input
+    priv eeprom: Vec<u8>
+    priv eeprom_dirty: bool
+    priv queue: std.VecDeque<QueuedReport>
+    priv leds: u8
+    priv rumble: bool
+    priv mode: u8
+    priv continuous: bool
+    priv camera_clock: bool
+    priv camera_logic: bool
+    priv speaker_enabled: bool
+    priv speaker_muted: bool
+    priv speaker_registers: Vec<u8>
+    priv camera_registers: Vec<u8>
+    priv last_report: Option<Vec<u8>>
+    priv last_pair: Option<(Vec<u8>, Vec<u8>)>
+    priv pending_interleaved: Option<Vec<u8>>
+    priv extension: extension.Port
+    priv extension_key_block: Option<extension.KeyBlock>
+    priv extension_tables: Option<extension.Tables>
+    priv reports_stopped: bool
+    /// The real Remote whose own accessory replaces `extension` (spec 03f section 6).
+    priv accessory: Option<Accessory>
+    /// An accessory was in use: after a save state is loaded, that connection is gone.
+    priv own_accessory: bool
+    /// The accessory's bytes in the last report. They are not part of a save state.
+    priv last_accessory: Vec<u8>
+}
+
+priv fn extension_block(address: u8) -> Option<extension.Block> {
+    match address & 0xFE {
+        0xA4 => .Some(.Standard)
+        0xA6 => .Some(.Motion)
+        _ => .None
+    }
+}
+
+priv fn zeros(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.resize_u8(count, 0)
+    out
+}
+
+pub fn Remote.new() -> Remote {
+    let eeprom = zeros(EEPROM_SIZE)
+    eeprom.copy_from_slice(0, IR_POINTS, 0, 11)
+    eeprom.copy_from_slice(0x0B, IR_POINTS, 0, 11)
+    eeprom.copy_from_slice(0x16, ACCELERATION, 0, 10)
+    eeprom.copy_from_slice(0x20, ACCELERATION, 0, 10)
+    Remote {
+        input: Input {}
+        eeprom: eeprom
+        eeprom_dirty: false
+        queue: std.VecDeque.new()
+        leds: 0
+        rumble: false
+        mode: 0x30
+        continuous: false
+        camera_clock: false
+        camera_logic: false
+        speaker_enabled: false
+        speaker_muted: false
+        speaker_registers: zeros(SPEAKER_REGISTERS)
+        camera_registers: zeros(CAMERA_REGISTERS)
+        last_report: .None
+        last_pair: .None
+        pending_interleaved: .None
+        extension: extension.Port.new()
+        extension_key_block: .None
+        extension_tables: .None
+        reports_stopped: false
+        accessory: .None
+        own_accessory: false
+        last_accessory: []
+    }
+}
+
+pub fn Remote.close(move r: Remote) {
+    let Remote { accessory, .. } = move r
+    release(move accessory)
+}
+
+priv fn release(move accessory: Option<Accessory>) {
+    match move accessory {
+        .Some(a) => Accessory.release(move a)
+        .None => {}
+    }
+}
+
+/// Whether the guest's connection is to `accessory`, or to the emulated port for none.
+pub fn Remote.uses_accessory(r: Remote, accessory: Option<Accessory>) -> bool {
+    match accessory {
+        .Some(wanted) => match r.accessory {
+            .Some(used) => used.is(wanted) && r.own_accessory
+            .None => false
+        }
+        .None => r.uses_emulated_port()
+    }
+}
+
+pub fn Remote.uses_emulated_port(r: Remote) -> bool { r.accessory.is_none() && !r.own_accessory }
+
+/// Replaces the emulated extension port with a real Remote's own accessory, or puts it back.
+/// The guest sees it as a new connection (`wii.bluetooth.Adapter` ends the old one first).
+pub fn Remote.set_accessory(mut r: Remote, move accessory: Option<Accessory>) {
+    r.own_accessory = accessory.is_some()
+    release(std.mem.replace(mut r.accessory, move accessory))
+    r.disconnect()
+}
+
+pub fn Remote.set_input(mut r: Remote, input: Input) {
+    r.extension.set_input(input.extension)
+    r.input = input.clone()
+}
+
+pub fn Remote.plug_extension(mut r: Remote, kind: extension.Kind, motion_plus: bool) {
+    r.extension.plug(kind, motion_plus)
+    r.update_extension_tables()
+    r.flush_extension_events()
+}
+
+/// Lets `micros` microseconds pass for the emulated extension.
+pub fn Remote.advance_time(mut r: Remote, micros: u64) {
+    r.extension.advance(micros)
+    r.flush_extension_events()
+}
+
+/// Sets the emulated extension's clock to `now_us` microseconds.
+pub fn Remote.set_time(mut r: Remote, now_us: u64) {
+    r.extension.set_time(now_us)
+    r.flush_extension_events()
+}
+
+/// Sets the extension's clock in guest core cycles at `hz`.
+pub fn Remote.set_time_ticks(mut r: Remote, now_ticks: u64, hz: u32) {
+    r.extension.set_time_ticks(now_ticks, hz)
+    r.flush_extension_events()
+}
+
+pub fn Remote.next_extension_deadline(r: Remote) -> Option<u64> { r.extension.next_deadline() }
+
+fn Remote.motion_plus_activation_pending(r: Remote) -> bool { r.extension.activation_pending() }
+
+priv fn Remote.flush_extension_events(mut r: Remote) {
+    if r.accessory.is_some() {
+        // The guest does not see the emulated port.
+        while r.extension.take_status_event().is_some() {}
+    } else {
+        r.queue_extension_events()
+    }
+}
+
+pub fn Remote.extension(r: Remote) -> (extension.Kind, bool) { r.extension.plugged() }
+
+fn Remote.active_motion_plus_mode(r: Remote) -> Option<u8> { r.extension.mp_active_mode() }
+
+pub fn Remote.set_extension_key_block(mut r: Remote, block: Option<extension.KeyBlock>) {
+    r.extension_key_block = block.clone()
+    r.update_extension_tables()
+}
+
+priv fn Remote.update_extension_tables(mut r: Remote) {
+    let tables: Option<extension.Tables> = .None
+    if r.extension_key_block is .Some(block) {
+        if r.extension.completed_key() is .Some(key) { tables = block.tables(key) }
+    }
+    r.extension_tables = tables
+}
+
+pub fn Remote.unknown_extension_keys(r: Remote) -> u64 { r.extension.unknown_keys() }
+
+priv fn Remote.queue_extension_events(mut r: Remote) {
+    while r.extension.take_status_event() is .Some(present) {
+        r.reports_stopped = true
+        r.pending_interleaved = .None
+        r.queue_status(present)
+    }
+}
+
+/// An output report from the program: id and payload, without the HID prefix.
+pub fn Remote.output(mut r: Remote, report: [u8]) {
+    if report.is_empty() { return }
+    let id = report[0]
+    let payload = report[1..]
+    let required: u64 = match id {
+        0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x19 | 0x1A => 1
+        0x12 => 2
+        0x16 | 0x18 => 21
+        0x17 => 6
+        _ => return
+    }
+    if payload.len() < required { return }
+
+    let flags = payload[0]
+    let on = flags & 0x04 != 0
+    r.rumble = flags & 1 != 0
+    match id {
+        0x10 => r.acknowledge(id, flags, 0)
+        0x11 => {
+            r.leds = flags >> 4
+            r.acknowledge(id, flags, 0)
+        }
+        0x12 => {
+            let accepted = r.set_mode(payload[1], on)
+            r.acknowledge(id, flags, if accepted { 0 } else { 5 })
+        }
+        0x13 => {
+            r.camera_clock = on
+            r.acknowledge(id, flags, 0)
+        }
+        0x14 => {
+            r.speaker_enabled = on
+            r.acknowledge(id, flags, 0)
+        }
+        0x15 => {
+            let present = match r.accessory {
+                .Some(accessory) => accessory.present()
+                .None => r.extension.present()
+            }
+            r.queue_status(present)
+        }
+        0x16 | 0x17 => {
+            if r.accessory.is_some() && in_registers(flags) && extension_block(payload[1]).is_some() {
+                r.send_access(report[..required + 1])
+            } else if id == 0x16 {
+                let result = r.write_memory(flags, address_of(payload), payload[4].to_u64(), payload[5..21])
+                r.enqueue(.Template([0x22, 0, 0, id, result]))
+                r.queue_extension_events()
+            } else {
+                let size = payload[4].to_u64() << 8 | payload[5].to_u64()
+                if size != 0 { r.enqueue(.Read(r.read_memory(flags, address_of(payload), size))) }
+            }
+        }
+        0x19 => {
+            r.speaker_muted = on
+            r.acknowledge(id, flags, 0)
+        }
+        0x1A => {
+            r.camera_logic = on
+            r.acknowledge(id, flags, 0)
+        }
+        _ => {}
+    }
+}
+
+priv fn Remote.set_mode(mut r: Remote, requested: u8, continuous: bool) -> bool {
+    if !(requested >= 0x30 && requested <= 0x37 || requested >= 0x3D && requested <= 0x3F) { return false }
+    r.mode = if requested == 0x3F { 0x3E } else { requested }
+    r.continuous = continuous
+    r.reports_stopped = false
+    r.last_report = .None
+    r.last_pair = .None
+    r.pending_interleaved = .None
+    if r.accessory is .Some(accessory) { accessory.set_mode(r.mode) }
+    true
+}
+
+/// Hands a register access to the real Remote. The guest gets no answer to one there is no
+/// room for.
+priv fn Remote.send_access(mut r: Remote, report: [u8]) {
+    if r.queue.len() >= MAX_QUEUED { return }
+    let sent: Option<u64> = match r.accessory {
+        .Some(accessory) => accessory.access(report)
+        .None => .None
+    }
+    if sent is .Some(id) { r.enqueue(.Accessory { id: id, read: report[0] == 0x17 }) }
+}
+
+/// Where in memory a request is for: the block and the offset in it.
+@derive(Copy)
+priv struct Address {
+    block: u8
+    offset: u16
+}
+
+priv fn address_of(payload: [u8]) -> Address {
+    Address { block: payload[1], offset: payload[2].to_u16() << 8 | payload[3].to_u16() }
+}
+
+priv fn in_registers(flags: u8) -> bool { flags & 0x0C == 0x04 || flags & 0x0C == 0x08 }
+
+fn Remote.initial_report(mut r: Remote) -> Option<Vec<u8>> {
+    if r.reports_stopped { return r.poll() }
+    let report: Vec<u8> = [0x30, r.high_buttons(), r.low_buttons()]
+    if r.mode == 0x30 { r.last_report = .Some(report.clone()) }
+    .Some(report)
+}
+
+priv fn Remote.high_buttons(r: Remote) -> u8 { ((r.input.buttons & ALL_BUTTONS) >> 8).to_u8() }
+priv fn Remote.low_buttons(r: Remote) -> u8 { (r.input.buttons & ALL_BUTTONS).to_u8() }
+
+priv fn Remote.put_buttons(r: Remote, mut report: [u8]) {
+    report[1] = r.high_buttons()
+    report[2] = r.low_buttons()
+}
+
+/// Called once per report period. The report to send, id and payload, if any.
+pub fn Remote.poll(mut r: Remote) -> Option<Vec<u8>> { r.poll_with_picture_settings(PictureSettings {}) }
+
+/// Whether a report may depend on the guest's picture settings.
+fn Remote.uses_picture(r: Remote) -> bool {
+    match r.input.pointer {
+        .Some(.Picture(_)) | .Some(.ExtendedPicture(_)) => r.camera_on()
+        _ => false
+    }
+}
+
+fn Remote.poll_with_picture_settings(mut r: Remote, settings: PictureSettings) -> Option<Vec<u8>> {
+    if r.accessory_report() is .Some(report) { return .Some(report) }
+    match r.queued_report() {
+        .Report(report) => return .Some(report)
+        .Waiting => return .None
+        .Nothing => {}
+    }
+    if r.reports_stopped { return .None }
+    let pending = std.mem.replace(mut r.pending_interleaved, .None)
+    if pending.is_some() { return pending }
+    if r.mode == 0x3E { return r.interleaved(settings) }
+
+    let camera: Vec<u8> = match r.mode {
+        0x33 => r.camera_bytes(3, settings)
+        0x36 | 0x37 => r.camera_bytes(1, settings)
+        _ => []
+    }
+    let report = r.single_report(camera)?
+    if r.accessory.is_some() && accessory_bytes(r.mode) is .Some(place) {
+        return r.with_accessory(move report, place.0, place.1)
+    }
+    if !r.is_news(mut report) { return .None }
+    r.last_report = .Some(report.clone())
+    .Some(report)
+}
+
+/// The real Remote's answers go out in the order the guest asked, whole, and its changes as soon
+/// as they are known.
+priv fn Remote.accessory_report(mut r: Remote) -> Option<Vec<u8>> {
+    loop {
+        let waiting: Option<u64> = match r.queue.front() {
+            .Some(.Accessory { id, .. }) => .Some(id)
+            _ => .None
+        }
+        let event: Option<Event> = match r.accessory {
+            .Some(accessory) => accessory.take_event(waiting.is_some())
+            .None => .None
+        }
+        match event? {
+            .Present(present) => {
+                r.reports_stopped = true
+                r.pending_interleaved = .None
+                let report = r.status_report(present)
+                r.put_buttons(mut report)
+                return .Some(report)
+            }
+            .Answer { id, report, last } => {
+                if waiting == .Some(id) {
+                    if last { let _ = r.queue.pop_front() }
+                    return .Some(report)
+                }
+            }
+            .Unanswered { id } => if waiting == .Some(id) { let _ = r.queue.pop_front() }
+        }
+    }
+}
+
+priv enum Queued {
+    Report(Vec<u8>)
+    /// Later answers wait for the real Remote's.
+    Waiting
+    Nothing
+}
+
+priv fn Remote.queued_report(mut r: Remote) -> Queued {
+    loop {
+        // Data reports go on during a write.
+        if r.queue.front() is .Some(.Accessory { read, .. }) {
+            if r.accessory.is_some() { return if read { .Waiting } else { .Nothing } }
+        }
+        let .Some(front) = r.queue.pop_front() else { return .Nothing }
+        match move front {
+            // From a connection that is gone.
+            .Accessory { .. } => {}
+            .Template(report) => {
+                r.put_buttons(mut report)
+                return .Report(report)
+            }
+            .Read(packets) => {
+                let .Some(packet) = packets.pop_front() else { continue }
+                if !packets.is_empty() { r.queue.push_front(.Read(move packets)) }
+                let report: Vec<u8> = [0x21, 0, 0, packet.size_and_error]
+                report.push((packet.address >> 8).to_u8())
+                report.push(packet.address.to_u8())
+                for byte in packet.data { report.push(byte) }
+                r.put_buttons(mut report)
+                return .Report(report)
+            }
+        }
+    }
+}
+
+priv fn Remote.interleaved(mut r: Remote, settings: PictureSettings) -> Option<Vec<u8>> {
+    let camera = r.camera_bytes(5, settings)
+    let first = r.interleaved_report(false, camera)
+    let second = r.interleaved_report(true, camera)
+    let pair = (first.clone(), second.clone())
+    if !r.continuous && r.last_pair == .Some(pair.clone()) { return .None }
+    r.last_pair = .Some(pair)
+    r.pending_interleaved = .Some(second)
+    .Some(first)
+}
+
+/// Fills in the real accessory's bytes, kept apart from the rest of the report, which a save
+/// state holds.
+priv fn Remote.with_accessory(mut r: Remote, move report: Vec<u8>, start: u64, length: u64) -> Option<Vec<u8>> {
+    let bytes = zeros(length)
+    let sampled = match r.accessory {
+        .Some(accessory) => accessory.sample(r.mode, mut bytes)
+        .None => false
+    }
+    if !sampled { return .None }
+    if !r.continuous && r.last_report == .Some(report.clone()) && r.last_accessory == bytes { return .None }
+    r.last_report = .Some(report.clone())
+    report.copy_from_slice(start, bytes, 0, length)
+    r.last_accessory = bytes
+    .Some(report)
+}
+
+/// Fills in the extension's bytes and tells whether to send the report.
+priv fn Remote.is_news(mut r: Remote, mut report: Vec<u8>) -> bool {
+    let start: u64 = match r.mode {
+        0x32 | 0x34 => 3
+        0x35 => 6
+        0x36 => 13
+        0x37 => 16
+        0x3D => 1
+        _ => return r.continuous || r.last_report != .Some(report.clone())
+    }
+    let continuous = r.continuous
+    let tables = r.extension_tables
+    // Everything but the extension's bytes.
+    let same_header = false
+    let previous: Vec<u8> = []
+    if r.last_report is .Some(last) {
+        if last.len() >= start && last.view_of()[..start] == report.view_of()[..start] {
+            same_header = true
+            previous = last.view_of()[start..].to_vec()
+        }
+    }
+    let data = report.view_of()[start..].to_vec()
+    let news = r.extension.stream_if(
+        mut data,
+        { _ => tables },
+        { bytes => continuous || !same_header || bytes != previous.view_of() },
+    )
+    report.copy_from_slice(start, data, 0, data.len())
+    news
+}
+
+/// Link dropped: reporting mode back to 0x30 not continuous, queues emptied, rumble, LEDs,
+/// speaker and camera off; EEPROM kept.
+pub fn Remote.disconnect(mut r: Remote) {
+    r.extension.cancel_pending_activation()
+    r.queue.clear()
+    r.leds = 0
+    r.rumble = false
+    r.mode = 0x30
+    r.reports_stopped = false
+    r.continuous = false
+    r.camera_clock = false
+    r.camera_logic = false
+    r.speaker_enabled = false
+    r.speaker_muted = false
+    for byte in mut r.speaker_registers { byte = 0 }
+    for byte in mut r.camera_registers { byte = 0 }
+    r.last_report = .None
+    r.last_pair = .None
+    r.pending_interleaved = .None
+    r.last_accessory = []
+    if r.accessory is .Some(accessory) { accessory.restart() }
+}
+
+pub fn Remote.leds(r: Remote) -> u8 { r.leds }
+pub fn Remote.rumble(r: Remote) -> bool { r.rumble }
+pub fn Remote.mode(r: Remote) -> (u8, bool) { (r.mode, r.continuous) }
+
+fn Remote.valid_state(r: Remote) -> bool {
+    for i in 0..r.queue.len() {
+        if r.queue.get(i) is .Some(.Template(report)) { if report.len() < 3 { return false } }
+    }
+    r.extension.valid_state()
+        && r.eeprom.len() == EEPROM_SIZE
+        && r.speaker_registers.len() == SPEAKER_REGISTERS
+        && r.camera_registers.len() == CAMERA_REGISTERS
+}
+
+pub fn Remote.eeprom(r: Remote) -> [u8] { r.eeprom }
+
+pub fn Remote.load_eeprom(mut r: Remote, bytes: [u8]) -> bool {
+    if bytes.len() != EEPROM_SIZE { return false }
+    r.eeprom = bytes.to_vec()
+    let sample: [u8] = SAMPLE_IR_POINTS
+    for start in [0u64, 11] {
+        if r.eeprom.view_of()[start..start + 11] == sample { r.eeprom.copy_from_slice(start, IR_POINTS, 0, 11) }
+    }
+    r.eeprom_dirty = false
+    true
+}
+
+/// Whether `eeprom_changed` would say so. It is not reset.
+pub fn Remote.has_new_eeprom(r: Remote) -> bool { r.eeprom_dirty }
+
+pub fn Remote.eeprom_changed(mut r: Remote) -> bool { std.mem.replace(mut r.eeprom_dirty, false) }
+
+priv fn Remote.enqueue(mut r: Remote, move report: QueuedReport) {
+    if r.queue.len() < MAX_QUEUED { r.queue.push_back(move report) }
+}
+
+priv fn Remote.acknowledge(mut r: Remote, id: u8, flags: u8, result: u8) {
+    if flags & 0x02 != 0 { r.enqueue(.Template([0x22, 0, 0, id, result])) }
+}
+
+priv fn Remote.queue_status(mut r: Remote, extension: bool) { r.enqueue(.Template(r.status_report(extension))) }
+
+priv fn Remote.status_report(r: Remote, extension: bool) -> Vec<u8> {
+    let flags = r.leds << 4
+    if extension { flags |= 0x02 }
+    if r.input.battery < 20 { flags |= 0x01 }
+    if r.speaker_enabled { flags |= 0x04 }
+    if r.camera_on() { flags |= 0x08 }
+    [0x20, 0, 0, flags, 0, 0, r.input.battery]
+}
+
+/// The error byte of the acknowledgement.
+priv fn Remote.write_memory(mut r: Remote, flags: u8, address: Address, size: u64, data: [u8]) -> u8 {
+    if size == 0 || size > 16 || flags & 0x0C == 0x0C { return 4 }
+    if !in_registers(flags) {
+        let start = address.offset.to_u64()
+        if start + size > EEPROM_SIZE { return 8 }
+        if r.eeprom.view_of()[start..start + size] != data[..size] {
+            r.eeprom.copy_from_slice(start, data, 0, size)
+            r.eeprom_dirty = true
+        }
+        return 0
+    }
+    let start = address.offset.to_u64() & 0xFF
+    match address.block & 0xFE {
+        0xA2 => {
+            if start + size > SPEAKER_REGISTERS { return 8 }
+            r.speaker_registers.copy_from_slice(start, data, 0, size)
+            0
+        }
+        0xB0 => {
+            if start + size > CAMERA_REGISTERS { return 8 }
+            r.camera_registers.copy_from_slice(start, data, 0, size)
+            0
+        }
+        0xA4 | 0xA6 => {
+            let block = extension_block(address.block) ?? .Standard
+            let previous_key = r.extension.completed_key()
+            let result = try {
+                r.extension.write(block, start.to_u8(), data[..size])?
+                0u8
+            } catch { e => e.code() }
+            if previous_key != r.extension.completed_key() { r.update_extension_tables() }
+            result
+        }
+        _ => 8
+    }
+}
+
+priv fn Remote.read_memory(mut r: Remote, flags: u8, address: Address, size: u64) -> std.VecDeque<ReadPacket> {
+    let packets: std.VecDeque<ReadPacket> = std.VecDeque.new()
+    let offset: u64 = 0
+    while offset < size {
+        let count = std.num.min(size - offset, 16)
+        let data: [u8; 16] = [0; 16]
+        let error = r.read_part(flags, address, offset, mut data[..count])
+        packets.push_back(ReadPacket {
+            size_and_error: if error == 0 { ((count - 1) << 4).to_u8() } else { 0xF0 | error }
+            address: address.offset.wrapping_add(offset.to_u16())
+            data: if error == 0 { data } else { [0; 16] }
+        })
+        if error != 0 { break }
+        offset += count
+    }
+    packets
+}
+
+/// Reads up to 16 bytes, `offset` after `address`. The error byte of the answer.
+priv fn Remote.read_part(mut r: Remote, flags: u8, address: Address, offset: u64, mut out: [u8]) -> u8 {
+    if in_registers(flags) {
+        let start = (address.offset & 0xFF).to_u64() + offset
+        if extension_block(address.block) is .Some(block) {
+            let tables = r.extension_tables
+            return try {
+                if start < 256 {
+                    r.extension.read(block, start.to_u8(), mut out) { _ => tables }?
+                    0u8
+                } else {
+                    r.extension.read(block, 0, mut out[..0]) { _ => tables }?
+                    8u8
+                }
+            } catch { e => e.code() }
+        }
+        return match address.block & 0xFE {
+            0xA2 => copy_registers(r.speaker_registers, start, mut out)
+            0xB0 => copy_registers(r.camera_registers, start, mut out)
+            _ => 8
+        }
+    }
+    if flags & 0x0C != 0 { return 8 }
+    for i in 0..out.len() {
+        let location = address.offset.wrapping_add((offset + i).to_u16()).to_u64()
+        if location >= EEPROM_SIZE { return 8 }
+        out[i] = r.eeprom[location]
+    }
+    0
+}
+
+priv fn copy_registers(registers: [u8], start: u64, mut out: [u8]) -> u8 {
+    if start + out.len() > registers.len() { return 8 }
+    for i in 0..out.len() { out[i] = registers[start + i] }
+    0
+}
+
+priv fn acceleration_units(value: f32) -> u16 {
+    if value.is_nan() { return 512 }
+    std.f32.clamp((512.0f32 + 104.0f32 * value).round(), 0.0f32, 1023.0f32).to_u16()
+}
+
+/// A data report of the current mode, the extension's bytes left zero.
+priv fn Remote.single_report(r: Remote, camera: [u8]) -> Option<Vec<u8>> {
+    if r.mode == 0x3D {
+        let report = zeros(22)
+        report[0] = 0x3D
+        return .Some(report)
+    }
+    let length: u64 = match r.mode {
+        0x30 => 3
+        0x31 => 6
+        0x32 => 11
+        0x33 => 18
+        0x34 | 0x35 | 0x36 | 0x37 => 22
+        _ => return .None
+    }
+    let report: Vec<u8> = [r.mode, r.high_buttons(), r.low_buttons()]
+    if r.mode == 0x31 || r.mode == 0x33 || r.mode == 0x35 || r.mode == 0x37 {
+        let x = acceleration_units(r.input.acceleration[0])
+        let y = acceleration_units(r.input.acceleration[1])
+        let z = acceleration_units(r.input.acceleration[2])
+        report[1] |= ((x & 3) << 5).to_u8()
+        report[2] |= ((z & 2) << 5 | (y & 2) << 4).to_u8()
+        report.push((x >> 2).to_u8())
+        report.push((y >> 2).to_u8())
+        report.push((z >> 2).to_u8())
+    }
+    report.append_copy(camera.to_vec())
+    report.resize_u8(length, 0)
+    .Some(report)
+}
+
+priv fn Remote.interleaved_report(r: Remote, second: bool, camera: [u8]) -> Vec<u8> {
+    let z = (acceleration_units(r.input.acceleration[2]) >> 2).to_u8()
+    let part = if second { z } else { z >> 4 }
+    let axis = acceleration_units(r.input.acceleration[if second { 1u64 } else { 0u64 }])
+    let report: Vec<u8> = [
+        if second { 0x3F } else { 0x3E },
+        r.high_buttons() | (part & 3) << 5,
+        r.low_buttons() | (part >> 2 & 3) << 5,
+        (axis >> 2).to_u8(),
+    ]
+    report.append_copy(if second { camera[18..].to_vec() } else { camera[..18].to_vec() })
+    report
+}
+
+priv fn Remote.camera_on(r: Remote) -> bool { r.camera_clock && r.camera_logic }
+
+priv fn Remote.camera_bytes(r: Remote, format: u8, settings: PictureSettings) -> Vec<u8> {
+    let seen = r.camera_on() && r.camera_registers[0x33] == format
+    encode_camera(format, if seen { camera_midpoint(r.input.pointer, settings) } else { .None })
+}

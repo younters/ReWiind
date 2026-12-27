@@ -1,0 +1,174 @@
+/// Sound output: the console's blocks go into a queue, and the system's callback mixes them.
+namespace desktop
+
+/// 500 ms of blocks at the highest guest sample rate.
+priv const QUEUE_BLOCKS: u64 = 3_000
+/// 20 ms of eight-pair blocks at 48 kHz.
+priv const LOW_WATER_BLOCKS: u64 = 120
+
+@derive(Copy)
+pub struct SoundOptions {
+    pub rate: u32 = 48_000
+    pub latency: u32 = 60
+    pub volume: f32 = 1.0
+    pub mute: bool = false
+    pub disabled: bool = false
+}
+
+pub fn SoundOptions.stream(o: SoundOptions, rate: u32) -> Option<audio.Stream> {
+    let made = audio.Stream.new(audio.Config { host_rate: rate, latency_ms: o.latency })
+    if made is .None { return .None }
+    let .Some(stream) = move made else { return .None }
+    stream.set_volume(o.volume)
+    stream.set_muted(o.mute)
+    .Some(move stream)
+}
+
+/// Pushes a block, whose pairs are right and left.
+pub fn push_block(mut stream: audio.Stream, block: hw_dsp.AudioBlock) {
+    let pairs = block.samples
+    for i in 0..8u64 { pairs[i] = [block.samples[i][1], block.samples[i][0]] }
+    stream.push(block.rate, pairs)
+}
+
+/// Where the console's sound goes. `Silence` is the test layer and the run without a device.
+pub service Speaker {
+    /// Queues a block; the oldest goes when half a second waits.
+    fn play_block(block: hw_dsp.AudioBlock)
+    /// Volume and mute from here on. The stream ramps its gain, so a change doesn't click.
+    fn set_loudness(volume: f32, mute: bool)
+    fn waiting_blocks() -> u64
+    fn sound_gaps() -> u64
+}
+
+pub layer Silence: Speaker {
+    fn play_block(block: hw_dsp.AudioBlock) {}
+    fn set_loudness(volume: f32, mute: bool) {}
+    fn waiting_blocks() -> u64 { 0 }
+    fn sound_gaps() -> u64 { 0 }
+}
+
+/// What the console's thread and the callback share. The lock is held only to add one block, or to
+/// swap the two lists.
+pub struct SoundQueue {
+    blocks: Vec<hw_dsp.AudioBlock>
+    /// Where the oldest block is, as the list goes round once it is full.
+    first: u64 = 0
+    volume: f32
+    mute: bool
+    gaps: u64 = 0
+    /// The loudest sample of the game that the system got: 0 is silence, and 1 is as loud as it goes.
+    peak: f32 = 0.0
+    /// The interface's sounds over the game's.
+    over: OverlayQueue = OverlayQueue {}
+}
+
+pub fn SoundQueue.new(o: SoundOptions) -> SoundQueue {
+    SoundQueue { blocks: Vec.with_capacity<hw_dsp.AudioBlock>(QUEUE_BLOCKS), volume: o.volume, mute: o.mute }
+}
+
+pub fn SoundQueue.add(mut q: SoundQueue, block: hw_dsp.AudioBlock) {
+    if q.blocks.len() < QUEUE_BLOCKS {
+        q.blocks.push(block.clone())
+    } else {
+        q.blocks[q.first] = block.clone()
+        q.first = (q.first + 1) % QUEUE_BLOCKS
+    }
+}
+
+pub layer QueueSpeaker(queue: view std.sync.Shared<std.sync.Mutex<SoundQueue>>): Speaker {
+    fn play_block(block: hw_dsp.AudioBlock) { queue.with_mutex { mut q => q.add(block) } }
+    fn set_loudness(volume: f32, mute: bool) {
+        queue.with_mutex { mut q =>
+            q.volume = volume
+            q.mute = mute
+        }
+    }
+    fn waiting_blocks() -> u64 { queue.with_mutex { mut q => q.blocks.len() } }
+    fn sound_gaps() -> u64 { queue.with_mutex { mut q => q.gaps } }
+}
+
+/// The callback's side: the stream, and a second list to swap with the queue's.
+pub struct Mixer {
+    stream: audio.Stream
+    volume: f32
+    mute: bool
+    taken: Vec<hw_dsp.AudioBlock>
+    first: u64 = 0
+    /// `SoundQueue.peak`, which gets it at the next look.
+    peak: f32 = 0.0
+}
+
+pub fn Mixer.new(o: SoundOptions, rate: u32) -> Option<Mixer> {
+    let made = o.stream(rate)
+    if made is .None { return .None }
+    let .Some(stream) = move made else { return .None }
+    .Some(Mixer { stream: move stream, volume: o.volume, mute: o.mute, taken: Vec.with_capacity<hw_dsp.AudioBlock>(QUEUE_BLOCKS) })
+}
+
+/// Takes everything queued. Tells whether that took the queue below its low water, when the console
+/// may go on.
+pub fn Mixer.collect(mut m: Mixer, mut q: SoundQueue) -> bool {
+    m.taken.clear()
+    std.mem.swap(mut m.taken, mut q.blocks)
+    m.first = std.mem.replace(mut q.first, 0)
+    q.gaps = m.stream.stats().underruns
+    q.peak = m.peak
+    if q.volume != m.volume || q.mute != m.mute {
+        m.volume = q.volume
+        m.mute = q.mute
+        m.stream.set_volume(m.volume)
+        m.stream.set_muted(m.mute)
+    }
+    m.taken.len() >= LOW_WATER_BLOCKS
+}
+
+/// Fills `out` with stereo frames from what was collected.
+@budget(max_heap_allocs: 0)
+pub fn Mixer.mix(mut m: Mixer, mut out: [f32]) {
+    let count = m.taken.len()
+    for i in 0..count { push_block(mut m.stream, m.taken[(m.first + i) % count]) }
+    m.taken.clear()
+    m.stream.fill(mut out)
+    for i in 0..out.len() { m.peak = std.num.max(m.peak, out[i].abs()) }
+}
+
+/// The loudest sample that comes out for a loud second of the game.
+priv fn played_peak(o: SoundOptions) -> f32 needs { std.test.Asserts } {
+    let queue = SoundQueue.new(o)
+    let .Some(mixer) = Mixer.new(o, 48_000) else {
+        assert false
+        return 0.0
+    }
+    let out: Vec<f32> = Vec.filled(960, 0.0f32)
+    for _ in 0..100u64 {
+        for _ in 0..60u64 { queue.add(hw_dsp.AudioBlock { time: 0, rate: 48_000, samples: [[16_384i16, -16_384]; 8] }) }
+        let _ = mixer.collect(mut queue)
+        mixer.mix(mut out)
+    }
+    let _ = mixer.collect(mut queue)
+    queue.peak
+}
+
+test "the peak tells silence from sound" {
+    let whole = played_peak(SoundOptions {})
+    let half = played_peak(SoundOptions { volume: 0.5 })
+    assert whole > 0.4 && whole <= 1.0 && half > 0.2 && half < whole
+    assert played_peak(SoundOptions { mute: true }) == 0.0
+}
+
+test "the oldest blocks go once 3,000 wait, and the rest keep their order" {
+    let queue = SoundQueue.new(SoundOptions {})
+    for i in 0..3_500u64 { queue.add(hw_dsp.AudioBlock { time: i, rate: 48_000, samples: [[0i16, 0]; 8] }) }
+    let .Some(mixer) = Mixer.new(SoundOptions {}, 48_000) else {
+        assert false
+        return
+    }
+    assert mixer.collect(mut queue) && queue.blocks.is_empty()
+    let count = mixer.taken.len()
+    assert count == 3_000
+    for i in 0..count { assert mixer.taken[(mixer.first + i) % count].time == 500 + i }
+    // The next round starts from nothing.
+    queue.add(hw_dsp.AudioBlock { time: 7, rate: 48_000, samples: [[0i16, 0]; 8] })
+    assert !mixer.collect(mut queue) && mixer.first == 0 && mixer.taken.len() == 1 && mixer.taken[0].time == 7
+}

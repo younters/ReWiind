@@ -1,0 +1,899 @@
+/// Reading a stream back into commands.
+namespace render
+
+/// What `Reader.next` found.
+pub enum Part {
+    /// The draw in `Reader.draw`.
+    Draw
+    /// A run of draws. `Reader.draw` has all but their vertices, and `Reader.counts` how many each has.
+    /// They follow one by one, unless `Reader.decode_run` and `Reader.finish_run` take them as one.
+    Run
+    Command(Command)
+    End
+}
+
+/// A run whose number later draws can give instead of its vertices.
+struct KeptRun { counts: Vec<u16>, bytes: Vec<u8> }
+
+/// Reads the bytes given to `Reader.append`. A record that has not arrived whole fails with
+/// `Error.Ended`; in a recording it can be read again once the rest has been appended.
+pub struct Reader {
+    priv input: Vec<u8> = Vec.new()
+    priv at: u64 = 0
+    priv packed: bool
+    /// The states of a recording since its last reset.
+    priv states: Vec<gx.State> = Vec.new()
+    /// The last draw of the stream. In a worker's, the next one goes on from its state and inputs.
+    priv shared: Draw
+    /// The inputs to go on from, if the last draw had its own.
+    priv kept_inputs: Option<Inputs> = .None
+    priv has_state: bool = false
+    priv has_inputs: bool = false
+    /// An image of the last draw was forgotten: the next draw has to name its own.
+    priv lacks_image: bool = false
+    priv images: Images = Images {}
+    /// Images that came beside the packets and whose records were not read yet, the next one last.
+    priv handed: Vec<Image> = Vec.new()
+    /// How many such images were read, and how many of those named the bytes of another, for `--stats`.
+    pub images_handed: u64 = 0
+    pub images_named: u64 = 0
+    /// Images from before a reset, still in `images` for the draw that the last call gave.
+    priv dropped: std.Set<u64> = std.Set.new()
+    priv kept: Vec<KeptRun> = Vec.new()
+    /// The run whose draws are being given.
+    priv run: Run = Run {}
+    priv layouts: gx.DirectLayoutCache = gx.DirectLayoutCache.new()
+    /// Changes read from the stream.
+    priv changes: Vec<(u16, u32)> = Vec.new()
+}
+
+priv struct Run {
+    /// How many vertices each of its draws has, if it is not a kept run.
+    counts: Vec<u16> = Vec.new()
+    /// Which of the kept runs it is.
+    kept: Option<u64> = .None
+    format: u8 = 0
+    vertices: u64 = 0
+    /// Where its vertices are in the input, or in the kept run.
+    from: u64 = 0
+    length: u64 = 0
+    /// The next draw, and how many are left.
+    next: u64 = 0
+    left: u64 = 0
+}
+
+/// Reads a recording, whose first bytes are in `input`.
+pub fn Reader.new(move input: Vec<u8>) -> Reader fails { Error } {
+    let reader = Reader.with_format(false)
+    let header = std.bytes.of_str(HEADER)
+    if input.len() < header.len() { fail .Ended }
+    if !std.slice.eq<u8>(input[..header.len()], header) { fail invalid("unknown render stream format") }
+    reader.input = move input
+    reader.at = header.len()
+    reader
+}
+
+pub fn Reader.for_worker() -> Reader { Reader.with_format(true) }
+
+priv fn Reader.with_format(packed: bool) -> Reader {
+    let none: Vec<gx.Vertex> = Vec.new()
+    Reader { packed, shared: Draw { state: gx.State.new(), primitive: .Triangles, vertices: .Decoded(move none), inputs: Inputs {} } }
+}
+
+/// Adds input after what has not been read yet.
+pub fn Reader.append(mut r: Reader, bytes: [u8]) {
+    if r.at == r.input.len() {
+        r.input.clear()
+    } else if r.at != 0 {
+        let rest = gx.copy_of(r.input[r.at..])
+        r.input = move rest
+    }
+    r.at = 0
+    // Only an error leaves a run unfinished, and its vertices have moved.
+    r.run.left = 0
+    r.input.push_bytes(bytes)
+}
+
+/// Like `append` for a packet that the reader may hold, which saves the copy: `take_back` gives it again.
+pub fn Reader.lend(mut r: Reader, move packet: Vec<u8>) {
+    if r.at != r.input.len() { return r.append(packet) }
+    r.at = 0
+    r.run.left = 0
+    r.input = move packet
+}
+
+/// Takes the images that go with the next packet, from `Writer.handed`. Call it before that packet is given.
+pub fn Reader.take_images(mut r: Reader, move images: Vec<Image>) {
+    if images.is_empty() { return }
+    let waiting = std.mem.take(mut r.handed)
+    while images.try_pop() is .Some(image) { r.handed.push(move image) }
+    for image in move waiting { r.handed.push(move image) }
+}
+
+/// The packet that `lend` gave, to be filled again. Empty when a part has not been read, which the reader keeps.
+pub fn Reader.take_back(mut r: Reader) -> Vec<u8> {
+    if r.at != r.input.len() { return Vec.new() }
+    r.at = 0
+    std.mem.take(mut r.input)
+}
+
+/// Whether the next line of a recording has arrived whole, or is too long to be read anyway. Without that
+/// `Reader.read` takes the recording for a broken one.
+pub fn Reader.has_line(r: Reader) -> bool {
+    let end = std.bytes.find_byte(r.input, r.at, r.input.len(), '\n')
+    end < r.input.len() || end - r.at >= MAX_RECORD
+}
+
+/// The images of the draw that the last call gave, and those that the stream can still name.
+pub fn Reader.images(r: Reader) -> view Images { r.images }
+
+priv fn Reader.reset(mut r: Reader) {
+    r.states.clear()
+    for id in r.images.by_id.keys_view() { let _ = r.dropped.insert(id) }
+    r.has_state = false
+    r.has_inputs = false
+}
+
+/// Removes the images of before a reset. The draw that was given may no longer need them.
+priv fn Reader.forget_dropped(mut r: Reader) {
+    if r.dropped.is_empty() { return }
+    let dropped = std.mem.take(mut r.dropped)
+    for id in dropped.items_view() { let _ = r.images.remove(id) }
+}
+
+priv fn Reader.has_image(r: Reader, id: u64) -> bool { r.images.contains(id) && !r.dropped.contains(id) }
+
+priv fn Reader.add_image(mut r: Reader, move image: Image) {
+    let _ = r.dropped.remove(image.id)
+    if r.images.contains(image.id) { r.images.unshare(image.id) }
+    r.images.insert(move image)
+}
+
+priv fn Reader.left(r: Reader) -> u64 { r.input.len() - r.at }
+
+/// Goes past `length` bytes, and returns where they start.
+@inline
+priv fn Reader.take(mut r: Reader, length: u64) -> u64 fails { Error } {
+    if r.left() < length { fail .Ended }
+    let at = r.at
+    r.at += length
+    at
+}
+
+@inline
+priv fn Reader.take_u8(mut r: Reader) -> u8 fails { Error } { r.input[r.take(1)?] }
+@inline
+priv fn Reader.take_u16(mut r: Reader) -> u16 fails { Error } { std.bytes.load_u16_le(r.input, r.take(2)?) }
+@inline
+priv fn Reader.take_u32(mut r: Reader) -> u32 fails { Error } { std.bytes.load_u32_le(r.input, r.take(4)?) }
+@inline
+priv fn Reader.take_u64(mut r: Reader) -> u64 fails { Error } { std.bytes.load_u64_le(r.input, r.take(8)?) }
+
+/// Reads the next command, or none at the end. The images of a draw are in `Reader.images`.
+pub fn Reader.read(mut r: Reader) -> Option<Command> fails { Error } {
+    loop {
+        match r.next()? {
+            .Draw => return .Some(.Draw(Box.new(r.shared.clone())))
+            .Run => {}
+            .Command(command) => return .Some(move command)
+            .End => return .None
+        }
+    }
+}
+
+/// Reads up to the next draw, run or other command. A draw is only lent, until the next call.
+pub fn Reader.next(mut r: Reader) -> Part fails { Error } {
+    r.forget_dropped()
+    if std.mem.replace(mut r.kept_inputs, .None) is .Some(inputs) { r.shared.inputs = move inputs }
+    if r.run.left != 0 {
+        r.draw_of_run()?
+        return .Draw
+    }
+    loop {
+        if r.left() == 0 { return .End }
+        if r.read_record()? is .Some(part) { return move part }
+    }
+}
+
+/// The draw that `Reader.next` gave.
+@inline
+pub fn Reader.draw(r: Reader) -> view Draw { r.shared }
+
+/// How many vertices each draw of the run has.
+pub fn Reader.counts(r: Reader) -> [u16] {
+    if r.run.kept is .Some(number) { return r.kept[number].counts }
+    r.run.counts
+}
+
+priv fn Reader.read_record(mut r: Reader) -> Option<Part> fails { Error } {
+    if r.packed {
+        let tag = r.input[r.at]
+        if tag <= TAG_HANDED_IMAGE && tag != 0 {
+            r.at += 1
+            return r.read_binary(tag)?
+        }
+    }
+    let start = r.at
+    try { r.read_line()? } catch {
+        Error.Ended => {
+            r.at = start
+            fail .Ended
+        }
+        other => fail other
+    }
+}
+
+priv fn Reader.read_binary(mut r: Reader, tag: u8) -> Option<Part> fails { Error } {
+    match tag {
+        1 => return .Some(r.read_draw(true)?)
+        2 => {
+            let words = r.take_u16()?
+            r.read_state_changes(words.to_u64())?
+        }
+        3 => return .Some(r.read_draw(false)?)
+        4 => return .Some(.Command(r.read_packed_copy()?))
+        5 => r.read_state()?
+        9 => r.kept.clear()
+        10 => {
+            // The draw that the last call gave has been taken.
+            let count = r.take_u32()?.to_u64()
+            if r.left() / 8 < count { fail .Ended }
+            for _ in 0..count {
+                let id = r.take_u64()?
+                if !r.has_image(id) { fail invalid("missing image to forget") }
+                r.images.unshare(id)
+                let _ = r.images.remove(id)
+                for named in r.shared.inputs.images { if named == id { r.lacks_image = true } }
+            }
+        }
+        11 => {
+            let id = r.take_u64()?
+            let .Some(image) = r.handed.try_pop() else { fail invalid("missing handed image") }
+            if image.id != id || !valid_image(id, std.slice.to_vec<u32>(image.size), image.format, image.levels.len()) { fail invalid("invalid handed image") }
+            if image.same_as != 0 {
+                if image.same_as == id || !r.has_image(image.same_as) { fail invalid("missing image reference") }
+                let .Some(original) = r.images.get(image.same_as) else { fail invalid("missing image reference") }
+                if original.levels.len() != image.levels.len() { fail invalid("invalid handed image") }
+                if original.same_as != 0 { image.same_as = original.same_as }
+                r.images_named += 1
+            }
+            r.images_handed += 1
+            r.add_image(move image)
+        }
+        _ => return .Some(r.read_run(tag)?)
+    }
+    .None
+}
+
+/// Reads the header of a draw into `shared`: all but the vertices. Returns the number of the state,
+/// the number of vertices and their groups.
+@inline
+priv fn Reader.read_head(mut r: Reader) -> (u64, u64, u8) fails { Error } {
+    let flags = r.take_u8()?
+    if flags & 7 == 7 { fail invalid("unknown primitive") }
+    let (state, count, groups): (u64, u64, u8) = (0, 0, ALL_GROUPS)
+    if flags & HAS_EXTRA != 0 {
+        state = r.take_u32()?.to_u64()
+        count = r.take_u32()?.to_u64()
+        groups = r.take_u8()?
+    } else {
+        count = r.take_u16()?.to_u64()
+    }
+    if flags & HAS_COLOURS != 0 {
+        let at = r.take(64)?
+        for n in 0..16u64 { r.shared.inputs.colours[n] = std.bytes.load_u32_le(r.input, at + n * 4).cast_signed() }
+    } else if !r.has_inputs {
+        fail invalid("missing cached draw colours")
+    }
+    if flags & HAS_CONSTANTS != 0 {
+        let at = r.take(16)?
+        for n in 0..16u64 { r.shared.inputs.constants[n] = r.input[at + n] }
+    } else if !r.has_inputs {
+        fail invalid("missing cached draw constants")
+    }
+    if flags & HAS_IMAGES != 0 {
+        let mask = r.take_u8()?
+        for slot in 0..8u64 {
+            r.shared.inputs.images[slot] = if (mask >> slot.to_u8()) & 1 != 0 { r.take_u64()? } else { 0 }
+        }
+        r.lacks_image = false
+    } else if !r.has_inputs {
+        fail invalid("missing cached draw images")
+    } else if r.lacks_image {
+        fail invalid("missing draw image")
+    }
+    r.has_inputs = true
+    r.shared.inputs.copy_dependencies.clear()
+    if flags & HAS_DEPENDENCIES != 0 { r.read_dependencies(r.take_u32()?)? }
+    if flags & HAS_IMAGES != 0 { r.check_images()? }
+    r.shared.primitive = PRIMITIVES[(flags & 7).to_u64()]
+    (state, count, groups)
+}
+
+priv fn Reader.read_dependencies(mut r: Reader, count: u32) fails { Error } {
+    if count.to_u64() > MAX_RECORD / 8 { fail invalid("oversized copy dependency list") }
+    for _ in 0..count { r.shared.inputs.copy_dependencies.push(r.take_u64()?) }
+}
+
+priv fn Reader.check_images(r: Reader) fails { Error } {
+    for id in r.shared.inputs.images {
+        if id != 0 && !r.has_image(id) { fail invalid("missing draw image") }
+    }
+}
+
+/// The format of undecoded vertices, and their length or the number of a kept run.
+priv fn Reader.read_extent(mut r: Reader, groups: u8) -> (u8, u64) fails { Error } {
+    let format = r.take_u8()?
+    let extent = r.take_u32()?.to_u64()
+    if extent > MAX_RECORD || groups != ALL_GROUPS { fail invalid("invalid direct vertex FIFO length or layout") }
+    (format, extent)
+}
+
+/// The vertex layouts that draws found ready, and those that were made for one.
+pub fn Reader.layout_statistics(r: Reader) -> gx.LayoutCacheStatistics { r.layouts.statistics() }
+
+priv fn Reader.read_draw(mut r: Reader, direct: bool) -> Part fails { Error } {
+    let (state, count, groups) = r.read_head()?
+    r.finish_draw(state, count, groups, direct)?
+}
+
+/// Reads the vertices of the draw whose other parts are in `shared`. In a stream
+/// with numbered states it uses number `state`.
+priv fn Reader.finish_draw(mut r: Reader, state: u64, count: u64, groups: u8, direct: bool) -> Part fails { Error } {
+    if r.states.is_empty() {
+        if state != 0 || !r.has_state { fail invalid("missing draw state") }
+    } else {
+        if state >= r.states.len() { fail invalid("missing draw state") }
+        r.shared.state = r.states[state].clone()
+    }
+    if direct {
+        let (format, length) = r.read_extent(groups)?
+        let at = r.take(length)?
+        let vertices = r.take_vertices()
+        let valid = r.layouts.decode_fifo(r.shared.state, format, count, r.input[at..at + length], mut vertices)
+        r.shared.vertices = .Decoded(move vertices)
+        if !valid { fail invalid("invalid direct vertex FIFO") }
+    } else {
+        if count > MAX_RECORD / VERTEX_BYTES { fail invalid("oversized packed draw") }
+        if groups > 5 && groups != ALL_GROUPS { fail invalid("invalid packed vertex layout") }
+        let (normals, textures) = group_counts(groups)
+        let length = count * (VERTEX_FIXED_BYTES + 12 * normals + 8 * textures)
+        let at = r.take(length)?
+        let vertices = r.take_vertices()
+        read_vertices(r.input[at..at + length], groups, mut vertices)
+        r.shared.vertices = .Decoded(move vertices)
+    }
+    .Draw
+}
+
+/// Takes the vector with the last draw's vertices out of `shared`, to use its memory again.
+priv fn Reader.take_vertices(mut r: Reader) -> Vec<gx.Vertex> {
+    let none: Vec<gx.Vertex> = Vec.new()
+    match std.mem.replace(mut r.shared.vertices, .Decoded(move none)) {
+        .Decoded(vertices) => vertices
+        .Direct(_) => Vec.new()
+    }
+}
+
+priv fn Reader.read_run(mut r: Reader, tag: u8) -> Part fails { Error } {
+    if !r.states.is_empty() || !r.has_state { fail invalid("draw run without a packed state") }
+    let (state, count, groups) = r.read_head()?
+    if state != 0 { fail invalid("missing draw state") }
+    let (format, extent) = r.read_extent(groups)?
+    r.run.format = format
+    r.run.vertices = count
+    r.run.next = 0
+    if tag == TAG_KEPT_RUN {
+        if extent >= r.kept.len() || run_vertices(r.kept[extent].counts) != count { fail invalid("unknown kept run") }
+        r.run.kept = .Some(extent)
+        r.run.from = 0
+        r.run.length = r.kept[extent].bytes.len()
+        return r.start_run()?
+    }
+    r.run.kept = .None
+    r.run.counts.clear()
+    let number = r.take_u16()?.to_u64()
+    let at = r.take(number * 2)?
+    for n in 0..number { r.run.counts.push(std.bytes.load_u16_le(r.input, at + n * 2)) }
+    if run_vertices(r.run.counts) != count || count == 0 || extent % count != 0 { fail invalid("invalid draw run") }
+    r.run.from = r.take(extent)?
+    r.run.length = extent
+    if tag == TAG_NEW_RUN { r.kept.push(KeptRun { counts: r.run.counts.clone(), bytes: gx.copy_of(r.input[r.run.from..r.run.from + extent]) }) }
+    r.start_run()?
+}
+
+/// A run too short or too long to be decoded at once begins with its first draw.
+priv fn Reader.start_run(mut r: Reader) -> Part fails { Error } {
+    r.run.left = r.counts().len()
+    if r.run.left > 1 && r.run.vertices <= 0xffff { return .Run }
+    r.draw_of_run()?
+    .Draw
+}
+
+/// Decodes the vertices of the whole run into `Reader.draw`. Its draws still follow one by one,
+/// unless `Reader.finish_run` is called.
+pub fn Reader.decode_run(mut r: Reader) fails { Error } { r.decode_part(r.run.vertices, r.run.from, r.run.length)? }
+
+/// Goes past the draws of the run.
+pub fn Reader.finish_run(mut r: Reader) { r.run.left = 0 }
+
+priv fn Reader.draw_of_run(mut r: Reader) fails { Error } {
+    let count = r.counts()[r.run.next].to_u64()
+    // A run without vertices has no bytes either.
+    let length = if r.run.vertices == 0 { 0 } else { r.run.length / r.run.vertices * count }
+    r.decode_part(count, r.run.from, length)?
+    r.run.next += 1
+    r.run.left -= 1
+    r.run.from += length
+    r.run.length -= length
+    r.run.vertices -= count
+}
+
+/// Decodes `count` vertices of the run, whose `length` bytes start at `from`.
+priv fn Reader.decode_part(mut r: Reader, count: u64, from: u64, length: u64) fails { Error } {
+    let vertices = r.take_vertices()
+    let valid = if r.run.kept is .Some(number) {
+        r.layouts.decode_fifo(r.shared.state, r.run.format, count, r.kept[number].bytes[from..from + length], mut vertices)
+    } else {
+        r.layouts.decode_fifo(r.shared.state, r.run.format, count, r.input[from..from + length], mut vertices)
+    }
+    r.shared.vertices = .Decoded(move vertices)
+    if !valid { fail invalid("invalid direct vertex FIFO") }
+}
+
+priv fn Reader.read_state(mut r: Reader) fails { Error } {
+    let at = r.take(STATE_BYTES)?
+    let words: Vec<u32> = Vec.with_capacity(gx.REGISTER_SNAPSHOT_WORDS)
+    for n in 0..gx.REGISTER_SNAPSHOT_WORDS { words.push(std.bytes.load_u32_le(r.input, at + n * 4)) }
+    let .Some(state) = gx.State.from_register_words(words) else { fail invalid("invalid packed register snapshot") }
+    if !r.states.is_empty() {
+        r.states[0] = move state
+        return
+    }
+    r.shared.state = move state
+    r.has_state = true
+}
+
+priv fn Reader.read_state_changes(mut r: Reader, words: u64) fails { Error } {
+    if r.states.is_empty() && !r.has_state { fail invalid("missing delta base") }
+    if words > MAX_STATE_CHANGES { fail invalid("oversized packed register delta") }
+    let at = r.take(words * STATE_CHANGE_BYTES)?
+    r.changes.clear()
+    for n in 0..words {
+        let from = at + n * STATE_CHANGE_BYTES
+        r.changes.push((std.bytes.load_u16_le(r.input, from), std.bytes.load_u32_le(r.input, from + 2)))
+    }
+    let applied = if r.states.is_empty() {
+        r.shared.state.apply_register_delta(r.changes)
+    } else {
+        r.states[r.states.len() - 1].apply_register_delta(r.changes)
+    }
+    if !applied { fail invalid("invalid packed register delta") }
+}
+
+priv fn Reader.read_packed_copy(mut r: Reader) -> Command fails { Error } {
+    if r.states.is_empty() && !r.has_state { fail invalid("missing packed copy state") }
+    let state = if r.states.is_empty() { r.shared.state.clone() } else { r.states[0].clone() }
+    let at = r.take(COPY_BYTES)?
+    .Copy(Box.new(read_copy(r.input[at..at + COPY_BYTES], move state)?))
+}
+
+/// Reads a record that begins with a line of JSON.
+priv fn Reader.read_line(mut r: Reader) -> Option<Part> fails { Error } {
+    let length = std.bytes.find_byte(r.input, r.at, r.input.len(), '\n') - r.at
+    if length == r.left() || length >= MAX_RECORD { fail invalid("incomplete or oversized render record") }
+    let at = r.take(length + 1)?
+    let line = gx.copy_of(r.input[at..at + length])
+    let record = named(line)?
+    if record.value is .None { return r.read_named(record)? }
+    if record.is("Command") {
+        let .Some(value) = record.value else { fail .Json }
+        let command = read_command(value)?
+        if command is .Reset { r.reset() }
+        return .Some(.Command(move command))
+    }
+    if record.is("State") {
+        let state = value_of<gx.State>(record)?
+        if !state.is_valid() { fail invalid("invalid render resource") }
+        r.states.push(move state)
+    } else if record.is("Image") {
+        let saved = value_of<SavedImage>(record)?
+        if !valid_image(saved.id, saved.size, saved.format, saved.levels.len()) { fail invalid("invalid render resource") }
+        r.add_image(Image {
+            id: saved.id
+            size: [saved.size[0], saved.size[1]]
+            format: saved.format
+            source: saved.source
+            levels: move saved.levels
+            palette: move saved.palette
+        })
+    } else if record.is("Draw") {
+        let saved = value_of<SavedDraw>(record)?
+        let inputs = restored_inputs(saved.colours, saved.constants, saved.images, Vec.new())?
+        if saved.state >= r.states.len() { fail invalid("missing draw state") }
+        r.shared.inputs = move inputs
+        r.has_inputs = false
+        r.check_images()?
+        r.shared.state = r.states[saved.state].clone()
+        r.shared.primitive = saved.primitive
+        r.shared.vertices = .Decoded(move saved.vertices)
+        return .Some(.Draw)
+    } else if record.is("Present") || record.is("PresentRetained") || record.is("PresentYuyv") {
+        return .Some(.Command(r.read_present(record)?))
+    } else if r.packed {
+        return r.read_worker_line(record)?
+    } else if record.is("PackedStateDelta") || record.is("PackedDraw") || record.is("PackedImage") || record.is("PackedImageReference") || record.is("LiveCopyGenerations") {
+        fail invalid("invalid render resource")
+    } else {
+        fail .Json
+    }
+    .None
+}
+
+/// Records that are only a name, and maybe binary data after the line.
+priv fn Reader.read_named(mut r: Reader, record: Named) -> Option<Part> fails { Error } {
+    if record.is("Reset") {
+        r.reset()
+    } else if !r.packed {
+        if record.is("PackedState") { fail invalid("invalid render resource") }
+        fail .Json
+    } else if record.is("PackedState") {
+        r.read_state()?
+    } else if record.is("PackedStateDeltaBin") {
+        let words = r.take_u16()?
+        r.read_state_changes(words.to_u64())?
+    } else if record.is("PackedCopy") {
+        return .Some(.Command(r.read_packed_copy()?))
+    } else if record.is("PackedFifoDraw") {
+        return .Some(r.read_wide_draw(true)?)
+    } else if record.is("PackedDrawBinary") {
+        return .Some(r.read_wide_draw(false)?)
+    } else {
+        fail .Json
+    }
+    .None
+}
+
+/// A draw with a header of fixed size, from before the compact one.
+priv fn Reader.read_wide_draw(mut r: Reader, direct: bool) -> Part fails { Error } {
+    let at = r.take(95)?
+    let state = std.bytes.load_u32_le(r.input, at).to_u64()
+    let count = std.bytes.load_u32_le(r.input, at + 4).to_u64()
+    let (primitive, groups, mask) = (r.input[at + 8], r.input[at + 9], r.input[at + 10])
+    let dependencies = std.bytes.load_u32_le(r.input, at + 11)
+    if primitive > 6 { fail invalid("unknown primitive") }
+    if dependencies.to_u64() > MAX_RECORD / 8 { fail invalid("oversized copy dependency list") }
+    // Compact draws go on from the last compact one.
+    r.kept_inputs = .Some(r.shared.inputs.clone())
+    for n in 0..16u64 {
+        r.shared.inputs.colours[n] = std.bytes.load_u32_le(r.input, at + 15 + n * 4).cast_signed()
+        r.shared.inputs.constants[n] = r.input[at + 79 + n]
+    }
+    for slot in 0..8u64 { r.shared.inputs.images[slot] = if (mask >> slot.to_u8()) & 1 != 0 { r.take_u64()? } else { 0 } }
+    r.shared.inputs.copy_dependencies.clear()
+    r.read_dependencies(dependencies)?
+    r.check_images()?
+    r.shared.primitive = PRIMITIVES[primitive.to_u64()]
+    r.finish_draw(state, count, groups, direct)?
+}
+
+/// Records that only a worker stream has.
+priv fn Reader.read_worker_line(mut r: Reader, record: Named) -> Option<Part> fails { Error } {
+    if record.is("LiveCopyGenerations") { return .Some(.Command(.LiveCopyGenerations(value_of<Vec<u64>>(record)?))) }
+    if record.is("PackedStateDelta") {
+        r.read_state_changes(value_of<SavedStateDelta>(record)?.words)?
+    } else if record.is("PackedDraw") {
+        let saved = value_of<SavedPackedDraw>(record)?
+        let inputs = restored_inputs(saved.colours, saved.constants, saved.images, move saved.copy_dependencies)?
+        r.kept_inputs = .Some(std.mem.replace(mut r.shared.inputs, move inputs))
+        r.check_images()?
+        r.shared.primitive = saved.primitive
+        return .Some(r.finish_draw(saved.state, saved.vertex_count, saved.layout ?? ALL_GROUPS, false)?)
+    } else if record.is("PackedImage") {
+        r.read_packed_image(value_of<SavedPackedImage>(record)?)?
+    } else if record.is("PackedImageReference") {
+        let saved = value_of<SavedImageReference>(record)?
+        if saved.id == 0 || saved.id == saved.from { fail invalid("invalid image reference") }
+        if !r.has_image(saved.from) { fail invalid("missing image reference") }
+        // Before the image that this one may replace is looked at.
+        if r.images.contains(saved.id) { r.images.unshare(saved.id) }
+        let .Some(original) = r.images.get(saved.from) else { fail invalid("missing image reference") }
+        let levels: Vec<Vec<u8>> = Vec.with_capacity(original.levels.len())
+        for _ in 0..original.levels.len() { levels.push(Vec.new()) }
+        let image = Image {
+            id: saved.id
+            size: original.size
+            format: original.format
+            source: saved.source
+            retained_mips: move saved.retained_mips
+            levels: move levels
+            same_as: if original.same_as != 0 { original.same_as } else { original.id }
+            palette: original.palette.clone()
+        }
+        r.add_image(move image)
+    } else {
+        fail .Json
+    }
+    .None
+}
+
+priv fn Reader.read_packed_image(mut r: Reader, move saved: SavedPackedImage) fails { Error } {
+    if !valid_image(saved.id, saved.size, saved.format, saved.level_sizes.len()) { fail invalid("invalid packed image") }
+    let left = MAX_RECORD
+    let levels: Vec<Vec<u8>> = Vec.new()
+    for size in saved.level_sizes { levels.push(r.read_part(size, mut left)?) }
+    let palette: Option<Palette> = .None
+    if saved.palette is .Some(sizes) {
+        if sizes.len() != 2 || sizes[0] > 0xffff_ffff { fail .Json }
+        palette = .Some(Palette { format: sizes[0].to_u32(), bytes: r.read_part(sizes[1], mut left)? })
+    }
+    r.add_image(Image {
+        id: saved.id
+        size: [saved.size[0], saved.size[1]]
+        format: saved.format
+        source: saved.source
+        retained_mips: move saved.retained_mips
+        levels: move levels
+        palette: move palette
+    })
+}
+
+/// Reads `size` bytes of the `left` that an image may have.
+priv fn Reader.read_part(mut r: Reader, size: u64, mut left: u64) -> Vec<u8> fails { Error } {
+    if size > left { fail invalid("oversized packed image") }
+    left -= size
+    let at = r.take(size)?
+    gx.copy_of(r.input[at..at + size])
+}
+
+/// The last field that a worker's packet presents, without its pixels, for who hands the packet on unread.
+pub fn last_present(packet: [u8]) -> Option<Frame> {
+    let end = packet.len()
+    loop {
+        let at = std.bytes.rfind(packet[..end], std.bytes.of_str("{\"Present"))?
+        let line = std.bytes.find_byte(packet, at, packet.len(), 10)
+        let value = std.bytes.find_byte(packet, at, line, 58) + 1
+        if value + 1 < line {
+            let present: Option<Present> = try { .Some(std.json.decode_bytes(packet[value..line - 1])?) } catch { std.json.Bad { .. } => .None }
+            if move present is .Some(own) { return .Some(own.frame) }
+        }
+        end = at
+    }
+}
+
+priv fn Reader.read_present(mut r: Reader, record: Named) -> Command fails { Error } {
+    let present = value_of<Present>(record)?
+    if record.is("PresentYuyv") {
+        let length = recorded_yuyv_len(present)?
+        let at = r.take(length)?
+        present.yuyv = .Some(gx.copy_of(r.input[at..at + length]))
+    } else if record.is("PresentRetained") {
+        if !valid_field(present) || !present.frame.rgb.is_empty() { fail invalid("invalid recorded retained field") }
+    } else {
+        if !valid_field(present) { fail invalid("invalid recorded RGB field") }
+        let length = present.frame.width * present.frame.height * 3
+        let at = r.take(length)?
+        present.frame.rgb = gx.copy_of(r.input[at..at + length])
+    }
+    .Present(move present)
+}
+
+priv fn stream_with_image(id: u64) -> Vec<u8> fails { Error } {
+    let images = Images.new()
+    images.insert(Image { id, size: [8, 8], format: 0, levels: [std.Vec.filled(32, 7u8)] })
+    let inputs = Inputs {}
+    inputs.images[0] = id
+    let vertices: Vec<gx.Vertex> = [gx.Vertex {}, gx.Vertex {}, gx.Vertex {}]
+    let writer = Writer.for_worker()
+    writer.push(.Draw(Box.new(Draw { state: gx.State.new(), primitive: .Triangles, vertices: .Decoded(move vertices), inputs: move inputs })), images)?
+    std.mem.take(mut writer.out)
+}
+
+test "a reset drops the images from before it" {
+    try {
+        let first = stream_with_image(5)?
+        let reader = Reader.for_worker()
+        reader.append(first)
+        reader.append(std.bytes.of_str("\"Reset\"\n"))
+        reader.append(stream_with_image(6)?)
+        assert reader.next()? is .Draw
+        assert reader.draw().inputs.images[0] == 5 && reader.images().contains(5)
+        assert reader.next()? is .Draw
+        assert reader.draw().inputs.images[0] == 6
+        assert reader.next()? is .End
+        assert !reader.images().contains(5) && reader.images().contains(6)
+    } catch { _ => assert false }
+}
+
+test "a lent packet comes back once it has been read whole" {
+    try {
+        let packet = stream_with_image(5)?
+        let length = packet.len()
+        let reader = Reader.for_worker()
+        reader.lend(packet.clone())
+        assert reader.next()? is .Draw
+        assert reader.next()? is .End
+        assert reader.take_back().len() == length
+        // What was left unread stays, and the next packet goes after it.
+        let rest = gx.copy_of(packet[8..])
+        packet.truncate(8)
+        reader.lend(move packet)
+        assert reader.take_back().is_empty()
+        reader.lend(move rest)
+        assert reader.next()? is .Draw
+        assert reader.next()? is .End
+    } catch { _ => assert false }
+}
+
+test "a reader in the same program holds the images that the writer's side holds" {
+    try {
+        let images = Images.new()
+        let writer = Writer.for_program()
+        let reader = Reader.for_worker()
+        for id in 1..400u64 {
+            // Every second image repeats the bytes of the one before it. Only the last four stay.
+            images.insert(Image { id, size: [8, 8], format: 0, levels: [std.Vec.filled(32, (id / 2).to_u8())] })
+            if id > 4 { let _ = images.remove(id - 4) }
+            let inputs = Inputs {}
+            inputs.images[0] = id
+            if id > 1 { inputs.images[1] = id - 1 }
+            let vertices: Vec<gx.Vertex> = [gx.Vertex {}, gx.Vertex {}, gx.Vertex {}]
+            writer.push(.Draw(Box.new(Draw { state: gx.State.new(), primitive: .Triangles, vertices: .Decoded(move vertices), inputs: move inputs })), images)?
+            reader.append(writer.out)
+            writer.out.clear()
+            assert reader.next()? is .Draw
+            for named in reader.draw().inputs.images {
+                if named == 0 { continue }
+                let .Some(image) = reader.images().get(named) else { fail invalid("no image") }
+                assert image.levels[0][31] == (named / 2).to_u8()
+            }
+            assert reader.next()? is .End
+            assert reader.images().by_id.len() <= LEAST_SENT + 1
+        }
+    } catch { _ => assert false }
+}
+
+priv fn draw_of(images: [u64; 8]) -> Command {
+    let vertices: Vec<gx.Vertex> = [gx.Vertex {}, gx.Vertex {}, gx.Vertex {}]
+    let inputs = Inputs {}
+    inputs.images = images
+    .Draw(Box.new(Draw { state: gx.State.new(), primitive: .Triangles, vertices: .Decoded(move vertices), inputs: move inputs }))
+}
+
+/// Reads draws with images 5, 6 and `last`, of which the reader was told to forget 5 or 6 before the last.
+priv fn read_after_forgetting(gone: u64, last: u64) -> Option<str> fails { Error } {
+    let images = Images.new()
+    for id in 5..7u64 { images.insert(Image { id, size: [8, 8], format: 0, levels: [std.Vec.filled(32, id.to_u8())] }) }
+    let writer = Writer.for_program()
+    for id in 5..7u64 { writer.push(draw_of([id, 0, 0, 0, 0, 0, 0, 0]), images)? }
+    writer.out.push(TAG_FORGET_IMAGES)
+    writer.out.push_u32_le(1)
+    writer.out.push_u64_le(gone)
+    writer.push(draw_of([last, 0, 0, 0, 0, 0, 0, 0]), images)?
+    let reader = Reader.for_worker()
+    reader.append(writer.out)
+    for _ in 0..2u64 { assert reader.next()? is .Draw }
+    try {
+        assert reader.next()? is .Draw
+        .None
+    } catch {
+        Error.Invalid(reason) => .Some(reason.clone())
+        Error.Ended | Error.Json => .Some("another error")
+    }
+}
+
+test "a draw with an image that the reader does not hold is refused" {
+    try {
+        assert read_after_forgetting(5, 6)? is .None
+        assert read_after_forgetting(6, 5)? is .None
+        // Named by the draw, and left out as the same as in the draw before.
+        assert read_after_forgetting(5, 5)? == .Some("missing draw image")
+        assert read_after_forgetting(6, 6)? == .Some("missing draw image")
+        assert read_after_forgetting(7, 6)? == .Some("missing image to forget")
+    } catch { _ => assert false }
+}
+
+test "images handed over beside a packet arrive with their own draws" {
+    try {
+        let images = Images.new()
+        let writer = Writer.for_program()
+        let reader = Reader.for_worker()
+        // Three images in one packet, one with a palette, and a reset between the second and the third.
+        for id in 1..4u64 {
+            let palette: Option<Palette> = if id == 2 { .Some(Palette { format: 1, bytes: std.Vec.filled(32, 5u8) }) } else { .None }
+            let image = Image { id, size: [8, 8], format: if id == 2 { 8 } else { 0 }, levels: [std.Vec.filled(32, id.to_u8())], palette: move palette }
+            if id == 3 { writer.push(.Reset, images)? }
+            let rest = writer.hand_image(move image)
+            assert rest.handed && rest.levels.is_empty() && (rest.palette is .Some(_)) == (id == 2)
+            images.insert(move rest)
+            writer.push(draw_of([id, 0, 0, 0, 0, 0, 0, 0]), images)?
+        }
+        assert writer.handed.len() == 3 && writer.handed_bytes == 96
+        // The packet is given in two parts, cut inside a record.
+        let cut = writer.out.len() - 5
+        reader.take_images(std.mem.take(mut writer.handed))
+        reader.append(writer.out[..cut])
+        for id in 1..3u64 {
+            assert reader.next()? is .Draw
+            let .Some(image) = reader.images().get(id) else { fail invalid("no image") }
+            assert reader.draw().inputs.images[0] == id && image.levels[0] == std.Vec.filled(32, id.to_u8()) && !image.handed
+            if id == 2 { assert image.palette is .Some(own) && own.format == 1 && own.bytes.len() == 32 }
+        }
+        assert reader.next()? is .Command(.Reset)
+        // The next packet's images wait behind those of this one.
+        let last = writer.hand_image(Image { id: 4, size: [8, 8], format: 0, levels: [std.Vec.filled(32, 4u8)] })
+        assert last.handed
+        reader.take_images(std.mem.take(mut writer.handed))
+        let waiting: Vec<u64> = []
+        for image in reader.handed { waiting.push(image.id) }
+        assert waiting == [4] || waiting == [4, 3]
+    } catch { _ => assert false }
+}
+
+test "an image without its bytes is not sent, and a record without its image is refused" {
+    let images = Images.new()
+    let writer = Writer.for_program()
+    images.insert(writer.hand_image(Image { id: 1, size: [8, 8], format: 0, levels: [std.Vec.filled(32, 1u8)] }))
+    // The reader's side forgets the image, and only the machine could capture it again.
+    assert (try writer.push(.Reset, images)).is_ok()
+    assert (try writer.push(draw_of([1, 0, 0, 0, 0, 0, 0, 0]), images)) is .Err(.Invalid(_))
+    let reader = Reader.for_worker()
+    reader.append(writer.out)
+    assert (try reader.next()) is .Err(.Invalid(_))
+    // Another process or a recording gets a copy.
+    for recorded in [false, true] {
+        let other = if recorded { Writer.new() } else { Writer.for_worker() }
+        let whole = other.hand_image(Image { id: 1, size: [8, 8], format: 0, levels: [std.Vec.filled(32, 1u8)] })
+        assert !whole.handed && whole.levels[0].len() == 32 && other.handed.is_empty()
+    }
+}
+
+test "images that repeat one that is forgotten keep its bytes" {
+    try {
+        let images = Images.new()
+        let writer = Writer.for_program()
+        let reader = Reader.for_worker()
+        assert !writer.has_handed(1)
+        images.insert(writer.hand_image(Image { id: 1, size: [8, 8], format: 0, levels: [std.Vec.filled(32, 7u8)] }))
+        writer.push(draw_of([1, 0, 0, 0, 0, 0, 0, 0]), images)?
+        // Each repeats the one before, whose bytes the reader finds at the first.
+        for id in 2..5u64 {
+            assert writer.has_handed(id - 1)
+            images.insert(writer.hand_image(Image { id, size: [8, 8], format: 0, levels: [[]], same_as: id - 1 }))
+            writer.push(draw_of([id, 0, 0, 0, 0, 0, 0, 0]), images)?
+        }
+        assert writer.handed_bytes == 32
+        reader.take_images(std.mem.take(mut writer.handed))
+        reader.append(writer.out)
+        for id in 1..5u64 {
+            assert reader.next()? is .Draw
+            let .Some(image) = reader.images().get(id) else { fail invalid("no image") }
+            assert image.same_as == (if id == 1 { 0 } else { 1 }) && reader.images().contents(image).levels[0] == std.Vec.filled(32, 7u8)
+        }
+        assert reader.next()? is .End
+        for gone in 1..4u64 {
+            writer.out.clear()
+            writer.out.push(TAG_FORGET_IMAGES)
+            writer.out.push_u32_le(1)
+            writer.out.push_u64_le(gone)
+            reader.append(writer.out)
+            assert reader.next()? is .End && !reader.images().contains(gone)
+            let held: u64 = 0
+            for id in gone + 1..5 {
+                let .Some(image) = reader.images().get(id) else { fail invalid("no image") }
+                assert reader.images().contents(image).levels[0] == std.Vec.filled(32, 7u8)
+                held += image.level_bytes()
+            }
+            assert held == 32
+        }
+    } catch { _ => assert false }
+}
+
+test "a handed image that repeats an unknown one is refused" {
+    let writer = Writer.for_program()
+    let _ = writer.hand_image(Image { id: 2, size: [8, 8], format: 0, levels: [[]], same_as: 1 })
+    let reader = Reader.for_worker()
+    reader.take_images(std.mem.take(mut writer.handed))
+    reader.append(writer.out)
+    assert (try reader.next()) is .Err(.Invalid(_))
+}

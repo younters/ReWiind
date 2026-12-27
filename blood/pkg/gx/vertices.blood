@@ -1,0 +1,362 @@
+/// Expanding the direct vertices of a draw to floats.
+namespace gx
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Primitive { Quads, Triangles, TriangleStrip, TriangleFan, Lines, LineStrip, Points }
+
+/// What the draw command `opcode` draws.
+fn Primitive.from_opcode(opcode: u8) -> Primitive {
+    match opcode & 0xf8 {
+        0x80 | 0x88 => .Quads
+        0x90 => .Triangles
+        0x98 => .TriangleStrip
+        0xa0 => .TriangleFan
+        0xa8 => .Lines
+        0xb0 => .LineStrip
+        _ => .Points
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Vertex {
+    pub position_matrix: u8 = 0
+    pub texture_matrices: [u8; 8] = [0; 8]
+    /// Always zero. Without it these would be bytes of no field, and vertices next to each other would not be cleared as
+    /// one stretch.
+    pub spare: [u8; 3] = [0; 3]
+    pub position: [f32; 3] = [0.0; 3]
+    pub normals: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    pub colours: [[u8; 4]; 2] = [[0; 4]; 2]
+    pub textures: [[f32; 2]; 8] = [[0.0; 2]; 8]
+}
+
+/// Vertices as the command stream has them, or gathered into the direct form of their layout. Bit
+/// 7 of `format` tells the two apart.
+pub struct DirectVertices {
+    pub format: u8
+    pub count: u64
+    pub bytes: Vec<u8>
+}
+
+const GATHERED: u8 = 0x80
+
+pub enum VertexBatch { Decoded { vertices: Vec<Vertex> }, Direct { vertices: DirectVertices } }
+
+pub fn VertexBatch.len(b: VertexBatch) -> u64 {
+    match b {
+        .Decoded(vertices) => vertices.len()
+        .Direct(direct) => direct.count
+    }
+}
+
+pub fn VertexBatch.is_empty(b: VertexBatch) -> bool { b.len() == 0 }
+
+/// The batch as decoded vertices, for draws made with `state`.
+pub fn VertexBatch.decode(move b: VertexBatch, state: State) -> Vec<Vertex> {
+    match move b {
+        .Decoded(vertices) => vertices
+        .Direct(direct) => {
+            let vertices: Vec<Vertex> = Vec.new()
+            assert decode_fifo(state, direct.format, direct.count, direct.bytes, mut vertices)
+            vertices
+        }
+    }
+}
+
+/// Like `VertexBatch.decode`, with the layouts in `cache`.
+pub fn VertexBatch.decode_with_cache(move b: VertexBatch, state: State, mut cache: DirectLayoutCache) -> Vec<Vertex> {
+    match move b {
+        .Decoded(vertices) => vertices
+        .Direct(direct) => {
+            let vertices: Vec<Vertex> = Vec.new()
+            assert cache.decode_fifo(state, direct.format, direct.count, direct.bytes, mut vertices)
+            vertices
+        }
+    }
+}
+
+/// `DirectLayoutCache.decode_fifo` without a cache.
+pub fn decode_fifo(state: State, format: u8, count: u64, bytes: [u8], mut vertices: Vec<Vertex>) -> bool {
+    let vat = format & ~GATHERED
+    if vat >= 8 || count > 0xffff { return false }
+    let layout = Layout.new(state, vat)
+    if format & GATHERED != 0 { layout = layout.as_direct() }
+    if !layout.direct || layout.size * count != bytes.len() { return false }
+    decode_direct(layout, count, bytes, state, mut vertices)
+    true
+}
+
+/// How often a `DirectLayoutCache` found a draw's layout already built.
+@derive(Copy, Eq, Default)
+pub struct LayoutCacheStatistics { pub hits: u64 = 0, pub misses: u64 = 0 }
+
+/// The layouts a consumer of direct vertices last used, by format.
+pub struct DirectLayoutCache {
+    priv direct: Layouts
+    priv gathered: Layouts
+    priv statistics: LayoutCacheStatistics
+}
+
+pub fn DirectLayoutCache.new() -> DirectLayoutCache {
+    DirectLayoutCache { direct: Layouts.new(), gathered: Layouts.new(), statistics: LayoutCacheStatistics {} }
+}
+
+pub fn DirectLayoutCache.statistics(c: DirectLayoutCache) -> LayoutCacheStatistics { c.statistics }
+
+/// Replace `vertices` with the `count` vertices in `bytes`. False, leaving them as they were, if
+/// the format or length is wrong or the vertices still have indices.
+pub fn DirectLayoutCache.decode_fifo(mut c: DirectLayoutCache, state: State, format: u8, count: u64, bytes: [u8], mut vertices: Vec<Vertex>) -> bool {
+    let vat = format & ~GATHERED
+    if vat >= 8 || count > 0xffff { return false }
+    if format & GATHERED != 0 {
+        decode_cached(mut c.gathered, true, mut c.statistics, state, vat, count, bytes, mut vertices)
+    } else {
+        decode_cached(mut c.direct, false, mut c.statistics, state, vat, count, bytes, mut vertices)
+    }
+}
+
+@inline
+priv fn decode_cached(mut layouts: Layouts, gathered: bool, mut statistics: LayoutCacheStatistics, state: State, format: u8, count: u64, bytes: [u8], mut vertices: Vec<Vertex>) -> bool {
+    let slot = format.to_u64()
+    if (layouts.built >> format.to_u32()) & 1 != 0 && std.slice.eq<u32>(layouts.slots[slot].key, layout_key(state, format)) {
+        statistics.hits += 1
+    } else {
+        statistics.misses += 1
+        layouts.build(state, format)
+        if gathered { layouts.slots[slot] = layouts.slots[slot].as_direct() }
+    }
+    let layout = layouts.slots[slot]
+    if !layout.direct || layout.size * count != bytes.len() { return false }
+    decode_direct(layout, count, bytes, state, mut vertices)
+    true
+}
+
+/// Four 6-bit indices in a byte each.
+@inline
+priv fn index_bytes(word: u32) -> u64 {
+    ((word & 63) | ((word << 2) & 0x3f00) | ((word << 4) & 0x3f_0000) | ((word << 6) & 0x3f00_0000)).to_u64()
+}
+
+/// Replace `vertices` with the `count` vertices of a direct layout that fill `bytes`, an attribute
+/// at a time so that formats are matched once for each draw.
+priv fn decode_direct(layout: Layout, count: u64, bytes: [u8], state: State, mut vertices: Vec<Vertex>) {
+    vertices.truncate(count)
+    // Zeros first, as one stretch, and then the few bytes that are not.
+    for vertex in mut vertices { vertex = Vertex {} }
+    vertices.reserve(count - vertices.len())
+    while vertices.len() < count { vertices.push(Vertex {}) }
+    let drawn = vertices.view_of_mut()
+    // The matrix index registers: that of the position, then those of the eight texture coordinates, taken as one word.
+    let (lo, hi) = (state.cp(0x30), state.cp(0x40))
+    if lo | hi != 0 {
+        let (position, textures) = ((lo & 63).to_u8(), index_bytes(lo >> 6) | (index_bytes(hi) << 32))
+        for vertex in mut drawn {
+            vertex.position_matrix = position
+            std.bytes.store_u64_le_slice(mut vertex.texture_matrices, 0, textures)
+        }
+    }
+    let size = layout.size
+    if size == 0 { return }
+    if layout.matrix_bytes != 0 { matrix_columns(layout, bytes, mut drawn) }
+    for attribute in 0..ATTRIBUTES {
+        if layout.modes[attribute] == 0 { continue }
+        let at = layout.offsets[attribute].to_u64()
+        if attribute == COLOUR || attribute == COLOUR + 1 {
+            let channel = attribute - COLOUR
+            colour_column(layout.colour_formats[channel], channel, bytes, size, at, mut drawn)
+        } else {
+            column(layout.components[attribute], attribute, bytes, size, at, mut drawn)
+        }
+    }
+}
+
+/// The matrix indices at the start of each vertex, one register at a time like the attributes.
+@overflow(wrap)
+priv fn matrix_columns(layout: Layout, bytes: [u8], mut vertices: [Vertex]) {
+    let mask = layout.matrix_mask
+    for n in 0..layout.matrix_bytes {
+        let which = mask.trailing_zeros().to_u64()
+        mask &= mask - 1
+        let at = n
+        if which == 0 {
+            for v in mut vertices {
+                v.position_matrix = bytes[at] & 63
+                at += layout.size
+            }
+        } else {
+            for v in mut vertices {
+                v.texture_matrices[which - 1] = bytes[at] & 63
+                at += layout.size
+            }
+        }
+    }
+}
+
+/// Decodes the component at byte `offset` of each vertex, with a loop of its own for each format.
+@overflow(wrap)
+priv fn column(c: Components, attribute: u64, bytes: [u8], size: u64, offset: u64, mut vertices: [Vertex]) {
+    match c.format {
+        .U8 => component_rows(.U8, c, attribute, bytes, size, offset, mut vertices)
+        .I8 => component_rows(.I8, c, attribute, bytes, size, offset, mut vertices)
+        .U16 => component_rows(.U16, c, attribute, bytes, size, offset, mut vertices)
+        .I16 => component_rows(.I16, c, attribute, bytes, size, offset, mut vertices)
+        .F32 => component_rows(.F32, c, attribute, bytes, size, offset, mut vertices)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn component_rows(f: ComponentFormat, c: Components, attribute: u64, bytes: [u8], size: u64, offset: u64, mut vertices: [Vertex]) {
+    let at = offset
+    let scale = c.scale
+    let width = f.width().to_u64()
+    let texture = if attribute >= TEXTURE { attribute - TEXTURE } else { 0 }
+    if attribute == POSITION && c.count == 2 {
+        for v in mut vertices {
+            let row = bytes[at..at + 2 * width]
+            v.position = [f.number(row, 0, scale), f.number(row, 1, scale), 0.0]
+            at += size
+        }
+    } else if attribute == POSITION {
+        for v in mut vertices {
+            v.position = f.triple(bytes[at..at + 3 * width], 0, scale)
+            at += size
+        }
+    } else if attribute == NORMAL && c.count == 3 {
+        for v in mut vertices {
+            v.normals[0] = f.triple(bytes[at..at + 3 * width], 0, scale)
+            at += size
+        }
+    } else if attribute == NORMAL {
+        for v in mut vertices {
+            let row = bytes[at..at + 9 * width]
+            v.normals = [f.triple(row, 0, scale), f.triple(row, 3, scale), f.triple(row, 6, scale)]
+            at += size
+        }
+    } else if c.count == 1 {
+        for v in mut vertices {
+            v.textures[texture] = [f.number(bytes[at..at + width], 0, scale), 0.0]
+            at += size
+        }
+    } else {
+        for v in mut vertices {
+            let row = bytes[at..at + 2 * width]
+            v.textures[texture] = [f.number(row, 0, scale), f.number(row, 1, scale)]
+            at += size
+        }
+    }
+}
+
+/// Number `n` of the component in `row`.
+@inline(always)
+priv fn ComponentFormat.number(f: ComponentFormat, row: [u8], n: u64, scale: f32) -> f32 {
+    match f {
+        .U8 => row[n].to_f32() * scale
+        .I8 => row[n].to_i8().to_f32() * scale
+        .U16 => std.bytes.load_u16_be(row, n * 2).to_f32() * scale
+        .I16 => std.bytes.load_i16_be(row, n * 2).to_f32() * scale
+        .F32 => std.f32.from_bits(std.bytes.load_u32_be(row, n * 4))
+    }
+}
+
+@inline(always)
+priv fn ComponentFormat.triple(f: ComponentFormat, row: [u8], n: u64, scale: f32) -> [f32; 3] {
+    [f.number(row, n, scale), f.number(row, n + 1, scale), f.number(row, n + 2, scale)]
+}
+
+@overflow(wrap)
+priv fn colour_column(format: u32, channel: u64, bytes: [u8], size: u64, offset: u64, mut vertices: [Vertex]) {
+    match format {
+        0 => colour_rows(0, channel, bytes, size, offset, mut vertices)
+        1 | 2 => colour_rows(1, channel, bytes, size, offset, mut vertices)
+        3 => colour_rows(3, channel, bytes, size, offset, mut vertices)
+        4 => colour_rows(4, channel, bytes, size, offset, mut vertices)
+        _ => colour_rows(5, channel, bytes, size, offset, mut vertices)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn colour_rows(format: u32, channel: u64, bytes: [u8], size: u64, offset: u64, mut vertices: [Vertex]) {
+    let at = offset
+    for v in mut vertices {
+        v.colours[channel] = colour(bytes, at, format)
+        at += size
+    }
+}
+
+@inline(always)
+priv fn colour(bytes: [u8], at: u64, format: u32) -> [u8; 4] {
+    match format {
+        0 => {
+            let value = std.bytes.load_u16_be(bytes, at)
+            [widen5((value >> 11).to_u8()), widen6((value >> 5).to_u8() & 63), widen5(value.to_u8() & 31), 255]
+        }
+        1 | 2 => [bytes[at], bytes[at + 1], bytes[at + 2], 255]
+        3 => {
+            let value = std.bytes.load_u16_be(bytes, at)
+            [(value >> 12).to_u8() * 17, ((value >> 8).to_u8() & 15) * 17, ((value >> 4).to_u8() & 15) * 17, (value.to_u8() & 15) * 17]
+        }
+        4 => {
+            let value = std.bytes.load_u24_be(bytes, at)
+            [widen6((value >> 18).to_u8() & 63), widen6((value >> 12).to_u8() & 63), widen6((value >> 6).to_u8() & 63), widen6(value.to_u8() & 63)]
+        }
+        _ => {
+            let value = std.bytes.load_u32_le(bytes, at)
+            [value.to_u8(), (value >> 8).to_u8(), (value >> 16).to_u8(), (value >> 24).to_u8()]
+        }
+    }
+}
+
+@inline
+priv fn widen5(value: u8) -> u8 { (value << 3) | (value >> 2) }
+
+@inline
+priv fn widen6(value: u8) -> u8 { (value << 2) | (value >> 4) }
+
+/// A state whose vertex format 0 has the attributes of `parts` in the stream: a bit each for the position, the first
+/// normal, the other two, the colours and the texture coordinates. `matrices` says the same of the matrix indices, and
+/// `seed` which of the position and the texture coordinates have their last component.
+priv fn state_with_parts(parts: u32, matrices: u32, seed: u32) -> State {
+    let state = State.new()
+    let stamps = Stamps.new()
+    let hi: u32 = 0
+    for texture in 0..8u32 { hi |= ((parts >> (5 + texture)) & 1) << (texture * 2) }
+    let lo = matrices | (parts & 1) << 9 | ((parts >> 1) & 1) << 11 | ((parts >> 3) & 1) << 13 | ((parts >> 4) & 1) << 15
+    // Floats for the position, bytes for the rest, and colours of three bytes and of four.
+    let a: u32 = (seed & 1) | 4 << 1 | ((parts >> 2) & 1) << 9 | 1 << 10 | 1 << 14 | ((seed >> 1) & 1) << 21 | 5 << 18 | 1 << 22 | 1 << 30
+    for (register, value) in [(0x50u8, lo), (0x60, hi), (0x70, a), (0x80, 0x0804_0201 & seed), (0x90, 0x0080_4020 & seed), (0x30, seed.rotate_left(7)), (0x40, seed.rotate_left(19))] {
+        let _ = state.write_cp(register, value, stamps)
+    }
+    state
+}
+
+@overflow(wrap)
+priv fn next_seed(number: u32) -> u32 { number * 1664525 + 1013904223 }
+
+test "what a vertex held before does not matter, for every set of attributes" {
+    let (cache, used, junk) = (DirectLayoutCache.new(), Vec.new<Vertex>(), std.Vec.filled(4096, 0u8))
+    let seed: u32 = 0x9e37_79b9
+    for i in 0..junk.len() {
+        seed = next_seed(seed)
+        // None is zero, and no four of them are a float that differs from itself.
+        junk[i] = ((seed >> 24) & 0x3f).to_u8() | 1
+    }
+    let everything = state_with_parts(0x1fff, 0x1ff, 0xffff_ffff)
+    let whole = Layout.new(everything, 0)
+    assert whole.direct
+    for parts in 0..0x2000u32 {
+        // The other two normals come only with the first.
+        if parts & 6 == 4 { continue }
+        seed = next_seed(seed)
+        let state = state_with_parts(parts, (seed >> 8) & 0x1ff, seed)
+        let layout = Layout.new(state, 0)
+        assert layout.direct
+        for count in [(seed >> 20).to_u64() % 8, 12u64] {
+            assert cache.decode_fifo(everything, 0, 9, junk[..whole.size * 9], mut used)
+            assert used.all({ v => v.position[2] != 0.0 && v.normals[2][2] != 0.0 && v.textures[7][1] != 0.0 && v.colours[1][3] != 0 })
+            let bytes = junk[..layout.size * count]
+            let fresh: Vec<Vertex> = []
+            assert decode_fifo(state, 0, count, bytes, mut fresh) && cache.decode_fifo(state, 0, count, bytes, mut used)
+            assert fresh.len() == count && used == fresh
+        }
+    }
+}

@@ -1,0 +1,537 @@
+/// The blocks of the package `jit` in the machine: code that no section has, compiled as it turns hot.
+///
+/// The machine keeps the `Jit` while no block runs. A run of blocks is made by `entry.blood`, which
+/// holds neither of them while guest code runs, and the functions that blocks call take both.
+namespace machine
+
+/// What compiling and running blocks needs of the system.
+pub bundle BlockMemory = { jit.System, jit.CodePages }
+
+/// Instructions that the program sees anew, for blocks made from the old ones.
+@derive(Copy)
+enum Renewed {
+    All
+    /// A physical range, and the count of forgotten misses then.
+    Range { start: u32, end: u32, probes: u64 }
+    /// A forgotten miss at a physical address.
+    Miss(u32)
+}
+
+pub struct Blocks {
+    /// One, or none while it is off or in use.
+    pub jit: Vec<jit.Jit>
+    pub on: bool
+    renewed: Vec<Renewed>
+    /// No block ran at the program counter, so the interpreter must run the instruction.
+    refused: bool
+    /// The last line of a bound section that had instructions without compiled code. While it is the
+    /// line that runs, nothing is counted for blocks: they never cover a section.
+    bound_line: Option<BoundLine>
+}
+
+@derive(Copy)
+struct BoundLine {
+    effective: u32
+    guard: u64
+    /// The instructions that have an entry.
+    entries: u8
+}
+
+pub fn Blocks.off() -> Blocks {
+    Blocks { jit: [], on: false, renewed: [], refused: false, bound_line: .None }
+}
+
+/// Where the record has `own.tables`.
+const TABLES: u32 = 5312
+/// Where it has `pointers.changed_pages`.
+const CHANGED_PAGES: u32 = 4912
+/// The code pages follow the direct pages.
+priv const TABLE_PLACES: jit.PageOffsets = jit.PageOffsets { pointer: TABLES, code_pages: 1024, direct: 0 }
+
+/// `play.mtmsr_quiet`, `own.enabled_until`, `time`, `back_limit`, `own.clock.cycles_per_instruction` and
+/// `own.direct.msr_writes`, as `Record.block_write_msr` uses them, and `own.direct.float_ops`.
+const ENABLE_PLACES: jit.EnableOffsets = jit.EnableOffsets { quiet: 5192, until: 5512, time: 4832, back_limit: 4864, cost: 5288, writes: 5464, float_ops: 5448 }
+
+/// Compiles hot code from now on. `helpers` are the addresses of the program's `*_jit_*` functions.
+pub fn Machine.start_blocks<S: render.Sink>(mut machine: Machine<S>, helpers: jit.Helpers) {
+    let layout = jit.Layout { enable: .Some(ENABLE_PLACES), target_bits: jit.TARGET_BITS, pages_first: .Guessed, ..jit.Layout.from_lists(LAYOUT, PLAY_LAYOUT, TABLE_PLACES) }
+    machine.blocks = Blocks { jit: [jit.Jit.new(layout, helpers)], on: true, ..Blocks.off() }
+}
+
+/// Names compiled code for `take_code_names`.
+pub fn Machine.name_code<S: render.Sink>(mut machine: Machine<S>) { if !machine.blocks.jit.is_empty() { machine.blocks.jit[0].name_code() } }
+/// Whether `take_code_names` would give any.
+pub fn Machine.has_code_names<S: render.Sink>(machine: Machine<S>) -> bool { !machine.blocks.jit.is_empty() && machine.blocks.jit[0].has_names() }
+
+/// The lines for a map file of Linux's `perf`, since the last call.
+pub fn Machine.take_code_names<S: render.Sink>(mut machine: Machine<S>) -> Vec<str> { if machine.blocks.jit.is_empty() { [] } else { machine.blocks.jit[0].take_names() } }
+
+/// Counts the instructions that the interpreter runs by kind.
+pub fn Machine.count_block_kinds<S: render.Sink>(mut machine: Machine<S>) {
+    if !machine.blocks.jit.is_empty() { machine.blocks.jit[0].count_kinds(true) }
+}
+
+/// Gives the memory of all blocks back.
+pub fn Machine.stop_blocks<S: render.Sink>(mut machine: Machine<S>) needs { BlockMemory } {
+    if !machine.blocks.jit.is_empty() { machine.blocks.jit[0].release() }
+    machine.blocks = Blocks.off()
+}
+
+/// Calls `f` with the machine and the `Jit`, which is alone in its list.
+@inline
+fn Machine.with_jit<S: render.Sink, R>(mut machine: Machine<S>, f: |mut Vec<jit.Jit>, mut Machine<S>| -> R) -> R {
+    let taken = std.mem.replace(mut machine.blocks.jit, [])
+    let result = f(mut taken, mut machine)
+    machine.blocks.jit = taken
+    result
+}
+
+// What blocks were made from.
+
+@inline
+fn Machine.renew<S: render.Sink>(mut machine: Machine<S>, what: Renewed) {
+    if machine.blocks.on { machine.blocks.renewed.push(what) }
+}
+
+/// Drops the blocks of a physical range, after an `icbi` or where a section was bound.
+pub fn Machine.renew_range<S: render.Sink>(mut machine: Machine<S>, start: u32, end: u32) {
+    machine.renew(.Range { start, end, probes: machine.code.probe_epoch })
+}
+
+pub fn Machine.renew_miss<S: render.Sink>(mut machine: Machine<S>, physical: u32) { machine.renew(.Miss(physical)) }
+pub fn Machine.renew_all<S: render.Sink>(mut machine: Machine<S>) {
+    machine.blocks.bound_line = .None
+    machine.renew(.All)
+}
+
+/// Does what came since the last time, before anything looks for a block.
+@inline
+fn Machine.drop_old_blocks<S: render.Sink>(mut machine: Machine<S>) needs { BlockMemory } {
+    if machine.blocks.renewed.is_empty() { return }
+    for what in std.mem.replace(mut machine.blocks.renewed, []) {
+        match what {
+            .All => machine.blocks.jit[0].invalidate_all()
+            .Range { start, end, probes } => machine.blocks.jit[0].invalidate(start, end, probes)
+            .Miss(physical) => machine.blocks.jit[0].invalidate_bindable(physical)
+        }
+    }
+}
+
+// Around the interpreter.
+
+/// Whether blocks may run or be made: not while the program must stop at an address, learns which
+/// code runs, or is sampled.
+@inline
+fn Machine.may_use_blocks<S: render.Sink>(machine: Machine<S>) -> bool {
+    machine.blocks.on && !machine.force_fallback && !machine.coverage.on && machine.stop_pc.is_none() && !machine.report.sampling
+}
+
+/// Whether the program is in a bound section's line that was just seen, at an instruction without an
+/// entry.
+@inline
+fn Machine.in_bound_line<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu) -> bool {
+    let .Some(line) = machine.blocks.bound_line else { return false }
+    line.effective == cpu.pc & ~31 && line.entries & known_slot(cpu.pc) == 0 && machine.instructions.valid
+        && line.guard == call_guard(machine.flow.call_epoch, cpu.msr)
+}
+
+/// Remembers the line of an instruction without compiled code, which ran under `guard`.
+fn Machine.remember_bound_line<S: render.Sink>(mut machine: Machine<S>, pc: u32, physical: u32, guard: u64, paged: bool) {
+    if !machine.instructions.valid { return }
+    machine.blocks.bound_line = .None
+    if paged { return }
+    if machine.code.line_entries(physical & ~31) is .Some(entries) {
+        machine.blocks.bound_line = .Some(BoundLine { effective: pc & ~31, guard, entries })
+    }
+}
+
+/// Looks for a block at the program counter. If there is one, `run` begins there.
+fn Machine.find_block<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, mut run: jit.Run, deadline: u64) -> bool needs { BlockMemory } {
+    if machine.blocks.refused {
+        machine.blocks.refused = false
+        return false
+    }
+    if !machine.may_use_blocks() { return false }
+    machine.drop_old_blocks()
+    if !machine.blocks.jit[0].may_start(cpu.pc) { return false }
+    // The addresses follow in `aim_chain`.
+    let nowhere = jit.Places { record: 0, mem1: 0, watched1: 0, changed_pages: 0 }
+    machine.with_jit { mut j, mut m => j[0].start(mut m, mut cpu, mut run, nowhere, deadline) }
+}
+
+/// Whether `find_block` surely finds none, without what that changes.
+@inline
+fn Machine.blocks_pass_over<S: render.Sink>(mut machine: Machine<S>, address: u32) -> bool {
+    if !machine.blocks.on { return true }
+    !machine.blocks.refused && machine.blocks.renewed.is_empty() && (!machine.may_use_blocks() || !machine.blocks.jit[0].may_start(address))
+}
+
+/// Counts a run of an instruction that no section has, after it ran without a fault.
+fn Machine.count_for_blocks<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, before: Before) needs { BlockMemory } {
+    if (cpu.msr ^ before.msr) & ~ppc.MSR_EE != 0 || !machine.may_use_blocks() { return }
+    machine.drop_old_blocks()
+    machine.with_jit { mut j, mut m => j[0].note_run(mut m, mut cpu, before.pc) }
+}
+
+// Around a chain of blocks.
+
+/// The next chain of a run, with the addresses that it needs. `j` is the machine's, which is taken out.
+fn Machine.aim<S: render.Sink>(mut machine: Machine<S>, mut j: jit.Jit, mut record: Record, mut run: jit.Run) -> Option<jit.Call> needs { Addresses, jit.System } {
+    if machine.buffers_moved(record) { machine.publish(mut record) }
+    run.chain.record = Addresses.of_record(mut record)
+    run.chain.mem1 = record.pointers.mem1
+    run.chain.watched1 = record.pointers.watched1
+    j.mark_pages(mut run, record.pointers.changed_pages)
+    let chain = j.next_chain(machine, record.cpu, mut run)
+    if chain.is_some() { machine.prepare_trip(j, mut record) }
+    chain
+}
+
+/// Lets blocks and compiled code follow each other without the machine from now on. All that the
+/// machine would do between them must be done: only then does the record have a `Trip`.
+fn Machine.prepare_trip<S: render.Sink>(mut machine: Machine<S>, j: jit.Jit, mut record: Record) needs { jit.System } {
+    if machine.handler.is_some() || !machine.data.valid || !machine.blocks.renewed.is_empty() { return }
+    let step_due = machine.step.wake
+    record.own.trip = j.trip(mut machine, mut record.cpu, step_due)
+}
+
+/// Brings the record's `Trip` to now, after the machine was out for a call from the middle of blocks or compiled code.
+/// False if that changed more than times.
+fn Machine.renew_trip<S: render.Sink>(machine: Machine<S>, mut record: Record) -> bool {
+    if machine.blocks.jit.is_empty() || machine.handler.is_some() || !machine.data.valid || !machine.blocks.renewed.is_empty()
+        || machine.flow.limits_dirty || machine.buffers_moved(record) { return false }
+    machine.blocks.jit[0].renew_trip(machine, mut record.own.trip, machine.instructions.generation, machine.code.generation, machine.step.wake)
+}
+
+/// What blocks go on with, or none if the dispatcher decides. The next chain is made ready while the `Jit`
+/// is out, as most chains lead to another.
+@inline
+fn Machine.lead_on<S: render.Sink>(
+    mut machine: Machine<S>, mut j: jit.Jit, mut record: Record, mut run: jit.Run, settled: jit.Settled
+) -> Option<Next> needs { Addresses, jit.System } {
+    match settled {
+        .Built(built) => {
+            if built.entry != BOUNDARY { machine.prepare_trip(j, mut record) }
+            .Some(Next { id: built.entry, from_blocks: true, chain: NO_CALL })
+        }
+        .Blocks => {
+            if machine.aim(mut j, mut record, mut run) is .Some(chain) { .Some(Next { id: BLOCK_HERE, from_blocks: true, chain }) }
+            else { .None }
+        }
+        .Over => .None
+    }
+}
+
+/// What to go on with after compiled code that blocks called.
+fn Machine.settle_built<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, mut run: jit.Run
+) -> Option<Next> needs { Addresses, BlockMemory } {
+    // Compiled code may have dropped lines that blocks were made from, or bound a section.
+    machine.drop_old_blocks()
+    machine.with_jit { mut j, mut m =>
+        let settled = j[0].after_built(mut m, mut record.cpu, mut run, record.pointers.changed_pages)
+        m.flow.blocks_wait = j[0].waiting_at()
+        m.lead_on(mut j[0], mut record, mut run, settled)
+    }
+}
+
+/// Runs the instructions without compiled code that blocks led to, in bound sections, and gives what follows
+/// them. Such sections often have many in a row. It does for each what `run_regions` does, without giving the
+/// machine back in between.
+fn Machine.step_over<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, mut run: jit.Run, led_to: Option<Next>, deadline: u64
+) -> Option<Next> needs { hw.Host, Addresses, BlockMemory } {
+    let next = led_to
+    while next is .Some(step) && step.id == BOUNDARY {
+        let (time, pc) = (machine.flow.time, record.cpu.pc)
+        machine.disarm_for_regions(mut record)
+        let before = machine.before(record.cpu)
+        if machine.boundary_step(mut record.cpu, deadline, false) { machine.count_for_blocks(mut record.cpu, before) }
+        machine.require_progress(BOUNDARY, time, pc)
+        if machine.buffers_moved(record) { machine.publish(mut record) }
+        next = machine.settle_built(mut record, mut run)
+    }
+    next
+}
+
+/// Whether blocks called compiled code that now returns to `address`: `settle_built` finds what is there.
+@inline
+fn Machine.blocks_wait_at<S: render.Sink>(machine: Machine<S>, address: u32) -> bool {
+    machine.blocks.on && machine.flow.blocks_wait == address
+}
+
+/// What to go on with after a chain.
+fn Machine.settle_chain<S: render.Sink>(
+    mut machine: Machine<S>, mut record: Record, mut run: jit.Run
+) -> Option<Next> needs { hw.Host, Addresses, BlockMemory } {
+    machine.with_jit { mut j, mut m =>
+        j[0].wait_at(m.flow.blocks_wait)
+        let settled = j[0].settle(mut m, mut record.cpu, mut run) { mut m, mut cpu, move what => m.follow_chain(mut cpu, what) }
+        m.flow.blocks_wait = j[0].waiting_at()
+        m.lead_on(mut j[0], mut record, mut run, settled)
+    }
+}
+
+fn Machine.finish_blocks<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, run: jit.Run) {
+    let ran = machine.with_jit { mut j, mut m => j[0].finish(mut m, mut cpu, run) }
+    machine.blocks.refused = !ran
+}
+
+fn Machine.follow_chain<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, what: jit.Follow) -> bool needs { hw.Host } {
+    let before = machine.before(cpu)
+    let deadline = match what {
+        .Service(deadline) => deadline
+        .PortStore(address) => {
+            // The deadlines are those from the start of the store.
+            let cost = machine.cost()
+            machine.flow.time -= cost
+            machine.flow.pending_cycles -= cost
+            machine.sync_clock(mut cpu)
+            machine.start_worker(cpu)
+            machine.refresh_schedule(mut cpu)
+            machine.flow.time += cost
+            machine.advance_clock(mut cpu, cost)
+            machine.finish_accounted(mut cpu, Before { pc: address, ..before }, 0, .None)
+            return true
+        }
+    }
+    machine.service(mut cpu)
+    if cpu.msr != before.msr {
+        machine.follow_msr(cpu, before.msr ^ cpu.msr)
+        machine.flow.limits_dirty = true
+    }
+    machine.refresh_limits(mut cpu, deadline)
+    machine.undisturbed(cpu, before, before.pc) && machine.instructions.valid && machine.data.valid
+}
+
+// Stores, which can reach the graphics port.
+
+priv fn stored_for_block(stored: Stored, port: bool) -> jit.Stored {
+    match stored {
+        .Refused => .Refused
+        .Done => if port { .Port } else { .Memory }
+        .Leave => .PortEnds
+    }
+}
+
+/// Whether an address is the graphics port's, and whether a block may store there.
+fn Machine.port_for_block<S: render.Sink>(machine: Machine<S>, address: u32) -> (bool, bool) {
+    (address.wrapping_sub(PORT_EFFECTIVE) < 32, !machine.port_coverage && machine.devices.cx.memory.reservation.is_none())
+}
+
+fn Machine.put_for_block<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, store: jit.PlainStore) -> jit.Stored needs { hw.Host } {
+    let size = store.bytes.to_u64()
+    let (port, open) = machine.port_for_block(store.address)
+    if port && open && machine.port_open(store.address, size) {
+        return stored_for_block(machine.store_to_port(cpu, store.address, size, store.value, store.time), true)
+    }
+    if machine.store_plain(mut cpu, store.address, size, store.value) { .Memory } else { .Refused }
+}
+
+fn Machine.put_pair_for_block<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, store: jit.PairStore) -> jit.Stored needs { hw.Host } {
+    let (port, open) = machine.port_for_block(store.address)
+    if port && !open { return .Refused }
+    let stored = machine.store_pair(cpu, store.address, store.register.to_u32(), store.gqr.to_u32(), store.single, store.time)
+    stored_for_block(stored, port)
+}
+
+/// Counts the accesses that blocks made through the record alone.
+fn Machine.count_direct<S: render.Sink>(mut machine: Machine<S>, done: jit.Direct) {
+    if !machine.blocks.jit.is_empty() { machine.blocks.jit[0].count_direct(done) }
+    if machine.fast_float { machine.counts.exact_floats += done.float_ops }
+}
+
+// What blocks call. `abi.blood` shows how a program exports these.
+
+pub fn Machine.block_load<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> u64 {
+    machine.with_jit { mut j, mut m => jit.load(mut j[0], mut m, mut cpu, address, bytes) }
+}
+
+pub fn Machine.block_store<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, value: u32, how: u32, before: u64) -> u32 needs { hw.Host } {
+    machine.with_jit { mut j, mut m =>
+        jit.store(mut j[0], mut m, mut cpu, address, value, how, before) { mut m, mut cpu, move store => m.put_for_block(mut cpu, store) }
+    }
+}
+
+pub fn Machine.block_store_hook<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, offset: u32, bytes: u32) {
+    machine.with_jit { mut j, mut m => jit.store_hook(mut j[0], mut m, cpu, offset, bytes) }
+}
+
+pub fn Machine.block_multiple<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, first: u32, write: u32) -> u32 {
+    machine.with_jit { mut j, mut m => jit.multiple(mut j[0], mut m, mut cpu, address, first, write) }
+}
+
+pub fn Machine.block_float_transfer<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, reg: u32, how: u32, before: u64) -> u32 needs { hw.Host } {
+    machine.with_jit { mut j, mut m =>
+        jit.float_transfer(mut j[0], mut m, mut cpu, address, reg, how, before) { mut m, mut cpu, move store => m.put_for_block(mut cpu, store) }
+    }
+}
+
+pub fn Machine.block_paired_transfer<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, reg: u32, how: u32, before: u64) -> u32 needs { hw.Host } {
+    machine.with_jit { mut j, mut m =>
+        jit.paired_transfer(mut j[0], mut m, mut cpu, address, reg, how, before) { mut m, mut cpu, move store => m.put_pair_for_block(cpu, store) }
+    }
+}
+
+pub fn Machine.block_cache_op<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, address: u32, kind: u32) -> u32 needs { hw.Host } {
+    let ran = machine.with_jit { mut j, mut m => jit.cache_op(mut j[0], mut m, mut cpu, address, kind) }
+    machine.do_work(mut cpu, cpu.pc)
+    ran
+}
+
+pub fn Machine.block_time_base<S: render.Sink>(mut machine: Machine<S>, before: u64, upper: u32) -> u32 {
+    machine.with_jit { mut j, mut m => jit.time_base(mut j[0], m, before, upper) }
+}
+
+/// Arms the shortcut for the next writes too, or code that only runs in blocks would come here each time.
+pub fn Machine.block_write_msr<S: render.Sink>(mut machine: Machine<S>, mut record: Record, executed: u64, value: u32) -> u64 {
+    let answer = machine.with_jit { mut j, mut m => jit.write_msr(mut j[0], mut m, mut record.cpu, executed, value) }
+    if answer != 0 { machine.arm_enable(record.cpu, mut record.play) }
+    answer
+}
+
+// The machine as blocks see it.
+
+impl<S: render.Sink> jit.Console for Machine<S> {
+    fn bats_are_current(m: Machine<S>) -> bool { m.instructions.valid }
+
+    fn code_keys(mut m: Machine<S>, mut cpu: ppc.Cpu) -> jit.Keys {
+        if !m.instructions.valid { m.sync_code_map(cpu) }
+        let msr = cpu.msr & (ppc.MSR_IR | ppc.MSR_PR)
+        if msr & ppc.MSR_IR != 0 { m.tlb.sync_code_words(m.instructions.generation, msr & ppc.MSR_PR) }
+        jit.Keys { msr, bats: m.instructions.generation, code: m.code.generation }
+    }
+
+    fn code_through_bat(m: Machine<S>, cpu: ppc.Cpu, address: u32) -> Option<u32> { m.instructions.address(cpu, address) }
+
+    fn code_through_page(m: Machine<S>, cpu: ppc.Cpu, address: u32) -> Option<u32> {
+        if cpu.msr & ppc.MSR_IR == 0 { return .None }
+        match m.tlb.translate(cpu, m.devices.cx.memory, address, .Fetch, true) {
+            .To { physical, .. } => .Some(physical)
+            _ => .None
+        }
+    }
+
+    fn touch_code_page(mut m: Machine<S>, mut cpu: ppc.Cpu, address: u32) { m.touch(cpu, address, .Fetch) }
+
+    fn code_word(mut m: Machine<S>, cpu: ppc.Cpu, slot: u32) -> u32 {
+        m.tlb.sync_code_words(m.instructions.generation, cpu.msr & ppc.MSR_PR)
+        m.tlb.code_word(slot)
+    }
+
+    fn set_code_word(mut m: Machine<S>, slot: u32, value: u32) { m.tlb.set_code_word(slot, value) }
+    fn has_page_table(m: Machine<S>, cpu: ppc.Cpu) -> bool { page_table_active(cpu) }
+
+    fn code_line(m: Machine<S>, physical: u32) -> Option<[u32; 8]> {
+        let .Some(raw) = m.lines.raw.get_view(physical) else { return .None }
+        let words: [u32; 8] = [0; 8]
+        for i in 0..8 { words[i] = std.bytes.load_u32_be(raw[0..32], i * 4) }
+        .Some(words)
+    }
+
+    fn is_bound_code(m: Machine<S>, physical: u32) -> bool { !(m.code.entry_at(physical) is 0 | BOUNDARY) }
+    fn is_passed_over(m: Machine<S>, physical: u32) -> bool {
+        m.code.entry_at(physical) is 0 | BOUNDARY && m.code.binding_at(physical).is_some()
+    }
+
+    /// The number is the dispatch id. The table of all compiled blocks has the region.
+    fn built_code(m: Machine<S>, physical: u32) -> Option<jit.Built> {
+        let id = m.code.entry_at(physical)
+        if id == 0 { .None } else { .Some(jit.Built { entry: id }) }
+    }
+
+    /// In a build with fast floats, blocks also note the status that its recompiled code may leave out (spec 05 section 9
+    /// item 5), as they do for all other code.
+    fn own_word(m: Machine<S>, physical: u32) -> Option<u32> { m.code.original_word(physical) }
+
+    fn is_shortcut(m: Machine<S>, address: u32, physical: u32, loops: [(u32, u32)]) -> bool {
+        if !m.shortcuts { return false }
+        if ppc.Cursor.recognise(address, { at => m.code.original_word(physical + (at - address)).map({ move word => ppc.lower(word) }) }).is_some() { return true }
+        for (first, last) in loops {
+            let slots: Vec<Slot> = []
+            for i in 0..last + 1 {
+                let word = m.code.original_word(physical + i * 4)
+                slots.push(Slot { op: if word is .Some(w) { ppc.lower(w) } else { .Illegal }, there: word.is_some() })
+            }
+            if recognised(slots, address, address + first * 4, address + last * 4).is_some() { return true }
+        }
+        false
+    }
+
+    fn probe_section(m: Machine<S>, physical: u32, address: u32, word: u32, next: Option<u32>) -> jit.Probe {
+        if m.code.sections.is_empty() { return .Never }
+        if !m.code.index.may_start(word, next) && m.fixed_candidates(address).is_empty() { return .Never }
+        if m.code.missed(Miss { physical, effective: address }) { .Missed } else { .Open }
+    }
+
+    fn probes_forgotten(m: Machine<S>) -> u64 { m.code.probe_epoch }
+
+    fn block_limits(m: Machine<S>) -> jit.Limits {
+        jit.Limits {
+            time: m.flow.time, hardware_due: m.device_due(), back_limit: m.flow.back_limit, cycles_per_instruction: m.cost()
+            interval: m.flow.interval.to_u32()
+        }
+    }
+
+    fn renew_limits(mut m: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) {
+        if !m.data.valid { m.sync_data_map(cpu) }
+        if m.flow.limits_dirty { m.refresh_limits(mut cpu, deadline) }
+    }
+
+    fn memory_mask(m: Machine<S>, cpu: ppc.Cpu) -> u32 { (m.flow.mask & ~UNTRANSLATED).to_u32() }
+    fn clears_interrupts_quietly(m: Machine<S>) -> bool { !m.resets && m.events.is_empty() }
+    fn marks_pages(m: Machine<S>) -> bool { m.devices.cx.memory.tracked() }
+
+    fn pass_block_time(mut m: Machine<S>, instructions: u64, interval: u32) {
+        m.flow.interval = interval.to_u16()
+        if instructions == 0 { return }
+        let cycles = instructions * m.cost()
+        m.flow.time += cycles
+        m.flow.pending_cycles += cycles
+        m.flow.translated += instructions
+        m.handler = .None
+    }
+
+    fn drop_limits(mut m: Machine<S>) { m.flow.limits_dirty = true }
+    fn note_step_arrival(mut m: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) -> bool { m.note_arrival(mut cpu, deadline) }
+    fn wants_stop(m: Machine<S>) -> bool { m.ends_now() }
+    fn finish_block_run(mut m: Machine<S>, mut cpu: ppc.Cpu) { m.sync_clock(mut cpu) }
+
+    fn load_for_block(mut m: Machine<S>, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> Option<u64> {
+        let size = bytes.to_u64()
+        if !m.data.valid { m.sync_data_map(cpu) }
+        let mapped = m.mapped(cpu, address, size, false)
+        if mapped.is_none() {
+            if locked_offset(cpu, address, size) is .Some(offset) { return .Some(hw_dsp.load_be(m.locked, offset, size)) }
+            mapped = m.paged_memory(cpu, address, size, false)
+        }
+        let .Some(physical) = mapped else { return .None }
+        m.finish_copies(cpu, physical, size)
+        // The interpreter waits for the renderer.
+        if m.devices.awaits_answer() { return .None }
+        .Some(m.devices.cx.memory.load(physical, size))
+    }
+
+    fn load_pair_for_block(mut m: Machine<S>, mut cpu: ppc.Cpu, address: u32, register: u8, gqr: u8, single: bool) -> bool {
+        cpu.msr & ppc.MSR_FP != 0 && cpu.paired_instructions_enabled()
+            && m.load_pair(mut cpu, address, register.to_u32(), gqr.to_u32(), single)
+    }
+
+    fn move_multiple_for_block(mut m: Machine<S>, mut cpu: ppc.Cpu, address: u32, first: u8, write: bool) -> bool {
+        if write { m.store_multiple(cpu, address, first.to_u32()) } else { m.load_multiple(mut cpu, address, first.to_u32()) }
+    }
+
+    fn note_block_store(mut m: Machine<S>, cpu: ppc.Cpu, offset: u32, bytes: u32) { m.stored_in_place(cpu, offset, bytes, false) }
+
+    fn arm_locked_cache(mut m: Machine<S>, cpu: ppc.Cpu, address: u32) {
+        if locked_offset(cpu, address, 1).is_some() { m.arm_locked(cpu) }
+    }
+
+    fn time_base_after(m: Machine<S>, instructions: u32) -> u64 {
+        m.flow.clock.time_base_after(m.flow.pending_cycles + instructions.to_u64() * m.cost())
+    }
+
+    fn write_msr_for_block(mut m: Machine<S>, mut cpu: ppc.Cpu, instructions: u32, value: u32) -> bool {
+        m.change_enable(mut cpu, instructions, value)
+    }
+}

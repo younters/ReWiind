@@ -1,0 +1,216 @@
+/// One run of a game in a program around the module, which has the window, the players and the saves
+/// (docs/wasm-host-abi.md, the machine session). Ported from desktop/browser/session.rs. `calls.blood` and `run.blood` are the same for a page.
+namespace web
+
+struct Hosted {
+    /// It must not move, and the run does.
+    record: machine.Record
+    disc: disc.Disc
+    /// The title of the last launch, the last action for the console's state, and that one's argument.
+    stop: [u64; 3] = [0; 3]
+}
+
+const HOSTED: std.hot.BoxKey<Vec<Hosted>> = std.hot.box_key<Vec<Hosted>>()
+
+/// The bytes that the program writes before a call.
+const LETTER: std.hot.BoxKey<Vec<u8>> = std.hot.box_key<Vec<u8>>()
+
+/// What such a program knows the game by.
+fn title_text(loaded: machine.Game) -> str {
+    (desktop.ModuleTitle { identity: identity_of(loaded), config: loaded.config, fast_float: has_fast_floats(loaded) }).text()
+}
+
+/// What the machine calls while it is the program's.
+fn connect_host(wii: bool) -> u64 needs { Page } fails { Failed } {
+    match Live.share(Live { hosted: true, live: false, capture: false, wii, recorder: desktop.InputRecorder.new(.None), real: Remotes.new() }) {
+        .Ok(handle) => {
+            Page.keep_host(handle)
+            handle
+        }
+        .Err(back) => {
+            release_live(move back)
+            fail Failed { reason: "no memory" }
+        }
+    }
+}
+
+/// The disc, if it is the one that the game was built from.
+fn hosted_disc(asked: desktop.ModuleBoot, loaded: machine.Game) -> disc.Disc needs { disc.Reading } fails { Failed } {
+    let opened = try { open_disc(asked.directory, asked.channel)? } catch { disc.Error { message, .. } => fail Failed { reason: message } }
+    if !same_disc(opened, loaded) || !same_code(opened, loaded) {
+        fail Failed { reason: "Disc mismatch. This game was built for ${loaded.identifier} disc ${loaded.disc_number} revision ${loaded.revision}." }
+    }
+    opened
+}
+
+priv fn stream_to(host: u64, scale: u32, flags: u32) -> desktop.CommandStream<PagePort> {
+    desktop.CommandStream.new(PagePort.new(host), desktop.StreamOptions {
+        render_scale: std.num.max(scale, 1), fast_depth: flags & desktop.DRAWS_DEPTH != 0, snapshots: false, fast_transform: flags & desktop.DRAWS_TRANSFORM != 0
+    })
+}
+
+/// Starts the title, drawing in software. `hw.Host` is the program over `host`.
+fn Hosted.start(asked: desktop.ModuleBoot, move title: disc.Disc, move loaded: machine.Game, host: u64, unbound: u64) -> Hosted needs { Running, std.sys.Stdio } fails { Failed } {
+    let rom: Vec<u8> = if asked.rom { contents(desktop.ROM_FILE)? } else { [] }
+    let setup = boot.Setup {
+        hardware: asked.hardware, play: asked.fast.play, silent_dsp: asked.dsp_silent, dsp_roms: asked.dsp_roms.clone(), home_region: asked.home_region
+        language: asked.language, widescreen: asked.widescreen, storage: storage_of(reply_of(Page.storage()))?, sets_progressive: asked.sets_progressive
+    }
+    let context = machine.hardware_context(loaded.config, .Software, stream_to(host, 1, 0))
+    let record = machine.Record.new(machine.Clock.new(loaded.config.core_hz, loaded.config.bus_hz, loaded.config.cycles_per_instruction))
+    machine.start(mut record, machine.Machine.new(loaded.config, hw.Hardware.new(setup.hardware, move rom, boot.disc_size(title), move context)))
+    record.own.host = host
+    let run = Hosted { record: move record, disc: move title }
+    let (fast, launched) = (asked.fast, asked.launched)
+    let problem: str = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        try {
+            boot.boot(mut held[0], mut record, mut run.disc, setup)?
+            configure(mut held[0], mut record, fast, launched, loaded)
+            held[0].devices_changed()
+            find_places(mut held[0])?
+            held[0].install(record.cpu, loaded.interface, loaded.sections.clone())?
+            held[0].set_calls(record.cpu, loaded.functions.clone(), loaded.block_lengths.clone(), unbound)
+            held[0].publish(mut record)
+            ""
+        } catch {
+            disc.Error { message, .. } => message
+            boot.Refused { reason } => reason
+            machine.WrongInterface { reason } => reason
+        }
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+    reserve_memory()
+    run
+}
+
+/// To be called once the run is where it stays.
+fn Hosted.settle(mut run: Hosted) needs { machine.Addresses } {
+    machine.on_loan(mut run.record, KEY) { mut held, mut record => held[0].publish(mut record) }
+}
+
+/// Sends the drawing to the program from now on.
+fn Hosted.draw_outside(mut run: Hosted, host: u64, scale: u32, flags: u32) needs { Page, machine.Addresses } {
+    let stream = stream_to(host, scale, flags)
+    stream.begin()
+    machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        let sizes = (held[0].devices.cx.memory.mem1.len(), held[0].devices.cx.memory.mem2.len())
+        held[0].devices.cx.machine.graphics[0].replace_sink(.External, stream, sizes.0, sizes.1)
+        held[0].publish(mut record)
+    }
+    deliver(host)
+}
+
+/// Runs a slice, and answers what the title read. Tells how it ended.
+fn Hosted.step(mut run: Hosted, host: u64, budget: u64) -> i32 needs { Running } fails { Failed } {
+    let stop = machine.run(mut run.record, KEY, budget)
+    deliver(host)
+    on_live(host) { mut l => l[0].field = .None }
+    complete_wii_reads(mut run.record, mut run.disc)
+    // The image's sector groups go after unencrypted reads (spec 05d).
+    run.disc.release_image()
+    match stop {
+        .Budget => desktop.RAN_BUDGET
+        .Waiting(request) => {
+            complete_read(mut run.record, mut run.disc, request)?
+            desktop.RAN_BUDGET
+        }
+        .Halted(value) => {
+            run.stop = [0, 0, value.to_u64()]
+            desktop.RAN_HALTED
+        }
+        .Stm(action, argument) => {
+            run.stop = [0, desktop.action_number(action).to_u64(), argument.to_u64()]
+            desktop.RAN_STM
+        }
+        .Launch(title) => {
+            run.stop = [title, 0, 0]
+            desktop.RAN_LAUNCH
+        }
+        // The Wii Menu does not run in a game's module.
+        .LaunchDisc(_) => fail Failed { reason: "the Wii Menu started a disc" }
+        .FormatRefused(path) => fail Failed { reason: "format refused at $path" }
+        .Fatal(reason) => fail Failed { reason }
+    }
+}
+
+fn Hosted.metric(mut run: Hosted, which: u32) -> u64 needs { machine.Addresses } {
+    if which == desktop.METRIC_TIME { return run.record.time }
+    if which == desktop.METRIC_TRANSLATED { return run.record.translated }
+    if which >= desktop.METRIC_LAUNCH && which <= desktop.METRIC_ARGUMENT { return run.stop[(which - desktop.METRIC_LAUNCH).to_u64()] }
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record =>
+        if which == desktop.METRIC_FALLBACK { held[0].counts.interpreted } else if which == desktop.METRIC_IDLE { held[0].counts.idle_skipped + held[0].counts.fast_idle_loops } else { 0 }
+    }
+}
+
+/// Calls `f` with the machine.
+fn Hosted.with_machine<R>(mut run: Hosted, f: |mut machine.Machine<desktop.CommandStream<PagePort>>| -> R) -> R needs { machine.Addresses } {
+    machine.on_loan(mut run.record, KEY) { mut held, mut _record => f(mut held[0]) }
+}
+
+/// Sends what changed in the Wii's storage: 1 if something did.
+fn Hosted.send_storage(mut run: Hosted, flush: bool) -> i32 needs { Page, machine.Addresses } fails { Failed } {
+    let changes = run.with_machine({ mut m => m.devices.storage_changes(flush) })
+    if changes.is_empty() { return 0 }
+    send(SEND_STORAGE, desktop.changes_text(changes))?
+    1
+}
+
+/// -1 without a card in the slot.
+fn Hosted.card(mut run: Hosted, slot: u64, asked: u32) -> i32 needs { Page, machine.Addresses } fails { Failed } {
+    if slot >= 2 { return -1 }
+    let .Some(changed) = run.with_machine({ mut m => m.devices.card_is_changed(slot) }) else { return -1 }
+    if asked == desktop.CARD_CHANGED { return if changed { 1 } else { 0 } }
+    if asked == desktop.CARD_SEND {
+        let bytes: Vec<u8> = [slot.to_u8()]
+        let image: Vec<u8> = run.with_machine({ mut m => m.devices.card_image(slot).to_vec() })
+        bytes.push_bytes(image)
+        send(desktop.SENT_CARD, bytes)?
+        return 0
+    }
+    if asked != desktop.CARD_SAVED { return -1 }
+    run.with_machine({ mut m => m.devices.note_card_saved(slot) })
+    0
+}
+
+fn Hosted.insert_card(mut run: Hosted, slot: u64, move image: Vec<u8>) needs { machine.Addresses } fails { Failed } {
+    let taken = run.with_machine({ mut m =>
+        let taken = m.devices.insert_card(slot, image.clone())
+        m.devices_changed()
+        taken
+    })
+    if !taken { fail Failed { reason: "no memory card has an image of this size" } }
+}
+
+/// Saves the machine's state, or loads the one that the program wrote.
+fn Hosted.state(mut run: Hosted, asked: u32, state: [u8]) needs { Page, hw.Host, machine.Addresses } fails { Failed } {
+    let problem = ""
+    if asked == desktop.STATE_SAVE {
+        let saved = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+            try { held[0].save_state(mut record)? } catch { machine.Refused { reason } => { problem = reason; [] } }
+        }
+        if !problem.is_empty() { fail Failed { reason: problem } }
+        send(SEND_STATE, saved)?
+        return
+    }
+    let resume = asked == desktop.STATE_RESUME
+    problem = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        try {
+            held[0].load_state(mut record, state, !resume)?
+            ""
+        } catch { machine.Refused { reason } => reason }
+    }
+    if !problem.is_empty() { fail Failed { reason: problem } }
+}
+
+fn Hosted.send_diagnostics(mut run: Hosted) needs { Page, machine.Addresses } {
+    for line in run.with_machine({ mut m => std.mem.replace(mut m.diagnostics, Vec.new()) }) {
+        let _ = Page.send(desktop.SENT_DIAGNOSTIC, std.bytes.of_str(line))
+    }
+}
+
+fn Hosted.report(mut run: Hosted, asked: desktop.ModuleReport) needs { Page, gx.Answers, machine.Addresses } fails { Failed } {
+    let text = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
+        held[0].run_report(record, machine.RunFacts { transport: asked.requests.clone(), fields: asked.fields, failure: asked.failure.clone(), underruns: asked.underruns, fast: asked.fast.facts(held[0].fast_float) })
+    }
+    send(SEND_REPORT, std.bytes.of_str(text))?
+}

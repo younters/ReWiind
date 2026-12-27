@@ -1,0 +1,192 @@
+/// Proofs that a float register holds a value a single can represent.
+namespace recompiler
+
+/// Operand registers that must hold proven singles for binary32 arithmetic (spec 05 §10.3).
+/// For `ps_sum0`/`ps_sum1`, only `a` and `b` participate in the sum; `c` is copied raw.
+pub fn single_arithmetic_inputs(op: ppc.Float) -> Option<u32> {
+    if op.record || op.precision == .Double { return .None }
+    let (a, b, c) = (gpr_bit(op.a), gpr_bit(op.b), gpr_bit(op.c))
+    let pair = op.precision == .Pair
+    match op.op {
+        .Add | .Sub | .Div => .Some(a | b)
+        .Mul => .Some(a | c)
+        .MulScalar(_) if pair => .Some(a | c)
+        .Madd | .Msub | .Nmadd | .Nmsub => .Some(a | b | c)
+        .MaddScalar(_) if pair => .Some(a | b | c)
+        .Sum(_) if pair => .Some(a | b)
+        _ => .None
+    }
+}
+
+/// Fast single arithmetic may choose a quiet NaN with a single's payload (spec 05 §10.3).
+/// Keep sign and quiet bit, and leave the lane copied by `ps_sum` untouched.
+pub fn single_helper_mask(op: ppc.Float) -> Option<[i64; 2]> {
+    if single_arithmetic_inputs(op) is .None { return .None }
+    let single: i64 = -0x2000_0000
+    .Some(match op.op {
+        .Sum(0) => [single, -1]
+        .Sum(1) => [-1, single]
+        _ => [single, single]
+    })
+}
+
+/// What a backend's `frsp` writes when its input is not a proven single.
+@derive(Copy, Eq, Show)
+pub enum Frsp {
+    /// A NaN keeps all of its payload (the runtime helper's result), so only a proven input
+    /// gives a proven result. The Wasm backend.
+    KeepsPayload
+    /// The result is always rounded to binary32, NaNs included. The LLVM backend.
+    Rounds
+}
+
+/// The registers whose proofs decide whether the result of `op` is a proven single, or
+/// `None` if it never is.
+priv fn passed_singles(op: ppc.Float, frsp: Frsp) -> Option<u32> {
+    let arithmetic = single_arithmetic_inputs(op) is .Some(_)
+    if op.record { return .None }
+    let pair = op.precision == .Pair
+    match op.op {
+        .Sum(_) if arithmetic => .Some(gpr_bit(op.c))
+        _ if arithmetic => .Some(0)
+        .Round => .Some(match frsp {
+            .KeepsPayload => gpr_bit(op.b)
+            .Rounds => 0
+        })
+        // The scalar forms leave the second lane alone.
+        .Move | .Abs | .Neg | .Nabs => .Some(gpr_bit(op.b) | (if pair { 0u32 } else { gpr_bit(op.dst) }))
+        .Merge(_, _) if pair => .Some(gpr_bit(op.a) | gpr_bit(op.b))
+        .Select if pair => .Some(gpr_bit(op.b) | gpr_bit(op.c))
+        _ => .None
+    }
+}
+
+/// The proofs after float instruction `op`.
+pub fn update_proven_single(op: ppc.Float, singles: u32, frsp: Frsp) -> u32 {
+    if !float_writes_fpr(op) { return singles }
+    if passed_singles(op, frsp) is .Some(passed) && passed & ~singles == 0 {
+        singles | gpr_bit(op.dst)
+    } else { singles & ~gpr_bit(op.dst) }
+}
+
+/// The proofs after `ins`, from those before it.
+pub fn transfer_singles(ins: Instruction, singles: u32, frsp: Frsp) -> u32 {
+    match ins.op {
+        .Memory(op) if !op.store => match op.kind {
+            .Float(4) | .Quantized { .. } => singles | gpr_bit(op.register)
+            .Float(_) => singles & ~gpr_bit(op.register)
+            _ => singles
+        }
+        .Float(op) => update_proven_single(op, singles, frsp)
+        _ => singles
+    }
+}
+
+pub fn transfer_block_singles(block: RegionBlock, singles: u32, frsp: Frsp) -> u32 {
+    if !uses_block_body(block) { return 0 }
+    let now = singles
+    for ins in block.insns { now = transfer_singles(ins, now, frsp) }
+    now
+}
+
+/// The proofs some use needs before `ins`, from those needed after it and the `proven`
+/// registers before it.
+priv fn needed_singles(ins: Instruction, proven: u32, after: u32, frsp: Frsp) -> u32 {
+    match ins.op {
+        .Float(op) => {
+            if !float_writes_fpr(op) { return after }
+            let dst = gpr_bit(op.dst)
+            let needed = after & ~dst
+            // Arithmetic takes the binary32 path only when every operand is proven.
+            if single_arithmetic_inputs(op) is .Some(inputs) && inputs & ~proven == 0 { needed |= inputs }
+            if after & dst != 0 && passed_singles(op, frsp) is .Some(passed) { needed |= passed }
+            needed
+        }
+        // A load replaces the value, so no proof of the old one is of any use.
+        .Memory(op) if !op.store && op.kind is .Float(_) | .Quantized { .. } => after & ~gpr_bit(op.register)
+        _ => after
+    }
+}
+
+/// The FPRs `block` needs proven at its entry, from those needed after it.
+priv fn needed_block_singles(block: RegionBlock, proven: u32, after: u32, frsp: Frsp) -> u32 {
+    if !uses_block_body(block) { return 0 }
+    let before: Vec<u32> = []
+    let now = proven
+    for ins in block.insns {
+        before.push(now)
+        now = transfer_singles(ins, now, frsp)
+    }
+    let needed = after
+    let count = block.insns.len()
+    for back in 0..count {
+        let i = count - 1 - back
+        needed = needed_singles(block.insns[i], before[i], needed, frsp)
+    }
+    needed
+}
+
+/// The FPRs that `ops` read as singles before anything writes them. A later instruction can
+/// use such a register's image, so it is worth keeping where two paths meet.
+pub fn later_singles(ops: [Instruction]) -> u32 {
+    let later: u32 = 0
+    for back in 0..ops.len {
+        match ops[ops.len - 1 - back].op {
+            .Memory(op) => match op.kind {
+                .Float(4) | .Quantized { .. } if op.store => later |= gpr_bit(op.register)
+                .Float(_) | .Quantized { .. } if !op.store => later &= ~gpr_bit(op.register)
+                _ => {}
+            }
+            .Float(op) => {
+                if float_writes_fpr(op) { later &= ~gpr_bit(op.dst) }
+                if op.precision != .Double { later |= float_read_mask(op) }
+            }
+            _ => {}
+        }
+    }
+    later
+}
+
+/// The proofs each block may use from its first instruction on. `next` has each block's
+/// successors and `calls` whether it ends in a call.
+///
+/// A proof holds at a block when every internal edge into it brings the proof. An entry from
+/// outside has to confirm the same registers at run time, and cannot use the block if that
+/// fails, so only a proof that some later instruction makes use of is worth asking for: a
+/// register nobody needs proven may well hold something else there.
+pub fn plan_singles(blocks: [RegionBlock], next: [Vec<u64>], calls: [bool], frsp: Frsp) -> Vec<u32> {
+    // Nothing is proven where no internal edge leads, as at the region's first block.
+    let proven: Vec<u32> = Vec.from_fn(blocks.len, { block =>
+        if block != 0 && std.slice.any(next, { to => to.contains(block) }) { 0xffff_ffffu32 } else { 0 }
+    })
+    let changed = true
+    while changed {
+        changed = false
+        for b in 0..blocks.len {
+            // Nothing is proven after a call returns.
+            let after = if calls[b] { 0u32 } else { transfer_block_singles(blocks[b], proven[b], frsp) }
+            for to in next[b] {
+                if proven[to] & ~after != 0 {
+                    proven[to] &= after
+                    changed = true
+                }
+            }
+        }
+    }
+    let needed: Vec<u32> = Vec.filled(blocks.len, 0)
+    changed = true
+    while changed {
+        changed = false
+        for back in 0..blocks.len {
+            let b = blocks.len - 1 - back
+            let after: u32 = 0
+            if !calls[b] { for to in next[b] { after |= needed[to] } }
+            let now = proven[b] & needed_block_singles(blocks[b], proven[b], after, frsp)
+            if now != needed[b] {
+                needed[b] = now
+                changed = true
+            }
+        }
+    }
+    needed
+}

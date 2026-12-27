@@ -1,0 +1,814 @@
+/// Skipping a wait that goes through calls, stores, `mtmsr` and `rfi` (spec 05 section 5).
+///
+/// A title can wait by returning from an interrupt to the same place again and again, as a context
+/// switch does that keeps choosing the context it just saved. Every round changes registers and
+/// memory and puts them back, so the compiler's test for idle loops sees none.
+///
+/// The proof runs a round on a copy of the registers, with its stores in an overlay. The round is
+/// proved when it comes back to its start with every register and every byte as they were. Then
+/// all rounds are the same until something from outside comes, and whole ones are skipped up to
+/// there. The proof touches plain memory only, takes no exception and does no floating point.
+///
+/// A round may read the lower time base. The proof follows such a value, plus or minus others, to
+/// the comparisons it is used in. Since the time base only counts up, each keeps its outcome up to a
+/// known tick, and the skip ends before that. When the value gets anywhere else, the proof fails.
+///
+/// Compiled code that keeps reading the same value from a DSP mailbox or the DSP control register
+/// looks for such a wait too, at the next return from a call. Those reads have no effect, so a round
+/// may make them, and the skip ends before the time up to which only the CPU can change them.
+///
+/// Then a second proof for play mode reads the time as a plain value, and lets a register that the
+/// round never reads end up changed. It runs one round now and one at the time of the last round
+/// that fits. When both take the same path, store to the same places and restore the same state,
+/// the rounds between them are skipped. When not, it tries a nearer round.
+namespace machine
+
+/// The longest round.
+priv const LONGEST: u32 = 4096
+/// Returns to the same place, each soon after the last, before a proof is tried.
+const STREAK: u32 = 8
+/// The same for a device poll whose last wait was skipped.
+priv const KNOWN_STREAK: u32 = 2
+/// Cycles before the next try after a failure. They double up to the maximum.
+const FIRST_PAUSE: u64 = 0x1_0000
+const LONGEST_PAUSE: u64 = 0x100_0000
+/// A proof is worth it when so many of the last gaps fit before the next event.
+const GAPS: u64 = 16
+/// Later rounds that the second proof may try.
+priv const MAX_PROBES: u64 = 6
+/// MSR bits that select how addresses translate, and little-endian mode.
+priv const TRANSLATION: u32 = 0x4071
+priv const TIME_BASE_LOWER: u16 = 268
+priv const TIME_BASE_UPPER: u16 = 269
+priv const UNPROVEN: ppc.Fault = .Program(0x0008_0000)
+
+/// What makes a wait worth a proof.
+@derive(Copy, Eq)
+priv enum Sign {
+    /// An `rfi` keeps returning to the same place.
+    Return
+    /// The same device register is read again and again.
+    Poll
+}
+
+/// One sign of a wait: where it was last seen, and when to try again.
+@derive(Copy)
+struct Watch {
+    /// The `rfi` and where it went, or the register and its value.
+    place: [u32; 2] = [0; 2]
+    time: u64 = 0
+    gap: u64 = 0
+    streak: u32 = 0
+    retry_at: u64 = 0
+    pause: u64 = 0
+}
+
+/// The sign was seen at `place`. Returns whether it came soon after the last one there.
+@inline
+fn Watch.seen(mut watch: Watch, place: [u32; 2], time: u64, longest: u64) -> bool {
+    let gap = time.wrapping_sub(watch.time)
+    let again = watch.place == place && gap <= longest
+    if again {
+        watch.streak = watch.streak.saturating_add(1)
+        watch.gap = gap
+    } else { watch.streak = 0 }
+    watch.place = place
+    watch.time = time
+    again
+}
+
+/// The signs of a wait seen so far, and what came of them.
+pub struct Period {
+    returns: Watch = Watch {}
+    polls: Watch = Watch {}
+    /// The last skip after an `rfi` needed the second proof, so that one goes first.
+    timed: bool = false
+    /// The last device poll was skipped, so the next at that register needs fewer reads.
+    known: bool = false
+    /// A device poll waits for the next return from a call to try its proof.
+    due: bool = false
+    pub keeping: Keeping = Keeping {}
+    /// Prove each round that a kept one served as well, and compare (`ALCHEMII_CHECK_KEPT_ROUNDS`).
+    pub checking: bool = false
+    pub counts: PeriodCounts = PeriodCounts {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeriodCounts {
+    pub proofs: u64 = 0
+    pub failures: u64 = 0
+    pub skips: u64 = 0
+    pub rounds: u64 = 0
+    pub instructions: u64 = 0
+    /// Skips by the second proof, and the later rounds it tried.
+    pub timed_skips: u64 = 0
+    pub probes: u64 = 0
+    /// Skips of a wait that polls a device register.
+    pub poll_skips: u64 = 0
+    /// Device polls left alone because nothing says when the register may change.
+    pub poll_refusals: u64 = 0
+}
+
+/// Forgets the last returns after the state of the machine was replaced.
+pub fn Period.reset(mut period: Period) { period = Period { counts: period.counts, checking: period.checking } }
+
+fn Period.back_off(mut period: Period, sign: Sign, time: u64) {
+    period.counts.failures += 1
+    if sign == .Poll { period.polls.back_off(time) } else { period.returns.back_off(time) }
+}
+
+fn Watch.back_off(mut watch: Watch, time: u64) {
+    watch.pause = least(most(watch.pause * 2, FIRST_PAUSE), LONGEST_PAUSE)
+    watch.retry_at = time.saturating_add(watch.pause)
+}
+
+/// A value read from the time base after `executed` instructions of the round.
+@derive(Copy)
+struct Reading {
+    executed: u32
+    value: u32
+}
+
+/// A register that holds the value of a reading plus `offset`.
+@derive(Copy)
+struct Clocked {
+    reading: u64
+    offset: u32
+}
+
+/// A comparison of such a value with one that does not depend on the clock.
+@derive(Copy)
+struct Comparison {
+    value: Clocked
+    other: u32
+    signed: bool
+}
+
+/// A word that the round stored to: its bytes, and which of them.
+@derive(Copy)
+struct Overlay {
+    word: u32
+    bytes: u32
+    mask: u32
+}
+
+struct Proof<S> {
+    machine: view Machine<S>
+    /// Cycles from now to the start of the round.
+    ahead: u64
+    /// The second proof.
+    timed: bool
+    /// Registers read before the round changed them, and those it changed.
+    live: u32
+    changed: u32
+    written: Vec<Overlay>
+    /// Where each word is in it, a bit for each that may be, and where the next one is likely to be.
+    written_at: std.Map<u32, u64>
+    maybe_written: u64
+    likely: u64
+    stores: Vec<ppc.Access>
+    executed: u32
+    clocked: [Option<Clocked>; 32]
+    readings: Vec<Reading>
+    comparisons: Vec<Comparison>
+    /// The device registers that the round read hold their values before this time.
+    steady: u64
+}
+
+fn Proof.new<S: render.Sink>(machine: view Machine<S>, ahead: u64, timed: bool) -> Proof<S> {
+    Proof {
+        machine, ahead, timed, live: 0, changed: 0, written: [], written_at: std.Map.new(), maybe_written: 0, likely: 0, stores: [], executed: 0
+        clocked: [.None; 32], readings: [], comparisons: [], steady: NEVER
+    }
+}
+
+@inline
+priv fn value_bit(value: ppc.Value) -> u32 { if value is .Reg(register) { 1u32 << register } else { 0 } }
+
+priv fn address_bits(address: ppc.Address) -> u32 {
+    value_bit(address.offset) | (if address.base is .Some(register) { 1u32 << register } else { 0u32 })
+}
+
+/// The general registers that an instruction reads.
+priv fn registers_read(op: ppc.Op) -> u32 {
+    match op {
+        .Assign(assign) => value_bit(assign.a) | value_bit(assign.b)
+        .Compare { a, b, .. } => value_bit(a) | value_bit(b)
+        .Trap { a, b, .. } => value_bit(a) | value_bit(b)
+        .Rotate { dst, src, shift, insert, .. } => (1u32 << src) | value_bit(shift) | (if insert { 1u32 << dst } else { 0u32 })
+        .Memory(transfer) => address_bits(transfer.address) | stored_registers(transfer)
+        .Cache { address, .. } => address_bits(address)
+        .Special { reg, special, write } => {
+            if write { return 1u32 << reg }
+            if special is .SegmentIndirect(index) { 1u32 << index } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+priv fn stored_registers(transfer: ppc.Transfer) -> u32 {
+    if !transfer.store { return 0 }
+    match transfer.kind {
+        .Multiple => 0xffff_ffffu32 << transfer.register
+        .String(_) => 0xffff_ffff
+        .Float(_) | .FloatInteger => 0
+        .Quantized { .. } => 0
+        _ => 1u32 << transfer.register
+    }
+}
+
+/// Whether the proof can follow an instruction. Arithmetic on floats may be relaxed in the real
+/// run, and cache operations can change memory or code.
+priv fn can_follow(op: ppc.Op) -> bool {
+    match op {
+        .Cache { kind, .. } => kind is .Touch
+        .Float(_) => false
+        .SystemCall => false
+        .Trap { .. } => false
+        .Illegal => false
+        .Unsupported(_) => false
+        .Memory(transfer) => match transfer.kind {
+            .Reserve | .Conditional | .External | .FloatInteger => false
+            .Quantized { .. } => false
+            .Float(width) => width != 4
+            _ => true
+        }
+        .Special { special, write, .. } => match special {
+            .Segment(_) => !write
+            .SegmentIndirect(_) => !write
+            _ => true
+        }
+        _ => true
+    }
+}
+
+/// The general registers that an instruction the proof can follow may change, or more of them.
+priv fn registers_written(op: ppc.Op) -> u32 {
+    match op {
+        .Assign(assign) => 1u32 << assign.dst
+        .Rotate { dst, .. } => 1u32 << dst
+        .Special { reg, write, .. } => if write { 0 } else { 1u32 << reg }
+        .Memory(transfer) => address_bits(transfer.address) | (if transfer.store { 0u32 } else {
+            match transfer.kind {
+                .Multiple => 0xffff_ffffu32 << transfer.register
+                .String(_) => 0xffff_ffff
+                _ => 1u32 << transfer.register
+            }
+        })
+        .Noop { .. } | .Compare { .. } | .Branch(_) | .CrBit { .. } | .CrField { .. } | .Cache { .. } => 0
+        .ReturnFromInterrupt | .InstructionSync => 0
+        _ => 0xffff_ffff
+    }
+}
+
+/// What the proof has to know of an instruction.
+@derive(Copy, Eq)
+priv struct Uses { reads: u32, writes: u32 }
+
+priv fn uses_of(op: ppc.Op) -> Option<Uses> {
+    if can_follow(op) { .Some(Uses { reads: registers_read(op), writes: registers_written(op) }) } else { .None }
+}
+
+@inline
+priv fn registers_changed(before: [u32; 32], after: [u32; 32]) -> u32 {
+    let mask: u32 = 0
+    for i in 0..32u64 { if before[i] != after[i] { mask |= 1u32 << i.to_u32() } }
+    mask
+}
+
+/// Where an instruction is. A look changes nothing.
+fn Machine.code_place<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, address: u32) -> Option<u32> {
+    if address & 3 != 0 { return .None }
+    if machine.instructions.address(cpu, address) is .Some(at) { return .Some(at) }
+    let .To { physical, .. } = machine.translate(cpu, address, .Fetch, false) else { return .None }
+    .Some(physical)
+}
+
+/// The instruction at an address, if it was fetched already.
+fn Machine.fetched_instruction<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, address: u32) -> Option<ppc.Op> {
+    let .Some(physical) = machine.code_place(cpu, address) else { return .None }
+    machine.fetched_at(physical)
+}
+
+/// The same at a physical address.
+fn Machine.fetched_at<S: render.Sink>(machine: Machine<S>, physical: u32) -> Option<ppc.Op> {
+    let line = physical & ~31
+    let slot = line_slot(line)
+    let word = ((physical & 31) >> 2).to_u64()
+    if machine.lines.tags[slot] == line { return .Some(machine.lines.ops[slot * 8 + word]) }
+    let .Some(raw) = machine.lines.raw.get_view(line) else { return .None }
+    .Some(ppc.lower(std.bytes.load_u32_be(raw[0..32], word * 4)))
+}
+
+/// Runs the instruction at the program counter of the copy.
+fn Proof.step<S: render.Sink>(mut proof: Proof<S>, mut cpu: ppc.Cpu, op: ppc.Op, uses: Uses) fails { ppc.Error } {
+    let reads = uses.reads
+    let before = cpu.gpr
+    if proof.timed {
+        proof.live |= reads & ~proof.changed
+        ppc.evaluate(mut proof, mut cpu, op)?
+        // Only registers that no instruction before this one changed.
+        let left = uses.writes & ~proof.changed
+        while left != 0 {
+            let register = left.trailing_zeros().to_u64()
+            if before[register] != cpu.gpr[register] { proof.changed |= 1u32 << register.to_u32() }
+            left &= left - 1
+        }
+    } else {
+        let reads_clocked = false
+        for i in 0..32u64 { if reads & (1u32 << i.to_u32()) != 0 && proof.clocked[i].is_some() { reads_clocked = true } }
+        let computed: Option<(u64, Clocked)> = .None
+        if reads_clocked { computed = proof.clocked_step(mut cpu, op)? } else { ppc.evaluate(mut proof, mut cpu, op)? }
+        // A register that got the same value again keeps its mark. That only makes the proof stricter.
+        let changed = registers_changed(before, cpu.gpr)
+        for i in 0..32u64 { if changed & (1u32 << i.to_u32()) != 0 { proof.clocked[i] = .None } }
+        if computed is .Some((register, value)) { proof.clocked[register] = .Some(value) }
+        if op is .Special { reg, special: .Spr(268), write: false } {
+            proof.readings.push(Reading { executed: proof.executed, value: cpu.gpr[reg.to_u64()] })
+            proof.clocked[reg.to_u64()] = .Some(Clocked { reading: proof.readings.len() - 1, offset: 0 })
+        }
+    }
+    proof.executed += 1
+}
+
+fn Proof.clocked_value<S: render.Sink>(proof: Proof<S>, value: ppc.Value) -> Option<Clocked> {
+    if value is .Reg(register) { proof.clocked[register.to_u64()] } else { .None }
+}
+
+/// Runs an instruction that reads a clocked value. Returns the clocked value that it computes and
+/// its register.
+fn Proof.clocked_step<S: render.Sink>(mut proof: Proof<S>, mut cpu: ppc.Cpu, op: ppc.Op) -> Option<(u64, Clocked)> fails { ppc.Error } {
+    if op is .Compare { a, b, signed, .. } {
+        let first = proof.clocked_value(a)
+        let second = proof.clocked_value(b)
+        if first is .Some(value) && second.is_none() {
+            proof.comparisons.push(Comparison { value, other: b.get(cpu), signed })
+        } else if second is .Some(value) && first.is_none() {
+            proof.comparisons.push(Comparison { value, other: a.get(cpu), signed })
+        } else { fail .Fault(UNPROVEN) }
+        ppc.evaluate(mut proof, mut cpu, op)?
+        return .None
+    }
+    let .Assign(assign) = op else { fail .Fault(UNPROVEN) }
+    if assign.carry_in || assign.carry_out || assign.overflow { fail .Fault(UNPROVEN) }
+    let first = proof.clocked_value(assign.a)
+    let second = proof.clocked_value(assign.b)
+    let mark: Option<Clocked> = .None
+    // `Sub` computes b - a.
+    match assign.op {
+        .Add => {
+            if first.is_some() == second.is_some() { fail .Fault(UNPROVEN) }
+            mark = if first.is_some() { first } else { second }
+        }
+        .Sub => {
+            let .Some(right) = second else { fail .Fault(UNPROVEN) }
+            if first is .Some(left) {
+                // The clock cancels out.
+                if left.reading != right.reading { fail .Fault(UNPROVEN) }
+            } else { mark = second }
+        }
+        .Or => {
+            if first.is_none() || !(assign.b == .Imm(0) || assign.a == assign.b) { fail .Fault(UNPROVEN) }
+            mark = first
+        }
+        _ => fail .Fault(UNPROVEN)
+    }
+    ppc.evaluate(mut proof, mut cpu, op)?
+    let .Some(from) = mark else { return .None }
+    let register = assign.dst.to_u64()
+    let value = Clocked { reading: from.reading, offset: cpu.gpr[register].wrapping_sub(proof.readings[from.reading].value) }
+    if assign.record { proof.comparisons.push(Comparison { value, other: 0, signed: true }) }
+    .Some((register, value))
+}
+
+/// Whether all that the round stored is what memory has.
+fn Proof.memory_restored<S: render.Sink>(proof: Proof<S>) -> bool {
+    for i in 0..proof.written.len() {
+        let overlay = proof.written[i]
+        if (proof.machine.devices.cx.memory.load(overlay.word, 4).to_u32() ^ overlay.bytes) & overlay.mask != 0 { return false }
+    }
+    true
+}
+
+/// Whether the copy is back at the state of `start`. The second proof lets registers differ that the
+/// round did not read.
+fn Proof.restored<S: render.Sink>(proof: Proof<S>, cpu: ppc.Cpu, start: ppc.Cpu) -> bool {
+    if cpu.pc != start.pc { return false }
+    let differ = registers_changed(start.gpr, cpu.gpr)
+    if proof.timed { if differ & proof.live != 0 { return false } } else {
+        if differ != 0 { return false }
+        for i in 0..32u64 { if proof.clocked[i].is_some() { return false } }
+    }
+    if !proof.memory_restored() { return false }
+    if differ == 0 { return cpu == start }
+    let end = cpu.clone()
+    end.gpr = start.gpr
+    end == start
+}
+
+priv fn in_same_mapping(cpu: ppc.Cpu, start: ppc.Cpu) -> bool { (cpu.msr ^ start.msr) & TRANSLATION == 0 }
+
+@derive(Eq)
+struct PathStep {
+    pc: u32
+    uses: Uses
+    op: ppc.Op
+}
+
+/// Runs a whole round. Returns its path, or `.None` when it is not proved.
+fn Proof.round<S: render.Sink>(mut proof: Proof<S>, mut cpu: ppc.Cpu, start: ppc.Cpu) -> Option<Vec<PathStep>> {
+    let path: Vec<PathStep> = if proof.timed { std.Vec.with_capacity(256) } else { [] }
+    while proof.executed < LONGEST {
+        let pc = cpu.pc
+        let .Some(op) = proof.machine.fetched_instruction(cpu, pc) else { return .None }
+        let .Some(uses) = uses_of(op) else { return .None }
+        try { proof.step(mut cpu, op, uses)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return .None }
+        if !in_same_mapping(cpu, start) { return .None }
+        if proof.timed { path.push(PathStep { pc, uses, op }) }
+        if proof.restored(cpu, start) { return .Some(path) }
+    }
+    .None
+}
+
+/// Whether a later round takes the same path to the same end.
+fn Proof.repeats<S: render.Sink>(mut proof: Proof<S>, mut cpu: ppc.Cpu, start: ppc.Cpu, path: Vec<PathStep>, stores: Vec<ppc.Access>) -> bool {
+    for i in 0..path.len() {
+        if cpu.pc != path[i].pc { return false }
+        try { proof.step(mut cpu, path[i].op, path[i].uses)? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return false }
+        if !in_same_mapping(cpu, start) { return false }
+    }
+    proof.restored(cpu, start) && proof.stores == stores
+}
+
+/// The part of `room` cycles from now in which the device registers that the round read keep their
+/// values.
+fn Proof.room<S: render.Sink>(proof: Proof<S>, room: u64) -> u64 {
+    least(room, proof.steady.saturating_sub(1).saturating_sub(proof.machine.flow.time))
+}
+
+/// How many rounds of `round` cycles, this one first, keep the outcome of every comparison.
+fn Proof.rounds_on_time<S: render.Sink>(proof: Proof<S>, round: u64) -> u64 {
+    let clock = proof.machine.flow.clock
+    let bus = clock.bus_hz.to_u64()
+    let divisor = 4 * clock.core_hz.to_u64()
+    let cost = proof.machine.cost()
+    let rounds = NEVER
+    for i in 0..proof.comparisons.len() {
+        let comparison = proof.comparisons[i]
+        let reading = proof.readings[comparison.value.reading]
+        let raw = reading.value.wrapping_add(comparison.value.offset)
+        let value = if comparison.signed { raw.to_i32().to_i64() } else { raw.to_i64() }
+        let other = if comparison.signed { comparison.other.to_i32().to_i64() } else { comparison.other.to_i64() }
+        let top: i64 = if comparison.signed { 0x7fff_ffff } else { 0xffff_ffff }
+        // Until the value reaches the other, or wraps.
+        let ticks = (if value < other { other - value } else if value == other { 1i64 } else { top - value + 1 }).to_u64()
+        let at = clock.fraction + reading.executed.to_u64() * cost * bus
+        // For any clock too fast for this the limit comes out early, which is safe.
+        let limit = (at / divisor + ticks).saturating_mul(divisor)
+        rounds = least(rounds, ceil_div(limit.saturating_sub(at), round * bus))
+    }
+    rounds
+}
+
+/// The overlay's word for a store or load, with how far its bits move to line up with the value.
+@inline
+priv fn aligned(value: u64, shift: i64) -> u64 { if shift >= 0 { value << shift.to_u64() } else { value >> (-shift).to_u64() } }
+
+/// Where a word that the round stored to is in `written`. Words often come in the order of the stores.
+@inline
+fn Proof.overlay_at<S: render.Sink>(mut proof: Proof<S>, word: u32) -> Option<u64> {
+    if proof.maybe_written >> ((word >> 2) & 63) & 1 == 0 { return .None }
+    if proof.likely < proof.written.len() && proof.written[proof.likely].word == word {
+        proof.likely += 1
+        return .Some(proof.likely - 1)
+    }
+    let found = proof.written_at.get_cloned(word)
+    if found is .Some(at) { proof.likely = at + 1 }
+    found
+}
+
+fn Proof.memory<S: render.Sink>(proof: Proof<S>, cpu: ppc.Cpu, access: ppc.Access, store: bool) -> u32 fails { ppc.Error } {
+    let .Some(physical) = proof.machine.quiet_memory(cpu, access, store) else { fail .Fault(UNPROVEN) }
+    physical
+}
+
+@inline
+priv fn all_bits(width: u8) -> u64 { 0xffff_ffff_ffff_ffffu64 >> (64 - 8 * width.to_u64()) }
+
+impl<S: render.Sink> ppc.State for Proof<S> {
+    fn load(mut s: Proof<S>, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } {
+        if s.machine.steady_load(cpu, access) is .Some((value, until)) {
+            s.steady = least(s.steady, until)
+            return value
+        }
+        let physical = s.memory(cpu, access, false)?
+        let value = s.machine.devices.cx.memory.load(physical, access.width.to_u64())
+        let end = physical.to_i64() + access.width.to_i64()
+        let word = physical & ~3
+        while word.to_i64() < end {
+            if s.overlay_at(word) is .Some(at) {
+                let shift = 8 * (end - word.to_i64() - 4)
+                let mask = aligned(s.written[at].mask.to_u64(), shift) & all_bits(access.width)
+                value = (value & ~mask) | (aligned(s.written[at].bytes.to_u64(), shift) & mask)
+            }
+            word += 4
+        }
+        value
+    }
+
+    fn store(mut s: Proof<S>, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {
+        let physical = s.memory(cpu, store.access, true)?
+        let end = physical.to_i64() + store.access.width.to_i64()
+        let word = physical & ~3
+        while word.to_i64() < end {
+            let shift = word.to_i64() + 4 - end
+            let mask = (aligned(all_bits(store.access.width), shift * 8) & 0xffff_ffff).to_u32()
+            let bytes = (aligned(store.value & all_bits(store.access.width), shift * 8) & 0xffff_ffff).to_u32() & mask
+            if s.overlay_at(word) is .Some(at) {
+                s.written[at].bytes = (s.written[at].bytes & ~mask) | bytes
+                s.written[at].mask |= mask
+            } else {
+                s.maybe_written |= 1u64 << ((word >> 2) & 63)
+                s.written_at.insert(word, s.written.len())
+                s.written.push(Overlay { word, bytes, mask })
+            }
+            word += 4
+        }
+        s.stores.push(store.access)
+    }
+
+    fn check(mut s: Proof<S>, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {
+        let _ = s.memory(cpu, access, write)?
+    }
+
+    fn check_cache_store_translation(s: Proof<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn check_cache_zero(s: Proof<S>, cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn reserve_line(mut s: Proof<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    fn conditional_store(mut s: Proof<S>, mut cpu: ppc.Cpu, store: ppc.Store) -> bool fails { ppc.Error } { fail .Fault(UNPROVEN) }
+
+    fn read_spr(mut s: Proof<S>, mut cpu: ppc.Cpu, register: u16) -> u32 fails { ppc.Error } {
+        if register == TIME_BASE_LOWER || (s.timed && register == TIME_BASE_UPPER) {
+            if s.machine.config.bus_hz == 0 { fail .Fault(UNPROVEN) }
+            // The machine's clock is in sync, so this is what the start of the instruction sees.
+            let time = s.machine.flow.clock.time_base_after(s.ahead + s.executed.to_u64() * s.machine.cost())
+            return if register == TIME_BASE_LOWER { (time & 0xffff_ffff).to_u32() } else { (time >> 32).to_u32() }
+        }
+        if plain_register(s.machine.config.profile, register, cpu.msr).is_none() { fail .Fault(UNPROVEN) }
+        match register { 1 => cpu.xer, 8 => cpu.lr, 9 => cpu.ctr, _ => cpu.spr[register.to_u64()] }
+    }
+
+    fn write_spr(mut s: Proof<S>, mut cpu: ppc.Cpu, register: u16, value: u32) fails { ppc.Error } {
+        let .Some(mask) = plain_register(s.machine.config.profile, register, cpu.msr) else { fail .Fault(UNPROVEN) }
+        let value = value & mask
+        match register {
+            1 => { cpu.xer = value }
+            8 => { cpu.lr = value }
+            9 => { cpu.ctr = value }
+            _ => { cpu.spr[register.to_u64()] = value }
+        }
+    }
+
+    fn invalidate(mut s: Proof<S>, mut cpu: ppc.Cpu, address: u32) fails { ppc.Error } { fail .Fault(UNPROVEN) }
+    // Only segment registers and `tlbie` come here, and the proof follows neither.
+    fn translation_changed(mut s: Proof<S>, mut cpu: ppc.Cpu) {}
+}
+
+/// Counts returns to the same place after an `rfi` from `pc` to `target`, and tries a proof when
+/// they keep coming.
+pub fn Machine.note_period_rfi<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, pc: u32, target: u32) {
+    let now = machine.flow.time
+    if !machine.period.returns.seen([pc, target], now, LONGEST.to_u64() * machine.cost()) { machine.period.timed = false }
+    if machine.period.returns.streak >= STREAK && now >= machine.period.returns.retry_at {
+        machine.skip_period(mut cpu, deadline, .Return, true)
+        machine.period.returns.time = machine.flow.time
+    }
+}
+
+/// Counts reads of the same `value` from the device register at `address`, which had no effect. When
+/// they keep coming, the next return from a call, where the CPU state is complete, tries a proof
+/// (`skip_device_poll`).
+@inline
+pub fn Machine.note_device_poll<S: render.Sink>(mut machine: Machine<S>, address: u32, value: u32, time: u64) {
+    if machine.period.polls.place[0] != address { machine.period.known = false }
+    let _ = machine.period.polls.seen([address, value], time, LONGEST.to_u64() * machine.cost())
+    let streak = machine.period.polls.streak
+    // `skip_period` skips nothing while an interrupt waits, and a program may poll for long with EE clear before it takes one.
+    // Only the machine clears what waits, so the clock here never says that one does when none does.
+    if machine.interrupt_waits() { return }
+    // Something else may refresh the limits before a call returns, so ask again now and then while
+    // the poll goes on.
+    if streak >= (if machine.period.known { KNOWN_STREAK } else { STREAK }) && time >= machine.period.polls.retry_at
+        && (!machine.period.due || streak % STREAK == 0) {
+        machine.period.due = true
+        machine.flow.limits_dirty = true
+    }
+}
+
+/// Whether `note_device_poll` asked for a proof.
+@inline
+pub fn Machine.device_poll_due<S: render.Sink>(machine: Machine<S>) -> bool { machine.period.due }
+
+/// Tries to skip the device poll that the program is in, at a return from a call.
+pub fn Machine.skip_device_poll<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64) {
+    machine.period.due = false
+    if machine.devices.mail_steady_until().is_none() {
+        machine.period.counts.poll_refusals += 1
+        machine.period.polls.retry_at = machine.flow.time.saturating_add(FIRST_PAUSE)
+        return
+    }
+    let before = machine.flow.time
+    machine.skip_period(mut cpu, deadline, .Poll, false)
+    if machine.flow.time == before { return }
+    machine.period.known = true
+    machine.period.counts.poll_skips += 1
+    // The poll goes on after the skip only if the register still reads the same.
+    machine.period.polls.time = machine.flow.time
+    machine.period.polls.streak = 0
+}
+
+/// What a proof allows.
+struct Skip {
+    /// Instructions in a round.
+    count: u32
+    rounds: u64
+    /// The places that a round stores to, in order and each once.
+    stores: Vec<ppc.Access>
+    /// The registers after the last round.
+    gpr: [u32; 32]
+    /// Rounds after the skip before another proof is worth it.
+    settle: u64
+    probes: u64
+    timed: bool
+}
+
+fn Machine.prove_exactly<S: render.Sink>(machine: Machine<S>, start: ppc.Cpu, room: u64) -> Option<Skip> {
+    let proof: Proof<S> = Proof.new(machine, 0, false)
+    let cpu = start.clone()
+    if proof.round(mut cpu, start).is_none() { return .None }
+    let round = proof.executed.to_u64() * machine.cost()
+    let rounds = least(proof.room(room) / round, proof.rounds_on_time(round))
+    .Some(Skip { count: proof.executed, rounds, stores: sorted_places(proof.stores), gpr: start.gpr, settle: 0, probes: 0, timed: false })
+}
+
+/// Finds the last of up to `most` rounds that `later` finds like the first, and the registers after it.
+fn Skip.look_ahead(mut skip: Skip, most: u64, later: |u64| -> Option<[u32; 32]>) {
+    // The wait goes on through `skip.rounds` rounds and not through `ends`.
+    let ends = most + 1
+    let rounds = most
+    while rounds > skip.rounds && skip.probes < MAX_PROBES {
+        skip.probes += 1
+        if later(rounds) is .Some(gpr) {
+            skip.rounds = rounds
+            skip.gpr = gpr
+        } else { ends = rounds }
+        rounds = skip.rounds + (ends - skip.rounds) / 2
+    }
+    if ends <= most { skip.settle = ends - skip.rounds + 1 }
+}
+
+/// Whether the round `rounds - 1` after the one of `path` is like it. Gives the registers after it.
+fn Machine.repeats_at<S: render.Sink>(machine: Machine<S>, start: ppc.Cpu, cycles: u64, path: Vec<PathStep>, stores: Vec<ppc.Access>) -> Option<[u32; 32]> {
+    let last: Proof<S> = Proof.new(machine, cycles, true)
+    let end = start.clone()
+    if last.repeats(mut end, start, path, stores) { .Some(end.gpr) } else { .None }
+}
+
+fn Machine.prove_timed<S: render.Sink>(machine: Machine<S>, mut keeping: Keeping, start: ppc.Cpu, room: u64) -> Option<Skip> {
+    if machine.find_kept(mut keeping, start) {
+        return .Some(machine.skip_kept(mut keeping, start, room))
+    }
+    machine.prove_whole(mut keeping, start, room, keeping.resting == 0)
+}
+
+/// The second proof with the first of the kept rounds, which `find_kept` just ran for now.
+fn Machine.skip_kept<S: render.Sink>(machine: Machine<S>, mut keeping: Keeping, start: ppc.Cpu, room: u64) -> Skip {
+    keeping.used += 1
+    let count = keeping.kept[keeping.at].path.len().to_u32()
+    let round = count.to_u64() * machine.cost()
+    let most = room / round
+    let skip = Skip {
+        count, rounds: least(most, 1), stores: keeping.kept[keeping.at].places.clone(), gpr: keeping.kept[keeping.at].registers(start, keeping.cpu[0]), settle: 0, probes: 0
+        timed: true
+    }
+    skip.look_ahead(most) { rounds =>
+        match keeping.kept[keeping.at].later(machine, start, (rounds - 1) * round, mut keeping.cpu[0], mut keeping.words) {
+            .Same => .Some(keeping.kept[keeping.at].registers(start, keeping.cpu[0]))
+            .Differs | .Leaves { .. } => .None
+            .Unsure => machine.repeats_at(start, (rounds - 1) * round, keeping.kept[keeping.at].path, keeping.kept[keeping.at].stores)
+        }
+    }
+    skip
+}
+
+/// The second proof from the instructions, which keeps the round with `keep`.
+fn Machine.prove_whole<S: render.Sink>(machine: Machine<S>, mut keeping: Keeping, start: ppc.Cpu, room: u64, keep: bool) -> Option<Skip> {
+    let first: Proof<S> = Proof.new(machine, 0, true)
+    let cpu = start.clone()
+    let .Some(path) = first.round(mut cpu, start) else { return .None }
+    let round = first.executed.to_u64() * machine.cost()
+    let most = first.room(room) / round
+    // The later rounds cost less with the kept one. Without a word that varies when a round can't be kept with it,
+    // as when it gives an address.
+    while keep {
+        if machine.keep_round(start, path, first.stores, keeping.varying, keeping.free) is .Some(kept) {
+            keeping.keep(move kept)
+            if keeping.kept[keeping.at].later(machine, start, 0, mut keeping.cpu[0], mut keeping.words) == .Same { return .Some(machine.skip_kept(mut keeping, start, room)) }
+            break
+        }
+        // A register that the round needs as it is, for an address say, stays so.
+        if keeping.free != 0 {
+            keeping.needed |= keeping.free
+            keeping.free = 0
+        } else if keeping.varying.try_pop() is .None { break }
+    }
+    let skip = Skip {
+        count: first.executed, rounds: least(most, 1), stores: sorted_places(first.stores), gpr: cpu.gpr, settle: 0, probes: 0
+        timed: true
+    }
+    skip.look_ahead(most) { rounds => machine.repeats_at(start, (rounds - 1) * round, path, first.stores) }
+    .Some(skip)
+}
+
+/// Whether the whole proof gives the same.
+fn Machine.agrees<S: render.Sink>(machine: Machine<S>, start: ppc.Cpu, room: u64, skip: Skip) -> bool {
+    let none = Keeping {}
+    let .Some(whole) = machine.prove_whole(mut none, start, room, false) else { return false }
+    whole.count == skip.count && whole.rounds == skip.rounds && whole.stores == skip.stores && whole.gpr == skip.gpr
+        && whole.settle == skip.settle && whole.probes == skip.probes
+}
+
+/// Tries to skip rounds of the wait that starts at the program counter. `sign` gave it away, and
+/// `timed` allows the second proof.
+@inline(never)
+fn Machine.skip_period<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, deadline: u64, sign: Sign, timed: bool) {
+    if machine.coverage.on || machine.held_up() || machine.handler.is_some() || machine.resets || machine.schedule_dirty
+        || machine.report.sampling { return }
+    machine.sync_clock(mut cpu)
+    // The round may set EE, so nothing may be pending whatever EE is now.
+    if machine.interrupt_waits() { return }
+    let until = least(least(machine.next_wait_event(), machine.decrementer_deadline(cpu)), deadline)
+    let room = until.saturating_sub(1).saturating_sub(machine.flow.time)
+    let gap = if sign == .Poll { machine.period.polls.gap } else { machine.period.returns.gap }
+    if room < gap.saturating_mul(GAPS) {
+        if sign == .Poll { machine.period.polls.retry_at = until }
+        return
+    }
+    machine.period.counts.proofs += 1
+    let proved: Option<Skip> = if timed && machine.period.timed { .None } else { machine.prove_exactly(cpu, room) }
+    if proved.is_none() && timed {
+        let keeping = std.mem.replace(mut machine.period.keeping, Keeping {})
+        let used = keeping.used
+        proved = machine.prove_timed(mut keeping, cpu, room)
+        if machine.period.checking && keeping.used != used && proved is .Some(skip) {
+            keeping.checked += 1
+            if !machine.agrees(cpu, room, skip) {
+                keeping.wrong += 1
+                machine.diagnostics.push("a kept round at ${hex(cpu.pc)} differs from the whole proof at time ${machine.flow.time}")
+            }
+        }
+        machine.period.keeping = move keeping
+    }
+    if sign == .Return { machine.period.timed = false }
+    let .Some(skip) = proved else { return machine.period.back_off(sign, machine.flow.time) }
+    if sign == .Return { machine.period.timed = skip.timed }
+    machine.period.counts.probes += skip.probes
+    let retry_at = if skip.rounds == 0 { machine.flow.time.saturating_add(FIRST_PAUSE) } else { 0 }
+    if sign == .Poll { machine.period.polls.proved(retry_at) } else { machine.period.returns.proved(retry_at) }
+    if skip.rounds == 0 { return }
+    if !machine.repeat_stores(mut cpu, skip.stores) { return machine.period.back_off(sign, machine.flow.time) }
+    let round = skip.count.to_u64() * machine.cost()
+    let cycles = skip.rounds * round
+    let instructions = skip.rounds * skip.count.to_u64()
+    cpu.gpr = skip.gpr
+    machine.flow.time += cycles
+    machine.flow.translated += instructions
+    // Less than a round is left before `until`.
+    if sign == .Poll { machine.period.polls.retry_at = until }
+    else if skip.settle != 0 { machine.period.returns.retry_at = machine.flow.time.saturating_add(skip.settle * round) }
+    machine.period.counts.skips += 1
+    machine.period.counts.timed_skips += if skip.timed { 1u64 } else { 0 }
+    machine.period.counts.rounds += skip.rounds
+    machine.period.counts.instructions += instructions
+    machine.advance_clock(mut cpu, cycles)
+    machine.refresh_limits(mut cpu, deadline)
+}
+
+/// A proof succeeded. It may not come again before `retry_at`, unless that is 0.
+fn Watch.proved(mut watch: Watch, retry_at: u64) {
+    watch.pause = 0
+    if retry_at != 0 { watch.retry_at = retry_at }
+}
+
+/// Stores what memory holds already to every place that a round stores to, for what a store
+/// leaves besides its bytes. Returns false, with nothing done, when one is no plain memory.
+fn Machine.repeat_stores<S: render.Sink>(mut machine: Machine<S>, mut cpu: ppc.Cpu, stores: Vec<ppc.Access>) -> bool {
+    let again: Vec<ppc.Store> = std.Vec.with_capacity(stores.len())
+    for i in 0..stores.len() {
+        let .Some(physical) = machine.quiet_memory(cpu, stores[i], true) else { return false }
+        again.push(ppc.Store { access: stores[i], value: machine.devices.cx.memory.load(physical, stores[i].width.to_u64()) })
+    }
+    for i in 0..again.len() {
+        try { ppc.State.store(mut machine, mut cpu, again[i])? } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => return false }
+    }
+    true
+}

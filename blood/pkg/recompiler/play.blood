@@ -1,0 +1,2891 @@
+/// Play v2 regions as LLVM IR (spec 05 §10.3).
+namespace recompiler
+
+/// Declarations and helpers of every play shard.
+fn play_prelude() -> str {
+    r#"declare void @pprt_play_mark_dsp_mem1(ptr, i32, i32) #0
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+declare <2 x i32> @llvm.bswap.v2i32(<2 x i32>)
+declare float @llvm.fabs.f32(float)
+declare <2 x float> @llvm.fabs.v2f32(<2 x float>)
+declare double @llvm.fabs.f64(double)
+declare <2 x double> @llvm.fabs.v2f64(<2 x double>)
+declare float @llvm.fma.f32(float, float, float)
+declare <2 x float> @llvm.fma.v2f32(<2 x float>, <2 x float>, <2 x float>)
+declare double @llvm.fma.f64(double, double, double)
+declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
+declare float @llvm.arithmetic.fence.f32(float)
+declare <2 x float> @llvm.arithmetic.fence.v2f32(<2 x float>)
+declare double @llvm.arithmetic.fence.f64(double)
+declare i1 @llvm.vector.reduce.or.v2i1(<2 x i1>)
+
+define internal i64 @play_bswap_i64(i64 %x) #2 {
+  %r = call i64 @llvm.bswap.i64(i64 %x)
+  ret i64 %r
+}
+
+define internal <2 x i32> @play_bswap_v2i32(<2 x i32> %x) #2 {
+  %r = call <2 x i32> @llvm.bswap.v2i32(<2 x i32> %x)
+  ret <2 x i32> %r
+}
+
+declare <2 x i32> @llvm.umax.v2i32(<2 x i32>, <2 x i32>)
+
+; Both lanes of `quantized_single` at once: round to single, keeping the sign and NaN payload.
+define internal <2 x i32> @play_quantized_pair(<2 x i64> %bits) #2 {
+  %magnitude = and <2 x i64> %bits, <i64 9223372036854775807, i64 9223372036854775807>
+  %nan = icmp ugt <2 x i64> %magnitude, <i64 9218868437227405312, i64 9218868437227405312>
+  %hi64 = lshr <2 x i64> %bits, <i64 32, i64 32>
+  %hi = trunc <2 x i64> %hi64 to <2 x i32>
+  %sign = and <2 x i32> %hi, <i32 -2147483648, i32 -2147483648>
+  %lo64 = lshr <2 x i64> %bits, <i64 29, i64 29>
+  %lo = trunc <2 x i64> %lo64 to <2 x i32>
+  %frac = and <2 x i32> %lo, <i32 8388607, i32 8388607>
+  %payload = call <2 x i32> @llvm.umax.v2i32(<2 x i32> %frac, <2 x i32> <i32 1, i32 1>)
+  %special = or <2 x i32> %sign, <i32 2139095040, i32 2139095040>
+  %alt = or <2 x i32> %special, %payload
+  %dbl = bitcast <2 x i64> %bits to <2 x double>
+  %flt = fptrunc <2 x double> %dbl to <2 x float>
+  %norm = bitcast <2 x float> %flt to <2 x i32>
+  %r = select <2 x i1> %nan, <2 x i32> %alt, <2 x i32> %norm
+  ret <2 x i32> %r
+}
+"#
+}
+@derive(Copy, Eq)
+enum FprKind {
+    Unused,
+    /// Held in `<2 x float>` SSA alloca (`%pf{r}`) with a dirty guard `%dpf{r}`.
+    SinglePair,
+    /// Held in `<2 x i64>` SSA alloca (`%pf{r}`) preserving exact 64-bit IEEE bit patterns.
+    DoublePair,
+}
+struct FprPlan {
+    pub kind: [FprKind; 32],
+    pub written: u32,
+    pub live_in: u32,
+    pub block_live_in: [u32; 64],
+    pub must_single_in: [u32; 64],
+    pub has_checked_single: bool,
+    /// Main-entry SinglePair values whose incoming ps0 is dead.
+    pub entry_ps1_only: u32,
+    /// Where an interior entry can observe those values' incoming ps0.
+    pub entry_ps0_check: [u32; 64],
+    pub uses_fp: bool,
+    pub uses_ps: bool,
+    pub gqr_load: u8,
+    pub gqr_store: u8,
+    pub gqr_written: u8,
+}
+
+fn FprPlan.default() -> FprPlan {
+    FprPlan {
+        kind: [.Unused; 32],
+        written: 0,
+        live_in: 0,
+        block_live_in: [0; 64],
+        must_single_in: [0; 64],
+        has_checked_single: false,
+        entry_ps1_only: 0,
+        entry_ps0_check: [0; 64],
+        uses_fp: false,
+        uses_ps: false,
+        gqr_load: 0,
+        gqr_store: 0,
+        gqr_written: 0,
+    }
+}
+
+/// Play v2 rounds every `frsp` result to binary32 inline, NaNs included.
+const PLAY_FRSP: Frsp = .Rounds
+
+/// Whether `op`, which writes an FPR, leaves a proven single there (spec 05 §10.3).
+/// A set bit covers both lanes.
+fn float_produces_single(op: ppc.Float, singles: u32) -> bool {
+    update_proven_single(op, singles, PLAY_FRSP) & gpr_bit(op.dst) != 0
+}
+
+fn play_block_singles(block: RegionBlock, singles: u32) -> u32 {
+    transfer_block_singles(block, singles, PLAY_FRSP)
+}
+
+fn FprPlan.analyze(unit: CompiledRegion) -> FprPlan {
+    FprPlan.analyze_inner(unit, [], [], false, false)
+}
+
+fn FprPlan.analyze_direct(unit: CompiledRegion, links: [Links], summaries: [FuncSummary], dead_fpr_lanes: bool) -> FprPlan {
+    FprPlan.analyze_inner(unit, links, summaries, true, dead_fpr_lanes)
+}
+
+fn FprPlan.touch(mut p: FprPlan, r: u8, write: bool, wide: bool) {
+    let at = r.to_u64()
+    if wide { p.kind[at] = .DoublePair } else if p.kind[at] == .Unused { p.kind[at] = .SinglePair }
+    if write { p.written |= gpr_bit(r) }
+}
+
+fn use_register(r: u8, defined: u32, mut live_in: u32) {
+    if defined & gpr_bit(r) == 0 { live_in |= gpr_bit(r) }
+}
+
+/// The union of `masks` over the blocks `next`.
+fn reached(masks: [u32; 64], next: [u64]) -> u32 {
+    let mask: u32 = 0
+    for to in next { mask |= masks[to] }
+    mask
+}
+
+fn FprPlan.analyze_inner(unit: CompiledRegion, links: [Links], summaries: [FuncSummary], direct: bool, dead_fpr_lanes: bool) -> FprPlan {
+    let plan = FprPlan.default()
+    let copy_edges: Vec<(u8, u8)> = []
+    let partial = 0u32
+    let scalar = true
+
+    for block in unit.blocks {
+        if !uses_block_body(block) {
+            continue
+        }
+        for ins in block.insns {
+            match ins.op {
+                .Special {
+                    special: .Spr(spr),
+                    write: true,
+                    ..
+                } if spr >= 912 && spr <= 919 => {
+                    plan.gqr_written |= 1 << (spr - 912).to_u8()
+                }
+                .Memory(op) => match op.kind {
+                    .Float(4) => {
+                        plan.uses_fp = true
+                        plan.uses_ps = true
+                        plan.touch(op.register, !op.store, false)
+                    }
+                    .Float(_) => {
+                        plan.uses_fp = true
+                        plan.touch(op.register, !op.store, true)
+                    }
+                    .FloatInteger => {
+                        plan.uses_fp = true
+                        plan.touch(op.register, false, true)
+                    }
+                    .Quantized { gqr, .. } => {
+                        scalar = false
+                        plan.uses_fp = true
+                        plan.uses_ps = true
+                        if op.store {
+                            plan.gqr_store |= 1 << gqr
+                        } else {
+                            plan.gqr_load |= 1 << gqr
+                        }
+                        plan.touch(op.register, !op.store, false)
+                    }
+                    _ => {}
+                },
+                .Float(op) => {
+                    plan.uses_fp = true
+                    if op.precision != .Double {
+                        plan.uses_ps = true
+                    }
+                    scalar = scalar && op.precision != .Pair
+                    let wide = op.precision == .Double
+                    if dead_fpr_lanes && wide && float_writes_fpr(op) { partial |= gpr_bit(op.dst) }
+                    match op.op {
+                        .Compare { .. } => {
+                            // Comparisons read operands; single values fpext cleanly to double.
+                            plan.touch(op.a, false, false)
+                            plan.touch(op.b, false, false)
+                        }
+                        .Convert(_) => {
+                            plan.touch(op.b, false, false)
+                            plan.touch(op.dst, true, true)
+                        }
+                        .ReadStatus => {
+                            plan.touch(op.dst, true, true)
+                        }
+                        .WriteStatus(_) => {
+                            plan.touch(op.b, false, true)
+                        }
+                        .SetStatusBit(_)
+                        | .MoveStatusField
+                        | .StatusImmediate => {}
+                        .Move | .Abs | .Neg | .Nabs => {
+                            plan.touch(op.b, false, false)
+                            plan.touch(op.dst, true, false)
+                            copy_edges.push((op.b, op.dst))
+                        }
+                        .Merge(_, _) => {
+                            copy_edges.push((op.a, op.dst))
+                            copy_edges.push((op.b, op.dst))
+                            plan.touch(op.a, false, false)
+                            plan.touch(op.b, false, false)
+                            plan.touch(op.dst, true, false)
+                        }
+                        .Select => {
+                            plan.touch(op.a, false, false)
+                            plan.touch(op.b, false, false)
+                            plan.touch(op.c, false, false)
+                            plan.touch(op.dst, true, false)
+                            copy_edges.push((op.b, op.dst))
+                            copy_edges.push((op.c, op.dst))
+                        }
+                        .Round => {
+                            plan.touch(op.b, false, false)
+                            plan.touch(op.dst, true, false)
+                        }
+                        .Reciprocal | .ReciprocalSqrt => {
+                            plan.touch(op.b, false, true)
+                            plan.touch(op.dst, true, true)
+                        }
+                        .Add | .Sub | .Div => {
+                            plan.touch(op.a, false, wide)
+                            plan.touch(op.b, false, wide)
+                            plan.touch(op.dst, true, wide)
+                        }
+                        .Mul | .MulScalar(_) => {
+                            plan.touch(op.a, false, wide)
+                            plan.touch(op.c, false, wide)
+                            plan.touch(op.dst, true, wide)
+                        }
+                        .Madd
+                        | .Msub
+                        | .Nmadd
+                        | .Nmsub
+                        | .MaddScalar(_)
+                        | .Sum(_) => {
+                            if (op.op is .Sum(_)) {
+                                copy_edges.push((op.c, op.dst))
+                            }
+                            plan.touch(op.a, false, wide)
+                            plan.touch(op.b, false, wide)
+                            plan.touch(op.c, false, wide)
+                            plan.touch(op.dst, true, wide)
+                        }
+                    }
+                    if op.record {
+                        // Record forms fall back to exact helpers via %m.
+                        plan.touch(op.dst, true, true)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // This entry optimization is for scalar loads held up by unrelated
+    // floating-point state. Leave paired regions and other prologues alone.
+    if !scalar || unit.blocks.is_empty() {
+        partial = 0
+    } else if partial != 0 {
+        let first_fp = unit.blocks[0].insns.find({ ins => uses_fp(ins) })
+        if !(first_fp is .Some(ins) && ins.op is .Memory(op) && op.kind == .Float(4) && !op.store) {
+            partial = 0
+        }
+    }
+    let n = unit.blocks.len()
+    let block_use = [0u32; 64]
+    let block_def = [0u32; 64]
+    let ps0_use = [0u32; 64]
+    let ps0_def = [0u32; 64]
+    for bi in 0..unit.blocks.len() {
+        let block = unit.blocks[bi]
+        if !uses_block_body(block) {
+            continue
+        }
+        let defined = 0u32
+        let live_in = 0u32
+        for ins in block.insns {
+            if partial != 0 {
+                // Count reads of either lane as ps0 reads. The only distinction
+                // we need here is the implicit preservation of a destination's ps1.
+                match ins.op {
+                    .Memory(op) if op.kind is .Float(_) | .FloatInteger | .Quantized { .. } => {
+                        let bit = gpr_bit(op.register) & partial
+                        if op.store { ps0_use[bi] |= bit & ~ps0_def[bi] }
+                        else { ps0_def[bi] |= bit }
+                    }
+                    .Float(op) => {
+                        ps0_use[bi] |= float_read_mask(op) & partial & ~ps0_def[bi]
+                        if float_writes_fpr(op) { ps0_def[bi] |= gpr_bit(op.dst) & partial }
+                    }
+                    _ => {}
+                }
+            }
+            match ins.op {
+                .Memory(op) => match op.kind {
+                    .Float(4) | .Quantized { .. } => {
+                        if op.store {
+                            use_register(op.register, defined, mut live_in)
+                        } else {
+                            defined |= gpr_bit(op.register)
+                        }
+                    }
+                    .Float(_) | .FloatInteger => {
+                        // `lfd` only writes ps0 and preserves ps1; `stfiwx` reads ps0.
+                        use_register(op.register, defined, mut live_in)
+                    }
+                    _ => {}
+                },
+                .Float(op) => {
+                    let writes_both = op.precision != .Double
+                    match op.op {
+                        .Compare { .. } => {
+                            use_register(op.a, defined, mut live_in)
+                            use_register(op.b, defined, mut live_in)
+                        }
+                        .Convert(_) | .Reciprocal | .ReciprocalSqrt => {
+                            use_register(op.b, defined, mut live_in)
+                            use_register(op.dst, defined, mut live_in)
+                        }
+                        .ReadStatus => use_register(op.dst, defined, mut live_in),
+                        .WriteStatus(_) => use_register(op.b, defined, mut live_in),
+                        .SetStatusBit(_)
+                        | .MoveStatusField
+                        | .StatusImmediate => {}
+                        .Move
+                        | .Abs
+                        | .Neg
+                        | .Nabs
+                        | .Round => {
+                            use_register(op.b, defined, mut live_in)
+                            if writes_both {
+                                defined |= gpr_bit(op.dst)
+                            } else {
+                                use_register(op.dst, defined, mut live_in)
+                            }
+                        }
+                        .Merge(_, _) | .Add | .Sub | .Div => {
+                            use_register(op.a, defined, mut live_in)
+                            use_register(op.b, defined, mut live_in)
+                            if writes_both {
+                                defined |= gpr_bit(op.dst)
+                            } else {
+                                use_register(op.dst, defined, mut live_in)
+                            }
+                        }
+                        .Mul | .MulScalar(_) => {
+                            use_register(op.a, defined, mut live_in)
+                            use_register(op.c, defined, mut live_in)
+                            if writes_both {
+                                defined |= gpr_bit(op.dst)
+                            } else {
+                                use_register(op.dst, defined, mut live_in)
+                            }
+                        }
+                        .Madd
+                        | .Msub
+                        | .Nmadd
+                        | .Nmsub
+                        | .MaddScalar(_)
+                        | .Sum(_)
+                        | .Select => {
+                            use_register(op.a, defined, mut live_in)
+                            use_register(op.b, defined, mut live_in)
+                            use_register(op.c, defined, mut live_in)
+                            if writes_both {
+                                defined |= gpr_bit(op.dst)
+                            } else {
+                                use_register(op.dst, defined, mut live_in)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        block_use[bi] = live_in
+        block_def[bi] = defined
+    }
+
+    if direct {
+        let block_mask = (1u32 << PLAY_REGION_BLOCK_BITS) - 1
+        let succs: Vec<Vec<u64>> = Vec.filled(n, [])
+        // None means no call. Even a call that preserves all FPRs (Some(0))
+        // ends incoming single proofs on return under spec 05 §10.3.
+        let call_fpr_write: [Option<u32>; 64] = [.None; 64]
+        for bi in 0..unit.blocks.len() {
+            let block = unit.blocks[bi]
+            // An inline cache operation can fall through in the direct
+            // function. Preserve liveness through its success edge.
+            if !uses_block_body(block) && inline_cache(block).is_none() {
+                continue
+            }
+            // Fallthrough, a static branch and forward switch cases.
+            succs[bi] = successors(unit.blocks, bi)
+            if !block.insns.is_empty() && block.last_op() is .Branch(branch)
+                && branch.link
+                && !(branch.target is .Relative(4))
+            {
+                let written = if (branch.target is .Relative(_))
+                    && links[bi].branch is .Some(id)
+                    && id >= (1u32 << PLAY_REGION_BLOCK_BITS)
+                    && (id & block_mask) == 0
+                {
+                    let idx = ((id >> PLAY_REGION_BLOCK_BITS) - 1).to_u64()
+                    if has_direct(summaries, idx) { summaries[idx].fpr_write } else { 0xffff_ffff }
+                } else {
+                    0xffff_ffff
+                }
+                call_fpr_write[bi] = .Some(written)
+            }
+        }
+
+        // Backward liveness over internal CFG.
+        let live_in = block_use
+        let ps0_live_in = ps0_use
+        let changed = true
+        while changed {
+            changed = false
+            for back in 0..n {
+                let bi = n - 1 - back
+                let live_out = 0u32
+                let ps0_live_out = 0u32
+                for s in succs[bi] {
+                    let written = if unit.blocks[bi].fallthrough_target == .Some(s.to_u8()) {
+                        call_fpr_write[bi] ?? 0
+                    } else { 0 }
+                    live_out |= live_in[s] & ~written
+                    ps0_live_out |= ps0_live_in[s] & ~written
+                }
+                let next = block_use[bi] | (live_out & ~block_def[bi])
+                let next_ps0 = ps0_use[bi] | (ps0_live_out & ~ps0_def[bi])
+                if next != live_in[bi] || next_ps0 != ps0_live_in[bi] {
+                    live_in[bi] = next
+                    ps0_live_in[bi] = next_ps0
+                    changed = true
+                }
+            }
+        }
+        plan.block_live_in = live_in
+        plan.live_in = live_in[0]
+
+        // SinglePair storage supplies an implicit proof in every block. Keep all
+        // values read on return wide, regardless of the callee's write set, so
+        // the continuation cannot silently recover an incoming proof.
+        let live_on_return = 0u32
+        for bi in 0..n {
+            let call = call_fpr_write[bi]
+            if call.is_some()
+                && unit.blocks[bi].fallthrough_target is .Some(ft)
+            {
+                live_on_return |= live_in[ft.to_u64()]
+            }
+        }
+        for r in 0..32u64 {
+            if plan.kind[r] == .SinglePair && live_on_return & (1 << r.to_u32()) != 0 {
+                plan.kind[r] = .DoublePair
+            }
+        }
+
+        // Propagate DoublePair along copy/select edges so we never truncate a double.
+        let changed = true
+        while changed {
+            changed = false
+            for (src, dst) in copy_edges {
+                if plan.kind[src.to_u64()] == .DoublePair
+                    && plan.kind[dst.to_u64()] != .DoublePair
+                {
+                    plan.kind[dst.to_u64()] = .DoublePair
+                    changed = true
+                }
+            }
+        }
+
+        // Forward must-single dataflow from b0 for DoublePair registers overwritten
+        // by single/PS definitions (e.g. callee-saved registers reused in loops).
+        let reachable = [false; 64]
+        if n > 0 {
+            let stack: Vec<u64> = [0]
+            reachable[0] = true
+            while stack.try_pop() is .Some(u) {
+                for v in succs[u] {
+                    if !reachable[v] {
+                        reachable[v] = true
+                        stack.push(v)
+                    }
+                }
+            }
+        }
+        let single_mask = plan.single_pair_mask()
+        // A clean SinglePair is never written back. Its dead ps0 can be narrowed
+        // on entry and discarded when a scalar write makes the pair dirty.
+        plan.entry_ps1_only = partial & plan.live_in & single_mask & ~ps0_live_in[0]
+        for bi in 1..n {
+            plan.entry_ps0_check[bi] = plan.entry_ps1_only & ps0_live_in[bi]
+        }
+        let double_mask = plan.double_pair_mask()
+        let must_in = [0u32; 64]
+        let must_out = [0u32; 64]
+        must_in[0] = single_mask
+        for bi in 1..n {
+            if reachable[bi] {
+                must_in[bi] = 0xffff_ffff
+            }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for bi in 0..n {
+                if !reachable[bi] {
+                    continue
+                }
+                must_out[bi] = if call_fpr_write[bi].is_some() {
+                    0
+                } else {
+                    play_block_singles(unit.blocks[bi], must_in[bi])
+                }
+            }
+            for bi in 1..n {
+                if !reachable[bi] {
+                    continue
+                }
+                let acc = 0xffff_ffff
+                let any = false
+                // Interior entries can reach a join without going through
+                // b0. Predecessors unreachable from b0 have zero must_out.
+                for p in 0..n {
+                    if succs[p].contains(bi) {
+                        acc &= must_out[p]
+                        any = true
+                    }
+                }
+                let next = if any { acc } else { 0 }
+                if next != must_in[bi] {
+                    must_in[bi] = next
+                    changed = true
+                }
+            }
+        }
+        // An interior entry confirms these proofs at run time and runs every float in the
+        // region on the exact path when one fails. Ask only for proofs that some later
+        // instruction uses (spec 05 §10.3), as the shared plan does.
+        let needed = [0u32; 64]
+        loop {
+            let before = needed
+            for back in 0..n {
+                let bi = n - 1 - back
+                if !reachable[bi] {
+                    continue
+                }
+                let after = if call_fpr_write[bi].is_some() {
+                    0
+                } else {
+                    reached(needed, succs[bi])
+                }
+                let proven = must_in[bi] | single_mask
+                needed[bi] = proven
+                    & needed_block_singles(
+                        unit.blocks[bi],
+                        proven,
+                        after,
+                        PLAY_FRSP,
+                    )
+            }
+            if needed == before {
+                break
+            }
+        }
+        for bi in 0..n {
+            plan.must_single_in[bi] = must_in[bi] & double_mask & live_in[bi] & needed[bi]
+        }
+        let entry_checked = plan.live_in & single_mask != 0
+        for bi in 1..n {
+            if live_in[bi] & single_mask & ~plan.live_in != 0 || plan.must_single_in[bi] != 0 { entry_checked = true }
+        }
+        plan.has_checked_single = plan.uses_fp && entry_checked
+    } else {
+        // Non-direct regions keep the conservative per-block rule.
+        for bi in 0..n {
+            plan.live_in |= block_use[bi]
+        }
+        for r in 0..32u64 {
+            if plan.live_in & (1 << r.to_u32()) != 0 {
+                plan.kind[r] = .DoublePair
+            }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for (src, dst) in copy_edges {
+                if plan.kind[src.to_u64()] == .DoublePair
+                    && plan.kind[dst.to_u64()] != .DoublePair
+                {
+                    plan.kind[dst.to_u64()] = .DoublePair
+                    changed = true
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+fn FprPlan.single_pair_mask(f: FprPlan) -> u32 {
+    let mask: u32 = 0
+    for r in 0..32u8 {
+        if f.kind[r.to_u64()] == .SinglePair {
+            mask |= gpr_bit(r)
+        }
+    }
+    mask
+}
+
+fn FprPlan.double_pair_mask(f: FprPlan) -> u32 {
+    let mask: u32 = 0
+    for r in 0..32u8 {
+        if f.kind[r.to_u64()] == .DoublePair {
+            mask |= gpr_bit(r)
+        }
+    }
+    mask
+}
+
+fn FprPlan.is_wide(f: FprPlan, r: u8) -> bool { f.kind[r.to_u64()] == .DoublePair }
+
+fn FprPlan.is_used(f: FprPlan, r: u8) -> bool {
+    f.kind[r.to_u64()] != .Unused
+}
+
+fn FprPlan.is_written(f: FprPlan, r: u8) -> bool {
+    f.written & gpr_bit(r) != 0
+}
+
+/// A set bit proves both lanes hold widened binary32 values in this block.
+/// Scalar single arithmetic and loads splat under the PSE guard. Partial writes
+/// discard the whole register's proof.
+struct BlockFp {
+    checked: bool,
+    singles: u32,
+}
+
+fn BlockFp.define(mut b: BlockFp, reg: u8, single: bool) {
+    b.singles &= ~gpr_bit(reg)
+    if single {
+        b.singles |= gpr_bit(reg)
+    }
+}
+
+// A wide source can put a rounded binary64 intermediate exactly on a binary32
+// midpoint. Use the checked path for these operations even when FPSCR is nearest.
+fn wide_single_arithmetic(op: ppc.Float, plan: FprPlan) -> bool {
+    op.precision == .Single
+        && match op.op {
+            .Add | .Sub | .Div => plan.is_wide(op.a) || plan.is_wide(op.b),
+            .Mul => plan.is_wide(op.a) || plan.is_wide(op.c),
+            .Madd | .Msub | .Nmadd | .Nmsub => plan.is_wide(op.a) || plan.is_wide(op.b) || plan.is_wide(op.c),
+            _ => false,
+        }
+}
+
+/// Returns true if Play mode open-codes this float operation without calling runtime helpers.
+fn is_inline_play_float(op: ppc.Float, plan: FprPlan) -> bool {
+    // Wide arithmetic uses the same rounding path as Exact. Moves and merges can
+    // copy the architectural lane bits directly, and comparisons already use f64.
+    if op.precision == .Pair {
+        let needs_exact = match op.op {
+            // A wide C is only copied into the other lane; it is read as raw bits.
+            .Add | .Sub | .Div | .Sum(_) => plan.is_wide(op.a) || plan.is_wide(op.b),
+            .Mul | .MulScalar(_) => plan.is_wide(op.a) || plan.is_wide(op.c),
+            .Madd | .Msub | .Nmadd | .Nmsub | .MaddScalar(_) | .Select => {
+                plan.is_wide(op.a) || plan.is_wide(op.b) || plan.is_wide(op.c)
+            }
+            _ => false,
+        }
+        if needs_exact {
+            return false
+        }
+    }
+    if op.record || wide_single_arithmetic(op, plan) {
+        return false
+    }
+    (op.op is .Add | .Sub | .Mul | .Div | .Madd | .Msub | .Nmadd | .Nmsub | .Round | .Sum(_) | .MulScalar(_) | .MaddScalar(_) | .Move | .Abs | .Neg | .Nabs | .Merge(_, _) | .Select | .Compare { .. } | .Convert(true))
+}
+
+/// The time base for `mftb` at `offset_cycles` into a block of a direct function that
+/// started with countdown `cd`: `Machine::play_time_base`, computed in place while the
+/// runtime's cache of the clock is current (`region_abi::play_inline_time_base`, which is
+/// the test), else through `pprt_play_time_base`.
+fn Func.play_time_base(mut f: Func, cd: str, offset_cycles: u32) -> str {
+    let play_lay = f.play_cfg().play_lay
+    let slice_end = f.mload("i64", play_lay.slice_end)
+    let cd64 = f.value("sext i32 $cd to i64")
+    let now = f.value("sub i64 $slice_end, $cd64")
+    if offset_cycles != 0 {
+        now = f.value("add i64 $now, $offset_cycles")
+    }
+    // `pending_clock_cycles + now.saturating_sub(time)`, refused where it would saturate.
+    let time = f.mload("i64", f.lay.time)
+    let pending = f.mload("i64", f.lay.pending_clock_cycles)
+    let behind = f.value("icmp ult i64 $now, $time")
+    let ahead = f.value("sub i64 $now, $time")
+    let ahead = f.value("select i1 $behind, i64 0, i64 $ahead")
+    let cycles = f.value("add i64 $pending, $ahead")
+    let no_wrap = f.value("icmp uge i64 $cycles, $pending")
+    let small = f.value("icmp ule i64 $cycles, ${0x0fff_ffffu32}")
+    // Zero, or one more than `fraction / bus` with 12 core cycles per tick.
+    let quot = f.mload("i64", play_lay.tb_quot)
+    let quot = f.value("add i64 $quot, -1")
+    let cached = f.value("icmp ult i64 $quot, 12")
+    let ok = f.value("and i1 $no_wrap, $small")
+    let ok = f.value("and i1 $ok, $cached")
+    let (inline, call, done) = (
+        f.label("ptb_inline"),
+        f.label("ptb_call"),
+        f.label("ptb_done"),
+    )
+    f.br_if(ok, inline, call, LIKELY)
+    f.at(inline)
+    let sum = f.value("add i64 $quot, $cycles")
+    let ticks = f.value("udiv i64 $sum, 12")
+    let tb = f.mload("i64", play_lay.tb_ticks)
+    let fast = f.value("add i64 $tb, $ticks")
+    f.br(done)
+    f.at(call)
+    let slow = f.value("call i64 @pprt_play_time_base(ptr %m, i32 $cd, i32 $offset_cycles)${f.keeps()}")
+    f.br(done)
+    f.at(done)
+    f.value("phi i64 [ $fast, %$inline ], [ $slow, %$call ]")
+}
+
+fn Func.play_cfg(f: Func) -> PlayConfig {
+    must(f.play.clone())
+}
+
+/// Allocate Play-specific SSA locals (FPRs, dirty flags, hoisted guards) at region entry.
+fn Func.play_allocas(mut f: Func) {
+    if f.budget_flags() || !f.groups.rest.is_empty() { f.line("%cd_next = alloca i32") }
+    let plan = f.fpr_plan
+    for r in 0..32u8 {
+        match plan.kind[r.to_u64()] {
+            .Unused => {}
+            .SinglePair => {
+                f.line("%pf$r = alloca <2 x float>")
+                if plan.is_written(r) {
+                    f.line("%dpf$r = alloca i1")
+                }
+            }
+            .DoublePair => {
+                f.line("%pf$r = alloca <2 x i64>")
+            }
+        }
+    }
+    if plan.uses_fp {
+        f.line("%play_fp_ok = alloca i1")
+        if plan.has_checked_single {
+            f.line("%play_fpr_ok = alloca i1")
+        }
+    }
+    if f.locals.has_memory {
+        f.line("%play_dsp_dirty = alloca i1")
+    }
+    for g in 0..8u8 {
+        if plan.gqr_load & (1 << g) != 0 {
+            f.line("%play_gqr_ld$g = alloca i1")
+        }
+        if plan.gqr_store & (1 << g) != 0 {
+            f.line("%play_gqr_st$g = alloca i1")
+        }
+    }
+}
+
+/// A pointer in the machine that stays the same while compiled code runs. Our code generator may read it late and again, also
+/// behind calls, where it would have to keep it.
+fn Func.fixed_pointer(mut f: Func, offset: u32) -> str {
+    if !f.play_cfg().fixed { return f.mload("i64", offset) }
+    let pointer = f.mptr(offset)
+    f.value("load i64, ptr $pointer, !tbaa !81")
+}
+
+/// Initialize `%watched_pages`, `%copy_lines`, and `%watched1`/`%watched2` pointers once at region entry.
+fn Func.play_load_pointers(mut f: Func) {
+    let cfg = f.play_cfg()
+    let wp = f.fixed_pointer(cfg.play_lay.watched_pages)
+    f.line("%watched_pages = inttoptr i64 $wp to ptr")
+    let cl = f.fixed_pointer(f.lay.copy_lines)
+    f.line("%copy_lines = inttoptr i64 $cl to ptr")
+    let w1 = f.fixed_pointer(f.lay.watched1)
+    f.line("%watched1 = inttoptr i64 $w1 to ptr")
+    if f.wii {
+        let w2 = f.fixed_pointer(f.lay.watched2)
+        f.line("%watched2 = inttoptr i64 $w2 to ptr")
+    }
+}
+
+/// Load/refresh Play hoisted control flags (`fp_ok`, `dsp_dirty`, `gqr_*`) and FPR locals.
+fn Func.play_reload_state(mut f: Func) {
+    if f.fpr_plan.has_checked_single {
+        f.set("i1", "play_fpr_ok", "true")
+    }
+    if f.locals.has_memory {
+        let dirty = f.mload("i64", f.lay.dsp_dirty)
+        let tracked = f.value("icmp ne i64 $dirty, 0")
+        f.set("i1", "play_dsp_dirty", tracked)
+    }
+    let gqr_load = f.fpr_plan.gqr_load
+    let gqr_store = f.fpr_plan.gqr_store
+    for g in 0..8u8 {
+        if (gqr_load | gqr_store) & (1 << g) != 0 {
+            f.play_refresh_gqr(g)
+        }
+    }
+    for r in 0..32u8 {
+        if f.fpr_plan.is_used(r) {
+            if f.fpr_plan.kind[r.to_u64()] == .SinglePair
+                && f.fpr_plan.live_in & gpr_bit(r) == 0
+            {
+                if f.fpr_plan.is_written(r) {
+                    f.set("i1", "dpf$r", "false")
+                }
+            } else {
+                f.play_reload_fpr(r)
+            }
+        }
+    }
+    f.play_refresh_fp_ok()
+}
+
+fn Func.play_refresh_fp_ok(mut f: Func) {
+    if !f.fpr_plan.uses_fp {
+        return
+    }
+    let fpscr = f.mload("i32", f.lay.fpscr)
+    let controls = f.value("and i32 $fpscr, 251")
+    let nearest = f.value("icmp eq i32 $controls, 0")
+    let msr = f.mload("i32", f.lay.msr)
+    let fp = f.value("and i32 $msr, ${c32(ppc.MSR_FP)}")
+    let fp_on = f.nonzero(fp)
+    let ok = f.value("and i1 $nearest, $fp_on")
+    if f.fpr_plan.uses_ps {
+        let hid2 = f.mload("i32", f.lay.spr + 4 * 920)
+        let pse = f.value("and i32 $hid2, ${c32(ppc.HID2_PSE)}")
+        let pse_on = f.nonzero(pse)
+        ok = f.value("and i1 $ok, $pse_on")
+    }
+    if f.fpr_plan.has_checked_single {
+        let fpr_ok = f.get("i1", "play_fpr_ok")
+        ok = f.value("and i1 $ok, $fpr_ok")
+    }
+    f.set("i1", "play_fp_ok", ok)
+}
+
+fn Func.play_refresh_gqr(mut f: Func, g: u8) {
+    let ld = f.fpr_plan.gqr_load & (1 << g) != 0
+    let st = f.fpr_plan.gqr_store & (1 << g) != 0
+    if !ld && !st {
+        return
+    }
+    let control = f.mload("i32", f.lay.spr + 4 * (912 + g.to_u32()))
+    if ld {
+        let kind = f.value("and i32 $control, ${c32(7 << 16)}")
+        let is_float = f.value("icmp eq i32 $kind, 0")
+        f.set("i1", "play_gqr_ld$g", is_float)
+    }
+    if st {
+        let kind = f.value("and i32 $control, 7")
+        let is_float = f.value("icmp eq i32 $kind, 0")
+        f.set("i1", "play_gqr_st$g", is_float)
+    }
+}
+
+fn Func.play_reload_fpr(mut f: Func, r: u8) {
+    f.play_reload_fpr_from(r, .None)
+}
+
+fn Func.play_reload_fpr_from(mut f: Func, r: u8, helper: Option<ppc.Float>) {
+    let kind = f.fpr_plan.kind[r.to_u64()]
+    if kind == .Unused {
+        return
+    }
+    let at = f.mptr(f.lay.fpr + 16 * r.to_u32())
+    let wide = f.value("load <2 x i64>, ptr $at, align 8, ${TBAA_MACHINE}")
+    let mask: Option<[i64; 2]> = if helper is .Some(op) { single_helper_mask(op) } else { .None }
+    if mask is .Some(kept) {
+        let (lo, hi) = (kept[0], kept[1])
+        // An exact helper can retain a wide operand's NaN payload. A SinglePair
+        // reload is clean, so the machine must hold the same bits as the local.
+        wide = f.value("and <2 x i64> $wide, <i64 $lo, i64 $hi>")
+        f.line("store <2 x i64> $wide, ptr $at, align 8, ${TBAA_MACHINE}")
+    }
+    match kind {
+        .Unused => { assert false }
+        .SinglePair => {
+            if helper.is_none() && f.fpr_plan.has_checked_single {
+                let dbl = f.value("bitcast <2 x i64> $wide to <2 x double>")
+                let flt = f.value("fptrunc <2 x double> $dbl to <2 x float>")
+                let back = f.value("fpext <2 x float> $flt to <2 x double>")
+                let back_bits = f.value("bitcast <2 x double> $back to <2 x i64>")
+                let eq = f.value("icmp eq <2 x i64> $back_bits, $wide")
+                let checked = if f.fpr_plan.entry_ps1_only & gpr_bit(r) != 0 {
+                    f.value("extractelement <2 x i1> $eq, i32 1")
+                } else { f.value("call i1 @llvm.vector.reduce.and.v2i1(<2 x i1> $eq)") }
+                let prev = f.get("i1", "play_fpr_ok")
+                let ok = f.value("and i1 $prev, $checked")
+                f.set("i1", "play_fpr_ok", ok)
+                f.set("<2 x float>", "pf$r", flt)
+            } else {
+                // Reloading an exact-helper result must preserve a signalling NaN as well.
+                let pair = "poison"
+                for lane in 0..2 {
+                    let bits = f.value("extractelement <2 x i64> $wide, i32 $lane")
+                    let conv = f.conv("narrow_single")
+                    let bits = f.value("call i32 @${conv}(i64 $bits)")
+                    pair = f.value("insertelement <2 x i32> $pair, i32 $bits, i32 $lane")
+                }
+                let narrow = f.value("bitcast <2 x i32> $pair to <2 x float>")
+                f.set("<2 x float>", "pf$r", narrow)
+            }
+            if f.fpr_plan.is_written(r) {
+                f.set("i1", "dpf$r", "false")
+            }
+        }
+        .DoublePair => {
+            f.set("<2 x i64>", "pf$r", wide)
+        }
+    }
+}
+
+fn Func.play_reload_single_unchecked(mut f: Func, r: u8) {
+    let at = f.mptr(f.lay.fpr + 16 * r.to_u32())
+    let wide = f.value("load <2 x i64>, ptr $at, align 8, ${TBAA_MACHINE}")
+    let dbl = f.value("bitcast <2 x i64> $wide to <2 x double>")
+    let flt = f.value("fptrunc <2 x double> $dbl to <2 x float>")
+    f.set("<2 x float>", "pf$r", flt)
+}
+
+fn Func.play_flush_fpr(mut f: Func, r: u8) {
+    if !f.fpr_plan.is_written(r) || f.compact {
+        return
+    }
+    let kind = f.fpr_plan.kind[r.to_u64()]
+    match kind {
+        .Unused => {}
+        .SinglePair => {
+            let dirty = f.get("i1", "dpf$r")
+            let (store, skip) = (f.label("pf_st"), f.label("pf_sk"))
+            f.br_if(dirty, store, skip, "")
+            f.at(store)
+            let pair = f.get("<2 x float>", "pf$r")
+            let wide = f.play_widen_pair(pair)
+            let at = f.mptr(f.lay.fpr + 16 * r.to_u32())
+            f.line("store <2 x i64> $wide, ptr $at, align 8, ${TBAA_MACHINE}")
+            f.br(skip)
+            f.at(skip)
+        }
+        .DoublePair => {
+            let raw = f.get("<2 x i64>", "pf$r")
+            let at = f.mptr(f.lay.fpr + 16 * r.to_u32())
+            f.line("store <2 x i64> $raw, ptr $at, align 8, ${TBAA_MACHINE}")
+        }
+    }
+}
+
+/// Values needed by an outlined full writeback. Passing the values keeps the
+/// region's register allocas promotable across the call.
+fn Func.play_flush_slots(f: Func) -> Vec<(str, str)> {
+    let slots: Vec<(str, str)> = []
+    for (reg, _, _, written) in f.registers() {
+        if written {
+            slots.push(("i32", f.slot(reg).1))
+        }
+    }
+    for r in 0..32u8 {
+        if !f.fpr_plan.is_written(r) {
+            continue
+        }
+        match f.fpr_plan.kind[r.to_u64()] {
+            .SinglePair => {
+                slots.push(("<2 x float>", "pf$r"))
+                slots.push(("i1", "dpf$r"))
+            }
+            .DoublePair => slots.push(("<2 x i64>", "pf$r")),
+            .Unused => {}
+        }
+    }
+    slots
+}
+
+fn Func.outline_play_flush(f: Func) -> bool {
+    // Short leaf functions can return with a few stores and no host call frame.
+    // A compact function has nothing to write back (see `play_put_fpr`).
+    f.direct_play && !f.compact && f.callee(f.id - 1).insn_count > 48
+}
+
+/// Set FPR local `r`. A compact function also writes the value through to the machine
+/// at once, so its exits and aborts carry no floating-point write-back.
+fn Func.play_put_fpr(mut f: Func, r: u8, ty: str, val: str) {
+    f.set(ty, "pf$r", val)
+    if !f.compact {
+        return
+    }
+    let at = f.mptr(f.lay.fpr + 16 * r.to_u32())
+    if ty == "<2 x float>" {
+        let raw = f.value("bitcast <2 x float> $val to <2 x i32>")
+        f.line("call void @play_compact_put_single(ptr $at, <2 x i32> $raw)")
+    } else {
+        f.line("store <2 x i64> $val, ptr $at, align 8, ${TBAA_MACHINE}")
+    }
+}
+
+/// A full write-back on a path that runs on every direct return, every call that needs
+/// all pending registers, or every direct tail transfer. Regions over 48 instructions send
+/// their other exits and aborts through the shared cold write-back. Here that call cost more
+/// than the stores themselves: most of its arguments went through the stack, and its
+/// `cold` mark made LLVM treat these hot blocks as cold. So the stores stay in place.
+/// Compares the registers that are not to be written back, as the machine has them already.
+fn Func.check_clean(mut f: Func) {
+    if f.play_cfg().check == 0 || !f.precise.on || f.compact { return }
+    for (reg, bit, used, _) in f.registers() {
+        if !used || f.precise.dirty & f.precise.written & bit != 0 || (reg is .Cr && f.fields.held != 0) { continue }
+        let (_, name, offset) = f.slot(reg)
+        let value = f.get("i32", name)
+        let pointer = f.mptr(offset)
+        f.line("store i32 $value, ptr $pointer, !tbaa !86")
+    }
+}
+
+fn Func.play_flush_all_hot(mut f: Func) {
+    f.check_clean()
+    if f.outline_play_flush() {
+        f.stats.writebacks[0] += 1
+    }
+    f.play_inline_flush_all()
+}
+
+fn Func.play_flush_all(mut f: Func) {
+    f.check_clean()
+    if f.outline_play_flush() {
+        f.stats.writebacks[1] += 1
+        let args = "ptr %m"
+        let clean: Vec<str> = []
+        if f.precise.on {
+            // Only the dirty locals: the others stay as the machine holds them.
+            let dirty = f.precise_mask(0xffff_ffff_ffff_ffff) & f.precise.written
+            args.push(", i64 $dirty")
+            for (reg, bit, _, written) in f.registers() {
+                if written && dirty & bit == 0 { clean.push(f.slot(reg).1.clone()) }
+            }
+        }
+        for (ty, name) in f.play_flush_slots() {
+            let value = if clean.any({ other => other == name }) {
+                "poison"
+            } else {
+                f.local_value(ty, name)
+            }
+            args.push(", $ty $value")
+        }
+        let id = f.id
+        f.line("call fastcc void @play_flush_${id}($args)")
+    } else {
+        f.play_inline_flush_all()
+    }
+}
+
+/// The write-back of the shared abort path in a precise function: the register locals
+/// that `abort_dirty` names (set by each abort), then the floating-point registers.
+fn Func.play_flush_abort(mut f: Func) {
+    let mask = f.get("i64", "abort_dirty")
+    if f.outline_play_flush() {
+        f.stats.writebacks[1] += 1
+        let args = "ptr %m, i64 $mask"
+        for (ty, name) in f.play_flush_slots() {
+            let value = f.get(ty, name)
+            args.push(", $ty $value")
+        }
+        let id = f.id
+        f.line("call fastcc void @play_flush_${id}($args)")
+    } else {
+        f.precise_flush_selected(mask)
+        for r in 0..32u8 {
+            if f.fpr_plan.is_written(r) {
+                f.play_flush_fpr(r)
+            }
+        }
+    }
+}
+
+fn Func.play_inline_flush_all(mut f: Func) {
+    f.flush(0xffff_ffff_ffff_ffff)
+    for r in 0..32u8 {
+        if f.fpr_plan.is_written(r) {
+            f.play_flush_fpr(r)
+        }
+    }
+}
+
+fn Func.play_read_v2f32(mut f: Func, r: u8) -> str {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => f.get("<2 x float>", "pf$r"),
+        .DoublePair => {
+            let raw = f.get("<2 x i64>", "pf$r")
+            let dbl = f.value("bitcast <2 x i64> $raw to <2 x double>")
+            f.value("fptrunc <2 x double> $dbl to <2 x float>")
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_read_f32(mut f: Func, r: u8, lane: u32) -> str {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            let pair = f.get("<2 x float>", "pf$r")
+            f.value("extractelement <2 x float> $pair, i32 $lane")
+        }
+        .DoublePair => {
+            let d = f.play_read_f64(r, lane)
+            f.value("fptrunc double $d to float")
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_read_f64(mut f: Func, r: u8, lane: u32) -> str {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            let single = f.play_read_f32(r, lane)
+            f.value("fpext float $single to double")
+        }
+        .DoublePair => {
+            let raw = f.get("<2 x i64>", "pf$r")
+            let bits = f.value("extractelement <2 x i64> $raw, i32 $lane")
+            f.value("bitcast i64 $bits to double")
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_read_i64(mut f: Func, r: u8, lane: u32) -> str {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            let single = f.play_read_f32(r, lane)
+            if f.fpr_plan.entry_ps1_only != 0 {
+                let bits = f.value("bitcast float $single to i32")
+                let conv = f.conv("widen_single")
+                return f.value("call i64 @${conv}(i32 $bits)")
+            }
+            let d = f.value("fpext float $single to double")
+            f.value("bitcast double $d to i64")
+        }
+        .DoublePair => {
+            let raw = f.get("<2 x i64>", "pf$r")
+            f.value("extractelement <2 x i64> $raw, i32 $lane")
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_widen_pair(mut f: Func, pair: str) -> str {
+    if f.fpr_plan.entry_ps1_only != 0 {
+        let bits = f.value("bitcast <2 x float> $pair to <2 x i32>")
+        let conv = f.conv("widen_pair")
+        return f.value("call <2 x i64> @${conv}(<2 x i32> $bits)")
+    }
+    let wide = f.value("fpext <2 x float> $pair to <2 x double>")
+    f.value("bitcast <2 x double> $wide to <2 x i64>")
+}
+
+fn Func.play_write_v2f32(mut f: Func, r: u8, val: str) {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            f.play_put_fpr(r, "<2 x float>", val)
+            f.set("i1", "dpf$r", "true")
+        }
+        .DoublePair => {
+            let raw = f.play_widen_pair(val)
+            f.play_put_fpr(r, "<2 x i64>", raw)
+        }
+        .Unused => { assert false }
+    }
+}
+
+/// Write an IEEE arithmetic single-pair result (which cannot be a signalling NaN)
+/// using direct `fpext` widening when `r` is stored as `DoublePair`.
+fn Func.play_write_v2f32_arith(mut f: Func, r: u8, val: str) {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            f.play_put_fpr(r, "<2 x float>", val)
+            f.set("i1", "dpf$r", "true")
+        }
+        .DoublePair => {
+            let dbl = f.value("fpext <2 x float> $val to <2 x double>")
+            let raw = f.value("bitcast <2 x double> $dbl to <2 x i64>")
+            f.play_put_fpr(r, "<2 x i64>", raw)
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_write_f32_splat(mut f: Func, r: u8, val: str) {
+    // Under Play's FP guard, HID2[PSE] is guaranteed 1, so single ops splat to both lanes.
+    let v0 = f.value("insertelement <2 x float> poison, float $val, i32 0")
+    let pair = f.value("shufflevector <2 x float> $v0, <2 x float> poison, <2 x i32> zeroinitializer")
+    f.play_write_v2f32(r, pair)
+}
+
+/// Splat an IEEE arithmetic single result to both lanes without `@widen_pair` overhead.
+fn Func.play_write_f32_splat_arith(mut f: Func, r: u8, val: str) {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            let v0 = f.value("insertelement <2 x float> poison, float $val, i32 0")
+            let pair = f.value("shufflevector <2 x float> $v0, <2 x float> poison, <2 x i32> zeroinitializer")
+            f.play_put_fpr(r, "<2 x float>", pair)
+            f.set("i1", "dpf$r", "true")
+        }
+        .DoublePair => {
+            let d = f.value("fpext float $val to double")
+            let bits = f.value("bitcast double $d to i64")
+            let v0 = f.value("insertelement <2 x i64> poison, i64 $bits, i32 0")
+            let pair = f.value("shufflevector <2 x i64> $v0, <2 x i64> poison, <2 x i32> zeroinitializer")
+            f.play_put_fpr(r, "<2 x i64>", pair)
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_write_f32_lane(mut f: Func, r: u8, lane: u32, val: str) {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .SinglePair => {
+            let old = f.get("<2 x float>", "pf$r")
+            let next = f.value("insertelement <2 x float> $old, float $val, i32 $lane")
+            f.play_put_fpr(r, "<2 x float>", next)
+            f.set("i1", "dpf$r", "true")
+        }
+        .DoublePair => {
+            let d = f.value("fpext float $val to double")
+            f.play_write_f64_lane(r, lane, d)
+        }
+        .Unused => { assert false }
+    }
+}
+
+fn Func.play_write_f64_lane(mut f: Func, r: u8, lane: u32, val: str) {
+    let bits = f.value("bitcast double $val to i64")
+    f.play_write_i64_lane(r, lane, bits)
+}
+
+fn Func.play_write_i64_lane(mut f: Func, r: u8, lane: u32, bits: str) {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .DoublePair => {
+            let old = f.get("<2 x i64>", "pf$r")
+            let next = f.value("insertelement <2 x i64> $old, i64 $bits, i32 $lane")
+            f.play_put_fpr(r, "<2 x i64>", next)
+        }
+        .SinglePair => {
+            let conv = f.conv("narrow_single")
+            let bits = f.value("call i32 @${conv}(i64 $bits)")
+            let single = f.value("bitcast i32 $bits to float")
+            f.play_write_f32_lane(r, lane, single)
+        }
+        .Unused => { assert false }
+    }
+}
+
+/// Check `%play_fp_ok` once per block before the first FP/PS instruction.
+fn Func.play_ensure_fp_ok(mut f: Func, cx: Cx, offset: u64, mut checked: bool) {
+    if checked {
+        return
+    }
+    checked = true
+    let ok = f.get("i1", "play_fp_ok")
+    let bad = f.value("xor i1 $ok, true")
+    f.abort_if(bad, cx, offset)
+}
+
+/// Play byte-swap.
+fn Func.play_swap(mut f: Func, width: u8, value: str) -> str {
+    match width {
+        1 => value.clone(),
+        2 => f.value("call i16 @llvm.bswap.i16(i16 $value)"),
+        4 => f.value("call i32 @llvm.bswap.i32(i32 $value)"),
+        8 => f.value("call i64 @play_bswap_i64(i64 $value)"),
+        _ => { assert false }
+    }
+}
+
+fn Func.play_page_flags(mut f: Func, offset: str, mem2: bool, play_lay: PlayLayout) -> str {
+    let page = f.value("lshr i32 $offset, ${play_lay.watch_page_shift}")
+    if mem2 {
+        page = f.value("add i32 $page, ${play_lay.mem1_watch_pages}")
+    }
+    let page = f.value("zext i32 $page to i64")
+    let ptr = f.value("getelementptr inbounds i8, ptr %watched_pages, i64 $page")
+    f.value("load i8, ptr $ptr, ${TBAA_MACHINE}")
+}
+
+fn Func.play_page_flag(mut f: Func, offset: str, mem2: bool, bit_mask: u8, play_lay: PlayLayout) -> str {
+    let flags = f.play_page_flags(offset, mem2, play_lay)
+    if bit_mask == 0xff {
+        f.value("icmp ne i8 $flags, 0")
+    } else {
+        let masked = f.value("and i8 $flags, $bit_mask")
+        f.value("icmp ne i8 $masked, 0")
+    }
+}
+
+/// Whether the page of linear RAM offset `lo` (MEM1, then MEM2 from 0x0180_0000; see
+/// `RootSpan::linear`) or the page after it has a flag in
+/// `bit_mask`, read as one unaligned two-byte load. A span of at most one page that
+/// starts at `lo` lies in those two pages; the byte after the last MEM1 page is the
+/// first MEM2 page's, so the load stays inside the table and at worst sends the span to
+/// the exact test that follows a set flag.
+fn Func.play_page_pair_flag(mut f: Func, lo: str, bit_mask: u8, play_lay: PlayLayout) -> str {
+    f.stats.page_pairs += 1
+    let page = f.value("lshr i32 $lo, ${play_lay.watch_page_shift}")
+    let page = f.value("zext i32 $page to i64")
+    let ptr = f.value("getelementptr inbounds i8, ptr %watched_pages, i64 $page")
+    let flags = f.value("load i16, ptr $ptr, align 1, ${TBAA_MACHINE}")
+    if bit_mask == 0xff {
+        f.value("icmp ne i16 $flags, 0")
+    } else {
+        let both = bit_mask.to_u16() * 0x0101
+        let masked = f.value("and i16 $flags, $both")
+        f.value("icmp ne i16 $masked, 0")
+    }
+}
+
+/// Whether any 32-byte block of `len` bytes at bank offset `lo` is watched in the bank's
+/// bitmap `watched`: the blocks single stores test. The blocks lie in one or two words of
+/// the bitmap.
+fn Func.play_watched_blocks(mut f: Func, watched: str, lo: str, len: i32) -> str {
+    assert len >= 1 && len <= WATCHED_SPAN_LIMIT
+    let hi = add_imm(mut f, lo, len - 1)
+    let first = f.value("lshr i32 $lo, 5")
+    let last = f.value("lshr i32 $hi, 5")
+    let words: Vec<str> = []
+    for block in [first.clone(), last.clone()] {
+        let word = f.value("lshr i32 $block, 6")
+        let word = f.value("zext i32 $word to i64")
+        let word = f.value("getelementptr inbounds i64, ptr $watched, i64 $word")
+        words.push(f.value("load i64, ptr $word, ${TBAA_MACHINE}"))
+    }
+    let shift = f.value("and i32 $first, 63")
+    let shift = f.value("zext i32 $shift to i64")
+    // Bit i is block `first + i`. Within one word the rotation's wrapped bits lie
+    // above the span's count and are masked off.
+    let bits = f.value("call i64 @llvm.fshr.i64(i64 ${words[1]}, i64 ${words[0]}, i64 $shift)")
+    let span = f.value("sub i32 $last, $first")
+    let unused = f.value("sub i32 63, $span")
+    let unused = f.value("zext i32 $unused to i64")
+    let mask = f.value("lshr i64 -1, $unused")
+    let hit = f.value("and i64 $bits, $mask")
+    f.value("icmp ne i64 $hit, 0")
+}
+
+/// Scalar/float load in Play mode (writes directly into SSA GPR or FPR local).
+fn Func.play_load(mut f: Func, cx: Cx, op: ppc.Transfer, offset: u64, width: u8) {
+    if f.compact {
+        f.compact_load(cx, op, offset, width)
+        return
+    }
+    let address = f.address(op.address)
+    f.note_poll_address(offset, address)
+    f.float_alignment(cx, op, offset, address)
+    if f.cold_memory_group && f.reads_view() {
+        let view = f.get("i64", "load_view")
+        let status = f.value("call i32 @play_group_load$width(ptr %m, i32 $address, i32 ${cx.time}, i64 ${offset * f.cost}, ptr %scratch, i64 $view)${f.keeps()}")
+        let data = f.get("i64", "scratch")
+        let _ = f.play_load_status(cx, op, offset, address, status, data, f.play_cfg().elide_call_guards)
+        f.play_loaded(op, data)
+        f.update(op, address)
+        return
+    }
+    let (slow, join) = (f.label("pslow"), f.label("pjoin"))
+    let direct: Vec<str> = []
+    let bits = width.to_u32() * 8
+    let incoming = []
+    let marked = width.to_u32() | (if f.reads_view() { VIEW_LOAD } else { 0 })
+    for (hit, from) in f.load_paths(address, width, "i$bits", slow) {
+        f.at(hit)
+        let raw = f.path_value(from, "i$bits")
+        let raw = f.play_swap(width, raw)
+        let data = if width == 8 {
+            raw
+        } else {
+            f.value("zext i$bits $raw to i64")
+        }
+        incoming.push("[ $data, %$hit ]")
+        if f.idle_ram_checks { direct.push("[ true, %$hit ]") }
+        f.br(join)
+    }
+    f.at(slow)
+    let checked = f.direct_play && f.play_cfg().elide_call_guards
+    let status = if f.outline_slow_mem() {
+        f.value("call i32 @play_load_cold(ptr %m, i32 $address, i32 $marked, i32 ${cx.time}, i64 ${offset * f.cost}, ptr %scratch)${f.keeps()}")
+    } else {
+        let time = f.access_time(cx, offset)
+        let helper = if checked { "play_load_checked" } else { "pprt_load_slow" }
+        f.value("call i32 @$helper(ptr %m, i32 $address, i32 $marked, i64 $time, ptr %scratch)${f.keeps()}")
+    }
+    let data = f.get("i64", "scratch")
+    let done = f.play_load_status(cx, op, offset, address, status, data, checked)
+    incoming.push("[ $data, %$done ]")
+    f.br(join)
+    f.at(join)
+    let data = f.value("phi i64 ${std.text.join(incoming, ", ")}")
+    if f.idle_ram_checks {
+        direct.push("[ false, %$done ]")
+        let hit = f.value("phi i1 ${std.text.join(direct, ", ")}")
+        f.note_direct_read(hit)
+    }
+    f.play_loaded(op, data)
+    f.update(op, address)
+}
+
+/// Abort at the instruction on a miss, or at its successor if the access completed.
+fn Func.play_load_status(mut f: Func, cx: Cx, op: ppc.Transfer, offset: u64, address: str, status: str, data: str, checked: bool) -> str {
+    let (leave, missed, done) = (
+        f.label("pdevice"),
+        f.label("pmiss"),
+        f.label("pgot"),
+    )
+    let invalid = if checked { " i32 3, label %$leave" } else { "" }
+    f.line("switch i32 $status, label %$missed [ i32 0, label %$done i32 1, label %$leave${invalid} ]")
+    f.open = false
+    f.at(missed)
+    f.abort(cx, offset, false)
+    f.at(leave)
+    f.play_loaded(op, data)
+    f.update(op, address)
+    if checked { f.abort_with_kind(cx, offset + 1, status) }
+    else { f.abort(cx, offset + 1, true) }
+    f.at(done)
+    done
+}
+
+fn Func.play_load_single_bits(mut f: Func, register: u8, bits: str) {
+    let single = f.value("bitcast i32 $bits to float")
+    f.play_write_f32_splat(register, single)
+}
+
+fn Func.play_store_single_bits(mut f: Func, register: u8, lane: u32, quantized: bool) -> str {
+    if f.fpr_plan.kind[register.to_u64()] == .SinglePair {
+        let single = f.play_read_f32(register, lane)
+        return f.value("bitcast float $single to i32")
+    }
+    let wide = f.play_read_i64(register, lane)
+    let helper = if quantized {
+        "quantized_single"
+    } else {
+        "narrow_single"
+    }
+    {
+        let conv = f.conv(helper)
+        f.value("call i32 @${conv}(i64 $wide)")
+    }
+}
+
+fn Func.play_load_quantized_bits(mut f: Func, register: u8, swapped: str, single: bool) {
+    let pair = if single {
+        let single = f.value("bitcast i32 $swapped to float")
+        f.value("insertelement <2 x float> <float 0.0, float 1.0>, float $single, i32 0")
+    } else {
+        f.value("bitcast <2 x i32> $swapped to <2 x float>")
+    }
+    f.play_write_v2f32(register, pair)
+}
+
+fn Func.play_store_pair_bits(mut f: Func, register: u8) -> str {
+    if f.fpr_plan.kind[register.to_u64()] == .DoublePair {
+        // Both lanes in the vector registers they are kept in.
+        f.stats.quantized_pairs += 1
+        let wide = f.get("<2 x i64>", "pf$register")
+        return f.value("call <2 x i32> @play_quantized_pair(<2 x i64> $wide)")
+    }
+    let lo = f.play_store_single_bits(register, 0, true)
+    let hi = f.play_store_single_bits(register, 1, true)
+    let pair = f.value("insertelement <2 x i32> poison, i32 $lo, i32 0")
+    f.value("insertelement <2 x i32> $pair, i32 $hi, i32 1")
+}
+
+fn Func.play_loaded(mut f: Func, op: ppc.Transfer, data: str) {
+    let register = op.register
+    match op.kind {
+        .Float(4) => {
+            let bits = f.value("trunc i64 $data to i32")
+            f.play_load_single_bits(register, bits)
+        }
+        .Float(_) => {
+            f.play_write_i64_lane(register, 0, data)
+        }
+        kind => {
+            let value = match kind {
+                .SignedHalf => {
+                    let half = f.value("trunc i64 $data to i16")
+                    f.value("sext i16 $half to i32")
+                }
+                .Reverse(2) => {
+                    let half = f.value("trunc i64 $data to i16")
+                    let half = f.play_swap(2, half)
+                    f.value("zext i16 $half to i32")
+                }
+                .Reverse(_) => {
+                    let word = f.value("trunc i64 $data to i32")
+                    f.play_swap(4, word)
+                }
+                _ => f.value("trunc i64 $data to i32"),
+            }
+            f.write_local(.Gpr(register), value)
+        }
+    }
+}
+
+fn Func.play_store_data(mut f: Func, op: ppc.Transfer) -> str {
+    let register = op.register
+    match op.kind {
+        .Float(4) => {
+            let bits = f.play_store_single_bits(register, 0, false)
+            f.value("zext i32 $bits to i64")
+        }
+        .Float(_) | .FloatInteger => f.play_read_i64(register, 0),
+        .Reverse(reversed) => {
+            let value = f.read_local(.Gpr(register))
+            if reversed == 2 {
+                let half = f.value("trunc i32 $value to i16")
+                let half = f.play_swap(2, half)
+                f.value("zext i16 $half to i64")
+            } else {
+                let word = f.play_swap(4, value)
+                f.value("zext i32 $word to i64")
+            }
+        }
+        _ => {
+            let value = f.read_local(.Gpr(register))
+            f.value("zext i32 $value to i64")
+        }
+    }
+}
+
+/// Scalar/float store in Play mode (reads directly from SSA GPR or FPR local).
+fn Func.play_store(mut f: Func, cx: Cx, op: ppc.Transfer, offset: u64, width: u8) {
+    if f.compact {
+        f.compact_store(cx, op, offset, width)
+        return
+    }
+    let fifo = f.fifo_site(cx, offset)
+    let address = if fifo is .Proven(address) { "${c32(address)}" } else { f.address(op.address) }
+    f.float_alignment(cx, op, offset, address)
+    let data = f.play_store_data(op)
+    let fast = f.direct_play && f.play_cfg().fast_stores
+    if f.cold_memory_group && fast {
+        let pc = f.pc(cx.off + 4 * offset.to_u32())
+        let mask = f.get("i32", "mem_mask")
+        let view = if f.stores_by_view() { ", i64 ${f.get("i64", "load_view")}" } else { "" }
+        let result = f.value("call i32 @play_group_store$width(ptr %m, i32 $address, i64 $data, i32 ${cx.time}, i64 ${offset * f.cost}, i32 $pc, i32 $mask$view)${f.keeps()}")
+        f.store_result(cx, op, offset, address, result, f.play_cfg().elide_call_guards)
+        f.update(op, address)
+        return
+    }
+    let (slow, done) = (f.label("pslow"), f.label("pdone"))
+    if fifo != .RamOrDevice {
+        if fifo == .Checked {
+            let (gather, ram) = (f.label("pport"), f.label("pstore_ram"))
+            let port = f.gather_address(address, width)
+            f.br_if(port, gather, ram, LIKELY)
+            f.at(ram)
+            f.play_store_ram(address, data, width, fast, slow, done)
+            f.at(gather)
+        }
+        f.play_inline_gather(address, data, width, done, slow, true)
+    } else {
+        f.play_store_ram(address, data, width, fast, slow, done)
+    }
+    f.at(slow)
+    let checked = f.direct_play && f.play_cfg().elide_call_guards
+    let result = if fifo == .RamOrDevice && f.outline_slow_mem() {
+        let pc = f.pc(cx.off + 4 * offset.to_u32())
+        f.value("call i32 @play_store_cold$width(ptr %m, i32 $address, i64 $data, i32 ${cx.time}, i64 ${offset * f.cost}, i32 $pc)${f.keeps()}")
+    } else {
+        if f.direct_play && fifo == .RamOrDevice {
+            let runtime = f.label("pgather_slow")
+            f.play_inline_gather(address, data, width, done, runtime, false)
+            f.at(runtime)
+        }
+        let time = f.access_time(cx, offset)
+        let pc = f.pc(cx.off + 4 * offset.to_u32())
+        let helper = if checked { "play_store_checked" } else { "pprt_store_slow" }
+        f.value("call i32 @$helper(ptr %m, i32 $address, i64 $data, i64 $time, i32 $width, i32 $pc)${f.keeps()}")
+    }
+    f.store_result(cx, op, offset, address, result, checked)
+    f.at(done)
+    f.update(op, address)
+}
+
+fn Func.play_store_ram(mut f: Func, address: str, data: str, width: u8, fast: bool, slow: str, done: str) {
+    let bits = width.to_u32() * 8
+    if f.stores_by_view() {
+        let (pointer, linear) = f.view_store_path(address, width, fast, slow)
+        let narrow = f.low_bytes(data, width)
+        let raw = f.play_swap(width, narrow)
+        f.line("store i$bits $raw, ptr $pointer, align 1, ${TBAA_GUEST}")
+        f.finish_view_store(linear, width, fast, done)
+    } else { for (hit, base, ram_offset, mem2) in f.ram_paths_aligned(address, width, true, fast, slow) {
+        f.at(hit)
+        let pointer = f.guest_pointer(base, ram_offset)
+        let narrow = f.low_bytes(data, width)
+        let raw = f.play_swap(width, narrow)
+        f.line("store i$bits $raw, ptr $pointer, align 1, ${TBAA_GUEST}")
+        if fast { f.finish_page_store(ram_offset, width, mem2, done) }
+        else { f.finish_ram_store(ram_offset, width, mem2, done) }
+    } }
+}
+
+fn Func.gather_address(mut f: Func, address: str, width: u8) -> str {
+    let port = f.value("sub i32 $address, ${c32(FIFO_PORT)}")
+    f.value("icmp ule i32 $port, ${32 - width.to_u32()}")
+}
+
+/// Play v2: append a store to the graphics gather port in place, then go to `done`, when
+/// the runtime currently allows it (`PlayState::gather` nonzero) and the store leaves
+/// the 32-byte buffer short of a full block. Every other store goes to `runtime`, the
+/// unchanged `pprt_store_slow` call, which also bursts a completed block.
+fn Func.play_inline_gather(mut f: Func, address: str, data: str, width: u8, done: str, runtime: str, known_port: bool) {
+    let lay = f.play_cfg().play_lay
+    let (check, append) = (f.label("pgather"), f.label("pgather_add"))
+    let port = if known_port { "" } else { f.gather_address(address, width) }
+    let gather = f.mload("i64", lay.gather)
+    let armed = f.value("icmp ne i64 $gather, 0")
+    let inline = if known_port { armed } else { f.value("and i1 $port, $armed") }
+    f.br_if(inline, check, runtime, LIKELY)
+    f.at(check)
+    let buffer = f.value("getelementptr inbounds i8, ptr %m, i64 $gather")
+    let len_at = f.value("getelementptr inbounds i8, ptr $buffer, i64 ${lay.gather_len}")
+    let len = f.value("load i8, ptr $len_at, ${TBAA_MACHINE}")
+    let end = f.value("add i8 $len, $width")
+    let fits = f.value("icmp ult i8 $end, 32")
+    f.br_if(fits, append, runtime, LIKELY)
+    f.at(append)
+    let start = f.value("zext i8 $len to i64")
+    let at = f.value("getelementptr inbounds i8, ptr $buffer, i64 $start")
+    f.play_gather_bytes(at, data, width)
+    f.play_finish_gather(len_at, end, width)
+    f.br(done)
+}
+
+fn Func.play_gather_bytes(mut f: Func, at: str, data: str, width: u8) {
+    let bits = width.to_u32() * 8
+    let narrow = if width == 8 {
+        data.clone()
+    } else {
+        f.value("trunc i64 $data to i$bits")
+    }
+    let raw = f.play_swap(width, narrow)
+    f.line("store i$bits $raw, ptr $at, align 1, ${TBAA_MACHINE}")
+}
+
+fn Func.play_finish_gather(mut f: Func, len_at: str, end: str, width: u8) {
+    let lay = f.play_cfg().play_lay
+    f.line("store i8 $end, ptr $len_at, ${TBAA_MACHINE}")
+    let count_offset = f.mload("i64", lay.gather_bytes)
+    let count_at = f.value("getelementptr inbounds i8, ptr %m, i64 $count_offset")
+    let count = f.value("load i64, ptr $count_at, ${TBAA_MACHINE}")
+    let count = f.value("add i64 $count, $width")
+    f.line("store i64 $count, ptr $count_at, ${TBAA_MACHINE}")
+}
+
+/// Compact float-only inline `psq_l` with hoisted GQR; `psq` has the ways for ints.
+fn Func.play_psq_load(mut f: Func, cx: Cx, op: ppc.Transfer, offset: u64, gqr: u8, single: bool) {
+    let address = f.address(op.address)
+    let (inline, slow, done) = (
+        f.label("psq_fl"),
+        f.label("psq_slow"),
+        f.label("psq_done"),
+    )
+    let is_float = f.get("i1", "play_gqr_ld$gqr")
+    f.br_if(is_float, inline, slow, LIKELY)
+    f.at(inline)
+    let width = if single { 4 } else { 8 }
+    let ty = if single { "i32" } else { "<2 x i32>" }
+    for (hit, from) in f.load_paths(address, width, ty, slow) {
+        f.at(hit)
+        let raw = f.path_value(from, ty)
+        if single {
+            let swapped = f.value("call i32 @llvm.bswap.i32(i32 $raw)")
+            f.play_load_quantized_bits(op.register, swapped, true)
+        } else {
+            let swapped = f.value("call <2 x i32> @play_bswap_v2i32(<2 x i32> $raw)")
+            f.play_load_quantized_bits(op.register, swapped, false)
+        }
+        f.br(done)
+    }
+    f.at(slow)
+    if f.in_place(op.register, single) { f.load_quantized(address, op.register, gqr, done) }
+    f.play_flush_fpr(op.register)
+    let ok = f.value("call i32 @${psq_name(false, single)}(ptr %m, i32 $address, i32 ${op.register}, i32 $gqr)${f.keeps()}")
+    let failed = f.value("icmp eq i32 $ok, 0")
+    f.abort_if(failed, cx, offset)
+    f.play_reload_fpr(op.register)
+    if f.fpr_plan.kind[op.register.to_u64()] == .SinglePair {
+        // Clean here and changed on the inline way: another write of the same value is
+        // cheaper than a test of which way it was at every exit.
+        f.set("i1", "dpf${op.register}", "true")
+    }
+    f.br(done)
+    f.at(done)
+    f.update(op, address)
+}
+
+/// The store of a `psq_st` of floats.
+fn Func.play_put_floats(mut f: Func, op: ppc.Transfer, single: bool, pointer: str) {
+    if single {
+        let bits = f.play_store_single_bits(op.register, 0, true)
+        let raw = f.value("call i32 @llvm.bswap.i32(i32 $bits)")
+        f.line("store i32 $raw, ptr $pointer, align 1, ${TBAA_GUEST}")
+    } else {
+        let bits = f.play_store_pair_bits(op.register)
+        let raw = f.value("call <2 x i32> @play_bswap_v2i32(<2 x i32> $bits)")
+        f.line("store <2 x i32> $raw, ptr $pointer, align 1, ${TBAA_GUEST}")
+    }
+}
+
+/// Compact float-only inline `psq_st` with hoisted GQR; `psq` has the ways for ints.
+fn Func.play_psq_store(mut f: Func, cx: Cx, op: ppc.Transfer, offset: u64, gqr: u8, single: bool) {
+    let address = f.address(op.address)
+    let (inline, slow, done) = (
+        f.label("psq_fs"),
+        f.label("psq_slow"),
+        f.label("psq_done"),
+    )
+    let is_float = f.get("i1", "play_gqr_st$gqr")
+    f.br_if(is_float, inline, slow, LIKELY)
+    f.at(inline)
+    let width = if single { 4 } else { 8 }
+    if f.stores_by_view() {
+        let (pointer, linear) = f.view_store_path(address, width, false, slow)
+        f.play_put_floats(op, single, pointer)
+        f.finish_view_store(linear, width, false, done)
+    } else { for (hit, base, ram_offset, mem2) in f.ram_paths(address, width, true, slow) {
+        f.at(hit)
+        let pointer = f.guest_pointer(base, ram_offset)
+        f.play_put_floats(op, single, pointer)
+        f.finish_ram_store(ram_offset, width, mem2, done)
+    } }
+    f.at(slow)
+    if f.in_place(op.register, single) { f.store_quantized(address, op.register, gqr, done) }
+    f.play_flush_fpr(op.register)
+    let time = f.access_time(cx, offset)
+    let pc = f.pc(cx.off + 4 * offset.to_u32())
+    let result = f.value("call i32 @${psq_name(true, single)}(ptr %m, i32 $address, i32 ${op.register}, i32 $gqr, i64 $time, i32 $pc)${f.keeps()}")
+    f.store_result(cx, op, offset, address, result, false)
+    f.at(done)
+    f.update(op, address)
+}
+
+fn Func.play_read_v2f64(mut f: Func, r: u8) -> str {
+    match f.fpr_plan.kind[r.to_u64()] {
+        .DoublePair => {
+            let bits = f.get("<2 x i64>", "pf$r")
+            f.value("bitcast <2 x i64> $bits to <2 x double>")
+        }
+        .SinglePair => {
+            let pair = f.play_read_v2f32(r)
+            f.value("fpext <2 x float> $pair to <2 x double>")
+        }
+        .Unused => { assert false }
+    }
+}
+
+/// Wide add/sub can round directly when both lanes give interior normal
+/// singles away from a midpoint, or exact zeros. Use Exact for the rest.
+fn Func.play_wide_pair_sum(mut f: Func, op: ppc.Float, exact: str, done: str) {
+    let (a, b) = (f.play_read_v2f64(op.a), f.play_read_v2f64(op.b))
+    let inst = if op.op == .Sub {
+        "fsub"
+    } else {
+        "fadd"
+    }
+    let sum = f.value("$inst <2 x double> $a, $b")
+    let single = f.value("fptrunc <2 x double> $sum to <2 x float>")
+    let bits = f.value("bitcast <2 x double> $sum to <2 x i64>")
+    // Binary32 has 29 fewer fraction bits than binary64. Only a binary64
+    // midpoint can hide which side of a binary32 rounding boundary the sum lay on.
+    let halfway = 1u64 << 28
+    let tail_mask = 2 * halfway - 1
+    let tail = f.value("and <2 x i64> $bits, <i64 $tail_mask, i64 $tail_mask>")
+    let off_mid = f.value("icmp ne <2 x i64> $tail, <i64 $halfway, i64 $halfway>")
+    let raw = f.value("bitcast <2 x float> $single to <2 x i32>")
+    let abs = f.value("and <2 x i32> $raw, <i32 2147483647, i32 2147483647>")
+    // Exponents 2..254, as in the reference native paired-sum shortcut.
+    let min = 2u32 << 23
+    let span = (254u32 << 23) - min
+    let range = f.value("sub <2 x i32> $abs, <i32 $min, i32 $min>")
+    let interior = f.value("icmp ult <2 x i32> $range, <i32 $span, i32 $span>")
+    let normal = f.value("and <2 x i1> $interior, $off_mid")
+    let zero = f.value("fcmp oeq <2 x double> $sum, zeroinitializer")
+    let safe = f.value("or <2 x i1> $normal, $zero")
+    let both = f.value("call i1 @llvm.vector.reduce.and.v2i1(<2 x i1> $safe)")
+    let fast = f.label("ps_sum_fast")
+    f.br_if(both, fast, exact, LIKELY)
+    f.at(fast)
+    f.play_write_v2f32_arith(op.dst, single)
+    f.br(done)
+}
+
+/// Emit a Play float/PS instruction directly on SSA FPR locals.
+fn Func.play_float(mut f: Func, cx: Cx, op: ppc.Float, word: u32, offset: u64, mut fp: BlockFp) {
+    let inputs = single_arithmetic_inputs(op)
+    let local_arithmetic = inputs.map_or(false, { move mask => mask & ~fp.singles == 0 })
+    // Forget partial writes as well. On return to dispatch the next block
+    // starts with no facts, including when entered after a device access.
+    let writes_fpr = float_writes_fpr(op)
+    if writes_fpr {
+        fp.define(op.dst, float_produces_single(op, fp.singles))
+    }
+    if local_arithmetic || is_inline_play_float(op, f.fpr_plan) {
+        f.play_inline_float(op)
+        return
+    }
+    let checked_wide = !op.record
+        && (wide_single_arithmetic(op, f.fpr_plan)
+            || (op.precision == .Pair
+                && (op.op is .Mul | .MulScalar(_) | .Div | .Madd | .MaddScalar(_) | .Msub | .Nmadd | .Nmsub)))
+    let pair_sum = op.precision == .Pair
+        && !op.record
+        && (op.op is .Add | .Sub)
+    let done = f.label("pfloat_done")
+    if pair_sum {
+        let exact = f.label("ps_sum_exact")
+        f.play_wide_pair_sum(op, exact, done)
+        f.at(exact)
+    }
+    if checked_wide {
+        let slow = f.label("pfloat_exact")
+        f.native_float(op, slow, true)
+        f.br(done)
+        f.at(slow)
+    }
+    // The arithmetic helpers read only the encoded FPRs. Publish the destination
+    // too: a scalar result can leave its other lane intact. An abort publishes
+    // every outstanding register before returning to boundary dispatch.
+    let operands = ((1u32 << op.a) | (1u32 << op.b) | (1u32 << op.c) | (1u32 << op.dst))
+        & f.fpr_plan.written
+    while operands != 0 {
+        f.play_flush_fpr(operands.trailing_zeros().to_u8())
+        operands &= operands - 1
+    }
+    // The helper updates a CR field in place. V2 holds the other fields in
+    // its region local, outside the ordinary emitter's pending-register mask.
+    if op.record || (op.op is .Compare { .. } | .MoveStatusField) {
+        f.settle_fields(ALL_FIELDS)
+        f.flush(DIRTY_CR)
+    }
+    f.exact_float(cx, op, word, offset, false)
+    if f.fpr_plan.is_written(op.dst) {
+        // The Play guard requires nearest rounding, exceptions disabled and PSE
+        // for single arithmetic. Successful scalar singles therefore write both lanes.
+        f.play_reload_fpr_from(op.dst, .Some(op))
+    }
+    if checked_wide || pair_sum {
+        f.br(done)
+        f.at(done)
+    }
+    if (op.op is .WriteStatus(_) | .SetStatusBit(_) | .StatusImmediate | .MoveStatusField) {
+        f.play_refresh_fp_ok()
+        fp.checked = false
+    }
+}
+
+fn Func.play_inline_float(mut f: Func, op: ppc.Float) {
+    let pair = op.precision == .Pair
+    let double = op.precision == .Double
+
+    match op.op {
+        .Compare { lane, .. } => {
+            let a = f.play_read_f64(op.a, lane.to_u32())
+            let b = f.play_read_f64(op.b, lane.to_u32())
+            let lt = f.value("fcmp olt double $a, $b")
+            let gt = f.value("fcmp ogt double $a, $b")
+            let eq = f.value("fcmp oeq double $a, $b")
+            let b_lt = f.value("select i1 $lt, i32 8, i32 0")
+            let b_gt = f.value("select i1 $gt, i32 4, i32 0")
+            let b_eq = f.value("select i1 $eq, i32 2, i32 0")
+            let ord = f.value("or i32 $b_lt, $b_gt")
+            let ord = f.value("or i32 $ord, $b_eq")
+            let un = f.value("icmp eq i32 $ord, 0")
+            let bits = f.value("select i1 $un, i32 1, i32 $ord")
+            ppc.recipe.cr_field(mut f, op.dst >> 2, bits)
+            return
+        }
+        .Convert(true) => {
+            // fctiwz: truncate toward zero with saturation; NaN -> 0x80000000.
+            let a = f.play_read_f64(op.b, 0)
+            let sat = f.value("call i32 @llvm.fptosi.sat.i32.f64(double $a)")
+            let is_nan = f.value("fcmp uno double $a, $a")
+            let int = f.value("select i1 $is_nan, i32 -2147483648, i32 $sat")
+            let low = f.value("zext i32 $int to i64")
+            let packed = f.value("or i64 $low, ${0xfff8_0000_0000_0000u64.to_i64()}")
+            f.play_write_i64_lane(op.dst, 0, packed)
+            return
+        }
+        .Move | .Abs | .Neg | .Nabs => {
+            if pair && f.fpr_plan.kind[op.b.to_u64()] == .DoublePair {
+                let pair = f.get("<2 x i64>", "pf${op.b}")
+                let mask = i64.MIN
+                let raw = match op.op {
+                    .Move => pair,
+                    .Abs => f.value("and <2 x i64> $pair, <i64 ${i64.MAX}, i64 ${i64.MAX}>"),
+                    .Neg => f.value("xor <2 x i64> $pair, <i64 $mask, i64 $mask>"),
+                    .Nabs => f.value("or <2 x i64> $pair, <i64 $mask, i64 $mask>"),
+                    _ => { assert false }
+                }
+                f.play_put_fpr(op.dst, "<2 x i64>", raw)
+            } else if pair {
+                let v = f.play_read_v2f32(op.b)
+                let r = match op.op {
+                    .Move => v,
+                    .Abs => f.value("call <2 x float> @llvm.fabs.v2f32(<2 x float> $v)"),
+                    .Neg => f.value("fneg <2 x float> $v"),
+                    .Nabs => {
+                        let a =
+                            f.value("call <2 x float> @llvm.fabs.v2f32(<2 x float> $v)")
+                        f.value("fneg <2 x float> $a")
+                    }
+                    _ => { assert false }
+                }
+                f.play_write_v2f32(op.dst, r)
+            } else if f.fpr_plan.kind[op.dst.to_u64()] == .SinglePair
+                && f.fpr_plan.kind[op.b.to_u64()] == .SinglePair
+            {
+                let v = f.play_read_f32(op.b, 0)
+                let r = match op.op {
+                    .Move => v,
+                    .Abs => f.value("call float @llvm.fabs.f32(float $v)"),
+                    .Neg => f.value("fneg float $v"),
+                    .Nabs => {
+                        let a = f.value("call float @llvm.fabs.f32(float $v)")
+                        f.value("fneg float $a")
+                    }
+                    _ => { assert false }
+                }
+                f.play_write_f32_lane(op.dst, 0, r)
+            } else {
+                let bits = f.play_read_i64(op.b, 0)
+                let r = match op.op {
+                    .Move => bits,
+                    .Abs => f.value("and i64 $bits, ${i64.MAX}"),
+                    .Neg => f.value("xor i64 $bits, ${i64.MIN}"),
+                    .Nabs => f.value("or i64 $bits, ${i64.MIN}"),
+                    _ => { assert false }
+                }
+                f.play_write_i64_lane(op.dst, 0, r)
+            }
+            return
+        }
+        .Merge(l0, l1) if pair => {
+            if f.fpr_plan.kind[op.dst.to_u64()] == .DoublePair {
+                let a = f.play_read_i64(op.a, l0.to_u32())
+                let b = f.play_read_i64(op.b, l1.to_u32())
+                f.play_write_i64_lane(op.dst, 0, a)
+                f.play_write_i64_lane(op.dst, 1, b)
+                return
+            }
+            let a = f.play_read_f32(op.a, l0.to_u32())
+            let b = f.play_read_f32(op.b, l1.to_u32())
+            let v0 = f.value("insertelement <2 x float> poison, float $a, i32 0")
+            let v1 = f.value("insertelement <2 x float> $v0, float $b, i32 1")
+            f.play_write_v2f32(op.dst, v1)
+            return
+        }
+        .Select => {
+            if pair {
+                let a = f.play_read_v2f32(op.a)
+                let c = f.play_read_v2f32(op.c)
+                let b = f.play_read_v2f32(op.b)
+                let pos = f.value("fcmp oge <2 x float> $a, zeroinitializer")
+                let r = f.value("select <2 x i1> $pos, <2 x float> $c, <2 x float> $b")
+                f.play_write_v2f32(op.dst, r)
+            } else if f.fpr_plan.kind[op.dst.to_u64()] == .SinglePair
+                && f.fpr_plan.kind[op.b.to_u64()] == .SinglePair
+                && f.fpr_plan.kind[op.c.to_u64()] == .SinglePair
+            {
+                let a = f.play_read_f32(op.a, 0)
+                let c = f.play_read_f32(op.c, 0)
+                let b = f.play_read_f32(op.b, 0)
+                let pos = f.value("fcmp oge float $a, 0.0")
+                let r = f.value("select i1 $pos, float $c, float $b")
+                f.play_write_f32_lane(op.dst, 0, r)
+            } else {
+                let a = f.play_read_f64(op.a, 0)
+                let c = f.play_read_i64(op.c, 0)
+                let b = f.play_read_i64(op.b, 0)
+                let pos = f.value("fcmp oge double $a, 0.0")
+                let r = f.value("select i1 $pos, i64 $c, i64 $b")
+                f.play_write_i64_lane(op.dst, 0, r)
+            }
+            return
+        }
+        .Round => {
+            let single = f.play_read_f32(op.b, 0)
+            if f.fpr_plan.kind[op.b.to_u64()] == .SinglePair {
+                // Reading an existing single skips the conversion that would quiet
+                // a signalling NaN. frsp is arithmetic, unlike a load or a move.
+                let nan = f.value("fcmp uno float $single, $single")
+                single = f.value("select i1 $nan, float 0x7FF8000000000000, float $single")
+            }
+            f.play_write_f32_splat_arith(op.dst, single)
+            return
+        }
+        .Sum(lane) if pair => {
+            let a = f.play_read_f32(op.a, 0)
+            let b = f.play_read_f32(op.b, 1)
+            let sum = f.value("fadd float $a, $b")
+            let other_lane = 1 - lane.to_u32()
+            if f.fpr_plan.kind[op.dst.to_u64()] == .DoublePair {
+                // Copy C's lane as raw bits: a binary32 round trip would quiet a
+                // signalling NaN or drop a wide payload, and C may be unproven.
+                // The sum is an arithmetic result, never a signalling NaN.
+                let other = f.play_read_i64(op.c, other_lane)
+                let wide = f.value("fpext float $sum to double")
+                let sum = f.value("bitcast double $wide to i64")
+                let (l0, l1) = if lane == 0 {
+                    (sum, other)
+                } else {
+                    (other, sum)
+                }
+                let v0 = f.value("insertelement <2 x i64> poison, i64 $l0, i32 0")
+                let v1 = f.value("insertelement <2 x i64> $v0, i64 $l1, i32 1")
+                f.play_put_fpr(op.dst, "<2 x i64>", v1)
+                return
+            }
+            // The plan's copy edge from C makes the destination wide whenever C is,
+            // so a single destination has a single C whose lane extracts exactly.
+            assert f.fpr_plan.kind[op.c.to_u64()] == .SinglePair
+            let other = f.play_read_f32(op.c, other_lane)
+            let (l0, l1) = if lane == 0 {
+                (sum, other)
+            } else {
+                (other, sum)
+            }
+            let v0 = f.value("insertelement <2 x float> poison, float $l0, i32 0")
+            let v1 = f.value("insertelement <2 x float> $v0, float $l1, i32 1")
+            f.play_write_v2f32(op.dst, v1)
+            return
+        }
+        _ => {}
+    }
+
+    // Core arithmetic: Single (`float`), Pair (`<2 x float>`), or Double (`double`).
+    if double {
+        let result = match op.op {
+            .Add | .Sub | .Div => {
+                let a = f.play_read_f64(op.a, 0)
+                let b = f.play_read_f64(op.b, 0)
+                let inst = match op.op {
+                    .Sub => "fsub",
+                    .Div => "fdiv",
+                    _ => "fadd",
+                }
+                f.value("$inst double $a, $b")
+            }
+            .Mul => {
+                let a = f.play_read_f64(op.a, 0)
+                let c = f.play_read_f64(op.c, 0)
+                f.value("fmul double $a, $c")
+            }
+            .Madd | .Msub | .Nmadd | .Nmsub => {
+                let a = f.play_read_f64(op.a, 0)
+                let c = f.play_read_f64(op.c, 0)
+                let b = f.play_read_f64(op.b, 0)
+                let sub = (op.op is .Msub | .Nmsub)
+                let b = if sub {
+                    f.value("fneg double $b")
+                } else {
+                    b
+                }
+                let r = f.value("call double @llvm.fma.f64(double $a, double $c, double $b)")
+                if (op.op is .Nmadd | .Nmsub) {
+                    f.negated_result("double", "f64", r)
+                } else {
+                    r
+                }
+            }
+            _ => { assert false }
+        }
+        f.play_write_f64_lane(op.dst, 0, result)
+    } else if pair {
+        let result = match op.op {
+            .Add | .Sub | .Div => {
+                let a = f.play_read_v2f32(op.a)
+                let b = f.play_read_v2f32(op.b)
+                let inst = match op.op {
+                    .Sub => "fsub",
+                    .Div => "fdiv",
+                    _ => "fadd",
+                }
+                f.value("$inst <2 x float> $a, $b")
+            }
+            .Mul | .MulScalar(_) => {
+                let a = f.play_read_v2f32(op.a)
+                let c = match op.op {
+                    .MulScalar(i) => f.play_splat(op.c, i.to_u32()),
+                    _ => f.play_read_v2f32(op.c),
+                }
+                f.value("fmul <2 x float> $a, $c")
+            }
+            .Madd | .Msub | .Nmadd | .Nmsub | .MaddScalar(_) => {
+                let a = f.play_read_v2f32(op.a)
+                let c = match op.op {
+                    .MaddScalar(i) => f.play_splat(op.c, i.to_u32()),
+                    _ => f.play_read_v2f32(op.c),
+                }
+                let b = f.play_read_v2f32(op.b)
+                let sub = (op.op is .Msub | .Nmsub)
+                let b = if sub {
+                    f.value("fneg <2 x float> $b")
+                } else {
+                    b
+                }
+                let r = {
+                    f.value("call <2 x float> @llvm.fma.v2f32(<2 x float> $a, <2 x float> $c, <2 x float> $b)")
+                }
+                if (op.op is .Nmadd | .Nmsub) {
+                    f.negated_result("<2 x float>", "v2f32", r)
+                } else {
+                    r
+                }
+            }
+            _ => { assert false }
+        }
+        f.play_write_v2f32_arith(op.dst, result)
+    } else {
+        // The inputs are proven singles here. HID2[PSE] allows the result in both lanes.
+        let result = match op.op {
+            .Add | .Sub | .Div => {
+                let a = f.play_read_f32(op.a, 0)
+                let b = f.play_read_f32(op.b, 0)
+                let inst = match op.op {
+                    .Sub => "fsub",
+                    .Div => "fdiv",
+                    _ => "fadd",
+                }
+                f.value("$inst float $a, $b")
+            }
+            .Mul => {
+                let a = f.play_read_f32(op.a, 0)
+                let c = f.play_read_f32(op.c, 0)
+                f.value("fmul float $a, $c")
+            }
+            .Madd | .Msub | .Nmadd | .Nmsub => {
+                let a = f.play_read_f32(op.a, 0)
+                let c = f.play_read_f32(op.c, 0)
+                let b = f.play_read_f32(op.b, 0)
+                let sub = (op.op is .Msub | .Nmsub)
+                let b = if sub { f.value("fneg float $b") } else { b }
+                let r = {
+                    f.value("call float @llvm.fma.f32(float $a, float $c, float $b)")
+                }
+                if (op.op is .Nmadd | .Nmsub) {
+                    f.negated_result("float", "f32", r)
+                } else {
+                    r
+                }
+            }
+            _ => { assert false }
+        }
+        f.play_write_f32_splat_arith(op.dst, result)
+    }
+}
+
+/// The rounded result `r` of a fused operation, negated. LLVM may turn a plain `fneg` of it into arm64's
+/// `fnmadd`, which negates the operands, and an exact cancellation would then give +0 in place of -0. The
+/// fence keeps the two apart.
+priv fn Func.negated_result(mut f: Func, ty: str, suffix: str, r: str) -> str {
+    let kept = f.value("call $ty @llvm.arithmetic.fence.$suffix($ty $r)")
+    f.value("fneg $ty $kept")
+}
+
+/// Play block body emitter: hoists multi-access MEM1 base-pointer groups, avoids per-op
+/// `commit()` flushes, checks FP/PSE/FPSCR once per block, and emits lean Play memory/FP ops.
+fn Func.play_body(mut f: Func, cx: Cx, ops: [Instruction]) {
+    let fp = BlockFp {
+        checked: false,
+        singles: f.fpr_plan.must_single_in[f.block] | f.fpr_plan.single_pair_mask(),
+    }
+    let can_hoist = !f.compact && !f.idle_ram_checks && f.polls[f.block].is_none()
+    let batch_fifo = f.direct_play && can_hoist && f.play_cfg().fifo_runs
+    let offset = 0
+    let end = 0
+    while offset < ops.len() {
+        if batch_fifo && f.fifo_run(cx, ops, offset, fp.checked) is .Some((count, width)) {
+            if uses_fp(ops[offset]) { f.play_ensure_fp_ok(cx, offset, mut fp.checked) }
+            f.play_fifo_run(cx, ops[offset..offset + count], offset, width)
+            offset += count
+            continue
+        }
+        if offset >= end {
+            end = offset
+            while end < ops.len() && f.fifo_site(cx, end) == .RamOrDevice { end += 1 }
+        }
+        if can_hoist && offset < end && f.play_run(ops[offset..end], fp.singles) is .Some(run) {
+            let len = run.at.len()
+            if ops[offset..offset + run.reach].any(uses_fp) {
+                f.play_ensure_fp_ok(cx, offset, mut fp.checked)
+            }
+            f.play_emit_hoisted_group(cx, offset, ops[offset..offset + len], run, mut fp)
+            offset += len
+            continue
+        }
+        f.play_emit_one(cx, ops[offset], offset, mut fp)
+        offset += 1
+    }
+}
+
+fn Func.fifo_site(f: Func, cx: Cx, offset: u64) -> FifoSite {
+    if cx.index < f.fifo_sites.len() && offset < f.fifo_sites[cx.index].len() {
+        f.fifo_sites[cx.index][offset]
+    } else { .RamOrDevice }
+}
+
+/// A run stays inside this block and uses one proven, fixed MMIO address.
+fn Func.fifo_run(f: Func, cx: Cx, ops: [Instruction], offset: u64, checked_fp: bool) -> Option<(u64, u8)> {
+    let .Proven(address) = f.fifo_site(cx, offset) else { return .None }
+    let can_store_fp = checked_fp || uses_fp(ops[offset])
+    let count: u64 = 0
+    let total: u8 = 0
+    for i in offset..ops.len() {
+        if f.fifo_site(cx, i) != .Proven(address) { break }
+        let .Memory(op) = ops[i].op else { break }
+        if op.update || op.kind == .FloatInteger { break }
+        let .Some(width) = scalar_width(op.kind) else { break }
+        if uses_fp(ops[i]) && (!can_store_fp || address & 3 != 0) { break }
+        if total + width >= 32 { break }
+        count += 1
+        total += width
+    }
+    if count >= 2 { .Some((count, total)) } else { .None }
+}
+
+fn Func.play_fifo_run(mut f: Func, cx: Cx, ops: [Instruction], offset: u64, total: u8) {
+    let (check, append, slow, done) = (
+        f.label("fifo_run_check"), f.label("fifo_run_append"), f.label("fifo_run_slow"), f.label("fifo_run_done"),
+    )
+    let lay = f.play_cfg().play_lay
+    let gather = f.mload("i64", lay.gather)
+    let armed = f.value("icmp ne i64 $gather, 0")
+    f.br_if(armed, check, slow, LIKELY)
+    f.at(check)
+    let buffer = f.value("getelementptr inbounds i8, ptr %m, i64 $gather")
+    let len_at = f.value("getelementptr inbounds i8, ptr $buffer, i64 ${lay.gather_len}")
+    let len = f.value("load i8, ptr $len_at, ${TBAA_MACHINE}")
+    let end = f.value("add i8 $len, $total")
+    let fits = f.value("icmp ult i8 $end, 32")
+    f.br_if(fits, append, slow, LIKELY)
+    f.at(append)
+    let start = f.value("zext i8 $len to i64")
+    let base = f.value("getelementptr inbounds i8, ptr $buffer, i64 $start")
+    let bytes: u8 = 0
+    for ins in ops {
+        let op = match ins.op { .Memory(op) => op, _ => { assert false } }
+        let width = match scalar_width(op.kind) { .Some(width) => width, _ => { assert false } }
+        let at = f.value("getelementptr inbounds i8, ptr $base, i64 $bytes")
+        let data = f.play_store_data(op)
+        f.play_gather_bytes(at, data, width)
+        bytes += width
+    }
+    f.play_finish_gather(len_at, end, total)
+    f.br(done)
+
+    // Preserve the scalar guard at each store. The runtime can change the
+    // gather state at the crossing, and a slow store can leave the block.
+    f.at(slow)
+    for i in 0..ops.len() {
+        let .Memory(op) = ops[i].op else { assert false }
+        let .Some(width) = scalar_width(op.kind) else { assert false }
+        f.play_store(cx, op, offset + i, width)
+    }
+    f.br(done)
+    f.at(done)
+}
+
+/// The accesses and inline float operations that `ops` starts with, if one test can cover
+/// them. `singles` are the registers known to hold single values.
+fn Func.play_run(f: Func, ops: [Instruction], singles: u32) -> Option<Run> {
+    let limits = Limits {
+        span: 4096,
+        store_span: 4096,
+        copies: false,
+        multiples: f.direct_play,
+    }
+    // Whether each float operation can join, up to the first that cannot.
+    let joins: Vec<bool> = []
+    let singles = singles
+    for ins in ops {
+        if ins.op is .Float(op) {
+            let single = if single_arithmetic_inputs(op) is .Some(mask) { mask & ~singles == 0 } else { false }
+            if !single && !is_inline_play_float(op, f.fpr_plan) { break }
+        }
+        joins.push(true)
+        singles = transfer_singles(ins, singles, PLAY_FRSP)
+    }
+    while joins.len() < ops.len() { joins.push(false) }
+    find_run(ops, limits, 4, joins)
+}
+
+fn Func.play_emit_one(mut f: Func, cx: Cx, ins: Instruction, offset: u64, mut fp: BlockFp) {
+    if ins.op is .Float(op) && op.op is .Compare { .. } {
+        // It replaces a field, but may leave before it does.
+        f.play_ensure_fp_ok(cx, offset, mut fp.checked)
+        if !is_inline_play_float(op, f.fpr_plan) { f.settle_fields(ALL_FIELDS) }
+    }
+    f.prepare_fields(ins.op)
+    match ins.op {
+        .Memory(op) => {
+            if (op.kind is .Float(_) | .FloatInteger | .Quantized { .. }) {
+                f.play_ensure_fp_ok(cx, offset, mut fp.checked)
+                if !op.store {
+                    fp.define(
+                        op.register,
+                        (op.kind is .Float(4) | .Quantized { .. }),
+                    )
+                }
+            }
+            if scalar_width(op.kind) is .Some(width) {
+                if op.store {
+                    f.play_store(cx, op, offset, width)
+                } else {
+                    f.play_load(cx, op, offset, width)
+                }
+            } else if op.kind is .Quantized { gqr, single } {
+                if op.store {
+                    f.play_psq_store(cx, op, offset, gqr, single)
+                } else {
+                    f.play_psq_load(cx, op, offset, gqr, single)
+                }
+            } else if op.kind == .Multiple {
+                let address = f.address(op.address)
+                if op.store {
+                    // Flush registers `op.register..32` before pprt_store_multiple.
+                    let mask = ~((1u64 << op.register.to_u64()) - 1) & 0xffff_ffff
+                    f.flush(mask)
+                    let ok = f.value("call i32 @pprt_store_multiple(ptr %m, i32 $address, i32 ${op.register})${f.keeps()}")
+                    let failed = f.value("icmp eq i32 $ok, 0")
+                    f.abort_if(failed, cx, offset)
+                    f.play_check_completed(cx, offset + 1)
+                } else {
+                    let ok = f.value("call i32 @pprt_load_multiple(ptr %m, i32 $address, i32 ${op.register})")
+                    let failed = f.value("icmp eq i32 $ok, 0")
+                    f.abort_if(failed, cx, offset)
+                    for r in op.register..32 {
+                        let (local, name, slot) = f.slot(.Gpr(r))
+                        if local {
+                            let value = f.mload("i32", slot)
+                            f.set("i32", name, value)
+                        }
+                    }
+                }
+            } else {
+                f.abort(cx, offset, false)
+            }
+        }
+        .Special {
+            reg,
+            special: .Spr(spr),
+            write: false,
+        } if spr == 268 || spr == 269 => {
+            let base = if f.direct_play {
+                let offset_cycles = (offset * f.cost).to_u32()
+                f.play_time_base(cx.time, offset_cycles)
+            } else {
+                let executed = f.executed_at(cx.time)
+                let executed = f.value("add i32 $executed, $offset")
+                f.value("call i64 @pprt_time_base(ptr %m, i32 $executed)")
+            }
+            let base = f.value("lshr i64 $base, ${32 * one_bit(spr == 269)}")
+            let value = f.value("trunc i64 $base to i32")
+            f.write_local(.Gpr(reg), value)
+        }
+        .Float(op) => {
+            if !(op.op is .WriteStatus(_) | .SetStatusBit(_) | .MoveStatusField | .StatusImmediate | .ReadStatus) {
+                f.play_ensure_fp_ok(cx, offset, mut fp.checked)
+            } else {
+                // Check MSR[FP] for FPSCR ops when not already checked.
+                let msr = f.mload("i32", f.lay.msr)
+                let fp = f.value("and i32 $msr, ${c32(ppc.MSR_FP)}")
+                let off = f.value("icmp eq i32 $fp, 0")
+                f.abort_if(off, cx, offset)
+            }
+            f.play_float(cx, op, ins.word, offset, mut fp)
+        }
+        _ if is_plain_special(ins.op) => {
+            let msr = f.mload("i32", f.lay.msr)
+            let user = f.value("and i32 $msr, ${c32(ppc.MSR_PR)}")
+            let user = f.nonzero(user)
+            f.abort_if(user, cx, offset)
+            f.plain_special(ins.op)
+            if ins.op is .Special { special: .Spr(spr), write: true, .. } && spr >= 912 && spr <= 919 {
+                f.play_refresh_gqr((spr - 912).to_u8())
+            }
+        }
+        _ => {
+            ppc.recipe.emit(mut f, ins.op)
+        }
+    }
+    f.fields.replacing = false
+}
+
+/// Whether a bit of `mask` that the span's bank needs is clear.
+/// Where the span of `len` bytes at the folded effective address `first` past 0x8000_0000
+/// lies: in MEM1, or else in the directly mapped part of MEM2. Branches to `miss` when it
+/// is in neither, or when its bank lacks a memory-mask bit in `required` ([MEM1, MEM2]).
+/// MEM1 is tested first and the two hits join through phis, as in `ram_path_merged`, so a
+/// span in MEM1 costs one test and no selects.
+fn Func.play_mem2_root_span(mut f: Func, first: str, len: i32, required: [u32; 2], miss: str) -> RootSpan {
+    let (from1, test2, from2, join) = (f.label("hg_one"), f.label("hg_test_two"), f.label("hg_two"), f.label("hg_span"))
+    let mask = f.get("i32", "mem_mask")
+    let hit1 = f.root_span_hit(mask, first, MEM1_SPAN.to_i32() - len, required[0])
+    f.br_if(hit1, from1, test2, LIKELY)
+    f.at(from1)
+    f.br(join)
+    // A span in MEM1 that lacks a mask bit comes here too, and is outside MEM2.
+    f.at(test2)
+    let first2 = f.value("xor i32 $first, ${MEM2_FROM_MEM1}")
+    let hit2 = f.root_span_hit(mask, first2, f.lay.mem2_fast_len.to_i32() - len, required[1])
+    f.br_if(hit2, from2, miss, "")
+    f.at(from2)
+    let linear2 = f.value("add i32 $first2, ${MEM1_SPAN}")
+    f.br(join)
+    f.at(join)
+    let bank = f.value("phi ptr [ %mem1, %$from1 ], [ %mem2, %$from2 ]")
+    let offset = f.value("phi i32 [ $first, %$from1 ], [ $first2, %$from2 ]")
+    let linear = f.value("phi i32 [ $first, %$from1 ], [ $linear2, %$from2 ]")
+    let in_mem2 = f.value("phi i1 [ false, %$from1 ], [ true, %$from2 ]")
+    RootSpan { start: 0, bank, offset, linear, physical: first.clone(), in_mem2: .Some(in_mem2) }
+}
+
+/// As `play_mem2_root_span`, for code that writes by the view: gives only the offset in the maps of both banks, from
+/// which rare code finds the bank.
+fn Func.linear_offset(mut f: Func, first: str, len: i32, required: [u32; 2], alignment: u8, weight: str, miss: str) -> str {
+    let (from1, test2, from2, join) = (f.label("hg_one"), f.label("hg_test_two"), f.label("hg_two"), f.label("hg_span"))
+    let mask = f.get("i32", "mem_mask")
+    let hit1 = f.root_span_hit_aligned(mask, first, MEM1_SPAN.to_i32() - len, required[0], alignment)
+    f.br_if(hit1, from1, test2, weight)
+    f.at(from1)
+    f.br(join)
+    f.at(test2)
+    let first2 = f.value("xor i32 $first, ${MEM2_FROM_MEM1}")
+    let hit2 = f.root_span_hit_aligned(mask, first2, f.lay.mem2_fast_len.to_i32() - len, required[1], alignment)
+    f.br_if(hit2, from2, miss, "")
+    f.at(from2)
+    let linear2 = f.value("add i32 $first2, ${MEM1_SPAN}")
+    f.br(join)
+    f.at(join)
+    f.value("phi i32 [ $first, %$from1 ], [ $linear2, %$from2 ]")
+}
+
+fn Func.root_span_hit(mut f: Func, mask: str, offset: str, last: i32, required: u32) -> str {
+    f.root_span_hit_aligned(mask, offset, last, required, 1)
+}
+
+fn Func.root_span_hit_aligned(mut f: Func, mask: str, offset: str, last: i32, required: u32, alignment: u8) -> str {
+    let inside = f.span_inside(offset, last, alignment)
+    let required_bits = f.mem_mask_bits(required)
+    let bits = f.value("and i32 $mask, $required_bits")
+    let mapped = f.value("icmp eq i32 $bits, $required_bits")
+    f.value("and i1 $inside, $mapped")
+}
+
+fn Func.play_emit_hoisted_group(mut f: Func, cx: Cx, start_offset: u64, ops: [Instruction], run: Run, mut fp: BlockFp) {
+    let cfg = f.play_cfg()
+    let (fast_pages, fast_body, fallback, done) = (
+        f.label("hg_pg"),
+        f.label("hg_fast"),
+        f.label("hg_slow"),
+        f.label("hg_done"),
+    )
+
+    // The roots the group accesses, in order.
+    let used = [index for index in 0..run.roots.len() if run.roots[index].accesses > 0]
+    // A root that is only read through goes by the view: its first and last access are read here and
+    // their values tested, so its span needs no test of its own.
+    let view = f.reads_view()
+    let views = [view && root.accesses > 0 && root.loads && root.stores.is_none() for root in run.roots]
+    let has_loads = used.any({ index => run.roots[index].loads && !views[index] })
+    let has_stores = used.any({ index => run.roots[index].stores.is_some() })
+    let formats: u32 = 0
+    for index in used { formats |= run.roots[index].formats }
+    let bad = "false"
+    let required =
+        bits_if(has_loads, f.lay.checked_read1) | bits_if(has_stores, 2)
+    // On the Wii each span may lie in MEM2 instead; its bank's bits are tested with it.
+    let required2 =
+        bits_if(has_loads, f.lay.checked_read2) | bits_if(has_stores, 8)
+    let mask = f.get("i32", "mem_mask")
+    if !f.wii {
+        let required = f.mem_mask_bits(required)
+        let bits = f.value("and i32 $mask, $required")
+        let unmapped = f.value("icmp ne i32 $bits, $required")
+        bad = f.value("or i1 $bad, $unmapped")
+    }
+
+    for (mask, flag) in [(0x7_0000u32, "play_gqr_ld0"), (7u32, "play_gqr_st0")] {
+        if formats & mask != 0 {
+            let ok = f.get("i1", flag)
+            let not_ok = f.value("xor i1 $ok, true")
+            bad = f.value("or i1 $bad, $not_ok")
+        }
+    }
+
+    // Snapshot entry GPR values for all roots before any step writes to them.
+    let root_vals: Vec<str> = Vec.filled(run.roots.len(), "")
+    let root_offsets: Vec<RootSpan> = [RootSpan.mem1("") for _ in 0..run.roots.len()]
+    for index in used {
+            let root = run.roots[index]
+        let span = root.span
+        let base = if index == 0 { "0" } else { f.read_local(.Gpr((index - 1).to_u8())) }
+        let start_addr = add_imm(mut f, base, span.start)
+        if root.aligned is .Some(align_mod) {
+            let align_addr = add_imm(mut f, base, align_mod)
+            let low = f.value("and i32 $align_addr, 3")
+            let unaligned = f.nonzero(low)
+            bad = f.value("or i1 $bad, $unaligned")
+        }
+        let len = span.end - span.start
+        if views[index] {
+            // Both ends in RAM then means one bank holds them and all between.
+            assert len < VIEW_GAP
+            let rs = RootSpan.mem1(start_addr)
+            rs.bank = f.view_base()
+            rs.start = span.start
+            root_vals[index] = base
+            root_offsets[index] = move rs
+            continue
+        }
+        let folded = f.value("and i32 $start_addr, ${c32(0xbfff_ffff)}")
+        let first = f.value("sub i32 $folded, ${c32(0x8000_0000)}")
+        let rs = if root.stores.is_some() && f.stores_by_view() {
+            let both = f.view_store_bits()
+            let linear = f.linear_offset(first, len, [required | both, required2 | both], 1, LIKELY, fallback)
+            let rs = RootSpan.mem1(start_addr)
+            rs.bank = f.view_base()
+            rs.linear = linear
+            rs.physical = ""
+            rs.seen = true
+            rs
+        } else if f.wii {
+            f.play_mem2_root_span(first, len, [required, required2], fallback)
+        } else {
+            let outside = f.value("icmp ugt i32 $first, ${MEM1_SPAN.to_i32() - len}")
+            bad = f.value("or i1 $bad, $outside")
+            RootSpan.mem1(first)
+        }
+        root_vals[index] = base
+        rs.start = span.start
+        root_offsets[index] = move rs
+    }
+
+    let probes: Vec<Probe> = []
+    for index in used { if views[index] { f.probe_root(index, ops, run, root_offsets[index].offset, fallback, mut probes) } }
+
+    if has_loads {
+        // `loose-copy-loads`: the group reads RAM without testing for pending EFB copies.
+        f.br_if(bad, fallback, fast_pages, UNLIKELY)
+        f.at(fast_pages)
+        bad = "false"
+    }
+    if has_stores {
+        if !has_loads {
+            f.br_if(bad, fallback, fast_pages, UNLIKELY)
+            f.at(fast_pages)
+        }
+        // As for loads: where a page flag is set, test the watched blocks the stores
+        // cover, the blocks single stores test.
+        let page_bad = "false"
+        let spans: Vec<(str, Option<str>, i32, str, bool)> = []
+        for index in used {
+            let root = run.roots[index]
+            let .Some(stores) = root.stores else {
+                continue
+            }
+            let rs = root_offsets[index]
+            let (linear, offset, in_mem2) =
+                (rs.linear.clone(), rs.offset.clone(), rs.in_mem2.clone())
+            let skip = stores.start - rs.start
+            let lo = add_imm(mut f, linear, skip)
+            let page = if stores.end - stores.start <= 1 << cfg.play_lay.watch_page_shift.to_i32() {
+                f.play_page_pair_flag(lo, 0xff, cfg.play_lay)
+            } else {
+                let first_page = f.play_page_flag(lo, false, 0xff, cfg.play_lay)
+                let hi = add_imm(mut f, linear, stores.end - 1 - rs.start)
+                let last_page = f.play_page_flag(hi, false, 0xff, cfg.play_lay)
+                f.value("or i1 $first_page, $last_page")
+            }
+            page_bad = f.value("or i1 $page_bad, $page")
+            let lo = if rs.seen { lo } else { add_imm(mut f, offset, skip) }
+            spans.push((lo, in_mem2, stores.end - stores.start, page, rs.seen))
+        }
+        let blocks = f.label("hg_blocks")
+        f.br_if(page_bad, blocks, fast_body, UNLIKELY)
+        f.at(blocks)
+        let watched = "false"
+        for (start, bank, len, page, seen) in spans {
+            let hit = if len <= WATCHED_SPAN_LIMIT {
+                let (in_mem2, lo) = if seen {
+                    let (mem2, offset) = f.bank_of_linear(start)
+                    (Option.Some(mem2), offset)
+                } else { (bank.clone(), start.clone()) }
+                let watched1 = f.mbuffer(f.lay.watched1)
+                let map = match in_mem2 {
+                    .Some(in_mem2) => {
+                        let watched2 = f.mbuffer(f.lay.watched2)
+                        f.value("select i1 $in_mem2, ptr $watched2, ptr $watched1")
+                    }
+                    .None => watched1,
+                }
+                f.play_watched_blocks(map, lo, len)
+            } else {
+                page
+            }
+            watched = f.value("or i1 $watched, $hit")
+        }
+        f.br_if(watched, fallback, fast_body, UNLIKELY)
+    } else {
+        f.br_if(bad, fallback, fast_body, UNLIKELY)
+    }
+
+    // Fast straight-line body: zero bounds checks, zero watched checks, zero branches!
+    f.at(fast_body)
+    let before = f.field_state()
+    for i in 0..ops.len() {
+        let ins = ops[i]
+        f.prepare_fields(ins.op)
+        if ins.op is .Memory(op) && run.at[i] is .Some(place) {
+                let (root, at) = (place.root, place.offset)
+                let rs = root_offsets[root]
+                let (offset, bank) = (rs.offset.clone(), rs.bank.clone())
+                let off = add_imm(mut f, offset, at - rs.start)
+                let ptr = f.guest_pointer(bank, off)
+                f.play_emit_hoisted_mem(op, ptr) { ty, skip =>
+                    for probe in probes {
+                        if probe.root == root && probe.at == at + skip && probe.ty == ty { return .Some(probe.raw.clone()) }
+                    }
+                    .None
+                }
+                // It may have changed what the probes read.
+                if op.store { probes.clear() }
+                if op.update {
+                    let base = must(op.address.base)
+                    let updated = add_imm(mut f, root_vals[root], at)
+                    f.write_local(.Gpr(base), updated)
+                }
+            }
+        else if ins.op is .Float(op) { f.play_inline_float(op) }
+        else { ppc.recipe.emit(mut f, ins.op) }
+        f.fields.replacing = false
+    }
+    if has_stores {
+        let dsp_dirty = f.get("i1", "play_dsp_dirty")
+        let dsp_mark = f.label("hg_dsp")
+        f.br_if(dsp_dirty, dsp_mark, done, UNLIKELY)
+        f.at(dsp_mark)
+        for index in used {
+            let root = run.roots[index]
+            let .Some(stores) = root.stores else {
+                continue
+            }
+            let rs = root_offsets[index]
+            let skip = stores.start - rs.start
+            let physical = if rs.seen {
+                let (in_mem2, offset) = f.bank_of_linear(rs.linear)
+                let bank = f.value("select i1 $in_mem2, i32 ${MEM2_FROM_MEM1}, i32 0")
+                f.value("or i32 $offset, $bank")
+            } else { rs.physical.clone() }
+            // The helper takes a physical address, MEM1 or MEM2.
+            let lo = add_imm(mut f, physical, skip)
+            let len = stores.end - stores.start
+            f.line("call void @pprt_play_mark_dsp_mem1(ptr %m, i32 $lo, i32 $len)${f.keeps()}")
+        }
+        f.br(done)
+    } else {
+        f.br(done)
+    }
+
+    // Cold fallback: emit the group's instructions one at a time. Each access then takes
+    // its own RAM / checked-copy / FIFO / out-of-line store path and stays compiled;
+    // aborting here instead would unwind every direct-call caller and interpret the rest
+    // of the block, which on GX-heavy code (FIFO port stores, pending EFB copies) costs far
+    // more than the duplicated IR.
+    f.at(fallback)
+    // Both alternatives execute the same guest definitions. Propagate their
+    // precision facts once, while emitting the per-instruction alternative.
+    // It starts with the condition fields as they were before both.
+    let after = f.field_state()
+    f.take_field_state(before)
+    f.cold_memory_group = f.outline_slow_mem() && !f.idle_ram_checks
+    for i in 0..ops.len() {
+        let ins = ops[i]
+        f.play_emit_one(cx, ins, start_offset + i, mut fp)
+    }
+    f.cold_memory_group = false
+    f.join_field_state(after)
+    f.br(done)
+    f.at(done)
+}
+
+/// `known` gives the raw value of a load of the type at the distance from the access, if it was read before.
+fn Func.play_emit_hoisted_mem(mut f: Func, op: ppc.Transfer, ptr: str, known: |str, i32| -> Option<str>) {
+    match op.kind {
+        .Multiple => {
+            // The group checked the span, alignment and watches once for all words.
+            // Loads and stores are in ascending register order, as the helper's are.
+            for index in 0..32 - op.register.to_u64() {
+                let register = op.register + index.to_u8()
+                let word = f.value("getelementptr inbounds i8, ptr $ptr, i64 ${4 * index}")
+                if op.store {
+                    let value = f.read_local(.Gpr(register))
+                    let raw = f.value("call i32 @llvm.bswap.i32(i32 $value)")
+                    f.line("store i32 $raw, ptr $word, align 4, ${TBAA_GUEST}")
+                } else {
+                    let raw = known("i32", 4 * index.to_i32()) ?? f.value("load i32, ptr $word, align 4, ${TBAA_GUEST}")
+                    let value = f.value("call i32 @llvm.bswap.i32(i32 $raw)")
+                    f.write_local(.Gpr(register), value)
+                }
+            }
+        }
+        .Quantized { single, .. } => {
+            if op.store {
+                if single {
+                    let bits = f.play_store_single_bits(op.register, 0, true)
+                    let raw = f.value("call i32 @llvm.bswap.i32(i32 $bits)")
+                    f.line("store i32 $raw, ptr $ptr, align 4, ${TBAA_GUEST}")
+                } else {
+                    let bits = f.play_store_pair_bits(op.register)
+                    let raw = f.value("call <2 x i32> @play_bswap_v2i32(<2 x i32> $bits)")
+                    f.line("store <2 x i32> $raw, ptr $ptr, align 4, ${TBAA_GUEST}")
+                }
+            } else if single {
+                let raw = known("i32", 0) ?? f.value("load i32, ptr $ptr, align 4, ${TBAA_GUEST}")
+                let swapped = f.value("call i32 @llvm.bswap.i32(i32 $raw)")
+                f.play_load_quantized_bits(op.register, swapped, true)
+            } else {
+                let raw = known("<2 x i32>", 0) ?? f.value("load <2 x i32>, ptr $ptr, align 4, ${TBAA_GUEST}")
+                let swapped = f.value("call <2 x i32> @play_bswap_v2i32(<2 x i32> $raw)")
+                f.play_load_quantized_bits(op.register, swapped, false)
+            }
+        }
+        _ => {
+            let width = must(scalar_width(op.kind))
+            let bits = width.to_u32() * 8
+            if op.store {
+                let data = match op.kind {
+                    .Float(4) => {
+                        f.play_store_single_bits(op.register, 0, false)
+                    }
+                    .Float(_) => f.play_read_i64(op.register, 0),
+                    .FloatInteger => {
+                        let raw = f.play_read_i64(op.register, 0)
+                        f.value("trunc i64 $raw to i32")
+                    }
+                    .Reverse(2) => {
+                        let v = f.read_local(.Gpr(op.register))
+                        let h = f.value("trunc i32 $v to i16")
+                        f.play_swap(2, h)
+                    }
+                    .Reverse(_) => {
+                        let v = f.read_local(.Gpr(op.register))
+                        f.play_swap(4, v)
+                    }
+                    _ => {
+                        let v = f.read_local(.Gpr(op.register))
+                        if width == 4 {
+                            v
+                        } else {
+                            f.value("trunc i32 $v to i$bits")
+                        }
+                    }
+                }
+                let raw = f.play_swap(width, data)
+                f.line("store i$bits $raw, ptr $ptr, align 1, ${TBAA_GUEST}")
+            } else {
+                let raw = known("i$bits", 0) ?? f.value("load i$bits, ptr $ptr, align 1, ${TBAA_GUEST}")
+                let swapped = f.play_swap(width, raw)
+                match op.kind {
+                    .Float(4) => {
+                        f.play_load_single_bits(op.register, swapped)
+                    }
+                    .Float(_) => {
+                        f.play_write_i64_lane(op.register, 0, swapped)
+                    }
+                    .SignedHalf => {
+                        let v = f.value("sext i16 $swapped to i32")
+                        f.write_local(.Gpr(op.register), v)
+                    }
+                    .Reverse(2) => {
+                        let h = f.play_swap(2, swapped)
+                        let v = f.value("zext i16 $h to i32")
+                        f.write_local(.Gpr(op.register), v)
+                    }
+                    .Reverse(_) => {
+                        let v = f.play_swap(4, swapped)
+                        f.write_local(.Gpr(op.register), v)
+                    }
+                    _ => {
+                        let v = if width == 4 {
+                            swapped
+                        } else {
+                            f.value("zext i$bits $swapped to i32")
+                        }
+                        f.write_local(.Gpr(op.register), v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The longest store span of a hoisted group tested block by block: 63 blocks of 32 bytes
+/// keep the span's blocks within two bitmap words. Longer spans test their 64 KiB pages.
+const WATCHED_SPAN_LIMIT: i32 = 32 * 63
+
+/// The size of MEM1, and so the offset of MEM2 in the maps that list both banks.
+const MEM1_SPAN: u32 = 0x0180_0000
+
+/// Where a hoisted group's span for one base register lies, as the entry checks found it.
+struct RootSpan {
+    /// The span's first byte relative to the group's footprint for the root.
+    start: i32,
+    /// The bank that holds the span (`%mem1` or `%mem2`) and the span's offset in it.
+    bank: str,
+    offset: str,
+    /// The offset in the watched-page and copy-line maps, which list MEM1's pages and lines
+    /// and then MEM2's: the MEM1 offset, or the MEM2 offset plus 0x0180_0000.
+    linear: str,
+    /// The physical address of the span.
+    physical: str,
+    /// Wii only: whether the span is in MEM2.
+    in_mem2: Option<str>,
+    /// Whether the group writes through the view of guest memory: `offset` is the address then, and rare code finds the
+    /// other places from `linear`.
+    seen: bool = false,
+}
+
+fn RootSpan.mem1(first: str) -> RootSpan {
+    RootSpan {
+        start: 0,
+        bank: "%mem1",
+        offset: first.clone(),
+        linear: first.clone(),
+        physical: first.clone(),
+        in_mem2: .None,
+    }
+}
+
+/// Lane `lane` of `r` in both lanes of a vector.
+fn Func.play_splat(mut f: Func, r: u8, lane: u32) -> str {
+    let s = f.play_read_f32(r, lane)
+    let v0 = f.value("insertelement <2 x float> poison, float $s, i32 0")
+    f.value("shufflevector <2 x float> $v0, <2 x float> poison, <2 x i32> zeroinitializer")
+}
+
+fn bits_if(set: bool, bits: u32) -> u32 { if set { bits } else { 0 } }
+
+fn add_imm(mut f: Func, value: str, imm: i32) -> str {
+    if imm == 0 {
+        value.clone()
+    } else {
+        f.value("add i32 $value, $imm")
+    }
+}
+
+fn uses_fp(ins: Instruction) -> bool {
+    match ins.op {
+        .Float(_) => true,
+        .Memory(op) => (op.kind is .Float(_) | .Quantized { .. }),
+        _ => false,
+    }
+}

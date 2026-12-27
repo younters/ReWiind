@@ -1,0 +1,267 @@
+/// Translation through the hashed page table (spec 01 section 4), for what no BAT register covers,
+/// with a small software TLB. While SDR1 is zero, its reset value, such an access just faults.
+///
+/// Like the hardware's, the TLB does not follow changes of the table: a program changes an entry
+/// and then runs `tlbie`. That, `tlbsync` and writes of SDR1 or a segment register empty it. The
+/// referenced and changed bits go to memory when an access commits: R when a translation enters
+/// the TLB, C with the first store through an entry without it.
+namespace machine
+
+/// Data entries, and instruction entries, each found by the low bits of the page number. Code in
+/// paged memory moves between hundreds of pages.
+priv const DATA_ENTRIES: u64 = 64
+priv const CODE_ENTRIES: u64 = 1024
+
+/// Bits of an entry's second word.
+priv const REFERENCED: u32 = 0x100
+priv const CHANGED: u32 = 0x80
+
+@derive(Copy)
+struct Entry {
+    /// The page number plus one, or 0.
+    tag: u32
+    /// The physical address of the table entry's second word, and that word as last seen.
+    at: u32
+    lower: u32
+}
+
+/// A page of MEM1 that loads, and stores, may use at once: no BAT register covers it and its R
+/// bit, and C for stores, are set.
+@repr(C)
+@derive(Copy)
+pub struct DirectPage {
+    /// The page number plus one, or 0.
+    pub load: u32
+    pub store: u32
+    /// Where the page is in MEM1.
+    pub base: u32
+    pub unused: u32
+}
+
+pub struct Tlb {
+    /// One for each data entry, valid only with it. Behind them are the words of `code_word`, four in
+    /// the place of a page: blocks reach both through one pointer.
+    pub direct: Vec<DirectPage>
+    /// What the words were filled under: the count of changes to the instruction BAT registers, and
+    /// the MSR's PR.
+    priv words_of: (u64, u32)
+    priv data: Vec<Entry>
+    priv code: Vec<Entry>
+    /// Whether anything was entered since the last flush.
+    pub used: bool
+}
+
+priv const EMPTY: Entry = Entry { tag: 0, at: 0, lower: 0 }
+priv const NOT_DIRECT: DirectPage = DirectPage { load: 0, store: 0, base: 0, unused: 0 }
+
+pub fn Tlb.new() -> Tlb {
+    Tlb {
+        direct: std.Vec.filled(DATA_ENTRIES + CODE_ENTRIES / 4, NOT_DIRECT)
+        words_of: (0, 0)
+        data: std.Vec.filled(DATA_ENTRIES, EMPTY)
+        code: std.Vec.filled(CODE_ENTRIES, EMPTY)
+        used: false
+    }
+}
+
+@inline
+priv fn page_of(effective: u32) -> u64 { (effective >> 12).to_u64() }
+
+@inline
+fn Tlb.find(tlb: Tlb, effective: u32, instruction: bool) -> Option<Entry> {
+    let page = page_of(effective)
+    let entry = if instruction { tlb.code[page % CODE_ENTRIES] } else { tlb.data[page % DATA_ENTRIES] }
+    if entry.tag.to_u64() == page + 1 { .Some(entry) } else { .None }
+}
+
+fn Tlb.put(mut tlb: Tlb, effective: u32, instruction: bool, entry: Entry) {
+    let page = page_of(effective)
+    if instruction {
+        tlb.code[page % CODE_ENTRIES] = entry
+        tlb.set_code_word((page % CODE_ENTRIES).to_u32(), 0)
+    } else { tlb.data[page % DATA_ENTRIES] = entry }
+    tlb.used = true
+}
+
+/// Empties the TLB. Returns whether it held anything.
+pub fn Tlb.flush(mut tlb: Tlb) -> bool {
+    if !tlb.used { return false }
+    refill(mut tlb.direct, NOT_DIRECT)
+    refill(mut tlb.data, EMPTY)
+    refill(mut tlb.code, EMPTY)
+    tlb.used = false
+    true
+}
+
+pub fn Tlb.clear_direct(mut tlb: Tlb) {
+    if tlb.used { for i in 0..DATA_ENTRIES { tlb.direct[i] = NOT_DIRECT } }
+}
+
+/// A word for each instruction entry, which blocks compare to see that their page is still mapped to
+/// where they were made from (`jit.code_page`).
+pub fn Tlb.code_word(tlb: Tlb, slot: u32) -> u32 {
+    let four = tlb.direct[DATA_ENTRIES + (slot / 4).to_u64()]
+    match slot % 4 { 0 => four.load, 1 => four.store, 2 => four.base, _ => four.unused }
+}
+
+pub fn Tlb.set_code_word(mut tlb: Tlb, slot: u32, value: u32) {
+    let at = DATA_ENTRIES + (slot / 4).to_u64()
+    let four = tlb.direct[at]
+    match slot % 4 {
+        0 => { four.load = value }
+        1 => { four.store = value }
+        2 => { four.base = value }
+        _ => { four.unused = value }
+    }
+    tlb.direct[at] = four
+}
+
+/// Empties the words unless they were filled under the same registers.
+@inline
+pub fn Tlb.sync_code_words(mut tlb: Tlb, bats: u64, user: u32) {
+    if tlb.words_of.0 == bats && tlb.words_of.1 == user { return }
+    tlb.words_of = (bats, user)
+    for i in DATA_ENTRIES..DATA_ENTRIES + CODE_ENTRIES / 4 { tlb.direct[i] = NOT_DIRECT }
+}
+
+/// Where in MEM1 an access goes that a direct page serves.
+@inline
+pub fn Tlb.direct_offset(tlb: Tlb, effective: u32, size: u64, store: bool) -> Option<u64> {
+    let page = tlb.direct[page_of(effective) % DATA_ENTRIES]
+    let tag = if store { page.store } else { page.load }
+    let within = effective & 0xfff
+    if tag.to_u64() == page_of(effective) + 1 && within.to_u64() + size <= 0x1000 {
+        .Some((page.base | within).to_u64())
+    } else { .None }
+}
+
+/// Where `Tlb.direct` has the page of an address.
+@inline
+fn direct_slot(effective: u32) -> u64 { page_of(effective) % DATA_ENTRIES }
+
+/// Lets accesses go straight to the page at `base` of MEM1, once one has gone through the entry. The table never has pages
+/// where the locked cache can be: that comes first while it is on, and the functions in `recompiler/pages.blood` look here first.
+pub fn Tlb.set_direct(mut tlb: Tlb, effective: u32, base: u32, store: bool) {
+    if tlb.find(effective, false) is .None || effective.wrapping_sub(LOCKED_BASE).to_u64() < LOCKED_BYTES { return }
+    let tag = (effective >> 12) + 1
+    let slot = page_of(effective) % DATA_ENTRIES
+    let page = tlb.direct[slot]
+    tlb.direct[slot] = DirectPage { load: tag, store: if store { tag } else { page.store }, base, unused: 0 }
+}
+
+@inline
+pub fn page_table_active(cpu: ppc.Cpu) -> bool { cpu.spr[25] != 0 }
+
+@inline
+priv fn page_word(memory: hw_dsp.Memory, physical: u32) -> Option<u32> {
+    if !memory.holds(physical, 4) { return .None }
+    .Some(std.bytes.load_u32_be(memory.bytes(physical, 4), 0))
+}
+
+/// Searches the primary and then the secondary group of the page table. The result's tag is not
+/// filled in.
+priv fn search(cpu: ppc.Cpu, memory: hw_dsp.Memory, effective: u32) -> Option<Entry> {
+    let sdr1 = cpu.spr[25]
+    let segment = cpu.sr[(effective >> 28).to_u64()] & 0x00ff_ffff
+    let page = (effective >> 12) & 0xffff
+    let primary = (segment & 0x7_ffff) ^ page
+    for second in [false, true] {
+        let hash = if second { ~primary & 0x7_ffff } else { primary }
+        let group = (sdr1 & 0xfe00_0000)
+            | ((((sdr1 >> 16) & 0x1ff) | ((hash >> 10) & sdr1 & 0x1ff)) << 16)
+            | ((hash & 0x3ff) << 6)
+        let wanted = 0x8000_0000 | (segment << 7) | (if second { 0x40u32 } else { 0 }) | (page >> 10)
+        for slot in 0..8u32 {
+            let at = group + slot * 8
+            if page_word(memory, at) != .Some(wanted) { continue }
+            let .Some(lower) = page_word(memory, at + 4) else { return .None }
+            return .Some(Entry { tag: 0, at: at + 4, lower })
+        }
+    }
+    .None
+}
+
+/// Why the segment's T and N bits refuse an access before the search.
+priv fn segment_fault(segment: u32, instruction: bool) -> Option<u32> {
+    if segment & 0x8000_0000 != 0 { return .Some(if instruction { NO_EXECUTE } else { DIRECT_STORE }) }
+    if instruction && segment & 0x1000_0000 != 0 { .Some(NO_EXECUTE) } else { .None }
+}
+
+/// Why the page's protection refuses an access.
+priv fn page_fault(cpu: ppc.Cpu, segment: u32, lower: u32, purpose: Purpose) -> Option<u32> {
+    if purpose == .Fetch && lower & 8 != 0 { return .Some(NO_EXECUTE) }
+    let key = segment & (if cpu.msr & ppc.MSR_PR != 0 { 0x2000_0000u32 } else { 0x4000_0000u32 }) != 0
+    let protection = lower & 3
+    let refused = if purpose == .Store { protection == 3 || (key && protection != 2) } else { key && protection == 0 }
+    if refused { .Some(PROTECTION) } else { .None }
+}
+
+/// Translates through the TLB or the table and changes nothing. With `settled`, only when the
+/// access itself would change nothing in the table either. Shortcuts that move memory on their
+/// own ask for that, so that they never skip an update of R or C.
+pub fn Tlb.translate(
+    tlb: Tlb, cpu: ppc.Cpu, memory: hw_dsp.Memory, effective: u32, purpose: Purpose, settled: bool
+) -> Mapped {
+    if !page_table_active(cpu) { return .Denied(NO_TRANSLATION) }
+    let instruction = purpose == .Fetch
+    let held = tlb.find(effective, instruction)
+    if settled {
+        let .Some(entry) = held else { return .Denied(NO_TRANSLATION) }
+        if purpose == .Store && entry.lower & CHANGED == 0 { return .Denied(NO_TRANSLATION) }
+    }
+    let segment = cpu.sr[(effective >> 28).to_u64()]
+    if segment_fault(segment, instruction) is .Some(cause) { return .Denied(cause) }
+    let .Some(entry) = (if held is .Some(_) { held } else { search(cpu, memory, effective) })
+        else { return .Denied(NO_TRANSLATION) }
+    if page_fault(cpu, segment, entry.lower, purpose) is .Some(cause) { return .Denied(cause) }
+    .To { physical: (entry.lower & 0xffff_f000) | (effective & 0xfff), attributes: entry.lower & 0x78 }
+}
+
+/// A word that a committing access changes in the page table.
+@derive(Copy, Eq, Show)
+pub struct TableUpdate {
+    pub address: u32
+    pub value: u32
+}
+
+/// Prepares a committing access that no BAT register covers: enters its page and sets R, and C for
+/// a store. The caller writes the update to memory. An access that will fault changes nothing.
+@inline(never)
+pub fn Tlb.touch(mut tlb: Tlb, cpu: ppc.Cpu, memory: hw_dsp.Memory, effective: u32, purpose: Purpose) -> Option<TableUpdate> {
+    let instruction = purpose == .Fetch
+    let segment = cpu.sr[(effective >> 28).to_u64()]
+    if segment_fault(segment, instruction) is .Some(_) { return .None }
+    let held = tlb.find(effective, instruction)
+    let .Some(entry) = (if held is .Some(_) { held } else { search(cpu, memory, effective) }) else { return .None }
+    if page_fault(cpu, segment, entry.lower, purpose) is .Some(_) { return .None }
+    let wanted = REFERENCED | (if purpose == .Store { CHANGED } else { 0 })
+    let update: Option<TableUpdate> = .None
+    if entry.lower & wanted != wanted {
+        // The program may have changed other fields since the entry was filled: add bits only.
+        let current = page_word(memory, entry.at) ?? entry.lower
+        if current | wanted != current { update = .Some(TableUpdate { address: entry.at, value: current | wanted }) }
+    }
+    if held is .None && !instruction { tlb.direct[page_of(effective) % DATA_ENTRIES] = NOT_DIRECT }
+    tlb.put(effective, instruction, Entry { tag: (effective >> 12) + 1, at: entry.at, lower: entry.lower | wanted })
+    update
+}
+
+test "a store sets R and C once" {
+    let cpu = ppc.Cpu.new()
+    cpu.msr = ppc.MSR_DR
+    cpu.sr[7] = 0x2000_0123
+    cpu.spr[25] = 0x0001_0000
+    let memory = hw_dsp.Memory.new(.GameCube)
+    let hash: u32 = 0x123 ^ 5
+    let at = 0x0001_0000 + (hash & 0x3ff) * 64
+    let upper: u32 = 0x8000_0000 | (0x123 << 7)
+    memory.store(at, 4, upper.to_u64())
+    memory.store(at + 4, 4, 0x0020_0002)
+    let tlb = Tlb.new()
+    assert tlb.translate(cpu, memory, 0x7000_5010, .Load, false) == .To { physical: 0x0020_0010, attributes: 0 }
+    assert tlb.translate(cpu, memory, 0x7000_5010, .Load, true) == .Denied(NO_TRANSLATION)
+    assert tlb.touch(cpu, memory, 0x7000_5010, .Store) == .Some(TableUpdate { address: at + 4, value: 0x0020_0182 })
+    assert tlb.translate(cpu, memory, 0x7000_5010, .Store, true) == .To { physical: 0x0020_0010, attributes: 0 }
+    assert tlb.touch(cpu, memory, 0x7000_5010, .Store) == .None
+    assert tlb.flush() && !tlb.flush()
+}

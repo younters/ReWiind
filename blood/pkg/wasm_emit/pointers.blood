@@ -1,0 +1,510 @@
+/// One RAM check per base register and block (spec 05 §10.3, memory groups). The first access
+/// through a base checks every address the block reaches from it and keeps the host pointer in
+/// a local. Later accesses test only that local, and use the shared helper when it is zero.
+namespace wasm_emit
+
+/// The farthest addresses that one check covers, and the same for stores, whose watched
+/// blocks are read in one load.
+const LIMITS: recompiler.Limits = recompiler.Limits { span: 4096, store_span: 512, copies: true, multiples: true }
+
+/// The host pointers of the start of a root's span, for loads and for stores. Zero sends the
+/// access to the shared helper.
+@derive(Copy)
+struct Opened {
+    load: u32
+    store: u32
+}
+
+/// A block's pointer plan and the locals its checks opened.
+struct Pointers {
+    plan: recompiler.PointerPlan
+    open: Vec<Option<Opened>>
+    /// The instruction being emitted.
+    now: u64
+}
+
+fn Pointers.none() -> Pointers {
+    Pointers { plan: recompiler.PointerPlan { roots: [], at: [], holds: [] }, open: [], now: 0 }
+}
+
+/// Follow the addresses that `ops`, the body of one block, builds from its registers.
+fn Pointers.of(ops: [recompiler.Instruction]) -> Pointers {
+    let plan = recompiler.plan_pointers(ops, LIMITS)
+    let open: Vec<Option<Opened>> = Vec.filled(plan.roots.len(), .None)
+    Pointers { plan: move plan, open: move open, now: 0 }
+}
+
+/// A register and the distance of the address in it from a root.
+@derive(Copy)
+struct Holder {
+    register: u8
+    from: i32
+}
+
+/// The place of the access at `index`, if a group that starts at `start` can reach it.
+fn Lowerer.pointer_place(l: Lowerer, start: u64, index: u64) -> Option<recompiler.Place> {
+    if index >= l.pointers.plan.at.len() { return .None }
+    let .Some(place) = l.pointers.plan.at[index] else { return .None }
+    if l.pointers.open[place.root].is_some() || l.pointer_holder(start, place.root).is_some() { .Some(place) } else { .None }
+}
+
+/// A register that holds an address with a known distance from `root` before `index`,
+/// unless the root's span is known not to be RAM.
+fn Lowerer.pointer_holder(l: Lowerer, index: u64, root: u64) -> Option<Holder> {
+    for r in 0..32u8 {
+        let place = l.pointers.plan.holds[index][r.to_u64()]
+        if place.root != root { continue }
+        let holder = Holder { register: r, from: place.offset }
+        return if l.pointer_banks(holder, root).is_empty() { .None } else { .Some(holder) }
+    }
+    .None
+}
+
+/// A RAM bank and the last offset in it that a span may start at.
+@derive(Copy)
+struct Bank {
+    mem2: bool
+    base: u32
+    limit: u32
+}
+
+/// The RAM banks that `root`'s span may lie in, given a register that holds an address near it.
+fn Lowerer.pointer_banks(l: Lowerer, holder: Holder, root: u64) -> Vec<Bank> {
+    let span = l.pointers.plan.roots[root].span
+    let length = (span.end - span.start).to_u32()
+    let banks: Vec<Bank> = []
+    let count: u64 = if l.env.wii { 2 } else { 1 }
+    for bank in [
+        Bank { mem2: false, base: 0x8000_0000, limit: 0x0180_0000 }
+        Bank { mem2: true, base: 0x9000_0000, limit: l.env.lay.mem2_fast_len }
+    ][..count] {
+        if bank.limit < length { continue }
+        let limit = bank.limit - length
+        if l.known[holder.register.to_u64()] is .Some(value) {
+            let start = recompiler.offset_by(value, span.start.wrapping_sub(holder.from)) & 0xbfff_ffff
+            if start.wrapping_sub(bank.base) > limit { continue }
+        }
+        banks.push(Bank { limit, ..bank })
+    }
+    banks
+}
+
+/// The distance from `root` that its pointer holds the address of.
+fn Lowerer.pointer_start(l: Lowerer, root: u64) -> i32 { l.pointers.plan.roots[root].span.start }
+
+/// The local to address `place` through, with the offset from it. The local is zero when the access needs the shared helper.
+fn Lowerer.pointer(l: Lowerer, place: recompiler.Place, store: bool) -> (u32, u32) {
+    let open = must(l.pointers.open[place.root])
+    (if store { open.store } else { open.load }, (place.offset - l.pointer_start(place.root)).to_u32())
+}
+
+/// Check everything the block reaches from `root`. `index` is the next instruction.
+fn Lowerer.open_pointer(mut l: Lowerer, index: u64, root: u64) {
+    if l.pointers.open[root].is_some() {
+        return
+    }
+    let holder = must(l.pointer_holder(index, root))
+    let from = holder.from
+    let recompiler.Root { span, stores, aligned, loads, formats, .. } = l.pointers.plan.roots[root]
+    let load = l.f.alloc_local(.I32)
+    let store = if loads && stores.is_some() {
+        l.f.alloc_local(.I32)
+    } else {
+        load
+    }
+    l.pointers.open[root] = .Some(Opened { load, store })
+    let (address, offset) = (l.loc.tmp_i32_b, l.loc.tmp_i32_c)
+    l.f.i32_const(0)
+    l.f.local_set(load)
+    if store != load {
+        l.f.i32_const(0)
+        l.f.local_set(store)
+    }
+    let ready = l.f.block(.Empty)
+    l.push_reg(.Gpr(holder.register))
+    if span.start != from {
+        l.f.i32_const(span.start.wrapping_sub(from))
+        l.f.i32_add()
+    }
+    l.f.local_set(address)
+    if aligned is .Some(modulo) {
+        l.f.local_get(address)
+        let shift = modulo.wrapping_sub(span.start) & 3
+        if shift != 0 {
+            l.f.i32_const(shift)
+            l.f.i32_add()
+        }
+        l.f.i32_const(3)
+        l.f.i32_and()
+        if formats != 0 {
+            l.mload_i32(l.env.lay.spr + 4 * 912)
+            l.f.i32_const(formats.to_i32())
+            l.f.i32_and()
+            l.f.i32_or()
+        }
+        l.f.br_if_rare_to(ready)
+    }
+    for Bank { mem2, base, limit } in l.pointer_banks(holder, root) {
+        let read_bit = if mem2 { l.env.lay.checked_read2 } else { l.env.lay.checked_read1 }
+        let store_bit: u32 = if mem2 { 8 } else { 2 }
+        let memory = if mem2 { l.loc.mem2 } else { l.loc.mem1 }
+        let watched = if mem2 { l.loc.watched2 } else { l.loc.watched1 }
+        let need: u32 = 0
+        if loads { need |= read_bit }
+        if stores.is_some() { need |= store_bit }
+        l.f.local_get(address)
+        l.f.i32_const(FOLD)
+        l.f.i32_and()
+        l.f.i32_const(base.to_i32())
+        l.f.i32_sub()
+        l.f.local_tee(offset)
+        l.f.i32_const(limit.to_i32())
+        l.f.i32_le_u()
+        l.f.local_get(l.loc.mem_mask)
+        l.f.i32_const(need.to_i32())
+        l.f.i32_and()
+        l.f.i32_const(need.to_i32())
+        l.f.i32_eq()
+        l.f.i32_and()
+        let _ = l.f.if_(.Empty)
+        if loads {
+            l.f.args([memory, offset])
+            l.f.i32_add()
+            l.f.local_set(load)
+        }
+        if stores is .Some(stores) {
+            // One bit for each 32-byte block.
+            let blocks = (stores.end - stores.start + 62) / 32
+            let skip = stores.start - span.start
+            l.f.i32_const(0)
+            l.f.args([memory, offset])
+            l.f.i32_add()
+            l.f.local_get(offset)
+            if skip != 0 {
+                l.f.i32_const(skip)
+                l.f.i32_add()
+            }
+            l.f.local_tee(l.loc.tmp_i32_a)
+            l.f.i32_const(8)
+            l.f.i32_shr_u()
+            l.f.local_get(watched)
+            l.f.i32_add()
+            if blocks + 7 <= 16 {
+                l.f.i32_load16_u(0, 0)
+            } else {
+                l.f.i32_load(0, 0)
+            }
+            l.f.local_get(l.loc.tmp_i32_a)
+            l.f.i32_const(5)
+            l.f.i32_shr_u()
+            l.f.i32_const(7)
+            l.f.i32_and()
+            l.f.i32_shr_u()
+            l.f.i32_const((1i32 << blocks) - 1)
+            l.f.i32_and()
+            l.push_dsp_dirty()
+            l.f.i32_or()
+            l.f.select()
+            l.f.local_set(store)
+        }
+        l.f.br_to(ready)
+        l.f.end()
+        l.after_bank(mem2, .Some(holder.register))
+    }
+    l.f.end()
+}
+
+/// The shared helpers may have changed which memory is ordinary RAM.
+fn Lowerer.close_pointers(mut l: Lowerer) {
+    for root in 0..l.pointers.open.len() {
+        let .Some(open) = l.pointers.open[root] else { continue }
+        if l.pointers.plan.roots[root].last <= l.pointers.now { continue }
+        l.f.i32_const(0)
+        l.f.local_set(open.load)
+        if open.store != open.load {
+            l.f.i32_const(0)
+            l.f.local_set(open.store)
+        }
+    }
+}
+
+fn is_pair(kind: ppc.TransferKind) -> bool { kind is .Quantized { .. } }
+
+/// A root that a group accesses, and whether it stores there.
+@derive(Copy)
+struct Need {
+    root: u64
+    store: bool
+}
+
+/// Emit the accesses from `start` on that have pointers, with the register arithmetic
+/// between them. Returns how many instructions that covers.
+fn Lowerer.play_pointers(
+    mut l: Lowerer,
+    cx: Cx,
+    ops: [recompiler.Instruction],
+    start: u64,
+    mut fp_checked: bool,
+    mut pse_checked: bool,
+) -> u64 {
+    let fp = fp_checked
+    let pse = pse_checked
+    let end = start
+    for index in start..ops.len {
+        let ins = ops[index]
+        match ins.op {
+            .Memory(op) if l.pointer_place(start, index).is_some() => {
+                let pair = is_pair(op.kind)
+                let float = pair || op.kind is .Float(_)
+                if index == start {
+                    fp = fp || float
+                    pse = pse || pair || float && l.play_requires_pse
+                } else if float && !fp || pair && !pse {
+                    break
+                }
+                end = index + 1
+            }
+            .Noop { supervisor: false }
+            | .Assign(_)
+            | .Rotate { .. }
+            | .Compare { .. }
+            | .CrBit { .. }
+            | .CrField { .. } => {}
+            _ => break,
+        }
+    }
+    if end == start {
+        return 0
+    }
+    let .Memory(first) = ops[start].op else {
+        assert false
+    }
+    let pair = is_pair(first.kind)
+    let float = pair || first.kind is .Float(_)
+    l.emit_fp_available(cx, start, float, pair, mut fp_checked, mut pse_checked)
+
+    // Load what the group reads before the paths split, so the cold arm finds it too.
+    let read: u64 = 0
+    let written: u64 = 0
+    let stored: u32 = 0
+    let loaded: u32 = 0
+    let needs: Vec<Need> = []
+    for index in start..end {
+        let ins = ops[index]
+        let masks = recompiler.int_masks(ins)
+        read |= masks.read & ~written
+        written |= masks.write
+        let .Memory(op) = ins.op else { continue }
+        let .Some(place) = l.pointers.plan.at[index] else { continue }
+        if op.kind is .Float(_) | .Quantized { .. } {
+            let bit = reg_bit(op.register)
+            if op.store {
+                stored |= bit & ~loaded
+            } else {
+                loaded |= bit
+            }
+        }
+        let at: u64 = 0
+        while at < needs.len() && needs[at].root != place.root { at += 1 }
+        if at == needs.len() { needs.push(Need { root: place.root, store: false }) }
+        needs[at].store = needs[at].store || op.store
+    }
+    for r in 0..32u8 {
+        if l.known[r.to_u64()].is_some() {
+            read &= ~(1u64 << r)
+        }
+    }
+    l.load_regs(read & ~l.regs.valid)
+    l.hold_fprs(stored)
+    for need in needs {
+        l.open_pointer(start, need.root)
+    }
+    l.pointers.now = end - 1
+    let before = l.regs
+    let saved_const = l.known
+
+    let done = l.f.block(.Empty)
+    let slow = l.f.block(.Empty)
+    for need in needs {
+        let open = must(l.pointers.open[need.root])
+        l.f.local_get(if need.store { open.store } else { open.load })
+        l.f.i32_eqz()
+        l.f.br_if_to(slow)
+    }
+    for index in start..end {
+        let ins = ops[index]
+        if !(ins.op is .Memory(_)) || l.pointers.plan.at[index].is_none() {
+            l.emit_pure(ins.op)
+            continue
+        }
+        let .Memory(op) = ins.op else { continue }
+        let .Some(place) = l.pointers.plan.at[index] else { continue }
+        let (pointer, offset) = l.pointer(place, op.store)
+        l.transfer_at(op, pointer, offset)
+        l.update_base(op)
+    }
+    l.f.br_to(done)
+    l.f.end()
+    l.f.cold()
+
+    let fast = l.regs
+    l.regs = before
+    l.known = saved_const
+    l.commit()
+    l.cold = true
+    for index in start..end {
+        let ins = ops[index]
+        match ins.op {
+            .Memory(op) if is_pair(op.kind) || op.kind is .Multiple => {
+                l.emit_memory(cx, op, index)
+            }
+            .Memory(op) => {
+                let plain = ppc.Transfer {
+                    update: false,
+                    ..op
+                }
+                l.compact_access(cx, plain, index)
+                l.update_base(op)
+            }
+            _ => l.emit_pure(ins.op),
+        }
+    }
+    l.cold = false
+    l.regs.proven_single = fast.proven_single
+    l.later_singles = recompiler.later_singles(ops[end..])
+    l.meet(fast)
+    l.known = NOTHING_KNOWN
+    l.f.end()
+    end - start
+}
+
+fn Lowerer.update_base(mut l: Lowerer, op: ppc.Transfer) {
+    if op.update {
+        l.push_address(op.address)
+        let base = must(op.address.base)
+        l.store_reg_from_stack(.Gpr(base))
+    }
+}
+
+/// Byte swaps of each 32-bit lane.
+const PAIR: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4]
+const SPLAT: [u8; 16] = [3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0]
+
+/// Make the access `op` at a host address that is ordinary RAM.
+fn Lowerer.transfer_at(mut l: Lowerer, op: ppc.Transfer, pointer: u32, offset: u32) {
+    let r = op.register
+    if op.kind == .Multiple {
+        // In ascending register order, as the helper's are.
+        for register in r..32 {
+            let at = offset + 4 * (register - r).to_u32()
+            l.f.local_get(pointer)
+            if op.store {
+                l.push_reg(.Gpr(register))
+                l.emit_bswap32_inline()
+                l.f.i32_store(0, at)
+            } else {
+                l.f.i32_load(0, at)
+                l.emit_bswap32_inline()
+                l.store_reg_from_stack(.Gpr(register))
+            }
+        }
+        return
+    }
+    l.f.local_get(pointer)
+    match (op.kind, op.store) {
+        (.Float(4) | .Quantized { single: true, .. }, true) => {
+            if l.fpr_image(r) is .Some(image) {
+                l.f.args([image, image])
+                l.f.i8x16_shuffle(SPLAT)
+                l.f.i32x4_extract_lane(0)
+            } else if op.kind == .Float(4) {
+                l.push_fpr_single_bits(r)
+                l.emit_bswap32_inline()
+            } else {
+                l.push_quantized_bits(r, true)
+                l.f.i32_wrap_i64()
+                l.emit_bswap32_inline()
+            }
+            l.f.i32_store(0, offset)
+        }
+        (.Quantized { .. }, true) => {
+            if l.fpr_image(r) is .Some(image) {
+                l.f.args([image, image])
+                l.f.i8x16_shuffle(PAIR)
+                l.f.i64x2_extract_lane(0)
+            } else {
+                l.push_quantized_bits(r, false)
+                l.emit_bswap64_inline()
+            }
+            l.f.i64_store(0, offset)
+        }
+        (.Float(_), true) => {
+            l.push_fpr_lane_i64(r, 0)
+            l.emit_bswap64_inline()
+            l.f.i64_store(0, offset)
+        }
+        (.Float(4) | .Quantized { single: true, .. }, false) => {
+            l.f.i32_load(0, offset)
+            l.f.i32x4_splat()
+            l.f.local_tee(l.loc.tmp_v128_a)
+            l.f.local_get(l.loc.tmp_v128_a)
+            l.f.i8x16_shuffle(SPLAT)
+            if op.kind != .Float(4) {
+                l.f.i32_const(0x3f80_0000)
+                l.f.i32x4_replace_lane(1)
+            }
+            l.store_fpr_image_from_stack(r, false)
+            l.regs.proven_single |= reg_bit(r)
+        }
+        (.Quantized { .. }, false) => {
+            l.f.i64_load(0, offset)
+            l.f.i64x2_splat()
+            l.f.local_tee(l.loc.tmp_v128_a)
+            l.f.local_get(l.loc.tmp_v128_a)
+            l.f.i8x16_shuffle(PAIR)
+            l.store_fpr_image_from_stack(r, false)
+            l.regs.proven_single |= reg_bit(r)
+        }
+        (.Float(_), false) => {
+            l.f.i64_load(0, offset)
+            l.emit_bswap64_inline()
+            l.store_fpr_ps0_i64_from_stack(r)
+            l.regs.proven_single &= ~reg_bit(r)
+        }
+        (kind, true) => {
+            l.push_reg(.Gpr(r))
+            match kind {
+                .Unsigned(1) => l.f.i32_store8(0, offset),
+                .Unsigned(2) | .SignedHalf => {
+                    l.emit_bswap16_inline()
+                    l.f.i32_store16(0, offset)
+                }
+                .Reverse(2) => l.f.i32_store16(0, offset),
+                .Unsigned(_) => {
+                    l.emit_bswap32_inline()
+                    l.f.i32_store(0, offset)
+                }
+                _ => l.f.i32_store(0, offset),
+            }
+        }
+        (kind, false) => {
+            match kind {
+                .Unsigned(1) => l.f.i32_load8_u(0, offset),
+                .Unsigned(2) | .SignedHalf => {
+                    l.f.i32_load16_u(0, offset)
+                    l.emit_bswap16_inline()
+                    if kind == .SignedHalf {
+                        l.f.i32_extend16_s()
+                    }
+                }
+                .Reverse(2) => l.f.i32_load16_u(0, offset),
+                .Unsigned(_) => {
+                    l.f.i32_load(0, offset)
+                    l.emit_bswap32_inline()
+                }
+                _ => l.f.i32_load(0, offset),
+            }
+            l.store_reg_from_stack(.Gpr(r))
+        }
+    }
+}

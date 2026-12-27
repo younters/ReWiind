@@ -1,0 +1,202 @@
+/// Recognizes loops that only wait for a register to change.
+namespace dsp
+
+/// IFX values whose reads have no side effects and remain fixed while the CPU makes no DSP
+/// register access.
+@derive(Copy)
+pub struct PollInputs {
+    pub cpu_mail_high: u16
+    pub dsp_mail_high: u16
+    pub dma_control: u16
+    pub aram_dma_mask: u16
+}
+
+impl Bus for PollInputs {
+    fn read_register(mut bus: PollInputs, address: u16) -> u16 {
+        match address {
+            0xffc9 => bus.dma_control
+            0xffef => bus.aram_dma_mask
+            0xfffc => bus.dsp_mail_high
+            _ => {
+                // The shape admits no other register.
+                assert address == 0xfffe
+                bus.cpu_mail_high
+            }
+        }
+    }
+
+    fn write_register(mut bus: PollInputs, address: u16, value: u16) {
+        // Polling instructions cannot write IFX.
+        assert false
+    }
+}
+
+/// The part of `input_bits` that holds a register; 0 for one that a polling loop may not read.
+priv fn input_mask(address: u16) -> u64 {
+    match address {
+        0xffc9 => 0xffff
+        0xffef => 0xffff_0000
+        0xfffc => 0xffff_0000_0000
+        0xfffe => 0xffff_0000_0000_0000
+        _ => 0
+    }
+}
+
+priv fn input_bits(inputs: PollInputs) -> u64 {
+    inputs.dma_control.to_u64() | inputs.aram_dma_mask.to_u64() << 16 | inputs.dsp_mail_high.to_u64() << 32
+        | inputs.cpu_mail_high.to_u64() << 48
+}
+
+/// A proven side-effect-free DSP wait period.
+@derive(Copy, Eq)
+pub struct PollPeriod {
+    pub instructions: u8
+    pub includes_clr: bool
+}
+
+const POLL_CACHE_SIZE: u64 = 64
+
+/// One direct-mapped cache entry for a jump. Its target is fixed by its operand.
+priv struct PollAnalysis {
+    branch: u16
+    shape: Option<PollShape>
+    confirmation: Option<Confirmation>
+}
+
+@derive(Copy)
+priv struct PollShape {
+    period: PollPeriod
+    input_mask: u64
+    uses_short_load: bool
+}
+
+/// The outcome of simulating the loop with exactly these registers and masked inputs.
+priv struct Confirmation {
+    registers: Registers
+    inputs: u64
+    stable: bool
+}
+
+/// Proves that a taken backward jump repeats the same register state after at least eight
+/// side-effect-free instructions. Returns the period in instructions.
+@inline
+pub fn Core.poll_period(mut core: Core, branch: u16, inputs: () -> PollInputs) -> Option<PollPeriod> {
+    let start = core.pc
+    if start > branch || branch >= 0x1000 || core.pending != 0 || core.defer_exception
+        || core.regs.stacks[LOOP_ENDS].len != 0 {
+        return .None
+    }
+    if word_or_zero(core.imem.words, branch.to_u64()) & 0xfff0 != 0x0290
+        || word_or_zero(core.imem.words, branch.to_u64() + 1) != start {
+        return .None
+    }
+    let index = branch.to_u64() % POLL_CACHE_SIZE
+    let .Some(shape) = cached_poll_shape(mut core.imem, index, start, branch) else { return .None }
+    if shape.uses_short_load && core.regs.config != 0xff { return .None }
+
+    let values = inputs()
+    let used = input_bits(values) & shape.input_mask
+    let known = confirmed(core.imem.polling[index], used, core.regs)
+    let stable = if known is .Some(stable) {
+        // Each instruction in the shape clears this transient event.
+        core.range_event = .None
+        stable
+    } else {
+        confirm_poll_period(mut core, index, start, shape.period.instructions, values, used)
+    }
+    if stable { .Some(shape.period) } else { .None }
+}
+
+priv fn cached_poll_shape(mut memory: InstructionMemory, index: u64, start: u16, branch: u16) -> Option<PollShape> {
+    if memory.polling.is_empty() {
+        for _ in 0..POLL_CACHE_SIZE { memory.polling.push(.None) }
+    }
+    if memory.polling[index] is .Some(analysis) && analysis.branch == branch { return analysis.shape }
+    let shape = poll_shape(start, branch, memory.words)
+    memory.polling[index] = .Some(PollAnalysis { branch, shape, confirmation: .None })
+    shape
+}
+
+priv fn confirmed(analysis: Option<PollAnalysis>, inputs: u64, registers: Registers) -> Option<bool> {
+    if analysis is .Some(known) && known.confirmation is .Some(confirmation)
+        && confirmation.inputs == inputs && confirmation.registers == registers {
+        return .Some(confirmation.stable)
+    }
+    .None
+}
+
+/// Runs the loop to see whether it repeats, and remembers the answer.
+@cold
+priv fn confirm_poll_period(
+    mut core: Core,
+    index: u64,
+    start: u16,
+    length: u8,
+    values: PollInputs,
+    used: u64,
+) -> bool {
+    let registers = core.regs.clone()
+    let branch = match core.imem.polling[index] {
+        .Some(analysis) => analysis.branch
+        .None => start
+    }
+    let bus = values
+    let stable = repeats_from(mut core, mut bus, start, length) && core.regs == registers
+    core.pc = start
+    core.regs = registers.clone()
+    let shape = cached_poll_shape(mut core.imem, index, start, branch)
+    let confirmation = Confirmation { registers: move registers, inputs: used, stable }
+    core.imem.polling[index] = .Some(PollAnalysis { branch, shape, confirmation: .Some(move confirmation) })
+    stable
+}
+
+/// Whether the loop returns to its start, without an event, until at least eight instructions ran.
+priv fn repeats_from(mut core: Core, mut bus: PollInputs, start: u16, length: u8) -> bool {
+    let ran: u8 = 0
+    while ran < 8 {
+        for _ in 0..length {
+            if !(core.step(mut bus) is .None) { return false }
+        }
+        if core.pc != start { return false }
+        ran += length
+    }
+    true
+}
+
+/// The loop from `start` to the jump at `branch`, if each of its instructions only reads polled
+/// registers or tests what it read.
+@cold
+priv fn poll_shape(start: u16, branch: u16, words: [u16]) -> Option<PollShape> {
+    let pc = start
+    let length: u8 = 1 // The jump itself.
+    let includes_clr = false
+    let inputs: u64 = 0
+    let uses_short_load = false
+    while pc != branch {
+        let word = word_or_zero(words, pc.to_u64())
+        if within(word, 0x00c0, 0x00c7) || within(word, 0x00d8, 0x00df) {
+            let mask = input_mask(word_or_zero(words, pc.to_u64() + 1))
+            if mask == 0 { return .None }
+            inputs |= mask
+        } else if within(word, 0x2000, 0x27ff) {
+            let mask = input_mask(0xff00 | word & 0xff)
+            if mask == 0 { return .None }
+            inputs |= mask
+            uses_short_load = true
+        } else {
+            match word {
+                // NOP and tests of registers read by this loop.
+                0x0000 | 0x8600 | 0x8700 | 0xb100 | 0xb900 => {}
+                0x02a0 | 0x03a0 | 0x02c0 | 0x03c0 | 0x0240 | 0x0340 => {}
+                // CLR without a parallel operation touches only registers and flags.
+                0x8100 | 0x8900 => { includes_clr = true }
+                _ => { return .None }
+            }
+        }
+        if length == 32 { return .None }
+        pc += instruction_len(word)
+        if pc > branch { return .None }
+        length += 1
+    }
+    .Some(PollShape { period: PollPeriod { instructions: length, includes_clr }, input_mask: inputs, uses_short_load })
+}
