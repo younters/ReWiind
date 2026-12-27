@@ -8,6 +8,7 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 | Object file layout | The [object](https://github.com/gimli-rs/object) crate, [MIT notice](blood/pkg/codegen/LICENSE-object) |
 | Spatial display filter | AMD FidelityFX Super Resolution 1.0, with the MIT notice in [fsr1.blood](blood/pkg/shader/fsr1.blood) |
 | Inter Medium | The Inter Project Authors, [SIL Open Font License 1.1](blood/pkg/letters/font/Inter-LICENSE.txt) |
+| Hack Regular | Source Foundry Authors, with Bitstream Vera Sans Mono and DejaVu. [MIT and Bitstream Vera licenses](blood/pkg/cafe/platform/Hack-LICENSE.txt). It stands in for the Wii U system font |
 
 The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) list the packages fetched for the build. SDL3 comes from the host system. The [TLS build script](scripts/build-tls.py) fetches mbedTLS separately. These dependencies have their own licenses.
 
