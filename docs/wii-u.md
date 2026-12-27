@@ -1,6 +1,6 @@
 # Wii U in Blood
 
-This branch ports the Porpoise Café interpreter to ReWiind's PowerPC engine. It inspects Wii U titles and runs them without a window, one CPU instruction at a time. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
+This branch ports the Porpoise Café interpreter to ReWiind's PowerPC engine. It inspects Wii U titles, runs them without a window for a report, and plays them in one. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
 
 ## Build and run
 
@@ -12,11 +12,11 @@ Follow the [build guide](build.md) for the complete CLI. Substitute a path to yo
 ./target/rewiind wii-u run "/path/to/Test.rpx"
 ```
 
-For just the interpreter, put Blood 0.0.20 on PATH and run these commands from the repository root. This executable uses Blood's standard library and the existing PowerPC package. It needs neither SDL nor a Porpoise checkout.
+For just the Wii U command, put Blood 0.0.20 on PATH and run these commands from the repository root. This executable uses Blood's standard library and the existing PowerPC and machine code packages. It needs neither SDL nor a Porpoise checkout.
 
 ```sh
 mkdir -p target
-(cd blood && blood build cafe.main --release -o ../target/wii-u)
+(cd blood && blood build wii_u.main --release -o ../target/wii-u)
 ./target/wii-u inspect "/path/to/Test.rpx"
 ```
 
@@ -28,7 +28,9 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 | `--update-version N` | Select a matching decimal update version. Use `none` to disable updates. The default selects the newest matching version newer than the base. |
 | `--rpx NAME` | Select a basename in the effective code directory and override the launch arguments from cos.xml. |
 | `--verify-archive` | During inspection, verify the WUA SHA-256 and read every data block. Normal reads decompress only the blocks needed. |
+| `--system FOLDER` | Take the files of the console's own titles, `/vol/storage_mlc01/sys/title/...`, from this folder. |
 | `--application` | Run a loose module or folder as an application, with threads, callbacks and every system library. Titles from an archive always run this way. |
+| `--interpret` | Run every instruction in the interpreter. |
 | `--max-cycles N` | Limit execution to N steps. The default is 10,000,000. |
 | `--max-host-seconds N` | Stop after N seconds of real time. |
 | `--report FILE` | Write the report to a file, and one line on standard error when the program did not end by itself. Folders are created. |
@@ -38,14 +40,51 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 
 Outputs must lie outside the title's own folder.
 
+## Play in a window
+
+```sh
+./target/rewiind wii-u play "/path/to/title.wua"
+```
+
+This opens a window with both screens, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
+
+`--title-id`, `--update-version`, `--rpx` and `--system` choose the title as above. The other options are:
+
+| Option | Behavior |
+| --- | --- |
+| `--layout NAME` | Begin with `inset` (the television with the GamePad in its corner, the default), `beside`, `tv` or `gamepad`. |
+| `--storage FOLDER` | Keep the saves here. The default is `Wii U` in the ReWiind folder. |
+| `--config FILE` | Take the key and controller bindings and the volume from this file instead of the Wii settings. |
+| `--volume N`, `--mute`, `--no-audio` | Loudness from 0 to 1, silence, or no sound output at all. |
+| `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
+| `--window-png FILE` | Save the last picture of the window. |
+| `--interpret` | Run every instruction in the interpreter. |
+
+A controller's buttons go by their place, and both stick presses count. The keyboard uses the Classic Controller bindings of the Wii settings, by default:
+
+| GamePad | Keys |
+| --- | --- |
+| A, B, X, Y | Z, X, C, V |
+| L, R, ZL, ZR | W, E, T, G |
+| Plus, minus, HOME | Return, H, B |
+| D-pad | Arrow keys |
+| Left and right stick | A, D, S, F and J, L, K, I (left, right, down, up) |
+| Presses of the left and right stick | U, O |
+| Touch screen | Click or drag on the GamePad's picture |
+
+F2 goes to the next layout.
+
+Each title has a folder in the storage folder, named by its title ID, with `user.save` and `common.save`. They are written when the title flushes its save and when it ends. A new file replaces the old one only once it is complete. A save that cannot be read is left alone, and the title does not start until it is moved away. A program without a title ID keeps no saves.
+
 ## Scope
 
 - The loader reads loose RPX and RPL files, extracted titles, title collections and ZArchive v1 WUA files. It handles raw and Zstandard blocks, zlib sections, base, update and add-on titles, and a bounded subset of UTF-8 app.xml, cos.xml and meta.xml. It rejects unsupported XML constructs including DTDs.
 - The linker resolves imports to the system libraries or to the title's own, applies the PowerPC relocations, builds far-branch relays, and runs initializers in dependency order. A missing function stops the program only when it is called.
-- The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one run.
-- The program runs in an interpreter without a window or speakers. Frames can be saved as images.
-- Some titles need Mii resources from the console's own system storage. They are not part of a title, and such a title stops itself without them.
-- Encrypted disc images and the recompiler are not supported yet.
+- The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one `run`, and stay on the disk with `play`.
+- On ARM64, code that runs often is compiled into blocks while the program runs, and the interpreter does the rest. Other processors only have the interpreter. Both give the same report, except for how many instructions were `translated` into blocks.
+- Most titles are far below full speed, because their pictures come from the software renderer.
+- Some titles need Mii resources from the console's own system storage. They are not part of a title, and such a title stops itself without them. `--system` supplies them from your own console's files.
+- Encrypted disc images and recompiling a title ahead of time are not supported yet.
 
 ## Checks
 
@@ -55,7 +94,16 @@ The default checks generate synthetic modules and archives in a temporary direct
 (cd blood && blood test --release cafe)
 python3 scripts/cafe/check.py
 python3 scripts/cafe/check.py --exe target/rewiind
+python3 scripts/cafe/blocks.py
 ```
+
+`play.py` plays a synthetic title in a real window for about 15 seconds. It checks the picture of each layout, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen.
+
+```sh
+python3 scripts/cafe/play.py
+```
+
+`blocks.py` runs random programs in compiled blocks and in the interpreter, stops them at random cycles, and compares the reports. `--seed` and `--count` choose other programs.
 
 The other scripts in `scripts/cafe` build synthetic programs for one group of system libraries each and compare the complete reports with a reference build. Pass its path with `--original`.
 
