@@ -1,11 +1,11 @@
-// Win32 owns the caption, its Settings button and the native popups. A
-// separate child window holds the Vulkan surface so no chrome is drawn over
-// the game. SDL translates that child's input, including file drops.
+// Windows owns the frame and notification area. The native popup is also
+// reachable with F10. SDL handles input and drops on the Vulkan child window.
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <stdlib.h>
@@ -13,16 +13,17 @@
 #include <SDL3/SDL.h>
 #include "file_menu.h"
 
-enum { SETTINGS = 40, ABOUT, LICENSES, OPEN_MENU = WM_APP + 1 };
+enum { ABOUT = 40, LICENSES, OPEN_MENU = WM_APP + 1, STATUS_MENU };
 
 static struct {
-    HWND frame, content, settings, licenses;
+    HWND frame, content, licenses;
     HINSTANCE instance;
     SDL_Window *window;
     HFONT font;
-    HBRUSH brush;
+    NOTIFYICONDATAW status;
+    UINT restart;
     UINT dpi, flags, command;
-    bool fullscreen, dark, tracking;
+    bool fullscreen, tracking, modern;
 } ui;
 
 static wchar_t *wide(const char *s) {
@@ -33,11 +34,15 @@ static wchar_t *wide(const char *s) {
 }
 
 static int px(int points) { return MulDiv(points, ui.dpi, 96); }
-static int border(void) {
-    return GetSystemMetricsForDpi(SM_CYFRAME, ui.dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, ui.dpi);
-}
-static int caption(void) {
-    return ui.fullscreen ? 0 : max(px(38), GetSystemMetricsForDpi(SM_CYCAPTION, ui.dpi) + border());
+static void install_status(HWND window) {
+    ui.status = (NOTIFYICONDATAW){.cbSize = sizeof ui.status, .hWnd = window, .uID = 1,
+        .uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP, .uCallbackMessage = STATUS_MENU,
+        .hIcon = LoadIconW(ui.instance, MAKEINTRESOURCEW(1))};
+    wcscpy_s(ui.status.szTip, ARRAYSIZE(ui.status.szTip), L"ReWiind");
+    if (Shell_NotifyIconW(NIM_ADD, &ui.status)) {
+        ui.status.uVersion = NOTIFYICON_VERSION_4;
+        ui.modern = Shell_NotifyIconW(NIM_SETVERSION, &ui.status);
+    }
 }
 
 int rewiind_desktop_system_theme(void) {
@@ -50,15 +55,11 @@ int rewiind_desktop_system_theme(void) {
 static void theme(HWND window) {
     HIGHCONTRASTW contrast = {.cbSize = sizeof contrast};
     SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0);
-    ui.dark = !(contrast.dwFlags & HCF_HIGHCONTRASTON) && rewiind_desktop_system_theme() == 2;
-    BOOL dark = ui.dark;
+    BOOL dark = !(contrast.dwFlags & HCF_HIGHCONTRASTON) && rewiind_desktop_system_theme() == 2;
     DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
-    if (ui.brush) DeleteObject(ui.brush);
-    ui.brush = CreateSolidBrush(ui.dark ? RGB(35, 36, 39) : GetSysColor(COLOR_WINDOW));
     NONCLIENTMETRICSW metrics = {.cbSize = sizeof metrics};
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0, ui.dpi);
     HFONT font = CreateFontIndirectW(&metrics.lfMessageFont);
-    if (ui.settings) SendMessageW(ui.settings, WM_SETFONT, (WPARAM)font, TRUE);
     if (ui.licenses) SendDlgItemMessageW(ui.licenses, 1, WM_SETFONT, (WPARAM)font, TRUE);
     if (ui.font) DeleteObject(ui.font);
     ui.font = font;
@@ -68,15 +69,8 @@ static void theme(HWND window) {
 static void arrange(HWND frame) {
     RECT r;
     GetClientRect(frame, &r);
-    int top = caption(), width = px(112);
-    int reserve = max(3 * GetSystemMetricsForDpi(SM_CXSIZE, ui.dpi), px(138)) + px(12);
-    if (ui.settings) {
-        SetWindowPos(ui.settings, NULL, max(0, r.right - reserve - width), (top - px(28)) / 2,
-                     width, px(28), SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(ui.settings, ui.fullscreen ? SW_HIDE : SW_SHOWNOACTIVATE);
-    }
     if (ui.content)
-        SetWindowPos(ui.content, NULL, 0, top, max(1, r.right), max(1, r.bottom - top), SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(ui.content, NULL, 0, 0, max(1, r.right), max(1, r.bottom), SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
 static void section(HMENU menu, RWSection group) {
@@ -147,7 +141,7 @@ static void show_licenses(void) {
     SetForegroundWindow(ui.licenses);
 }
 
-static void choose(HWND w) {
+static void choose(HWND w, POINT anchor) {
     if (ui.tracking) return;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -155,20 +149,25 @@ static void choose(HWND w) {
     section(menu, rw_main_section(ui.flags));
     section(menu, rw_home_section(ui.flags));
     if (ui.flags & RW_HAS_DISPLAY) {
-        AppendMenuW(menu, MF_STRING | (ui.flags & RW_LOCKED ? MF_GRAYED : 0), RW_DISPLAY, L"&Display Settings…");
+        UINT flags = MF_STRING | (ui.flags & RW_LOCKED ? MF_GRAYED : 0);
+        AppendMenuW(menu, flags, RW_DISPLAY, L"&Display Settings…");
+        AppendMenuW(menu, flags, RW_CONTROLLERS, L"&Controllers…");
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     }
     AppendMenuW(menu, MF_STRING, ABOUT, L"&About ReWiind");
     AppendMenuW(menu, MF_STRING, LICENSES, L"&Licenses…");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, RW_CLOSE, L"&Close Window\tAlt+F4");
-    RECT from;
-    GetWindowRect(ui.fullscreen ? ui.frame : ui.settings, &from);
+    SetForegroundWindow(w);
     int action = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
-                                  from.right, ui.fullscreen ? from.top : from.bottom, w, NULL);
+                                  anchor.x, anchor.y, w, NULL);
+    PostMessageW(w, WM_NULL, 0, 0);
     DestroyMenu(menu);
     ui.tracking = false;
-    SetFocus(ui.content);
+    if (action && action != RW_CLOSE) {
+        if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+        SetFocus(ui.content);
+    }
     if (action == ABOUT) {
         wchar_t *text = wide(rw_about);
         wchar_t *site = wide(rw_site);
@@ -196,40 +195,33 @@ static LRESULT CALLBACK input(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
 }
 
 static LRESULT CALLBACK frame(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT result;
-    if (!ui.fullscreen && DwmDefWindowProc(w, msg, wp, lp, &result)) return result;
+    if (msg == ui.restart && ui.restart) {
+        if (IsWindowVisible(w)) install_status(w);
+        return 0;
+    }
     if (menu_key(msg, wp, lp)) { PostMessageW(w, OPEN_MENU, 0, 0); return 0; }
     switch (msg) {
-    case WM_NCCALCSIZE:
-        if (wp && !ui.fullscreen) {
-            RECT *r = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
-            LONG top = r->top;
-            DefWindowProcW(w, msg, wp, lp);
-            r->top = top + (IsZoomed(w) ? border() : 0);
-            return 0;
+    case STATUS_MENU: {
+        UINT event = LOWORD(lp);
+        POINT at;
+        if (ui.modern) {
+            if (event != NIN_SELECT && event != NIN_KEYSELECT && event != WM_CONTEXTMENU) return 0;
+            at = (POINT){GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
+            if (at.x == -1 && at.y == -1) GetCursorPos(&at);
+        } else {
+            if (event != WM_LBUTTONUP && event != WM_RBUTTONUP) return 0;
+            GetCursorPos(&at);
         }
-        break;
-    case WM_NCHITTEST: {
-        if (ui.fullscreen) return HTCLIENT;
-        POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        ScreenToClient(w, &p);
-        result = DefWindowProcW(w, msg, wp, lp);
-        if (result != HTCLIENT) return result;
-        if (p.y < border() && !IsZoomed(w)) return HTTOP;
-        if (p.y < caption()) return p.x < px(35) ? HTSYSMENU : HTCAPTION;
-        return HTCLIENT;
+        choose(w, at);
+        return 0;
     }
     case WM_GETMINMAXINFO:
         ((MINMAXINFO *)lp)->ptMinTrackSize = (POINT){px(420), px(300)};
         return 0;
     case WM_CREATE: {
         ui.dpi = GetDpiForWindow(w);
-        MARGINS margins = {0, 0, 1, 0};
-        DwmExtendFrameIntoClientArea(w, &margins);
-        ui.settings = CreateWindowExW(0, L"BUTTON", L"&Settings  ▾", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
-                                      0, 0, 0, 0, w, (HMENU)SETTINGS, ui.instance, NULL);
         theme(w);
-        return ui.settings ? 0 : -1;
+        return 0;
     }
     case WM_DPICHANGED: {
         ui.dpi = HIWORD(wp);
@@ -241,38 +233,13 @@ static LRESULT CALLBACK frame(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SETTINGCHANGE: case WM_THEMECHANGED: theme(w); break;
     case WM_SIZE: if (wp != SIZE_MINIMIZED) arrange(w); return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(w, &ps);
-        if (!ui.fullscreen) {
-            RECT r;
-            GetClientRect(w, &r);
-            r.bottom = caption();
-            FillRect(dc, &r, ui.brush);
-            int icon = px(20);
-            DrawIconEx(dc, px(10), (r.bottom - icon) / 2, LoadIconW(ui.instance, MAKEINTRESOURCEW(1)),
-                       icon, icon, 0, NULL, DI_NORMAL);
-            RECT button;
-            GetWindowRect(ui.settings, &button);
-            MapWindowPoints(NULL, w, (POINT *)&button, 2);
-            r.left = px(40);
-            r.right = max(r.left, button.left - px(12));
-            wchar_t title[1024] = {0};
-            GetWindowTextW(w, title, ARRAYSIZE(title));
-            HGDIOBJ old = SelectObject(dc, ui.font);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, ui.dark ? RGB(244,246,248) : GetSysColor(COLOR_WINDOWTEXT));
-            DrawTextW(dc, title, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SelectObject(dc, old);
-        }
-        EndPaint(w, &ps);
+    case WM_SETFOCUS: if (ui.content) SetFocus(ui.content); return 0;
+    case OPEN_MENU: {
+        RECT area;
+        GetWindowRect(ui.content, &area);
+        choose(w, (POINT){area.right, area.top});
         return 0;
     }
-    case WM_SETFOCUS: if (ui.content) SetFocus(ui.content); return 0;
-    case WM_COMMAND:
-        if (LOWORD(wp) != SETTINGS || HIWORD(wp) != BN_CLICKED) break;
-        // fall through
-    case OPEN_MENU: choose(w); return 0;
     case WM_CLOSE: ui.command = RW_CLOSE; return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
@@ -296,10 +263,10 @@ bool rewiind_desktop_start_video(uint32_t flags) {
 
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)ui.window != handle) return;
+    if (ui.status.hWnd) Shell_NotifyIconW(NIM_DELETE, &ui.status);
     if (ui.content) RemoveWindowSubclass(ui.content, input, 1);
     if (ui.window) SDL_DestroyWindow(ui.window);
     if (ui.frame) DestroyWindow(ui.frame);
-    if (ui.brush) DeleteObject(ui.brush);
     if (ui.font) DeleteObject(ui.font);
     ui = (typeof(ui)){0};
 }
@@ -308,8 +275,10 @@ uint64_t rewiind_desktop_window(const char *title, int width, int height, bool a
     ui.dpi = GetDpiForSystem();
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    width = min(px(width) + 2 * border(), work.right - work.left);
-    height = min(px(height) + caption() + border(), work.bottom - work.top);
+    RECT desired = {0, 0, px(width), px(height)};
+    AdjustWindowRectExForDpi(&desired, WS_OVERLAPPEDWINDOW, FALSE, 0, ui.dpi);
+    width = min(desired.right - desired.left, work.right - work.left);
+    height = min(desired.bottom - desired.top, work.bottom - work.top);
     wchar_t *name = wide(title);
     ui.frame = CreateWindowExW(0, L"ReWiindFrame", name, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
@@ -332,6 +301,8 @@ uint64_t rewiind_desktop_window(const char *title, int width, int height, bool a
     if (!ui.window) { rewiind_desktop_drop_menu(0); return 0; }
     SetWindowSubclass(ui.content, input, 1, 0);
     ShowWindow(ui.frame, active ? SW_SHOW : SW_SHOWNOACTIVATE);
+    ui.restart = RegisterWindowMessageW(L"TaskbarCreated");
+    install_status(ui.frame);
     if (active) SetFocus(ui.content);
     return (uintptr_t)ui.window;
 }
@@ -367,7 +338,10 @@ void rewiind_desktop_rename(uint64_t handle, const char *title) {
 }
 
 void rewiind_desktop_hide(uint64_t handle) {
-    if ((uintptr_t)ui.window == handle) ShowWindow(ui.frame, SW_HIDE);
+    if ((uintptr_t)ui.window == handle) {
+        Shell_NotifyIconW(NIM_DELETE, &ui.status);
+        ShowWindow(ui.frame, SW_HIDE);
+    }
 }
 
 void rewiind_desktop_restore(uint64_t handle, bool move, int x, int y, bool maximize, bool fullscreen) {

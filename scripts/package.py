@@ -209,6 +209,8 @@ def macos_dmg(folder, archive):
 
 def linux(folder, binary):
     copy(binary, folder / "bin/rewiind").chmod(0o755)
+    rule = "70-rewiind-wii-remote.rules"
+    copy(ROOT / "scripts/linux" / rule, folder / "lib/udev/rules.d" / rule)
     name = IDENTIFIER + ".desktop"
     copy(ROOT / "scripts/linux" / name, folder / "share/applications" / name)
     copy(BRAND / "app-icon.svg", folder / "share/icons/hicolor/scalable/apps" / (IDENTIFIER + ".svg"))

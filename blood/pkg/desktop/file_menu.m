@@ -7,6 +7,7 @@
 @property (nonatomic, weak) NSWindow *window;
 @property (nonatomic) NSMenu *previous;
 @property (nonatomic) NSMenu *file;
+@property (nonatomic) NSStatusItem *status;
 @property (nonatomic) NSPanel *licenses;
 @property (nonatomic) uint32_t flags;
 @property (nonatomic) uint32_t pending;
@@ -102,6 +103,19 @@
     self.file.autoenablesItems = NO;
     [bar addItemWithTitle:@"File" action:nil keyEquivalent:@""].submenu = self.file;
     NSApp.mainMenu = bar;
+
+    // A template keeps the Twin mark legible on light and dark menu bars.
+    static const unsigned char twin[] = {
+#embed "../../../docs/brand/twin.svg"
+    };
+    NSImage *mark = [[NSImage alloc] initWithData:[NSData dataWithBytes:twin length:sizeof twin]];
+    mark.size = NSMakeSize(18, 18);
+    mark.template = YES;
+    self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    self.status.button.image = mark;
+    if (!mark) self.status.button.title = @"R";
+    self.status.button.toolTip = @"ReWiind";
+    [self.status.button setAccessibilityLabel:@"ReWiind"];
 }
 
 - (void)addSection:(RWSection)section {
@@ -133,11 +147,17 @@
         item.tag = RW_DISPLAY;
         item.enabled = !(flags & RW_LOCKED);
         item.target = self;
+        item = [self.file addItemWithTitle:@"Controllers…" action:@selector(choose:) keyEquivalent:@""];
+        item.tag = RW_CONTROLLERS;
+        item.enabled = !(flags & RW_LOCKED);
+        item.target = self;
         [self.file addItem:NSMenuItem.separatorItem];
     }
     [self addInformation:self.file];
     [self.file addItem:NSMenuItem.separatorItem];
     [self.file addItemWithTitle:@"Close Window" action:@selector(closeWindow:) keyEquivalent:@"w"].target = self;
+    // NSMenu can only be attached to one owner at a time.
+    self.status.menu = [self.file copy];
 }
 
 @end
@@ -166,6 +186,7 @@ uint32_t rewiind_desktop_menu_command(uint64_t handle) {
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)(__bridge void *)current.window != handle) return;
     @autoreleasepool {
+        [NSStatusBar.systemStatusBar removeStatusItem:current.status];
         [current.licenses close];
         NSApp.mainMenu = current.previous;
         current = nil;

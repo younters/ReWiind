@@ -1,6 +1,6 @@
 # CRT filters
 
-Open **Display Settings…** from **File** on a Mac or **Settings** in the Linux or Windows title bar. Choose **Filters** between **Back** and **Save**. You can also get there from the Twin button in the library under **Display**.
+Open the ReWiind icon in your menu bar or system tray and choose **Display Settings…**. You can also press **F10** on Linux and Windows or use **File** on macOS. Choose **Filters** between **Back** and **Save**. You can also get there from the Twin button in the library under **Display**.
 
 If a desktop game is running, ReWiind pauses it and shows the effect on the current frame. Choose **This game** or **All games** before editing. Try the arrows beside **CRT filter**, then set **Filter strength** to **Light**, **Standard** or **Strong**. Select **Save** to keep the changes. **Back** returns to Display with the edits still pending. Back out of Display without saving to discard them.
 

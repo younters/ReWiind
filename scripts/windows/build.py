@@ -17,7 +17,7 @@ TARGET = "x86_64-w64-windows-gnu"
 RUST_TARGET = "x86_64-pc-windows-gnu"
 NATIVE = (
     "program/calls", "program/map_ahead", "program/windows", "screens/art", "screens/names",
-    "screens/chosen", "machine/test_place", "machine/guest_ram", "real_remote/angles",
+    "screens/chosen", "screens/remote_search", "machine/test_place", "machine/guest_ram", "real_remote/angles",
     "desktop/trapped", "desktop/networks_windows", "desktop/file_menu_windows", "desktop/remotes_windows", "jit/code_memory", "vulkan/bitmap_windows",
 )
 LIBRARIES = (

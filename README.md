@@ -10,7 +10,7 @@ ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your d
 
 ## Getting started
 
-[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.1-preview.2) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
+[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.2-preview.3) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
 
 Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
 
@@ -19,8 +19,8 @@ Open ReWiind and drop a disc image or a folder of games onto the library. ReWiin
 - [x] Support for Web, x86 and ARM on Linux, Windows, and MacOS
 - [x] LLVM IR, Direct ARM64, and Direct WebAssembly code generation
 - [x] Game library and an optional Wii Menu from your own dump
-- [x] Gamepads, keyboard and mouse, DSU gamepads with gyro, and real Wii Remotes with MotionPlus
-- [x] Higher internal resolutions, upscaling and per-game display settings
+- [x] Gamepads, keyboard and mouse, DSU gamepads with gyro, and [real Wii Remotes with MotionPlus](docs/install.md#wii-remotes-and-motion)
+- [x] Higher internal resolutions, upscaling and [per-game display settings](docs/install.md#display-settings)
 - [x] [CRT filters and scanlines](docs/filters.md) with a live preview during desktop play
 - [x] Virtual memory cards, Wii saves and save states
 

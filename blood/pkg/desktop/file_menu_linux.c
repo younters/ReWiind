@@ -6,13 +6,15 @@
 #include <SDL3/SDL.h>
 #include <wayland-client.h>
 #include "file_menu.h"
+#include "status_linux.h"
 
 typedef struct {
     GtkWidget *heading, *rows[2], *separator;
 } MenuGroup;
 
 static struct {
-    GtkWidget *window, *settings, *view, *about, *licenses, *display, *display_separator;
+    GtkWidget *window, *menu, *view, *about, *licenses, *display, *controllers, *display_separator;
+    RWStatus *status;
     struct wl_surface *child;
     struct wl_subsurface *surface;
     uint32_t flags, pending;
@@ -139,8 +141,11 @@ void rewiind_desktop_file_menu(uint64_t handle, uint32_t flags) {
     update_section(&ui.home, rw_home_section(flags));
     gtk_widget_set_visible(ui.display, (flags & RW_HAS_DISPLAY) != 0);
     gtk_widget_set_sensitive(ui.display, !(flags & RW_LOCKED));
+    gtk_widget_set_visible(ui.controllers, (flags & RW_HAS_DISPLAY) != 0);
+    gtk_widget_set_sensitive(ui.controllers, !(flags & RW_LOCKED));
     gtk_widget_set_visible(ui.display_separator, (flags & RW_HAS_DISPLAY) != 0);
     ui.updating = false;
+    rw_status_changed(ui.status);
 }
 
 static void release_keys(void) {
@@ -156,36 +161,20 @@ static void opening(GtkWidget *menu, gpointer data) {
     release_keys();
 }
 
-static void install_titlebar(void) {
+static void install_menu(void) {
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
     gdk_pixbuf_loader_set_size(loader, 96, 96);
     gdk_pixbuf_loader_write(loader, rw_icon, sizeof rw_icon, NULL);
     if (gdk_pixbuf_loader_close(loader, NULL))
         gtk_window_set_icon(GTK_WINDOW(ui.window), gdk_pixbuf_loader_get_pixbuf(loader));
-    g_object_unref(loader);
-
-    GtkWidget *header = gtk_header_bar_new();
-    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
-    gtk_window_set_titlebar(GTK_WINDOW(ui.window), header);
-    ui.settings = gtk_menu_button_new();
-    const char *icon = "preferences-system-symbolic";
-    if (gtk_icon_theme_has_icon(gtk_icon_theme_get_default(), icon)) {
-        gtk_button_set_image(GTK_BUTTON(ui.settings), gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON));
-    } else {
-        gtk_button_set_label(GTK_BUTTON(ui.settings), "Settings");
-    }
-    gtk_widget_set_tooltip_text(ui.settings, "Settings (F10)");
-    atk_object_set_name(gtk_widget_get_accessible(ui.settings), "Settings");
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), ui.settings);
-    gtk_widget_show_all(header);
-
-    GtkWidget *menu = gtk_menu_new();
-    gtk_widget_set_halign(menu, GTK_ALIGN_END);
-    gtk_menu_button_set_popup(GTK_MENU_BUTTON(ui.settings), menu);
+    // Use the desktop's normal window decorations. F10 works without a tray.
+    GtkWidget *menu = ui.menu = gtk_menu_new();
+    gtk_menu_attach_to_widget(GTK_MENU(menu), ui.window, NULL);
     g_signal_connect(menu, "show", G_CALLBACK(opening), NULL);
     add_section(menu, &ui.main, RW_LIBRARY);
     add_section(menu, &ui.home, RW_OUR_HOME);
     ui.display = add_item(menu, "_Display Settings…", G_CALLBACK(select_item), RW_DISPLAY);
+    ui.controllers = add_item(menu, "_Controllers…", G_CALLBACK(select_item), RW_CONTROLLERS);
     ui.display_separator = gtk_separator_menu_item_new();
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), ui.display_separator);
     add_item(menu, "_About ReWiind", G_CALLBACK(information), 0);
@@ -193,6 +182,8 @@ static void install_titlebar(void) {
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     add_item(menu, "_Close Window", G_CALLBACK(select_item), RW_CLOSE);
     gtk_widget_show_all(menu);
+    ui.status = rw_status_open(menu, gtk_window_get_icon(GTK_WINDOW(ui.window)));
+    g_object_unref(loader);
 }
 
 static void pump(void) {
@@ -210,6 +201,8 @@ uint32_t rewiind_desktop_menu_command(uint64_t handle) {
 
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)ui.view != handle) return;
+    rw_status_close(ui.status);
+    if (ui.menu) gtk_widget_destroy(ui.menu);
     if (ui.surface) wl_subsurface_destroy(ui.surface);
     if (ui.child) wl_surface_destroy(ui.child);
     gtk_widget_destroy(ui.window);
@@ -223,7 +216,8 @@ static gboolean keyboard(GtkWidget *widget, GdkEventKey *key, gpointer data) {
         key->hardware_keycode, 0, key->group, &symbol, NULL, NULL, NULL);
     if (symbol == GDK_KEY_F10) {
         if (key->type == GDK_KEY_PRESS)
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.settings), TRUE);
+            gtk_menu_popup_at_widget(GTK_MENU(ui.menu), ui.window, GDK_GRAVITY_NORTH_EAST,
+                                     GDK_GRAVITY_NORTH_EAST, (GdkEvent *)key);
         return TRUE;
     }
     SDL_Scancode code;
@@ -379,7 +373,7 @@ static bool attach_surface(void) {
 
 uint64_t rewiind_desktop_window(const char *title, int width, int height, bool active) {
     ui.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    install_titlebar();
+    install_menu();
     gtk_window_set_title(GTK_WINDOW(ui.window), title);
     gtk_window_set_focus_on_map(GTK_WINDOW(ui.window), active);
     ui.view = gtk_drawing_area_new();
@@ -440,6 +434,8 @@ void rewiind_desktop_rename(uint64_t handle, const char *title) {
 }
 
 void rewiind_desktop_hide(uint64_t handle) {
+    rw_status_close(ui.status);
+    ui.status = NULL;
     gtk_widget_hide(ui.window);
 }
 
@@ -459,5 +455,5 @@ uint64_t rewiind_desktop_frame(uint64_t handle, int *x, int *y, int *width, int 
     return (state & GDK_WINDOW_STATE_FULLSCREEN ? SDL_WINDOW_FULLSCREEN : 0)
         | (state & GDK_WINDOW_STATE_MAXIMIZED ? SDL_WINDOW_MAXIMIZED : 0)
         | (state & GDK_WINDOW_STATE_ICONIFIED ? SDL_WINDOW_MINIMIZED : 0)
-        | (gtk_widget_get_visible(ui.window) ? 0 : SDL_WINDOW_HIDDEN);
+        | (gtk_widget_get_mapped(ui.window) && !(state & GDK_WINDOW_STATE_WITHDRAWN) ? 0 : SDL_WINDOW_HIDDEN);
 }

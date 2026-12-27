@@ -22,11 +22,16 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields bef
 
 [home](../blood/pkg/home) manages the library and launches games. [screens](../blood/pkg/screens) draws the library, settings and HOME screen. [desktop](../blood/pkg/desktop) owns the windows, gamepads, Wii Remotes, phone input and audio. [web](../web) contains the browser page and workers. [web_screens](../blood/pkg/web_screens) connects the shared screens to that page.
 
-The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, regenerate both README images from the repository root.
+The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library releases the Remote before starting a game, then resumes listening when the game closes.
+
+The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, regenerate the README images and the Controllers screenshot from the repository root.
 
 ```sh
 (cd blood && blood build screens_shots.main.main --release -o ../target/shots)
 ./target/shots docs/images readme
+mkdir -p target/controller-previews
+./target/shots target/controller-previews controllers-light
+cp target/controller-previews/set-controls-light.png docs/images/rewiind-controllers.png
 ```
 
 ## Testing changes
@@ -39,6 +44,15 @@ python3 scripts/blood-exports.py --check
 ```
 
 Run `node --test tests/display-filters.test.mjs` to check the browser's display preferences, colour balance and field handling. When testing a CRT change, try a small window, full screen and an increased internal resolution. Switch filters while paused, then switch them off and check the original picture.
+
+To test Linux Bluetooth discovery and pairing without a radio, install Clang, GLib development headers, pkg-config, D-Bus and the Python D-Bus and GObject bindings. Run the [BlueZ test](../tests/bluez-pairing.py) and [tray test](../tests/status-linux.py) on private buses. The tray test also uses Xvfb, xauth and the desktop build dependencies.
+
+```sh
+dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/bluez-pairing.py
+xvfb-run -a dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/status-linux.py
+```
+
+For a hardware check, sync a Wii Remote from the library, navigate with the D-pad, launch a game with **A** and return to the library. Verify that the same Remote works again. Minimize and restore both windows during a graphics test and check that the picture returns.
 
 When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
 
