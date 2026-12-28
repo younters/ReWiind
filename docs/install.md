@@ -1,8 +1,8 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.5-preview.6).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.6-preview.7).
 
-This is a preview. Back up your saves before trying a new version.
+Already have ReWiind? See [how to update](#updating-rewiind) and [how to keep a separate copy of your saves](#saves-and-recovery).
 
 ## Linux
 
@@ -15,14 +15,14 @@ Choose the format for your distribution. The Debian and Fedora packages install 
 Download the Linux `.tar.gz` for your processor. On Omarchy or Arch, install the dependencies once.
 
 ```sh
-sudo pacman -S --needed clang lld curl ca-certificates gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
+sudo pacman -S --needed clang lld curl ca-certificates xdg-utils gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
 ```
 
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
-tar -xzf ReWiind-0.1.5-linux-arm64.tar.gz
-cd ReWiind-0.1.5-linux-arm64
+tar -xzf ReWiind-0.1.6-linux-arm64.tar.gz
+cd ReWiind-0.1.6-linux-arm64
 ./bin/rewiind home
 ```
 
@@ -35,14 +35,14 @@ sudo install -d /usr/local/share/licenses/rewiind
 sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
 ```
 
-On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` and the system’s CA certificates to fetch cover art.
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
 
 ### Debian and Ubuntu
 
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.5-1_amd64.deb
+sudo apt install ./rewiind_0.1.6-1_amd64.deb
 ```
 
 ### Fedora
@@ -50,7 +50,7 @@ sudo apt install ./rewiind_0.1.5-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.5-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.6-1.x86_64.rpm
 ```
 
 ## macOS
@@ -64,6 +64,24 @@ The preview has an ad hoc signature and hasn’t been notarized. macOS may block
 Extract the entire Windows x64 ZIP, then open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. The archive includes Clang and LLD to build games. Use a recent Windows version with a Vulkan 1.3 driver.
 
 This preview is unsigned. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
+
+## Updating ReWiind
+
+If you have Preview 6 or earlier, download Preview 7 from GitHub. Starting with Preview 7, the envelope at the bottom right of the library shows a badge when there’s a new build for your computer.
+
+Open the envelope and choose **View update**. You can read the release notes or open a download in your browser. ReWiind won’t install anything for you.
+
+| Message board | Download choices on Linux ARM64 |
+| --- | --- |
+| [![An update notice with a View update button](images/rewiind-updates.png)](images/rewiind-updates.png) | [![Download buttons for the Linux archive, DEB and RPM, plus Release notes](images/rewiind-downloads.png)](images/rewiind-downloads.png) |
+
+Save your game and quit ReWiind before replacing it. Your [user data](#where-data-lives) stays in place.
+
+- **macOS** — Open the new DMG, drag ReWiind into Applications and choose **Replace**.
+- **Windows** — Extract the entire ZIP into a new folder and launch the new `ReWiind.exe`. Keep your existing `%APPDATA%\ReWiind` folder.
+- **Linux** — Use the [same package format](#linux) you installed. On Omarchy or Arch, extract the new archive and repeat the launcher steps if you installed it in `/usr/local`.
+
+The library checks GitHub once a day for releases, including previews. If the check fails, you can still play and read the last notice. ReWiind tries again after an hour. Select **Check for updates** to check now. Set `REWIIND_NO_UPDATE_CHECK=1` before launching to check only when you ask.
 
 ## Add a game
 
@@ -209,9 +227,17 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 
 ## Saves and recovery
 
-Before switching versions, select the SD card beside the Twin logo in the library. On **Save data**, choose **Back up everything**. Use a game’s own save feature for progress you want to carry between releases. Save slots and resume points depend on the game revision and executable.
+When you first open a newer desktop build, ReWiind makes a local copy of your Wii saves, Miis, default GameCube memory card and settings before launching a game. This works even if you just replaced the app or extracted a ZIP. An empty installation has nothing to back up.
 
-![Save data with Wii and GameCube tabs and Back up everything beside Library](images/rewiind-saves.png)
+To go back, select the SD card beside the Twin logo in the library. On **Save data**, open **Earlier copies**, choose the version you want to undo and confirm. For example, **Before 0.1.6** restores what you had when you first opened 0.1.6.
+
+| Save data | Earlier copies |
+| --- | --- |
+| [![Save data with Back up everything and Earlier copies along the bottom](images/rewiind-saves.png)](images/rewiind-saves.png) | [![The copy from before an update and a separate copy from before a restore](images/rewiind-earlier.png)](images/rewiind-earlier.png) |
+
+ReWiind keeps the latest update backup in `Wii/.save-data-history/updates` under your [user data folder](#where-data-lives). It also keeps up to three copies from before you restored a full backup. If the automatic backup fails, check the message board, free up space if needed and restart ReWiind to retry.
+
+For a copy on another drive, choose **Back up everything** and save the file there. Use **Restore everything** to bring it back. Backups exclude game files, save slots and resume points. Use the game’s own save feature to carry progress between releases.
 
 If a slot looks empty after you switch revisions, open the original disc again. ReWiind keeps each version’s slots separate when their names would collide. If a game couldn’t resume, look for **Earlier place** on its library page. An unreadable resume file may be set aside in the game’s `states` folder under a name beginning with `rejected-`.
 

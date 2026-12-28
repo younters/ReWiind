@@ -30,6 +30,8 @@ The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status ic
 
 The [HOME menu](../blood/pkg/screens/home_page.blood) and the library share the [settings pages](../blood/pkg/screens/settings_view.blood). The [controller layout](../blood/pkg/screens/port_pages.blood) serves the desktop status menu too. When changing a route, check it with a pointer and with the D-pad. Open a player from HOME, edit the assignment and go back. Check the selected family, focus and unsaved changes at each step.
 
+The [release checker](../blood/pkg/home/releases.blood) looks for packages matching the current system. The [Message Board](../blood/pkg/screens/updates.blood) keeps track of unread updates. [Upgrade backups](../blood/pkg/desktop/upgrade.blood) use the same [save data format](../blood/pkg/desktop/save_data.blood) as manual exports.
+
 ## Refresh the screenshots
 
 The [screenshot renderer](../blood/pkg/screens_shots/main.blood) draws the same menus as the desktop app with sample titles and controllers. You don’t need a game or a paired Remote. The [Twin artwork](brand) includes the wordmarks and platform icons.
@@ -53,6 +55,9 @@ cp target/settings-previews/game-set-remotes-light.png docs/images/rewiind-motio
 cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
 cp target/settings-previews/menu-sync-light.png docs/images/rewiind-sync.png
 cp target/settings-previews/saves-light.png docs/images/rewiind-saves.png
+cp target/settings-previews/saves-earlier-light.png docs/images/rewiind-earlier.png
+cp target/settings-previews/messages-update-light.png docs/images/rewiind-updates.png
+cp target/settings-previews/messages-download-light.png docs/images/rewiind-downloads.png
 ```
 
 Compare the [installation guide](install.md) with the new images. Files starting with `set-` show the library. Those starting with `game-set-` show settings during play. The extra Sync button on HOME appears with USB passthrough.
