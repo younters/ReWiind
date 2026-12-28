@@ -72,21 +72,27 @@ This preview is unsigned. Windows on ARM runs the x64 build under emulation. The
 
 ## Settings and menus
 
-Select the ReWiind icon in the system tray on Linux and Windows, or in the Mac menu bar. The menu works in the library and while a game is running. It includes **Display Settings…**, **Controllers…**, the home screen and HOME button options, **About ReWiind** and **Licenses…**.
+In the library, select the Twin logo at the bottom left to open **Settings**. During a game, press **Esc** or the Wii Remote’s **HOME** button. The main buttons include **Settings**. You’ll find **Controller Settings** on the bottom bar, just below the players.
 
-If you can’t see the icon, press **F10** on Linux or Windows, or open **File** on macOS. The Twin button at the bottom left of the library also opens settings.
+| Library settings | In-game HOME menu |
+| --- | --- |
+| [![Library Settings with Controllers at the top right](images/rewiind-settings.png)](images/rewiind-settings.png) | [![HOME with Settings in the middle and Controller Settings below the player cards](images/rewiind-home.png)](images/rewiind-home.png) |
+
+These screenshots use sample titles and devices. Your player cards will show your own controllers.
+
+You can also open **Display Settings…** and **Controllers…** from the ReWiind icon in the system tray on Linux and Windows or the menu bar on macOS. The menu includes home screen and HOME button options, **About ReWiind** and **Licenses…**. If you can’t see the icon, press **F10** on Linux or Windows, or open **File** on macOS.
 
 Under **HOME Button in Games**, choose what a tap of **Esc** or the Wii Remote’s **HOME** button opens. **ReWiind HOME Menu** pauses the game and shows ReWiind’s controls. **Wii HOME Menu** sends the press to the Wii game. Hold either button for a second to reach ReWiind’s menu from there. Use the D-pad to move, **A** to select, **B** to go back and **−** or **+** to turn pages.
 
-Select anywhere on the top bar to resume the game. **B** or **Esc** takes you back one screen at a time. The bottom bar keeps player shortcuts and **Controller Settings** together.
+Select anywhere on the top bar to resume the game. **B** or **Esc** takes you back one screen at a time.
 
 | To do this | From HOME |
 | --- | --- |
 | Switch a player’s controller | Select their player card or open **Controller Settings** and choose a player |
-| Pair a Wii Remote | **Controller Settings → Wii Remotes → Sync Wii Remote** |
+| [Pair a Wii Remote](#wii-remotes-and-motion) | **Controller Settings → Wii Remotes → Sync Wii Remote** |
 | Change button mappings | **Controller Settings → Gamepad buttons** or **Keyboard** |
-| Calibrate the pointer | **Controller Settings → Wii Remotes → Motion & pointer** |
-| Change widescreen, upscaling or CRT | **Settings → Display** |
+| Calibrate the pointer | **Controller Settings → Wii Remotes → Motion & pointer → Calibrate pointer** when available |
+| [Change widescreen, upscaling or CRT](#display-settings) | **Settings → Display** |
 | Show frame rate or game speed | **Settings → Performance stats** |
 | Save or restore a slot | **Save and load**, when the game supports save states |
 
@@ -96,39 +102,60 @@ ReWiind asks the desktop to keep the display awake during active play. Pausing t
 
 ## Display settings
 
-Start with **Graphics accuracy → Play**. If a game has missing effects or a distorted picture, open **Display Settings…** while it’s running, set **Save settings for** to **This game** and try **Exact**. Save and relaunch the game. Exact uses more precise graphics calculations and can reduce the frame rate. This choice is available for native games using the GPU renderer.
+Open **Settings → Display** in the library to change the defaults. To adjust one title, launch it from the library, open **HOME → Settings → Display** and choose **This game** under **Save settings for** before changing anything.
 
-On a computer that shares memory between the CPU and GPU, leave internal resolution at **1×** and anti-aliasing off to keep memory use down. ReWiind releases presentation buffers when you minimize the window. If it can’t allocate the initial GPU rendering buffers, it tries software rendering. The window still needs a working graphics driver. If the game runs out of memory and returns to the library, close other apps and choose **Try again**.
+![Display during a Linux game with This game selected and separate controls for widescreen, upscaling and CRT](images/rewiind-display.png)
+
+Start with **Graphics accuracy → Play**. If a game has missing effects or a distorted picture, try **Exact**. Save and relaunch the game. Exact uses more precise graphics calculations and can reduce the frame rate. This choice is available for native games using the GPU renderer.
+
+On a computer that shares memory between the CPU and GPU, leave **Internal resolution** at **Original** and **Anti-aliasing (MSAA)** off to keep memory use down. Use the page arrows below the settings to find anti-aliasing. ReWiind releases presentation buffers when you minimize the window. If it can’t allocate the initial GPU rendering buffers, it tries software rendering. The window still needs a working graphics driver. If the game runs out of memory and returns to the library, close other apps and choose **Try again**.
 
 **Widescreen (16:9)** is off by default. Leave it off for 4:3 games. ReWiind fits the whole picture in the window and adds black bars where needed. **Internal resolution** changes how much detail the game draws. It doesn’t change the shape of the picture.
 
 Turn widescreen **On** for 16:9 games. Save and restart Wii games so they can read the new screen shape at startup. Some titles also have their own widescreen switch. A game that only draws 4:3 will look stretched at 16:9.
 
-Use **Upscaling** to choose how to enlarge the finished picture. Look for **FSR 1.0 upscaling** on Linux and Windows with Vulkan, or **MetalFX** on supported Macs. These work when the picture is smaller than the available space. If you already render at a high internal resolution, the picture may need to shrink instead.
+Use the arrows on **Upscaling** to choose how to enlarge the finished picture. On Linux and Windows with Vulkan, **FSR 1.0 available** means you can select **FSR 1.0 upscaling**. The value in the middle shows what’s active. On supported Macs, look for **MetalFX Spatial**. Both work when the picture is smaller than the available space.
 
 **CRT effect** is a separate choice on the same page. Compare [Slot mask and Aperture grille](filters.md) on the paused picture before you save.
 
-![Display settings on Linux with separate rows for widescreen, upscaling and CRT](images/rewiind-display.png)
-
 ## Wii Remotes and motion
 
-In the library, select the Twin button, then **Controllers**. During a game, choose **Controller Settings** at the bottom of HOME. Both open the same screen. Real Wii Remotes are on by default. To turn them off, select **Wii Remotes**, change **Real Wii Remotes** to **Off** and save. If a Remote is already paired, wake it by pressing a button.
+You can pair a Wii Remote before starting a game. **Real Wii Remotes** is on by default. If you’ve already paired yours, press a button to wake it.
 
-1. For a new Remote, choose **Wii Remotes → Sync Wii Remote**. This also turns real Remote input back on.
-2. Press the red **SYNC** button under the Remote’s battery cover. On Linux, select **Pair** or **Connect** beside your Remote while the lights flash. On Windows, choose **Add device** in Bluetooth settings. On macOS, allow Bluetooth access if prompted.
-3. Wait for **Wii Remote 1 connected** or another player number. Use the D-pad to move, **A** to select and **B** to go back. Pointing requires a powered sensor bar.
+- **In the library**, select the Twin logo at the bottom left, then **Controllers**.
+- **In a game**, open HOME and select **Controller Settings** on the bottom bar.
 
-![The Controllers screen with the Sync Wii Remote button below the four player slots](images/rewiind-controllers.png)
+If **GameCube** is selected, switch to **Wii Remotes** at the top left. **Sync Wii Remote** is below the four players, on the right. The extra Sync button on the HOME bar only appears with [USB passthrough](#usb-passthrough-on-linux).
 
-Select a player to change their input source, extension or **MotionPlus** setting. A real Remote can use its own accessories. Use **−** or **+** to see more devices. Picking a source brings you back to the player list.
+![Controllers in the library with Wii Remotes selected, Sync Wii Remote on the right and Bluetooth adapter at the bottom](images/rewiind-controllers.png)
 
-![The player picker with the keyboard selected and four real Wii Remotes below it](images/rewiind-player.png)
+### Pair a Remote
 
-For a phone running a DSU app, choose **Connect a phone**. To configure a network controller by hand, open **DSU servers**, add a server and choose its slot. MotionPlus works without DSU. Settings marked **Next launch** take effect when you restart the game.
+On Linux, you can [choose a Bluetooth adapter](#choose-a-bluetooth-adapter-on-linux) before you start.
+
+1. Select **Sync Wii Remote**. This also turns real Remote input back on if you switched it off.
+2. Press the red **SYNC** button under the battery cover. On Linux, choose **Pair** or **Connect** beside your Remote while the lights flash. On Windows, choose **Add device** in Bluetooth settings and select **Nintendo RVL-CNT-01** or **RVL-CNT-01-TR**. On macOS, allow Bluetooth access if prompted.
+3. Wait for **Wii Remote 1 connected** or another player number. Use the D-pad to move, **A** to select and **B** to go back. Pointing with a real Remote requires a powered sensor bar.
+
+![The Sync Wii Remote search on Linux while ReWiind waits for the red SYNC button](images/rewiind-search.png)
+
+### Assign a player and set up motion
+
+Select a player card. Leave **Automatic** selected or pick a device such as **Real Wii Remote 1**. Use **−** or **+** to see more devices. Picking one returns you to the player list. Reopen the card to change **Extension** or **MotionPlus**, then choose **Save**. Changes marked **Next launch** take effect when you restart the game.
+
+![Wii Remote 1 during a game, showing a connected real Remote on page two and the accessory and MotionPlus options below](images/rewiind-player.png)
+
+If the player uses a connected Wii Remote, turn on **Use this Remote’s own accessories** to use the hardware attached to it. This replaces the separate **Extension** and **MotionPlus** choices. MotionPlus works without DSU.
+
+Open **Motion & pointer** on the **Wii Remotes** tab to set gamepad orientation or mouse swing strength. During a game, this page also shows the calibration controls available for your input device.
+
+![Motion and pointer during a game with manual and automatic pointer calibration available](images/rewiind-motion.png)
+
+For a phone running a DSU app, choose **Connect a phone** on the controller screen. To configure a network controller by hand, open **DSU servers**, add a server and choose its slot.
 
 ### Bluetooth on Linux
 
-Use an adapter that supports Classic Bluetooth and turn Bluetooth on. On Omarchy or Arch, install and start BlueZ if needed.
+Use an adapter that supports Classic Bluetooth and turn Bluetooth on. If you see **Bluetooth service unavailable**, start BlueZ and select **Sync again**. On Omarchy or Arch, install and start BlueZ with these commands.
 
 ```sh
 sudo pacman -S --needed bluez bluez-utils
@@ -148,8 +175,13 @@ Disconnect and reconnect the Remote after installing the rule. Run ReWiind as yo
 
 In **Controllers → Wii Remotes**, select **Bluetooth adapter** at the bottom of the screen.
 
-- **Pair using** chooses the adapter for **Sync Wii Remote**. If you use a USB dongle, pick its entry, leave **USB passthrough** off and save. Pair once from the library. This keeps the Remote available to the library between games. If you move the dongle to a different USB port, select it again.
-- **USB passthrough** gives a Wii game exclusive use of a dedicated Bluetooth dongle on the next launch. Other devices on that adapter disconnect. Use a separate adapter if your keyboard or mouse depends on Bluetooth. Save states are unavailable in this mode.
+For ordinary Bluetooth, pick your adapter under **Pair using**, leave **USB passthrough** off and select **Save**. Pair from the library so you can use the Remote between games. If you move a dongle to a different USB port, select it again. If it’s missing, plug it in and choose **Refresh**.
+
+![Linux Bluetooth adapter settings with a USB dongle selected for Pair using and USB passthrough off](images/rewiind-bluetooth.png)
+
+### USB passthrough on Linux
+
+Use **USB passthrough** only if you want a Wii game to take exclusive control of a dedicated Bluetooth dongle. Select the dongle in that row, save and launch the game. Other devices on the same adapter disconnect. Use a separate adapter if your keyboard or mouse depends on Bluetooth. Save states are unavailable in this mode.
 
 With passthrough active, choose **Sync Wii Remote** on the bottom bar of HOME or press **F8**. The button changes to **Sync queued** and the game stays paused. Select the top bar to resume, then press the red **SYNC** button on the Remote. If the game is already running, **F8** starts pairing immediately.
 
@@ -159,9 +191,7 @@ If the last Remote times out, ReWiind waits three seconds for it to reconnect, t
 
 The optional [shared USB helper](shared-radio.md) can keep one Remote connected between the library and a game. It’s experimental and requires a dedicated dongle. For ordinary Bluetooth, use **Pair using**.
 
-![Linux Bluetooth adapter settings showing the system pairing choice and USB passthrough turned off](images/rewiind-bluetooth.png)
-
-If the dongle is missing, plug it in and choose **Refresh**. For passthrough or the shared helper, your account also needs permission to open the USB device. If access is denied, check the vendor and product IDs shown in the picker. For example, for a dedicated adapter with ID `0a12:0001`, put this line in `/etc/udev/rules.d/70-rewiind-dongle.rules`, substituting your own IDs.
+For passthrough or the shared helper, your account also needs permission to open the USB device. If access is denied, check the vendor and product IDs shown in the picker. For a dedicated adapter with ID `0a12:0001`, put this line in `/etc/udev/rules.d/70-rewiind-dongle.rules`, substituting your own IDs.
 
 ```udev
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0a12", ATTR{idProduct}=="0001", TAG+="uaccess"
@@ -179,7 +209,9 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 
 ## Saves and recovery
 
-Use **Save data → Back up everything** in the library before switching versions. Use a game’s own save feature for progress you want to carry between releases. Save slots and resume points depend on the game revision and executable.
+Before switching versions, select the SD card beside the Twin logo in the library. On **Save data**, choose **Back up everything**. Use a game’s own save feature for progress you want to carry between releases. Save slots and resume points depend on the game revision and executable.
+
+![Save data with Wii and GameCube tabs and Back up everything beside Library](images/rewiind-saves.png)
 
 If a slot looks empty after you switch revisions, open the original disc again. ReWiind keeps each version’s slots separate when their names would collide. If a game couldn’t resume, look for **Earlier place** on its library page. An unreadable resume file may be set aside in the game’s `states` folder under a name beginning with `rejected-`.
 

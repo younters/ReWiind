@@ -30,23 +30,32 @@ The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status ic
 
 The [HOME menu](../blood/pkg/screens/home_page.blood) and the library share the [settings pages](../blood/pkg/screens/settings_view.blood). The [controller layout](../blood/pkg/screens/port_pages.blood) serves the desktop status menu too. When changing a route, check it with a pointer and with the D-pad. Open a player from HOME, edit the assignment and go back. Check the selected family, focus and unsaved changes at each step.
 
-The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, run these commands from the repository root. Use Linux for the settings screenshots so the adapter picker and FSR labels match the guide.
+## Refresh the screenshots
+
+The [screenshot renderer](../blood/pkg/screens_shots/main.blood) draws the same menus as the desktop app with sample titles and controllers. You don’t need a game or a paired Remote. The [Twin artwork](brand) includes the wordmarks and platform icons.
+
+After building the desktop app, run these commands from the repository root on Linux. The guide shows the Linux Bluetooth adapter picker and Vulkan upscaling options.
 
 ```sh
-if [ "$(uname -s)" = Linux ]; then
-    export BLOOD_CC="$PWD/scripts/blood-clang"
-    export LIBRARY_PATH="$PWD/blood/pkg/program/lib"
-fi
+export BLOOD_CC="$PWD/scripts/blood-clang"
+export LIBRARY_PATH="$PWD/blood/pkg/program/lib"
 (cd blood && blood build screens_shots.main.main --release --lto thin -o ../target/shots)
 ./target/shots docs/images readme
 mkdir -p target/settings-previews
 ./target/shots target/settings-previews light
+cp target/settings-previews/set-list-light.png docs/images/rewiind-settings.png
+cp target/settings-previews/game-set-display-light.png docs/images/rewiind-display.png
+cp target/settings-previews/set-filters-upscaling-light.png docs/images/rewiind-upscaling.png
 cp target/settings-previews/set-controls-light.png docs/images/rewiind-controllers.png
-cp target/settings-previews/game-set-port-keyboard-light.png docs/images/rewiind-player.png
-cp target/settings-previews/menu-sync-light.png docs/images/rewiind-sync.png
+cp target/settings-previews/set-sync-remotes-light.png docs/images/rewiind-search.png
+cp target/settings-previews/game-set-port-pads-light.png docs/images/rewiind-player.png
+cp target/settings-previews/game-set-remotes-light.png docs/images/rewiind-motion.png
 cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
-cp target/settings-previews/set-display-light.png docs/images/rewiind-display.png
+cp target/settings-previews/menu-sync-light.png docs/images/rewiind-sync.png
+cp target/settings-previews/saves-light.png docs/images/rewiind-saves.png
 ```
+
+Compare the [installation guide](install.md) with the new images. Files starting with `set-` show the library. Those starting with `game-set-` show settings during play. The extra Sync button on HOME appears with USB passthrough.
 
 ## Testing changes
 
