@@ -60,7 +60,9 @@ enum {
 @property (assign) BOOL closed;
 @end
 
-extern bool rewiind_bt_wants_sync(void);
+// The command-line build has no Sync button. The desktop screens supply
+// the live request flag in remote_search.c.
+__attribute__((weak)) bool rewiind_bt_wants_sync(void) { return false; }
 
 @interface ReWiindBluetooth : NSObject <IOBluetoothDeviceInquiryDelegate>
 @property (strong) IOBluetoothUserNotification *connections;
