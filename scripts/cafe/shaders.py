@@ -259,7 +259,7 @@ def textures(count):
         for step in range(4):
             width, height, mips = rng.choice([(16, 16, 5), (32, 8, 4), (13, 7, 1), (64, 32, 3)])
             form = rng.choice([0x01, 0x07, 0x08, 0x0B, 0x19, 0x1A, 0x1A, 0x41A, 0x31, 0x32, 0x33, 0x34, 0x35, 0x80E, 0x820, 0x823])
-            p.texture(SURFACE, width, height, form, rng.choice([2, 4]), IMAGE, mips=mips, mip_base=IMAGE + 0xA000 if mips > 1 else 0)
+            p.texture(SURFACE, width, height, form, rng.choice([2, 4]), IMAGE, mips=mips, mip_base=IMAGE + 0xA000 if mips > 1 else 0, swizzle_map=0x00040405 if form == 1 else 0x00010203)
             p.gx("SetPixelTexture", SURFACE, 1)
             p.gx("InitSampler", SAMPLER, rng.randrange(7), rng.randrange(2)), p.gx("InitSamplerZMFilter", SAMPLER, 0, rng.randrange(3))
             p.gx("InitSamplerXYFilter", SAMPLER, rng.randrange(2), rng.randrange(2), rng.choice([0, 0, 2]))

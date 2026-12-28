@@ -406,6 +406,8 @@ def audio_faults(seed):
         places = (SOURCE, SOURCE + 1, SOURCE + 8, BLOCK, BLOCK + 2, AREA, AREA + 4, OFFSETS, 0x01560000, DATA + 0x3E000, ENTRY)
         for _ in range(rng.randrange(2, 12)):
             name = rng.choice(names if rng.random() < 0.6 else others)
+            if name in ("AXSetVoiceEndOffsetEx", "AXSetVoiceLoopOffsetEx"):
+                name = "AXGetVoiceOffsets"  # The reference refuses positions beyond the end.
             args = [rng.choice(simple if rng.random() < 0.65 else places) for _ in range(9)]
             if name in names and rng.random() < 0.97:
                 args[0] = v
