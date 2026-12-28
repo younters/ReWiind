@@ -14,7 +14,7 @@ python3.13 -m venv .venv-radio
 
 In the library, open Controllers → Wii Remotes → Sync Wii Remote. Press the red SYNC button under the battery cover. Only put the intended Remote in sync mode. The helper connects to the first responding Nintendo Wii Remote model it recognizes. It does not save pairing information across launches. Close the app to release the dongle. Launch normally to return to the saved Linux pairing or passthrough settings.
 
-A timeout after input prompts one attempt to reconnect to the same Remote. If needed, choose Sync Wii Remote from Controllers again. The helper logs gaps longer than 80 ms between incoming HID reports. A gap can also occur when the Remote changes reporting mode.
+A timeout after input prompts up to three attempts to reconnect to the same Remote. Press a button to wake it during recovery. If needed, choose Sync Wii Remote from Controllers again. The helper logs gaps longer than 80 ms between incoming HID reports. A gap can also occur when the Remote changes reporting mode.
 
 For a separate check of passthrough, run the regular launcher with `REWIIND_INPUT_TIMING=1 REWIIND_WII_USB_TRACE=1`. The log includes gaps between USB ACL packets, incoming queue depth and main loop stalls over 50 ms. Stalls print at game exit. These observations do not measure end-to-end input latency.
 

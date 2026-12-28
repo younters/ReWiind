@@ -73,9 +73,11 @@ async def test(folder):
     await recovery.open_channels("remote", "Nintendo RVL-CNT-01", pairing=True)
     assert device.pairing_peer is None
     recovery.input(b"\xa1\x30\x00\x08")
+    device.connect_classic.side_effect = [ConnectionError(), conn]
     recovery.disconnected(8)
     assert recovery.name is None
-    await asyncio.wait_for(recovery.retry, 3)
+    await asyncio.wait_for(recovery.retry, 5)
+    assert device.connect_classic.await_count == 3
     assert modes == ["remote", None]
     assert recovery.name == "Nintendo RVL-CNT-01"
     assert recovery.host.connect_interrupt_channel.await_count == 2

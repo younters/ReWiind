@@ -110,6 +110,7 @@ class Radio:
         self.host = Host(device)
         self.host.on(self.host.EVENT_INTERRUPT_DATA, self.input)
         self.searching = asyncio.Lock()
+        self.last_status = 0
         self.last = 0
         self.count = 0
 
@@ -134,6 +135,10 @@ class Radio:
             self.count += 1
             if self.count == 1:
                 logging.info("First Remote input")
+            if os.getenv("REWIIND_INPUT_TIMING") and now - self.last_status >= 10:
+                self.last_status = now
+                logging.info("Remote reports=%d subscribers=%d at_ms=%d",
+                             self.count, len(self.clients), now * 1000)
             self.notify(b'\x02' + data[1:])
 
     def announce(self):
@@ -149,14 +154,19 @@ class Radio:
         self.notify(b'\x03')
 
     async def reconnect(self, peer, name):
-        await asyncio.sleep(1)
-        async with self.searching:
-            if self.name or self.stopping:
-                return
-            try:
-                await asyncio.wait_for(self.open_channels(peer, name), 8)
-            except Exception as exc:
-                logging.info("Reconnect failed (%s). Select Sync Wii Remote to retry.", type(exc).__name__)
+        # A sleeping Remote may only become reachable after a button press.
+        # Release the lock between attempts so manual SYNC takes priority.
+        for attempt in range(1, 4):
+            await asyncio.sleep(1)
+            async with self.searching:
+                if self.name or self.stopping:
+                    return
+                try:
+                    await asyncio.wait_for(self.open_channels(peer, name), 8)
+                    return
+                except Exception as exc:
+                    logging.info("Reconnect %d/3 failed (%s)", attempt, type(exc).__name__)
+        logging.info("Select Sync Wii Remote to retry.")
 
     async def connect(self):
         # Prioritize HID devices, but require the exact model name for all classes.
@@ -227,6 +237,9 @@ class Radio:
     async def sync(self, client):
         async with self.searching:
             if not self.name:
+                if self.retry and not self.retry.done():
+                    self.retry.cancel()
+                    await asyncio.gather(self.retry, return_exceptions=True)
                 client.send(bytes([SEARCH]))
                 try:
                     await asyncio.wait_for(self.connect(), 25)
