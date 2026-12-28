@@ -190,7 +190,7 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
         // The keyboard plays the player the port settings give it (spec 06d), player 1 by default.
         const keyboard = slot === (motion.keyboardSlot ?? 0);
         const external = (source, mask) => keyboard ? gate.readMask(source, mask ?? 0) : mask ?? 0;
-        // With the Rune shell, HOME opens its HOME screen instead of reaching the guest.
+        // HOME belongs to the site's menu even when it uses the HTML fallback.
         const home = motion.shellHome ? ~REMOTE.home : ~0;
         const phoneRemote = external("phone:remote", phone && phone.remote & home);
         const phoneNunchuk = external("phone:nunchuk", phone?.nunchukButtons);
@@ -399,6 +399,7 @@ async function main() {
     let gameName;
     try { gameName = JSON.parse(localStorage.getItem("rewiind-banner:" + location.pathname.split("/").at(-2)))?.name; } catch { /* its number */ }
     const phones = phoneHost({
+        menu: embedded ? ui["game-menu"] : undefined,
         game: {
             console: String(build.console).toLowerCase() === "gamecube" ? "gamecube" : "wii",
             title: gameName ?? build.title ?? build.id,
@@ -1214,6 +1215,7 @@ async function main() {
         }
         renderMenu();
         ui["game-menu"].hidden = !show;
+        if (embedded && show) phones.panelShown(true);
         setPaused(show);
         if (show) ui["menu-actions"].querySelector("button")?.focus({ preventScroll: true });
         else activeScreen().focus({ preventScroll: true });
@@ -1264,15 +1266,15 @@ async function main() {
             button.onclick = actions[action];
             ui["menu-actions"].append(button);
         }
-        if (running) ui["menu-actions"].append(...presentRemotes().map(extensionButton));
-        if (phones.available) {
+        if (running && build.console !== "GameCube") ui["menu-actions"].append(...presentRemotes().map(extensionButton));
+        if (phones.available && !embedded) {
             const button = document.createElement("button");
             button.id = "menu-phone";
             button.textContent = "Connect a phone";
             button.onclick = () => phones.showCode();
             ui["menu-actions"].append(button);
         }
-        if (dsu.available) {
+        if (dsu.available && !embedded) {
             const button = document.createElement("button");
             button.textContent = "DSU motion app";
             button.onclick = () => phones.showDsu();
@@ -1532,7 +1534,7 @@ async function main() {
         gate.pressed = false;
         pressedControls(pads, learned, held, picturePoint(cursor), pointerButtons, bindings, input, scratch, control, gate, {
             now, swing: swingState(), remotes: remoteMotion, extensions: effectiveExtensions, phones: phoneSlots, dsu: targets,
-            shellHome: !!shell, keyboardSlot: routed.keyboardSlot,
+            shellHome: !!shell || embedded, keyboardSlot: routed.keyboardSlot,
         });
         if (gate.pressed && calibration.stage === "probing") sendCalibration("cancel");
         // The in-game menu opens on a Home or Guide hold (spec 09 section 5).
@@ -1584,7 +1586,10 @@ async function main() {
         // Opening it samples the input again, where this press is no new one.
         const isNew = remoteHome && !remoteHomeHeld;
         remoteHomeHeld = remoteHome;
-        if (shell && running && isNew) shell.toggle();
+        if (running && isNew) {
+            if (shell) shell.toggle();
+            else if (embedded) showMenu(!menuOpen());
+        }
         // The Rune HOME screen takes the controllers while open, mapped as on the desktop; a
         // Remote pointing at it moves the hand cursor and its A clicks.
         if (shell?.isOpen() && document.visibilityState !== "hidden") {

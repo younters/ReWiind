@@ -13,9 +13,9 @@ const STALE_MS = 500;
 
 // `game`: { console: "wii" | "gamecube", title } sent to phones, or undefined on the site's
 // home menu (the phones show a Remote). `changed` runs whenever input arrives.
-export function phoneHost({ game, changed = () => {} } = {}) {
+export function phoneHost({ game, changed = () => {}, menu } = {}) {
     const peers = new Map();
-    const panel = buildPanel();
+    const panel = buildPanel(menu);
     const dsu = dsuHost({ changed, mount: section => panel.body.append(section) });
     let room, link, closed = false;
 
@@ -284,7 +284,7 @@ function element(tag, properties = {}, ...children) {
     return node;
 }
 
-function buildPanel() {
+function buildPanel(menu) {
     const aside = element("aside", { id: "phone-panel", hidden: true });
     aside.setAttribute("aria-label", "Phone controller");
     const toggle = element("button", { type: "button", className: "phone-toggle" }, "Phone controller");
@@ -307,9 +307,12 @@ function buildPanel() {
         expanded = value;
         body.hidden = !expanded;
         aside.dataset.expanded = String(expanded);
+        toggle.setAttribute("aria-expanded", String(expanded));
     };
     toggle.onclick = () => expand(!expanded);
-    const mount = () => document.body.append(aside);
+    // Embedded games keep pairing inside the pause menu, including when WebGPU is unavailable.
+    expand(!menu);
+    const mount = () => (menu ?? document.body).append(aside);
     if (document.body) mount(); else addEventListener("DOMContentLoaded", mount, { once: true });
     return {
         body,
