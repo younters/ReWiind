@@ -7,7 +7,7 @@ enum call {
     APPLY_DISPLAY, WINDOW_FIELD, COMMANDS, CONFIGURE, CHECK_FIELD, TAKE_PIPELINE_DESCRIPTION,
     DESCRIPTION_WORDS, WARM_PIPELINE, SERVICE_PIPELINES, GENERAL_DRAWS, TAKE_DISPLAY, FIELD_CYCLE, FIELD_WIDE,
     FIELD_NATIVE_SIZE, FREE_FIELD, SHOWN_SIZE, SHOW, FIELDS_SETTLED, SET_OBSERVATION, TAKE_OBSERVATION,
-    OBSERVATION_LENGTH, CAPTURE, PEEK, COPY,
+    OBSERVATION_LENGTH, CAPTURE, PEEK, COPY, DRAWS,
 };
 
 double rewiind_webgpu_call(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f);
@@ -54,6 +54,7 @@ uint32_t EXPORT(rewiind_gpu_description_words)(void) { return (uint32_t)CALL(DES
 void EXPORT(rewiind_gpu_warm_pipeline)(uint32_t words) { CALL(WARM_PIPELINE, words, 0, 0, 0, 0, 0); }
 void EXPORT(rewiind_gpu_service_pipelines)(void) { CALL(SERVICE_PIPELINES, 0, 0, 0, 0, 0, 0); }
 double EXPORT(rewiind_gpu_general_draws)(void) { return CALL(GENERAL_DRAWS, 0, 0, 0, 0, 0, 0); }
+double EXPORT(rewiind_gpu_draws)(void) { return CALL(DRAWS, 0, 0, 0, 0, 0, 0); }
 uint32_t EXPORT(rewiind_gpu_take_display)(void) { return (uint32_t)CALL(TAKE_DISPLAY, 0, 0, 0, 0, 0, 0); }
 double EXPORT(rewiind_gpu_field_cycle)(uint32_t id) { return CALL(FIELD_CYCLE, id, 0, 0, 0, 0, 0); }
 uint32_t EXPORT(rewiind_gpu_field_wide)(uint32_t id) { return (uint32_t)CALL(FIELD_WIDE, id, 0, 0, 0, 0, 0); }

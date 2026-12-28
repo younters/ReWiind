@@ -59,7 +59,9 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
             lit ||= bright > bytes.length / 997 / 100;
         };
         const looked = () => {
-            drawn = lit || sent > A_FEW_COMMANDS && sent < WHOLE_PICTURE;
+            // A complete GX scene can be a single triangle. Count actual draws
+            // too, keeping the byte checks for games that write pixels directly.
+            drawn = lit || sent > A_FEW_COMMANDS && sent < WHOLE_PICTURE || renderer.draws() > 0;
             sent = 0;
             lit = false;
             if (drawn) postMessage({ type: "drawn" });
@@ -158,6 +160,7 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
                     first = true;
                     drawn = false;
                     sent = 0;
+                    lit = false;
                     scheduler.reset(launch?.frame_pacing ?? "default");
                     hz = launch?.hz;
                     if (launch) pictureFilter = launch;
