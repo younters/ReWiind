@@ -10,11 +10,13 @@ ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your d
 
 ## Getting started
 
-[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.5-preview.6) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements. Before updating, [back up your saves](docs/install.md#saves-and-recovery).
+[Download Preview 7](https://github.com/younters/ReWiind/releases/tag/v0.1.6-preview.7) for [Linux](docs/install.md#linux), [Apple Silicon Macs](docs/install.md#macos) or [Windows x64](docs/install.md#windows). On Windows, choose **Setup** for a Start menu shortcut or **ZIP** for a portable copy.
 
 Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
 
 During play, press **Esc** or **HOME** to open the [in-game menu](docs/install.md#settings-and-menus). Choose **Controller Settings** at the bottom to pair a Wii Remote or assign a device to each player. Select the top bar to resume.
+
+The envelope in the library tells you about [new versions](docs/install.md#updating-rewiind). When you first open an update, ReWiind [backs up your saves and settings](docs/install.md#saves-and-recovery).
 
 ## What works
 

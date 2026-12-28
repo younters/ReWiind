@@ -113,11 +113,13 @@ def build_windows(args, build):
         run(sys.executable, "scripts/package.py", "windows", args.package, "--binary", exe,
             "--sdl", args.target_dir / "SDL3.dll", "--sdl-license", sdl / "share/licenses/SDL3/LICENSE.txt",
             "--toolchain", toolchain)
+        archive = ROOT / "target/packages" / f"ReWiind-{args.package}-windows-x86_64.zip"
+        run(sys.executable, "scripts/windows/installer.py", archive)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", metavar="VERSION", help="Also make the portable ZIP, including the game compiler.")
+    parser.add_argument("--package", metavar="VERSION", help="Also make the Windows installer and portable ZIP.")
     parser.add_argument("--cache", type=Path, default=ROOT / "target/windows/downloads")
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))

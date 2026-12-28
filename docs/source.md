@@ -17,7 +17,7 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, sc
 
 ### Choosing a backend
 
-- On x86-64 Windows and Linux, ReWiind [generates LLVM IR](../blood/pkg/recompiler/llvm.blood). Clang compiles it to native machine code. The Windows ZIP includes the compiler. On Linux, install Clang and LLD through your package manager.
+- On x86-64 Windows and Linux, ReWiind [generates LLVM IR](../blood/pkg/recompiler/llvm.blood). Clang compiles it to native machine code. Both Windows downloads include Clang and LLD. On Linux, install them through your package manager.
 - On Apple Silicon and ARM64 Linux, [ReWiind’s code generator](../blood/pkg/codegen) handles native game libraries. Clang compiles functions it can’t handle. See [native.blood](../blood/pkg/recompiler/native.blood) for compiler selection.
 - For [browser builds](web.md), [wasm_emit](../blood/pkg/wasm_emit) writes WebAssembly objects directly. [The web build command](../blood/pkg/commands/web.blood) links them to the runtime with `wasm-ld`. The [web demo](web-demo.md) does the same inside the browser.
 - The [optional Wasmtime adapter](../crates/wasm-engine) runs WebAssembly games in the desktop app. Native game builds and browser playback work without it. Build it with `cargo build --locked --release -p rewiind-wasm-engine` and set `REWIIND_WASM_ENGINE` to the resulting dynamic library. Both hosts use the [same module interface](wasm-host-abi.md).
@@ -29,6 +29,8 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, sc
 The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library stops reading input while the game is running. On Linux, it keeps a passive HID handle open during the switch so the system can keep the Remote connected. USB passthrough is separate. The game claims the dongle on startup and returns it to Linux on exit.
 
 The [HOME menu](../blood/pkg/screens/home_page.blood) and the library share the [settings pages](../blood/pkg/screens/settings_view.blood). The [controller layout](../blood/pkg/screens/port_pages.blood) serves the desktop status menu too. When changing a route, check it with a pointer and with the D-pad. Open a player from HOME, edit the assignment and go back. Check the selected family, focus and unsaved changes at each step.
+
+The [release checker](../blood/pkg/home/releases.blood) looks for packages matching the current system. The [Message Board](../blood/pkg/screens/updates.blood) keeps track of unread updates. [Upgrade backups](../blood/pkg/desktop/upgrade.blood) use the same [save data format](../blood/pkg/desktop/save_data.blood) as manual exports.
 
 ## Refresh the screenshots
 
@@ -53,6 +55,9 @@ cp target/settings-previews/game-set-remotes-light.png docs/images/rewiind-motio
 cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
 cp target/settings-previews/menu-sync-light.png docs/images/rewiind-sync.png
 cp target/settings-previews/saves-light.png docs/images/rewiind-saves.png
+cp target/settings-previews/saves-earlier-light.png docs/images/rewiind-earlier.png
+cp target/settings-previews/messages-update-light.png docs/images/rewiind-updates.png
+cp target/settings-previews/messages-download-light.png docs/images/rewiind-downloads.png
 ```
 
 Compare the [installation guide](install.md) with the new images. Files starting with `set-` show the library. Those starting with `game-set-` show settings during play. The extra Sync button on HOME appears with USB passthrough.
