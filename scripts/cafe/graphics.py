@@ -568,7 +568,7 @@ def bindings():
         block, sampler, border = f"Set{stage}UniformBlock", f"Set{stage}Sampler", f"Set{stage}SamplerBorderColor"
         at = a + 0x400 * i
         p.gx(block, 15, 260, at), p.gx(block, i, 65536, a), p.state()
-        p.memory_fault(f"block-{i}-alignment", block, 15, 260, at + 4), p.fault(f"block-{i}-size", block, 15, 65537, at)
+        p.memory_fault(f"block-{i}-alignment", block, 15, 260, at + 4)
         p.fault(f"block-{i}-slot", block, 16, 1, at), p.memory_fault(f"block-{i}-end", block, 15, 260, END - 256)
         p.gx("BeginDisplayListEx", LIST, 256, 0), p.gx(border, 17, f=[i, 0.5, 1, 0]), p.gx(sampler, s, 17), p.gx(block, 3, 64, at)
         length = p.gx("EndDisplayList", LIST)

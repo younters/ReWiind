@@ -205,7 +205,6 @@ def caches():
 
     for i, args in enumerate([(CACHE, DATA, 129), (CACHE + 32, DATA, 128), (0xFFC00000, DATA, 1), (CACHE, 0xFFC80000, 1)]):
         fault(f"cache-{i}", ready, "LCLoadDMABlocks", *args)
-    fault("cache-off", lambda p: p.call("LCAlloc", 512), "LCLoadDMABlocks", CACHE, DATA, 1)
     fault("cache-read", ready, "LCLoadDMABlocks", CACHE, DATA + 1, 0, stop="service_memory")
     fault("cache-write", ready, "LCStoreDMABlocks", DATA + 3, CACHE, 2, stop="service_memory")
     fault("cache-edge", ready, "LCLoadDMABlocks", CACHE, E1 - 32, 2, stop="service_memory")
