@@ -156,7 +156,7 @@ def account():
             act(p, "IsSlotOccupied", slot), act(p, "GetMiiEx", DATA + 0x400, slot), act(p, "GetUuidEx", DATA + 0x500, slot)
             act(p, "GetParentalControlSlotNoEx", DATA + 0x520, slot), act(p, "GetSimpleAddressIdEx", DATA + 0x530, slot)
             act(p, "GetTransferableIdEx", DATA + 0x540 + 8 * (slot & 15), 0x1234, slot)
-        for name in ("GetMii__", "GetMiiName", "GetCountry", "GetTimeZoneId", "GetUuid__", "GetAccountId"):
+        for name in ("GetMii__", "GetMiiName", "GetCountry", "GetTimeZoneId", "GetUuid__"):
             act(p, name, DATA + 0x600)
         for name in ("AcquireIndependentServiceToken__Q2_2nn3actFPcPCc", "AcquireIndependentServiceToken__Q2_2nn3actFPcPCcUibT4"):
             act(p, name, DATA + 0x800, TEXT), act(p, name, DATA + 0x800, DATA + 0x380)
@@ -411,8 +411,9 @@ def random_accounts(seed):
               "UploadParamBase": at(19) + at(28), "UploadedDataBase": at(16), "DownloadedCommunityData": [FREE + 0x20000], "DownloadedPostData": [FREE + 0x20000], "": [TEXT, COUNT, 0] + [DATA + 0x4000 + 0x140 * n for n in range(20)]}
     modules = [("nn_boss",), ("nn_fp", "nn_nfp", "nn_act"), ("nn_olv",), ("nn_boss", "nn_fp", "nn_olv")][seed % 4]
     r = random.Random(seed)
-    # Destroying the shared objects or allocating in a loop would end most programs early.
-    names = [k for k in symbols(*modules) if SLOTS[k] < SINCE and (":__dt__" not in k and "Finalize" not in k or r.random() < .1)]
+    # Destroying the shared objects or allocating in a loop would end most programs early. The
+    # reference fails for the network name of a local user.
+    names = [k for k in symbols(*modules) if SLOTS[k] < SINCE and ":GetAccountId__" not in k and (":__dt__" not in k and "Finalize" not in k or r.random() < .1)]
     sweep("accounts", names, places, [0, 0, 1, 1, 2, 4, 5, 96, 100, 112, USER, 0xFFFFFFFF], seed, 60, prepare, routines=targets, ranges=((FREE, 0x100),))
 
 
