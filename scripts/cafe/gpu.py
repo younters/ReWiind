@@ -138,6 +138,19 @@ def cleared():
         p.gx("DrawEx", 4, 12, 13, 1), p.gx("QueryEnd", 0, shaders.QUERY), show(p), p.done(f"cleared-{name}")
 
 
+def reused():
+    """Draw, let the program write into the same memory without a word to the GPU, then see all of it in another layout."""
+    for name, at, size in (("nothing", 0, 0), ("piece", 0x100, 0x100), ("words", 0x240, 8), ("end", 0x700, 0x100)):
+        p = Scene(depth=0)
+        p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 4, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("DrawDone")
+        if size:
+            p.fill(graphics.COLOUR + at, 0xE7, size)
+        other = SHOWN + 0x400
+        p.surface(other, p.width, p.height, 0x1A, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
+        p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+        p.frames.append(0x1A), p.done(f"reused-{name}")
+
+
 def run(exe, path, renderer, folder, frames, limit):
     folder.mkdir(parents=True, exist_ok=True)
     report = folder / "report.json"
@@ -204,7 +217,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, reused):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)

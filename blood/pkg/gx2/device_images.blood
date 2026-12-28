@@ -20,6 +20,12 @@ struct Surface {
     print: Option<u64> = .None
     /// The version of the memory that the print is of.
     seen: u64 = 0
+    /// Hashes of the memory below in pieces, from when the GPU drew last. 0 is a piece that the guest
+    /// wrote to after that. Only one that is dirty needs them.
+    pieces: Vec<u64> = []
+    /// The version of the memory that they are of, and the submission that took them.
+    pieced: u64 = 0
+    taken: u64 = 0
     /// Clears that wait for the next pass.
     colour: Option<[f32; 4]> = .None
     depth: Option<f32> = .None
@@ -76,6 +82,71 @@ fn Gpu.look(mut g: Gpu, mut memory: cafe.Memory, i: u64) -> u64 needs { std.sys.
     if g.surfaces[i].print is .Some(print) { if g.surfaces[i].seen == seen { return print } }
     g.surfaces[i].seen = seen
     g.sample(memory, at.base, at.size)
+}
+
+/// A line of the guest's cache, which is what it writes to memory at a time.
+const PIECE: u32 = 32
+
+fn hash_piece(bytes: [u8], at: u64) -> u64 {
+    if at + 32 > bytes.len { return std.hash.wyhash(bytes[at..bytes.len], 1) | 1 }
+    let half = std.hash.wymix(std.bytes.load_u64_le(bytes, at) ^ 0xa076_1d64_78bd_642f, std.bytes.load_u64_le(bytes, at + 8) ^ 0xe703_7ed1_a0b4_28db)
+    std.hash.wymix(half ^ std.bytes.load_u64_le(bytes, at + 16) ^ 0x8ebc_6af0_9c88_c6e3, std.bytes.load_u64_le(bytes, at + 24) ^ 0x5899_65cc_7537_4cc3) | 1
+}
+
+/// Go through the pieces of the memory below a surface that may have changed. `known` are the
+/// hashes from before, and the answer is those of now, with the places of the pieces that differ.
+fn Gpu.compare(mut g: Gpu, mut memory: cafe.Memory, i: u64) -> (Vec<u64>, Vec<u64>) needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let at = g.surfaces[i].image.storage
+    let count = (at.size.to_u64() + PIECE.to_u64() - 1) / PIECE.to_u64()
+    let bytes = memory.span(at.base, at.size)
+    let all = g.surfaces[i].pieces.len() != count
+    let hashes: Vec<u64> = if all { Vec.filled(count, 0u64) } else { g.surfaces[i].pieces.clone() }
+    let other: Vec<u64> = []
+    let newer = true
+    for k in 0..count {
+        let start = at.base + k.to_u32() * PIECE
+        if k == 0 || start & 4095 < PIECE { newer = memory.newer_than(start, g.surfaces[i].pieced) }
+        if !all && !newer && hashes[k] != 0 { continue }
+        let hash = hash_piece(bytes, k * PIECE.to_u64())
+        if hash != hashes[k] { hashes[k] = hash; other.push(k) }
+        g.counts.hashed += PIECE.to_u64()
+    }
+    g.counts.hashing += std.sys.Clock.now() - began
+    (move hashes, move other)
+}
+
+/// Due when the GPU draws to a surface: what the guest wrote below it until now is old, and what it
+/// writes from now on is not.
+fn Gpu.take(mut g: Gpu, mut memory: cafe.Memory, i: u64) needs { std.sys.Clock } {
+    if g.surfaces[i].dirty && g.surfaces[i].taken == g.serial && g.surfaces[i].pieces.len() != 0 { return }
+    let at = g.surfaces[i].image.storage
+    g.surfaces[i].taken = g.serial
+    if is_aperture(at.base) { return }
+    let version = memory.version_of(at.base, at.size)
+    if g.surfaces[i].pieces.len() != 0 && g.surfaces[i].pieced == version && g.surfaces[i].dirty { return }
+    let (hashes, _) = g.compare(mut memory, i)
+    g.surfaces[i].pieces = move hashes
+    g.surfaces[i].pieced = version
+}
+
+/// The pieces below a surface that the guest wrote to after the GPU drew. No announcement is due for
+/// them: the memory may have another use by now.
+fn Gpu.rewritten(mut g: Gpu, mut memory: cafe.Memory, i: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let at = g.surfaces[i].image.storage
+    if g.surfaces[i].pieces.len() == 0 || memory.version_of(at.base, at.size) == g.surfaces[i].pieced && !g.surfaces[i].pieces.any({ h => h == 0 }) { return [] }
+    let (_, other) = g.compare(mut memory, i)
+    other
+}
+
+/// Store the pixels of a surface, but not over what the guest wrote since.
+fn put_back(mut memory: cafe.Memory, at: cafe.graphics.Binding, mut bytes: Vec<u8>, kept: [u64]) {
+    for k in kept {
+        let start = k * PIECE.to_u64()
+        let end = std.num.min(start + PIECE.to_u64(), bytes.len())
+        let _ = std.slice.copy_bytes(mut bytes[start..end], memory.span(at.base, at.size)[start..end])
+    }
+    if !memory.settle(at.base, bytes) { let _ = memory.write(at.base, bytes) }
 }
 
 /// An image as plain rows, for an upload.
@@ -176,7 +247,9 @@ fn Gpu.refresh(mut g: Gpu, mut memory: cafe.Memory, i: u64) needs { metal.Sys, C
     }
     if !load { return }
     let sources = g.unwritten(mut memory, at.base, at.size)
-    if kernel(g.surfaces[i]) is .Some(_) && !sources.any({ s => kernel(g.surfaces[s]).is_none() }) {
+    let direct = kernel(g.surfaces[i]) is .Some(_) && !sources.any({ s => kernel(g.surfaces[s]).is_none() })
+    if direct { for s in sources { if g.rewritten(mut memory, s).len() != 0 { direct = false; break } } }
+    if direct {
         // What a surface without gaps covers needs no guest bytes.
         let covered = sources.any({ s => covers(g.surfaces[s].image, at.base, at.size) })
         let guest = if covered { g.room(at.size.to_u64())? } else { g.place(memory.span(at.base, at.size), 0)? }
@@ -258,6 +331,11 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
     g.settle_results(mut memory, base, size)
     let chosen = g.unwritten(mut memory, base, size)
     if chosen.len() == 0 { return }
+    let kept: Vec<Vec<u64>> = []
+    for i in 0..g.surfaces.len() {
+        let at = g.surfaces[i].image.storage
+        kept.push(if g.surfaces[i].dirty && chosen.any({ c => touches(g.surfaces[c].image, at.base, at.size) }) { g.rewritten(mut memory, i) } else { [] })
+    }
     let places: Vec<Place> = []
     try {
         // Each has what older ones left below it.
@@ -270,7 +348,7 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
             places.push(guest)
         }
     } catch { Unsupported { .. } => places.clear() }
-    if places.len() != chosen.len() { g.store_slowly(mut memory, chosen) } else {
+    if places.len() != chosen.len() { g.store_slowly(mut memory, chosen, kept) } else {
         g.submit()
         g.counts.waits += 1
         g.queue.wait(g.queue.submitted)
@@ -278,7 +356,7 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
             let at = g.surfaces[chosen[k]].image.storage
             let bytes = Vec.zeroed_u8(at.size.to_u64())
             let _ = metal.Sys.copy_out(mut bytes, places[k].address, at.size.to_u64())
-            if !memory.settle(at.base, bytes) { let _ = memory.write(at.base, bytes) }
+            put_back(mut memory, at, mut bytes, kept[chosen[k]])
         }
     }
     for i in chosen {
@@ -288,7 +366,15 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
     }
     for i in 0..g.surfaces.len() {
         let at = g.surfaces[i].image.storage
-        if chosen.any({ c => touches(g.surfaces[c].image, at.base, at.size) }) { g.surfaces[i].print = .Some(g.look(mut memory, i)) }
+        if !chosen.any({ c => touches(g.surfaces[c].image, at.base, at.size) }) { continue }
+        g.surfaces[i].print = .Some(g.look(mut memory, i))
+        if !g.surfaces[i].dirty || g.surfaces[i].pieces.len() == 0 { continue }
+        // The bytes of older surfaces are below it now, and those of the guest stay the guest's.
+        let version = memory.version_of(at.base, at.size)
+        let (hashes, _) = g.compare(mut memory, i)
+        for k in kept[i] { hashes[k] = 0 }
+        g.surfaces[i].pieces = move hashes
+        g.surfaces[i].pieced = version
     }
     for t in 0..g.textures.len() {
         for (b, n) in g.textures[t].images { if chosen.any({ c => touches(g.surfaces[c].image, b, n) }) { g.textures[t].suspect = true } }
@@ -296,7 +382,7 @@ fn Gpu.store(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32) needs { 
 }
 
 /// The same with the CPU rearranging the pixels, for layouts and formats that have no program.
-fn Gpu.store_slowly(mut g: Gpu, mut memory: cafe.Memory, chosen: [u64]) needs { metal.Sys, Calls, std.sys.Clock } {
+fn Gpu.store_slowly(mut g: Gpu, mut memory: cafe.Memory, chosen: [u64], kept: [Vec<u64>]) needs { metal.Sys, Calls, std.sys.Clock } {
     let found: Vec<(u64, Vec<(metal.Obj, u64)>)> = []
     for i in chosen {
         let settled = try g.settle(i)
@@ -348,7 +434,7 @@ fn Gpu.store_slowly(mut g: Gpu, mut memory: cafe.Memory, chosen: [u64]) needs { 
             tile(mut bytes, image, z, how, rows, stencil)
         }
         for b in 0..found[k].1.len() { metal.Sys.release(found[k].1[b].0) }
-        if !memory.settle(storage.base, bytes) { let _ = memory.write(storage.base, bytes) }
+        put_back(mut memory, storage, mut bytes, kept[i])
     }
 }
 

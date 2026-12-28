@@ -144,6 +144,7 @@ def halves(*values):
 
 
 SOURCE, OFFSETS, SENDS, BLOCK, AREA = DATA + 0x6000, DATA + 0x7000, DATA + 0x7800, DATA + 0x7900, DATA + 0x10000
+RATE = DATA + 0x7F00
 STEREO = words(0x80000000, 0x40000000, 0x20000000, 0x10000000, 0x60000100, 0x4000FF80, 0, 0, 0x30000000, 0, 0, 0,
                0x20000000, 0, 0, 0, 0x10000000, 0, 0, 0, 0x08000000, 0, 0, 0)
 DUMP = 0x4E800020
@@ -398,6 +399,7 @@ def audio_faults(seed):
         p.put(SOURCE, bytes(b & 0x3F if i % 8 == 0 else b for i, b in enumerate(rng.randbytes(2000))))
         p.put(SENDS, STEREO)
         p.put(BLOCK, words(10 << 16 | 1, 0, 100, 5, SOURCE, 0x00010002, 0x00030004) + rng.randbytes(64))
+        p.put(RATE, words(7 << 16 | 0x1234, 0x8000 << 16 | 0xFFF0, 0x00100020, 0x00300000))
         p.call("AXInit")
         p.call("MIXInit")
         v = voice(p, rng, rng.choice((0, 10, 25)))
@@ -414,6 +416,8 @@ def audio_faults(seed):
                 if rng.random() < 0.9:
                     args[1] = rng.choice(places[:8:2]) if name.endswith(pointers) else rng.choice((0, 1, 1, 2, 40))
                     args[2:4] = rng.choice((0, 1)), rng.choice((BLOCK, SENDS))
+            if name == "AXSetVoiceSrc" and args[1] in places:
+                args[1] = RATE  # The reference refuses rates above eight.
             p.call(name, *args)
             if rng.random() < 0.3:
                 p.sleep(FRAME)
