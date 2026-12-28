@@ -71,6 +71,7 @@ On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file
 | `--config FILE` | Take the key and controller bindings and the volume from this file instead of the Wii settings. |
 | `--volume N`, `--mute`, `--no-audio` | Loudness from 0 to 1, silence, or no sound output at all. |
 | `--vpad-state RECORD` | Add one recorded GamePad state, as with `run`. If there are any, they replace the input of the player. |
+| `--wiimote-state RECORD` | Add one recorded state of a Wii Remote, as with `run`. |
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
@@ -88,7 +89,18 @@ A controller's buttons go by their place, and both stick presses count. The keyb
 | Presses of the left and right stick | U, O |
 | Touch screen | Click or drag on the GamePad's picture |
 
-F2 goes to the next layout.
+F2 goes to the next layout, and F3 changes what the keyboard, the mouse and the first controller are.
+
+### Wii Remotes
+
+Up to four players can hold a Wii Remote beside the GamePad. The devices and the choices for each player are those of Wii games, from **Controllers** in the library:
+
+- A real Wii Remote is there as soon as it connects, with its Nunchuk, Classic Controller and MotionPlus, its motor and its player light. Pointing needs a sensor bar below the television.
+- A phone or another controller on the network plays the Remote that its settings name.
+- The second to fourth controller play the Remotes of players 2 to 4.
+- F3 makes the keyboard, the mouse and the first controller the Remote of player 1, and F3 again makes them the GamePad. Until the first F3, and without a real Remote or a phone, player 1 has no Remote.
+
+As a Remote, the keyboard and the mouse work as in Wii games: the mouse points at the television, its buttons are A and B, and the Remote swings with the mouse while the space bar is held. The Remote then tells the title how it turns, as one with MotionPlus. A click on the GamePad's screen still touches it. The sound of the Remote's own speaker is not played yet.
 
 With the layout `windows`, the television stays in the main window and the GamePad gets a second one. It opens next to the main window or below it if the display has room for both, else on another display or over the corner of the main window. Each window can be moved, resized and made fullscreen on its own, on any display, and keeps the shape of its picture. The mouse touches the screen only in the GamePad window, while the keyboard and controllers work whichever of the two is in front. Closing the GamePad window goes back to the layout from before; closing the main window ends the play. A window that is covered, minimized or slow does not hold up the other one or the title. During one play the GamePad window opens again where it was. This layout needs Metal.
 
