@@ -10,9 +10,9 @@ Run `uname -m` if you’re unsure which package to download. The names `aarch64`
 
 Choose the format for your distribution. The Debian and Fedora packages install dependencies and add **ReWiind** to the launcher. All Linux builds need a Vulkan 1.3 driver. If some game titles show boxes, install a font such as Noto Sans CJK.
 
-### Omarchy, Arch Linux and other distributions
+### Arch and others
 
-Download the Linux `.tar.gz` for your processor. On Omarchy or Arch, install the dependencies once.
+Download the Linux `.tar.gz` for your processor. On Arch, install the dependencies once.
 
 ```sh
 sudo pacman -S --needed clang lld curl ca-certificates xdg-utils gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
@@ -85,7 +85,7 @@ Save your game and quit ReWiind before replacing it. Your [user data](#where-dat
 
 - **macOS** — Open the new DMG, drag ReWiind into Applications and choose **Replace**.
 - **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. In Preview 7, choose **Release notes** to find Setup on GitHub. The in-app download button offers the ZIP.
-- **Linux** — Use the [same package format](#linux) you installed. On Omarchy or Arch, extract the new archive and repeat the launcher steps if you installed it in `/usr/local`.
+- **Linux** — Use the [same package format](#linux) you installed. For a tarball, extract the new archive. If you installed ReWiind in `/usr/local`, repeat the [launcher steps](#arch-and-others).
 
 The library checks GitHub once a day for releases, including previews. If the check fails, you can still play and read the last notice. ReWiind tries again after an hour. Select **Check for updates** to check now. Set `REWIIND_NO_UPDATE_CHECK=1` before launching to check only when you ask.
 
@@ -179,7 +179,7 @@ For a phone running a DSU app, choose **Connect a phone** on the controller scre
 
 ### Bluetooth on Linux
 
-Use an adapter that supports Classic Bluetooth and turn Bluetooth on. If you see **Bluetooth service unavailable**, start BlueZ and select **Sync again**. On Omarchy or Arch, install and start BlueZ with these commands.
+Use an adapter that supports Classic Bluetooth and turn Bluetooth on. If you see **Bluetooth service unavailable**, start BlueZ and select **Sync again**. On Arch, install and start BlueZ with these commands.
 
 ```sh
 sudo pacman -S --needed bluez bluez-utils
