@@ -18,6 +18,20 @@ Radio = module["Radio"]
 async def test(folder):
     from bumble import hci
     host = module["ClassicHost"]()
+    # Replay the old Remote's standalone hint on both HID channels.
+    received = []
+    host.on("l2cap_pdu", lambda handle, cid, pdu: received.append(pdu))
+    link = Mock(handle=1)
+    for channel in (0x40, 0x41):
+        request = bytes([4, 1, 8, 0, channel, 0, 0, 0]) + bytes.fromhex("80 02 20 03")
+        host.on_l2cap_pdu(link, 1, request)
+        assert received[-1] == bytes([4, 1, 4, 0, channel, 0, 0, 0])
+        host.on_l2cap_pdu(link, channel, request)
+        assert received[-1] == request
+        mtu = request[:8] + bytes.fromhex("01 02 a0 02")
+        host.on_l2cap_pdu(link, 1, mtu)
+        assert received[-1] == mtu
+
     device = module["ClassicDevice"](host=host)
     answers = []
     device.on(device.EVENT_INQUIRY_RESULT, lambda addr, cod, *_: answers.append(cod))
@@ -42,7 +56,7 @@ async def test(folder):
     device.request_remote_name = AsyncMock(side_effect=["Other", "Nintendo RVL-CNT-01"])
     simulated.open_channels = AsyncMock()
     await asyncio.wait_for(simulated.connect(), 1)
-    simulated.open_channels.assert_awaited_once_with("remote", "Nintendo RVL-CNT-01")
+    simulated.open_channels.assert_awaited_once_with("remote", "Nintendo RVL-CNT-01", pairing=True)
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
     output = folder / "radio.so"
     subprocess.run(["cc", "-std=gnu17", "-fPIC", "-shared", "-Wall", "-Werror",

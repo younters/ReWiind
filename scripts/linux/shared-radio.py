@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from bumble.device import Device, DeviceConfiguration
-from bumble import hci
+from bumble import hci, utils
 from bumble.hid import Host
 from bumble.host import Host as HciHost
 from bumble.transport import open_transport
@@ -46,6 +46,23 @@ def transport_for(key):
 
 
 class ClassicHost(HciHost):
+    def send_hci_packet(self, packet):
+        # Use the legacy Classic first-fragment flag on the dedicated adapter.
+        if isinstance(packet, hci.HCI_AclDataPacket) and packet.pb_flag == 0:
+            packet.pb_flag = 2
+        super().send_hci_packet(packet)
+
+    def on_l2cap_pdu(self, connection, cid, pdu):
+        # RVL-CNT-01 sends an optional type-0 hint (80 02 20 03).
+        # Bumble rejects it as UNKNOWN_OPTIONS and the Remote never retries.
+        # Strip only this standalone hint from a complete Configure Request.
+        if (cid == 1 and len(pdu) == 12 and pdu[0] == 4
+                and pdu[2:4] == b"\x08\x00"
+                and pdu[6:] == bytes.fromhex("00 00 80 02 20 03")):
+            logging.info("Ignoring optional Wii Remote configuration hint")
+            pdu = pdu[:2] + b"\x04\x00" + pdu[4:8]
+        super().on_l2cap_pdu(connection, cid, pdu)
+
     # Bumble 0.0.236 handles extended and RSSI results but does not forward
     # the plain Inquiry Result event (0x02) used in standard inquiry mode.
     def on_hci_inquiry_result_event(self, event):
@@ -54,6 +71,23 @@ class ClassicHost(HciHost):
 
 
 class ClassicDevice(Device):
+    pairing_peer = None
+
+    async def get_link_key(self, address):
+        if address == self.pairing_peer:
+            return None
+        return await super().get_link_key(address)
+
+    def on_pin_code_request(self, address):
+        if self.pairing_peer is None or address != self.pairing_peer:
+            return super().on_pin_code_request(address)
+        # Red-button pairing uses the host's public Bluetooth address in
+        # controller byte order. It is a binary field, not a UTF-8 string.
+        logging.info("Handling Wii Remote legacy pairing")
+        utils.AsyncRunner.spawn(self.send_sync_command(
+            hci.HCI_PIN_Code_Request_Reply_Command(
+                bd_addr=address, pin_code_length=6, pin_code=bytes(self.public_address))))
+
     async def start_discovery(self, auto_restart=True):
         # Keep auto-restarts in the same mode as the initial inquiry.
         await self.send_sync_command(hci.HCI_Write_Inquiry_Mode_Command(
@@ -163,14 +197,23 @@ class Radio:
             self.device.remove_listener(self.device.EVENT_INQUIRY_RESULT, found)
             logging.info("Search ended with %d replies, %d peripheral replies", answers, peripherals)
         logging.info("Found %s", name)
-        await self.open_channels(address, name)
+        await self.open_channels(address, name, pairing=True)
 
-    async def open_channels(self, address, name):
+    async def open_channels(self, address, name, pairing=False):
+        logging.info("Opening Classic link")
         connection = await self.device.connect_classic(address, timeout=6)
         connection.on(connection.EVENT_DISCONNECTION, self.disconnected)
         try:
-            await self.host.connect_control_channel()
-            await self.host.connect_interrupt_channel()
+            logging.info("Classic link open, authenticating")
+            self.device.pairing_peer = address if pairing else None
+            try:
+                await asyncio.wait_for(connection.authenticate(), 6)
+            finally:
+                self.device.pairing_peer = None
+            logging.info("Authenticated, opening control channel")
+            await asyncio.wait_for(self.host.connect_control_channel(), 5)
+            logging.info("Control ready, opening interrupt channel")
+            await asyncio.wait_for(self.host.connect_interrupt_channel(), 5)
         except BaseException:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(connection.disconnect(), 2)
