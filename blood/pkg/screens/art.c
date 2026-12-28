@@ -13,9 +13,6 @@ static const uint8_t dock[] = {
 static const uint8_t twin[] = {
 #embed "art/twin.png"
 };
-static const uint8_t house[] = {
-#embed "art/house.png"
-};
 static const uint8_t lines[] = {
 #embed "art/lines.png"
 };
@@ -40,7 +37,7 @@ static const uint8_t hand_press[] = {
 };
 
 static const struct { const uint8_t *data; uint64_t size; } all[] = {
-    {arrow, sizeof arrow}, {disc, sizeof disc}, {dock, sizeof dock}, {twin, sizeof twin}, {house, sizeof house},
+    {arrow, sizeof arrow}, {disc, sizeof disc}, {dock, sizeof dock}, {twin, sizeof twin},
     {lines, sizeof lines}, {mail, sizeof mail}, {options, sizeof options}, {sd, sizeof sd},
     {hand_point, sizeof hand_point}, {hand_select, sizeof hand_select}, {hand_press, sizeof hand_press},
 };

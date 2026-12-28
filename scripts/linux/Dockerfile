@@ -1,8 +1,9 @@
-# Build a local test archive from a Git snapshot. See docs/packaging.md.
+# Build Linux packages from a Git snapshot. See docs/packaging.md.
 FROM rust:1.100.1-slim AS builder
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential ca-certificates clang curl desktop-file-utils git lld llvm pkg-config python3 \
-    libsdl3-dev liblzma-dev libbz2-dev zlib1g-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+    rpm zstd \
+    libsdl3-dev libgtk-3-dev liblzma-dev zlib1g-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Debian's asm headers can be symlinks into /usr/lib/linux/uapi. Blood 0.0.20 checks
@@ -18,13 +19,14 @@ RUN case "$TARGETARCH" in \
     "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-$arch.tar.gz" \
     && echo "$digest  /tmp/blood.tar.gz" | sha256sum -c - \
     && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz
-ENV PATH="/opt/blood:${PATH}"
+ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
 WORKDIR /work/rewiind
 COPY . .
 RUN ./scripts/build.sh
 ARG VERSION
 RUN desktop-file-validate scripts/linux/io.github.younters.ReWiind.desktop \
     && python3 scripts/package.py linux "$VERSION" \
+    && python3 scripts/linux/installers.py target/packages/ReWiind-*-linux-*.tar.gz \
     && cd target/packages && sha256sum -c *.sha256
 
 FROM scratch

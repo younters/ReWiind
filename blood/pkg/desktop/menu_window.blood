@@ -21,9 +21,9 @@ pub struct MenuPost {
     /// The window is to close, which it may once the task is through with it.
     leaves: bool = false
     busy: bool = false
-    /// Sheets shown, and whether the window took the last.
+    asleep: bool = false
+    /// Sheets shown.
     pub shown: u64 = 0
-    pub taken: bool = true
 }
 
 /// Opens it, for the main thread after `start_sdl`.
@@ -41,6 +41,7 @@ pub fn MenuWindow.open(how: Opening, post: std.sync.Shared<std.sync.Mutex<MenuPo
     }
     post.with_mutex { mut p =>
         p.leaves = false
+        p.asleep = false
         p.busy = true
     }
     let _ = calls.try_send(())
@@ -110,6 +111,14 @@ priv fn Shell.scale(s: Shell) -> f64 needs { AppKit, SdlVideo } { if std.os.targ
 
 pub fn MenuWindow.area(w: MenuWindow) -> [u32; 2] needs { AppKit, SdlVideo } { w.shell.area() }
 
+pub fn MenuWindow.shares_memory(w: MenuWindow) -> bool { w.end.driver() is .Some(d) && !d.is_discrete }
+
+/// Keep the current page and artwork but return window-sized allocations.
+pub fn sleep_menu(post: std.sync.Shared<std.sync.Mutex<MenuPost>>, calls: std.sync.Channel<()>, asleep: bool) {
+    post.with_mutex { mut p => p.asleep = asleep }
+    let _ = calls.try_send(())
+}
+
 /// Where it is now.
 pub fn MenuWindow.frame(mut w: MenuWindow) -> WindowFrame needs { AppKit, SdlVideo } { w.shell.frame() }
 
@@ -122,6 +131,13 @@ pub fn MenuWindow.system_look(w: MenuWindow) -> SystemLook needs { AppKit, SdlVi
 /// Whether anything of it is to be seen.
 pub fn MenuWindow.shows(w: MenuWindow) -> bool needs { AppKit, SdlVideo } { if std.os.target() is .MacOs { w.shell.mac[0].shows() } else { w.shell.other[0].shows() } }
 
+/// Only the Mac library uses a full-size content view under native window controls.
+/// SDL and game windows keep their title bars outside the drawable area.
+pub fn MenuWindow.title_inset(w: MenuWindow) -> f32 needs { AppKit } {
+    if !(std.os.target() is .MacOs) { return 0.0 }
+    w.shell.mac[0].title_inset()
+}
+
 /// Keeps presses in this rectangle, in points, from moving the window by its title bar.
 pub fn MenuWindow.keep_presses(mut w: MenuWindow, r: [f64; 4]) { if std.os.target() is .MacOs { w.shell.mac[0].kept = r } }
 
@@ -130,7 +146,11 @@ pub fn MenuWindow.handle(w: MenuWindow) -> u64 { if std.os.target() is .MacOs { 
 
 /// Shows the system's arrow, or takes it away while a page draws its own.
 pub fn MenuWindow.show_cursor(mut w: MenuWindow, on: bool) needs { AppKit, SdlVideo } {
-    if std.os.target() is .MacOs { w.shell.mac[0].show_cursor(on) } else { let _ = if on { SdlVideo.show_cursor() } else { SdlVideo.hide_cursor() } }
+    if std.os.target() is .MacOs { w.shell.mac[0].show_cursor(on) } else { SdlVideo.cursor(on) }
+}
+
+pub fn MenuWindow.set_file_menu(w: MenuWindow, menu: FileMenu) needs { AppKit, SdlVideo } {
+    if std.os.target() is .MacOs { AppKit.file_menu(w.handle(), menu.flags()) } else { SdlVideo.file_menu(w.handle(), menu.flags()) }
 }
 
 pub fn MenuWindow.next(mut w: MenuWindow) -> Option<WindowEvent> needs { AppKit, SdlVideo, std.Unsafe } { if std.os.target() is .MacOs { w.shell.mac[0].next() } else { w.shell.other[0].next() } }
@@ -176,17 +196,30 @@ pub fn serve_menu(end: MenuEnd, post: std.sync.Shared<std.sync.Mutex<MenuPost>>,
     let d = gpu.Device.new()
     let presenter = gpu.Presenter.new(mut d)
     let s = MenuScreen { d: move d, presenter: move presenter }
-    s.painter.prepare(OVERLAID)
+    s.painter.prepare(if end is .Vulkan { .. } { .Bgra8 } else { OVERLAID })
+    let pending: Option<sheet.Sheet> = .None
+    let asleep = false
     loop {
-        let (leaves, news, next) = post.with_mutex { mut p => (p.leaves, std.mem.replace(mut p.news, []), std.mem.replace(mut p.next, .None)) }
-        s.painter.hear(news)
+        let (leaves, hidden, news, next) = post.with_mutex { mut p =>
+            (p.leaves, p.asleep, std.mem.replace(mut p.news, []), std.mem.replace(mut p.next, .None))
+        }
         if leaves { break }
-        if next is .Some(page) {
-            let taken = s.show(end, page)
-            post.with_mutex { mut p =>
-                p.shown += 1
-                p.taken = taken
+        s.painter.hear(news)
+        if next.is_some() { pending = move next }
+        if hidden && !asleep && end is .Vulkan { gpu: own, canvas } {
+            canvas.with_mutex { mut c => c.presenter.suspend() }
+            own.with_mutex { mut v => v[0].reduce_memory() }
+        }
+        asleep = hidden
+        if !hidden && pending is .Some(page) {
+            if s.show(end, page) {
+                post.with_mutex { mut p => p.shown += 1 }
+                pending = .None
+                continue
             }
+            // A static page may get no input after a refusal. Redraw it as
+            // soon as the window can take it, even if the pointer stays still.
+            if calls.recv_timeout(100_000_000) is .Err(.Closed) { break }
         } else { try { calls.recv()? } catch { std.sync.ChannelClosed { .. } => break } }
     }
     if std.mem.replace(mut s.page, .None) is .Some(old) { s.d.drop(old.id) }
@@ -220,7 +253,24 @@ priv fn MenuScreen.show(mut s: MenuScreen, end: MenuEnd, page: sheet.Sheet) -> b
         }
         .Vulkan { gpu: own, canvas } => {
             if is_new { own.with_mutex { mut v => v[0].configure_surface(page.size[0], page.size[1]) } }
-            let target = s.draw(page)
+            // The painter supports BGRA. Drawing straight into the Vulkan
+            // surface saves a second full-size texture and a full-screen pass.
+            if !s.painter.ready() {
+                s.painter.send()
+                s.d.destroy_retired()
+                return false
+            }
+            let target = gfx.Gpu.acquire_surface()
+            if target.is_none() {
+                s.painter.send()
+                s.d.destroy_retired()
+                return false
+            }
+            if s.painter.draw(page, target, .Bgra8, [0.0, 0.0, 0.0, 1.0], []) == 0 {
+                gfx.Gpu.release_surface(target)
+                s.d.destroy_retired()
+                return false
+            }
             let taken = canvas.with_mutex { mut c => c.show(own, target) }
             gfx.Gpu.release_surface(target)
             s.d.destroy_retired()

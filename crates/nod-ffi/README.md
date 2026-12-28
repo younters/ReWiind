@@ -1,23 +1,25 @@
-# rewiind-nod-ffi
+# ReWiind disc reader
 
-A C ABI over the `nod` disc reader, for `blood/pkg/disc`. It opens the images, reads and decrypts Wii
-partitions, and decrypts the contents of WADs. The common keys stay inside nod and title keys inside
-this library: no function returns either. Blood checks the structure and the hashes of WADs.
+This crate lets [the Blood disc package](../../blood/pkg/disc) call the Rust `nod` library through a C interface. It reads disc images, Wii partitions and WAD contents. Blood checks the WAD structure and hashes.
 
-    cargo build --release -p rewiind-nod-ffi [--target wasm32-unknown-unknown]
+The [desktop build](../../docs/build.md) and [browser runtime build](../../docs/web.md) compile the adapter automatically. To build just the static library, run one of these commands from the repository root.
 
-makes `librewiind_nod_ffi.a`.
+```sh
+cargo build --locked --release -p rewiind-nod-ffi
+cargo build --locked --release -p rewiind-nod-ffi --target wasm32-unknown-unknown
+```
 
-## Conventions
+The output is `librewiind_nod_ffi.a` in the selected target’s release directory.
 
-- Names start with `rewiind_nodffi_`. `blood/pkg/disc/nod.blood` declares them; change both together.
-- Functions with a status return 0, 1 for an error or 2 for a panic, and those that open an image
-  return its handle, or 0. `error_kind` and `error_copy` then tell the error, on the same thread and
-  before the next call. The texts are those the Rust disc crate shows.
-- A handle belongs to one thread at a time. `keep` gives it to a group, and closing the group closes
-  its images. Zero-length buffers may be null.
-- `open_page` is only there for WebAssembly. It reads with `rewiind_page_read` and
-  `rewiind_page_size`, which the page supplies.
-- For WebAssembly nod has no compression, and WIA and RVZ trap, as nod reads the clock for each of
-  their blocks. The Rust web build has the same limits. Any panic traps there.
-- For WebAssembly Rust allocates with Blood's `blood_alloc`, so the library links only into Blood.
+## Calling the adapter
+
+- Keep functions named `rewiind_nodffi_*` in sync with [their Blood declarations](../../blood/pkg/disc/nod.blood).
+- Status codes are 0 for success, 1 for an error and 2 for a Rust panic. An open call returns a handle or 0 on failure. Read `error_kind` and `error_copy` on the same thread before the next call.
+- Use each handle on one thread at a time. After `keep` assigns an image to a group, closing the group closes the image. A zero-length buffer may be null.
+- Keys stay inside the reader. The adapter exposes no function that returns them.
+
+## WebAssembly
+
+`open_page` uses `rewiind_page_read` and `rewiind_page_size` to read from the host. The WebAssembly build uses Blood’s `blood_alloc`, so it must link with the Blood runtime. A Rust panic traps the module.
+
+Use a plain ISO in the browser file picker. This build omits the compression libraries, and WIA and RVZ reads can trap when the reader asks for a clock. A desktop host can provide decoded bytes instead.

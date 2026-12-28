@@ -17,7 +17,7 @@ export function fitPicture(width, height, lines, wide, whole) {
     return { x: Math.floor((width - w) / 2), y: Math.floor((height - h) / 2), w, h };
 }
 
-function axis(source, output, filter) {
+function axis(source, output, filter, bias = 0) {
     const footprint = source / output;
     return Array.from({ length: output }, (_, index) => {
         const centre = (index + 0.5) * source / output;
@@ -35,7 +35,8 @@ function axis(source, output, filter) {
             ? boundary - 1 + clamp((centre - boundary) / footprint + 0.5, 0, 1) : centre - 0.5;
         const at = clamp(position, 0, source - 1);
         const first = Math.floor(at);
-        const next = at - first;
+        const t = at - first;
+        const next = bias ? mix(t, smooth(t), bias) : t;
         if (!next) return { first, weights: [1] };
         return { first, weights: [1 - next, next] };
     });
@@ -156,12 +157,115 @@ function filterSpatial(rgb, width, xAxis, yAxis, image, stride, x, y, sharpness,
 }
 
 // A plan is reused across fields and rebuilt on size, aspect or filter changes.
-export function filterPlan(width, height, outputWidth, outputHeight, wide, filter, whole = false) {
+export function crtStrength(value) {
+    return value === "strong" ? 1.45 : value === "light" ? 0.55 : 1;
+}
+
+const smooth = t => t * t * (3 - 2 * t);
+const fade = (v, lo, hi) => smooth(clamp((v - lo) / (hi - lo), 0, 1));
+
+// The same pixel-integrated beam and screen-pixel mask as shader/crt.blood.
+// Compute the repeating geometry once per canvas size, never once per field.
+function crtPlan(kind, strength, width, height, w, h) {
+    const tv = kind === "tv";
+    const scale = h / height;
+    const phase = 0.25 * (1 - fade(scale, 2, 3));
+    const depth = (tv ? 0.45 : 0.60) * strength;
+    const integral = edge => {
+        const q = edge - Math.floor(edge);
+        return q * q * q * (10 + q * (6 * q - 15)) - q;
+    };
+    const beam = Float32Array.from({ length: h }, (_, y) =>
+        (integral((y + 1) / scale + phase) - integral(y / scale + phase)) * scale * fade(scale, 1.65, 2.75));
+    const pitch = w >= 2400 && h >= 1800 ? 2 : 1;
+    const mask = (tv ? 0.1 : 0.13) * strength * fade(w, 560, 1320);
+    const join = (tv ? 0.025 : 0) * strength * fade(w, 560, 1320);
+    // Four possible phosphor states. Bit 0 selects the bright stripe and bit 1 a slot join.
+    const stripes = Array.from({ length: tv ? 4 : 1 }, (_, row) => {
+        const pattern = new Uint8Array(w * 3);
+        for (let x = 0; x < w; x++) {
+            const column = Math.floor(x / pitch);
+            const slot = (row + 2 * Math.floor(column / 3)) % 4 === 3 ? 2 : 0;
+            pattern.fill(slot, x * 3, x * 3 + 3);
+            pattern[x * 3 + column % 3]++;
+        }
+        return pattern;
+    });
+    // Most output rows repeat the same few beam phases. Cache their light response
+    // by luma, highlight level and stripe instead of doing gamma math per output pixel.
+    const response = new Map();
+    const tables = Array.from(beam, coverage => {
+        const phase = Math.round(coverage * 64);
+        if (response.has(phase)) return response.get(phase);
+        const lut = new Uint16Array(32 * 16 * 4);
+        for (let i = 0; i < lut.length; i++) {
+            const brightness = ((i >> 6) + 0.5) / 32;
+            const peak = ((i >> 2 & 15) + 0.5) / 16;
+            const line = 1 + phase / 64 * Math.min(0.88, depth * (1 - 0.68 * brightness));
+            const stripe = 1 + (i & 1 ? 2 : -1) * mask + (i & 2 ? -3 : 1) * join;
+            const room = 1 - 0.8 * fade(peak, 0.70, 1);
+            lut[i] = Math.round(16384 * (1 + room * (line * stripe - 1)) ** (1 / 2.2));
+        }
+        response.set(phase, lut);
+        return lut;
+    });
+    const signal = new Uint8ClampedArray(width * height * 3);
+    const colour = tv ? 0.36 : 0.045;
+    const light = tv ? 0.13 : 0.025;
+    const stride = width * 3;
+    return {
+        bias: tv ? 0.25 : 0.88,
+        // Spread colour and a little of the TV's light at signal resolution.
+        prepare(rgb) {
+            for (let row = 0; row < height; row++) {
+                const up = row ? -stride : 0, down = row + 1 < height ? stride : 0;
+                for (let x = 0, i = row * stride; x < width; x++, i += 3) {
+                    const a = x ? i - 3 : i, b = x + 1 < width ? i + 3 : i;
+                    const luma = 0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2];
+                    const delta = 0.5 * (0.299 * (rgb[a] + rgb[b]) + 0.587 * (rgb[a + 1] + rgb[b + 1])
+                        + 0.114 * (rgb[a + 2] + rgb[b + 2])) - luma;
+                    for (let c = 0; c < 3; c++) {
+                        const centre = rgb[i + c], side = (rgb[a + c] + rgb[b + c]) * 0.5;
+                        const v = clamp(centre + strength * (colour * (side - centre) + (light - colour) * delta), 0, 255);
+                        if (tv) {
+                            const glass = (rgb[a + up + c] ** 2 + rgb[b + up + c] ** 2
+                                + rgb[a + down + c] ** 2 + rgb[b + down + c] ** 2) * 0.25;
+                            signal[i + c] = Math.sqrt(mix(v * v, glass, strength * 0.024));
+                        } else signal[i + c] = v;
+                    }
+                }
+            }
+            return signal;
+        },
+        finish(rgba, stride, x, y) {
+            for (let row = 0; row < h; row++) {
+                const pattern = stripes[Math.floor(row / pitch) % stripes.length];
+                const table = tables[row];
+                const start = ((row + y) * stride + x) * 4;
+                for (let i = start, j = 0; i < start + w * 4; i += 4, j += 3) {
+                    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+                    const luma = (77 * r + 150 * g + 29 * b) >> 11;
+                    const peak = Math.max(r, g, b) >> 4;
+                    const at = (luma << 6) | (peak << 2);
+                    rgba[i] = (r * table[at + pattern[j]] + 8192) >> 14;
+                    rgba[i + 1] = (g * table[at + pattern[j + 1]] + 8192) >> 14;
+                    rgba[i + 2] = (b * table[at + pattern[j + 2]] + 8192) >> 14;
+                }
+            }
+        },
+    };
+}
+
+export function filterPlan(width, height, outputWidth, outputHeight, wide, filter, whole = false, preset = "off", strength = 1) {
     const { x, y, w, h } = fitPicture(outputWidth, outputHeight, height, wide, whole);
+    const crt = preset === "off" ? undefined : crtPlan(preset, strength, width, height, w, h);
+    // Scale the signal first. Only the CRT mask and beam use output pixels.
+    const bias = crt && filter === sharp && w >= width && h >= height ? crt.bias : 0;
+    if (bias) filter = bilinear;
     if (filter === sharp && w % width === 0 && h % height === 0) filter = nearest;
     if (filter === spatial && (w < width || h < height)) filter = bilinear;
     if (w === width && h === height) filter = nearest;
-    const xAxis = axis(width, w, filter), yAxis = axis(height, h, filter);
+    const xAxis = axis(width, w, filter, bias), yAxis = axis(height, h, filter, bias);
     const horizontal = filter === nearest || filter === spatial ? undefined : new Float32Array(w * height * 3);
     const spatialCache = filter === spatial ? {
         light: new Float32Array(width * height), packed: new Uint32Array(width * height),
@@ -169,6 +273,7 @@ export function filterPlan(width, height, outputWidth, outputHeight, wide, filte
 
     return {
         draw(rgb, rgba, sharpness) {
+            if (crt) rgb = crt.prepare(rgb);
             if (filter === nearest) {
                 let targetRow = y;
                 for (const row of yAxis) {
@@ -187,24 +292,26 @@ export function filterPlan(width, height, outputWidth, outputHeight, wide, filte
             } else {
                 separable(rgb, width, height, xAxis, yAxis, rgba, outputWidth, x, y, horizontal);
             }
+            if (crt) crt.finish(rgba, outputWidth, x, y);
         },
     };
 }
 
 export function softwarePresenter(canvas) {
     const context = canvas.getContext("2d", { alpha: false });
-    let retained, plan, image, planKey, woven;
-    let filter = sharp, sharpness = 0.5, whole = false;
+    let retained, plan, image, planKey, woven, fixedWide;
+    let filter = sharp, sharpness = 0.5, whole = false, preset = "off", strength = 1;
 
     function draw() {
         if (!retained || !canvas.width || !canvas.height) return;
         const { width, height: fieldHeight, flags, rgb, previous } = retained;
-        const wide = Boolean(flags & 4);
+        const wide = fixedWide ?? Boolean(flags & 4);
         const height = previous ? fieldHeight * 2 : fieldHeight;
-        const key = [width, height, canvas.width, canvas.height, wide, filter, whole].join(":");
+        const amount = previous ? strength * 0.82 : strength;
+        const key = [width, height, canvas.width, canvas.height, wide, filter, whole, preset, amount].join(":");
         if (planKey !== key) {
             planKey = key;
-            plan = filterPlan(width, height, canvas.width, canvas.height, wide, filter, whole);
+            plan = filterPlan(width, height, canvas.width, canvas.height, wide, filter, whole, preset, amount);
             image = context.createImageData(canvas.width, canvas.height);
             new Uint32Array(image.data.buffer).fill(0xff000000);
         }
@@ -233,21 +340,21 @@ export function softwarePresenter(canvas) {
 
     return {
         resize,
-        // The picture's size and its place's on the canvas: [width, height, width, height].
+        // Source dimensions followed by the fitted viewport dimensions.
         shown() {
             if (!retained || !canvas.width || !canvas.height) return undefined;
             const { width, height: fieldHeight, flags, previous } = retained;
             const height = previous ? fieldHeight * 2 : fieldHeight;
-            const { w, h } = fitPicture(canvas.width, canvas.height, height, Boolean(flags & 4), whole);
+            const { w, h } = fitPicture(canvas.width, canvas.height, height, fixedWide ?? Boolean(flags & 4), whole);
             return [width, height, w, h];
         },
         field(field) {
             retained = field;
-            const wide = String(Boolean(field.flags & 4));
+            const wide = String(fixedWide ?? Boolean(field.flags & 4));
             if (canvas.dataset.wide !== wide) {
                 canvas.dataset.wide = wide;
                 const { width, height } = canvas.getBoundingClientRect();
-                const ratio = window.devicePixelRatio;
+                const ratio = globalThis.devicePixelRatio || 1;
                 const w = Math.round(width * ratio), h = Math.round(height * ratio);
                 if (w && h && (w !== canvas.width || h !== canvas.height)) {
                     resize({ width: w, height: h });
@@ -258,11 +365,17 @@ export function softwarePresenter(canvas) {
         },
         options(display) {
             const fit = display.display_fit === "whole";
-            if (filter === display.display_filter && sharpness === display.sharpness && whole === fit) return;
+            const wide = display.display_widescreen === undefined ? undefined : display.display_widescreen === "on";
+            const crt = display.display_crt ?? "off", amount = crtStrength(display.crt_strength);
+            if (filter === display.display_filter && sharpness === display.sharpness && whole === fit
+                && fixedWide === wide && preset === crt && strength === amount) return;
+            fixedWide = wide;
+            preset = crt;
+            strength = amount;
             whole = fit;
             filter = display.display_filter;
             sharpness = display.sharpness;
-            draw();
+            if (retained) this.field(retained);
         },
     };
 }

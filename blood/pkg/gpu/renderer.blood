@@ -24,6 +24,8 @@ const PASSES: [Pass; 3] = [.Main, .Alpha, .Early]
 /// Why something cannot be done with these settings or on this device.
 pub struct Refused { pub reason: str }
 
+priv const NO_FRAMEBUFFER: str = "Not enough memory for the graphics buffers."
+
 @derive(Copy)
 pub struct Options { pub scale: u32 = 1, pub efb_readbacks: bool = true }
 
@@ -172,6 +174,7 @@ pub struct Renderer {
     formats: Formats = Formats {}
     /// Whether the back end applies logic operations to the pixels' bits.
     exact_logic: bool
+    dual_source: bool
     reduced_msaa: [bool; 9] = [false; 9]
     general: General = General {}
     compiler: Compiler = Compiler {}
@@ -206,6 +209,8 @@ pub struct Renderer {
     ready_read: Option<EfbSnapshot> = .None
     /// A finished read whose slots serve the next one (the browser's).
     spare_read: Option<EfbRead> = .None
+    /// Reused only after a synchronous depth read has finished.
+    depth_slot: Option<gfx.ReadSlot> = .None
     capture_slot: Option<Transfer> = .None
     copy_reads: Map<render.Range, CopyRead> = Map.new()
     early: Guess<CopyRead> = Guess.new()
@@ -225,15 +230,19 @@ fn Renderer.new(mut d: Device, scale: u32, config: ImageConfig) -> Renderer need
     let single = config.samples == 1
     let base = gfx.TextureDesc { width: config.width, height, samples: config.samples, roles: gfx.TARGET | gfx.ZEROED }
     let readable = if single { gfx.COPY_SOURCE } else { 0 }
-    let colour = d.create(gfx.TextureDesc { roles: base.roles | gfx.SAMPLED | readable, ..base })
+    // A failed initial framebuffer can fall back to software. During a
+    // settings change the previous renderer remains usable instead.
+    let .Some(colour) = d.try_create(gfx.TextureDesc { roles: base.roles | gfx.SAMPLED | readable, ..base }) else { fail Refused { reason: NO_FRAMEBUFFER } }
+    errdefer d.drop(colour.id)
     let depth_roles = base.roles | readable | (if single { gfx.SAMPLED } else { 0 })
-    let depth = d.create(gfx.TextureDesc { format: .Depth32f, roles: depth_roles, ..base })
-    let empty = d.create(gfx.TextureDesc { width: 1, height: 1, roles: gfx.SAMPLED })
+    let .Some(depth) = d.try_create(gfx.TextureDesc { format: .Depth32f, roles: depth_roles, ..base }) else { fail Refused { reason: NO_FRAMEBUFFER } }
+    errdefer d.drop(depth.id)
+    let .Some(empty) = d.try_create(gfx.TextureDesc { width: 1, height: 1, roles: gfx.SAMPLED }) else { fail Refused { reason: NO_FRAMEBUFFER } }
     let uniform_stride = uniform_step(d.uniform_alignment, shader.UNIFORM_SIZE)
     let blit = Blitter.new(mut d, config.samples, config.width != render.WIDTH * scale)
     let e = Renderer {
         submission: Submission.new(), scale, anisotropy: config.anisotropy, samples: config.samples, colour, depth, blit: move blit
-        replaces: config.replacements, uniform_stride, exact_logic: gfx.Gpu.caps().logic_op
+        replaces: config.replacements, uniform_stride, exact_logic: gfx.Gpu.caps().logic_op, dual_source: !WEB && gfx.Gpu.caps().dual_source_blend
     }
     e.bound.insert(0, BoundImage { texture: empty.id, from_copy: false })
     let plain = Sampling.new(0, 0)
@@ -356,6 +365,8 @@ priv fn Renderer.close_reads(mut e: Renderer, mut d: Device) needs { gfx.Gpu } {
     if e.spare_read is .Some(read) { read.close(mut d) }
     e.pending_read = .None
     e.spare_read = .None
+    if e.depth_slot is .Some(slot) { gfx.Gpu.destroy_read_slot(slot) }
+    e.depth_slot = .None
     for read in e.copy_reads.values_view() { read.transfer.close(mut d) }
     e.copy_reads.clear()
     for read in e.early.clear() { read.transfer.close(mut d) }
@@ -623,16 +634,15 @@ fn Renderer.draw_shared(mut e: Renderer, mut d: Device, draw: render.Draw, image
     true
 }
 
-/// Adds a draw record, or lengthens the last one: single-pass triangle lists can keep their
-/// original primitive order in one range.
+/// Adds a draw record, or lengthens the last one when the passes can draw an entire range.
 @inline
 priv fn Renderer.record_draw(mut e: Renderer, draw: BatchDraw) {
     let state = draw.state.to_u64()
     if e.batch_states[state].plan.general { e.stats.general_draws += 1 }
     let count = e.draws.len()
-    let single_pass = e.batch_states[state].plan.early.is_empty() && e.batch_states[state].plan.alpha.is_empty()
+    let whole = e.batch_states[state].plan.grouped_alpha || (e.batch_states[state].plan.early.is_empty() && e.batch_states[state].plan.alpha.is_empty())
     let follows_fill = !e.fills.is_empty() && e.fills[e.fills.len() - 1].before == count
-    if single_pass && !follows_fill && count != 0 {
+    if whole && !follows_fill && count != 0 {
         let last = e.draws[count - 1]
         if last.state == draw.state && last.scissor == draw.scissor && last.indexed == draw.indexed && last.end == draw.start {
             e.draws[count - 1].end = draw.end
@@ -989,6 +999,13 @@ priv fn Renderer.record_batch(mut e: Renderer, uniforms: gfx.Span, depth_buffer:
         if pipelines[1].is_none() && pipelines[2].is_none() {
             if changed { e.submission.list.pipeline(pipelines[0], depths[0]) }
             e.submission.list.draw(draw.start, count, draw.indexed)
+            continue
+        }
+        if e.batch_states[at].plan.grouped_alpha {
+            for pass in 0..2u64 {
+                e.submission.list.pipeline(pipelines[pass], depths[pass])
+                e.submission.list.draw(draw.start, count, draw.indexed)
+            }
             continue
         }
         let passes: [gfx.SplitPass; 3] = [gfx.SplitPass {}; 3]

@@ -1,18 +1,13 @@
-# The game ↔ host interface of `rewiind-game.wasm`
+# WebAssembly host interface
 
-One build of a game, `rewiind build <disc> --target web`, produces `rewiind-game.wasm`
-(and `rewiind-game-play.wasm` with `--play`). The same file runs in two hosts:
+ReWiind’s [web build](web.md) translates the game directly into WebAssembly and links it with the runtime. A single-game build writes `rewiind-game.wasm`. A library built with `--site` and `--play` also includes `rewiind-game-play.wasm` for the optimized version.
 
-- **Browser host**: `web/*.mjs`. A dedicated machine worker instantiates the
-  module (`machine.mjs`), a graphics worker draws through WebGPU, an audio worklet plays sound,
-  and the page owns the menus.
-- The native host in `blood/pkg/module_host` delegates execution to Wasmtime through
-  `crates/wasm-engine`. The desktop session provides controllers, graphics and audio.
+Two hosts can load a game module.
 
-The hosts share nothing but the module and this interface. Everything here is the module's
-`rewiind` import namespace and its exports. The browser's JavaScript protocols
-(`postMessage` shapes, the `SharedArrayBuffer` rings, OPFS) stay inside the browser host and
-are not part of it.
+- In a browser, [machine.mjs](../web/machine.mjs) instantiates the module inside a worker. A separate worker draws through WebGPU. An audio worklet plays sound, and the page handles menus.
+- On the desktop, [module_host](../blood/pkg/module_host) runs it through the [Wasmtime adapter](../crates/wasm-engine). The app handles input, graphics and sound.
+
+The tables below describe calls between the module and its host. The [C declarations](../blood/pkg/web/page.c) give the exact import types. Messages between browser workers, shared buffers and the browser’s private file system stay on the JavaScript side.
 
 ## Module facts
 
@@ -26,35 +21,31 @@ are not part of it.
 
 ### Memory ownership
 
-Every pointer argument is an offset into the module's `memory`. A pointer the module passes to
-an import is **borrowed for the call only**: the host copies what it needs before returning and
-keeps no reference (memory can move when it grows). A pointer the module passes for output is an
-exclusive buffer of exactly the stated length. The host never writes module memory except
-through such output pointers, or through the scratch buffer from `rewiind_buffer`.
+Pointers are byte offsets into the module’s linear memory. The host can read a buffer only during the import that received it. Copy any data you need to keep before returning, since growing memory can invalidate a view. Write only to an output buffer the module supplied or to the scratch space returned by `rewiind_buffer`.
 
 ## Core imports (both hosts, both sessions)
 
 | Import | Signature | Meaning |
 | --- | --- | --- |
-| `open_file` | `(name: ptr, len) -> i32` | Open a disc file by UTF‑8 name; `""` is the disc image or WAD itself, other names are files of an extracted disc folder. Returns a handle ≥ 0 or < 0 if missing |
+| `open_file` | `(name: ptr, len) -> i32` | Open a disc file by UTF‑8 name. `""` refers to the disc image or WAD itself. Other names are files of an extracted disc folder. Returns a handle ≥ 0 or < 0 if missing |
 | `file_size` | `(file: i32) -> i64` | Size of a handle, −1 if unknown. Negative handles are *side files* (below) |
-| `read_file` | `(file, offset: u64, out: ptr, len) -> i32` | Fill `out` exactly; 0 on success, nonzero on any failure (short read included). Synchronous |
+| `read_file` | `(file, offset: u64, out: ptr, len) -> i32` | Fill `out` exactly. 0 on success, nonzero on any failure (short read included). Synchronous |
 | `send` | `(kind: u32, data: ptr, len) -> i32` | One outbound message (kinds below). 0 accepted |
-| `wall_seconds` | `() -> f64` | Monotonic seconds, for calibration timing |
-| `clock_ms` | `() -> f64` | Monotonic milliseconds, for the real-Remote driver |
+| `clock_ms` | `() -> f64` | Monotonic milliseconds for Wii Remotes and pointer calibration |
 | `render_submit` | `(kind: u32, data: ptr, len) -> usize` | One graphics packet (see Graphics). Returns the reply length for packets that have one, after the reply is complete |
 | `render_receive` | `(out: ptr, len)` | Copy the last reply into `out` |
 
-Side files (`file_size`/`read_file` with a negative handle; never opened by name):
+A negative file handle selects one of these buffers. The host supplies it directly to `file_size` and `read_file`.
 
 | Handle | Contents |
 | --- | --- |
 | −1 | Run options, JSON (browser session) |
 | −2 | Wii storage entries, JSON array of `wii storage changes` (browser session) |
 | −3 | Memory card A image, raw (browser session) |
-| −5 | A save-state slot file to load, during `rewiind_command(5)` (browser session) |
+| −4 | Boot ROM when the machine session requests one |
+| −5 | Save state to load or resume with `rewiind_command(5)` or `rewiind_command(7)` |
 
-`send` kinds:
+The first argument to `send` identifies the payload.
 
 | Kind | Payload | Browser host does | Native host does |
 | --- | --- | --- | --- |
@@ -63,21 +54,18 @@ Side files (`file_size`/`read_file` with a negative handle; never opened by name
 | 4 | Run report, JSON | Saves it | Writes `--report` |
 | 5 | Wii storage changes, JSON array of `Change` | Applies to OPFS | Applies to the title's storage folder (`StorageArea`) |
 | 6 | Memory card A image | Saves to OPFS | (browser session only) |
-| 7 | Launch target title (16 hex digits) or an input recording | Switches title | Title switch through the launcher |
+| 7 | Launch target title (16 hex digits) or an input recording | Switches title | Unused |
 | 8 | Disc banner, JSON | Page title | Unused |
 | 9–11 | Pointer calibration view / saved entries / mark picture | Page menus | Unused (native calibration runs in the host) |
 | 12 | Game description, JSON (`rewiind_describe`) | Unused | Reads disc identity and config |
-| 13 | Memory card image: 1 byte slot (0 A, 1 B), then the image | Unused | Writes the card file |
+| 13 | A one-byte memory card slot (0 A, 1 B), then the image | Unused | Writes the card file |
 | 14 | One diagnostic line | Unused | stderr |
-| 15 | Save state: a slot file (browser session) or a machine state (machine session), spec 06e | Stores it in host storage | Wraps it in a slot file |
+| 15 | A save slot file (browser session) or a machine state (machine session) | Stores it in host storage | Wraps it in a slot file |
 | 16 | UTF‑8 sentence for the player | Shows it | (browser session only) |
 
-Web-only names, made neutral: "OPFS" is just *host storage*; the module never sees it and only
-emits kinds 5, 6 and 13. "postMessage" never crosses the boundary. HID relay (`hid_read`,
-`hid_write`) is the WebHID transport for real Remotes driven *inside* the module; a host that
-drives Remotes itself (native) returns −1 / 1 and supplies them as `host_remote` input instead.
+The browser uses `hid_read` and `hid_write` to pass WebHID data to the module’s Wii Remote driver. The desktop runtime drives its own Remotes and sends input through `host_remote`.
 
-## Graphics: the render stream
+## Graphics
 
 In GPU mode, the module sends packed render commands to the host with
 `render_submit(kind, bytes)`.
@@ -86,11 +74,11 @@ In GPU mode, the module sends packed render commands to the host with
 | --- | --- | --- | --- |
 | 0 | COMMANDS | Stream bytes, about 256 KiB at a time | none |
 | 1 | CAPTURE | Stream bytes ending with `Present` | Field RGB, width·height·3 |
-| 2 | PEEK | EFB peek: format u32, address u32, 5 × u16 PE registers | u32 |
+| 2 | PEEK | EFB format and address (u32 each), then five u16 PE registers | u32 |
 | 3 | COPY | JSON `Range` of an EFB copy the guest reads | u32 width, u32 height, RGBA |
 | 4 | RESET | Stream bytes starting with `Reset` | none |
 | 7 | WINDOW_FIELD | JSON `WindowField` for the next present | none |
-| 10 | CONFIGURE | 1 byte: bit 0 fast depth, bit 1 fast transform | none |
+| 10 | CONFIGURE | One byte with bit 0 for fast depth and bit 1 for fast transforms | none |
 | 11 | FIELD | Stream bytes ending with `Present` | none |
 
 (5, 6, 8, 9 are browser page ↔ graphics worker packets and never come from the module.)
@@ -98,96 +86,75 @@ In GPU mode, the module sends packed render commands to the host with
 The browser worker in `blood/pkg/webgpu_worker` draws through WebGPU. On the
 desktop, the guest uses the same Metal or Vulkan renderer as a native build.
 
-The module's sink declares retained textures, retained copies, frame copies and kept runs, as the
-desktop GPU worker does. A host that answers PEEK/COPY must do so from completed GPU work
-(both hosts block the guest until the reply is ready).
+The host must finish the relevant GPU work before replying to PEEK or COPY. The game waits for the result.
 
-## Two sessions in one module
+## Two ways to run the module
 
-The module exports two drivers over the same machine code. A host uses one.
+Choose one session per instance. The browser runs a loop inside the module. The desktop runs its own loop and calls into the module for each slice.
 
 ### Browser session (page-driven)
 
-The page decides everything; the module samples input itself. Exports:
+The page provides input and requests work through [these exports](../blood/pkg/web/calls.blood). The [run loop](../blood/pkg/web/run.blood) implements the commands and metrics.
 
 | Export | Meaning |
 | --- | --- |
-| `rewiind_init() -> i32` | Read options (−1), open and verify the disc, boot. 0 ok, −2 disc mismatch, −1 error |
+| `rewiind_init() -> i32` | Read options (−1), open and verify the disc, boot. 0 ok, −2 disc unavailable or mismatched, −1 error |
 | `rewiind_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, −1 error |
-| `rewiind_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 load it as a resume (spec 06e §7) |
-| `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle skipped, 7 fast-idle signature |
+| `rewiind_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 resume a saved state |
+| `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle cycles skipped |
+| `rewiind_warm_profile()` | Warm the direct regions when the build supplies a profile |
 | `rewiind_real_remote`, `rewiind_real_poll`, `rewiind_calibrate`, `rewiind_observe`, `rewiind_display_aspect` | Page menus and calibration |
 
-Browser-session imports: `input(index, out) -> i32` (53-byte input entries from the page's
-shared block, minus the presence byte; 0–3 GameCube ports, 4–7 Remotes), `frame(...)`
-(software fields), `audio(rate, samples)` (8 stereo `i16` pairs), `rumble(mask)`,
-`observed_pixels`, `hid_read`, `hid_write`.
+The page stores eight 53-byte input records. Records 0–3 correspond to GameCube ports and 4–7 to Remotes. `input(index, out)` returns a presence flag and copies the remaining 52 bytes for a connected device. The other browser imports are `frame`, `audio` (eight stereo pairs of 16-bit samples), `rumble`, `observed_pixels`, `hid_read` and `hid_write`.
 
 ### Machine session (host-driven)
 
-The desktop host owns pacing, input, calibration, saves and menus. It calls
-the machine through exports, and the machine calls the host through imports.
-See [the host implementation](../blood/pkg/module_host) and [the module](../blood/pkg/web).
-
-Host → module data goes through the scratch buffer: `rewiind_buffer(len) -> ptr` returns a
-module buffer of at least `len` bytes, valid until the next export call; the host writes it and
-passes `len` to the export.
-
-Exports:
+The [desktop host](../blood/pkg/module_host) handles pacing, input, calibration, saves and menus. To send data to the [module](../blood/pkg/web/hosted_calls.blood), call `rewiind_buffer(len)`, fill the returned buffer and pass `len` to the next export. The buffer is valid until that call. [module_abi.blood](../blood/pkg/desktop/module_abi.blood) defines the wire formats and constants.
 
 | Export | Meaning |
 | --- | --- |
 | `rewiind_abi() -> u32` | Interface version, 1 |
 | `rewiind_buffer(len) -> ptr` | Scratch buffer for host → module bytes |
-| `rewiind_describe() -> i32` | Sends kind 12: `{abi, identifier, number, revision, dol_hash, profile, pvr, core_hz, bus_hz, cycles_per_instruction, pal}` |
-| `rewiind_machine_boot(len) -> i32` | Boot request JSON in the buffer (below). Opens the disc through `open_file`, verifies it against the build, boots and installs code. 0 ok, −1 error (kind 1) |
-| `rewiind_machine_graphics(render_scale, flags) -> i32` | Send the machine's render stream through `render_submit`; flags bit 0 depth, bit 1 transform. Without this call the machine uses its software renderer |
+| `rewiind_describe() -> i32` | Sends kind 12 with `{abi, identifier, number, revision, dol_hash, profile, pvr, core_hz, bus_hz, cycles_per_instruction, pal, fast_float}` |
+| `rewiind_machine_boot(len) -> i32` | Boot request JSON in the buffer (below). Opens the disc through `open_file`, verifies it against the build, boots and installs code. 0 success, −2 disc unavailable or mismatched, −1 other error (kind 1) |
+| `rewiind_machine_graphics(render_scale, flags) -> i32` | Send the machine's render stream through `render_submit`. Bit 0 enables fast depth and bit 1 enables fast transforms. Without this call the machine uses its software renderer |
 | `rewiind_machine_run(budget: u64) -> i32` | Run up to `budget` cycles, then complete pending disc and Wii reads. 0 budget used, 1 halted, 2 STM stop, 3 launch, −1 fatal (kind 1) |
-| `rewiind_machine_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fast-idle signature, 4 title of the last launch, 5 and 6 the last STM stop's action and argument (or a halt's value) |
+| `rewiind_machine_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 idle skips plus fast idle loops, 4 title of the last launch, 5 and 6 the last STM stop's action and argument (or a halt's value) |
 | `rewiind_machine_plug(index, kind, motion_plus)` | Plug a Remote extension (`ExtensionKind` as its index) |
 | `rewiind_machine_aspect(enabled)` | Display aspect detection on or off |
 | `rewiind_machine_fallback(force)` | Force the interpreter fallback (`--fallback`) |
 | `rewiind_machine_enable_report(samples)` | Collect report samples (`--report`) |
 | `rewiind_machine_storage(flush) -> i32` | Sends pending Wii storage changes (kind 5) if any |
-| `rewiind_machine_card(slot, op) -> i32` | op 0: −1 no card, 0 unchanged, 1 changed; op 1: send image (kind 13); op 2: mark saved |
+| `rewiind_machine_card(slot, op) -> i32` | Use 0 to check the card (−1 absent, 0 unchanged, 1 changed), 1 to send the image (kind 13) or 2 to mark it saved |
 | `rewiind_machine_insert_card(slot, len) -> i32` | Insert the card image held in the buffer |
-| `rewiind_machine_state(op, len) -> i32` | op 0: send the machine state (kind 15); op 1: load the machine state held in the buffer; op 2: load it as a resume. 0 ok, −1 error (kind 1); a module without op 2 answers −1 and sends no error. Optional: older modules lack it (spec 06e §7) |
+| `rewiind_machine_state(op, len) -> i32` | Use 0 to send the machine state (kind 15), 1 to load from the buffer or 2 to resume. Returns 0 on success or −1 on failure |
 | `rewiind_machine_diagnostics()` | Sends and clears diagnostic lines (kind 14) |
-| `rewiind_machine_report(len) -> i32` | Report JSON (kind 4); the buffer holds `{transport, fields, error, fast, audio_underruns}` |
+| `rewiind_machine_report(len) -> i32` | Report JSON (kind 4). The buffer holds `{transport, fields, error, fast, audio_underruns}` |
 
-Boot request: `{settings, hardware, launched, directory, channel, rom}`.
-`settings` is a JSON object with the settings the machine reads (fast modes, DSP images, region, language, widescreen, progressive), resolved by the host.
-With `rom`, the boot ROM is side file −4.
+The boot request is a JSON object with fields `settings`, `hardware`, `launched`, `directory`, `channel` and `rom`. The host resolves the settings before boot. When `rom` is true, the module reads the boot ROM from handle −4.
 
-The native host serves `open_file("")` as a decoded plain dump, the same
-bytes `rewiind serve` gives a browser, so RVZ, WIA and other compressed sources work although
-the module's own disc reader has no zstd. Directory discs are served file by file.
-Image reads go through the session's disc cache, so read-ahead, the
-memory setting and the game's read profile work as in a native game.
+The desktop host decodes compressed disc images before it serves `open_file("")`. That lets the module use sources such as RVZ and WIA without a compression library of its own. For extracted discs, it opens each file by name. The desktop disc cache handles read-ahead.
 
-The fast DSP thread is not used by the module (no threads in wasm); the machine runs its DSP
-in line. There is no finish export: dropping the instance ends the session.
+The module runs the DSP on the same thread as the rest of the machine. Drop the instance to end the session.
 
-Host imports
+### Desktop imports
 
 | Import | Signature | Trait method |
 | --- | --- | --- |
-| `host_controller` | `(port, field: u64, time: u64, out: ptr) -> i32` | `controller`; 1 and 10 bytes (`buttons` u16 LE, stick, c-stick, triggers, analog buttons) when present |
-| `host_remote` | `(index, field: u64, time: u64) -> usize` | `remote`; reply length of a JSON remote input, 0 for none; read with `host_reply` |
-| `host_remote_extension` | `(index, field: u64) -> i32` | `remote_extension`; −1 none |
-| `host_picture_settings` | `(field: u64, bits: u32)` | `picture_view`, sampled by the machine per field: bit 0 bar above, bit 1 widescreen, bit 2 pointer origin known, bits 16–31 that origin as a signed fraction of 32768 |
+| `host_controller` | `(port, field: u64, time: u64, out: ptr) -> i32` | `controller`. Returns 1 and writes 10 bytes (`buttons` u16 LE, stick, c-stick, triggers, analog buttons) when present |
+| `host_remote` | `(index, field: u64, time: u64) -> usize` | `remote` returns the length of the JSON input or 0 for none. Read it with `host_reply` |
+| `host_remote_extension` | `(index, field: u64) -> i32` | `remote_extension`. −1 none |
+| `host_picture_settings` | `(field: u64, bits: u32)` | `picture_view`, sampled by the machine per field. Bit 0 bar above, bit 1 widescreen, bit 2 pointer origin known, bits 3–8 horizontal gain, 9–15 vertical gain, 16–31 signed origin divided by 32768 |
 | `host_mouse_remote_connection` | `(connected)` | `mouse_remote_connection` |
 | `host_remote_output` | `(index, leds, rumble)` | `remote_output` |
 | `host_rumble` | `(channel, mode)` | `rumble` |
-| `host_switches` | `() -> u32` | `switches`: bit 0 cover open, 1 disc present, 2 reset |
+| `host_switches` | `() -> u32` | `switches` uses bit 0 for cover open, 1 disc present, 2 reset |
 | `host_audio` | `(time: u64, rate, samples: ptr)` | `audio`, 8 stereo `i16` pairs in guest order |
-| `host_present` | `(header: ptr, rgb: ptr, len)` | `present`; header is 5 × u64 LE: number, time, field cycles, width, height, then flags u64 (bit 0 even, 1 interlaced) |
+| `host_present` | `(header: ptr, rgb: ptr, len)` | `present` receives a header with six little-endian u64 values for number, time, field cycles, width, height and flags (bit 0 even, 1 interlaced) |
 | `host_window_aspect` | `(wide)` | `window_aspect` |
-| `host_yield_requested` | `() -> i32` | `yield_requested` (called often; keep cheap) |
+| `host_yield_requested` | `() -> i32` | Keep `yield_requested` inexpensive. The module calls it frequently |
 | `host_log` | `(kind, text: ptr, len)` | 0 `log`, 1 `transport_log` |
 | `host_wii_storage` | `() -> usize` | `wii_storage`, JSON reply length |
 | `host_reply` | `(out: ptr, len)` | copy the last `host_*` reply |
 
-The browser host provides these imports as stubs (the module needs every import at
-instantiation); the native host provides `hid_*`, `input`, `frame`, `audio`, `rumble` and
-`observed_pixels` as stubs.
+WebAssembly requires all imports at instantiation. The browser supplies stubs for the desktop calls. The desktop supplies stubs for `hid_*`, `input`, `frame`, `audio`, `rumble` and `observed_pixels`.

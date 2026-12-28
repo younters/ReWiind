@@ -153,10 +153,30 @@ priv fn Core.destroy_remains(mut c: Core, remains: Remains) needs { Vk } {
 pub fn Vulkan.set_dump_directory(mut v: Vulkan, directory: str) { v.dump_spirv = .Some(directory.clone()) }
 
 /// Sets the size of the offscreen surface texture (`acquire_surface`).
-pub fn Vulkan.configure_surface(mut v: Vulkan, width: u32, height: u32) {
+pub fn Vulkan.configure_surface(mut v: Vulkan, width: u32, height: u32) needs { Vk, std.Unsafe } {
     if v.surface.width == width && v.surface.height == height { return }
     v.surface = Extent2D { width, height }
+    if v.spare_surfaces.is_empty() { return }
     v.graveyard.append_move(std.mem.take(mut v.spare_surfaces))
+    // Resizing can otherwise keep both sets of full-size surfaces in memory.
+    v.bury(v.finished())
+    v.core.memory.trim(v.core.device)
+}
+
+/// Called between submissions. A frame still in flight owns its upload
+/// buffers until its serial completes. The guest's textures stay intact.
+pub fn Vulkan.reduce_memory(mut v: Vulkan) needs { Vk, std.Unsafe } {
+    v.graveyard.append_move(std.mem.take(mut v.spare_surfaces))
+    let done = v.finished()
+    v.bury(done)
+    for frame in mut v.frames {
+        if frame.serial > done { continue }
+        for ring in mut frame.rings {
+            for buffer in std.mem.take(mut ring) { v.core.destroy_buffer(buffer) }
+        }
+        v.core.destroy_buffer(std.mem.replace(mut frame.params, Buffer {}))
+    }
+    v.core.memory.trim(v.core.device)
 }
 
 pub fn Vulkan.memory_usage(v: Vulkan) -> MemoryUsage { v.core.memory.usage() }
@@ -338,13 +358,25 @@ pub fn Vulkan.limit(v: Vulkan, which: gfx.Limit) -> u32 {
     }
 }
 
+priv fn Vulkan.make_texture(mut v: Vulkan, desc: gfx.TextureDesc, wait: bool) -> gfx.Texture needs { Vk, std.Unsafe } fails { Error } {
+    let image = try { v.core.image_for(desc, false)? } catch {
+        Error { kind: .OutOfMemory, .. } => {
+            // Give reclaimable space back before the first retry. A required
+            // allocation can then wait for the CPU's disc cache to shrink.
+            v.reduce_memory()
+            let tries: u32 = 0
+            let _ = v.core.device.retries(.OutOfMemory, mut tries)
+            v.core.image_for(desc, wait)?
+        }
+        Error { kind, what, code } => fail Error { kind, what, code }
+    }
+    let id = v.texture_ids.alloc()
+    put(mut v.images, id.slot(), move image)
+    id
+}
+
 pub fn Vulkan.create_texture(mut v: Vulkan, desc: gfx.TextureDesc) -> gfx.Texture needs { Vk, std.Unsafe } {
-    try {
-        let image = v.core.create_image(desc)?
-        let id = v.texture_ids.alloc()
-        put(mut v.images, id.slot(), move image)
-        id
-    } catch {
+    try { v.make_texture(desc, true)? } catch {
         Error { kind, what, code } => {
             v.report(Error { kind, what, code })
             gfx.Texture {}
@@ -371,11 +403,20 @@ pub fn Vulkan.acquire_surface(mut v: Vulkan) -> gfx.Texture needs { Vk, std.Unsa
         }
         break
     }
-    let id = v.create_texture(gfx.TextureDesc {
-        width: v.surface.width, height: v.surface.height, format: .Bgra8, roles: gfx.TARGET | gfx.COPY_SOURCE
-    })
-    assert !id.is_none()
-    id
+    // This is only the picture for the window. A refused allocation can
+    // skip a presentation without losing the game's frame or its state.
+    let desc = gfx.TextureDesc { width: v.surface.width, height: v.surface.height, format: .Bgra8, roles: gfx.TARGET | gfx.COPY_SOURCE }
+    v.try_create_texture(desc)
+}
+
+priv fn Vulkan.try_create_texture(mut v: Vulkan, desc: gfx.TextureDesc) -> gfx.Texture needs { Vk, std.Unsafe } {
+    try { v.make_texture(desc, false)? } catch {
+        Error { kind: .OutOfMemory, .. } => gfx.Texture {}
+        Error { kind, what, code } => {
+            v.report(Error { kind, what, code })
+            gfx.Texture {}
+        }
+    }
 }
 
 pub fn Vulkan.release_surface(mut v: Vulkan, id: gfx.Texture) {
@@ -586,14 +627,56 @@ fn Vulkan.copy_to_window(mut v: Vulkan, mut presenter: Presenter, id: gfx.Textur
     if failed is .Some(error) { fail error.clone() }
 }
 
+/// Read a BGRA8 surface for a window system that cannot present a swapchain.
+/// Only the fallback path waits for the GPU. Rows include Vulkan's copy padding.
+priv fn Vulkan.read_surface(mut v: Vulkan, id: gfx.Texture) -> (u32, u32, u32, Vec<u8>)
+    needs { Vk, std.Unsafe } fails { Error } {
+    let at = v.image(id)
+    let (width, height) = (v.images[at].width, v.images[at].height)
+    if v.images[at].format != BGRA8 || width == 0 || height == 0 || width > 65536 || height > 65536 {
+        fail invalid("expected a BGRA8 surface")
+    }
+    let stride = (width * 4 + 255) & 0xffff_ff00u32
+    if height > 0xffff_ffffu32 / stride { fail invalid("surface too large for a read slot") }
+    let slot = v.create_read_slot(stride * height)
+    defer v.destroy_read_slot(slot)
+    let list = gfx.List.new()
+    list.read(gfx.Read { texture: id, mip: 0, aspect: .All, rect: gfx.Rect { width, height }, slot, offset: 0, bytes_per_row: stride })
+    let serial = v.submit(list)?
+    v.core.device.wait(serial)?
+    v.deliver(serial)
+    if !(v.read_state(slot) is .Ready) { fail invalid("could not read the window surface") }
+    (width, height, stride, v.take_read(slot))
+}
+
 /// Shows the surface texture `id` in `presenter`'s window: acquires a swapchain image, copies the
 /// picture in and presents. Runs on the presenting thread. False means the window has no image now
 /// (minimised, resizing, or both slots still busy): skip the field.
 pub fn present_surface(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>, mut presenter: Presenter, id: gfx.Texture) -> bool
     needs { Vk, std.Unsafe } fails { Error } {
+    try { show_surface(vulkan, mut presenter, id)? } catch {
+        Error { kind: .OutOfMemory, .. } => {
+            // An acquired image may have a signalled semaphore. Recreate the
+            // whole chain before retrying, including its synchronization.
+            presenter.suspend()
+            vulkan.with_mutex { mut v => v[0].reduce_memory() }
+            let tries: u32 = 0
+            let _ = presenter.device.retries(.OutOfMemory, mut tries)
+            false
+        }
+        Error { kind, what, code } => fail Error { kind, what, code }
+    }
+}
+
+priv fn show_surface(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>, mut presenter: Presenter, id: gfx.Texture) -> bool
+    needs { Vk, std.Unsafe } fails { Error } {
     let (width, height) = vulkan.with_mutex { mut v => (v[0].images[v[0].image(id)].width, v[0].images[v[0].image(id)].height) }
     // A waiting presenter blocks here and in `Presenter.show`: not under the lock, so recording goes on.
-    if !presenter.acquire(width, height)? { return false }
+    if presenter.bitmap == 0 && !presenter.acquire(width, height)? { return false }
+    if std.os.target() is .Windows && presenter.bitmap != 0 {
+        let (w, h, stride, bytes) = vulkan.with_mutex { mut v => v[0].read_surface(id)? }
+        return Vk.paint_bitmap(presenter.bitmap, w, h, stride, bytes)
+    }
     vulkan.with_mutex { mut v => v[0].copy_to_window(mut presenter, id)? }
     presenter.show()?
     true
@@ -606,6 +689,7 @@ pub layer VulkanGpu(vulkan: std.sync.Shared<std.sync.Mutex<Vec<Vulkan>>>): gfx.G
     fn caps() -> gfx.Caps { vulkan.with_mutex { mut v => v[0].caps() } }
     fn limit(which: gfx.Limit) -> u32 { vulkan.with_mutex { mut v => v[0].limit(which) } }
     fn create_texture(desc: gfx.TextureDesc) -> gfx.Texture { vulkan.with_mutex { mut v => v[0].create_texture(desc) } }
+    fn try_create_texture(desc: gfx.TextureDesc) -> gfx.Texture { vulkan.with_mutex { mut v => v[0].try_create_texture(desc) } }
     fn release_texture(id: gfx.Texture, _destroy: bool) { vulkan.with_mutex { mut v => v[0].release_texture(id) } }
     fn surface_format() -> Option<gfx.Format> { vulkan.with_mutex { mut v => v[0].surface_format() } }
     fn acquire_surface() -> gfx.Texture { vulkan.with_mutex { mut v => v[0].acquire_surface() } }

@@ -3,36 +3,47 @@
   <img src="docs/brand/rewiind.svg" alt="ReWiind" width="360">
 </picture>
 
-ReWiind runs GameCube and Wii games on your computer or in a browser. It recompiles the PowerPC code from your disc image and reads the game data from that image as you play.
+ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your disc image into native code for your computer or WebAssembly for a browser.
 
-- Browse your games in ReWiind’s library or add the Wii Menu from one of your own disc dumps.
-- Play with a gamepad, a keyboard and mouse, or a Wii Remote. MotionPlus and DSU motion input are supported.
-- Save to a virtual memory card or Wii storage, or pick up where you left off with a save state.
-- Set the resolution, aspect ratio and filtering for each game.
-
-[<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and Twin icons in the empty slots" width="49%">](docs/images/rewiind-library.png)
-[<img src="docs/images/rewiind-home.png" alt="Dark HOME menu with the ReWiind button selected" width="49%">](docs/images/rewiind-home.png)
-
-The screenshots use sample data. Compatibility and performance vary by title.
+[<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and the Twin logo on the Settings button" width="49%">](docs/images/rewiind-library.png)
+[<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with three player shortcuts above Controller Settings" width="49%">](docs/images/rewiind-home.png)
 
 ## Getting started
 
-ReWiind is available as source while we test the desktop builds. There are no prebuilt downloads yet. The [build guide](docs/build.md) covers Apple Silicon Macs and experimental Linux builds. The Windows port is incomplete.
+[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.4-preview.5) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
 
-After building, open the library and choose the folder containing your disc images.
+Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
 
-```sh
-./target/rewiind home
-```
+During play, press **Esc** or **HOME** to open the [in-game menu](docs/install.md#settings-and-menus). Choose **Controller Settings** at the bottom to pair a Wii Remote or assign a device to each player. Select the top bar to resume.
 
-You can also [run a game from the terminal](docs/build.md#running-a-game) or [build a local browser version](docs/web.md).
+## What works
+
+- [x] Linux (ARM64 and x86-64), Windows x64, Apple Silicon Macs and the web
+- [x] Direct ARM64 and WebAssembly code generation, plus LLVM IR for x86-64
+- [x] Game library and an optional Wii Menu from your own dump
+- [x] Gamepads, keyboard and mouse, DSU gamepads with gyro, and [real Wii Remotes with MotionPlus](docs/install.md#wii-remotes-and-motion)
+- [x] [Per-game display settings](docs/install.md#display-settings), including 16:9, higher internal resolutions and upscaling
+- [x] Two [CRT effects](docs/filters.md) with a live preview during desktop play
+- [x] Virtual memory cards, Wii saves and save states
+
+Compatibility and performance vary by game. The screenshots use sample games.
+
+## Not yet
+
+- [ ] Direct x86-64 code generation without LLVM
+- [ ] Netplay
+- [ ] Gecko codes
 
 ## Development
 
 This branch also includes an experimental [Wii U interpreter and loader](docs/wii-u.md) in Blood. It runs titles from the command line, in a window on macOS or without one.
 
-The current implementation uses [Blood](https://github.com/anomalyco/blood). The recompiler can emit native ARM64 code, use LLVM IR for desktop builds, or produce WebAssembly for the browser. Raspberry Pi is a performance target for the ARM64 backend.
+I use LLMs for most of the clean-room development on ReWiind. I wanted games to run in the browser and on desktops, including the Raspberry Pi. I’ve been testing popular games and a few that are particularly hard to get right. I don’t have a compatibility list yet. If you hit a problem, [open an issue](https://github.com/younters/ReWiind/issues) with the game, your system and what happened. If I can get the disc, I’ll try to reproduce it.
 
-[Source guide](docs/source.md) · [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
+The direct ARM64 and WebAssembly compilers skip Clang for code generation. That makes a big difference when I’m testing changes on the Pi. On x86-64, ReWiind generates LLVM IR and uses Clang to compile it. You can also use the [Wasmtime adapter](docs/source.md#choosing-a-backend) to run a WebAssembly build on the desktop. I’d like to add a direct x86-64 backend to cut down on dependencies and compile time.
+
+I rewrote ReWiind in [Blood](https://github.com/anomalyco/blood) so I could iterate faster. The earlier Rust version is still available in the archive. You can [build from source](docs/build.md), [build a game for the browser](docs/web.md) or [explore the code and run the tests](docs/source.md).
+
+[Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
 
 ReWiind is independent of Nintendo. You supply your own games. This repository includes no games, firmware or console keys.

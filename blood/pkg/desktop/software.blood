@@ -17,8 +17,6 @@ pub fn Arguments.check_renderer(a: Arguments) fails { Refused } {
 /// A picture as the window shows it: a progressive field, or two woven ones.
 priv struct SoftwarePicture { rgb: Vec<u8>, size: [u32; 2], wide: bool, time: u64 }
 
-priv struct ShownPicture { image: gpu.DisplayPicture, own: SoftwarePicture }
-
 priv struct SoftwareScreen {
     d: gpu.Device
     presenter: gpu.Presenter
@@ -32,7 +30,9 @@ priv struct SoftwareScreen {
     /// The field before, and whether it was wide.
     before: Option<(render.Frame, bool)> = .None
     /// The last picture, for a window that changes.
-    last: Option<ShownPicture> = .None
+    last: Option<SoftwarePicture> = .None
+    /// Kept separately so a refused upload can retry the latest RGB field.
+    uploaded: Option<gpu.DisplayPicture> = .None
     /// Other options, prepared for the next field, and whether they hold from there.
     prepared: Option<WindowOptions> = .None
     commit: bool = false
@@ -114,7 +114,7 @@ priv fn SoftwareScreen.serve(
                 }
                 .Resize(size) => {
                     s.canvas = size
-                    if size[0] != 0 && size[1] != 0 { Surface.resize(size) }
+                    Surface.resize(size)
                     s.showing.again = true
                 }
                 .Reset => {
@@ -191,24 +191,48 @@ priv fn SoftwareScreen.show_due(mut s: SoftwareScreen, news: std.sync.Shared<std
     if !s.showing.is_free() { return .Some(s.pacer.refused(now)) }
     if due && (s.pacer.shown(now) is .Some(own)) {
         s.forget_shown()
-        s.last = .Some(ShownPicture { image: gpu.DisplayPicture.from_rgb(mut s.d, own.size, own.rgb), own })
+        s.last = .Some(move own)
     }
     s.draw()
+    if s.last is .Some(last) {
+        let viewport = render.display.fit(s.canvas, if s.options.aspect.shows_wide(last.wide) { [16, 9] } else { [4, 3] }, last.size[1], s.options.filter.fit)
+        let shown = gui.display.Shown { picture: last.size, output: [viewport[2], viewport[3]] }
+        news.with_mutex { mut n =>
+            if due { n[0].pictures += 1 }
+            n[0].picture = .Some((last.size, shown))
+        }
+    }
     if due { s.tell_pointer(news) }
     if s.showing.again { .Some(s.pacer.refused(now)) } else { .None }
 }
 
 /// Draws the last picture and gives it to the window.
 priv fn SoftwareScreen.draw(mut s: SoftwareScreen) needs { gfx.Gpu, Surface } {
-    let shown: Option<(gpu.DisplayPicture, bool)> = .None
-    if s.last is .Some(last) { shown = .Some((last.image, last.own.wide)) }
-    let .Some((image, wide)) = shown else { return }
+    let .Some(last) = s.last else { return }
+    if s.uploaded.is_none() { s.uploaded = gpu.DisplayPicture.from_rgb(mut s.d, last.size, last.rgb) }
+    let .Some(image) = s.uploaded else {
+        s.showing.again = true
+        s.d.destroy_retired()
+        return
+    }
+    let wide = s.options.aspect.shows_wide(last.wide)
     let format = gfx.Gpu.surface_format() ?? .Bgra8
     let target = gfx.Gpu.acquire_surface()
+    if target.is_none() {
+        s.showing.again = true
+        s.d.destroy_retired()
+        return
+    }
     let viewport = image.viewport(s.canvas, wide, s.options.filter.fit)
     let over = s.over.over(s.canvas, image.top.id)
-    let _ = s.presenter.present_display(mut s.d, image, gpu.Destination { target, format, viewport }, over)
+    if s.presenter.present_display(mut s.d, image, gpu.Destination { target, format, viewport }, over, s.over.preview) == 0 {
+        gfx.Gpu.release_surface(target)
+        s.showing.again = true
+        s.d.destroy_retired()
+        return
+    }
     let _ = s.showing.give(target)
+    if s.over.retry { s.showing.again = true }
     s.d.destroy_retired()
 }
 
@@ -216,11 +240,11 @@ priv fn SoftwareScreen.draw(mut s: SoftwareScreen) needs { gfx.Gpu, Surface } {
 priv fn SoftwareScreen.tell_pointer(s: SoftwareScreen, news: std.sync.Shared<std.sync.Mutex<Vec<GraphicsNews>>>) {
     let .Some(wish) = news.with_mutex({ mut n => n[0].wish }) else { return }
     let .Some(last) = s.last else { return }
-    let look = PictureLook { time: last.own.time, size: [last.own.size[0].to_u64(), last.own.size[1].to_u64()] }
+    let look = PictureLook { time: last.time, size: [last.size[0].to_u64(), last.size[1].to_u64()] }
     let wanted = if wish.from is .Some(from) { look.time >= from } else { false }
     news.with_mutex { mut n =>
         n[0].add_look(look)
-        if wanted && n[0].seen is .None { n[0].seen = .Some(SeenPicture { time: look.time, size: look.size, rgb: last.own.rgb.clone() }) }
+        if wanted && n[0].seen is .None { n[0].seen = .Some(SeenPicture { time: look.time, size: look.size, rgb: last.rgb.clone() }) }
     }
 }
 
@@ -228,11 +252,7 @@ priv fn SoftwareScreen.tell_pointer(s: SoftwareScreen, news: std.sync.Shared<std
 priv fn SoftwareScreen.prepare(mut s: SoftwareScreen, options: WindowOptions) needs { gfx.Gpu } {
     s.options.filter = options.filter
     s.presenter.set_filter(mut s.d, options.filter)
-    if options.aspect == .Off && (std.mem.replace(mut s.last, .None) is .Some(last)) {
-        let own = move last
-        own.own.wide = false
-        s.last = .Some(move own)
-    }
+    s.options.aspect = options.aspect
     s.prepared = .Some(options)
     s.showing.again = true
 }
@@ -247,8 +267,8 @@ priv fn SoftwareScreen.commit_display(mut s: SoftwareScreen) needs { Surface } {
 
 priv fn SoftwareScreen.keep_picture(s: SoftwareScreen, place: SlotPicture) needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(last) = s.last else { return }
-    let shape: [u64; 2] = if last.own.wide { [16, 9] } else { [4, 3] }
-    try { place.write(last.own.rgb, [last.own.size[0].to_u64(), last.own.size[1].to_u64()], shape)? } catch {
+    let shape: [u64; 2] = if s.options.aspect.shows_wide(last.wide) { [16, 9] } else { [4, 3] }
+    try { place.write(last.rgb, [last.size[0].to_u64(), last.size[1].to_u64()], shape)? } catch {
         std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("state picture: ${place.path()}: ${os_text(kind)}")
     }
 }
@@ -258,7 +278,10 @@ priv fn SoftwareScreen.drop_waiting(mut s: SoftwareScreen) {
     s.pacer.reset(mut dropped)
 }
 
-priv fn SoftwareScreen.forget_shown(mut s: SoftwareScreen) { if std.mem.replace(mut s.last, .None) is .Some(old) { old.image.close(mut s.d) } }
+priv fn SoftwareScreen.forget_shown(mut s: SoftwareScreen) {
+    s.last = .None
+    if std.mem.replace(mut s.uploaded, .None) is .Some(old) { old.close(mut s.d) }
+}
 
 priv fn SoftwareScreen.forget_pictures(mut s: SoftwareScreen) {
     s.drop_waiting()

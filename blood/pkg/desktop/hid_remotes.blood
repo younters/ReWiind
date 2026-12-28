@@ -1,6 +1,5 @@
-/// Real Wii Remotes on Linux (spec 09 section 3): those the system has paired are HID nodes, which are
-/// opened here and driven as over the bridge of macOS.
-/// Ported from crates/runtime/src/desktop/hid_remotes.rs and remote_thread.rs, without the library `hidapi`.
+/// Paired Remotes use Linux hidraw or Windows HID through SDL. Both
+/// pass reports to the same driver and extension state machine.
 namespace desktop
 
 /// Where Linux lists its HID nodes.
@@ -34,11 +33,11 @@ pub struct HidSearch {
 }
 
 /// Whether a Remote that `scans` scans in a row found may be opened. The kernel's driver sets a new Remote up
-/// too, and its replies look like ours, so a Remote is opened once that is over: never in the scan that finds
-/// it first, when that driver may not have started. `kind` is what the driver says the Remote is.
+/// too, and its replies look like ours. A known type means setup has already
+/// finished, as it has when another ReWiind window hands over a controller.
 priv fn kernel_done(scans: u32, kind: Option<str>) -> bool {
-    let is_pending = kind is .Some(own) && own.trim() == "pending"
-    scans > KERNEL_SETUP_SCANS || (scans > 1 && !is_pending)
+    if kind is .Some(own) && !own.trim().is_empty() { return own.trim() != "pending" || scans > KERNEL_SETUP_SCANS }
+    scans > 1
 }
 
 /// The value of `name` in a node's properties.
@@ -67,6 +66,41 @@ priv fn find_remote(name: str) -> Option<FoundNode> needs { std.sys.Fs } {
         name: if given.is_empty() { "Nintendo RVL-CNT-01" } else { given }, address: if address.is_empty() { path.clone() } else { address }
         path, kind: read_system_file("$HID_CLASS/$name/device/devtype")
     })
+}
+
+/// An extra hidraw handle keeps the kernel's last client from going away
+/// between the library and a game. Each open has its own report queue. This
+/// one never reads, writes, or inherits input from the other process.
+pub struct HidHandoff {
+    nodes: Vec<i32> = []
+    deadline: Option<u64> = .None
+}
+
+pub fn HidHandoff.hold(mut h: HidHandoff) needs { DeviceNodes, std.sys.Fs } {
+    let next: Vec<i32> = []
+    for name in hid_nodes() ?? [] {
+        if next.len() == PLAYERS { break }
+        if find_remote(name) is .Some(remote) && (try DeviceNodes.open_node(remote.path)) is .Ok(node) { next.push(node) }
+    }
+    // Open replacements first. Remotes may also have joined during play.
+    h.close()
+    h.nodes = next
+}
+
+pub fn HidHandoff.close(mut h: HidHandoff) needs { DeviceNodes } {
+    for node in h.nodes { DeviceNodes.close_node(node) }
+    h.nodes.clear()
+    h.deadline = .None
+}
+
+pub fn HidHandoff.resume(mut h: HidHandoff, active: bool, present: [bool; 4], now: u64) needs { DeviceNodes } {
+    if h.nodes.is_empty() { return }
+    // Bound the wait if a Remote went away or its permission changed.
+    let limit = h.deadline ?? now + SCAN_NS * 2
+    h.deadline = .Some(limit)
+    let count = 0u64
+    for connected in present { if connected { count += 1 } }
+    if !active || count >= h.nodes.len() || now >= limit { h.close() }
 }
 
 priv fn HidSearch.tell(mut s: HidSearch, text: str) { s.events.push_back((LOG, 0, std.bytes.of_str(text))) }
@@ -160,16 +194,37 @@ priv fn HidSearch.forget(mut s: HidSearch, line: u32) needs { DeviceNodes } {
 }
 
 /// The way to the Remotes among the system's HID nodes.
-pub layer HidBridge(search: std.sync.Shared<std.sync.Mutex<HidSearch>>): RemoteBridge needs { DeviceNodes, std.sys.Clock, std.sys.Fs } {
-    fn start_search() -> u64 { 1 }
+pub layer HidBridge(search: std.sync.Shared<std.sync.Mutex<HidSearch>>): RemoteBridge needs { DeviceNodes, Sdl, std.sys.Clock, std.sys.Fs } {
+    fn start_search() -> u64 { if std.os.target() is .Windows { Sdl.hid_start() } else if std.os.target() is .Linux { Sdl.radio_start() } else { 1 } }
     fn stop_search(handle: u64) {
+        if std.os.target() is .Windows {
+            Sdl.hid_stop(handle)
+            return
+        }
+        if std.os.target() is .Linux && handle >= 2 {
+            Sdl.radio_stop(handle)
+            return
+        }
         search.with_mutex { mut s =>
             for own in s.open { DeviceNodes.close_node(own.node) }
-            s.open.clear()
+            // A later start must rescan even when the same hidraw paths still exist.
+            s = HidSearch {}
         }
     }
-    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool { search.with_mutex { mut s => s.send(line, packet) } }
+    fn send_packet(handle: u64, line: u32, packet: [u8]) -> bool {
+        if std.os.target() is .Windows { return Sdl.hid_send(handle, line, packet, packet.len) }
+        if std.os.target() is .Linux && handle >= 2 { return Sdl.radio_send(handle, line, packet, packet.len) }
+        search.with_mutex { mut s => s.send(line, packet) }
+    }
     fn next_event(handle: u64, mut line: u32, mut buffer: [u8], mut length: u64) -> i32 {
+        if std.os.target() is .Windows {
+            let capacity = buffer.len
+            return Sdl.hid_poll(handle, mut line, mut buffer, capacity, mut length)
+        }
+        if std.os.target() is .Linux && handle >= 2 {
+            let capacity = buffer.len
+            return Sdl.radio_poll(handle, mut line, mut buffer, capacity, mut length)
+        }
         let now = std.sys.Clock.now()
         let next = search.with_mutex { mut s => s.next(now) }
         let .Some(event) = next else { return 0 }
@@ -178,7 +233,9 @@ pub layer HidBridge(search: std.sync.Shared<std.sync.Mutex<HidSearch>>): RemoteB
         for i in 0..length { buffer[i] = event.2[i] }
         event.0
     }
-    fn forget_line(handle: u64, line: u32) { search.with_mutex { mut s => s.forget(line) } }
+    fn forget_line(handle: u64, line: u32) {
+        if std.os.target() is .Windows { Sdl.hid_forget(handle, line) } else { search.with_mutex { mut s => s.forget(line) } }
+    }
 }
 
 /// Nanoseconds between passes while the game uses a Remote's own accessory, while a Remote is connected, and
@@ -237,6 +294,7 @@ priv fn write_property(name: str, text: str) needs { std.sys.Fs } fails { std.sy
 
 test "a new Remote is opened after the kernel's driver is done with it" {
     assert !kernel_done(1, .None) && kernel_done(2, .None) && !kernel_done(2, .Some("pending\n"))
+    assert kernel_done(1, .Some("gen20\n"))
     assert kernel_done(3, .Some("gen20\n")) && kernel_done(KERNEL_SETUP_SCANS + 1, .Some("pending\n"))
 }
 
@@ -250,7 +308,7 @@ priv fn look_again(host: std.sync.Shared<std.sync.Mutex<BluetoothHost>>, board: 
 test "a paired Remote connects as an HID node, answers and goes away" {
     let nodes = std.sync.Shared.new_mutex<FakeNodes>(FakeNodes { denies: true })
     defer std.sync.Shared.release_mutex(move nodes)
-    provide { std.sys.MemFs, std.sys.Clock.Test, ScriptedNodes(nodes), real_remote.OwnAngles } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Sdl, ScriptedNodes(nodes), real_remote.OwnAngles } {
         let search = std.sync.Shared.new_mutex<HidSearch>(HidSearch {})
         defer std.sync.Shared.release_mutex(move search)
         provide { HidBridge(search) } {
@@ -280,6 +338,27 @@ test "a paired Remote connects as an HID node, answers and goes away" {
                 look_again(host, board, mut now)
                 assert RealRemotes.wireless()[0] is .Some(own) && own.input.buttons == wii.remote.A
                 assert board.with_mutex({ mut b => b.pace() }) == 1
+                // The library keeps one passive handle until the next owner
+                // has opened its own. No old report is replayed.
+                let handoff = HidHandoff {}
+                handoff.hold()
+                RealRemotes.listen_for_remotes(false)
+                look_again(host, board, mut now)
+                assert nodes.with_mutex({ mut n => n.open }) == 1
+                RealRemotes.listen_for_remotes(true)
+                look_again(host, board, mut now)
+                look_again(host, board, mut now)
+                assert nodes.with_mutex({ mut n => n.open }) == 2
+                handoff.resume(true, [true, false, false, false], 0)
+                assert nodes.with_mutex({ mut n => n.open }) == 1
+                // An explicit opt-out must still close the device completely.
+                RealRemotes.listen_for_remotes(false)
+                look_again(host, board, mut now)
+                assert RealRemotes.wireless()[0].is_none() && nodes.with_mutex({ mut n => n.open }) == 0
+                RealRemotes.listen_for_remotes(true)
+                look_again(host, board, mut now)
+                look_again(host, board, mut now)
+                assert RealRemotes.wireless()[0].is_some() && nodes.with_mutex({ mut n => n.open }) == 1
                 // Its node is closed when it goes, and it may come back.
                 nodes.with_mutex { mut n => n.is_gone = true }
                 look_again(host, board, mut now)

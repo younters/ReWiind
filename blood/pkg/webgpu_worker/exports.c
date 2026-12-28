@@ -62,8 +62,8 @@ uint32_t EXPORT(rewiind_gpu_field_native_size)(uint32_t id) {
 }
 void EXPORT(rewiind_gpu_free_field)(uint32_t id) { CALL(FREE_FIELD, id, 0, 0, 0, 0, 0); }
 uint32_t EXPORT(rewiind_gpu_shown_size)(uint32_t place) { return (uint32_t)CALL(SHOWN_SIZE, place, 0, 0, 0, 0, 0); }
-uint32_t EXPORT(rewiind_gpu_show)(uint32_t id, uint32_t width, uint32_t height, uint32_t filter, float sharpness, uint32_t whole) {
-    return (uint32_t)CALL(SHOW, id, width, height, filter, bits(sharpness), whole);
+uint32_t EXPORT(rewiind_gpu_show)(uint32_t id, uint32_t width, uint32_t height, uint32_t filter, float sharpness, uint32_t flags) {
+    return (uint32_t)CALL(SHOW, id, width, height, filter, bits(sharpness), flags);
 }
 uint32_t EXPORT(rewiind_gpu_settled)(uint32_t in_flight, uint32_t job) {
     return (uint32_t)CALL(FIELDS_SETTLED, in_flight, job, 0, 0, 0, 0);

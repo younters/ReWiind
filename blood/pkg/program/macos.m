@@ -60,7 +60,13 @@ enum {
 @property (assign) BOOL closed;
 @end
 
+// The command-line build has no Sync button. The desktop screens supply
+// the live request flag in remote_search.c.
+__attribute__((weak)) bool rewiind_bt_wants_sync(void) { return false; }
+
 @interface ReWiindBluetooth : NSObject <IOBluetoothDeviceInquiryDelegate>
+@property (strong) IOBluetoothUserNotification *connections;
+@property (assign) BOOL searching;
 @property (strong) IOBluetoothDeviceInquiry *inquiry;
 @property (strong) NSMutableDictionary<NSString *, ReWiindBtConnection *> *byAddress;
 // Changed on the main thread and read by the thread that sends to Remotes: under its own lock.
@@ -142,6 +148,10 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
         [self openControlChannel];
         return;
     }
+    if (!rewiind_bt_wants_sync()) {
+        [self teardownAndNotify:NO];
+        return;
+    }
     self.pair = [IOBluetoothDevicePair pairWithDevice:self.device];
     self.pair.delegate = self;
     IOReturn err = [self.pair start];
@@ -209,7 +219,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
         [self openControlChannel];
         return;
     }
-    if (!self.triedHostPin) {
+    if (!self.triedHostPin && rewiind_bt_wants_sync()) {
         // Retry once with host address PIN for red Sync-button pairing.
         self.triedHostPin = YES;
         self.pair = [IOBluetoothDevicePair pairWithDevice:self.device];
@@ -344,17 +354,20 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     }
 }
 
-- (void)startInquiry {
-    if (self.stopped) { return; }
-    // Also attach already-paired Wii Remotes that are currently connected.
+- (void)deviceConnected:(IOBluetoothUserNotification *)notice device:(IOBluetoothDevice *)device {
+    if (device.isPaired) [self considerDevice:device];
+}
+
+- (void)listen {
+    self.connections = [IOBluetoothDevice registerForConnectNotifications:self
+        selector:@selector(deviceConnected:device:)];
     for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) {
-        if (device.isConnected) {
-            [self considerDevice:device];
-        }
+        if (device.isConnected) [self considerDevice:device];
     }
-    if (self.byAddress.count >= 4) {
-        return;
-    }
+}
+
+- (void)startInquiry {
+    if (self.stopped || !self.searching || self.byAddress.count >= 4) return;
     if (!self.inquiry) {
         self.inquiry = [IOBluetoothDeviceInquiry inquiryWithDelegate:self];
         self.inquiry.inquiryLength = 8;
@@ -369,35 +382,47 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
     }
 }
 
+- (void)setSyncActive:(BOOL)active {
+    if (self.searching == active) return;
+    self.searching = active;
+    if (active) {
+        [self startInquiry];
+    } else {
+        self.inquiry.delegate = nil;
+        [self.inquiry stop];
+        self.inquiry = nil;
+        for (ReWiindBtConnection *conn in self.byAddress.allValues) {
+            if (conn.pair) [conn teardownAndNotify:NO];
+        }
+    }
+}
+
 // IOBluetoothDeviceInquiryDelegate
 
 - (void)deviceInquiryDeviceFound:(IOBluetoothDeviceInquiry *)sender
                           device:(IOBluetoothDevice *)device {
-    (void)sender;
-    [self considerDevice:device];
+    if (sender == self.inquiry && self.searching) [self considerDevice:device];
 }
 
 - (void)deviceInquiryDeviceNameUpdated:(IOBluetoothDeviceInquiry *)sender
                                 device:(IOBluetoothDevice *)device
                       devicesRemaining:(uint32_t)devicesRemaining {
-    (void)sender;
     (void)devicesRemaining;
-    [self considerDevice:device];
+    if (sender == self.inquiry && self.searching) [self considerDevice:device];
 }
 
 - (void)deviceInquiryComplete:(IOBluetoothDeviceInquiry *)sender
                         error:(IOReturn)error
                       aborted:(BOOL)aborted {
-    (void)sender;
     (void)error;
-    if (self.stopped || aborted) { return; }
+    if (self.stopped || sender != self.inquiry || aborted) { return; }
     __weak ReWiindBluetooth *weakSelf = self;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
         dispatch_get_main_queue(),
         ^{
             ReWiindBluetooth *strongSelf = weakSelf;
-            if (strongSelf && !strongSelf.stopped) {
+            if (strongSelf && strongSelf.inquiry == sender) {
                 [strongSelf startInquiry];
             }
         }
@@ -409,7 +434,7 @@ static BOOL parseReversedAddressString(NSString *addrStr, BluetoothPINCode *pin)
 void *rewiind_bt_start(void) {
     @autoreleasepool {
         ReWiindBluetooth *bt = [ReWiindBluetooth new];
-        [bt startInquiry];
+        [bt listen];
         return (__bridge_retained void *)bt;
     }
 }
@@ -419,9 +444,9 @@ void rewiind_bt_stop(void *handle) {
     @autoreleasepool {
         ReWiindBluetooth *bt = CFBridgingRelease(handle);
         bt.stopped = YES;
-        [bt.inquiry stop];
-        bt.inquiry.delegate = nil;
-        bt.inquiry = nil;
+        [bt.connections unregister];
+        bt.connections = nil;
+        [bt setSyncActive:NO];
         NSArray<ReWiindBtConnection *> *conns;
         @synchronized (bt.byId) {
             conns = bt.byId.allValues;
@@ -464,6 +489,7 @@ int32_t rewiind_bt_poll(
     if (!handle) { return REWIIND_BT_EVENT_NONE; }
     @autoreleasepool {
         ReWiindBluetooth *bt = (__bridge ReWiindBluetooth *)handle;
+        [bt setSyncActive:rewiind_bt_wants_sync()];
         ReWiindBtEvent *ev = nil;
         @synchronized (bt.events) {
             if (bt.events.count > 0) {

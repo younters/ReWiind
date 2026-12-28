@@ -1,27 +1,56 @@
-# Running in a browser
+# Running a game in the browser
 
-Start with the [desktop build](build.md). Install the Rust WebAssembly target, a Clang with WebAssembly support and `wasm-ld` from LLD. On macOS, install Homebrew's `llvm` and `lld` packages. Set `BLOOD_CC` to the WebAssembly-capable Clang if the script cannot find it.
+ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` links those objects with the browser runtime to make `rewiind-game.wasm`. You can reuse the same runtime for every game.
 
-Build the browser runtime once, then rebuild it whenever you change the runtime or the files in [web](../web).
+## Build the runtime from source
+
+On macOS or Linux, start with a [desktop build](build.md) and run these commands from the repository root. You’ll need the Rust WebAssembly target for the disc reader, `wasm-ld` from LLD and a compiler that can build the runtime’s small C adapters for WebAssembly.
+
+On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/build-web-host.py) looks for Homebrew’s Clang there. On Linux, make sure `clang` and `wasm-ld` are on your PATH. Set `BLOOD_CC` if you need to select a different compiler for the adapters.
 
 ```sh
 rustup target add wasm32-unknown-unknown
 python3 scripts/build-web-host.py target/web-host
 ```
 
-Use a plain disc image for the file picker. The browser reads the image in chunks. It checks the disc ID, revision and executable hash against the build.
+Repeat this step after changing the runtime or [page files](../web). The [game compiler](../blood/pkg/wasm_emit) writes WebAssembly directly. Clang is only needed when building the runtime. ReWiind looks for `web-host` next to its executable. If you build it elsewhere, set `REWIIND_WEB_HOST` to the folder containing `link.json`.
+
+## Build and play one game
+
+Use a disc image you dumped yourself. A plain ISO works with the browser’s file picker.
 
 ```sh
 ./target/rewiind build "/path/to/disc.iso" --target web --out out/web
 ./target/rewiind serve out/web
 ```
 
-Open the printed address in a browser with WebGPU, select the same image and press **Start**. Click the canvas to give it keyboard focus. Keep the generated folder local. It contains code translated from the game.
+Open the printed address in a browser with WebGPU. Under **Image**, choose the same ISO and click **Start**. Click inside the game to give it keyboard focus. The page checks the disc ID, revision and executable against the build.
 
-For a headless check with Node.js, run the following from the same directory.
+On HOME, open **Controller Settings** at the bottom to choose a player or change the keyboard and gamepad mappings. Select the top bar to resume. **Esc** goes back one screen. The phone option appears when a room is available.
+
+Open **Settings → Display** to choose **Upscaling** and a [CRT effect](filters.md) independently. Save to update the picture during play. WebGPU uses the desktop CRT shader. Both effects also work with the software renderer, though a large canvas can slow it down. **Widescreen (16:9)** changes the picture immediately. Restart a Wii game to let it read that choice at boot.
+
+ReWiind also makes compressed copies of the module when `brotli` or `gzip` is available. You can serve the uncompressed module without either tool.
+
+Keep the output and the adjacent `.rewiind-web-cache` private. They contain translated game code.
+
+## Put several games in one library
+
+Use a separate folder for a library. Repeat the build command with another image and the same `--site` directory to add a game.
+
+```sh
+./target/rewiind build "/path/to/disc.iso" --target web --site out/library
+./target/rewiind serve out/library
+```
+
+With `--site`, adding `--play` builds a second, optimized module alongside the standard one. A single-game `--out out/web --play` build instead puts its page in `out/web/play-v2`. Serve that directory to run it.
+
+## Check a build without a browser
+
+Node.js can run the module and save a short capture. The second path is a filename prefix.
 
 ```sh
 node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 ```
 
-The desktop app looks for `web-host` next to its executable. To keep it elsewhere, set `REWIIND_WEB_HOST` to the directory containing `link.json`. See the [host interface](wasm-host-abi.md) for the calls between JavaScript and the module.
+For details on how the module talks to JavaScript and the desktop runtime, see the [host interface](wasm-host-abi.md).

@@ -141,9 +141,14 @@ export class Graphics {
         if (field) field.id = 0;
         // The frozen graphics replay requests the original full-canvas blit.
         if (!canvas) return exports.rewiind_gpu_show(id, 0, 0, 0, 0, 0) !== 0;
+        // The last word packs fit, aspect, CRT preset and strength. Sharpness
+        // belongs to the upscaler and stays independent of the CRT controls.
         const filter = ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter);
-        const whole = settings.display_fit === "whole" ? 1 : 0;
-        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, filter, settings.sharpness ?? 0.5, whole) !== 0;
+        const preset = 1 + ["tv", "monitor"].indexOf(settings.display_crt);
+        const strength = settings.crt_strength === "strong" ? 1 : settings.crt_strength === "light" ? 2 : 0;
+        const aspect = settings.display_widescreen === "on" ? 1 : settings.display_widescreen === "off" ? 2 : 0;
+        const flags = Number(settings.display_fit === "whole") | aspect << 1 | preset << 3 | strength << 6;
+        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, Math.max(0, filter), settings.sharpness ?? 0.5, flags) !== 0;
     }
 
     // The last picture's size and its place's on the canvas: [width, height, width, height].
