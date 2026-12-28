@@ -6,13 +6,15 @@
 ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your disc image into native code for your computer or WebAssembly for a browser.
 
 [<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and the Twin logo on the Settings button" width="49%">](docs/images/rewiind-library.png)
-[<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with the ReWiind button selected" width="49%">](docs/images/rewiind-home.png)
+[<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with Controllers selected and three player shortcuts" width="49%">](docs/images/rewiind-home.png)
 
 ## Getting started
 
 [Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.3-preview.4) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
 
 Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
+
+During play, press **Esc** or **HOME** to open the [in-game menu](docs/install.md#settings-and-menus). Choose **Controllers** to pair a Wii Remote or assign a device to each player.
 
 ## What works
 

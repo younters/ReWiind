@@ -28,6 +28,8 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, sc
 
 The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library stops reading input while the game is running. On Linux, it keeps a passive HID handle open during the switch so the system can keep the Remote connected. USB passthrough is separate. The game claims the dongle on startup and returns it to Linux on exit.
 
+The [HOME menu](../blood/pkg/screens/home_page.blood) and the library share the [settings pages](../blood/pkg/screens/settings_view.blood). The [controller layout](../blood/pkg/screens/port_pages.blood) serves the desktop status menu too. When changing a route, check it with a pointer and with the D-pad. Open a player from HOME, edit the assignment and go back. Check the selected family, focus and unsaved changes at each step.
+
 The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, run these commands from the repository root. Use Linux for the settings screenshots so the adapter picker and FSR labels match the guide.
 
 ```sh
@@ -41,6 +43,7 @@ mkdir -p target/settings-previews
 ./target/shots target/settings-previews controllers-light
 ./target/shots target/settings-previews settings-light
 cp target/settings-previews/set-controls-light.png docs/images/rewiind-controllers.png
+cp target/settings-previews/game-set-port-keyboard-light.png docs/images/rewiind-player.png
 cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
 cp target/settings-previews/set-display-light.png docs/images/rewiind-display.png
 ```

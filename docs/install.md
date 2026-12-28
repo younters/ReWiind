@@ -78,6 +78,20 @@ If you can’t see the icon, press **F10** on Linux or Windows, or open **File**
 
 Under **HOME Button in Games**, choose what a tap of **Esc** or the Wii Remote’s **HOME** button opens. **ReWiind HOME Menu** pauses the game and shows ReWiind’s controls. **Wii HOME Menu** sends the press to the Wii game. Hold either button for a second to reach ReWiind’s menu from there. Use the D-pad to move, **A** to select, **B** to go back and **−** or **+** to turn pages.
 
+On the ReWiind HOME menu, choose **Resume** to go straight back to the game. **B** or **Esc** takes you back one screen at a time.
+
+| To do this | From HOME |
+| --- | --- |
+| Switch a player’s controller | Select their card along the bottom, or open **Controllers** and choose a player |
+| Pair a Wii Remote | **Controllers → Wii Remotes → Sync Wii Remote** |
+| Change button mappings | **Controllers → Gamepad buttons** or **Keyboard** |
+| Calibrate the pointer | **Controllers → Wii Remotes → Motion & pointer** |
+| Change widescreen, upscaling or CRT | **Settings → Display** |
+| Show frame rate or game speed | **Settings → Performance stats** |
+| Save or restore a slot | **Save and load**, when the game supports save states |
+
+You can adjust volume, picture size and resolution right on HOME. For other settings, select **Save** to apply your changes. You can edit several players before saving. If you leave with edits pending, choose **Save**, **Discard** or **Cancel** to keep editing.
+
 ReWiind asks the desktop to keep the display awake during active play. Pausing the game, switching to another app, minimizing the window or returning to the library lets the desktop’s usual idle timer take over.
 
 ## Display settings
@@ -98,15 +112,19 @@ Use **Upscaling** to choose how to enlarge the finished picture. Look for **FSR 
 
 ## Wii Remotes and motion
 
-Real Wii Remotes are enabled by default on the desktop. ReWiind remembers if you turned them off under **Controllers → Wii Remote options**. If a Remote is already paired, wake it by pressing a button.
+In the library, select the Twin button, then **Controllers**. During a game, open **Controllers** directly from HOME. Both open the same screen. Real Wii Remotes are on by default. To turn them off, select **Wii Remotes**, change **Real Wii Remotes** to **Off** and save. If a Remote is already paired, wake it by pressing a button.
 
-1. For a new Remote, open **Controllers… → Wii Remotes → Sync Wii Remote** in the library or during play. This also turns real Remote input back on.
+1. For a new Remote, choose **Wii Remotes → Sync Wii Remote**. This also turns real Remote input back on.
 2. Press the red **SYNC** button under the Remote’s battery cover. On Linux, select **Pair** or **Connect** beside your Remote while the lights flash. On Windows, choose **Add device** in Bluetooth settings. On macOS, allow Bluetooth access if prompted.
 3. Wait for **Wii Remote 1 connected** or another player number. Use the D-pad to move, **A** to select and **B** to go back. Pointing requires a powered sensor bar.
 
 ![The Controllers screen with the Sync Wii Remote button below the four player slots](images/rewiind-controllers.png)
 
-Select a player to change their input source, extension or **MotionPlus** setting. A real Remote can use its own accessories. For motion from a gamepad or phone, add a server under **DSU servers** and choose the slot for that player. MotionPlus works without DSU. Settings marked **Next launch** take effect when you restart the game.
+Select a player to change their input source, extension or **MotionPlus** setting. A real Remote can use its own accessories. Use **−** or **+** to see more devices. Picking a source brings you back to the player list.
+
+![The player picker with the keyboard selected and four real Wii Remotes below it](images/rewiind-player.png)
+
+For a phone running a DSU app, choose **Connect a phone**. To configure a network controller by hand, open **DSU servers**, add a server and choose its slot. MotionPlus works without DSU. Settings marked **Next launch** take effect when you restart the game.
 
 ### Bluetooth on Linux
 
@@ -131,7 +149,7 @@ Disconnect and reconnect the Remote after installing the rule. Run ReWiind as yo
 In **Controllers → Wii Remotes**, select **Bluetooth adapter** at the bottom of the screen.
 
 - **Pair using** chooses the adapter for **Sync Wii Remote**. If you use a USB dongle, pick its entry, leave **USB passthrough** off and save. Pair once from the library. This keeps the Remote available to the library between games. If you move the dongle to a different USB port, select it again.
-- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Use **Sync Wii Remote** or **F8** in the game, then press **SYNC** on the Remote. If the last active Remote times out, ReWiind waits three seconds for it to reconnect, then requests console SYNC once. Press the red **SYNC** button on the Remote. You can retry with **F8** during play or in the ReWiind HOME menu. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
+- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Open **HOME → Controllers → Wii Remotes → Sync Wii Remote** or press **F8**, then press the red **SYNC** button on the Remote. The game runs for 20 seconds even if HOME stays open. Save slots are unavailable in this mode. If the last active Remote times out, ReWiind waits three seconds for it to reconnect, then requests console SYNC once. Press the red **SYNC** button on the Remote. You can retry with **F8** during play or in the ReWiind HOME menu. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
 
 ![Linux Bluetooth adapter settings showing the system pairing choice and USB passthrough turned off](images/rewiind-bluetooth.png)
 
