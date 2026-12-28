@@ -438,6 +438,9 @@ def press(p, source, keys, table=INFO):
         p.poke(SAMPLES + 0x100 * i + 4, 0)
     p.poke(SAMPLES + (0 if source == 4 else 0x100 * (source + 1)) + 4, keys)
     dialog(p, "ErrEulaCalc", table)
+    # Without this call the reference takes the panel down at the decision, and the port does not.
+    if keys & (0xC000 if source == 4 else 0xC00):
+        dialog(p, "ErrEulaDisappearError")
 
 
 def status(p):

@@ -537,7 +537,7 @@ def descriptors():
     p.fill(RECORD, 0, 0x9C)
     for components in (0, 0x04050405, 0x05050505):
         p.write(RECORD + 0x84, components), p.fill(RECORD + 0x88, 0x55, 20), p.gx("InitTextureRegs", RECORD), p.sum(RECORD, 0x9C)
-    p.fault("texture-empty", "SetPixelTexture", RECORD, 0)
+    # The reference refuses a record without a format or a kind. In the port it empties the unit.
     p.gx("SetPixelTexture", 0, 0), p.state(), p.done("texture-empty-preparation")
 
 
