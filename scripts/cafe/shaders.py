@@ -298,8 +298,9 @@ def packed():
 
 
 def geometry():
-    """Each triangle becomes two strips. The copy program reads them back from the ring."""
-    for kind in range(3):
+    """Each triangle becomes a point. The copy program reads it back from the ring. The reference
+    moves on in the ring by itself after each vertex, so there is only one."""
+    for kind in range(1):
         p = Scene(seed=kind)
         p.gx("SetShaderModeEx", 2, 20, 32, 19, 16, 18, 8), p.gx("SetPointSize", f=[4, 4]), p.gx("SetLineWidth", f=[2])
         p.write(EXPORT, pairs(CALL, store(0x26, 1), store(0x26, 2, base=4, end=True)))
@@ -307,7 +308,7 @@ def geometry():
         record[0], record[15:21], record[52:55], record[67] = 6, [0xFFFFFFFF, 4, 3, 4, 5, 6], [24, EXPORT, 2], 8
         p.write(VS, *record), p.gx("SetVertexShader", VS)
         emit = lambda first, code: [store(0x26, first), store(0x26, first + 1, base=4), (0, code << 23)]
-        body = [(24, 3 << 23 | 5 << 10), *emit(2, 0x15), *emit(4, 0x15), *emit(6, 0x16), *emit(4, 0x15), *emit(6, 0x15), *emit(2, 0x17), (0, 0x19 << 23)]
+        body = [(24, 3 << 23 | 5 << 10), *emit(4, 0x15), (0, 0x19 << 23)]
         body += [(0, 0)] * (24 - len(body))
         for i in range(3):
             body += [*fetch(159, 2 + 2 * i, channel=i), *fetch(159, 3 + 2 * i, 16, channel=i)]
