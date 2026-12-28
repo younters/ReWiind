@@ -38,6 +38,8 @@ struct Decoder {
     /// The unpublished part of this ring is also the output buffer. It is flushed at the
     /// wrap, before a trailer check and on every return to the guest.
     history: Vec<u8> = []
+    /// So many bytes of the ring are of this stream.
+    filled: u64 = 0
     limit: u64
     cursor: u64 = 0
     published: u64 = 0
@@ -85,12 +87,105 @@ fn Decoder.full(d: Decoder, io: Buffers) -> bool { io.space() == d.cursor - d.pu
 
 @inline
 fn Decoder.emit(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, byte: u8) {
-    if d.cursor == d.history.len() { d.history.push(byte) } else { d.history[d.cursor] = byte }
+    if d.history.is_empty() { d.history = Vec.zeroed_u8(d.limit) }
+    d.history[d.cursor] = byte
     d.cursor += 1
+    if d.cursor > d.filled { d.filled = d.cursor }
     if d.cursor == d.limit {
         d.publish(mut m, mut io)
         d.cursor = 0
         d.published = 0
+    }
+}
+
+/// A stretch of literals and copies with enough input ahead and enough room in the ring and in the output, so that
+/// nothing can stop inside a symbol.
+struct Rush { value: u64, unused: u64, index: u64, cursor: u64, filled: u64, end: u64 }
+
+/// Two literals and the longest copy.
+const STRETCH: u64 = 2 + 258
+const AHEAD: u64 = 16
+
+/// Decodes what is far from every edge. The steps go on with the first symbol that is not.
+@inline
+fn Decoder.rush(mut d: Decoder, mut io: Buffers) {
+    let room = std.num.min(d.limit, d.published + io.space())
+    if io.index + AHEAD > io.input.len() || d.cursor + STRETCH > room || d.history.is_empty() { return }
+    let r = Rush { value: d.bits.value, unused: d.bits.unused.to_u64(), index: io.index, cursor: d.cursor, filled: d.filled, end: room - STRETCH }
+    if d.codes is .Some(c) { r.go(c, io.input, mut d.history, d.limit - 1) } else { return }
+    // Whole bytes that no symbol needed go back.
+    let back = std.num.min(r.unused / 8, r.index - io.index)
+    r.unused -= 8 * back
+    r.index -= back
+    d.bits = Bits { value: r.value & (1u64 << r.unused) - 1, unused: r.unused.to_u32() }
+    io.consumed += (r.index - io.index).to_u32()
+    io.index = r.index
+    d.cursor = r.cursor
+    d.filled = std.num.max(r.filled, r.cursor)
+}
+
+@inline
+fn Rush.refill(mut r: Rush, input: [u8]) {
+    r.value |= std.bytes.load_u64_le(input, r.index) << r.unused
+    let count = (63 - r.unused) / 8
+    r.index += count
+    r.unused += 8 * count
+}
+
+@inline
+fn Rush.skip(mut r: Rush, width: u32) {
+    r.value >>= width.to_u64()
+    r.unused -= width.to_u64()
+}
+
+fn Rush.go(mut r: Rush, c: Codes, input: [u8], mut history: Vec<u8>, mask: u64) {
+    while r.cursor <= r.end && r.index + AHEAD <= input.len {
+        r.refill(input)
+        let entry = c.literals.peek(r.value)
+        if entry < 256 << 4 && entry != 0 {
+            history[r.cursor] = (entry >> 4).to_u8()
+            r.cursor += 1
+            r.skip(entry & 15)
+            entry = c.literals.peek(r.value)
+            if entry < 256 << 4 && entry != 0 {
+                history[r.cursor] = (entry >> 4).to_u8()
+                r.cursor += 1
+                r.skip(entry & 15)
+                continue
+            }
+            r.refill(input)
+        }
+        // The steps deal with the end of a block and with what is wrong.
+        let before = (r.value, r.unused)
+        let kind = (entry >> 4).to_u64()
+        if kind < 257 || kind > 285 { return }
+        r.skip(entry & 15)
+        let extra = length_bits(kind - 257)
+        let length = LENGTH[kind - 257].to_u64() + (r.value & (1u64 << extra.to_u64()) - 1)
+        r.skip(extra)
+        let far = c.distances.peek(r.value)
+        let index = (far >> 4).to_u64()
+        if far == 0 || index > 29 { r.value = before.0; r.unused = before.1; return }
+        r.skip(far & 15)
+        let more = distance_bits(index)
+        let distance = DISTANCE[index].to_u64() + (r.value & (1u64 << more.to_u64()) - 1)
+        r.skip(more)
+        if distance > std.num.max(r.filled, r.cursor) { r.value = before.0; r.unused = before.1; return }
+        let from = (r.cursor + mask + 1 - distance) & mask
+        let done: u64 = 0
+        if distance >= 8 && from + length <= mask + 1 {
+            while done + 8 <= length {
+                let word = std.bytes.load_u64_le(history, from + done)
+                std.bytes.store_u64_le_slice(mut history, r.cursor + done, word)
+                done += 8
+            }
+        }
+        // Nothing may go beyond the end, where the oldest bytes are that a copy can reach.
+        while done < length {
+            history[r.cursor + done] = history[(from + done) & mask]
+            done += 1
+        }
+        r.cursor += length
     }
 }
 
@@ -167,6 +262,7 @@ fn Decoder.advance(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, flush: u
         }
         .Symbol => {
             loop {
+                d.rush(mut io)
                 let symbol = if d.codes is .Some(c) { c.literals.symbol(mut d.bits, m, mut io)? } else { fail .Invalid }
                 if symbol < 256 {
                     if d.full(io) { d.step = .Literal(symbol.to_u8()); fail .Output }
@@ -194,7 +290,7 @@ fn Decoder.advance(mut d: Decoder, mut m: cafe.Memory, mut io: Buffers, flush: u
         }
         .Offset { length, index } => {
             let distance = (DISTANCE[index].to_u32() + d.bits.get(m, mut io, distance_bits(index))?).to_u64()
-            if distance > d.history.len() { fail .Invalid }
+            if distance > d.filled { fail .Invalid }
             d.step = .Copy { left: length, distance }
         }
         .Copy { left, distance } => {
