@@ -130,6 +130,9 @@ def execute(exe, path, limit, extra=()):
     command = [exe, "run", path, "--application", "--max-cycles", str(limit), *extra]
     if exe.name != "wii-u":
         command += ["--report", report]
+    else:
+        # The reference has pads and pictures in step.
+        command += ["--sample-phase", "0"]
     result = subprocess.run(command, capture_output=True, text=True, timeout=60)
     if exe.name != "wii-u":
         assert report.exists(), (path.parent.name, result.stderr)
