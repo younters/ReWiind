@@ -1870,7 +1870,7 @@ async function main() {
         };
         return {
             state: () => ({
-                title: build.title ?? build.id ?? "",
+                title: gameName ?? build.title ?? build.id ?? "",
                 console: String(build.console).toLowerCase() === "gamecube" ? "gamecube" : "wii",
                 remotes: { present: presentRemotes(), extensions: [...extensions], swingStrength: bindings.swingStrength, real: devices.size },
                 pads: slotPads().flatMap((pad, slot) => pad ? [{ slot, id: pad.id, standard: isStandard(pad), learned: !!learned[pad.id] }] : []),

@@ -11,12 +11,13 @@ const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 // ---- The page around the screens -----------------------------------------------------------------------------------
 
-/** Calls `rewiindShell[name]` with JSON. A thrown error comes back as `{ "error": message }`. */
+/** A page can return raw pixels as well as JSON. Never stringify a full cover. */
 function askPage(name, arg) {
     const page = globalThis.rewiindShell;
     if (typeof page?.[name] !== "function") return JSON.stringify({ error: `The page has no ${name}.` });
     try {
         const result = page[name](arg === "" ? undefined : JSON.parse(arg));
+        if (result instanceof Uint8Array) return result;
         return result === undefined ? "" : JSON.stringify(result);
     } catch (error) {
         return JSON.stringify({ error: String(error?.message ?? error) });
@@ -202,7 +203,8 @@ async function start(gpu) {
         },
         shell: {
             ask(name, nameLength, arg, argLength) {
-                answer = encoder.encode(askPage(text(name, nameLength), text(arg, argLength)));
+                const result = askPage(text(name, nameLength), text(arg, argLength));
+                answer = result instanceof Uint8Array ? result : encoder.encode(result);
                 return answer.length;
             },
             kept(key, length) {

@@ -1,6 +1,22 @@
 # The web demo
 
-[Open the ReWiind demo](https://rewiind.pages.dev/) in a browser with WebGPU. Drop your GameCube or Wii disc image onto the library, or select the disc icon to choose a file. ReWiind compiles the game on your device without uploading the image. When the build finishes, select the game to play.
+[Open the ReWiind demo](https://rewiind.pages.dev/) in a browser with WebGPU. You can play a sample right away or bring your own game. ReWiind compiles both on your device.
+
+## Sample games
+
+Select a game to see its controls, then choose **Play sample**. The first time you play, ReWiind downloads just that game and saves the build in your browser. Next time, select its tile to play.
+
+| Game | Players | How to play |
+| --- | --- | --- |
+| Crater Crackdown | 1 | Break up asteroids. Turn with the left and right arrows, fire with Z and thrust with X. |
+| Mazethingie | 1 | Press Z to start. Follow the maze from the bottom right to the top left with the arrow keys. |
+| Triangle Transmission | 2–4 | Connect a controller for each player. Move and aim with the stick, then press A to shoot. Each hit makes you bigger and your opponent smaller. |
+
+Right-click a game to reopen its page. **Credits** lists the authors, controls and licenses. **Remove** deletes the local copy of a sample and keeps its saves. You can download it again from the same tile.
+
+## Add your own game
+
+Drop your GameCube or Wii disc image onto the library, or select the disc icon to choose a file. Your image stays on your device. When the build finishes, select the game to play.
 
 The demo accepts ISO, GCM, CISO, WBFS and WAD files. For RVZ, use Zstandard compression. The browser build can’t read GCZ files or other RVZ compression formats.
 
@@ -47,7 +63,11 @@ python3 scripts/build-web-host.py target/web-host
 python3 scripts/build-demo-site.py target/web-host
 ```
 
-To check the compiler in Node.js, run `node web/compile-check.mjs target/web-host DISC OUT` with a disc image and an output directory. Keep the generated game files private.
+The sample build needs Node.js, curl and Docker. It downloads two release binaries, builds Triangle Transmission with devkitPPC and checks all three images with the browser compiler. [The build script](../scripts/web_samples.py) pins each download and its license by SHA-256. It caches inputs in `target/web-samples`. Only the compact discs and their notices go into the site alongside the catalog and credits.
+
+To build a site with just the file picker and your own library, run `python3 scripts/build-demo-site.py target/web-host --no-samples`. This skips the downloads and Docker.
+
+To check the compiler in Node.js, run `node web/compile-check.mjs target/web-host DISC OUT` with a disc image and an output directory. Keep your own game files private.
 
 Use Wrangler to try the site and the room service together.
 
@@ -56,9 +76,8 @@ cd cloudflare
 wrangler pages dev -c wrangler.toml -c rooms/wrangler.toml
 ```
 
-To publish from `cloudflare`, deploy the room service first so Pages can connect to it.
+For the first deployment, run `wrangler deploy -c rooms/wrangler.toml` from `cloudflare` so Pages can connect to the room service. For site updates, including sample changes, deploy just the Pages project.
 
 ```sh
-wrangler deploy -c rooms/wrangler.toml
 wrangler pages deploy
 ```

@@ -5,7 +5,7 @@
 
 ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your disc image into native code for your computer or WebAssembly for a browser.
 
-**[Try the web demo](https://rewiind.pages.dev/)** in a browser with WebGPU. Drop in your own disc image. ReWiind compiles it on your device and keeps your games and saves in [browser storage](docs/web-demo.md#games-and-saves).
+**[Try the web demo](https://rewiind.pages.dev/)** in a browser with WebGPU. Pick one of [three GameCube homebrew games](docs/web-demo.md#sample-games) or drop in your own disc image. ReWiind compiles the game on your device and keeps your games and saves in [browser storage](docs/web-demo.md#games-and-saves).
 
 [<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and the Twin logo on the Settings button" width="49%">](docs/images/rewiind-library.png)
 [<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with three player shortcuts above Controller Settings" width="49%">](docs/images/rewiind-home.png)
@@ -50,4 +50,4 @@ I rewrote ReWiind in [Blood](https://github.com/anomalyco/blood) so I could iter
 
 [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
 
-ReWiind is independent of Nintendo. You supply your own games. This repository includes no games, firmware or console keys.
+ReWiind is independent of Nintendo. The desktop app uses your own games. This repository includes no disc images, firmware or console keys.

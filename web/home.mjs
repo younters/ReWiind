@@ -17,7 +17,6 @@ const status = document.getElementById("status");
 const details = document.getElementById("details");
 const home = new URL("./index.html", import.meta.url);
 const params = new URLSearchParams(location.search);
-// A site that builds games in the browser and has none of its own (docs/web-demo.md).
 // What the player chose in Settings goes before the system's look.
 const look = stored("rewiind-rune-appearance")?.toLowerCase();
 if (look === "dark" || look === "light") document.documentElement.dataset.look = look;
@@ -31,7 +30,7 @@ const loadShell = async () => {
 const isDemo = !!document.querySelector('meta[name="rewiind-demo"]');
 const early = isDemo && navigator.gpu && params.get("shell") !== "0" ? loadShell() : undefined;
 early?.catch(() => {});
-const demo = document.querySelector('meta[name="rewiind-demo"]') ? await import("./demo.mjs") : undefined;
+const demo = isDemo ? await import("./demo.mjs") : undefined;
 // A tile launch resumes where the game was left (`resume`), starts `fresh` or goes back to an
 // `earlier` place; a title switch (`launched`) does none of them (spec 06e section 5).
 const entryUrl = (title, how) => new URL(`./titles/${title.key}/index.html?play=1&${how}=1`, home);
@@ -43,6 +42,7 @@ function activity(title) {
     return Number.isFinite(value) ? value : 0;
 }
 function banner(title) {
+    if (title.sample) return demo.sampleBanner(title.sample);
     try { return JSON.parse(stored("rewiind-banner:" + title.key)) ?? {}; } catch { return {}; }
 }
 function name(title) {
@@ -51,7 +51,7 @@ function name(title) {
 
 async function homeDisplayCapabilities(titles) {
     if (!navigator.gpu || !globalThis.OffscreenCanvas) return undefined;
-    const builds = await Promise.all(titles.map(async title => {
+    const builds = await Promise.all(titles.filter(title => !title.pending).map(async title => {
         const response = await fetch(new URL(`./titles/${title.key}/build.json`, home));
         return response.ok && (await response.json()).gpu;
     }));
@@ -141,8 +141,14 @@ async function startRune(titles, pending) {
     if (onTouch) picker.accept = "";
     picker.hidden = true;
     document.body.append(picker);
-    // The line over an empty shelf. The shell's own is about `rewiind build`.
-    const hint = () => demo && !titles.length ? (onTouch ? "Tap the disc to add a GameCube or Wii game." : "Drop a GameCube or Wii game here, or click the disc. It never leaves this computer.") : null;
+    // Keep a failed first download visible without opening the message board.
+    let sampleError;
+    const hint = () => {
+        if (sampleError && performance.now() < sampleError.until) return sampleError.message;
+        if (!demo || titles.some(title => !title.pending)) return null;
+        if (titles.length) return onTouch ? "Try a sample or tap the disc to add a game." : "Try a sample or drop in your own game.";
+        return onTouch ? "Tap the disc to add a GameCube or Wii game." : "Drop a GameCube or Wii game here, or click the disc. It never leaves this computer.";
+    };
     const progress = name => ({ step, part }) => {
         news.busy = `${name}: ${step}${part === undefined ? "…" : ` ${Math.floor(part * 100)}%`}`;
     };
@@ -189,7 +195,7 @@ async function startRune(titles, pending) {
     document.addEventListener("drop", event => { event.preventDefault(); add([...event.dataTransfer.files]); });
     // The titles with an earlier place to go back to.
     const places = new Set();
-    const findPlaces = () => Promise.all(titles.map(async title => {
+    const findPlaces = () => Promise.all(titles.filter(title => !title.pending).map(async title => {
         const build = builds.get(title.key) ?? await fetch(new URL(`./titles/${title.key}/build.json`, home))
             .then(response => response.json());
         builds.set(title.key, build);
@@ -204,12 +210,15 @@ async function startRune(titles, pending) {
     const tiles = () => {
         const added = addedGames();
         const kept = new Set(added.map(entry => entry.key).filter(Boolean));
+        const pad = onTouch || Array.from(navigator.getGamepads?.() ?? []).some(Boolean);
         const list = titles.map(title => {
             const banner = title.banner.rgba?.length === 96 * 32 * 4 ? title.banner.rgba : undefined;
             const played = activity(title);
             return {
                 key: title.key, name: name(title), banner,
-                detail: [title.platform, title.code, kept.has(title.key) && !demo ? "disc kept in this browser" : ""].filter(Boolean).join(" · "),
+                sample: !!title.sample, pending: !!title.pending,
+                detail: title.sample ? (pad ? title.sample.pad : title.sample.detail) :
+                    [title.platform, title.code, kept.has(title.key) && !demo ? "disc kept in this browser" : ""].filter(Boolean).join(" · "),
                 lastPlayed: played ? Math.floor(played / 1000) : undefined,
                 playSeconds: Number(stored("rewiind-play-seconds:" + title.key)) || 0,
                 keptPlace: places.has(title.key),
@@ -221,7 +230,8 @@ async function startRune(titles, pending) {
                 unavailable: "Not built for this site. Build it with rewiind build <disc> --target web --site <dir>.",
             });
         }
-        return list.sort((a, b) => (b.lastPlayed ?? 0) - (a.lastPlayed ?? 0) || a.name.localeCompare(b.name));
+        return list.sort((a, b) => Number(!!a.pending) - Number(!!b.pending)
+            || (b.lastPlayed ?? 0) - (a.lastPlayed ?? 0) || a.name.localeCompare(b.name));
     };
     // The seamless flow: a title plays in a full-window frame over the menu (its page with
     // `embed=1`), behind a fade to black, and leaves by the frame's removal, which ends its
@@ -360,9 +370,19 @@ async function startRune(titles, pending) {
         if (game) return;
         if (demo) {
             if (news.busy) return note("Wait until the new game is ready.");
+            sampleError = undefined;
+            news.busy = "Preparing the game…";
             try {
-                await demo.refresh(title.key, progress(name(title)));
+                const added = await demo.prepare(title, progress(name(title)));
+                if (added) {
+                    Object.assign(title, added);
+                    news.changed = true;
+                }
             } catch (error) {
+                if (title.sample) sampleError = {
+                    message: error.message.length < 80 ? error.message : "The sample couldn’t start. See the message board for details.",
+                    until: performance.now() + 9000,
+                };
                 return note(`${name(title)}: ${error.message}`);
             } finally {
                 news.busy = null;
@@ -489,6 +509,7 @@ async function startRune(titles, pending) {
     navigator.storage?.persisted?.().then(value => { persisted = value; }).catch(() => {});
     globalThis.rewiindShell = {
         tiles,
+        cover: key => titles.find(title => title.key === key)?.banner.cover,
         // The menu's controllers, mapped by the shell as on the desktop; none while a title
         // plays (it has them).
         pads: () => {
@@ -553,6 +574,10 @@ async function startRune(titles, pending) {
             launch(title, how);
         },
         freshStarts: () => true,
+        credits(key) {
+            const sample = titles.find(title => title.key === key)?.sample;
+            if (sample && !news.busy && !game) location.assign(new URL("./samples/#" + sample.slug, home));
+        },
         pick() { picker.click(); },
         remove(key) {
             if (key.startsWith("added:")) {
@@ -560,10 +585,17 @@ async function startRune(titles, pending) {
                 return;
             }
             if (demo) {
+                if (game || news.busy) return note("Wait until the game is ready.");
+                news.busy = "Removing the game…";
                 demo.remove(key).then(() => {
-                    titles.splice(titles.findIndex(title => title.key === key), 1);
-                    note("Removed the game from this browser. Its saves stay.");
-                }, error => note(error.message)).finally(() => { news.changed = true; });
+                    const at = titles.findIndex(title => title.key === key);
+                    if (at < 0) return;
+                    builds.delete(key);
+                    places.delete(key);
+                    if (titles[at].sample) titles[at].pending = true;
+                    else titles.splice(at, 1);
+                    note("Removed the download. Your saves are kept.");
+                }, error => note(error.message)).finally(() => { news.busy = null; news.changed = true; });
                 return;
             }
             const entry = addedGames().find(entry => entry.key === key);
@@ -685,27 +717,48 @@ async function main() {
         const saves = title && stored("rewiind-save-size:" + title.key);
         details.textContent = title ? [
             title.banner.full_name, title.banner.maker, title.banner.description,
-            title.code, title.platform, played ? "Last played " + new Date(played).toLocaleString() : "Never played",
+            title.sample ? undefined : title.code, title.platform, played ? "Last played " + new Date(played).toLocaleString() : "Never played",
             saves !== null ? Number(saves).toLocaleString() + " save bytes" : undefined,
         ].filter(Boolean).join(" · ") : "";
+        if (title?.sample) {
+            const link = document.createElement("a");
+            link.href = "./samples/#" + title.sample.slug;
+            link.textContent = "Controls and credits";
+            details.append(" · ", link);
+        }
     };
+    let preparing = false;
     const render = () => {
-        titles.sort((a, b) => (sort.value === "played" ? activity(b) - activity(a) : 0)
+        titles.sort((a, b) => Number(!!a.pending) - Number(!!b.pending)
+            || (sort.value === "played" ? activity(b) - activity(a) : 0)
             || name(a).localeCompare(name(b)));
         grid.replaceChildren();
         for (const title of titles) {
             const tile = document.createElement("a");
-            tile.href = entryUrl(title, "resume");
+            tile.href = title.pending ? "./samples/#" + title.sample.slug : entryUrl(title, "resume");
+            if (demo) tile.addEventListener("click", async event => {
+                event.preventDefault();
+                if (preparing) return;
+                preparing = true;
+                try {
+                    await demo.prepare(title, ({ step }) => { status.textContent = step + "…"; });
+                    location.assign(entryUrl(title, "resume"));
+                } catch (error) {
+                    status.textContent = error.message;
+                    preparing = false;
+                }
+            });
             tile.dataset.key = title.key;
             const art = document.createElement("span");
             art.className = "art";
             art.dataset.platform = title.platform;
-            if (title.banner.rgba?.length === 96 * 32 * 4) {
+            const cover = title.sample && title.banner.cover;
+            if (cover || title.banner.rgba?.length === 96 * 32 * 4) {
                 const canvas = document.createElement("canvas");
-                canvas.width = 96;
-                canvas.height = 32;
-                const pixels = new Uint8ClampedArray(title.banner.rgba);
-                canvas.getContext("2d").putImageData(new ImageData(pixels, 96, 32), 0, 0);
+                canvas.width = cover ? 504 : 96;
+                canvas.height = cover ? 378 : 32;
+                const pixels = new Uint8ClampedArray(cover || title.banner.rgba);
+                canvas.getContext("2d").putImageData(new ImageData(pixels, canvas.width, canvas.height), 0, 0);
                 art.append(canvas);
             } else {
                 art.textContent = title.code;
@@ -715,7 +768,7 @@ async function main() {
             label.textContent = name(title);
             const platform = document.createElement("small");
             platform.className = "platform";
-            platform.textContent = title.platform;
+            platform.textContent = title.pending ? "Play sample" : title.platform;
             tile.append(art, label, platform);
             tile.addEventListener("pointerenter", () => activate(tile));
             tile.addEventListener("focus", () => activate(tile));
@@ -734,7 +787,7 @@ async function main() {
     };
     const keys = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down", Enter: "play", z: "play" };
     document.addEventListener("keydown", event => {
-        if (dialog.open || event.target === settings || event.target === sort || !Object.hasOwn(keys, event.key)) return;
+        if (dialog.open || event.target === settings || event.target === sort || details.contains(event.target) || !Object.hasOwn(keys, event.key)) return;
         event.preventDefault();
         move(keys[event.key]);
     });

@@ -1,6 +1,6 @@
 # Running a game in the browser
 
-To play without installing anything, [open the web demo](https://rewiind.pages.dev/) in a browser with WebGPU and drop a disc image onto the library. See [the demo guide](web-demo.md) for supported formats, storage and phone controls.
+To play without installing anything, [open the web demo](https://rewiind.pages.dev/) in a browser with WebGPU. Choose a [sample game](web-demo.md#sample-games) or drop a disc image onto the library. See [the demo guide](web-demo.md) for supported formats, storage and phone controls.
 
 You can also build a game on your computer and serve it yourself. ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` links them with the browser runtime to make `rewiind-game.wasm`. You can reuse the same runtime for every game.
 

@@ -16,6 +16,18 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 
 The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) record the package versions used to build ReWiind. Each download includes license texts for the components it distributes.
 
+## Web demo games
+
+The [browser demo](docs/web-demo.md#sample-games) offers three independent GameCube games. Their licenses and runtime notices are available under **Credits** and in each sample disc.
+
+| Game | Author and terms |
+| --- | --- |
+| [Crater Crackdown 1.2](https://github.com/nxs8739/crater-crackdown/releases/tag/v1.2) | BEANZ, [MIT](https://github.com/nxs8739/crater-crackdown/blob/v1.2/LICENSE) |
+| [Mazethingie 1.1](https://github.com/joyrider3774/mazethingie_embedded/releases/tag/v1.1) | Willems Davy, [MIT](https://github.com/joyrider3774/mazethingie_embedded/blob/v1.1/LICENSE) |
+| [Triangle Transmission](https://github.com/bobjrsenior/Triangle_Transmission/tree/5707774829def811b99135ad316de625e4baebaf) | bobjrsenior, [The Unlicense](https://github.com/bobjrsenior/Triangle_Transmission/blob/5707774829def811b99135ad316de625e4baebaf/LICENSE). This build replaces the graphics example with [ReWiind’s renderer](web/demo/samples/triangle.c) and adjusts player placement and hit detection. |
+
+The [site builder](scripts/web_samples.py) includes the [runtime notices compiled by the Crater Crackdown project](https://github.com/nxs8739/crater-crackdown/blob/f78945158eef854149a955dca8e2e9535b21e962/THIRD_PARTY_LICENSES.md) for libogc, Newlib and the other linked libraries.
+
 ## Project sources
 
 The Blood implementation grew out of the project's Rust implementation. Hardware references included Yet Another Gamecube Documentation, WiiBrew and the GameCube DSP User's Manual.

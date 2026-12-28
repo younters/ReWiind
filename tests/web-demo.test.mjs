@@ -3,8 +3,58 @@ import { test } from "node:test";
 import { Peers, isSecret, same } from "../cloudflare/rooms/peers.mjs";
 import { qrCode, qrPicture } from "../web/demo/qr.mjs";
 import { linkGame } from "../web/link-game.mjs";
+import { download, libraryWithSamples, readCatalog } from "../web/demo/samples.mjs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const counter = () => { let next = 0; return () => `id${next++}`; };
+
+const games = JSON.parse(readFileSync(new URL("../web/demo/samples/games.json", import.meta.url)));
+const samples = games.map((game, i) => {
+    const sha256 = createHash("sha256").update(game.slug).digest("hex");
+    return { ...game, file: game.slug + "-" + sha256.slice(0, 12) + ".iso", sha256, key: String(i).repeat(64) };
+});
+
+test("only the advertised sample files belong in the catalog", () => {
+    assert.deepEqual(readCatalog(samples), samples);
+    assert.deepEqual(readCatalog(null), []);
+    const [one, two] = samples;
+    for (const bad of [null, { ...one, file: "../compiler/base.wasm" }, { ...one, key: "broken" },
+        { ...one, file: two.file }, { ...one, sha256: two.sha256 }]) {
+        assert.deepEqual(readCatalog([bad, two]), [two]);
+    }
+});
+
+test("an installed sample keeps its title and controls and never crowds out a player's own game", () => {
+    const [one] = samples;
+    const own = { code: one.code, key: "a".repeat(64), title: "My disc" };
+    const installed = { key: one.key, code: one.code, title: "Stored" };
+    const shelf = libraryWithSamples([own, installed], samples);
+    assert.equal(shelf.length, 4);
+    assert.deepEqual(shelf[0], own);
+    assert.equal(shelf[1].title, "Stored");
+    assert.equal(shelf[1].sample, one);
+    assert.equal(shelf[1].pending, false);
+    assert.ok(shelf.slice(2).every(game => game.pending));
+    assert.ok(libraryWithSamples([own], samples).slice(1).every(game => game.pending));
+    assert.deepEqual(libraryWithSamples([own], []), [own]);
+});
+
+test("a sample only downloads on request and must match its digest", async t => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response("maze"));
+    const [, maze] = libraryWithSamples([], readCatalog(samples));
+    assert.equal(fetch.mock.callCount(), 0);
+    const file = await download(maze.sample);
+    assert.equal(file.name, "Mazethingie.iso");
+    assert.equal(await file.text(), "maze");
+    assert.equal(fetch.mock.calls[0].arguments[0], "./samples/" + maze.sample.file);
+    assert.equal(fetch.mock.calls[0].arguments[1].redirect, "error");
+    await assert.rejects(download(samples[0]), /didn’t match/);
+    fetch.mock.mockImplementation(async () => new Response("missing", { status: 404 }));
+    await assert.rejects(download(maze.sample), /try the sample again/);
+    fetch.mock.mockImplementation(async () => { throw new TypeError("offline"); });
+    await assert.rejects(download(maze.sample), /internet/);
+});
 
 test("a phone comes back to its place only with its own token", () => {
     const room = new Peers(), unique = counter();
