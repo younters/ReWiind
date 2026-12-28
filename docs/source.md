@@ -9,6 +9,10 @@ Start in [the desktop entry point](../blood/pkg/rewiind/start.blood). For a firs
 3. The desktop app loads a compiled library. [program](../blood/pkg/program) runs it, [machine](../blood/pkg/machine) coordinates the CPU and devices, and [jit](../blood/pkg/jit) handles code discovered during play. The game still needs access to its original data.
 4. [gx](../blood/pkg/gx) and [gpu](../blood/pkg/gpu) process graphics commands. The renderer uses Metal on macOS, Vulkan on Linux and Windows, and WebGPU in the browser.
 
+The [draw planner](../blood/pkg/gpu/pipeline.blood) uses the game’s graphics commands and the GPU’s capabilities to decide how many passes a draw needs. For example, the Wii can blend colours using one alpha value and store another. A GPU with dual-source blending can do both in one pass. On other GPUs, the renderer groups the two passes when the result is independent of the order. Otherwise it keeps the original triangle order.
+
+When the game reads a depth value, the desktop renderer [copies a small area](../blood/pkg/gpu/commands.blood) around that pixel. Nearby reads reuse the copy until a draw changes the pixels they need. A read outside that area, or a request for colour in the same field, can trigger a full copy.
+
 The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, scales the picture and applies the selected [CRT effect](../blood/pkg/shader/crt.blood). The original image height determines the scanline spacing. The output pixels determine the phosphor pattern. ReWiind draws the interface last so the text stays clear. The browser has a [software implementation](../web/picture-filter.mjs) for canvases without WebGPU.
 
 ### Choosing a backend

@@ -10,6 +10,8 @@ pub struct ShaderKey {
     pub output: shader.EfbOutput
     pub anisotropy: u32
     pub anisotropic_maps: u32
+    /// Blend RGB with the original alpha and store the EFB's constant alpha in one pass.
+    pub dual_source: bool = false
 }
 
 /// Folds a word into a hash that only picks candidates for an exact comparison.
@@ -25,7 +27,7 @@ impl std.Hash for ShaderKey {
         hash = mix(hash, option_bits(k.output.format) | (option_bits(k.output.logic_constant) << 8)
             | shader.flag(k.output.constant_alpha, 20).to_u64() | shader.flag(k.output.truncate_depth, 21).to_u64()
             | shader.flag(k.output.colour_from_depth, 22).to_u64() | shader.flag(k.output.invert_source, 23).to_u64()
-            | (k.output.logic.to_u64() << 24) | shader.flag(k.output.repack, 28).to_u64())
+            | (k.output.logic.to_u64() << 24) | shader.flag(k.output.repack, 28).to_u64() | shader.flag(k.dual_source, 29).to_u64())
         for stage in k.key.stages {
             hash = mix(hash, stage.colour.to_u64() | (stage.alpha.to_u64() << 32))
             hash = mix(hash, option_bits(stage.texture) | (option_bits(stage.texture_swap) << 8)
@@ -41,9 +43,9 @@ fn ShaderKey.compile(k: ShaderKey, multisampled: bool, replacements: bool) -> gf
         inputs: shader.VertexInputs.of(k.key)
     }
     // Only MSL applies the logic operation in the shader; elsewhere the pipeline does.
-    let features = shader.NativeFeatures {}
+    let features = shader.NativeFeatures { dual_source: k.dual_source }
     match gfx.Gpu.about().language {
-        .Msl => gfx.Gpu.create_shader(.Text { text: shader.msl(k.key, options, shader.NativeFeatures { logic_op: k.output.logic }) })
+        .Msl => gfx.Gpu.create_shader(.Text { text: shader.msl(k.key, options, shader.NativeFeatures { logic_op: k.output.logic, ..features }) })
         .Spirv => gfx.Gpu.create_shader(.SpirV { words: shader.spirv(k.key, options, features) })
         .Wgsl => gfx.Gpu.create_shader(.Text { text: shader.wgsl(k.key, options, features) })
     }
@@ -120,6 +122,8 @@ pub struct Plan {
     /// At most one of each. No `Option`, as Blood lends the contents of one only of some types.
     pub alpha: Vec<PipelineKey>
     pub early: Vec<PipelineKey>
+    /// The whole range can draw its RGB first and its constant alpha second.
+    grouped_alpha: bool = false
     /// The draw combines source and destination bits (`bitwise_logic`), exactly or not.
     pub bitwise_logic: bool
     pub approximated_logic: bool
@@ -230,6 +234,8 @@ priv fn Plan.from_state(bp: [u32], numtex: u32, lod_free: u32, anisotropy: u32, 
     if colour & 16 != 0 && (!keep || constant_alpha) && format != 3 { mask |= gfx.WRITE_A }
     if repack { mask = if stored == 1 { gfx.WRITE_ALL } else { RGB } }
     let early_update = depth_write && bp[0x43] & 64 != 0 && !key.alpha_passes() && !depth_colour
+    // When only the constant alpha is written, there is no RGB blend to perform.
+    if constant_alpha && mask & RGB == 0 && colour & 1 != 0 { blend = .None }
     let separate_alpha = constant_alpha && ((blend is .Some(_)) || exact != 0)
     let compare = depth_compare(z)
     let inputs = shader.VertexInputs.of(key)
@@ -275,6 +281,101 @@ priv fn Plan.from_state(bp: [u32], numtex: u32, lod_free: u32, anisotropy: u32, 
         bitwise_logic: bitwise is .Some(_), approximated_logic
         layout: Layout.new(inputs)
     }
+}
+
+priv fn secondary(factor: gfx.BlendFactor) -> gfx.BlendFactor {
+    match factor {
+        .SrcAlpha => .Src1Alpha
+        .OneMinusSrcAlpha => .OneMinusSrc1Alpha
+        _ => factor
+    }
+}
+
+/// A dual-source shader stores constant alpha but blends RGB with the original fragment alpha.
+/// Otherwise, defer the alpha pass for the whole range only if doing so cannot change RGB or depth.
+fn Plan.prepare_alpha(mut p: Plan, dual_source: bool) {
+    if p.alpha.is_empty() || !p.early.is_empty() || p.bitwise_logic { return }
+    let .Some(blend) = p.main.blend else { return }
+    let color = blend.color
+    if dual_source {
+        color.src_factor = secondary(color.src_factor)
+        color.dst_factor = secondary(color.dst_factor)
+        if color != blend.color {
+            p.main.shader.dual_source = true
+            p.main.depth = p.alpha[0].depth
+            p.main.mask |= gfx.WRITE_A
+            p.main.blend = .Some(gfx.BlendState { color, alpha: component(.One, .Zero, .Add) })
+            p.alpha.clear()
+            return
+        }
+    }
+    for factor in [color.src_factor, color.dst_factor] {
+        if factor is .DstAlpha | .OneMinusDstAlpha { return }
+    }
+    // With no depth writes both passes see the same pixels. With writes the last winner
+    // must pass again at its own depth. Every winner stores the same alpha for this range.
+    let depth = p.alpha[0].depth
+    if depth.write {
+        if !(depth.compare is .Always | .LessEqual | .GreaterEqual | .Equal) || p.main.writes_frag_depth() { return }
+        p.main.depth = depth
+        p.alpha[0].depth.write = false
+    }
+    p.grouped_alpha = true
+}
+
+priv fn alpha_plan(z: u32, blend: u32, colour: bool, dual: bool) -> Plan {
+    let bp: [u32; 256] = [0; 256]
+    bp[0x40] = z
+    bp[0x41] = blend | 16 | (if colour { 8 } else { 0 })
+    bp[0x42] = 0x180
+    bp[0x43] = 1
+    bp[0xf3] = (7 << 16) | (7 << 19)
+    let plan = Plan.from_state(bp, 0, 0, 1, 0, LogicMode {})
+    plan.prepare_alpha(dual)
+    move plan
+}
+
+test "constant alpha keeps the original alpha for both RGB factors" {
+    let mode = blend_factors(4, 5)
+    let both = alpha_plan(0x17, mode, true, true)
+    assert both.main.shader.dual_source && both.alpha.is_empty()
+    assert both.main.mask == gfx.WRITE_ALL && both.main.depth.write
+    let .Some(blend) = both.main.blend else { assert false }
+    assert blend.color == component(.Src1Alpha, .OneMinusSrc1Alpha, .Add)
+    assert blend.alpha == component(.One, .Zero, .Add)
+    let only = alpha_plan(0x17, mode, false, true)
+    assert only.main.mask == gfx.WRITE_A && only.alpha.is_empty() && only.main.depth.write
+    assert only.main.blend.is_none() && only.main.shader.output.constant_alpha
+}
+
+test "deferred constant alpha needs independent RGB and a repeatable depth test" {
+    let mode = blend_factors(4, 5)
+    let grouped = alpha_plan(0x17, mode, true, false)
+    assert grouped.grouped_alpha && !grouped.main.shader.dual_source
+    assert grouped.main.depth.write && !grouped.alpha[0].depth.write
+    assert alpha_plan(3, mode, true, false).grouped_alpha
+    // A strict less-than test fails the second time. Destination alpha may change between triangles.
+    let strict = alpha_plan(0x13, mode, true, false)
+    assert !strict.grouped_alpha && !strict.main.depth.write && strict.alpha[0].depth.write
+    assert !alpha_plan(0x17, blend_factors(6, 5), true, false).grouped_alpha
+    assert !alpha_plan(0x17, blend_factors(4, 7), true, false).grouped_alpha
+}
+
+test "constant alpha preserves separate early depth and logic passes" {
+    let bp: [u32; 256] = [0; 256]
+    bp[0x40] = 0x17
+    bp[0x41] = blend_factors(4, 5) | 24
+    bp[0x42] = 0x180
+    // Write depth before the alpha test. Both comparisons reject every fragment.
+    bp[0x43] = 1 | 64
+    let early = Plan.from_state(bp, 0, 0, 1, 0, LogicMode {})
+    early.prepare_alpha(true)
+    assert early.early.len() == 1 && early.early[0].depth.write
+    assert early.alpha.len() == 1 && !early.main.shader.dual_source && !early.grouped_alpha
+
+    // An XOR uses separate alpha even on a GPU that approximates it with blending.
+    let xor = alpha_plan(0x17, (6 << 12) | 2, true, true)
+    assert xor.bitwise_logic && xor.alpha.len() == 1 && !xor.grouped_alpha
 }
 
 /// The BP registers a plan is made from, as first and last.
