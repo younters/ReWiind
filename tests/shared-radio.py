@@ -57,6 +57,32 @@ async def test(folder):
     simulated.open_channels = AsyncMock()
     await asyncio.wait_for(simulated.connect(), 1)
     simulated.open_channels.assert_awaited_once_with("remote", "Nintendo RVL-CNT-01", pairing=True)
+    # A lost live link retries the same peer with its in-memory bond.
+    # A fresh red-button search must use legacy pairing instead.
+    device = module["ClassicDevice"](host=module["ClassicHost"]())
+    recovery = Radio(device)
+    conn = Mock()
+    conn.authenticate = AsyncMock()
+    device.connect_classic = AsyncMock(return_value=conn)
+    recovery.host.connect_control_channel = AsyncMock()
+    recovery.host.connect_interrupt_channel = AsyncMock()
+    modes = []
+    async def authenticate():
+        modes.append(device.pairing_peer)
+    conn.authenticate.side_effect = authenticate
+    await recovery.open_channels("remote", "Nintendo RVL-CNT-01", pairing=True)
+    assert device.pairing_peer is None
+    recovery.input(b"\xa1\x30\x00\x08")
+    recovery.disconnected(8)
+    assert recovery.name is None
+    await asyncio.wait_for(recovery.retry, 3)
+    assert modes == ["remote", None]
+    assert recovery.name == "Nintendo RVL-CNT-01"
+    assert recovery.host.connect_interrupt_channel.await_count == 2
+    recovery.input(b"\xa1\x30\x00\x08")
+    recovery.disconnected(0x16)
+    assert recovery.retry.done()
+
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
     output = folder / "radio.so"
     subprocess.run(["cc", "-std=gnu17", "-fPIC", "-shared", "-Wall", "-Werror",
