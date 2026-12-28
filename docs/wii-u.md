@@ -1,6 +1,6 @@
 # Wii U in Blood
 
-This branch ports the Porpoise Café interpreter to ReWiind's PowerPC engine. It inspects Wii U titles, runs them without a window for a report, and plays them in one. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
+This branch inspects Wii U titles, runs them without a window for a report, and plays them in one. It compiles the title's code while it runs, and on a Mac the GPU draws. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
 
 ## Build and run
 
@@ -59,7 +59,7 @@ This opens a window with both screens, or one window for each, plays their sound
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
-| `--renderer NAME` | `software` (the default) draws exactly and slowly. `metal` draws on the GPU. |
+| `--renderer NAME` | `metal` draws on the GPU and is the default on a Mac. `software` draws slowly on the CPU. |
 
 A controller's buttons go by their place, and both stick presses count. The keyboard uses the Classic Controller bindings of the Wii settings, by default:
 
@@ -85,7 +85,7 @@ Each title has a folder in the storage folder, named by its title ID, with `user
 - The linker resolves imports to the system libraries or to the title's own, applies the PowerPC relocations, builds far-branch relays, and runs initializers in dependency order. A missing function stops the program only when it is called.
 - The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one `run`, and stay on the disk with `play`.
 - On ARM64, code that runs often is compiled into blocks while the program runs, and the interpreter does the rest. Other processors only have the interpreter. Both give the same report, except for how many instructions were `translated` into blocks.
-- Most titles are far below full speed, because their pictures come from the software renderer.
+- The GPU renderer needs a Mac. It hands draws that it cannot do to the software renderer, and a title that needs many of those is slow. The report lists them under `fallbacks`.
 - Titles that show Miis read shared face files from the console's own system storage. Without `--system`, ReWiind supplies plain faces of its own and an empty Mii collection. `--system` supplies the files of your own console instead.
 - Encrypted disc images and recompiling a title ahead of time are not supported yet.
 
