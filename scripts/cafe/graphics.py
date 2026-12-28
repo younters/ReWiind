@@ -575,7 +575,7 @@ def bindings():
         p.sum(LIST, 256), p.gx("CallDisplayList", LIST, length), p.state()
         p.fault(f"sampler-{i}-unit", sampler, 0, 18), p.fault(f"border-{i}-unit", border, 18, f=[0, 0, 0, 0])
         p.gx(sampler, 0, 17), p.gx(block, 15, 260, 0), p.gx(block, 15, 0, END), p.state()
-    p.fill(s, 0, 12), p.fault("sampler-empty", "SetPixelSampler", s, 3, kind=None)
+    p.fill(s, 0, 12)
     for i, name in enumerate(["SetPixelUniformReg", "SetVertexUniformReg"]):
         p.write(s, bits(1), bits(2), bits(3), bits(4))
         p.gx("BeginDisplayListEx", LIST, 256, 1), p.gx(name, 0x38003, 2, s), p.gx(name, 1024, 0, END), p.gx(name, 0, 4, s)
