@@ -17,7 +17,7 @@ python3 -m venv target/packaging-env
 target/packaging-env/bin/python -m pip install dmgbuild==2.0.0
 sdl="$(brew --prefix sdl3)"
 SDL3_LIB="$sdl/lib/libSDL3.dylib" ./scripts/build.sh
-target/packaging-env/bin/python scripts/package.py macos 0.1.3 \
+target/packaging-env/bin/python scripts/package.py macos 0.1.4 \
   --sdl "$sdl/lib/libSDL3.dylib" --sdl-license "$sdl/LICENSE.txt"
 ```
 
@@ -31,27 +31,27 @@ The [container recipe](../scripts/linux/Dockerfile) produces a tarball, a Debian
 
 ```sh
 git archive HEAD | docker build -f scripts/linux/Dockerfile \
-  --build-arg VERSION=0.1.3 --output type=local,dest=target/packages -
+  --build-arg VERSION=0.1.4 --output type=local,dest=target/packages -
 ```
 
 For a [native build](build.md#linux) from the working tree, run these commands after `./scripts/build.sh`. The [installer script](../scripts/linux/installers.py) uses `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format deb` or `--format rpm` to build just one.
 
 ```sh
-python3 scripts/package.py linux 0.1.3
-python3 scripts/linux/installers.py target/packages/ReWiind-0.1.3-linux-arm64.tar.gz
+python3 scripts/package.py linux 0.1.4
+python3 scripts/linux/installers.py target/packages/ReWiind-0.1.4-linux-arm64.tar.gz
 ```
 
 Use `x86_64` in the filename on Intel and AMD machines. Follow the [installation guide](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that the ReWiind tray icon and **F10** both open the menu. Verify that **Controllers… → Wii Remotes → Sync Wii Remote** starts a Bluetooth search and that **Back** stops it. Check for `70-rewiind-wii-remote.rules` under `lib/udev/rules.d` in the archive and `/usr/lib/udev/rules.d` in each installed package. Check that the [experimental helper](shared-radio.md) is in `share/rewiind/` under the same prefix as `bin/rewiind`. Normal startup does not require Python.
 
 ## Windows
 
-Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.3` the script downloads and checks the [pinned SDL3 and LLVM-MinGW archives](../scripts/windows/dependencies.py). It copies the compiler, linker, runtime libraries and license files needed for a game build into the ZIP.
+Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.4` the script downloads and checks the [pinned SDL3 and LLVM-MinGW archives](../scripts/windows/dependencies.py). It copies the compiler, linker, runtime libraries and license files needed for a game build into the ZIP.
 
 Extract the full archive to an empty folder on Windows. Open `ReWiind.exe` without arguments and drop a game onto the window. Test on a system without a developer toolchain on its PATH to confirm the bundled compiler works. The x64 executable also runs under emulation on Windows on ARM.
 
 ## Local web builds
 
-To reuse a [browser runtime built from source](web.md#build-the-runtime-from-source) on another machine, run `python3 scripts/package.py web 0.1.3`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
+To reuse a [browser runtime built from source](web.md#build-the-runtime-from-source) on another machine, run `python3 scripts/package.py web 0.1.4`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
 
 ## Before publishing
 

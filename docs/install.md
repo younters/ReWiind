@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.3-preview.4).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.4-preview.5).
 
 This is a preview. Back up your saves before trying a new version.
 
@@ -21,8 +21,8 @@ sudo pacman -S --needed clang lld curl ca-certificates gtk3 sdl3 vulkan-icd-load
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
-tar -xzf ReWiind-0.1.3-linux-arm64.tar.gz
-cd ReWiind-0.1.3-linux-arm64
+tar -xzf ReWiind-0.1.4-linux-arm64.tar.gz
+cd ReWiind-0.1.4-linux-arm64
 ./bin/rewiind home
 ```
 
@@ -42,7 +42,7 @@ On other distributions, the archive uses the system’s libraries. You’ll need
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.3-1_amd64.deb
+sudo apt install ./rewiind_0.1.4-1_amd64.deb
 ```
 
 ### Fedora
@@ -50,7 +50,7 @@ sudo apt install ./rewiind_0.1.3-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.3-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.4-1.x86_64.rpm
 ```
 
 ## macOS
