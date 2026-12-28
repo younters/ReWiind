@@ -2,6 +2,8 @@
 
 This launcher keeps one dedicated USB Bluetooth adapter open while you switch between the ReWiind library and a game. The helper owns the physical HID connection. The active window process receives reports through a private local socket. A Wii game sees ReWiind’s emulated Bluetooth adapter. A game with exclusive USB passthrough would reset the dongle during startup.
 
+Shared mode shows the game the emulated adapter’s registered Remotes at boot. The physical pairing list stays in Wii storage for USB passthrough. If a game resumes from a state created with the wrong controller list and ignores input, use Reset from the HOME menu after saving any progress. A new boot reads the correct list.
+
 The prototype supports one Remote and a unique USB vendor/product pair at a specified port. Use an adapter with no other devices connected. Do not use the adapter for your keyboard, mouse or audio. Close other instances of ReWiind first.
 
 Build the matching desktop binary as described in [build.md](build.md). Install libusb and create a virtual environment with Python 3.13. Substitute the adapter identifier saved in your own settings for the example below.
