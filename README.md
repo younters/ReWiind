@@ -38,7 +38,7 @@ Compatibility and performance vary by game. The screenshots use sample games.
 
 ## Development
 
-I use LLMs for most of the clean-room development on ReWiind. I wanted games to run in the browser and on desktops, including the Raspberry Pi. I’ve been testing popular games and a few that are particularly hard to get right. I don’t have a compatibility list yet. If you hit a problem, [open an issue](https://github.com/younters/ReWiind/issues) with the game, your system and what happened. If I can get the disc, I’ll try to reproduce it.
+I use LLMs for almost all of the development on ReWiind, performed with strict clean room rules. I wanted games to run in the browser and on desktops, including the Raspberry Pi. I’ve been testing popular games and a few that are particularly hard to get right. I don’t have a compatibility list yet. If you hit a problem, [open an issue](https://github.com/younters/ReWiind/issues) with the game, your system and what happened. If I can get the disc, I’ll try to reproduce it.
 
 The direct ARM64 and WebAssembly compilers skip Clang for code generation. That makes a big difference when I’m testing changes on the Pi. On x86-64, ReWiind generates LLVM IR and uses Clang to compile it. You can also use the [Wasmtime adapter](docs/source.md#choosing-a-backend) to run a WebAssembly build on the desktop. I’d like to add a direct x86-64 backend to cut down on dependencies and compile time.
 
