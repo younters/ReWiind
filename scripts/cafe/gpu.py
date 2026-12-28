@@ -124,6 +124,20 @@ def streamed():
     p.pixel(shaders.export(0, 0, 0, end=True), masks=0), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-nowhere")
 
 
+def cleared():
+    """Clear with a program: its colours without blending and the clear depth, whatever the tests are."""
+    for name, value, blends, writes in (("near", 0.25, 0, 1), ("far", 0.75, 1, 1), ("kept", 0.25, 0, 0)):
+        p = Scene()
+        p.gx("QueryBegin", 0, shaders.QUERY), p.gx("SetClearDepth", shaders.SURFACE, f=[1]), p.gx("SetDepthOnlyControl", 1, 1, 7)
+        p.gx("SetSpecialState", 0, 1), p.gx("DrawEx", 5, 4, 0, 1)
+        p.gx("SetClearDepth", shaders.SURFACE, f=[value]), p.gx("SetDepthBuffer", shaders.SURFACE)
+        p.gx("SetDepthOnlyControl", 1, writes, 0), p.gx("SetColorControl", 0xCC, blends, 0, 1)
+        p.gx("DrawEx", 4, 9, 4, 1), p.gx("SetSpecialState", 0, 0)
+        # Later draws see that depth.
+        p.gx("SetDepthOnlyControl", 1, 1, 1), p.gx("SetColorControl", 0xCC, 0, 0, 1)
+        p.gx("DrawEx", 4, 12, 13, 1), p.gx("QueryEnd", 0, shaders.QUERY), show(p), p.done(f"cleared-{name}")
+
+
 def run(exe, path, renderer, folder, frames, limit):
     folder.mkdir(parents=True, exist_ok=True)
     report = folder / "report.json"
@@ -190,7 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
