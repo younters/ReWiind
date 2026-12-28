@@ -14,7 +14,9 @@ import tempfile
 import time
 
 from bumble.device import Device, DeviceConfiguration
+from bumble import hci
 from bumble.hid import Host
+from bumble.host import Host as HciHost
 from bumble.transport import open_transport
 
 NAMES = ("Nintendo RVL-CNT-01", "Nintendo RVL-CNT-01-TR")
@@ -41,6 +43,26 @@ def transport_for(key):
     if list(interface.glob("bluetooth/hci*/hci*:*")):
         raise RuntimeError("Disconnect devices using this adapter first")
     return "usb:" + vid_pid
+
+
+class ClassicHost(HciHost):
+    # Bumble 0.0.236 handles extended and RSSI results but does not forward
+    # the plain Inquiry Result event (0x02) used in standard inquiry mode.
+    def on_hci_inquiry_result_event(self, event):
+        for address, cod in zip(event.bd_addr, event.class_of_device):
+            self.emit("inquiry_result", address, cod, b"", 0)
+
+
+class ClassicDevice(Device):
+    async def start_discovery(self, auto_restart=True):
+        # Keep auto-restarts in the same mode as the initial inquiry.
+        await self.send_sync_command(hci.HCI_Write_Inquiry_Mode_Command(
+            inquiry_mode=hci.HCI_STANDARD_INQUIRY_MODE))
+        await self.send_async_command(hci.HCI_Inquiry_Command(
+            lap=hci.HCI_GENERAL_INQUIRY_LAP, inquiry_length=8, num_responses=0))
+        self.auto_restart_inquiry = auto_restart
+        self.discovering = True
+        logging.info("Classic inquiry started")
 
 
 class Radio:
@@ -105,8 +127,13 @@ class Radio:
     async def connect(self):
         # A Remote in sync mode advertises a gamepad/joystick device class.
         candidates = asyncio.Queue()
+        answers = peripherals = 0
         def found(address, cod, *_):
+            nonlocal answers, peripherals
+            answers += 1
             if (cod & 0x1f00) == 0x0500:
+                peripherals += 1
+                logging.info("Peripheral responded, checking model")
                 candidates.put_nowait(address)
 
         self.device.on(self.device.EVENT_INQUIRY_RESULT, found)
@@ -124,8 +151,10 @@ class Radio:
                     continue
                 if name in NAMES:
                     break
+                logging.info("Peripheral name did not match a Wii Remote")
         finally:
             self.device.remove_listener(self.device.EVENT_INQUIRY_RESULT, found)
+            logging.info("Search ended with %d replies, %d peripheral replies", answers, peripherals)
         logging.info("Found %s", name)
         await self.open_channels(address, name)
 
@@ -152,6 +181,7 @@ class Radio:
                 try:
                     await asyncio.wait_for(self.connect(), 25)
                 except TimeoutError:
+                    logging.info("Search timed out")
                     client.send(bytes([TIMEOUT]))
                     return
                 except Exception:
@@ -212,9 +242,11 @@ async def main(args):
     config = DeviceConfiguration(name="ReWiind", classic_enabled=True, le_enabled=False,
                                  classic_accept_any=False, discoverable=False, connectable=False)
     async with await open_transport(transport_for(args.adapter)) as transport:
-        device = Device.from_config_with_hci(config, transport.source, transport.sink)
+        host = ClassicHost(controller_source=transport.source, controller_sink=transport.sink)
+        device = ClassicDevice(config=config, host=host)
         radio = Radio(device)
         await asyncio.wait_for(device.power_on(), 10)
+        logging.info("Dedicated Bluetooth adapter ready")
         try:
             if args.probe:
                 await device.start_discovery()

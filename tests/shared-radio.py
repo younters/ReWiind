@@ -11,10 +11,19 @@ import tempfile
 from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
-Radio = runpy.run_path(str(ROOT / "scripts/linux/shared-radio.py"))["Radio"]
+module = runpy.run_path(str(ROOT / "scripts/linux/shared-radio.py"))
+Radio = module["Radio"]
 
 
 async def test(folder):
+    from bumble import hci
+    host = module["ClassicHost"]()
+    device = module["ClassicDevice"](host=host)
+    answers = []
+    device.on(device.EVENT_INQUIRY_RESULT, lambda addr, cod, *_: answers.append(cod))
+    event = hci.HCI_Inquiry_Result_Event([hci.Address.ANY], [1], [0], [0], [0x2504], [0])
+    host.on_hci_event_packet(hci.HCI_Packet.from_bytes(bytes(event)))
+    assert answers == [0x2504]
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
     output = folder / "radio.so"
     subprocess.run(["cc", "-std=gnu17", "-fPIC", "-shared", "-Wall", "-Werror",
