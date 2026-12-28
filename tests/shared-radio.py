@@ -1,0 +1,93 @@
+"""Exercise the native Linux transport and process handoff without USB hardware."""
+import asyncio
+import ctypes as c
+import os
+from pathlib import Path
+import runpy
+import shlex
+import socket
+import subprocess
+import tempfile
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+Radio = runpy.run_path(str(ROOT / "scripts/linux/shared-radio.py"))["Radio"]
+
+
+async def test(folder):
+    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
+    output = folder / "radio.so"
+    subprocess.run(["cc", "-std=gnu17", "-fPIC", "-shared", "-Wall", "-Werror",
+                    ROOT / "blood/pkg/desktop/remote_socket.c",
+                    ROOT / "blood/pkg/screens/remote_search.c", "-o", output, *shlex.split(flags)], check=True)
+    native = c.CDLL(str(output))
+    start = native.rewiind_desktop_radio_start
+    stop = native.rewiind_desktop_radio_stop
+    send = native.rewiind_desktop_radio_send
+    receive = native.rewiind_desktop_radio_poll
+    command = native.rewiind_screens_remote_command
+    state = native.rewiind_screens_remote_state
+    send.restype = c.c_bool
+    path = str(folder / "reports")
+    os.environ.pop("REWIIND_REMOTE_SOCKET", None)
+    assert start() == 1
+    os.environ["REWIIND_REMOTE_SOCKET"] = path
+    assert start() == 0
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    server.bind(path)
+    server.setblocking(False)
+    server.listen(4)
+    radio = Radio(Mock())
+    radio.host.send_data = Mock()
+
+    async def connect():
+        radio.name = "Nintendo RVL-CNT-01"
+        radio.announce()
+
+    radio.connect = connect
+    worker = asyncio.create_task(radio.listen(server))
+    line = c.c_uint32()
+    size = c.c_uint64()
+    data = c.create_string_buffer(128)
+
+    async def check(handle, kind, expected):
+        for _ in range(100):
+            got = receive(handle, c.byref(line), data, len(data), c.byref(size))
+            if got:
+                assert got == kind and line.value == 1 and data.raw[:size.value] == expected
+                return
+            await asyncio.sleep(.002)
+        raise AssertionError("Missing radio event")
+
+    library = start()
+    assert library >= 2
+    command(1, 0)
+    attached = b"Nintendo RVL-CNT-01\x001"
+    await check(library, 1, attached)
+    assert state((c.c_uint32 * 4)(), 4) == 4
+    command(0, 0)
+    radio.input(b'\xa1\x30\x00\x08')
+    await check(library, 2, b'\x30\x00\x08')
+    game = start()
+    await check(library, 3, b'')
+    await check(game, 1, attached)
+    assert send(game, 1, b'\x11\x10', 2)
+    await asyncio.sleep(.02)
+    radio.host.send_data.assert_called_once_with(b'\x11\x10')
+    stop(game)
+    await check(library, 1, attached)
+    radio.disconnected(8)
+    await check(library, 3, b'')
+    command(1, 0)
+    await check(library, 1, attached)
+    command(0, 0)
+    stop(library)
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    server.close()
+    print("Library input, game handoff, output reports, return and reconnect passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(test(Path(directory)))
