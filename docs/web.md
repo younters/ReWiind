@@ -26,7 +26,7 @@ Use a disc image you dumped yourself. A plain ISO works with the browser’s fil
 
 Open the printed address in a browser with WebGPU. Under **Image**, choose the same ISO and click **Start**. Click inside the game to give it keyboard focus. The page checks the disc ID, revision and executable against the build.
 
-Open **Display → Filters** to choose a [CRT preset](filters.md). Save to apply it without restarting the game. WebGPU uses the same shader as the desktop app. The software renderer also supports the presets, but large browser windows can be slower.
+Open **Display** to choose **Upscaling** and a [CRT effect](filters.md) independently. Save to update the picture during play. WebGPU uses the desktop CRT shader. Both effects also work with the software renderer, though a large canvas can slow it down. **Widescreen (16:9)** changes the picture immediately. Restart a Wii game to let it read that choice at boot.
 
 ReWiind also makes compressed copies of the module when `brotli` or `gzip` is available. You can serve the uncompressed module without either tool.
 

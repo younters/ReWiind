@@ -499,7 +499,8 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     run.machine = await instantiate(module, source, {
         render_scale: options.capture ? 1 : display.scale,
         ...machineOptions, pointer_calibrations, remote_extensions, settings: machineSettings(build, emulationSettings), live: true, site,
-        card: !options.capture && console === "GameCube", display_aspect: display.display_widescreen !== "off",
+        card: !options.capture && console === "GameCube", display_aspect: false,
+        title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
     run.coreHz = run.machine.metric(4);
     if (gpu) {
@@ -667,7 +668,7 @@ function tick(run) {
             run.displayEdit = undefined;
             run.spin = display.pacing === "spin";
             Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
-            run.machine.displayAspect(display.display_widescreen !== "off");
+            run.machine.displayAspect(false);
             if (run.options.gpu) graphics.submit(APPLY_DISPLAY, new Uint8Array());
             else run.pendingPolicy = display;
         }

@@ -9,6 +9,11 @@ int main(void) {
         uint64_t handle = rewiind_desktop_window("ReWiind", 840, 540, true);
         if (!handle || gtk_window_get_titlebar(GTK_WINDOW(ui.window))) return 2;
         rewiind_desktop_file_menu(handle, RW_ADD | RW_HOME_LIBRARY | RW_HAS_DISPLAY);
+        // Focus leaves before the first asynchronous inhibit reply.
+        rewiind_desktop_keep_awake(true);
+        rewiind_desktop_keep_awake(false);
+        rewiind_desktop_keep_awake(true);
+        rewiind_desktop_keep_awake(true);
         const gint64 until = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
         bool changed = false;
         for (;;) {
@@ -16,6 +21,7 @@ int main(void) {
             uint32_t action = rewiind_desktop_menu_command(handle);
             if (action == RW_CLOSE && changed) break;
             if (action == RW_CONTROLLERS && !changed) {
+                rewiind_desktop_keep_awake(false);
                 changed = true;
                 rewiind_desktop_file_menu(handle, RW_MAIN_WII | RW_HOME_GAME | RW_HAS_DISPLAY | RW_LOCKED);
             } else if (action) {

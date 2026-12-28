@@ -21,6 +21,8 @@ pub struct Presenter {
     spatial_cells: Option<Image>
     /// The enlarged picture FSR 1.0 sharpens, at the size of its place in the target.
     enlarged: Option<Image>
+    /// A spatially upscaled signal for the CRT pass, only when both are used.
+    crt_signal: Option<Image>
     /// Spatial is FSR 1.0 rather than the browser's shader (spec 04c section 5).
     fsr1: bool
     linear: gfx.Sampler
@@ -36,7 +38,7 @@ pub fn Presenter.new(mut d: Device) -> Presenter needs { gfx.Gpu } {
     let nearest = gfx.Gpu.create_sampler(gfx.SamplerDesc {})
     Presenter {
         present_shader, weave_shader, present: [gfx.Pipeline {}; 4], weave: [gfx.Pipeline {}; 4], overlay_shader: gfx.Shader {}
-        overlay: [gfx.Pipeline {}; 4], filter: .None, filters: Vec.new(), assembled: .None, spatial_cells: .None, enlarged: .None
+        overlay: [gfx.Pipeline {}; 4], filter: .None, filters: Vec.new(), assembled: .None, spatial_cells: .None, enlarged: .None, crt_signal: .None
         fsr1: d.kind.language == .Spirv, linear, nearest
     }
 }
@@ -58,6 +60,7 @@ pub fn Presenter.close(mut p: Presenter, mut d: Device) needs { gfx.Gpu } {
     drop_image(mut d, mut p.assembled)
     drop_image(mut d, mut p.spatial_cells)
     drop_image(mut d, mut p.enlarged)
+    drop_image(mut d, mut p.crt_signal)
     gfx.Gpu.release_sampler(p.linear)
     gfx.Gpu.release_sampler(p.nearest)
     gfx.Gpu.destroy_shader(p.overlay_shader)
@@ -69,8 +72,15 @@ pub fn Presenter.close(mut p: Presenter, mut d: Device) needs { gfx.Gpu } {
 /// using their original paths.
 pub fn Presenter.set_filter(mut p: Presenter, mut d: Device, options: render.display.Options) {
     p.filter = .Some(options)
+    p.release_unused(mut d, options)
+}
+
+// A preview can allocate window-sized images without changing the saved
+// options. Give them back as soon as the active picture no longer needs them.
+priv fn Presenter.release_unused(mut p: Presenter, mut d: Device, options: render.display.Options) {
     if options.crt != .Off || options.filter != .Spatial { drop_image(mut d, mut p.spatial_cells) }
-    if options.crt != .Off || options.filter != .Spatial || options.sharpness <= 0.0 { drop_image(mut d, mut p.enlarged) }
+    if options.filter != .Spatial || options.sharpness <= 0.0 { drop_image(mut d, mut p.enlarged) }
+    if options.crt == .Off || options.filter != .Spatial { drop_image(mut d, mut p.crt_signal) }
 }
 
 /// Runs the browser's Spatial shader on any back end, so native tests can check and time it.
@@ -205,7 +215,13 @@ priv fn submit_once(mut d: Device, mut list: gfx.List) -> u64 needs { gfx.Gpu } 
 
 fn Presenter.display(mut p: Presenter, mut d: Device, mut list: gfx.List, picture: DisplayPicture, to: Destination, preview: Option<render.display.Options>) needs { gfx.Gpu } {
     let filter = if preview.is_some() { preview } else { p.filter }
-    if filter is .Some(options) && (options.crt != .Off || !one_to_one(picture.size(), to.viewport)) {
+    let size = picture.size()
+    let same = one_to_one(size, to.viewport)
+    if p.crt_signal.is_some() || p.enlarged.is_some() || p.spatial_cells.is_some() {
+        let enlarges = !same && to.viewport[2] >= size[0].to_f32() && to.viewport[3] >= size[1].to_f32()
+        p.release_unused(mut d, if enlarges { filter ?? render.display.Options {} } else { render.display.Options {} })
+    }
+    if filter is .Some(options) && (options.crt != .Off || !same) {
         p.filtered_display(mut d, mut list, picture, to, options)
     } else if picture.bottom is .Some(bottom) {
         p.weave_fields(mut d, mut list, picture.top, bottom, to)
@@ -239,33 +255,52 @@ priv fn Presenter.filtered_display(mut p: Presenter, mut d: Device, mut list: gf
         source = Image { id, desc: gfx.TextureDesc { width: size[0], height: size[1], roles: gfx.TARGET | gfx.SAMPLED } }
     }
 
-    // Reconstruct the CRT signal from the assembled frame. Stacking FSR or MetalFX
-    // on the phosphors would blur the output-pixel pattern and sharpen the scanlines.
+    let (w, h) = (to.viewport[2], to.viewport[3])
+    let (width, height) = (size[0].to_f32(), size[1].to_f32())
+    let enlarges = w >= width && h >= height && (w > width || h > height)
+    let metalfx = options.filter == .Spatial && language == .Msl
+    // Upscale the picture before adding scanlines. The mask always lands on
+    // output pixels and the beam count always follows the original game lines.
     if options.crt != .Off {
-        let kind: shader.Utility = match options.crt {
-            .Tv => .CrtTv
-            .Monitor => .CrtMonitor
-            .Arcade => .CrtArcade
-            .Scanlines | .Off => .CrtScanlines
+        let kind: shader.Utility = if options.crt == .Tv { .CrtTv } else { .CrtMonitor }
+        let top = source.id
+        if options.filter == .Spatial && enlarges && !metalfx {
+            let output = pass_target(mut d, mut p.crt_signal, [w.ceil().to_u32(), h.ceil().to_u32()])
+            // When memory is tight the CRT shader can scale the source on its own.
+            if !output.is_none() {
+                let signal = Destination { target: output, viewport: [0.0, 0.0, w, h], format: .Rgba8 }
+                let pass = if p.fsr1 {
+                    p.fsr_pass(mut d, mut list, source.id, signal, options.sharpness)
+                } else {
+                    gfx.Present {
+                        target: output, pipeline: p.filter_pipeline(mut d, .DisplaySpatial, .Rgba8), sampler: p.linear
+                        viewport: signal.viewport, top: source.id, params: .Some([w.to_bits(), h.to_bits(), options.sharpness.to_bits(), 0])
+                    }
+                }
+                let (entries, _) = pass.bindings()
+                list.blit(output, 0, pass.pipeline, .None, entries, pass.params ?? [0; 4])
+                top = output
+            }
         }
         let strength = options.crt_strength * (if picture.bottom.is_some() { 0.82f32 } else { 1.0f32 })
+        // The sign selects smooth sampling without adding a separate pass.
+        let amount = if options.filter == .Bilinear { -strength } else { strength }
+        let lines = if metalfx && enlarges { -picture.lines.to_f32() } else { picture.lines.to_f32() }
         list.present(gfx.Present {
-            target: to.target, pipeline: p.filter_pipeline(mut d, kind, to.format), sampler: p.linear
-            viewport: to.viewport, top: source.id
-            params: .Some([to.viewport[2].to_bits(), to.viewport[3].to_bits(), strength.to_bits(), picture.lines.to_f32().to_bits()])
+            target: to.target, pipeline: p.filter_pipeline(mut d, kind, to.format)
+            sampler: if options.filter == .Nearest && enlarges { p.nearest } else { p.linear }
+            viewport: to.viewport, top
+            params: .Some([w.to_bits(), h.to_bits(), amount.to_bits(), lines.to_bits()])
         })
         return
     }
 
     // On Metal, Spatial is Apple's MetalFX spatial upscaler, run by the presenter: the list draws
     // Sharp bilinear and asks for MetalFX in the parameters' fourth word.
-    let metalfx = options.filter == .Spatial && language == .Msl
     let filter: render.display.Filter = if metalfx { .SharpBilinear } else { options.filter }
-    let (w, h) = (to.viewport[2], to.viewport[3])
-    let (width, height) = (size[0].to_f32(), size[1].to_f32())
-    let enlarges = w >= width && h >= height
     if p.fsr1 && filter == .Spatial && enlarges {
-        p.present_fsr1(mut d, mut list, source.id, to, options.sharpness)
+        let pass = p.fsr_pass(mut d, mut list, source.id, to, options.sharpness)
+        list.present(pass)
         return
     }
     let prepare = filter == .Spatial && language == .Wgsl && w >= 2.0 * width && h >= 2.0 * height
@@ -301,7 +336,7 @@ priv fn Presenter.filtered_display(mut p: Presenter, mut d: Device, mut list: gf
 
 /// AMD FSR 1.0: EASU enlarges `source` to the viewport, then RCAS sharpens that. With no
 /// sharpening EASU draws straight into the target.
-priv fn Presenter.present_fsr1(mut p: Presenter, mut d: Device, mut list: gfx.List, source: gfx.Texture, to: Destination, sharpness: f32) needs { gfx.Gpu } {
+priv fn Presenter.fsr_pass(mut p: Presenter, mut d: Device, mut list: gfx.List, source: gfx.Texture, to: Destination, sharpness: f32) -> gfx.Present needs { gfx.Gpu } {
     let (w, h) = (to.viewport[2], to.viewport[3])
     let params: [u32; 4] = [w.to_bits(), h.to_bits(), sharpness.to_bits(), 0]
     let top = source
@@ -317,10 +352,10 @@ priv fn Presenter.present_fsr1(mut p: Presenter, mut d: Device, mut list: gfx.Li
             last = .DisplayRcas
         }
     }
-    list.present(gfx.Present {
+    gfx.Present {
         target: to.target, pipeline: p.filter_pipeline(mut d, last, to.format), sampler: p.linear, viewport: to.viewport, top
         params: .Some(params)
-    })
+    }
 }
 
 priv fn Presenter.weave_fields(mut p: Presenter, mut d: Device, mut list: gfx.List, top: Image, bottom: Image, to: Destination) needs { gfx.Gpu } {

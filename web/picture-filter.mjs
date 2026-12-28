@@ -167,10 +167,10 @@ const fade = (v, lo, hi) => smooth(clamp((v - lo) / (hi - lo), 0, 1));
 // The same pixel-integrated beam and screen-pixel mask as shader/crt.blood.
 // Compute the repeating geometry once per canvas size, never once per field.
 function crtPlan(kind, strength, width, height, w, h) {
-    const tv = kind === "tv", arcade = kind === "arcade", lines = kind === "scanlines";
+    const tv = kind === "tv";
     const scale = h / height;
     const phase = 0.25 * (1 - fade(scale, 2, 3));
-    const depth = (tv ? 0.45 : arcade ? 0.72 : lines ? 0.65 : 0.60) * strength;
+    const depth = (tv ? 0.45 : 0.60) * strength;
     const integral = edge => {
         const q = edge - Math.floor(edge);
         return q * q * q * (10 + q * (6 * q - 15)) - q;
@@ -178,14 +178,13 @@ function crtPlan(kind, strength, width, height, w, h) {
     const beam = Float32Array.from({ length: h }, (_, y) =>
         (integral((y + 1) / scale + phase) - integral(y / scale + phase)) * scale * fade(scale, 1.65, 2.75));
     const pitch = w >= 2400 && h >= 1800 ? 2 : 1;
-    const mask = (tv ? 0.1 : arcade ? 0.18 : 0.13) * strength * fade(w, 560, 1320);
-    const join = (tv ? 0.025 : arcade ? 0.045 : 0) * strength * fade(w, 560, 1320);
+    const mask = (tv ? 0.1 : 0.13) * strength * fade(w, 560, 1320);
+    const join = (tv ? 0.025 : 0) * strength * fade(w, 560, 1320);
     // Four possible phosphor states. Bit 0 selects the bright stripe and bit 1 a slot join.
-    const stripes = Array.from({ length: arcade ? 12 : tv ? 4 : 1 }, (_, row) => {
+    const stripes = Array.from({ length: tv ? 4 : 1 }, (_, row) => {
         const pattern = new Uint8Array(w * 3);
-        if (lines) return pattern;
         for (let x = 0; x < w; x++) {
-            const column = Math.floor(x / pitch) + (arcade ? Math.floor(row / 2) : 0);
+            const column = Math.floor(x / pitch);
             const slot = (row + 2 * Math.floor(column / 3)) % 4 === 3 ? 2 : 0;
             pattern.fill(slot, x * 3, x * 3 + 3);
             pattern[x * 3 + column % 3]++;
@@ -203,22 +202,21 @@ function crtPlan(kind, strength, width, height, w, h) {
             const brightness = ((i >> 6) + 0.5) / 32;
             const peak = ((i >> 2 & 15) + 0.5) / 16;
             const line = 1 + phase / 64 * Math.min(0.88, depth * (1 - 0.68 * brightness));
-            const stripe = lines ? 1 : 1 + (i & 1 ? 2 : -1) * mask + (i & 2 ? -3 : 1) * join;
+            const stripe = 1 + (i & 1 ? 2 : -1) * mask + (i & 2 ? -3 : 1) * join;
             const room = 1 - 0.8 * fade(peak, 0.70, 1);
             lut[i] = Math.round(16384 * (1 + room * (line * stripe - 1)) ** (1 / 2.2));
         }
         response.set(phase, lut);
         return lut;
     });
-    const signal = lines ? undefined : new Uint8ClampedArray(width * height * 3);
-    const colour = tv ? 0.36 : arcade ? 0.13 : 0.045;
-    const light = tv ? 0.13 : arcade ? 0.07 : 0.025;
+    const signal = new Uint8ClampedArray(width * height * 3);
+    const colour = tv ? 0.36 : 0.045;
+    const light = tv ? 0.13 : 0.025;
     const stride = width * 3;
     return {
-        bias: tv ? 0.25 : arcade ? 0.75 : lines ? 0.65 : 0.88,
+        bias: tv ? 0.25 : 0.88,
         // Spread colour and a little of the TV's light at signal resolution.
         prepare(rgb) {
-            if (lines) return rgb;
             for (let row = 0; row < height; row++) {
                 const up = row ? -stride : 0, down = row + 1 < height ? stride : 0;
                 for (let x = 0, i = row * stride; x < width; x++, i += 3) {
@@ -228,8 +226,7 @@ function crtPlan(kind, strength, width, height, w, h) {
                         + 0.114 * (rgb[a + 2] + rgb[b + 2])) - luma;
                     for (let c = 0; c < 3; c++) {
                         const centre = rgb[i + c], side = (rgb[a + c] + rgb[b + c]) * 0.5;
-                        const saturation = arcade ? 0.08 * (centre - luma) : 0;
-                        const v = clamp(centre + strength * (colour * (side - centre) + (light - colour) * delta + saturation), 0, 255);
+                        const v = clamp(centre + strength * (colour * (side - centre) + (light - colour) * delta), 0, 255);
                         if (tv) {
                             const glass = (rgb[a + up + c] ** 2 + rgb[b + up + c] ** 2
                                 + rgb[a + down + c] ** 2 + rgb[b + down + c] ** 2) * 0.25;
@@ -262,11 +259,13 @@ function crtPlan(kind, strength, width, height, w, h) {
 export function filterPlan(width, height, outputWidth, outputHeight, wide, filter, whole = false, preset = "off", strength = 1) {
     const { x, y, w, h } = fitPicture(outputWidth, outputHeight, height, wide, whole);
     const crt = preset === "off" ? undefined : crtPlan(preset, strength, width, height, w, h);
-    if (crt) filter = w < width || h < height ? sharp : bilinear;
+    // Scale the signal first. Only the CRT mask and beam use output pixels.
+    const bias = crt && filter === sharp && w >= width && h >= height ? crt.bias : 0;
+    if (bias) filter = bilinear;
     if (filter === sharp && w % width === 0 && h % height === 0) filter = nearest;
     if (filter === spatial && (w < width || h < height)) filter = bilinear;
     if (w === width && h === height) filter = nearest;
-    const xAxis = axis(width, w, filter, crt?.bias), yAxis = axis(height, h, filter, crt?.bias);
+    const xAxis = axis(width, w, filter, bias), yAxis = axis(height, h, filter, bias);
     const horizontal = filter === nearest || filter === spatial ? undefined : new Float32Array(w * height * 3);
     const spatialCache = filter === spatial ? {
         light: new Float32Array(width * height), packed: new Uint32Array(width * height),
@@ -300,13 +299,13 @@ export function filterPlan(width, height, outputWidth, outputHeight, wide, filte
 
 export function softwarePresenter(canvas) {
     const context = canvas.getContext("2d", { alpha: false });
-    let retained, plan, image, planKey, woven;
+    let retained, plan, image, planKey, woven, fixedWide;
     let filter = sharp, sharpness = 0.5, whole = false, preset = "off", strength = 1;
 
     function draw() {
         if (!retained || !canvas.width || !canvas.height) return;
         const { width, height: fieldHeight, flags, rgb, previous } = retained;
-        const wide = Boolean(flags & 4);
+        const wide = fixedWide ?? Boolean(flags & 4);
         const height = previous ? fieldHeight * 2 : fieldHeight;
         const amount = previous ? strength * 0.82 : strength;
         const key = [width, height, canvas.width, canvas.height, wide, filter, whole, preset, amount].join(":");
@@ -341,21 +340,21 @@ export function softwarePresenter(canvas) {
 
     return {
         resize,
-        // The picture's size and its place's on the canvas: [width, height, width, height].
+        // Source dimensions followed by the fitted viewport dimensions.
         shown() {
             if (!retained || !canvas.width || !canvas.height) return undefined;
             const { width, height: fieldHeight, flags, previous } = retained;
             const height = previous ? fieldHeight * 2 : fieldHeight;
-            const { w, h } = fitPicture(canvas.width, canvas.height, height, Boolean(flags & 4), whole);
+            const { w, h } = fitPicture(canvas.width, canvas.height, height, fixedWide ?? Boolean(flags & 4), whole);
             return [width, height, w, h];
         },
         field(field) {
             retained = field;
-            const wide = String(Boolean(field.flags & 4));
+            const wide = String(fixedWide ?? Boolean(field.flags & 4));
             if (canvas.dataset.wide !== wide) {
                 canvas.dataset.wide = wide;
                 const { width, height } = canvas.getBoundingClientRect();
-                const ratio = window.devicePixelRatio;
+                const ratio = globalThis.devicePixelRatio || 1;
                 const w = Math.round(width * ratio), h = Math.round(height * ratio);
                 if (w && h && (w !== canvas.width || h !== canvas.height)) {
                     resize({ width: w, height: h });
@@ -366,15 +365,17 @@ export function softwarePresenter(canvas) {
         },
         options(display) {
             const fit = display.display_fit === "whole";
+            const wide = display.display_widescreen === undefined ? undefined : display.display_widescreen === "on";
             const crt = display.display_crt ?? "off", amount = crtStrength(display.crt_strength);
             if (filter === display.display_filter && sharpness === display.sharpness && whole === fit
-                && preset === crt && strength === amount) return;
+                && fixedWide === wide && preset === crt && strength === amount) return;
+            fixedWide = wide;
             preset = crt;
             strength = amount;
             whole = fit;
             filter = display.display_filter;
             sharpness = display.sharpness;
-            draw();
+            if (retained) this.field(retained);
         },
     };
 }

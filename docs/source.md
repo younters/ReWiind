@@ -9,7 +9,7 @@ Start in [the desktop entry point](../blood/pkg/rewiind/start.blood). For a firs
 3. The desktop app loads a compiled library. [program](../blood/pkg/program) runs it, [machine](../blood/pkg/machine) coordinates the CPU and devices, and [jit](../blood/pkg/jit) handles code discovered during play. The game still needs access to its original data.
 4. [gx](../blood/pkg/gx) and [gpu](../blood/pkg/gpu) process graphics commands. The renderer uses Metal on macOS, Vulkan on Linux and Windows, and WebGPU in the browser.
 
-The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields before it runs a [CRT filter](../blood/pkg/shader/crt.blood). The original image height determines the scanline spacing. The output pixels determine the phosphor pattern. ReWiind draws the interface last so the text stays clear. The browser has a [software implementation](../web/picture-filter.mjs) for canvases without WebGPU.
+The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, scales the picture and applies the selected [CRT effect](../blood/pkg/shader/crt.blood). The original image height determines the scanline spacing. The output pixels determine the phosphor pattern. ReWiind draws the interface last so the text stays clear. The browser has a [software implementation](../web/picture-filter.mjs) for canvases without WebGPU.
 
 ### Choosing a backend
 
@@ -22,28 +22,35 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields bef
 
 [home](../blood/pkg/home) manages the library and launches games. [screens](../blood/pkg/screens) draws the library, settings and HOME screen. [desktop](../blood/pkg/desktop) owns the windows, gamepads, Wii Remotes, phone input and audio. [web](../web) contains the browser page and workers. [web_screens](../blood/pkg/web_screens) connects the shared screens to that page.
 
-The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library releases the Remote before starting a game, then resumes listening when the game closes.
+The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library stops reading input while the game is running. On Linux, it keeps a passive HID handle open during the switch so the system can keep the Remote connected. USB passthrough is separate. The game claims the dongle on startup and returns it to Linux on exit.
 
-The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, regenerate the README images and the Controllers screenshot from the repository root.
+The [Twin artwork](brand) includes the wordmarks and platform icons. The [screenshot renderer](../blood/pkg/screens_shots/main.blood) uses sample titles and doesn’t need any games. After building the desktop app, run these commands from the repository root. Use Linux for the settings screenshots so the adapter picker and FSR labels match the guide.
 
 ```sh
-(cd blood && blood build screens_shots.main.main --release -o ../target/shots)
+if [ "$(uname -s)" = Linux ]; then
+    export BLOOD_CC="$PWD/scripts/blood-clang"
+    export LIBRARY_PATH="$PWD/blood/pkg/program/lib"
+fi
+(cd blood && blood build screens_shots.main.main --release --lto thin -o ../target/shots)
 ./target/shots docs/images readme
-mkdir -p target/controller-previews
-./target/shots target/controller-previews controllers-light
-cp target/controller-previews/set-controls-light.png docs/images/rewiind-controllers.png
+mkdir -p target/settings-previews
+./target/shots target/settings-previews controllers-light
+./target/shots target/settings-previews settings-light
+cp target/settings-previews/set-controls-light.png docs/images/rewiind-controllers.png
+cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
+cp target/settings-previews/set-display-light.png docs/images/rewiind-display.png
 ```
 
 ## Testing changes
 
-After [building the desktop app](build.md), run these checks from the repository root.
+After [building the desktop app](build.md), run these checks from the repository root. On Linux, use the two environment variables above.
 
 ```sh
 python3 scripts/blood-exports.py --check
 (cd blood && blood check && blood test)
 ```
 
-Run `node --test tests/display-filters.test.mjs` to check the browser's display preferences, colour balance and field handling. When testing a CRT change, try a small window, full screen and an increased internal resolution. Switch filters while paused, then switch them off and check the original picture.
+Run `node --test tests/display-filters.test.mjs` to check the browser's display preferences, colour balance and field handling. When testing a CRT change, try a small window, full screen and an increased internal resolution. Switch CRT effects while paused. Try changing the upscaler with each effect active. Turn the effect off and check that the chosen upscaler stays selected. Resize a 4:3 picture to wide and tall windows and check all four edges.
 
 To test Linux Bluetooth discovery and pairing without a radio, install Clang, GLib development headers, pkg-config, D-Bus and the Python D-Bus and GObject bindings. Run the [BlueZ test](../tests/bluez-pairing.py) and [tray test](../tests/status-linux.py) on private buses. The tray test also uses Xvfb, xauth and the desktop build dependencies.
 
@@ -52,7 +59,15 @@ dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/bluez-pairing.p
 xvfb-run -a dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/status-linux.py
 ```
 
-For a hardware check, sync a Wii Remote from the library, navigate with the D-pad, launch a game with **A** and return to the library. Verify that the same Remote works again. Minimize and restore both windows during a graphics test and check that the picture returns.
+On macOS, the [Bluetooth bridge test](../tests/bluetooth-macos.m) uses simulated devices to check passive reconnects, explicit searches and cancellation. Run it from the repository root.
+
+```sh
+xcrun clang -fobjc-arc -Werror -framework Foundation -framework IOBluetooth \
+  tests/bluetooth-macos.m blood/pkg/screens/remote_search.c -o target/test-bluetooth
+./target/test-bluetooth
+```
+
+For a hardware check, sync a Wii Remote from the library, navigate with the D-pad, launch a game with **A** and return to the library. Launch another game with the same Remote. Check that a short press of HOME and Esc both follow **HOME Button in Games**, that holding either opens ReWiind’s menu and that A and B work there. On Linux, repeat with a specific system adapter. Test dedicated USB passthrough separately because the adapter returns to Linux when the game exits. Minimize and restore both windows during a graphics test and check that the picture returns.
 
 When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
 

@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.2-preview.3).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.3-preview.4).
 
 This is a preview. Back up your saves before trying a new version.
 
@@ -21,8 +21,8 @@ sudo pacman -S --needed clang lld curl ca-certificates gtk3 sdl3 vulkan-icd-load
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
-tar -xzf ReWiind-0.1.2-linux-arm64.tar.gz
-cd ReWiind-0.1.2-linux-arm64
+tar -xzf ReWiind-0.1.3-linux-arm64.tar.gz
+cd ReWiind-0.1.3-linux-arm64
 ./bin/rewiind home
 ```
 
@@ -42,7 +42,7 @@ On other distributions, the archive uses the system’s libraries. You’ll need
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.2-1_amd64.deb
+sudo apt install ./rewiind_0.1.3-1_amd64.deb
 ```
 
 ### Fedora
@@ -50,7 +50,7 @@ sudo apt install ./rewiind_0.1.2-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.2-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.3-1.x86_64.rpm
 ```
 
 ## macOS
@@ -76,19 +76,31 @@ Select the ReWiind icon in the system tray on Linux and Windows, or in the Mac m
 
 If you can’t see the icon, press **F10** on Linux or Windows, or open **File** on macOS. The Twin button at the bottom left of the library also opens settings.
 
+Under **HOME Button in Games**, choose what a tap of **Esc** or the Wii Remote’s **HOME** button opens. **ReWiind HOME Menu** pauses the game and shows ReWiind’s controls. **Wii HOME Menu** sends the press to the Wii game. Hold either button for a second to reach ReWiind’s menu from there. Use the D-pad to move, **A** to select, **B** to go back and **−** or **+** to turn pages.
+
+ReWiind asks the desktop to keep the display awake during active play. Pausing the game, switching to another app, minimizing the window or returning to the library lets the desktop’s usual idle timer take over.
+
 ## Display settings
 
 Start with **Graphics accuracy → Play**. If a game has missing effects or a distorted picture, open **Display Settings…** while it’s running, set **Save settings for** to **This game** and try **Exact**. Save and relaunch the game. Exact uses more precise graphics calculations and can reduce the frame rate. This choice is available for native games using the GPU renderer.
 
 On a computer that shares memory between the CPU and GPU, leave internal resolution at **1×** and anti-aliasing off to keep memory use down. ReWiind releases presentation buffers when you minimize the window. If it can’t allocate the initial GPU rendering buffers, it tries software rendering. The window still needs a working graphics driver. If the game runs out of memory and returns to the library, close other apps and choose **Try again**.
 
-For **16:9**, select **Widescreen (16:9)** and choose **Aspect only** if the game supports widescreen. **Full** also widens supported 4:3 scenes with the GPU renderer. Select **Save**. Some games also have a widescreen option in their own settings. Enable it if available. A 4:3 picture that can’t be widened stays centered with bars at the sides. If objects pop in at the edges, try **Aspect only** or **Off**.
+**Widescreen (16:9)** is off by default. Leave it off for 4:3 games. ReWiind fits the whole picture in the window and adds black bars where needed. **Internal resolution** changes how much detail the game draws. It doesn’t change the shape of the picture.
 
-For a CRT look, open **Display Settings… → Filters**. Try **Living room TV** for softer colours or **Studio monitor** for sharper text. During desktop play, the paused picture shows your changes before you save. [Compare the presets](filters.md).
+Turn widescreen **On** for 16:9 games. Save and restart Wii games so they can read the new screen shape at startup. Some titles also have their own widescreen switch. A game that only draws 4:3 will look stretched at 16:9.
+
+Use **Upscaling** to choose how to enlarge the finished picture. Look for **FSR 1.0 upscaling** on Linux and Windows with Vulkan, or **MetalFX** on supported Macs. These work when the picture is smaller than the available space. If you already render at a high internal resolution, the picture may need to shrink instead.
+
+**CRT effect** is a separate choice on the same page. Compare [Slot mask and Aperture grille](filters.md) on the paused picture before you save.
+
+![Display settings on Linux with separate rows for widescreen, upscaling and CRT](images/rewiind-display.png)
 
 ## Wii Remotes and motion
 
-1. Open **Controllers… → Wii Remotes → Sync Wii Remote** in the library or during a game. Sync turns on real Remote input and remembers that choice.
+Real Wii Remotes are enabled by default on the desktop. ReWiind remembers if you turned them off under **Controllers → Wii Remote options**. If a Remote is already paired, wake it by pressing a button.
+
+1. For a new Remote, open **Controllers… → Wii Remotes → Sync Wii Remote** in the library or during play. This also turns real Remote input back on.
 2. Press the red **SYNC** button under the Remote’s battery cover. On Linux, select **Pair** or **Connect** beside your Remote while the lights flash. On Windows, choose **Add device** in Bluetooth settings. On macOS, allow Bluetooth access if prompted.
 3. Wait for **Wii Remote 1 connected** or another player number. Use the D-pad to move, **A** to select and **B** to go back. Pointing requires a powered sensor bar.
 
@@ -113,6 +125,23 @@ sudo udevadm control --reload-rules
 ```
 
 Disconnect and reconnect the Remote after installing the rule. Run ReWiind as your normal user. If **Bluetooth connected** stays on screen, the app is still waiting for input. Check that the rule is installed and that another program isn’t using the Remote.
+
+### Choose a Bluetooth adapter on Linux
+
+In **Controllers → Wii Remotes**, select **Bluetooth adapter** at the bottom of the screen.
+
+- **Pair using** chooses the adapter for **Sync Wii Remote**. If you use a USB dongle, pick its entry, leave **USB passthrough** off and save. Pair once from the library. This keeps the Remote available to the library between games. If you move the dongle to a different USB port, select it again.
+- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Use **Sync Wii Remote** or **F8** in the game, then press **SYNC** on the Remote. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
+
+![Linux Bluetooth adapter settings showing the system pairing choice and USB passthrough turned off](images/rewiind-bluetooth.png)
+
+If the dongle is missing, plug it in and choose **Refresh**. For passthrough only, your user also needs permission to open the USB device. If access is denied, check the vendor and product IDs shown in the picker. For example, for a dedicated adapter with ID `0a12:0001`, put this line in `/etc/udev/rules.d/70-rewiind-dongle.rules`, substituting your own IDs.
+
+```udev
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0a12", ATTR{idProduct}=="0001", TAG+="uaccess"
+```
+
+Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard Wii Remote input rule is enough for normal Bluetooth pairing.
 
 ## Where data lives
 

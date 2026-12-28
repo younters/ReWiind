@@ -20,6 +20,27 @@ ITEM = "org.kde.StatusNotifierItem"
 MENU = "com.canonical.dbusmenu"
 
 
+SAVER = "org.freedesktop.ScreenSaver"
+
+
+class Saver(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/org/freedesktop/ScreenSaver")
+        self.taken = []
+        self.released = []
+
+    @dbus.service.method(SAVER, in_signature="ss", out_signature="u")
+    def Inhibit(self, app, reason):
+        assert app == "ReWiind" and reason
+        cookie = len(self.taken) + 1
+        self.taken.append(cookie)
+        return cookie
+
+    @dbus.service.method(SAVER, in_signature="u")
+    def UnInhibit(self, cookie):
+        self.released.append(cookie)
+
+
 class Panel(dbus.service.Object):
     def __init__(self, bus):
         super().__init__(bus, "/StatusNotifierWatcher")
@@ -49,9 +70,11 @@ def click(menu, row):
     menu.Event(row[0], "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
 
 
-def verify(process, bus, panel):
+def verify(process, bus, panel, saver):
     for number in range(2):
         wait(process, lambda: panel.items)
+        wait(process, lambda: len(saver.taken) == 2 * number + 2 and len(saver.released) == 2 * number + 1)
+        assert saver.released == saver.taken[:-1]
         owner, path = panel.items.pop()
         item = bus.get_object(owner, path)
         props = dbus.Interface(item, "org.freedesktop.DBus.Properties").GetAll(ITEM)
@@ -71,6 +94,7 @@ def verify(process, bus, panel):
             wait(process, lambda: panel.items)
             assert panel.items.pop() == (owner, path)
         click(menu, rows["Controllers…"])
+        wait(process, lambda: saver.released == saver.taken)
         wait(process, lambda: "Wii Menu" in layout(menu))
         rows = layout(menu)
         assert not rows["Controllers…"][1]["enabled"]
@@ -87,6 +111,8 @@ def main():
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
     panel = Panel(bus)
+    saver = Saver(bus)
+    bus.request_name(SAVER, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
     bus.request_name(WATCHER, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
     with tempfile.TemporaryDirectory() as temp:
         binary = Path(temp) / "tray"
@@ -98,7 +124,7 @@ def main():
         process = subprocess.Popen([binary], env={**os.environ, "G_DEBUG": "fatal-warnings",
                                                   "GDK_BACKEND": "x11", "NO_AT_BRIDGE": "1"})
         try:
-            verify(process, bus, panel)
+            verify(process, bus, panel, saver)
         finally:
             if process.poll() is None:
                 process.kill()

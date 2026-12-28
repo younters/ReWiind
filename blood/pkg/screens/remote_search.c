@@ -22,6 +22,7 @@ typedef struct {
     GCancellable *cancel;
     GDBusConnection *bus;
     char *adapter;
+    uint32_t radio;  // zero for automatic, otherwise hci index + 1
 } Search;
 
 static GMutex lock;
@@ -73,12 +74,13 @@ static gboolean start_discovery(Search *s) {
     g_autoptr(GVariant) all = objects(s);
     if (!all) return FALSE;
     gboolean found = FALSE;
+    g_autofree char *selected = s->radio ? g_strdup_printf("/org/bluez/hci%u", s->radio - 1) : NULL;
     for (gsize i = 0; i < g_variant_n_children(all); ++i) {
         const char *path;
         g_autoptr(GVariant) interfaces = NULL;
         g_variant_get_child(all, i, "{&o@a{sa{sv}}}", &path, &interfaces);
         g_autoptr(GVariant) adapter = g_variant_lookup_value(interfaces, ADAPTER, G_VARIANT_TYPE_VARDICT);
-        if (!adapter) continue;
+        if (!adapter || (selected && strcmp(path, selected))) continue;
         found = TRUE;
         if (flag(adapter, "Powered")) {
             s->adapter = g_strdup(path);
@@ -228,7 +230,7 @@ static gpointer run_search(gpointer data) {
     return NULL;
 }
 
-void rewiind_screens_remote_command(uint32_t command) {
+void rewiind_screens_remote_command(uint32_t command, uint32_t radio) {
     g_mutex_lock(&lock);
     if (command < 2) {
         if (active) g_cancellable_cancel(active->cancel);
@@ -239,6 +241,7 @@ void rewiind_screens_remote_command(uint32_t command) {
         if (command) {
             active = g_new0(Search, 1);
             active->cancel = g_cancellable_new();
+            active->radio = radio;
             phase = SEARCH;
             g_thread_unref(g_thread_new("wii-search", run_search, active));
         }
@@ -260,10 +263,20 @@ uint32_t rewiind_screens_remote_state(uint32_t *out, uint32_t count) {
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#elif defined(__APPLE__)
+// Requests may come from a different thread or before the Bluetooth driver starts.
+// The driver polls this flag and makes IOBluetooth calls on its own thread.
+#include <stdbool.h>
+#include <stdatomic.h>
+static _Atomic bool sync_requested;
+bool rewiind_bt_wants_sync(void) { return atomic_load(&sync_requested); }
 #endif
-void rewiind_screens_remote_command(uint32_t command) {
+void rewiind_screens_remote_command(uint32_t command, uint32_t radio) {
+    (void)radio;
 #ifdef _WIN32
     if (command == 1) ShellExecuteW(NULL, L"open", L"ms-settings:bluetooth", NULL, NULL, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    atomic_store(&sync_requested, command != 0);
 #endif
 }
 uint32_t rewiind_screens_remote_state(uint32_t *out, uint32_t count) { return 0; }

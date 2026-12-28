@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 ADAPTER = "org.bluez.Adapter1"
 DEVICE = "org.bluez.Device1"
 HOST = "/org/bluez/hci0"
+USB = "/org/bluez/hci2"
+USB_REMOTE = USB + "/dev_00_00_00_00_56_FE"
+SECOND = False
 TARGET = HOST + "/dev_00_00_00_00_12_AB"
 OTHER = HOST + "/dev_00_00_00_00_34_CD"
 CALLS = []
@@ -36,6 +39,10 @@ class BlueZ(dbus.service.Object):
         if not PRESENT:
             return {}
         items = {HOST: {ADAPTER: {"Powered": POWER}}}
+        if SECOND:
+            items[USB] = {ADAPTER: {"Powered": True}}
+            items[USB_REMOTE] = {DEVICE: {"Adapter": dbus.ObjectPath(USB), "Name": "Nintendo RVL-CNT-01",
+                                           "Paired": True, "Connected": False, "Address": "00:00:00:00:56:FE"}}
         unrelated = {"Name": "Other controller", "Alias": "Nintendo RVL-CNT-01",
                      "Address": "00:00:00:00:34:CD", "Adapter": dbus.ObjectPath(HOST)}
         items[OTHER] = {DEVICE: unrelated}
@@ -52,12 +59,12 @@ class Adapter(dbus.service.Object):
         if FAILURE == "access":
             raise dbus.exceptions.DBusException("denied", name="org.bluez.Error.NotAuthorized")
         CLIENTS.add(sender)
-        CALLS.append("start")
+        CALLS.append("start-usb" if self.__dbus_object_path__ == USB else "start")
 
     @dbus.service.method(ADAPTER, sender_keyword="sender")
     def StopDiscovery(self, sender=None):
         CLIENTS.remove(sender)
-        CALLS.append("stop")
+        CALLS.append("stop-usb" if self.__dbus_object_path__ == USB else "stop")
 
 
 class Device(dbus.service.Object):
@@ -69,7 +76,7 @@ class Device(dbus.service.Object):
 
     @dbus.service.method(DEVICE)
     def Connect(self):
-        CALLS.append("connect")
+        CALLS.append("connect-usb" if self.__dbus_object_path__ == USB_REMOTE else "connect")
         if FAILURE == "connect":
             raise dbus.exceptions.DBusException("failed", name="org.bluez.Error.Failed")
         if FAILURE == "connected":
@@ -84,9 +91,13 @@ def wait(check):
 
 
 def verify(lib):
-    global POWER, PRESENT, PAIRED, FOUND, FAILURE
-    command = lib.rewiind_screens_remote_command
-    command.restype = None
+    global POWER, PRESENT, PAIRED, FOUND, FAILURE, SECOND
+    lib.rewiind_screens_remote_command.restype = None
+    lib.rewiind_screens_remote_command.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+
+    def command(value, radio=0):
+        lib.rewiind_screens_remote_command(value, radio)
+
     state = lib.rewiind_screens_remote_state
     rows = (ctypes.c_uint32 * 4)()
 
@@ -104,7 +115,16 @@ def verify(lib):
     wait(lambda: phase() == 9)
     assert not CALLS
 
-    FAILURE = ""
+    FAILURE, SECOND = "", True
+    command(1, 2)  # hci1 is missing. Do not pick another powered adapter.
+    wait(lambda: phase() == 7)
+    assert not CALLS
+    command(1, 3)
+    wait(lambda: phase() == 1 and list(rows) == [0x556FE, 0, 0, 0])
+    command(0x556FE)
+    wait(lambda: phase() == 4)
+    assert CALLS == ["start-usb", "stop-usb", "connect-usb"] and not CLIENTS
+    SECOND = False
     for PAIRED, FAILURE, result in [(False, "", 4), (True, "", 4), (False, "pair", 11),
                                     (True, "connect", 12), (False, "connected", 4)]:
         CALLS.clear()
@@ -140,7 +160,8 @@ def main():
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
     name = dbus.service.BusName("org.bluez", bus, do_not_queue=True)
-    exported = [BlueZ(name, "/"), Adapter(name, HOST), Device(name, TARGET)]
+    exported = [BlueZ(name, "/"), Adapter(name, HOST), Device(name, TARGET),
+                Adapter(name, USB), Device(name, USB_REMOTE)]
     loop = GLib.MainLoop()
     thread = threading.Thread(target=loop.run, daemon=True)
     thread.start()

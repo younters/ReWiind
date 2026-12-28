@@ -164,6 +164,22 @@
 
 static RWFileMenu *current;
 
+// Independent of the session's App Nap token. A paused game can still need
+// responsive timers while the display is free to sleep.
+static id displayActivity;
+void rewiind_desktop_keep_awake(bool on) {
+    @autoreleasepool {
+        if (on && !displayActivity) {
+            displayActivity = [NSProcessInfo.processInfo
+                beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled
+                reason:@"Playing a game"];
+        } else if (!on && displayActivity) {
+            [NSProcessInfo.processInfo endActivity:displayActivity];
+            displayActivity = nil;
+        }
+    }
+}
+
 void rewiind_desktop_file_menu(uint64_t handle, uint32_t flags) {
     NSWindow *window = (__bridge NSWindow *)(void *)(uintptr_t)handle;
     if (current.window == window && current.flags == flags) return;
@@ -185,6 +201,7 @@ uint32_t rewiind_desktop_menu_command(uint64_t handle) {
 
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)(__bridge void *)current.window != handle) return;
+    rewiind_desktop_keep_awake(false);
     @autoreleasepool {
         [NSStatusBar.systemStatusBar removeStatusItem:current.status];
         [current.licenses close];

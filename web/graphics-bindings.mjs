@@ -2,7 +2,6 @@
 // worker (crates/webgpu) as graphics-bindings_bg.wasm. graphics-worker.mjs drives it through
 // `init` and a `Graphics` class, the interface the wasm-bindgen worker had.
 import { openWebgpu, webgpuImports } from "./webgpu-imports.mjs";
-import { crtStrength } from "./picture-filter.mjs";
 
 const decoder = new TextDecoder();
 // Filled by Graphics.create; the WebGPU imports read it only when called.
@@ -142,12 +141,14 @@ export class Graphics {
         if (field) field.id = 0;
         // The frozen graphics replay requests the original full-canvas blit.
         if (!canvas) return exports.rewiind_gpu_show(id, 0, 0, 0, 0, 0) !== 0;
-        // Keep the original show ABI. CRT kernels use the sharpness slot for beam and mask strength.
-        const crt = ["tv", "monitor", "arcade", "scanlines"].indexOf(settings.display_crt);
-        const filter = crt < 0 ? ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter) : 4 + crt;
-        const amount = crt < 0 ? settings.sharpness ?? 0.5 : crtStrength(settings.crt_strength);
-        const whole = settings.display_fit === "whole" ? 1 : 0;
-        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, filter, amount, whole) !== 0;
+        // The last word packs fit, aspect, CRT preset and strength. Sharpness
+        // belongs to the upscaler and stays independent of the CRT controls.
+        const filter = ["nearest", "bilinear", "sharp-bilinear", "spatial"].indexOf(settings.display_filter);
+        const preset = 1 + ["tv", "monitor"].indexOf(settings.display_crt);
+        const strength = settings.crt_strength === "strong" ? 1 : settings.crt_strength === "light" ? 2 : 0;
+        const aspect = settings.display_widescreen === "on" ? 1 : settings.display_widescreen === "off" ? 2 : 0;
+        const flags = Number(settings.display_fit === "whole") | aspect << 1 | preset << 3 | strength << 6;
+        return exports.rewiind_gpu_show(id, canvas.width, canvas.height, Math.max(0, filter), settings.sharpness ?? 0.5, flags) !== 0;
     }
 
     // The last picture's size and its place's on the canvas: [width, height, width, height].

@@ -4,7 +4,17 @@ import { combineDisplayEdits, resolveDisplay } from "../web/display-settings.mjs
 import { crtStrength, filterPlan, softwarePresenter } from "../web/picture-filter.mjs";
 
 const id = { disc_id: "TEST01", disc_number: 0, revision: 0 };
-const modes = ["tv", "monitor", "arcade", "scanlines"];
+const modes = ["tv", "monitor"];
+
+test("older CRT choices and widescreen preferences still load", () => {
+    for (const [preset, expected] of [["arcade", "tv"], ["scanlines", "monitor"]]) {
+        for (const display_widescreen of ["aspect", "auto"]) {
+            const { effective } = resolveDisplay({ display_crt: preset, display_widescreen }, {}, id);
+            assert.equal(effective.display_crt, expected);
+            assert.equal(effective.display_widescreen, "on");
+        }
+    }
+});
 
 test("older settings default to off and the disc can inherit the global preset again", () => {
     const initial = { display_filter: "nearest" };
@@ -57,8 +67,8 @@ test("a subpixel scanline fades away and a resolved beam responds to strength", 
         }
         return hi - lo;
     };
-    assert.equal(depth(draw("scanlines", 1, 640, 480, 960, 720)), 0);
-    const line = strength => depth(draw("scanlines", crtStrength(strength), 160, 120, 640, 480));
+    assert.equal(depth(draw("monitor", 1, 320, 240, 480, 360)), 0);
+    const line = strength => depth(draw("monitor", crtStrength(strength), 160, 120, 640, 480));
     assert.ok(line("strong") > line("standard") && line("standard") > line("light") && line("light") > 0);
 });
 
@@ -86,4 +96,54 @@ test("changing a filter repaints an already woven frame and switching off restor
     assert.deepEqual(pixels, original);
     assert.deepEqual(rgb, field(96));
     assert.deepEqual(previous, field(176));
+});
+
+test("both CRT masks preserve the selected upscaler", () => {
+    const rgb = Uint8Array.from({ length: 24 * 18 * 3 }, (_, i) => (i * 41) & 255);
+    for (const preset of modes) {
+        const render = filter => {
+            const rgba = new Uint8ClampedArray(101 * 81 * 4);
+            filterPlan(24, 18, 101, 81, false, filter, false, preset).draw(rgb, rgba, 0.5);
+            return rgba;
+        };
+        const smooth = render("bilinear");
+        assert.notDeepEqual(render("nearest"), smooth);
+        assert.notDeepEqual(render("spatial"), smooth);
+        assert.notDeepEqual(render("sharp-bilinear"), smooth);
+    }
+});
+
+test("changing widescreen refits the retained frame without cropping", () => {
+    let pixels;
+    const context = {
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: image => { pixels = image.data; },
+    };
+    const canvas = {
+        width: 800, height: 600, dataset: {}, getContext: () => context,
+        getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    };
+    const presenter = softwarePresenter(canvas);
+    const options = display_widescreen => presenter.options({
+        display_widescreen, display_fit: "fill", display_filter: "nearest", sharpness: 0,
+    });
+    const rgb = new Uint8Array(160 * 120 * 3).fill(144);
+    rgb[0] = 240;
+    rgb[rgb.length - 3] = 48;
+    const red = (x, y) => pixels[(y * canvas.width + x) * 4];
+    options("off");
+    presenter.field({ width: 160, height: 120, flags: 4, rgb });
+    assert.deepEqual(presenter.shown(), [160, 120, 800, 600]);
+    assert.equal(red(0, 0), 240);
+    assert.equal(red(799, 599), 48);
+    options("on");
+    assert.deepEqual(presenter.shown(), [160, 120, 800, 450]);
+    assert.equal(red(0, 74), 0);
+    assert.equal(red(0, 75), 240);
+    assert.equal(red(799, 524), 48);
+    assert.equal(red(799, 525), 0);
+    options("off");
+    assert.equal(canvas.dataset.wide, "false");
+    assert.equal(red(0, 0), 240);
+    assert.equal(red(799, 599), 48);
 });

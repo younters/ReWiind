@@ -10,18 +10,18 @@ ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your d
 
 ## Getting started
 
-[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.2-preview.3) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
+[Download the preview](https://github.com/younters/ReWiind/releases/tag/v0.1.3-preview.4) for Linux, Apple Silicon Macs or Windows x64. See the [installation guide](docs/install.md) for the right package and system requirements.
 
 Open ReWiind and drop a disc image or a folder of games onto the library. ReWiind compiles each game in the background and saves the result. Select a game to play it. Keep the original image for data such as levels and textures.
 
 ## What works
 
-- [x] Support for Web, x86 and ARM on Linux, Windows, and MacOS
-- [x] LLVM IR, Direct ARM64, and Direct WebAssembly code generation
+- [x] Linux (ARM64 and x86-64), Windows x64, Apple Silicon Macs and the web
+- [x] Direct ARM64 and WebAssembly code generation, plus LLVM IR for x86-64
 - [x] Game library and an optional Wii Menu from your own dump
 - [x] Gamepads, keyboard and mouse, DSU gamepads with gyro, and [real Wii Remotes with MotionPlus](docs/install.md#wii-remotes-and-motion)
-- [x] Higher internal resolutions, upscaling and [per-game display settings](docs/install.md#display-settings)
-- [x] [CRT filters and scanlines](docs/filters.md) with a live preview during desktop play
+- [x] [Per-game display settings](docs/install.md#display-settings), including 16:9, higher internal resolutions and upscaling
+- [x] Two [CRT effects](docs/filters.md) with a live preview during desktop play
 - [x] Virtual memory cards, Wii saves and save states
 
 Compatibility and performance vary by game. The screenshots use sample games.
@@ -34,9 +34,11 @@ Compatibility and performance vary by game. The screenshots use sample games.
 
 ## Development
 
-ReWiind development is almost entirely driven by LLMs through clean room development. WYSIWG. ReWiind was designed to support web and desktops as first class platforms, including RPi. Development was done on a variety of games. I don't have a compatibility list setup: I tried to target popular and difficult games, but please open an issue if something doesn't work as expected. If I can find the game on disc, I should be able to get it supported. ReWiind has a direct Wasm and ARM compiler that skips Clang. It's very extra, but allows more control of performance on the Pi and drastically quicker compiling times. Our ARM compiler is not as necessary, but drastically improves development time for testing loops on the RPi. On x86-64, ReWiind translates PowerPC instructions into LLVM IR, which Clang compiles to native code. OR you can just stay on WebASM and use the [Wasmtime adapter](docs/source.md#choosing-a-backend) to run WebAssembly built games from the desktop app. I'll get around to building a native x86 backend when I get the hardware. Again, it's not needed but reduces dependences and provides a better end user experience.
+I use LLMs for most of the clean-room development on ReWiind. I wanted games to run in the browser and on desktops, including the Raspberry Pi. I’ve been testing popular games and a few that are particularly hard to get right. I don’t have a compatibility list yet. If you hit a problem, [open an issue](https://github.com/younters/ReWiind/issues) with the game, your system and what happened. If I can get the disc, I’ll try to reproduce it.
 
-ReWiind is written in [Blood](https://github.com/anomalyco/blood). The is like the Xth iteration of this project, and I've added the recent Rust work in a branch if you'd like to build off of it. I rewrote in Blood for faster development iteration and to avoid any questions about LLM association. You can [build from source](docs/build.md), [build a game for the browser](docs/web.md) or [explore the code and run the tests](docs/source.md).
+The direct ARM64 and WebAssembly compilers skip Clang for code generation. That makes a big difference when I’m testing changes on the Pi. On x86-64, ReWiind generates LLVM IR and uses Clang to compile it. You can also use the [Wasmtime adapter](docs/source.md#choosing-a-backend) to run a WebAssembly build on the desktop. I’d like to add a direct x86-64 backend to cut down on dependencies and compile time.
+
+I rewrote ReWiind in [Blood](https://github.com/anomalyco/blood) so I could iterate faster. The earlier Rust version is still available in the archive. You can [build from source](docs/build.md), [build a game for the browser](docs/web.md) or [explore the code and run the tests](docs/source.md).
 
 [Rust archive](https://github.com/younters/ReWiind/tree/archive/rust) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
 

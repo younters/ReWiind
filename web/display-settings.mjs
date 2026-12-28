@@ -2,19 +2,18 @@ const desktopOnly = "The browser has no texture pack folder or dump writer.";
 const compositor = "The browser controls canvas synchronization.";
 const levels = (...values) => values.map(value => [value, value === 1 ? "Off" : value + "×"]);
 const controls = [
-    ["renderer", "Renderer", [[null, "Automatic"], ["gpu", "GPU"], ["software", "Software"]], "The renderer is selected at boot."],
     ["scale", "Internal resolution", [1, 2, 3, 4].map(value => [value, `${value === 1 ? "Original" : value + "×"} (${640 * value}×${480 * value})`])],
-    ["display_fit", "Picture size", [["fill", "Fill the window"], ["whole", "Nearest whole size"]]],
-    ["display_crt", "CRT filter", [["off", "Off"], ["tv", "Living room TV"], ["monitor", "Studio monitor"], ["arcade", "Arcade"], ["scanlines", "Scanlines"]]],
-    ["crt_strength", "Filter strength", [["standard", "Standard"], ["strong", "Strong"], ["light", "Light"]]],
-    ["display_filter", "Picture smoothing", [["sharp-bilinear", "Sharp smooth"], ["nearest", "Sharp pixels"], ["bilinear", "Smooth"], ["spatial", "Spatial upscaling"]]],
+    ["display_widescreen", "Widescreen (16:9)", [["off", "Off"], ["on", "On"]]],
+    ["display_filter", "Upscaling", [["sharp-bilinear", "Sharp bilinear"], ["nearest", "Sharp pixels"], ["bilinear", "Smooth"], ["spatial", "Spatial upscaling"]]],
+    ["display_crt", "CRT effect", [["off", "Off"], ["tv", "Slot mask"], ["monitor", "Aperture grille"]]],
+    ["crt_strength", "CRT strength", [["standard", "Standard"], ["strong", "Strong"], ["light", "Light"]]],
     ["sharpness", "Sharpness", [[0.5, "0.5"]]],
-    ["display_widescreen", "Widescreen", [["off", "Off"], ["aspect", "Aspect only"], ["auto", "Full"]]],
-    ["widescreen_hud", "Widescreen HUD", [["center", "Centre"], ["stretch", "Stretch"]]],
-    ["msaa", "Anti-aliasing (MSAA)", levels(1, 2, 4, 8)],
-    ["anisotropy", "Anisotropic filtering", levels(1, 2, 4, 8, 16)],
+    ["display_fit", "Picture size", [["fill", "Fit to window"], ["whole", "Whole multiples"]]],
+    ["renderer", "Renderer", [[null, "Automatic"], ["gpu", "GPU"], ["software", "Software"]], "The renderer is selected at boot."],
     ["vsync", "VSync", [["default", "Default"], ["on", "On"], ["off", "Off"]]],
     ["frame_pacing", "Frame pacing", [["default", "Default"], ["guest", "Guest"], ["immediate", "Immediate"]]],
+    ["msaa", "Anti-aliasing (MSAA)", levels(1, 2, 4, 8)],
+    ["anisotropy", "Anisotropic filtering", levels(1, 2, 4, 8, 16)],
     ["pacing", "Performance pacing", [["sleep", "Off"], ["spin", "On"]]],
     ["texture_pack", "Texture pack", [["off", "Off"], ["Pack", "On"]]],
     ["texture_dump", "Texture dumping", [[false, "Off"], [true, "On"]]],
@@ -27,7 +26,10 @@ function sanitize(values) {
     const entries = [];
     for (const [key, , choices] of controls) {
         if (!Object.hasOwn(values ?? {}, key)) continue;
-        const entry = values[key];
+        let entry = values[key];
+        if (key === "display_widescreen" && ["aspect", "auto"].includes(entry)) entry = "on";
+        if (key === "display_crt" && entry === "arcade") entry = "tv";
+        if (key === "display_crt" && entry === "scanlines") entry = "monitor";
         const valid = key === "texture_pack" ? validPack(entry)
             : key === "sharpness" ? typeof entry === "number" && entry >= 0 && entry <= 1
             : choices.some(([value]) => value === entry);
@@ -76,11 +78,8 @@ export function displayUnavailable(key, value, request, gpu, capability) {
     if (key === "vsync" && value !== "default") return compositor;
     if (key.startsWith("texture_")) return desktopOnly;
     if (key === "msaa" && [2, 8].includes(value)) return "WebGPU supports only 1 or 4 samples.";
-    const full = key === "display_widescreen" && value === "auto";
-    const scale = key === "scale" ? value : request.scale;
-    if ((full || ["scale", "msaa", "anisotropy"].includes(key) && value > 1) && !gpu) return "Requires the GPU renderer.";
-    if ((full || key === "scale" && scale > 1) &&
-        Math.ceil(640 * scale * (full || request.display_widescreen === "auto" ? 4 / 3 : 1)) > capability.maxTextureSize) {
+    if (["scale", "msaa", "anisotropy"].includes(key) && value > 1 && !gpu) return "Requires the GPU renderer.";
+    if (key === "scale" && value > 1 && 640 * value > capability.maxTextureSize) {
         return "The render area exceeds the WebGPU texture size limit.";
     }
     if (key === "msaa" && value > 1 && !capability.samples.includes(value)) return "The color and depth formats do not support this sample count.";
@@ -100,12 +99,6 @@ export function resolveDisplay(global, settings, id, capability) {
         const key = !Object.hasOwn(override, "vsync") && Object.hasOwn(override, "frame_pacing") ? "vsync" : "frame_pacing";
         effective[key] = "default";
         reasons[key] = "VSync On and Immediate cannot be used together.";
-    }
-    const wideUnavailable = displayUnavailable("display_widescreen", request.display_widescreen,
-        { ...request, scale: 1 }, gpu, capability);
-    if (wideUnavailable) {
-        reasons.display_widescreen = wideUnavailable;
-        effective.display_widescreen = "aspect";
     }
     for (const key of ["scale", "msaa", "anisotropy", "vsync"]) {
         const reason = displayUnavailable(key, effective[key], effective, gpu, capability);
@@ -160,14 +153,9 @@ export function showDisplayForm(dialog, context, save) {
         const gpu = effective.renderer === "gpu";
         const restart = running && controls.some(([key, , , reason]) => reason && Object.hasOwn(edits, key));
         dialog.replaceChildren(node("h2", "Display"), node("p", identity ? "Preferences for this disc" : "Global display preferences"));
-        const filters = node("fieldset");
-        filters.append(node("legend", "Filters"));
         const crt = effective.display_crt !== "off";
         for (const [key, name, choices, restartReason] of controls) {
-            if (key === "display_crt") dialog.append(filters);
             if (key === "crt_strength" && !crt) continue;
-            if (crt && (key === "display_filter" || key === "sharpness")) continue;
-            if (key === "widescreen_hud" && effective.display_widescreen !== "auto") continue;
             if (key === "sharpness" && effective.display_filter !== "spatial") continue;
             const row = node("div");
             row.className = "display-setting";
@@ -219,16 +207,16 @@ export function showDisplayForm(dialog, context, save) {
             }
             if (key === "display_crt") {
                 const note = {
-                    off: "Picture smoothing applies when the CRT filter is off.",
-                    tv: "Softer colour edges and a little glow around bright details.",
-                    monitor: "Fine vertical stripes and sharp text.",
-                    arcade: "A coarser dot pattern and richer colours.",
-                    scanlines: "Horizontal lines only. They fade in smaller windows.",
+                    off: "Choose a CRT look or leave it off for a clean picture.",
+                    tv: "Staggered phosphor slots, softer colours and a little glow.",
+                    monitor: "Fine vertical phosphor stripes keep small text and edges sharp.",
                 };
                 row.append(node("small", " " + note[effective.display_crt]));
             }
-            const group = ["display_crt", "crt_strength", "display_filter", "sharpness"].includes(key) ? filters : dialog;
-            group.append(row);
+            if (key === "display_widescreen" && effective.display_widescreen === "on") {
+                row.append(node("small", " Restart Wii games to apply their own widescreen mode. Games that only support 4:3 will stretch."));
+            }
+            dialog.append(row);
         }
         const conflict = ["vsync", "frame_pacing"].some(key => Object.hasOwn(edits, key))
             && request.vsync === "on" && request.frame_pacing === "immediate";

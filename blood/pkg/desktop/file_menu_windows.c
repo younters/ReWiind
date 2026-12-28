@@ -23,7 +23,7 @@ static struct {
     NOTIFYICONDATAW status;
     UINT restart;
     UINT dpi, flags, command;
-    bool fullscreen, tracking, modern;
+    bool fullscreen, tracking, modern, playing;
 } ui;
 
 static wchar_t *wide(const char *s) {
@@ -201,6 +201,10 @@ static LRESULT CALLBACK frame(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (menu_key(msg, wp, lp)) { PostMessageW(w, OPEN_MENU, 0, 0); return 0; }
     switch (msg) {
+    case WM_SYSCOMMAND:
+        if (ui.playing && ((wp & 0xfff0) == SC_SCREENSAVE || (wp & 0xfff0) == SC_MONITORPOWER))
+            return 0;
+        break;
     case STATUS_MENU: {
         UINT event = LOWORD(lp);
         POINT at;
@@ -248,6 +252,8 @@ static LRESULT CALLBACK frame(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 bool rewiind_desktop_start_video(uint32_t flags) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (!SDL_InitSubSystem(flags)) return false;
+    // SDL starts with a blanket inhibit. Only the foreground game needs it.
+    SDL_EnableScreenSaver();
     ui.instance = GetModuleHandleW(NULL);
     INITCOMMONCONTROLSEX init = {sizeof init, ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&init);
@@ -261,8 +267,15 @@ bool rewiind_desktop_start_video(uint32_t flags) {
     return true;
 }
 
+void rewiind_desktop_keep_awake(bool on) {
+    if (ui.playing == on) return;
+    ui.playing = on;
+    SetThreadExecutionState(ES_CONTINUOUS | (on ? ES_DISPLAY_REQUIRED : 0));
+}
+
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)ui.window != handle) return;
+    rewiind_desktop_keep_awake(false);
     if (ui.status.hWnd) Shell_NotifyIconW(NIM_DELETE, &ui.status);
     if (ui.content) RemoveWindowSubclass(ui.content, input, 1);
     if (ui.window) SDL_DestroyWindow(ui.window);

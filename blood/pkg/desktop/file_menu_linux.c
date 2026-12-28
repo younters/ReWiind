@@ -1,6 +1,7 @@
 // GTK owns the Linux window, native input and file drops. Vulkan renders to
 // the drawing area. The controls and gamepads share the SDL event queue.
 #include <gtk/gtk.h>
+#include <dlfcn.h>
 #include <gdk/gdkwayland.h>
 #include <gdk/gdkx.h>
 #include <SDL3/SDL.h>
@@ -17,8 +18,9 @@ static struct {
     RWStatus *status;
     struct wl_surface *child;
     struct wl_subsurface *surface;
+    struct wl_proxy *idle_manager, *inhibitor;
     uint32_t flags, pending;
-    bool updating, hidden_cursor;
+    bool updating, hidden_cursor, playing;
     MenuGroup main, home;
     bool held[SDL_SCANCODE_COUNT];
 } ui;
@@ -199,8 +201,86 @@ uint32_t rewiind_desktop_menu_command(uint64_t handle) {
     return command;
 }
 
+// GTK owns this window and SDL has no video connection. Use the compositor's
+// surface-scoped idle inhibitor on Wayland, including on desktops without a
+// screen saver service. Both version 1 objects have a destroy request at 0.
+static const struct wl_message idle_destroy[] = {{"destroy", "", NULL}};
+static const struct wl_interface idle_token = {"zwp_idle_inhibitor_v1", 1, 1, idle_destroy, 0, NULL};
+static const struct wl_interface *idle_args[] = {&idle_token, &wl_surface_interface};
+static const struct wl_message idle_requests[] = {{"destroy", "", NULL}, {"create_inhibitor", "no", idle_args}};
+static const struct wl_interface idle_manager = {"zwp_idle_inhibit_manager_v1", 1, 2, idle_requests, 0, NULL};
+
+static void idle_drop(struct wl_proxy *proxy) {
+    if (proxy) wl_proxy_marshal_flags(proxy, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+}
+
+// Older compositors and X11 desktops. Never wait on the screen saver while
+// playing. A late reply after focus changed must release its own cookie.
+#define RW_SAVER "org.freedesktop.ScreenSaver"
+static guint idle_generation, idle_cookie;
+static GDBusConnection *idle_bus;
+static void idle_release(GDBusConnection *bus, guint cookie) {
+    g_dbus_connection_call(bus, RW_SAVER, "/org/freedesktop/ScreenSaver", RW_SAVER, "UnInhibit",
+        g_variant_new("(u)", cookie), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+    // Keep the connection alive until the message is on the wire, even when
+    // a pause or window close drops our last reference immediately.
+    g_dbus_connection_flush(bus, NULL, NULL, NULL);
+}
+
+static void idle_reply(GObject *source, GAsyncResult *result, gpointer data) {
+    GDBusConnection *bus = G_DBUS_CONNECTION(source);
+    GVariant *reply = g_dbus_connection_call_finish(bus, result, NULL);
+    if (!reply) return;
+    guint cookie;
+    g_variant_get(reply, "(u)", &cookie);
+    g_variant_unref(reply);
+    if (GPOINTER_TO_UINT(data) == idle_generation) idle_cookie = cookie;
+    else idle_release(bus, cookie);
+}
+
+static void idle_fallback(bool on) {
+    GdkDisplay *display = gtk_widget_get_display(ui.window);
+    if (GDK_IS_X11_DISPLAY(display)) {
+        // Bare X servers may not have a session bus or a desktop environment.
+        static void *xss;
+        if (!xss) xss = dlopen("libXss.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (xss) {
+            void (*suspend)(Display *, Bool) = dlsym(xss, "XScreenSaverSuspend");
+            if (suspend) suspend(gdk_x11_display_get_xdisplay(display), on);
+        }
+    }
+    ++idle_generation;
+    if (on) {
+        idle_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+        if (!idle_bus) return;
+        g_dbus_connection_call(idle_bus, RW_SAVER, "/org/freedesktop/ScreenSaver", RW_SAVER, "Inhibit",
+            g_variant_new("(ss)", "ReWiind", "Playing a game"), G_VARIANT_TYPE("(u)"),
+            G_DBUS_CALL_FLAGS_NONE, -1, NULL, idle_reply, GUINT_TO_POINTER(idle_generation));
+    } else {
+        if (idle_cookie) idle_release(idle_bus, idle_cookie);
+        idle_cookie = 0;
+        g_clear_object(&idle_bus);
+    }
+}
+
+void rewiind_desktop_keep_awake(bool on) {
+    if (ui.playing == on) return;
+    ui.playing = on;
+    if (ui.idle_manager) {
+        if (on) {
+            struct wl_surface *parent = gdk_wayland_window_get_wl_surface(gtk_widget_get_window(ui.window));
+            ui.inhibitor = wl_proxy_marshal_flags(ui.idle_manager, 1, &idle_token, 1, 0, NULL, parent);
+        } else {
+            idle_drop(ui.inhibitor);
+            ui.inhibitor = NULL;
+        }
+    } else idle_fallback(on);
+}
+
 void rewiind_desktop_drop_menu(uint64_t handle) {
     if ((uintptr_t)ui.view != handle) return;
+    rewiind_desktop_keep_awake(false);
+    idle_drop(ui.idle_manager);
     rw_status_close(ui.status);
     if (ui.menu) gtk_widget_destroy(ui.menu);
     if (ui.surface) wl_subsurface_destroy(ui.surface);
@@ -293,6 +373,8 @@ int rewiind_desktop_system_theme(void) {
 static void find_compositor(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
     if (!strcmp(interface, wl_subcompositor_interface.name))
         *(struct wl_subcompositor **)data = wl_registry_bind(registry, name, &wl_subcompositor_interface, 1);
+    else if (!strcmp(interface, idle_manager.name) && !ui.idle_manager)
+        ui.idle_manager = wl_registry_bind(registry, name, &idle_manager, 1);
 }
 
 static void removed(void *data, struct wl_registry *registry, uint32_t name) {}
