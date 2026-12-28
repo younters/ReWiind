@@ -40,10 +40,10 @@ fi
 (cd blood && blood build screens_shots.main.main --release --lto thin -o ../target/shots)
 ./target/shots docs/images readme
 mkdir -p target/settings-previews
-./target/shots target/settings-previews controllers-light
-./target/shots target/settings-previews settings-light
+./target/shots target/settings-previews light
 cp target/settings-previews/set-controls-light.png docs/images/rewiind-controllers.png
 cp target/settings-previews/game-set-port-keyboard-light.png docs/images/rewiind-player.png
+cp target/settings-previews/menu-sync-light.png docs/images/rewiind-sync.png
 cp target/settings-previews/set-bluetooth-light.png docs/images/rewiind-bluetooth.png
 cp target/settings-previews/set-display-light.png docs/images/rewiind-display.png
 ```
@@ -66,7 +66,7 @@ dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/bluez-pairing.p
 xvfb-run -a dbus-run-session -- env REWIIND_PRIVATE_TEST_BUS=1 python3 tests/status-linux.py
 ```
 
-For the optional Linux helper, follow the [shared radio setup](shared-radio.md) and run its socket tests. In USB passthrough mode, check that SYNC keeps HOME paused and that **Resume & Sync** asks before discarding edits.
+For the optional Linux helper, follow the [shared radio setup](shared-radio.md) and run its socket tests. In USB passthrough mode, try **Sync Wii Remote** in the HOME bar and in Controller Settings. Both should queue one request and leave HOME paused. Check that selecting the top bar still asks before discarding edits.
 
 On macOS, the [Bluetooth bridge test](../tests/bluetooth-macos.m) uses simulated devices to check passive reconnects, explicit searches and cancellation. Run it from the repository root.
 
