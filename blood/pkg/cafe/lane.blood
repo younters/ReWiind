@@ -1,0 +1,289 @@
+/// Quick calls inside chains. A block that calls such a function calls `answer`, which has the guest record alone: what
+/// it needs to know of the system is in the lane, and what the system must learn is noted there for after the chain.
+namespace cafe
+
+const LANE_SLOTS: u64 = 4096
+const LANE_BUSY: u64 = 48
+const LANE_MODULES: u64 = 8
+const LANE_NOTES: u64 = 256
+const LANE_EDGES: u64 = 256
+
+/// Where thread-local data of a module begins, and the parts of the module that it may lie in.
+@repr(C)
+@derive(Copy)
+struct LaneModule { base: u32, starts: [u32; 4], ends: [u32; 4] }
+
+const NO_MODULE: LaneModule = LaneModule { base: 0, starts: [0; 4], ends: [0; 4] }
+
+/// A mapping that begins or ends within a page.
+@repr(C)
+@derive(Copy)
+struct Edge { start: u32, end: u32 }
+
+/// A call that is done. `what` is how a lock changed: 1 or 2 taken, the latter fast, and 3 given up.
+@repr(C)
+@derive(Copy)
+struct Note { cycle: u64, pc: u32, at: u32, what: u32 }
+
+@repr(C)
+pub struct Lane {
+    /// `Quick.number` by slot number from `FIRST`.
+    kinds: [u8; 4096]
+    /// Not 0 while stores must go through `Memory` for more than a reservation.
+    diverted: u32
+    /// Not 0 while there is a reservation, and its line.
+    holds: u32
+    line: u32
+    /// Not 0 if nothing is due that a call would have to see to.
+    open: u32
+    thread: u32
+    core: u32
+    bias: u32
+    modules: [LaneModule; 8]
+    /// Locks and queues that threads wait at.
+    busy: [u32; 48]
+    waits: u32
+    count: u32
+    notes: [Note; 256]
+    /// In address order.
+    edges: [Edge; 256]
+    edge_count: u32
+    /// `Memory.layout` that the edges are of.
+    layout: u64
+}
+
+fn Lane.new() -> Lane {
+    Lane {
+        kinds: [0; 4096], diverted: 0, holds: 0, line: 0, open: 0, thread: 0, core: 0, bias: 0, modules: [NO_MODULE; 8], busy: [0; 48], waits: 0
+        count: 0, notes: [Note { cycle: 0, pc: 0, at: 0, what: 0 }; 256], edges: [Edge { start: 0, end: 0 }; 256], edge_count: 0, layout: 0xffff_ffff_ffff_ffff
+    }
+}
+
+fn Quick.number(q: Quick) -> u8 {
+    match q {
+        .None => 0
+        .ThreadLocal => 1
+        .Lock => 2
+        .FastLock => 3
+        .Unlock => 4
+        .FastUnlock => 5
+        .Signal => 6
+        .Wait => 7
+        .Info => 8
+        .Time => 9
+        .Tick => 10
+        .Core => 11
+    }
+}
+
+const LOADED_FROM: u32 = 0x0140_0000
+
+fn Lane.know_edges(mut l: Lane, m: Memory) {
+    if l.layout == m.layout { return }
+    l.layout = m.layout
+    l.edge_count = 0
+    for r in m.regions {
+        // Nobody loads from the slots of functions.
+        if r.base < LOADED_FROM { continue }
+        if (r.base.to_u64() | r.end()) & (PAGE - 1) == 0 || r.end() >= SPACE || l.edge_count.to_u64() == LANE_EDGES { continue }
+        l.edges[l.edge_count.to_u64()] = Edge { start: r.base, end: r.end().to_u32() }
+        l.edge_count += 1
+    }
+}
+
+/// Whether a load of so many bytes may go in place where a page does not tell. All mappings are readable.
+@c_fn("rewiind_cafe_may_load")
+pub fn may_load(mut g: Guest, address: u32, bytes: u32) -> u32 {
+    let (low, high): (u64, u64) = (0, g.lane.edge_count.to_u64())
+    while low < high {
+        let middle = (low + high) / 2
+        if g.lane.edges[middle].end <= address { low = middle + 1 } else { high = middle }
+    }
+    if low == g.lane.edge_count.to_u64() { return 0 }
+    let e = g.lane.edges[low]
+    if address >= e.start && bytes <= e.end - address { 1 } else { 0 }
+}
+
+/// Tells the lane what holds until the next call that is not quick.
+fn Services.open_lane(sv: Services, mut l: Lane) {
+    l.know_edges(sv.system.memory)
+    l.open = 0
+    if !sv.idle() || !sv.kernel.settled() || sv.graphics.fenced() || sv.system.memory.written { return }
+    let (thread, core) = sv.kernel.identity()
+    l.thread = thread
+    l.core = sv.platform.callback_core(thread) ?? core
+    l.bias = sv.kernel.tls()
+    for i in 0..LANE_MODULES {
+        l.modules[i] = NO_MODULE
+        if i >= sv.system.title.modules.len() { continue }
+        if sv.system.title.modules[i].tls is .Some(base) {
+            l.modules[i].base = base
+            let n: u64 = 0
+            for (start, end) in sv.system.title.modules[i].parts {
+                if n == 4 || end <= base { continue }
+                l.modules[i].starts[n] = start
+                l.modules[i].ends[n] = end
+                n += 1
+            }
+        }
+    }
+    l.waits = 0
+    if sv.kernel.waited(mut l.busy, mut l.waits) { l.open = 1 }
+}
+
+/// Before a chain, and after it.
+fn Lane.take_reservation(mut l: Lane, m: Memory) {
+    l.diverted = if m.diverts_otherwise() { 1 } else { 0 }
+    l.holds = if m.reservation.is_some() { 1 } else { 0 }
+    l.line = m.reservation ?? 0
+}
+
+fn Lane.give_reservation(l: Lane, mut m: Memory) {
+    if l.holds == 0 { m.reservation = .None } else { Bus.reserve(mut m, l.line) }
+}
+
+/// Catches up with the calls that a chain answered.
+fn Services.close_notes(mut sv: Services, mut l: Lane) {
+    for i in 0..l.count.to_u64() {
+        let n = l.notes[i]
+        sv.count(n.pc, n.cycle)
+        match n.what {
+            0 => {}
+            3 => sv.kernel.dropped_mutex(n.at)
+            _ => sv.kernel.acquired_mutex(n.at, l.thread, n.what == 2)
+        }
+    }
+    l.count = 0
+}
+
+fn Lane.is_busy(l: Lane, at: u32) -> bool {
+    for i in 0..l.waits.to_u64() { if l.busy[i] == at { return true } }
+    false
+}
+
+/// Whether the pages of `size` bytes, no more than a page, have a bit.
+fn Guest.allows(g: Guest, at: u32, size: u32, bit: u8) -> bool needs { std.Unsafe } {
+    if at & 3 != 0 || at > 0xffff_0000 { return false }
+    let pages: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(g.pages)
+    pages.read_at((at >> 12).to_u64()) & bit != 0 && pages.read_at(((at + size - 1) >> 12).to_u64()) & bit != 0
+}
+
+/// Whether stores there only change bytes.
+fn Guest.plain(g: Guest, at: u32, size: u32) -> bool needs { std.Unsafe } { g.lane.diverted == 0 && g.allows(at, size, PLAIN) }
+
+fn Guest.word(g: Guest, at: u32) -> u32 needs { std.Unsafe } {
+    let word: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(g.flat + at.to_u64())
+    word.read().swap_bytes()
+}
+
+fn Guest.set_word(mut g: Guest, at: u32, value: u32) needs { std.Unsafe } {
+    let word: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(g.flat + at.to_u64())
+    word.write(value.swap_bytes())
+}
+
+/// Like `State.quick_lock` and `State.quick_unlock`. Answers what to note, or nothing if it changed nothing.
+fn Guest.lock(mut g: Guest, at: u32, fast: bool, take: bool) -> Option<u32> needs { std.Unsafe } {
+    if !g.plain(at, 0x2c) || g.word(at) != cafe.kernel.mutex_tag(fast) || g.lane.is_busy(at) || g.lane.is_busy(at + 12) { return .None }
+    let word = g.word(at + 0x1c)
+    let owner = if fast { word & ~1 } else { word }
+    let depth = g.word(at + 0x20)
+    if owner != 0 && owner != g.lane.thread || (owner == 0) != (depth == 0) || depth >= 0x7fff_ffff { return .None }
+    if take {
+        g.set_word(at + 0x1c, g.lane.thread)
+        g.set_word(at + 0x20, depth + 1)
+        return .Some(if fast { 2 } else { 1 })
+    }
+    if depth == 0 { return .None }
+    g.set_word(at + 0x20, depth - 1)
+    if depth > 1 { return .Some(0) }
+    g.set_word(at + 0x1c, 0)
+    .Some(3)
+}
+
+fn Guest.event(mut g: Guest, at: u32, signal: bool) -> bool needs { std.Unsafe } {
+    if !g.plain(at, 0x24) || g.word(at) != cafe.kernel.EVENT || g.lane.is_busy(at + 0x10) { return false }
+    let mode = g.word(at + 0x20)
+    if mode > 1 { return false }
+    if signal { g.set_word(at + 12, 1); return true }
+    if g.word(at + 12) == 0 { return false }
+    if mode == 1 { g.set_word(at + 12, 0) }
+    true
+}
+
+fn Guest.thread_local(g: Guest, at: u32) -> Option<u32> needs { std.Unsafe } {
+    if !g.allows(at, 8, READ) { return .None }
+    let index = g.word(at)
+    let offset = g.word(at + 4)
+    if index == 0 || index.to_u64() > LANE_MODULES || offset >= 0xe0_0000 { return .None }
+    let m = (index - 1).to_u64()
+    let place = g.lane.modules[m].base + offset
+    if place == offset { return .None }
+    for i in 0..4u64 {
+        if place >= g.lane.modules[m].starts[i] && place < g.lane.modules[m].ends[i] { return .Some(place.wrapping_add(g.lane.bias)) }
+    }
+    .None
+}
+
+/// `lwarx` to a register. 0, having changed nothing, to refuse.
+@c_fn("rewiind_cafe_reserve")
+pub fn reserve(mut g: Guest, address: u32, register: u32) -> u32 {
+    provide { std.Unsafe } {
+        if g.lane.diverted != 0 || !g.allows(address, 4, READ) { return 0 }
+        g.cpu.gpr[register.to_u64()] = g.word(address)
+    }
+    g.lane.holds = 1
+    g.lane.line = address & ~31
+    g.armed = 1
+    1
+}
+
+/// `stwcx.` from a register. 0, having changed nothing, to refuse.
+@c_fn("rewiind_cafe_conditional")
+pub fn conditional_store(mut g: Guest, address: u32, register: u32) -> u32 {
+    let held = g.lane.holds != 0 && g.lane.line == address & ~31
+    provide { std.Unsafe } {
+        if !g.plain(address, 4) { return 0 }
+        if held { g.set_word(address, g.cpu.gpr[register.to_u64()]) }
+    }
+    g.lane.holds = 0
+    g.armed = 0
+    g.cpu.condition(0, (if held { 2u32 } else { 0u32 }) | (g.cpu.xer >> 31))
+    1
+}
+
+/// Answers the call at PC, with so many instructions left. 0 if the chain must end for it, having changed nothing.
+@c_fn("rewiind_cafe_answer")
+pub fn answer(mut g: Guest, left: u64) -> u32 {
+    let slot = (g.cpu.pc.wrapping_sub(FIRST) >> 2).to_u64()
+    if left == 0 || slot >= LANE_SLOTS || g.cpu.pc & 3 != 0 || g.lane.open == 0 || g.lane.count.to_u64() == LANE_NOTES { return 0 }
+    let a = g.cpu.gpr[3]
+    let cycle = g.limit - left
+    let what: u32 = 0
+    provide { std.Unsafe } {
+        match g.lane.kinds[slot] {
+            1 => { let .Some(word) = g.thread_local(a) else { return 0 }; g.cpu.gpr[3] = word }
+            2 => { let .Some(done) = g.lock(a, false, true) else { return 0 }; what = done }
+            3 => { let .Some(done) = g.lock(a, true, true) else { return 0 }; what = done }
+            4 => { let .Some(done) = g.lock(a, false, false) else { return 0 }; what = done }
+            5 => { let .Some(done) = g.lock(a, true, false) else { return 0 }; what = done }
+            6 => if !g.event(a, true) { return 0 }
+            7 => if !g.event(a, false) { return 0 }
+            8 => g.cpu.gpr[3] = SYSTEM_INFO
+            9 => {
+                let ticks = cycle / 20
+                g.cpu.gpr[3] = (ticks >> 32).to_u32()
+                g.cpu.gpr[4] = ticks.to_u32()
+            }
+            10 => g.cpu.gpr[3] = (cycle / 20).to_u32()
+            11 => g.cpu.gpr[3] = g.lane.core
+            _ => return 0
+        }
+    }
+    let i = g.lane.count.to_u64()
+    g.lane.notes[i] = Note { cycle, pc: g.cpu.pc, at: a, what }
+    g.lane.count += 1
+    g.lane.holds = 0
+    g.armed = 0
+    g.cpu.pc = g.cpu.lr & ~3
+    1
+}
