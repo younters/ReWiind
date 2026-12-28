@@ -29,6 +29,11 @@ function saveList(list) {
     store(listKey, JSON.stringify(list));
 }
 
+/** Records `entry` in place of the one with its id. */
+export function keepEntry(entry) {
+    saveList([...addedGames().filter(other => other.id !== entry.id), entry]);
+}
+
 async function opfs() {
     if (!navigator.storage?.getDirectory) return undefined;
     try {
@@ -140,7 +145,7 @@ export async function addGame(file, titles, base) {
         entry.where = await keep(id, file);
         if (header.name && !stored("rewiind-disc-name:" + title.key)) store("rewiind-disc-name:" + title.key, header.name);
     }
-    saveList([...addedGames().filter(other => other.id !== id), entry]);
+    keepEntry(entry);
     return entry;
 }
 

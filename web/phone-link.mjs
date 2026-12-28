@@ -15,6 +15,16 @@ export const REMOTE = {
     two: 0x0001, one: 0x0002, b: 0x0004, a: 0x0008, minus: 0x0010, home: 0x0080,
     left: 0x0100, right: 0x0200, down: 0x0400, up: 0x0800, plus: 0x1000,
 };
+// What a phone holds as a Remote's buttons, for the menus. A GameCube controller has the same ones under other names.
+export function menuButtons({ flags, remote = 0, gamecube = 0, stick }) {
+    if (!(flags & GAMECUBE)) return remote;
+    for (const name of ["a", "b", "left", "right", "up", "down"]) if (gamecube & GAMECUBE_BUTTONS[name]) remote |= REMOTE[name];
+    const [x, y] = stick ?? [128, 128];
+    if (Math.max(Math.abs(x - 128), Math.abs(y - 128)) < 70) return remote;
+    if (Math.abs(x - 128) > Math.abs(y - 128)) return remote | (x < 128 ? REMOTE.left : REMOTE.right);
+    return remote | (y < 128 ? REMOTE.down : REMOTE.up);
+}
+
 export const NUNCHUK_BUTTONS = { z: 1, c: 2 };
 // GameCube buttons in the order of the shared input block (spec 06 section 2).
 export const GAMECUBE_BUTTONS = {
@@ -25,6 +35,10 @@ export const GAMECUBE_BUTTONS = {
 // Unordered and unreliable for input; ordered and reliable for occasional control messages.
 export const INPUT_CHANNEL = { ordered: false, maxRetransmits: 0 };
 export const CONTROL_CHANNEL = { ordered: true };
+
+// A site on the web has its own way for a page and its phones to meet (docs/web-demo.md).
+export const rooms = globalThis.document?.querySelector('meta[name="rewiind-rooms"]')
+    ? () => import("./phone-rooms.mjs") : undefined;
 
 export function rtcConfiguration(iceServers = []) {
     return { iceServers, bundlePolicy: "max-bundle" };

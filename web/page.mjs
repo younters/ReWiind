@@ -8,7 +8,7 @@ import { mountShell } from "./shell.mjs";
 import { remoteCursor } from "./pointer.mjs";
 import { REST, RemoteMotion } from "./motion.mjs";
 import { phoneHost } from "./phone-host.mjs";
-import { GAMECUBE, GAMECUBE_BUTTONS, MOTION, NUNCHUK, POINTER } from "./phone-link.mjs";
+import { GAMECUBE, GAMECUBE_BUTTONS, menuButtons, MOTION, NUNCHUK, POINTER } from "./phone-link.mjs";
 import { allocateGraphicsRing, graphicsRing } from "./graphics-ring.mjs";
 import {
     REMOTE, driveRumble, isStandard, learner, padMapping, padSamples, padSources, readPorts, readSource,
@@ -395,15 +395,22 @@ async function main() {
     const build = await response.json();
     ui.id.textContent = build.id;
     let phoneInput = () => {};
+    // By the name on its banner, which the main screen keeps under the title's key.
+    let gameName;
+    try { gameName = JSON.parse(localStorage.getItem("rewiind-banner:" + location.pathname.split("/").at(-2)))?.name; } catch { /* its number */ }
     const phones = phoneHost({
         game: {
             console: String(build.console).toLowerCase() === "gamecube" ? "gamecube" : "wii",
-            title: build.title ?? build.id,
+            title: gameName ?? build.title ?? build.id,
         },
         changed: () => phoneInput(),
     });
     const { dsu } = phones;
     phones.start();
+    // And the next press brings the sound, also after a call or another app took it.
+    for (const type of ["pointerup", "keydown"]) {
+        document.addEventListener(type, () => { if (context && context.state !== "running") context.resume().catch(() => {}); }, { capture: true, passive: true });
+    }
     ui.home.hidden = !build.site;
     const mode = ui["play-mode"];
     mode.querySelector('[value="exact"]').disabled = !!build.fastFloat;
@@ -712,6 +719,8 @@ async function main() {
                     if (data.token === pointerFrameToken && gpuActive) {
                         worker.postMessage(data, [data.observation.buffer]);
                     }
+                } else if (data.type === "drawn") {
+                    drawn = true;
                 } else if (data.type === "native-picture-size") {
                     nativePictureSize = data.size;
                 } else if (data.type === "picture-shown") {
@@ -747,9 +756,23 @@ async function main() {
         }));
         directory = dir;
         ui.start.disabled = !ready;
-        say(dir ? "Extracted disc selected." : build.channel ? "Channel WAD selected." : "Disc image selected.");
+        say(dir ? "Extracted disc selected." : embedded ? "Opening the disc…" : build.channel ? "Channel WAD selected." : "Disc image selected.");
         if (ready && autoStart) ui.start.click();
     };
+    // The first pictures of many games are black. The page around this one keeps its line about the start over them.
+    let picturing, drawn = false;
+    const showPicture = () => {
+        if (!embedded || picturing === started) return;
+        const run = picturing = started, since = performance.now();
+        const look = () => {
+            if (run !== started) return;
+            if (!gpuActive || drawn || shell?.isOpen() || performance.now() - since > 25_000) toParent({ type: "playing" });
+            else setTimeout(look, 100);
+        };
+        toParent({ type: "status", message: "Waiting for the first picture…" });
+        look();
+    };
+    let preparing = "";
     const startInfo = () => {
         if (!compiling) return;
         const bytes = compiling.cached ? "cached module" : `${compiling.transferBytes.toLocaleString()} bytes`;
@@ -759,7 +782,7 @@ async function main() {
         ui.startup.dataset.transferBytes = compiling.transferBytes;
         if (firstFrame) {
             ui.startup.dataset.firstFrameMs = firstFrame;
-            toParent({ type: "playing" });
+            showPicture();
         }
         if (graphicsCompile && gpuActive) {
             ui.startup.textContent += ` · graphics ${graphicsCompile.transferBytes.toLocaleString()} bytes, ${graphicsCompile.compileMs.toFixed(0)} ms`;
@@ -769,6 +792,7 @@ async function main() {
     };
     const startTiming = () => {
         firstFrame = undefined;
+        drawn = false;
         delete ui.startup.dataset.firstFrameMs;
         started = performance.now();
     };
@@ -976,8 +1000,14 @@ async function main() {
                 ui.pause.disabled = true;
                 ui.capture.disabled = !captures.has(2);
                 break;
+            case "preparing":
+                preparing = `Preparing the game for this browser${data.bytes ? ` (${Math.ceil(data.bytes / 1e6)} MB)` : ""}…`;
+                say(preparing);
+                break;
             case "compiled":
                 compiling = data;
+                if (preparing) say("Starting the game…");
+                preparing = "";
                 startInfo();
                 break;
             case "first-frame":
@@ -1091,7 +1121,8 @@ async function main() {
                 worklet.connect(audioContext.destination);
             });
         }
-        await context.resume();
+        // A browser that wants a press on this page first never answers. The game starts then without sound.
+        await Promise.race([context.resume(), new Promise(resolve => setTimeout(resolve, 1000))]);
         await audioReady;
     }
 
@@ -1128,7 +1159,7 @@ async function main() {
             captures.clear();
             ui.capture.disabled = true;
             startTiming();
-            say("Starting…");
+            say(preparing || "Starting the game…");
             await graphicsReady;
             if (build.site && ui.home.disabled) return;
             const global = await readGlobalDisplay();
@@ -1538,7 +1569,7 @@ async function main() {
         phoneSlots.forEach((phone, slot) => {
             if (phone && !phone.unknown) {
                 const pointer = phone.flags & POINTER ? phone.pointer : null;
-                remotes.push({ slot, source: "phone", buttons: phone.remote ?? 0, pointer });
+                remotes.push({ slot, source: "phone", buttons: menuButtons(phone), pointer });
             }
         });
         targets.remote.forEach((target, slot) => {
@@ -1550,8 +1581,10 @@ async function main() {
         lastInputs = { pads: padInputs, remotes };
         // A Remote's HOME opens and closes the HOME screen; the shell never sees it as a button.
         const remoteHome = remotes.some(remote => remote.buttons & REMOTE.home);
-        if (shell && running && remoteHome && !remoteHomeHeld) shell.toggle();
+        // Opening it samples the input again, where this press is no new one.
+        const isNew = remoteHome && !remoteHomeHeld;
         remoteHomeHeld = remoteHome;
+        if (shell && running && isNew) shell.toggle();
         // The Rune HOME screen takes the controllers while open, mapped as on the desktop; a
         // Remote pointing at it moves the hand cursor and its A clicks.
         if (shell?.isOpen() && document.visibilityState !== "hidden") {

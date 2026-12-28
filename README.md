@@ -5,6 +5,8 @@
 
 ReWiind is a GameCube and Wii recompiler. It translates PowerPC code from your disc image into native code for your computer or WebAssembly for a browser.
 
+**[Try the web demo](https://rewiind.pages.dev/)** in a browser with WebGPU. Drop in your own disc image. ReWiind compiles it on your device and keeps your games and saves in [browser storage](docs/web-demo.md#games-and-saves).
+
 [<img src="docs/images/rewiind-library.png" alt="ReWiind library with sample games and the Twin logo on the Settings button" width="49%">](docs/images/rewiind-library.png)
 [<img src="docs/images/rewiind-home.png" alt="The in-game HOME menu with three player shortcuts above Controller Settings" width="49%">](docs/images/rewiind-home.png)
 

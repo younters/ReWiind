@@ -5,6 +5,9 @@
 import { REMOTE } from "./gamepads.mjs";
 
 const POINTER_ID = 41;
+// A Remote points once it has moved this far (of the picture's size), and rests after this long without
+// moving. One that lies on a table, or a phone without motion sensors, leaves the screen to the mouse.
+const WAKE = 0.02, STIR = 0.004, REST_MS = 8000;
 // Rune's image cursors: `image-set(url("blob:…") 2x) 7 3, auto`.
 const CURSOR = /url\("?([^")]+)"?\)\s*([\d.]+)x\)\s*([\d.]+)\s+([\d.]+)/;
 
@@ -21,6 +24,30 @@ export function remoteCursor() {
     const mount = () => document.body.append(hand);
     if (document.body) mount(); else addEventListener("DOMContentLoaded", mount, { once: true });
     let shown = false, held = undefined, last, image, hot = [7, 7];
+    const places = new Map();
+    let mouseAt = -Infinity;
+    addEventListener("pointermove", event => {
+        if (event.isTrusted && (event.movementX || event.movementY)) mouseAt = performance.now();
+    }, { capture: true, passive: true });
+
+    function points({ slot, source, pointer }) {
+        const key = `${source}${slot}`, now = performance.now();
+        if (!pointer || !pointer.every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
+            places.delete(key);
+            return false;
+        }
+        const place = places.get(key);
+        if (!place) {
+            places.set(key, { at: pointer, moved: -Infinity });
+            return false;
+        }
+        const awake = () => place.moved > mouseAt && now - place.moved < REST_MS;
+        if (Math.hypot(pointer[0] - place.at[0], pointer[1] - place.at[1]) > (awake() ? STIR : WAKE)) {
+            place.at = pointer;
+            place.moved = now;
+        }
+        return awake();
+    }
 
     const send = (canvas, type, x, y, buttons) => canvas.dispatchEvent(new PointerEvent(type, {
         bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y,
@@ -62,8 +89,8 @@ export function remoteCursor() {
         // removed from the one pointing, as its press went to the cursor.
         update(canvas, remotes) {
             const ordered = [...remotes].sort((a, b) => a.slot - b.slot);
-            const active = canvas && ordered.find(remote => remote.pointer
-                && remote.pointer.every(value => Number.isFinite(value) && value >= 0 && value <= 1));
+            const awake = canvas ? ordered.filter(points) : [];
+            const active = awake[0];
             const rect = active && canvas.getBoundingClientRect();
             if (!active || !rect.width || !rect.height) {
                 hide();
@@ -86,6 +113,9 @@ export function remoteCursor() {
             draw(canvas, x, y);
             return ordered.map(remote => remote === active ? { ...remote, buttons: remote.buttons & ~REMOTE.a } : remote);
         },
-        hide,
+        hide() {
+            places.clear();
+            hide();
+        },
     };
 }

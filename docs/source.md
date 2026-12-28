@@ -19,7 +19,7 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, sc
 
 - On x86-64 Windows and Linux, ReWiind [generates LLVM IR](../blood/pkg/recompiler/llvm.blood). Clang compiles it to native machine code. Both Windows downloads include Clang and LLD. On Linux, install them through your package manager.
 - On Apple Silicon and ARM64 Linux, [ReWiind’s code generator](../blood/pkg/codegen) handles native game libraries. Clang compiles functions it can’t handle. See [native.blood](../blood/pkg/recompiler/native.blood) for compiler selection.
-- For [browser builds](web.md), [wasm_emit](../blood/pkg/wasm_emit) writes WebAssembly objects directly. [The web build command](../blood/pkg/commands/web.blood) links them to the runtime with `wasm-ld`.
+- For [browser builds](web.md), [wasm_emit](../blood/pkg/wasm_emit) writes WebAssembly objects directly. [The web build command](../blood/pkg/commands/web.blood) links them to the runtime with `wasm-ld`. The [web demo](web-demo.md) does the same inside the browser.
 - The [optional Wasmtime adapter](../crates/wasm-engine) runs WebAssembly games in the desktop app. Native game builds and browser playback work without it. Build it with `cargo build --locked --release -p rewiind-wasm-engine` and set `REWIIND_WASM_ENGINE` to the resulting dynamic library. Both hosts use the [same module interface](wasm-host-abi.md).
 
 ## Library, menus and input
