@@ -170,6 +170,7 @@ def main():
             path = Path(temp) / "search.so"
             flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
             subprocess.run(["clang", "-std=c23", "-Wall", "-Werror", "-fPIC", "-shared", "-DRW_SEARCH_SECONDS=1",
+                            ROOT / "blood/pkg/desktop/remote_socket.c",
                             ROOT / "blood/pkg/screens/remote_search.c", "-o", path, *shlex.split(flags)], check=True)
             verify(ctypes.CDLL(str(path)))
     finally:

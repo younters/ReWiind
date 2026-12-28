@@ -3,11 +3,16 @@
 // touches a widget and never makes the drawing thread wait for Bluetooth.
 #include <stdint.h>
 #if defined(__linux__) && !defined(__wasm__)
+#include <errno.h>
 #include <gio/gio.h>
-#include "../desktop/remote_socket.h"
-static int direct_search = -1;
-#include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+extern int rewiind_desktop_radio_search(void);
+static int direct_search = -1;
 
 #define ADAPTER "org.bluez.Adapter1"
 #define DEVICE "org.bluez.Device1"
@@ -237,7 +242,7 @@ void rewiind_screens_remote_command(uint32_t command, uint32_t radio) {
     g_mutex_lock(&lock);
     if (getenv("REWIIND_REMOTE_SOCKET")) {
         if (direct_search >= 0) close(direct_search);
-        direct_search = command ? remote_socket('S') : -1;
+        direct_search = command ? rewiind_desktop_radio_search() : -1;
         phase = !command ? IDLE : direct_search < 0 ? NO_SERVICE : SEARCH;
         g_mutex_unlock(&lock);
         return;
