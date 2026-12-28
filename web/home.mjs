@@ -8,7 +8,7 @@ import { hasKeptPlace } from "./states.mjs";
 import { collectSite, restoreSite } from "./storage-format.mjs";
 import { mapRemote } from "./dsu-host.mjs";
 import { phoneHost } from "./phone-host.mjs";
-import { POINTER } from "./phone-link.mjs";
+import { menuButtons, POINTER } from "./phone-link.mjs";
 import { remoteCursor } from "./pointer.mjs";
 
 const grid = document.getElementById("grid");
@@ -18,6 +18,19 @@ const details = document.getElementById("details");
 const home = new URL("./index.html", import.meta.url);
 const params = new URLSearchParams(location.search);
 // A site that builds games in the browser and has none of its own (docs/web-demo.md).
+// What the player chose in Settings goes before the system's look.
+const look = stored("rewiind-rune-appearance")?.toLowerCase();
+if (look === "dark" || look === "light") document.documentElement.dataset.look = look;
+const shellBase = new URL("./shell/", home);
+// Its files take the longest, so they load while the rest gets ready.
+const loadShell = async () => {
+    const shell = await import(new URL("app.js", shellBase).href);
+    await shell.default({ module_or_path: new URL("app_bg.wasm", shellBase) });
+    return shell;
+};
+const isDemo = !!document.querySelector('meta[name="rewiind-demo"]');
+const early = isDemo && navigator.gpu && params.get("shell") !== "0" ? loadShell() : undefined;
+early?.catch(() => {});
 const demo = document.querySelector('meta[name="rewiind-demo"]') ? await import("./demo.mjs") : undefined;
 // A tile launch resumes where the game was left (`resume`), starts `fresh` or goes back to an
 // `earlier` place; a title switch (`launched`) does none of them (spec 06e section 5).
@@ -108,23 +121,28 @@ async function importSite(file) {
  */
 async function startRune(titles, pending) {
     if (params.get("shell") === "0" || !navigator.gpu) return false;
-    const base = new URL("./shell/", home);
-    const head = await fetch(new URL("app.js", base), { method: "HEAD", cache: "no-store" }).catch(() => undefined);
-    if (!head?.ok) return false;
+    if (!early) {
+        const head = await fetch(new URL("app.js", shellBase), { method: "HEAD", cache: "no-store" }).catch(() => undefined);
+        if (!head?.ok) return false;
+    }
     const news = { changed: false, busy: null, messages: [] };
     const note = message => { news.messages.push(message); };
     const cache = {
         display: await readGlobalDisplay(),
-        capability: await homeDisplayCapabilities(titles).catch(() => undefined),
+        capability: undefined,
     };
+    homeDisplayCapabilities(titles).then(found => { cache.capability = found; }, () => {});
+    const onTouch = matchMedia("(pointer: coarse) and (hover: none)").matches;
     const picker = document.createElement("input");
     picker.type = "file";
     picker.multiple = true;
     picker.accept = ".iso,.gcm,.wad,.wbfs,.rvz,.ciso,.gcz";
+    // iOS dims files whose endings it does not know.
+    if (onTouch) picker.accept = "";
     picker.hidden = true;
     document.body.append(picker);
     // The line over an empty shelf. The shell's own is about `rewiind build`.
-    const hint = () => demo && !titles.length ? "Drop a GameCube or Wii game here, or click the disc. It never leaves this computer." : null;
+    const hint = () => demo && !titles.length ? (onTouch ? "Tap the disc to add a GameCube or Wii game." : "Drop a GameCube or Wii game here, or click the disc. It never leaves this computer.") : null;
     const progress = name => ({ step, part }) => {
         news.busy = `${name}: ${step}${part === undefined ? "…" : ` ${Math.floor(part * 100)}%`}`;
     };
@@ -210,10 +228,23 @@ async function startRune(titles, pending) {
     // workers. Full screen belongs to this page, so it lasts across titles.
     const veil = document.createElement("div");
     veil.id = "veil";
-    veil.style.cssText = "position:fixed;inset:0;z-index:3;background:#000;opacity:0;pointer-events:none;"
-        + "transition:opacity .35s ease;display:flex;align-items:flex-end;justify-content:center;"
-        + "padding-bottom:2.5rem;box-sizing:border-box;color:#c8d4d0;font:15px system-ui,sans-serif";
+    veil.style.cssText = "position:fixed;inset:0;z-index:3;background:#000;opacity:0;pointer-events:none;transition:opacity .35s ease";
     document.body.append(veil);
+    // What the veil says while a game starts: its name, the step, and after a while why it takes long.
+    const showStart = title => {
+        const part = (tag, className, text = "") => Object.assign(document.createElement(tag), { className, textContent: text });
+        const step = part("p", "step", "Opening the game…"), patience = part("p", "patience");
+        step.setAttribute("role", "status");
+        const box = part("div", "start");
+        box.append(document.querySelector("#splash svg").cloneNode(true), part("h2", "", name(title)), step, part("div", "bar"), patience);
+        veil.replaceChildren(box);
+        const since = performance.now();
+        const clock = setInterval(() => {
+            const seconds = Math.floor((performance.now() - since) / 1000);
+            if (seconds >= 5) patience.textContent = `Everything runs on this device, so a big game can take a minute to start. ${seconds} s so far.`;
+        }, 1000);
+        return { say(text) { step.textContent = text; }, end() { clearInterval(clock); } };
+    };
     const fade = to => new Promise(resolve => {
         veil.style.pointerEvents = to ? "auto" : "none";
         if (Number(veil.style.opacity) === to) return resolve();
@@ -273,7 +304,7 @@ async function startRune(titles, pending) {
         const list = [...remotes.values()].map((buttons, slot) => ({ slot, source: "hid", buttons, pointer: null }));
         phones?.slots().forEach((phone, slot) => {
             if (phone && !phone.unknown) {
-                list.push({ slot, source: "phone", buttons: phone.remote ?? 0, pointer: phone.flags & POINTER ? phone.pointer : null });
+                list.push({ slot, source: "phone", buttons: menuButtons(phone), pointer: phone.flags & POINTER ? phone.pointer : null });
             }
         });
         phones?.dsu.targets(performance.now()).remote.forEach((target, slot) => {
@@ -299,6 +330,32 @@ async function startRune(titles, pending) {
     document.addEventListener("keydown", event => {
         if (event.code === "KeyO" && !event.repeat && !game) toggleFullscreen();
     });
+    // A phone or tablet without other controls plays on its own screen: held upright, the controller is under the game.
+    const touchOnly = matchMedia("(pointer: coarse) and (hover: none)"), upright = matchMedia("(orientation: portrait)");
+    const arrange = () => {
+        if (!game?.pad) return;
+        const { frame, pad } = game;
+        pad.style.display = upright.matches ? "block" : "none";
+        frame.style.height = upright.matches ? "min(75vw, 45%)" : "100%";
+        pad.style.top = "min(75vw, 45%)";
+        pad.style.height = "calc(100% - min(75vw, 45%))";
+    };
+    const addPad = () => {
+        const pad = document.createElement("iframe");
+        pad.src = new URL("./remote?here=1", home).href;
+        pad.title = "Controller";
+        pad.allow = "accelerometer; gyroscope; magnetometer; screen-wake-lock";
+        pad.style.cssText = "position:fixed;left:0;width:100%;border:0;z-index:2";
+        game.pad = pad;
+        document.body.append(pad);
+        arrange();
+    };
+    upright.addEventListener("change", arrange);
+    window.addEventListener("message", ({ origin, source, data }) => {
+        if (origin !== location.origin || !data?.rewiind || !game?.pad) return;
+        if (data.type === "pad" && source === game.pad.contentWindow) game.frame.contentWindow?.postMessage(data, location.origin);
+        if (data.type === "to-pad" && source === game.frame.contentWindow) game.pad.contentWindow?.postMessage(data, location.origin);
+    });
     const launch = async (title, how) => {
         if (game) return;
         if (demo) {
@@ -312,8 +369,7 @@ async function startRune(titles, pending) {
             }
             if (game) return;
         }
-        game = { title };
-        veil.textContent = "";
+        game = { title, start: showStart(title) };
         closePhones();
         await Promise.all([fade(1), closeRemotes()]);
         const frame = document.createElement("iframe");
@@ -326,23 +382,25 @@ async function startRune(titles, pending) {
         frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0;z-index:2;background:#000";
         frame.addEventListener("load", () => frame.contentWindow?.focus());
         game.frame = frame;
-        // Shown when the first field arrives, or after a while in any case (a slow start
-        // keeps its status line over the black).
-        game.timer = setTimeout(() => fade(0), 20000);
+        if (demo && touchOnly.matches) addPad();
+        // Shown when the first picture arrives, or after a while in any case.
+        game.timer = setTimeout(() => fade(0), 180_000);
         document.body.append(frame);
     };
     const close = async message => {
         if (!game) return;
-        const { frame, timer } = game;
+        const { frame, pad, timer, start } = game;
         clearTimeout(timer);
+        start.end();
+        veil.replaceChildren();
         await fade(1);
         frame?.remove();
+        pad?.remove();
         game = undefined;
         if (lost) return showList();
         news.changed = true;
         findPlaces();
         if (message) note(message);
-        veil.textContent = "";
         openRemotes();
         openPhones();
         await fade(0);
@@ -355,11 +413,11 @@ async function startRune(titles, pending) {
         switch (data.type) {
             case "playing":
                 clearTimeout(game.timer);
-                veil.textContent = "";
+                game.start.end();
                 fade(0);
                 break;
             case "status":
-                if (Number(veil.style.opacity) > 0) veil.textContent = String(data.message ?? "");
+                game.start.say(String(data.message ?? ""));
                 break;
             case "fullscreen":
                 toggleFullscreen();
@@ -482,7 +540,7 @@ async function startRune(titles, pending) {
             storagePicker.click();
         },
         poll() {
-            const out = { changed: news.changed, busy: news.busy ?? hint(), messages: news.messages, playing: Boolean(game) };
+            const out = { changed: news.changed, busy: news.busy ?? hint(), messages: news.messages, playing: Boolean(game), phones: !!phones?.info().available };
             news.changed = false;
             news.messages = [];
             return out;
@@ -555,8 +613,7 @@ async function startRune(titles, pending) {
             if (!game) showList();
         },
     };
-    const shell = await import(new URL("app.js", base).href);
-    await shell.default({ module_or_path: new URL("app_bg.wasm", base) });
+    const shell = await (early ?? loadShell());
     document.body.dataset.shell = "rune";
     shell.start_home();
     openRemotes();
@@ -612,6 +669,7 @@ async function main() {
         delete document.body.dataset.shell;
         console.warn("Rune home unavailable", error);
     }
+    document.body.dataset.shell = "list";
     if (demo && !titles.length) throw new Error("ReWiind's screens could not start. Reload the page, or check that this browser has WebGPU.");
     if (pending) {
         location.replace(entryUrl(pending, "launched"));
@@ -699,4 +757,7 @@ async function main() {
     poll();
 }
 
-main().catch(error => { status.textContent = error.message; });
+main().catch(error => {
+    document.body.dataset.shell = "list";
+    status.textContent = error.message;
+});

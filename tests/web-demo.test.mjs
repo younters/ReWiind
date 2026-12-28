@@ -51,3 +51,13 @@ test("a pairing link fits a small QR code", () => {
 test("the game linker refuses what is no module", () => {
     assert.throws(() => linkGame(new Uint8Array(16), { low: 0, high: 0 }, []));
 });
+
+test("a phone's GameCube controller moves through the menus as a Remote does", async () => {
+    const { GAMECUBE, GAMECUBE_BUTTONS, REMOTE, menuButtons, neutralState } = await import("../web/phone-link.mjs");
+    const phone = held => ({ ...neutralState(), flags: GAMECUBE, ...held });
+    assert.equal(menuButtons(phone({})), 0);
+    assert.equal(menuButtons(phone({ gamecube: GAMECUBE_BUTTONS.a | GAMECUBE_BUTTONS.up | GAMECUBE_BUTTONS.x })), REMOTE.a | REMOTE.up);
+    assert.equal(menuButtons(phone({ stick: [10, 128] })), REMOTE.left);
+    assert.equal(menuButtons(phone({ stick: [128, 250] })), REMOTE.up);
+    assert.equal(menuButtons({ ...neutralState(), remote: REMOTE.two }), REMOTE.two);
+});

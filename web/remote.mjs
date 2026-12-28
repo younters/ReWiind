@@ -8,13 +8,15 @@ import {
 
 const $ = id => document.getElementById(id);
 const [roomId, joinSecret] = location.hash.slice(1).split(".");
+// Under the game on the same screen (home.mjs), where the page around both passes everything on.
+const isHere = window.parent !== window && new URLSearchParams(location.search).has("here");
+const toHere = message => window.parent.postMessage({ rewiind: true, type: "pad", ...message }, location.origin);
 const SAVED = "rewiind-phone-peer:" + roomId;
 const DEGREES = Math.PI / 180;
 // Degrees of turn across the whole picture, roughly a Wii Remote's view of its sensor bar.
 const WIDTH_DEGREES = 34, HEIGHT_DEGREES = 26;
 const STICK_RADIUS = 44;
 const HEARTBEAT_MS = 16;
-const landscapeLayouts = new Set(["sideways", "nunchuk", "gamecube"]);
 const pointerLayouts = new Set(["remote", "nunchuk"]);
 
 let layout = "remote", consoleKind, chosen = false;
@@ -34,7 +36,7 @@ let shaking = false;
 const motion = { raw: undefined, sign: 0, up: undefined, samples: 0, available: false };
 const aim = {
     motion: true, yaw0: undefined, pitch0: undefined, rotation: undefined, current: undefined,
-    offset: [0, 0], lastTap: 0,
+    offset: [0, 0], lastTap: 0, dragged: false,
 };
 let landscapeAngle;
 
@@ -134,7 +136,8 @@ function pointer() {
 
 function centerPointer() {
     aim.offset = [0, 0];
-    if (aim.current) [aim.yaw0, aim.pitch0] = aim.current;
+    if (!aim.current) return;
+    [aim.yaw0, aim.pitch0] = aim.current;
     aim.rotation = [0, 0];
 }
 
@@ -153,7 +156,8 @@ function controllerState() {
         state.triggers = triggers.map(value => Math.round(255 * value));
         return state;
     }
-    if (pointerLayouts.has(layout)) {
+    // Without a sensor or a finger to point with, the computer's mouse goes on pointing.
+    if (pointerLayouts.has(layout) && (aim.motion && aim.rotation || aim.dragged)) {
         state.flags |= POINTER;
         state.pointer = pointer();
     }
@@ -172,6 +176,12 @@ function send() {
     const now = performance.now();
     seq = (seq + 1) & 0xffff;
     encodeState(controllerState(), seq, packet);
+    if (isHere) {
+        toHere({ bytes: packet.slice() });
+        lastSent = now;
+        drawAim();
+        return;
+    }
     if (inputChannel?.readyState === "open") {
         // A backed-up channel would only deliver old input late; skip until it drains.
         if (inputChannel.bufferedAmount < 512) inputChannel.send(packet);
@@ -312,6 +322,7 @@ document.addEventListener("pointermove", event => {
         send();
     } else if (touch.kind === "aim") {
         const rect = touch.element.getBoundingClientRect();
+        aim.dragged = true;
         aim.offset[0] += 1.5 * (touch.x - lastX) / rect.width;
         aim.offset[1] += 1.5 * (touch.y - lastY) / rect.height;
         send();
@@ -335,7 +346,36 @@ function lift(event) {
 document.addEventListener("pointerup", lift);
 document.addEventListener("pointercancel", lift);
 document.addEventListener("contextmenu", event => event.preventDefault());
-document.addEventListener("gesturestart", event => event.preventDefault());
+
+// Nothing zooms, scrolls or selects: Safari does not keep to the viewport's own `user-scalable=no`.
+const isControl = event => event.target.closest?.("header, #menu, #cover, #tip");
+for (const type of ["gesturestart", "gesturechange", "gestureend", "dblclick"]) {
+    document.addEventListener(type, event => event.preventDefault(), { passive: false });
+}
+document.addEventListener("touchstart", event => {
+    if (event.touches.length > 1 || !isControl(event)) event.preventDefault();
+}, { passive: false });
+document.addEventListener("touchmove", event => {
+    if (event.touches.length > 1 || !event.target.closest?.("#menu")) event.preventDefault();
+}, { passive: false });
+let lastTouchEnd = 0;
+document.addEventListener("touchend", event => {
+    // The second tap of a double tap, on a button of the page too, which is pressed here instead.
+    const again = event.timeStamp - lastTouchEnd < 350;
+    lastTouchEnd = event.timeStamp;
+    if (!isControl(event)) event.preventDefault();
+    else if (again && event.cancelable) {
+        event.preventDefault();
+        event.target.closest("button")?.click();
+    }
+}, { passive: false });
+// If it is zoomed all the same, such as by the browser's own menu, the same viewport set anew leads back.
+visualViewport?.addEventListener("resize", () => {
+    if (visualViewport.scale < 1.02) return;
+    const view = document.querySelector('meta[name="viewport"]'), { content } = view;
+    view.content = "width=device-width";
+    requestAnimationFrame(() => { view.content = content; });
+});
 
 // ---- Motion ----
 
@@ -574,19 +614,11 @@ function setLayout(name, remember = true) {
     }
     landscapeAngle = undefined;
     centerPointer();
-    orientationHint();
     send();
 }
 
-function orientationHint() {
-    const landscape = innerWidth > innerHeight;
-    const wants = landscapeLayouts.has(layout);
-    $("turn").hidden = wants === landscape;
-    $("turn").textContent = wants ? "Turn your phone sideways" : "Turn your phone upright";
-}
 addEventListener("resize", () => {
     landscapeAngle = undefined;
-    orientationHint();
 });
 
 function showAim() {
@@ -621,9 +653,35 @@ for (const button of document.querySelectorAll("#menu [data-layout]")) {
 for (const button of document.querySelectorAll("#menu [data-slot]")) {
     button.onclick = () => {
         const message = { t: "slot", slot: Number(button.dataset.slot) };
-        if (controlChannel?.readyState === "open") controlChannel.send(JSON.stringify(message));
+        if (isHere) toHere({ message });
+        else if (controlChannel?.readyState === "open") controlChannel.send(JSON.stringify(message));
         else link?.send(message).catch(() => {});
     };
+}
+
+// ---- Full screen ----
+
+const page = document.documentElement;
+const enter = page.requestFullscreen ?? page.webkitRequestFullscreen;
+const isFull = () => !!(document.fullscreenElement ?? document.webkitFullscreenElement);
+const isApp = navigator.standalone || matchMedia("(display-mode: standalone), (display-mode: fullscreen)").matches;
+const canFill = !!enter && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? false);
+
+async function fillScreen() {
+    try { await enter.call(page, { navigationUI: "hide" }); } catch { /* the page stays as it is */ }
+}
+$("full").hidden = isApp;
+$("full").onclick = () => {
+    if (!canFill) $("tip").hidden = false;
+    else if (isFull()) (document.exitFullscreen ?? document.webkitExitFullscreen).call(document);
+    else fillScreen();
+};
+$("close-tip").onclick = () => { $("tip").hidden = true; };
+for (const type of ["fullscreenchange", "webkitfullscreenchange"]) {
+    document.addEventListener(type, () => {
+        $("full").setAttribute("aria-pressed", String(isFull()));
+        $("full").setAttribute("aria-label", isFull() ? "Leave full screen" : "Full screen");
+    });
 }
 
 let wakeLock;
@@ -643,18 +701,21 @@ document.addEventListener("visibilitychange", () => {
     }
 });
 
-$("go").onclick = async () => {
-    if (!roomId || !joinSecret) return;
-    $("go").disabled = true;
-    $("cover-text").textContent = "Connecting…";
-    // iOS asks for motion access only from a tap, and only in a secure context. Joining does not
-    // wait for the answer: motion events start arriving whenever access is granted.
+// iOS gives motion only after a tap asked for it, and only in a secure context. Joining does not wait for
+// the answer: motion events start arriving whenever access is granted.
+function askForMotion() {
     for (const kind of [globalThis.DeviceMotionEvent, globalThis.DeviceOrientationEvent]) {
         try {
             if (typeof kind?.requestPermission === "function") kind.requestPermission().catch(() => {});
         } catch { /* motion stays off */ }
     }
-    listenToMotion();
+}
+
+let started = false;
+async function connect() {
+    if (!roomId || !joinSecret || started) return;
+    $("go").disabled = true;
+    $("cover-text").textContent = "Connecting…";
     try {
         await join();
     } catch (error) {
@@ -664,19 +725,70 @@ $("go").onclick = async () => {
         $("go").disabled = false;
         return;
     }
+    started = true;
     $("cover").hidden = true;
     stayAwake();
     showAim();
     receive();
+}
+
+$("go").onclick = () => {
+    askForMotion();
+    // Only a tap may ask for it.
+    if (canFill && !isApp) fillScreen();
+    connect();
 };
 
+// A new connection as the same player, for when this one is stuck.
+$("again").onclick = async () => {
+    if (!started) return;
+    $("again").disabled = true;
+    clearTimeout(rejoinTimer);
+    const old = pc;
+    pc = inputChannel = controlChannel = rtt = undefined;
+    old?.close();
+    via = "connecting";
+    status("Connecting again…");
+    try {
+        await join();
+    } catch (error) {
+        via = "offline";
+        status(error?.message || String(error));
+    }
+    $("again").disabled = false;
+};
+
+listenToMotion();
 setLayout(layout, false);
 showAim();
 status();
 // Opened without a room: only the QR code's link carries one.
-if (!roomId || !joinSecret) {
+if (isHere) {
+    document.body.dataset.here = "";
+    $("cover").hidden = true;
+    via = "direct";
+    addEventListener("message", event => {
+        if (event.origin !== location.origin || event.source !== window.parent || event.data?.type !== "to-pad") return;
+        if (event.data.text) control({ data: event.data.text });
+        else if (event.data.bytes?.[0] === RUMBLE) rumble(event.data.bytes[1] === 1);
+    });
+    // The game's page may start later than this one.
+    const hello = setInterval(() => { if (consoleKind) clearInterval(hello); else toHere({ message: { t: "hello" } }); }, 500);
+    addEventListener("click", askForMotion, { once: true });
+    addEventListener("pointerup", askForMotion, { once: true });
+    showAim();
+    status();
+} else if (!roomId || !joinSecret) {
     $("cover-text").textContent = "Scan the QR code on the game screen with this phone's camera.";
     $("go").hidden = true;
+}
+// Paired before in this tab, so a reload goes straight on. Motion and the screen wait for the next tap.
+let paired;
+try { paired = !isHere && sessionStorage.getItem(SAVED); } catch { /* it asks again */ }
+if (paired) {
+    connect();
+    addEventListener("click", askForMotion, { once: true });
+    addEventListener("pointerup", askForMotion, { once: true });
 }
 // The code of another room, opened in the same tab.
 addEventListener("hashchange", () => location.reload());

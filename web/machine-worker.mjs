@@ -166,6 +166,7 @@ async function compile(key, file, retry) {
             const response = await fetch(url, { cache: retry ? "reload" : "default" });
             if (!response.ok) throw new Error(`Wasm download returned HTTP ${response.status}`);
             transferBytes = Number(response.headers.get("content-length")) || 0;
+            postMessage({ type: "preparing", bytes: transferBytes });
             module = await WebAssembly.compileStreaming(response);
             if (db) {
                 try {

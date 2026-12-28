@@ -100,6 +100,21 @@ def main():
     # Everything else is a plain file, which costs no request of the function.
     (out / "_routes.json").write_text(json.dumps({"version": 1, "include": ["/phone/*"], "exclude": []}) + "\n")
 
+    # What the browser keeps for playing offline. Another site has another service worker, which copies it anew.
+    kept = {}
+    for path in sorted(out.rglob("*")):
+        name = path.relative_to(out).as_posix()
+        if path.is_file() and name not in ("404.html", "service-worker.js", "_headers", "_routes.json"):
+            # Pages serves these three without their endings, and leads other ways there.
+            address = {"index.html": "./", "title/index.html": "title/", "remote.html": "remote"}.get(name, name)
+            kept[address] = digest(path)
+    worker = out / "service-worker.js"
+    text, blank = worker.read_text(), 'const VERSION = "", FILES = [];'
+    if text.count(blank) != 1:
+        sys.exit("the service worker has no place for the site's files")
+    version = hashlib.sha256(json.dumps(kept).encode()).hexdigest()[:16]
+    worker.write_text(text.replace(blank, f"const VERSION = {json.dumps(version)}, FILES = {json.dumps(list(kept))};"))
+
     for path in out.rglob("*"):
         if path.is_file() and path.stat().st_size > LIMIT:
             sys.exit(f"{path} is larger than a file of Cloudflare Pages may be")

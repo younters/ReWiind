@@ -58,8 +58,8 @@ export function phoneHost({ game, changed = () => {} } = {}) {
             } catch (error) {
                 if (error.status === 403 || error.status === 410) {
                     try { sessionStorage.removeItem(KEY); } catch { /* optional */ }
-                    for (const peer of peers.values()) drop(peer);
-                    if (rooms) peers.clear();
+                    for (const peer of peers.values()) if (peer !== here) drop(peer);
+                    if (rooms) for (const id of peers.keys()) if (id !== here?.id) peers.delete(id);
                     return open();
                 }
                 if (!closed) await new Promise(resolve => setTimeout(resolve, 1000));
@@ -203,6 +203,26 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         changed();
     }
 
+    // The controller on this very screen, under the game (home.mjs): its packets come from the page around this one.
+    let here;
+    function onScreen({ origin, source, data }) {
+        if (origin !== location.origin || source !== window.parent || !data?.rewiind || data.type !== "pad") return;
+        if (!here) {
+            const tell = message => source.postMessage({ rewiind: true, type: "to-pad", ...message }, location.origin);
+            here = {
+                id: "here", name: "This device", slot: freeSlot(), via: "direct",
+                input: { readyState: "open", send: bytes => tell({ bytes }) },
+                control: { readyState: "open", send: text => tell({ text }) },
+            };
+            peers.set(here.id, here);
+            panel.list(peers);
+        }
+        if (data.bytes instanceof Uint8Array) input(here, data.bytes, "direct");
+        else if (data.message?.t === "hello") sendInfo(here);
+        else if (data.message?.t === "slot") choose(here, data.message.slot);
+    }
+    if (window.parent !== window) addEventListener("message", onScreen);
+
     return {
         // The newest state of the phone in each player slot (spec 06 section 2 slot order), or
         // undefined. A phone that has stopped sending holds nothing.
@@ -236,6 +256,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         info() {
             return {
                 available: !!room,
+                anywhere: !!rooms,
                 url: room?.url ?? null,
                 qr: room?.qr ?? null,
                 peers: [...peers.values()].map(peer => ({ slot: peer.slot, name: peer.name, via: peer.via })),
@@ -248,6 +269,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         start: open,
         close() {
             closed = true;
+            removeEventListener("message", onScreen);
             link?.close?.();
             dsu.setSession(false, false);
             for (const peer of peers.values()) drop(peer);

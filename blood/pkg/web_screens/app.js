@@ -271,10 +271,16 @@ function wake() {
     own.frame ||= requestAnimationFrame(() => { own.frame = 0; turn(); });
 }
 
-const HANDS = { point: ["pointer.png", 16, 3], select: ["select-lifted.png", 17.9, 3.4], press: ["pressed.png", 16, 3] };
+// The image, its point, and its size, which is half the file's.
+const HANDS = { point: ["pointer.png", 16, 3, 60, 84], select: ["select-lifted.png", 17.9, 3.4, 67, 94], press: ["pressed.png", 16, 3, 60, 84] };
 function showHand() {
-    const [name, x, y] = HANDS[own.pressed ? "press" : own.flags & FLAG_CONTROL ? "select" : "point"];
-    const cursor = `image-set(url("${near(name)}") 2x) ${x} ${y}, auto`;
+    const [name, x, y, w, h] = HANDS[own.pressed ? "press" : own.flags & FLAG_CONTROL ? "select" : "point"];
+    // Browsers put their own arrow where so large a cursor would cross the window's edge. A picture stands in for it there.
+    const [left, top] = own.mouse ? [own.mouse[0] - x, own.mouse[1] - y] : [0, 0];
+    const crosses = !!own.mouse && (own.home || !!(own.flags & FLAG_OPEN)) && (left < 0 || top < 0 || left + w > innerWidth || top + h > innerHeight);
+    if (crosses) Object.assign(own.edge.style, { backgroundImage: `url("${near(name)}")`, width: `${w}px`, height: `${h}px`, transform: `translate(${left}px, ${top}px)` });
+    own.edge.style.display = crosses ? "block" : "none";
+    const cursor = crosses ? "none" : `image-set(url("${near(name)}") 2x) ${x} ${y}, auto`;
     if (own.hand !== cursor) own.canvas.style.cursor = own.touch.style.cursor = cursor;
     own.hand = cursor;
 }
@@ -322,7 +328,11 @@ function listen() {
         const now = `${event.clientX},${event.clientY}`;
         moved = now !== last;
         last = now;
+        if (!event.isTrusted) return;
+        own.mouse = event.pointerType === "mouse" ? [event.clientX, event.clientY] : undefined;
+        showHand();
     }, { capture: true, passive: true });
+    document.documentElement.addEventListener("pointerleave", () => { own.mouse = undefined; showHand(); });
     for (const element of [canvas, touch]) {
         element.addEventListener("pointermove", event => { if (moved) tell(MOVE, ...at(event)); });
         element.addEventListener("pointerleave", () => tell(LEAVE));
@@ -455,6 +465,9 @@ export async function start_home() {
 }
 
 async function begin() {
+    own.edge = document.createElement("div");
+    own.edge.style.cssText = "position:fixed;left:0;top:0;display:none;pointer-events:none;z-index:1;background-size:100% 100%";
+    own.canvas.after(own.edge);
     try {
         await show(own.gpu);
         listen();

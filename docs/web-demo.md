@@ -27,6 +27,13 @@ The QR code opens `/remote`. The page and the phone meet in a room, a Durable Ob
 - A room knows only its own page and up to four phones. A phone's secret cannot open another room or take over the page's place.
 - The room belongs to the tab, so phones stay paired from the menu to a game, back, and through a reload. A duplicated tab gets a room of its own.
 - A phone that has left is forgotten after a minute, and an empty room after half an hour.
+- A phone that reloads its page connects again by itself, and a button at the top makes a new connection as the same player.
+
+On a phone or tablet the site itself plays with the controller of `/remote` in a frame under the game, while the device is held upright. Its input goes from frame to frame and needs no room.
+
+## Offline
+
+The service worker keeps a copy of the site and answers with it when the network does not, so the library and its games open offline. Pairing a phone needs the internet, because the two find each other through the room. A phone that is paired directly stays connected when the internet goes.
 
 WebRTC asks `stun.cloudflare.com` for the devices' public addresses.
 
