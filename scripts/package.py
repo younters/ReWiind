@@ -209,6 +209,7 @@ def macos_dmg(folder, archive):
 
 def linux(folder, binary):
     copy(binary, folder / "bin/rewiind").chmod(0o755)
+    copy(ROOT / "scripts/linux/shared-radio.py", folder / "share/rewiind/shared-radio.py").chmod(0o644)
     rule = "70-rewiind-wii-remote.rules"
     copy(ROOT / "scripts/linux" / rule, folder / "lib/udev/rules.d" / rule)
     name = IDENTIFIER + ".desktop"

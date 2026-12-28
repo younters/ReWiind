@@ -41,7 +41,7 @@ python3 scripts/package.py linux 0.1.3
 python3 scripts/linux/installers.py target/packages/ReWiind-0.1.3-linux-arm64.tar.gz
 ```
 
-Use `x86_64` in the filename on Intel and AMD machines. Follow the [installation guide](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that the ReWiind tray icon and **F10** both open the menu. Verify that **Controllers… → Sync Wii Remote** starts a Bluetooth search and that **Back** stops it. Check for `70-rewiind-wii-remote.rules` under `lib/udev/rules.d` in the archive and `/usr/lib/udev/rules.d` in each installed package.
+Use `x86_64` in the filename on Intel and AMD machines. Follow the [installation guide](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that the ReWiind tray icon and **F10** both open the menu. Verify that **Controllers… → Wii Remotes → Sync Wii Remote** starts a Bluetooth search and that **Back** stops it. Check for `70-rewiind-wii-remote.rules` under `lib/udev/rules.d` in the archive and `/usr/lib/udev/rules.d` in each installed package. Check that the [experimental helper](shared-radio.md) is in `share/rewiind/` under the same prefix as `bin/rewiind`. Normal startup does not require Python.
 
 ## Windows
 

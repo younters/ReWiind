@@ -20,6 +20,7 @@ cp -R "%{_topdir}/stage/usr" "%{buildroot}/"
 
 %files
 /usr/bin/rewiind
+/usr/share/rewiind
 /usr/lib/udev/rules.d/70-rewiind-wii-remote.rules
 /usr/share/applications/io.github.younters.ReWiind.desktop
 /usr/share/icons/hicolor/scalable/apps/io.github.younters.ReWiind.svg

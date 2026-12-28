@@ -149,11 +149,15 @@ Disconnect and reconnect the Remote after installing the rule. Run ReWiind as yo
 In **Controllers → Wii Remotes**, select **Bluetooth adapter** at the bottom of the screen.
 
 - **Pair using** chooses the adapter for **Sync Wii Remote**. If you use a USB dongle, pick its entry, leave **USB passthrough** off and save. Pair once from the library. This keeps the Remote available to the library between games. If you move the dongle to a different USB port, select it again.
-- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Open **HOME → Controllers → Wii Remotes → Sync Wii Remote** or press **F8**, then press the red **SYNC** button on the Remote. The game runs for 20 seconds even if HOME stays open. Save slots are unavailable in this mode. If the last active Remote times out, ReWiind waits three seconds for it to reconnect, then requests console SYNC once. Press the red **SYNC** button on the Remote. You can retry with **F8** during play or in the ReWiind HOME menu. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
+- **USB passthrough** gives a Wii game exclusive use of a dedicated Bluetooth dongle on the next launch. Other devices on that adapter disconnect. Use a separate adapter if your keyboard or mouse depends on Bluetooth. Save states are unavailable in this mode.
+
+With passthrough, choose **HOME → Controllers → Wii Remotes → Sync Wii Remote** or press **F8**. HOME stays paused. Choose **Resume & Sync**, then press the red **SYNC** button on the Remote. During gameplay, **F8** starts pairing immediately. If the last Remote times out, ReWiind waits three seconds for it to reconnect, then requests SYNC once. Press the Remote’s red button again if needed. Linux takes the adapter back when you quit the game.
+
+The optional [shared USB helper](shared-radio.md) can keep one Remote connected between the library and a game. It’s experimental and requires a dedicated dongle. For ordinary Bluetooth, use **Pair using**.
 
 ![Linux Bluetooth adapter settings showing the system pairing choice and USB passthrough turned off](images/rewiind-bluetooth.png)
 
-If the dongle is missing, plug it in and choose **Refresh**. For passthrough only, your user also needs permission to open the USB device. If access is denied, check the vendor and product IDs shown in the picker. For example, for a dedicated adapter with ID `0a12:0001`, put this line in `/etc/udev/rules.d/70-rewiind-dongle.rules`, substituting your own IDs.
+If the dongle is missing, plug it in and choose **Refresh**. For passthrough or the shared helper, your account also needs permission to open the USB device. If access is denied, check the vendor and product IDs shown in the picker. For example, for a dedicated adapter with ID `0a12:0001`, put this line in `/etc/udev/rules.d/70-rewiind-dongle.rules`, substituting your own IDs.
 
 ```udev
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0a12", ATTR{idProduct}=="0001", TAG+="uaccess"

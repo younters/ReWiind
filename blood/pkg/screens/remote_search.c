@@ -4,6 +4,8 @@
 #include <stdint.h>
 #if defined(__linux__) && !defined(__wasm__)
 #include <gio/gio.h>
+#include "../desktop/remote_socket.h"
+static int direct_search = -1;
 #include <string.h>
 #include <stdio.h>
 
@@ -74,6 +76,7 @@ static gboolean start_discovery(Search *s) {
     g_autoptr(GVariant) all = objects(s);
     if (!all) return FALSE;
     gboolean found = FALSE;
+    if (s->radio == UINT32_MAX) { publish(s, NO_ADAPTER); return FALSE; }
     g_autofree char *selected = s->radio ? g_strdup_printf("/org/bluez/hci%u", s->radio - 1) : NULL;
     for (gsize i = 0; i < g_variant_n_children(all); ++i) {
         const char *path;
@@ -232,6 +235,13 @@ static gpointer run_search(gpointer data) {
 
 void rewiind_screens_remote_command(uint32_t command, uint32_t radio) {
     g_mutex_lock(&lock);
+    if (getenv("REWIIND_REMOTE_SOCKET")) {
+        if (direct_search >= 0) close(direct_search);
+        direct_search = command ? remote_socket('S') : -1;
+        phase = !command ? IDLE : direct_search < 0 ? NO_SERVICE : SEARCH;
+        g_mutex_unlock(&lock);
+        return;
+    }
     if (command < 2) {
         if (active) g_cancellable_cancel(active->cancel);
         active = NULL;
@@ -255,6 +265,16 @@ void rewiind_screens_remote_command(uint32_t command, uint32_t radio) {
 uint32_t rewiind_screens_remote_state(uint32_t *out, uint32_t count) {
     g_mutex_lock(&lock);
     if (count == DEVICES) memcpy(out, rows, sizeof rows);
+    if (direct_search >= 0) {
+        uint8_t step;
+        ssize_t n;
+        while ((n = recv(direct_search, &step, 1, 0)) == 1) phase = step;
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            close(direct_search);
+            direct_search = -1;
+            if (phase == SEARCH || phase == CONNECT) phase = CONNECT_FAILED;
+        }
+    }
     uint32_t state = phase;
     g_mutex_unlock(&lock);
     return state;
