@@ -4,7 +4,7 @@ This branch inspects Wii U titles, runs them without a window for a report, and 
 
 ## Build and run
 
-Follow the [build guide](build.md) for the complete CLI. Substitute a path to your own unencrypted title or module.
+Follow the [build guide](build.md) for the complete CLI. Substitute a path to your own title or module. Discs are described [below](#discs).
 
 ```sh
 ./target/rewiind wii-u inspect "/path/to/title.wua" --verify-archive
@@ -40,6 +40,17 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 
 Outputs must lie outside the title's own folder.
 
+## Discs
+
+An image of a disc, `.wud` or `.wux`, is read as it is and decrypted while it plays. ReWiind has no keys. Put yours in the folder of the image:
+
+| File | Contents |
+| --- | --- |
+| `NAME.key` | The key of the disc `NAME.wux`, as 16 bytes or 32 hexadecimal digits. |
+| `common.key` or `otp.bin` | The key that all consoles share, in the same form, or the 1024 bytes of keys dumped from your own console. |
+
+Blocks with hashes are checked as they are read. `python3 scripts/cafe/disc.py` tests this with a made-up disc.
+
 ## Play in a window
 
 ```sh
@@ -48,7 +59,7 @@ Outputs must lie outside the title's own folder.
 
 This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
-On macOS the library shows `.wua` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
+On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
 
 `--title-id`, `--update-version`, `--rpx` and `--system` choose the title as above. The other options are:
 
