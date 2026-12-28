@@ -94,6 +94,36 @@ def tame():
     Scene.__init__, Scene.gx, Scene.pixel, Scene.write = init, gx, shader, store
 
 
+def streamed():
+    """Write vertices with nothing drawn, then draw what was written."""
+    for name, passes, again in (
+            ("triangles", [("DrawEx", 4, 9, 4, 1)], ("DrawEx", 4, 9, 0, 1)),
+            ("strip", [("DrawEx", 6, 7, 20, 1)], ("DrawEx", 4, 15, 0, 1)),
+            ("appended", [("DrawEx", 4, 6, 8, 1), ("DrawEx", 4, 6, 30, 1)], ("DrawEx", 4, 12, 0, 1)),
+            ("instances", [("DrawEx", 4, 3, 5, 3)], ("DrawEx", 4, 9, 0, 1))):
+        for discard in (0, 1):
+            p = Scene(depth=0)
+            p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1)
+            p.write(shaders.RECORD, 0x2000, shaders.STREAM, 64, 0, 0, 0, 0, shaders.STREAM + 0x8000), p.fill(shaders.STREAM, 0, 0x2000)
+            p.gx("SetStreamOutBuffer", 0, shaders.RECORD), p.gx("SetStreamOutContext", 0, 0, 1), p.gx("SetStreamOutEnable", 1)
+            # Either the pixels are cut off or there are none to begin with.
+            p.gx("SetRasterizerClipControl", 0, 1) if discard else p.gx("SetScissor", 0, 0, 0, 0)
+            for draw, *args in passes:
+                p.gx(draw, *args)
+            p.gx("SetStreamOutEnable", 0), p.vertex()
+            p.gx("SetRasterizerClipControl", 1, 1), p.gx("SetScissor", 0, 0, p.width, p.height)
+            # Streams are little-endian, so these attributes come without a swap.
+            fetched = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000)]
+            for i in range(4):
+                words, (at, last) = shaders.semantic(3 + i, 16 * i)
+                fetched += [words, (at & ~(3 << 16), last)]
+            p.write(shaders.FETCH, shaders.pairs(*fetched))
+            p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM)
+            p.shown(again), p.done(f"streamed-{name}" + "-discarded" * discard)
+    p = Scene(depth=0)
+    p.pixel(shaders.export(0, 0, 0, end=True), masks=0), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-nowhere")
+
+
 def run(exe, path, renderer, folder, frames, limit):
     folder.mkdir(parents=True, exist_ok=True)
     report = folder / "report.json"
@@ -160,7 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
