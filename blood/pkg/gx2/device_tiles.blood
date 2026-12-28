@@ -4,7 +4,7 @@ namespace gx2
 
 const TILES: str = "#include <metal_stdlib>
 using namespace metal;
-struct Job { uint shift, limit, bytes, pad; };
+struct Job { uint shift, limit, bytes, pad; uint4 first, most; };
 static inline bool inside(uint at, constant Job& j, uint n) { return at < j.limit && j.limit - at >= n; }
 kernel void tile_raw(device const uchar* rows [[buffer(0)]], device uchar* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     uint at = table[i] + j.shift;
@@ -54,9 +54,23 @@ kernel void untile_half(device half4* rows [[buffer(0)]], device const uint* gue
     float3 u = float3(uint3(w, w >> 10, w >> 20) & 1023u) / 1023.0f;
     rows[i] = half4(half3(select(pow((u + 0.055f) / 1.055f, 2.4f), u / 12.92f, u <= 0.04045f)), half(float(w >> 30) / 3.0f));
 }
+// Fields of up to eight bits. Nothing is halfway between two codes, so integers round as the CPU does.
+kernel void tile_small(device const uchar4* rows [[buffer(0)]], device uchar* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] + j.shift;
+    if (!inside(at, j, j.bytes)) return;
+    uint4 c = (uint4(rows[i]) * j.most * 2u + 255u) / 510u << j.first;
+    uint w = c.x | c.y | c.z | c.w;
+    for (uint b = 0u; b < j.bytes; b++) guest[at + b] = uchar(w >> 8u * b);
+}
+kernel void untile_small(device uchar4* rows [[buffer(0)]], device const uchar* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint w = 0u;
+    for (uint b = 0u; b < j.bytes; b++) w |= uint(guest[table[i] + b]) << 8u * b;
+    uint4 most = max(j.most, 1u), c = (uint4(w) >> j.first & j.most) * 510u;
+    rows[i] = uchar4(select((c + most) / (2u * most), uint4(0u, 0u, 0u, 255u), j.most == 0u));
+}
 "
 
-const KERNELS: [str; 8] = ["tile_raw", "untile_raw", "tile_depth", "untile_depth", "tile_short", "untile_short", "tile_half", "untile_half"]
+const KERNELS: [str; 10] = ["tile_raw", "untile_raw", "tile_depth", "untile_depth", "tile_short", "untile_short", "tile_half", "untile_half", "tile_small", "untile_small"]
 
 /// The first of the two programs for a surface, or nothing when the CPU has to rearrange it.
 fn kernel(s: Surface) -> Option<u64> {
@@ -67,6 +81,7 @@ fn kernel(s: Surface) -> Option<u64> {
         .Apart => if p.format.code == 0x11 { .Some(2) } else { .None }
         .Shorts => if p.format.base() == 0x19 { .Some(4) } else { .None }
         .Halves => if p.format.base() == 0x19 { .Some(6) } else { .None }
+        .Bytes => .Some(8)
         _ => .None
     }
 }
@@ -130,7 +145,11 @@ fn Gpu.rearrange(mut g: Gpu, i: u64, program: u64, guest: Place, base: u32, size
     let p = image.level.main
     let table = g.table(image)?
     let state = g.kernel_state(program)?
-    let job = g.place_words([image.storage.base.wrapping_sub(base), size, p.format.bytes(), 0])?
+    let words: Vec<u32> = [image.storage.base.wrapping_sub(base), size, p.format.bytes(), 0]
+    let fields = p.format.fields()
+    for f in fields { words.push(f.0) }
+    for f in fields { words.push(((1u64 << f.1.to_u64()) - 1).to_u32()) }
+    let job = g.place_words(words)?
     g.end_pass()
     let command = g.commands()
     let rows = g.scratches[0]
@@ -211,6 +230,42 @@ fn Gpu.newer(g: Gpu, base: u32, size: u32) -> Vec<u64> {
     chosen
 }
 
+fn shape(mut out: Vec<u8>, image: cafe.graphics.Image) {
+    let p = image.level.main
+    for w in [p.width, p.height, p.slices, p.pitch, p.rows, p.mode, p.format.bytes(), p.selector, p.stripe, if p.depth { 1 } else { 0 }] {
+        for b in 0..4u32 { out.push_byte((w >> (8 * b)).to_u8()) }
+    }
+}
+
+/// Whether the elements of one image take all bytes of another's that lies within its memory. Lines
+/// and tiles beyond the edge of an image belong to none of its elements.
+fn Gpu.buries(mut g: Gpu, top: cafe.graphics.Image, other: cafe.graphics.Image) -> bool {
+    if covers(top, other.storage.base, other.storage.size) { return true }
+    let shift = (other.storage.base - top.storage.base).to_u64()
+    let bytes: Vec<u8> = []
+    shape(mut bytes, top)
+    shape(mut bytes, other)
+    let key = std.hash.wyhash(bytes, shift)
+    if g.buried.lookup(key) is .Some(known) { return known }
+    let taken = Vec.zeroed_u8(top.storage.size.to_u64())
+    let (p, q) = (top.level.main, other.level.main)
+    let (mine, theirs) = (p.format.bytes().to_u64(), q.format.bytes().to_u64())
+    let walk = p.walk(0)
+    for z in 0..p.slices { for y in 0..p.height { for x in 0..p.width {
+        let at = walk.at(x, y, z, 0).to_u64()
+        for b in at..std.num.min(at + mine, taken.len()) { taken[b] = 1 }
+    } } }
+    let all = true
+    let old = q.walk(0)
+    for z in 0..q.slices { for y in 0..q.height { for x in 0..q.width {
+        let at = shift + old.at(x, y, z, 0).to_u64()
+        for b in at..at + theirs { if b >= taken.len() || taken[b] == 0 { all = false } }
+        if !all { break }
+    } } }
+    g.buried.insert(key, all)
+    all
+}
+
 /// The GPU wrote to a surface. What others show of the same memory is old now.
 fn Gpu.wrote(mut g: Gpu, mut memory: cafe.Memory, i: u64) needs { std.sys.Clock } {
     g.take(mut memory, i)
@@ -225,7 +280,7 @@ fn Gpu.wrote(mut g: Gpu, mut memory: cafe.Memory, i: u64) needs { std.sys.Clock 
         if k == i || !g.surfaces[k].dirty && !g.surfaces[k].valid || !touches(g.surfaces[k].image, at.base, at.size) { continue }
         g.surfaces[k].valid = false
         let other = g.surfaces[k].image.storage
-        if other.base >= at.base && other.base.to_u64() + other.size.to_u64() <= end {
+        if other.base >= at.base && other.base.to_u64() + other.size.to_u64() <= end && g.buries(g.surfaces[i].image, g.surfaces[k].image) {
             g.surfaces[k].dirty = false
             g.surfaces[k].colour = .None
             g.surfaces[k].depth = .None

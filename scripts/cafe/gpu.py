@@ -146,10 +146,12 @@ def wide():
             p.gx("SetLineWidth", f=[width]), p.gx("SetPolygonControl", 1, 1, 1, 0, 2, 2, 0, 0, 0)
             p.pixel(shaders.export(0, 0, 0, end=True), inputs=[0x400 * flat | 7, 8, 9])
             p.shown(("DrawEx", *draw)), p.done(f"wide-{name}" + "-flat" * flat)
-    p = Scene(64, 48)
     ends = ((-0.5, -0.6, 0.2, 1), (1.5, 1.2, -0.9, -0.5), (0.4, 0.9, -2, -1), (0.7, -0.8, 0.5, 1), (0.1, 0.1, -3, -1), (0.2, 0.2, -4, -2))
-    p.write(shaders.CORNERS, *[shaders.bits(v) for i, end in enumerate(ends) for v in (*end, i / 6, 1 - i / 6, 0.5, 1, *[0.5] * 8)])
-    p.gx("SetLineWidth", f=[5]), p.shown(("DrawEx", 2, 6, 0, 1)), p.done("wide-behind")
+    for name, how in (("behind", 0), ("behind-flat", 0x400), ("behind-linear", 0x1000)):
+        p = Scene(64, 48)
+        p.write(shaders.CORNERS, *[shaders.bits(v) for i, end in enumerate(ends) for v in (*end, i / 6, 1 - i / 6, 0.5, 1, *[0.5] * 8)])
+        p.pixel(shaders.export(0, 0, 0, end=True), inputs=[how | 7, 8, 9])
+        p.gx("SetLineWidth", f=[5]), p.shown(("DrawEx", 2, 6, 0, 1)), p.done(f"wide-{name}")
 
 
 def reused():
@@ -163,6 +165,15 @@ def reused():
         p.surface(other, p.width, p.height, 0x1A, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
         p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
         p.frames.append(0x1A), p.done(f"reused-{name}")
+    # Formats that the GPU keeps in other ones.
+    for form in (0x02, 0x08, 0x0A, 0x0B, 0x0C, 0x19):
+        p = Scene(form=form, depth=0)
+        p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 4, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("DrawDone")
+        other = SHOWN + 0x400
+        p.surface(other, p.width, p.height, form, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other), p.gx("SetColorBuffer", other, 0)
+        p.gx("SetScissor", 8, 0, 4, 12), p.gx("DrawEx", 4, 6, 20, 1)
+        p.gx("CopyColorBufferToScanBuffer", SHOWN, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+        p.frames.append(form), p.done(f"reused-{form:02x}")
 
 
 def run(exe, path, renderer, folder, frames, limit):
