@@ -48,6 +48,8 @@ Outputs must lie outside the title's own folder.
 
 This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
+On macOS the library shows `.wua` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
+
 `--title-id`, `--update-version`, `--rpx` and `--system` choose the title as above. The other options are:
 
 | Option | Behavior |

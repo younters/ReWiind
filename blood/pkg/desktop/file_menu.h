@@ -70,6 +70,15 @@ static const char rw_inter[] = {
     0
 };
 
+static const char rw_h264[] = {
+#embed "../cafe/movie/h264/LICENSE-rust_h264" suffix(,)
+    0
+};
+static const char rw_hack[] = {
+#embed "../cafe/platform/Hack-LICENSE.txt" suffix(,)
+    0
+};
+
 static const struct { const char *title, *text; } rw_notices[] = {
     {"ReWiind", rw_mit},
     {"AMD FidelityFX Super Resolution 1.0", "Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.\nDistributed under the MIT License above."},
@@ -77,5 +86,7 @@ static const struct { const char *title, *text; } rw_notices[] = {
     {"Object file layout", rw_object},
     {"Disc access (nod)", rw_nod},
     {"Inter Medium", rw_inter},
+    {"H.264 decoding (rust_h264)", rw_h264},
+    {"Hack Regular", rw_hack},
     {"Other dependencies", "For SDL3 and other dependencies, see the licenses included with your download or NOTICE.md in the source repository."},
 };
