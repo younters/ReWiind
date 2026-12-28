@@ -59,10 +59,10 @@ class ClassicDevice(Device):
         await self.send_sync_command(hci.HCI_Write_Inquiry_Mode_Command(
             inquiry_mode=hci.HCI_INQUIRY_WITH_RSSI_MODE))
         await self.send_async_command(hci.HCI_Inquiry_Command(
-            lap=hci.HCI_GENERAL_INQUIRY_LAP, inquiry_length=8, num_responses=0))
+            lap=hci.HCI_LIMITED_DEDICATED_INQUIRY_LAP, inquiry_length=4, num_responses=0))
         self.auto_restart_inquiry = auto_restart
         self.discovering = True
-        logging.info("Classic inquiry started (RSSI, mode 1)")
+        logging.info("Limited inquiry started (RSSI, 5.12 seconds)")
 
 
 class Radio:

@@ -27,6 +27,13 @@ async def test(folder):
 
     # Misclassified models are eligible, unrelated devices never get a connection.
     from unittest.mock import AsyncMock
+    # Match the five inquiry parameters observed during console SYNC.
+    console = module["ClassicDevice"]()
+    console.send_sync_command = AsyncMock()
+    console.send_async_command = AsyncMock()
+    await console.start_discovery()
+    inquiry = console.send_async_command.await_args.args[0]
+    assert bytes(inquiry)[-5:] == bytes.fromhex("00 8b 9e 04 00")
     simulated = Radio(device)
     device.start_discovery = AsyncMock(side_effect=lambda: [
         device.emit(device.EVENT_INQUIRY_RESULT, addr, 0, None, 0)
