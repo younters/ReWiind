@@ -61,9 +61,15 @@ The preview has an ad hoc signature and hasn’t been notarized. macOS may block
 
 ## Windows
 
-Extract the entire Windows x64 ZIP, then open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. The archive includes Clang and LLD to build games. Use a recent Windows version with a Vulkan 1.3 driver.
+1. Download [Windows Setup for Preview 7](https://github.com/younters/ReWiind/releases/download/v0.1.6-preview.7/ReWiind-0.1.6-windows-x86_64-setup.exe) and open it. This preview is unsigned, so Windows may show a warning.
+2. Choose **Install**, then **Finish**. Leave **Open ReWiind** checked to go straight to the library.
+3. Next time, open **ReWiind** from the Start menu.
 
-This preview is unsigned. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
+Setup installs the app and game compiler in `%LOCALAPPDATA%\Programs\ReWiind` for your Windows account. To uninstall, go to **Settings → Apps → Installed apps → ReWiind**. Your saves, settings and backups stay in `%APPDATA%\ReWiind`.
+
+For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.6-preview.7/ReWiind-0.1.6-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
+
+Use a recent version of Windows with a Vulkan 1.3 driver. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
 
 ## Updating ReWiind
 
@@ -78,7 +84,7 @@ Open the envelope and choose **View update**. You can read the release notes or 
 Save your game and quit ReWiind before replacing it. Your [user data](#where-data-lives) stays in place.
 
 - **macOS** — Open the new DMG, drag ReWiind into Applications and choose **Replace**.
-- **Windows** — Extract the entire ZIP into a new folder and launch the new `ReWiind.exe`. Keep your existing `%APPDATA%\ReWiind` folder.
+- **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. In Preview 7, choose **Release notes** to find Setup on GitHub. The in-app download button offers the ZIP.
 - **Linux** — Use the [same package format](#linux) you installed. On Omarchy or Arch, extract the new archive and repeat the launcher steps if you installed it in `/usr/local`.
 
 The library checks GitHub once a day for releases, including previews. If the check fails, you can still play and read the last notice. ReWiind tries again after an hour. Select **Check for updates** to check now. Set `REWIIND_NO_UPDATE_CHECK=1` before launching to check only when you ask.
