@@ -33,7 +33,7 @@ We build Windows x64 on macOS. Install Homebrew’s LLVM, LLD and MinGW-w64, the
 ```sh
 brew install llvm lld mingw-w64
 rustup target add x86_64-pc-windows-gnu
-python3 scripts/windows/build.py --package 0.1.4
+python3 scripts/windows/build.py --package 0.1.5
 ```
 
 The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources, links the Twin icon and includes the game compiler in the [Windows ZIP](packaging.md#windows). Extract the whole ZIP on Windows before running `ReWiind.exe`. The app uses DirectWrite for text and Vulkan for graphics.
