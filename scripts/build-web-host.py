@@ -97,7 +97,7 @@ def link_base(made, demo, linker, clang, work):
     (demo / "base.json").write_text(json.dumps({"low": STACK, "high": GAME_ROOM}) + "\n")
 
 
-def build_reader():
+def build_reader(clang):
     """Builds nod for the browser. Its RVZ reader times each read, but wasm32 has no clock and panics, so
     this builds a copy without that."""
     listed = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", WASM],
@@ -118,6 +118,15 @@ def build_reader():
             sys.exit(f"nod has changed: {old!r} is {text.count(old)} times in wia.rs")
         text = text.replace(old, new)
     source.write_text(text)
+    # zstd-sys builds C objects too. On macOS the system archiver can
+    # silently discard WebAssembly objects and leave an empty libzstd.a.
+    compiler = shutil.which(clang)
+    if not compiler:
+        sys.exit(f"Could not find {clang}. Set BLOOD_CC to a Clang with WebAssembly support.")
+    os.environ.setdefault("CC_wasm32_unknown_unknown", compiler)
+    archiver = Path(compiler).resolve().with_name("llvm-ar")
+    if archiver.is_file():
+        os.environ.setdefault("AR_wasm32_unknown_unknown", str(archiver))
     # Only nod's own entry in the lock file changes.
     build_nod("-j", "4", "--target", WASM, "--target-dir", TARGET, root=copy, lock="--offline")
 
@@ -130,14 +139,13 @@ def main():
     TARGET.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=TARGET) as work:
         work = Path(work)
-        build_reader()
+        clang = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm/bin/clang" if sys.platform == "darwin" else "clang")
+        build_reader(clang)
         made = work / "host"
         made.mkdir()
         keeper = work / "wasm-ld"
         keeper.write_text(KEEPER.format(python=sys.executable, out=str(made), here=HERE, linker=linker))
         keeper.chmod(0o755)
-        # Apple's has no WebAssembly.
-        clang = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm/bin/clang" if sys.platform == "darwin" else "clang")
         module = ("--target", WASM, "--emit", "cdylib", "--release")
         blood(work, "web.abi", *module, "-o", work / "web.wasm", BLOOD_WASM_LD=str(keeper), BLOOD_CC=clang)
         shutil.copy(TARGET / WASM / "release" / LIBRARY, made)

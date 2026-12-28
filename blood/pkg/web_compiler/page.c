@@ -1,4 +1,4 @@
-// The page's functions under the module name that web/compile-worker.mjs gives them, and the buffer that it fills.
+// Imports supplied by web/compile-game.mjs and the buffer it fills.
 
 #include <stddef.h>
 #include <stdint.h>
