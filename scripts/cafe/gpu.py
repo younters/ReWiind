@@ -138,6 +138,20 @@ def cleared():
         p.gx("DrawEx", 4, 12, 13, 1), p.gx("QueryEnd", 0, shaders.QUERY), show(p), p.done(f"cleared-{name}")
 
 
+def wide():
+    """Lines with a width, alone and in chains, with flat colours, another facing and a program that turns polygons away."""
+    for name, draw, width in (("list", (2, 8, 4, 1), 2), ("strip", (3, 6, 4, 1), 5), ("loop", (18, 5, 9, 1), 3), ("instances", (2, 6, 20, 2), 8)):
+        for flat in (0, 1):
+            p = Scene(64, 48)
+            p.gx("SetLineWidth", f=[width]), p.gx("SetPolygonControl", 1, 1, 1, 0, 2, 2, 0, 0, 0)
+            p.pixel(shaders.export(0, 0, 0, end=True), inputs=[0x400 * flat | 7, 8, 9])
+            p.shown(("DrawEx", *draw)), p.done(f"wide-{name}" + "-flat" * flat)
+    p = Scene(64, 48)
+    ends = ((-0.5, -0.6, 0.2, 1), (1.5, 1.2, -0.9, -0.5), (0.4, 0.9, -2, -1), (0.7, -0.8, 0.5, 1), (0.1, 0.1, -3, -1), (0.2, 0.2, -4, -2))
+    p.write(shaders.CORNERS, *[shaders.bits(v) for i, end in enumerate(ends) for v in (*end, i / 6, 1 - i / 6, 0.5, 1, *[0.5] * 8)])
+    p.gx("SetLineWidth", f=[5]), p.shown(("DrawEx", 2, 6, 0, 1)), p.done("wide-behind")
+
+
 def reused():
     """Draw, let the program write into the same memory without a word to the GPU, then see all of it in another layout."""
     for name, at, size in (("nothing", 0, 0), ("piece", 0x100, 0x100), ("words", 0x240, 8), ("end", 0x700, 0x100)):
@@ -217,7 +231,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, reused):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, wide, reused):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
