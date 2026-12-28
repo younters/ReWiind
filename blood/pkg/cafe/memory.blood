@@ -40,6 +40,8 @@ const APERTURE_END: u64 = 0xec00_0000
 const READ: u8 = 1
 const WRITE: u8 = 2
 const EXECUTE: u8 = 4
+/// Nothing wrote to the page since someone asked for its version.
+const CLEAN: u8 = 8
 /// The same as READ and PLAIN, where the next page has it too: an access may cross into that.
 const READ_ON: u8 = 16
 const WRITE_ON: u8 = 32
@@ -86,6 +88,9 @@ pub enum Watch { Nothing, Word(u32), Everything }
 pub struct Memory {
     flat: Vec<u8>
     pages: Vec<u8>
+    /// When each page last stopped being clean, as a number that grows with every such event.
+    versions: Vec<u64>
+    version: u64 = 0
     regions: Vec<Region> = []
     views: Vec<View> = []
     reservation: Option<u32> = .None
@@ -105,7 +110,7 @@ pub struct Memory {
 }
 
 pub fn Memory.new() -> Memory {
-    Memory { flat: Vec.zeroed_u8(SPACE), pages: Vec.zeroed_u8(SPACE / PAGE) }
+    Memory { flat: Vec.zeroed_u8(SPACE), pages: Vec.zeroed_u8(SPACE / PAGE), versions: Vec.filled(SPACE / PAGE, 0u64) }
 }
 
 fn in_aperture(address: u32) -> bool { address >= 0xe800_0000 && address < 0xec00_0000 }
@@ -143,15 +148,57 @@ fn Memory.publish(mut m: Memory, base: u32, size: u64) {
             if i < m.regions.len() && m.regions[i].base.to_u64() < start + PAGE { bits = MIXED }
         }
         m.pages[page] = bits
+        m.version += 1
+        m.versions[page] = m.version
     }
     m.join(first, last)
+}
+
+/// A number that differs from every earlier answer for a span if anything wrote to it since. The
+/// first write to a page after this is told to `Memory`, even one of compiled code.
+pub fn Memory.version_of(mut m: Memory, base: u32, size: u32) -> u64 {
+    if size == 0 { return 0 }
+    let end = base.to_u64() + size.to_u64()
+    if end > SPACE || base.to_u64() < APERTURE_END && end > APERTURE { m.version += 1; return m.version }
+    let first = base.to_u64() >> 12
+    let last = (end - 1) >> 12
+    let newest: u64 = 0
+    let from = last + 1
+    let to = first
+    for page in first..last + 1 {
+        if m.pages[page] & CLEAN == 0 {
+            m.pages[page] = m.pages[page] | CLEAN
+            from = std.num.min(from, page)
+            to = page
+        }
+        newest = std.num.max(newest, m.versions[page])
+    }
+    if from <= to { m.join(from, to) }
+    newest
+}
+
+/// Due after every write to a checked span outside the aperture.
+@inline
+fn Memory.soil(mut m: Memory, address: u32, size: u64) {
+    if m.pages[(address >> 12).to_u64()] & CLEAN != 0 || (address & 4095).to_u64() + size > PAGE { m.soil_pages(address, size) }
+}
+
+fn Memory.soil_pages(mut m: Memory, address: u32, size: u64) {
+    if size == 0 { return }
+    for page in address.to_u64() >> 12..((address.to_u64() + size - 1) >> 12) + 1 {
+        if m.pages[page] & CLEAN == 0 { continue }
+        m.version += 1
+        m.versions[page] = m.version
+        m.pages[page] = m.pages[page] & ~CLEAN
+        m.join(page, page)
+    }
 }
 
 /// Update what compiled code goes by for these pages.
 fn Memory.join(mut m: Memory, first: u64, last: u64) {
     let awaited: u64 = if m.awaited is .Some(word) { (word >> 12).to_u64() } else { m.pages.len() }
     for page in first..last + 1 {
-        m.pages[page] = if m.pages[page] & (READ | WRITE) == READ | WRITE && page != awaited { m.pages[page] | PLAIN } else { m.pages[page] & ~PLAIN }
+        m.pages[page] = if m.pages[page] & (READ | WRITE) == READ | WRITE && m.pages[page] & CLEAN == 0 && page != awaited { m.pages[page] | PLAIN } else { m.pages[page] & ~PLAIN }
     }
     for page in (if first == 0 { 0 } else { first - 1 })..last + 1 {
         let bits = m.pages[page] & ~(READ_ON | WRITE_ON)
@@ -327,6 +374,7 @@ pub fn Memory.settle(mut m: Memory, address: u32, bytes: [u8]) -> bool {
     if in_aperture(address) || !m.allowed(address, bytes.len, WRITE) { return false }
     let at = address.to_u64()
     let _ = std.slice.copy_bytes(mut m.flat[at..at + bytes.len], bytes)
+    m.soil(address, bytes.len)
     true
 }
 
@@ -388,6 +436,7 @@ pub fn Memory.set_words(mut m: Memory, address: u32, values: [u32]) -> bool {
         return true
     }
     if m.armed { m.touch(address, size) }
+    m.soil(address, size)
     let at = address.to_u64()
     for i in 0..values.len { std.bytes.store_u32_be_slice(mut m.flat, at + 4 * i, values[i]) }
     true
@@ -450,7 +499,7 @@ fn Memory.touch(mut m: Memory, address: u32, size: u64) {
 @inline
 pub fn Memory.store(mut m: Memory, address: u32, size: u32, value: u64) -> bool {
     let at = address.to_u64()
-    if !m.watching && m.reservation.is_none() && !in_aperture(address) && m.pages[at >> 12] & WRITE != 0 && m.kept(address, size.to_u64()) {
+    if !m.watching && m.reservation.is_none() && !in_aperture(address) && m.pages[at >> 12] & (WRITE | CLEAN) == WRITE && m.kept(address, size.to_u64()) {
         if size == 4 { std.bytes.store_u32_le_slice(mut m.flat, at, value.to_u32()); return true }
         if size == 8 { std.bytes.store_u64_le_slice(mut m.flat, at, value); return true }
         if size == 2 { std.bytes.store_u16_le_slice(mut m.flat, at, value.to_u16()); return true }
@@ -473,11 +522,12 @@ fn Memory.put(mut m: Memory, address: u32, bytes: [u8]) {
     if bytes.is_empty() { return }
     if m.armed { m.touch(address, bytes.len) }
     if in_aperture(address) {
-        for i in 0..bytes.len { if m.backing(address + i.to_u32()) is .Some(target) { m.flat[target.to_u64()] = bytes[i] } }
+        for i in 0..bytes.len { if m.backing(address + i.to_u32()) is .Some(target) { m.flat[target.to_u64()] = bytes[i]; m.soil(target, 1) } }
         return
     }
     let at = address.to_u64()
     let _ = std.slice.copy_bytes(mut m.flat[at..at + bytes.len], bytes)
+    m.soil(address, bytes.len)
 }
 
 pub fn Memory.fill(mut m: Memory, address: u32, size: u32, value: u8) -> bool {
@@ -485,9 +535,10 @@ pub fn Memory.fill(mut m: Memory, address: u32, size: u32, value: u8) -> bool {
     if size == 0 { return true }
     if m.armed { m.touch(address, size.to_u64()) }
     if in_aperture(address) {
-        for i in 0..size { if m.backing(address + i) is .Some(target) { m.flat[target.to_u64()] = value } }
+        for i in 0..size { if m.backing(address + i) is .Some(target) { m.flat[target.to_u64()] = value; m.soil(target, 1) } }
         return true
     }
+    m.soil(address, size.to_u64())
     std.slice.fill(mut m.flat[address.to_u64()..address.to_u64() + size.to_u64()], value)
     true
 }
@@ -542,6 +593,7 @@ pub fn Memory.end_draw(mut m: Memory, commit: bool) {
                 let _ = std.slice.copy_bytes(mut m.flat[start.to_u64()..start.to_u64() + PAGE], bytes.view_of())
             }
         }
+        for start in draw.pages.keys() { m.soil(start, PAGE) }
     }
     m.arm()
 }
@@ -667,11 +719,12 @@ impl Bus for Memory {
         if bus.armed { bus.touch(address, width.to_u64()) }
         if in_aperture(address) {
             for n in 0..width.to_u32() {
-                if bus.backing(address + n) is .Some(target) { bus.flat[target.to_u64()] = (value >> (8 * (width.to_u32() - 1 - n)).to_u64()).to_u8() }
+                if bus.backing(address + n) is .Some(target) { bus.flat[target.to_u64()] = (value >> (8 * (width.to_u32() - 1 - n)).to_u64()).to_u8(); bus.soil(target, 1) }
             }
             return
         }
         store_be(mut bus.flat, address.to_u64(), width, value)
+        bus.soil(address, width.to_u64())
     }
     fn reserve(mut bus: Memory, line: u32) { bus.reservation = .Some(line); bus.armed = true }
     fn consume(mut bus: Memory, line: u32) -> bool {
