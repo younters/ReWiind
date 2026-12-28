@@ -3,7 +3,7 @@
 // controller state and streams it to the game page over a direct WebRTC data channel.
 import {
     GAMECUBE, GAMECUBE_BUTTONS, MOTION, NUNCHUK, NUNCHUK_BUTTONS, PING, PONG, POINTER, REMOTE, RUMBLE,
-    encodeState, mailbox, neutralState, rtcConfiguration, toBase64,
+    encodeState, mailbox, neutralState, rooms, rtcConfiguration, toBase64,
 } from "./phone-link.mjs";
 
 const $ = id => document.getElementById(id);
@@ -19,7 +19,7 @@ const pointerLayouts = new Set(["remote", "nunchuk"]);
 
 let layout = "remote", consoleKind, chosen = false;
 let player, title = "";
-let peer, link, pc, inputChannel, controlChannel, via = "offline", rtt;
+let peer, link, joining, pc, inputChannel, controlChannel, via = "offline", rtt;
 let seq = 0, lastSent = 0, lastRelay = 0, shakeStart = 0, rejoinTimer;
 const packet = new Uint8Array(40);
 
@@ -380,6 +380,24 @@ function deviceName() {
 async function join() {
     let saved;
     try { saved = JSON.parse(sessionStorage.getItem(SAVED) ?? "null"); } catch { /* new phone */ }
+    if (rooms) {
+        // One at a time: a second one with the same name would push the first out.
+        joining ??= rooms().then(({ joinRoom }) => {
+            link?.close();
+            return joinRoom({
+                room: roomId, join: joinSecret, saved, name: deviceName(),
+                alive: () => inputChannel?.readyState === "open",
+                joined(answer) {
+                    peer = answer;
+                    try { sessionStorage.setItem(SAVED, JSON.stringify(answer)); } catch { /* optional */ }
+                },
+            });
+        }).finally(() => { joining = undefined; });
+        link = await joining;
+        if (via === "offline") via = "connecting";
+        status();
+        return;
+    }
     const response = await fetch("/__phone/join", {
         method: "POST", cache: "no-store",
         headers: { "ReWiind-Phone": "1", "Content-Type": "application/json" },
@@ -533,7 +551,7 @@ setInterval(() => {
 function status(text) {
     $("dot").dataset.state = via;
     $("player").textContent = player ? `Player ${player}` : "";
-    const how = { direct: "Connected", relay: "Connected through the computer", connecting: "Connecting…", offline: "Not connected" }[via];
+    const how = { direct: "Connected", relay: rooms ? "Connected through the internet" : "Connected through the computer", connecting: "Connecting…", offline: "Not connected" }[via];
     const parts = [text ?? how];
     if (via === "direct" && rtt !== undefined) parts.push(`${Math.round(rtt)} ms`);
     if (title && via !== "offline") parts.push(title);
@@ -660,4 +678,6 @@ if (!roomId || !joinSecret) {
     $("cover-text").textContent = "Scan the QR code on the game screen with this phone's camera.";
     $("go").hidden = true;
 }
+// The code of another room, opened in the same tab.
+addEventListener("hashchange", () => location.reload());
 globalThis.rewiindRemoteReady = true;

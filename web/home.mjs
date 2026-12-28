@@ -17,6 +17,8 @@ const status = document.getElementById("status");
 const details = document.getElementById("details");
 const home = new URL("./index.html", import.meta.url);
 const params = new URLSearchParams(location.search);
+// A site that builds games in the browser and has none of its own (docs/web-demo.md).
+const demo = document.querySelector('meta[name="rewiind-demo"]') ? await import("./demo.mjs") : undefined;
 // A tile launch resumes where the game was left (`resume`), starts `fresh` or goes back to an
 // `earlier` place; a title switch (`launched`) does none of them (spec 06e section 5).
 const entryUrl = (title, how) => new URL(`./titles/${title.key}/index.html?play=1&${how}=1`, home);
@@ -40,7 +42,7 @@ async function homeDisplayCapabilities(titles) {
         const response = await fetch(new URL(`./titles/${title.key}/build.json`, home));
         return response.ok && (await response.json()).gpu;
     }));
-    if (!builds.some(Boolean)) return undefined;
+    if (!demo && !builds.some(Boolean)) return undefined;
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) return undefined;
     const device = await adapter.requestDevice();
@@ -121,8 +123,37 @@ async function startRune(titles, pending) {
     picker.accept = ".iso,.gcm,.wad,.wbfs,.rvz,.ciso,.gcz";
     picker.hidden = true;
     document.body.append(picker);
+    // The line over an empty shelf. The shell's own is about `rewiind build`.
+    const hint = () => demo && !titles.length ? "Drop a GameCube or Wii game here, or click the disc. It never leaves this computer." : null;
+    const progress = name => ({ step, part }) => {
+        news.busy = `${name}: ${step}${part === undefined ? "…" : ` ${Math.floor(part * 100)}%`}`;
+    };
+    const build = async files => {
+        for (const file of files) {
+            try {
+                const title = await demo.add(file, progress(file.name));
+                title.banner = banner(title);
+                const at = titles.findIndex(own => own.key === title.key);
+                titles.splice(at < 0 ? titles.length : at, at < 0 ? 0 : 1, title);
+                builds.delete(title.key);
+                findPlaces();
+                note(`${name(title)} is ready to play.`);
+            } catch (error) {
+                note(`${file.name}: ${error.message}`);
+            }
+        }
+    };
     const add = async files => {
         if (!files.length) return;
+        if (demo) {
+            if (news.busy) return note("Wait until the game before it is ready.");
+            if (game) return;
+            news.busy = "Reading the new game…";
+            await build(files);
+            news.busy = null;
+            news.changed = true;
+            return;
+        }
         news.busy = "Reading the new game…";
         for (const file of files) {
             try {
@@ -160,7 +191,7 @@ async function startRune(titles, pending) {
             const played = activity(title);
             return {
                 key: title.key, name: name(title), banner,
-                detail: [title.platform, title.code, kept.has(title.key) ? "disc kept in this browser" : ""].filter(Boolean).join(" · "),
+                detail: [title.platform, title.code, kept.has(title.key) && !demo ? "disc kept in this browser" : ""].filter(Boolean).join(" · "),
                 lastPlayed: played ? Math.floor(played / 1000) : undefined,
                 playSeconds: Number(stored("rewiind-play-seconds:" + title.key)) || 0,
                 keptPlace: places.has(title.key),
@@ -270,6 +301,17 @@ async function startRune(titles, pending) {
     });
     const launch = async (title, how) => {
         if (game) return;
+        if (demo) {
+            if (news.busy) return note("Wait until the new game is ready.");
+            try {
+                await demo.refresh(title.key, progress(name(title)));
+            } catch (error) {
+                return note(`${name(title)}: ${error.message}`);
+            } finally {
+                news.busy = null;
+            }
+            if (game) return;
+        }
         game = { title };
         veil.textContent = "";
         closePhones();
@@ -440,7 +482,7 @@ async function startRune(titles, pending) {
             storagePicker.click();
         },
         poll() {
-            const out = { changed: news.changed, busy: news.busy, messages: news.messages, playing: Boolean(game) };
+            const out = { changed: news.changed, busy: news.busy ?? hint(), messages: news.messages, playing: Boolean(game) };
             news.changed = false;
             news.messages = [];
             return out;
@@ -457,6 +499,13 @@ async function startRune(titles, pending) {
         remove(key) {
             if (key.startsWith("added:")) {
                 removeGame(key.slice(6)).finally(() => { news.changed = true; });
+                return;
+            }
+            if (demo) {
+                demo.remove(key).then(() => {
+                    titles.splice(titles.findIndex(title => title.key === key), 1);
+                    note("Removed the game from this browser. Its saves stay.");
+                }, error => note(error.message)).finally(() => { news.changed = true; });
                 return;
             }
             const entry = addedGames().find(entry => entry.key === key);
@@ -518,9 +567,16 @@ async function startRune(titles, pending) {
 }
 
 async function main() {
-    const response = await fetch("./site.json");
-    if (!response.ok) throw new Error("Site catalog unavailable.");
-    const titles = (await response.json()).filter(title => /^[a-f0-9]{64}$/.test(title.key));
+    let list;
+    if (demo) {
+        await demo.start();
+        list = demo.titles();
+    } else {
+        const response = await fetch("./site.json");
+        if (!response.ok) throw new Error("Site catalog unavailable.");
+        list = await response.json();
+    }
+    const titles = list.filter(title => /^[a-f0-9]{64}$/.test(title.key));
     const settings = document.getElementById("settings");
     const dialog = document.getElementById("display-settings");
     settings.onclick = async () => {
@@ -556,6 +612,7 @@ async function main() {
         delete document.body.dataset.shell;
         console.warn("Rune home unavailable", error);
     }
+    if (demo && !titles.length) throw new Error("ReWiind's screens could not start. Reload the page, or check that this browser has WebGPU.");
     if (pending) {
         location.replace(entryUrl(pending, "launched"));
         return;

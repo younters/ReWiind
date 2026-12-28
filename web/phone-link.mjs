@@ -26,6 +26,10 @@ export const GAMECUBE_BUTTONS = {
 export const INPUT_CHANNEL = { ordered: false, maxRetransmits: 0 };
 export const CONTROL_CHANNEL = { ordered: true };
 
+// A site on the web has its own way for a page and its phones to meet (docs/web-demo.md).
+export const rooms = globalThis.document?.querySelector('meta[name="rewiind-rooms"]')
+    ? () => import("./phone-rooms.mjs") : undefined;
+
 export function rtcConfiguration(iceServers = []) {
     return { iceServers, bundlePolicy: "max-bundle" };
 }
