@@ -92,7 +92,7 @@ def raised(words):
 
 SYMBOLS = {
     # Wii U GamePad
-    0xE000: button("A"), 0xE001: button("B"), 0xE002: button("X"), 0xE003: button("Y"), 0xE085: shoulder("L"), 0xE086: shoulder("R"),
+    0xE000: button("A"), 0xE001: button("B"), 0xE002: button("X"), 0xE003: button("Y"), 0xE085: shoulder("ZL", 900), 0xE086: shoulder("ZR", 900),
     # Wii Remote and Nunchuk
     0xE041: directions(""), 0xE042: button("A"), 0xE043: button("B"), 0xE044: (1640, house), 0xE045: sign(True), 0xE046: sign(False),
     0xE047: button("1"), 0xE048: button("2"), 0xE04A: button("C"), 0xE04B: shoulder("Z"),
