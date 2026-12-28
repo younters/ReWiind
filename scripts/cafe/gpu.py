@@ -176,6 +176,37 @@ def reused():
         p.frames.append(form), p.done(f"reused-{form:02x}")
 
 
+def chains():
+    """Draw the levels of a texture one by one, look at each through it, and again after a change by the GPU or the program."""
+    width, height, levels = 128, 64, 3
+    for name, form, other in (("same", 0x1A, 0x1A), ("numeric", 0x1A, 0x41A), ("small", 0x08, 0x08)):
+        p = Scene(depth=0)
+        def draw(level, first):
+            p.surface(SHOWN + 0x400, width, height, form, 4, shaders.IMAGE, mips=levels, mip_base=shaders.IMAGE + 0xA000, usage=3, view=(level, 0, 1))
+            p.gx("InitColorBufferRegs", SHOWN + 0x400), p.gx("SetColorBuffer", SHOWN + 0x400, 0)
+            p.gx("SetViewport", f=[0, 0, width >> level, height >> level, 0, 1]), p.gx("SetScissor", 0, 0, width >> level, height >> level)
+            p.pixel(shaders.export(0, 0, 0, end=True)), p.gx("QueryBegin", 0, shaders.QUERY)
+            p.gx("DrawEx", 5, 4, 0, 1), p.gx("DrawEx", 4, 9, first, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+            p.gx("Invalidate", 0x42, 0, 0xFFFFFFFF)
+        def look():
+            p.gx("SetColorBuffer", SHOWN, 0)
+            p.gx("SetViewport", f=[0, 0, p.width, p.height, 0, 1]), p.gx("SetScissor", 0, 0, p.width, p.height)
+            p.pixel((2, 1 << 23), shaders.export(0, 0, 3, end=True), (0x10 | 1 << 8 | 1 << 16, 3 | shaders.SAME << 9 | 0xF << 28), (2 << 15 | shaders.SAME << 20, 0))
+            for level in range(levels):
+                p.gx("InitSampler", shaders.SAMPLER, 0, 0), p.gx("InitSamplerZMFilter", shaders.SAMPLER, 0, 1)
+                p.gx("InitSamplerLOD", shaders.SAMPLER, f=[level, level, 0]), p.gx("SetPixelSampler", shaders.SAMPLER, 2)
+                p.shown(("DrawEx", 5, 4, 0, 1))
+        for level in range(levels):
+            draw(level, 4 + 9 * level)
+        p.texture(shaders.SURFACE, width, height, other, 4, shaders.IMAGE, mips=levels, mip_base=shaders.IMAGE + 0xA000)
+        p.gx("SetPixelTexture", shaders.SURFACE, 1)
+        look(), draw(1, 40), look()
+        p.gx("DrawDone"), p.fill(shaders.IMAGE + 0x100, 0xE7, 0x200), p.gx("Invalidate", 0x42, shaders.IMAGE, 0x10000), look()
+        # Pixels that go through memory lose what the format has no room for.
+        p.frames = [form] * len(p.frames)
+        p.done(f"chain-{name}", limit=100_000_000)
+
+
 def run(exe, path, renderer, folder, frames, limit):
     folder.mkdir(parents=True, exist_ok=True)
     report = folder / "report.json"
@@ -242,7 +273,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, wide, reused):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, wide, reused, chains):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
