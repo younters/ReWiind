@@ -1,0 +1,142 @@
+/// Shader functions and pipelines are made on other threads, those of a frame side by side. Only the thread that
+/// encodes waits for them, each at the first draw that needs it.
+namespace gx2
+
+/// What a job makes.
+const FRAGMENT: u64 = 0
+const VERTEX: u64 = 1
+const PROGRAM: u64 = 2
+const PIPELINE: u64 = 3
+const COMPUTED: u64 = 4
+
+const NAMES: [str; 3] = ["fragment_main", "vertex_main", "stream_main"]
+
+/// The words of a job. Several threads read it, so it stays at one address.
+@derive(Copy)
+struct Job {
+    /// Closed until the result is there.
+    gate: u64
+    kind: u64
+    device: u64
+    /// Source text and its length, or a pipeline descriptor, which are the job's own.
+    subject: u64 = 0
+    length: u64 = 0
+    /// The jobs for the functions.
+    vertex: u64 = 0
+    pixel: u64 = 0
+    /// The object, or why there is none as an `NSString`.
+    result: u64 = 0
+    trouble: u64 = 0
+}
+
+const JOB: u64 = 72
+
+/// User-initiated work.
+const QUALITY: i64 = 0x19
+
+fn Job.read(at: u64) -> Job needs { metal.Sys } {
+    let w: [u64; 9] = [0; 9]
+    let _ = metal.Sys.words_out(mut w, at, JOB)
+    Job { gate: w[0], kind: w[1], device: w[2], subject: w[3], length: w[4], vertex: w[5], pixel: w[6], result: w[7], trouble: w[8] }
+}
+
+fn Gpu.begin(mut g: Gpu, own: Job) -> u64 needs { metal.Sys, Calls } {
+    let gate = metal.Sys.group_create()
+    metal.Sys.group_enter(gate)
+    let at = metal.Sys.malloc(JOB)
+    let _ = metal.Sys.words_in(at, [gate.address(), own.kind, g.device.object.address(), own.subject, own.length, own.vertex, own.pixel, 0, 0], JOB)
+    if std.os.target() is .MacOs { metal.Sys.run_async(Calls.crowd(QUALITY, 0), at, Calls.maker()) }
+    g.unseen.push(at)
+    at
+}
+
+/// The job for a function of this source.
+fn Gpu.function(mut g: Gpu, source: str, kind: u64) -> u64 needs { metal.Sys, Calls } {
+    let key = std.hash.wyhash(source, kind)
+    if g.functions.lookup(key) is .Some(found) { return found }
+    let text = metal.Sys.malloc(source.len + 1)
+    let _ = metal.Sys.copy_in(text, std.bytes.of_str(source), source.len)
+    let job = g.begin(Job { gate: 0, kind, device: 0, subject: text, length: source.len })
+    g.functions.insert(key, job)
+    g.counts.compiles += 1
+    job
+}
+
+/// The object that a job makes, once it is there, or nil.
+fn made(job: u64) -> metal.Obj needs { metal.Sys } {
+    let _ = metal.Sys.group_wait(metal.Obj.from_address(Job.read(job).gate), metal.FOREVER)
+    metal.Obj.from_address(Job.read(job).result)
+}
+
+@c_fn("rewiind_gx2_make")
+pub fn on_job(at: u64) {
+    if std.os.target() is .MacOs { provide { std.Unsafe } { provide { metal.Sys, Calls } {
+        let pool = metal.Sys.pool_push()
+        let own = Job.read(at)
+        let (result, trouble) = (metal.NIL, "")
+        try { result = own.work()? } catch { metal.Error { message, .. } => trouble = message }
+        let _ = metal.Sys.words_in(at + 56, [result.address(), if trouble == "" { 0 } else { metal.Sys.retain(metal.ns_string(trouble)).address() }], 16)
+        metal.Sys.group_leave(metal.Obj.from_address(own.gate))
+        metal.Sys.pool_pop(pool)
+    } } }
+}
+
+fn Job.work(own: Job) -> metal.Obj needs { metal.Sys, Calls } fails { metal.Error } {
+    let device = metal.Obj.from_address(own.device)
+    if own.kind < PIPELINE {
+        let source = Vec.zeroed_u8(own.length)
+        let _ = metal.Sys.copy_out(mut source, own.subject, own.length)
+        metal.Sys.free(own.subject)
+        let library = metal.compile_library_on(device, source)?
+        defer metal.Sys.release(library)
+        return metal.library_function(library, NAMES[own.kind], [])?
+    }
+    let error: Option<metal.Obj> = .None
+    let vertex = made(own.vertex)
+    let state: Option<metal.Obj> = .None
+    if own.kind == COMPUTED { if !vertex.is_nil() { state = Calls.new_compute(device, vertex, mut error) } }
+    else {
+        let d = metal.Obj.from_address(own.subject)
+        let pixel = if own.pixel == 0 { metal.NIL } else { made(own.pixel) }
+        if !vertex.is_nil() && (own.pixel == 0 || !pixel.is_nil()) {
+            metal.Sys.set_vertex_function(d, vertex)
+            if !pixel.is_nil() { metal.Sys.set_fragment_function(d, pixel) }
+            state = metal.Sys.new_pipeline(device, d, mut error)
+        }
+        metal.Sys.release(d)
+    }
+    if state is .Some(own) { return own }
+    fail metal.Error { kind: .Validation, message: metal.error_text(error) }
+}
+
+/// Look at the jobs that ended. Draws that need a failed one were left out so far and are declined from now on.
+fn Gpu.inspect(mut g: Gpu) needs { metal.Sys } {
+    let i: u64 = 0
+    while i < g.unseen.len() {
+        let job = Job.read(g.unseen[i])
+        if metal.Sys.group_wait(metal.Obj.from_address(job.gate), 0) != 0 { i += 1; continue }
+        let at = g.unseen[i]
+        let _ = try g.unseen.swap_remove(i)
+        if Job.read(at).result != 0 { continue }
+        let why = metal.from_ns_string(metal.Obj.from_address(Job.read(at).trouble))
+        g.reason("a program that Metal refuses: ${why.split("\n")[0]}")
+        g.refused.push(at)
+    }
+}
+
+/// The job, if it has not failed.
+fn Gpu.sound(g: Gpu, job: u64) -> u64 fails { Unsupported } {
+    if g.refused.len() != 0 && g.refused.contains(job) { fail Unsupported { reason: "a program that Metal refuses" } }
+    job
+}
+
+fn end_jobs(jobs: Map<u64, u64>) needs { metal.Sys } {
+    for k in jobs.keys_view() {
+        let at = jobs.lookup(k) ?? continue
+        metal.let_go(made(at))
+        let own = Job.read(at)
+        metal.let_go(metal.Obj.from_address(own.trouble))
+        metal.let_go(metal.Obj.from_address(own.gate))
+        metal.Sys.free(at)
+    }
+}
