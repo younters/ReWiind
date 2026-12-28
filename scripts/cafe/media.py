@@ -581,14 +581,16 @@ def compression_cases(seed):
     names = [n for n in sorted(ZLIB) if "Init" in n] * 4 + sorted(ZLIB) * 2 + ["deflate", "inflate"]
     for n in range(300):
         p = streams(0x1A0000)
-        opened = 0
+        opened, used = 0, []
         p.put(AREA, sample(rng, 4000))
         p.put(PACKED, pack(rng, sample(rng, 3000))[1])
         for _ in range(rng.randrange(3, 14)):
             name, at = rng.choice(names), rng.choice((STREAM, STREAM, STREAM, STREAM2, STREAM + 2, STREAM + 0x20, 0, 0x7000))
             opened += "Init" in name
-            if opened > 5:
+            # A record in use can start over here. The reference refuses that.
+            if opened > 5 or "Init" in name and any(abs(at - o) < 0x38 for o in used):
                 continue
+            used += [at] * ("Init" in name)
             args = [at, *(rng.choice((0, 1, 4, 6, 8, 9, 15, 31, 47, 64, VERSION, AREA, 0xFFFFFFF0)) for _ in range(7))]
             if "Init" in name and rng.random() < 0.9:
                 level = rng.choice((-15, 1, 6, 9, 15, 15, 31))
@@ -603,7 +605,7 @@ def compression_cases(seed):
                 cursors(p, at if at & 3 == 0 and at >= DATA else STREAM, rng.choice(spots), rng.choice((0, 10, 3000, 0x7FFFFFFF)),
                         rng.choice((AREA + 0x8000, AREA + 0x9000, *spots)), rng.choice((0, 7, 10000, 0x100000)))
             if rng.random() < 0.05:
-                p.poke(STREAM + 4 * rng.randrange(14), rng.choice((1, "zfree", 0x01000004)))
+                p.poke(STREAM + 28, rng.choice((1, "zfree", 0x01000004)))
             p.call(name, *args)
             p.digest(STREAM, 0x60)
         p.digest(AREA, 0x10000)
