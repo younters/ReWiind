@@ -131,7 +131,7 @@ Disconnect and reconnect the Remote after installing the rule. Run ReWiind as yo
 In **Controllers → Wii Remotes**, select **Bluetooth adapter** at the bottom of the screen.
 
 - **Pair using** chooses the adapter for **Sync Wii Remote**. If you use a USB dongle, pick its entry, leave **USB passthrough** off and save. Pair once from the library. This keeps the Remote available to the library between games. If you move the dongle to a different USB port, select it again.
-- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Use **Sync Wii Remote** or **F8** in the game, then press **SYNC** on the Remote. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
+- **USB passthrough** gives a Wii game exclusive control of a dedicated Bluetooth dongle on the next launch. Other devices on it disconnect. Use **Sync Wii Remote** or **F8** in the game, then press **SYNC** on the Remote. If the last active Remote times out, ReWiind waits three seconds for it to reconnect, then requests console SYNC once. Press the red **SYNC** button on the Remote. You can retry with **F8** during play or in the ReWiind HOME menu. When the game closes, Linux takes the adapter back and that connection ends. Use a separate adapter if your keyboard or mouse depends on Bluetooth.
 
 ![Linux Bluetooth adapter settings showing the system pairing choice and USB passthrough turned off](images/rewiind-bluetooth.png)
 
