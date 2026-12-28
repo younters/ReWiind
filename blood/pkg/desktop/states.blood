@@ -144,18 +144,92 @@ pub fn StateStore.new(root: str, game: GameIdentity, host: str) -> StateStore {
     StateStore { folder: std.path.join(std.path.join(root, "states"), game.folder()), game: game.clone(), host: host.clone() }
 }
 
-pub fn StateStore.path(s: StateStore, which: StatePlace) -> str {
-    std.path.join(s.folder, match which {
-        .Slot(slot) => "slot-$slot.ppstate"
-        .Resume => "resume.ppstate"
-    })
+priv fn name_of(which: StatePlace) -> str {
+    match which {
+        .Slot(slot) => "slot-$slot"
+        .Resume => "resume"
+    }
+}
+
+/// What tells this build's files apart from those of other revisions and executables.
+priv fn StateStore.build_key(s: StateStore) -> str {
+    let hash = ""
+    for c in s.game.dol_hash.chars() {
+        let plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if plain && hash.len() < 16 { hash.push(std.text.from_scalar(c)) }
+    }
+    "r${s.game.revision}-$hash"
+}
+
+/// The name that every build shares, which older versions use.
+priv fn StateStore.shared_path(s: StateStore, which: StatePlace) -> str { std.path.join(s.folder, "${name_of(which)}.ppstate") }
+
+/// This build's own name, taken when the shared one holds something else.
+priv fn StateStore.own_path(s: StateStore, which: StatePlace) -> str { std.path.join(s.folder, "${name_of(which)}.${s.build_key()}.ppstate") }
+
+/// Where this build's state is or goes, and what is there if it was read. A file under the shared name
+/// that is not surely this build's is never written over.
+priv fn StateStore.locate(s: StateStore, which: StatePlace) -> (str, Option<(StateHeader, u8)>) needs { std.sys.Fs } {
+    let shared = s.shared_path(which)
+    let own = s.own_path(which)
+    let has_shared = occupied(shared)
+    let old: Option<(StateHeader, u8)> = if has_shared { peek_state(shared) } else { .None }
+    let mine = old is .Some(found) && found.0.game == s.game
+    if occupied(own) {
+        let new = peek_state(own)
+        if new is .None || (new is .Some(other) && other.0.game != s.game) {
+            if mine || !has_shared { return (shared, old) }
+            return (own, new)
+        }
+        // An older version may have saved under the shared name since.
+        if mine && (old is .Some(a)) && (new is .Some(b)) && a.0.created > b.0.created { return (shared, old) }
+        return (own, new)
+    }
+    if !has_shared { (shared, .None) } else if mine { (shared, old) } else { (own, .None) }
+}
+
+priv fn occupied(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+}
+
+/// Whether the file is readably a state of another build.
+priv fn StateStore.is_foreign(s: StateStore, path: str) -> bool needs { std.sys.Fs } {
+    peek_state(path) is .Some(found) && found.0.game != s.game
+}
+
+pub fn StateStore.path(s: StateStore, which: StatePlace) -> str needs { std.sys.Fs } { s.locate(which).0 }
+
+/// The resume state's path, and whether there is one of this build there.
+fn StateStore.resume_place(s: StateStore) -> (str, bool) needs { std.sys.Fs } {
+    let (path, seen) = s.locate(.Resume)
+    let there = if seen is .Some(_) { seen } else { peek_state(path) }
+    (path, there is .Some(found) && found.0.game == s.game)
+}
+
+/// When the states of a slot were saved, of all builds, if there is more than one.
+fn slot_times(folder: str, slot: u8) -> Vec<u64> needs { std.sys.Fs } {
+    let start = "slot-$slot."
+    let paths: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return Vec.new() }
+    for entry in entries {
+        if entry.name.starts_with(start) && entry.name.ends_with(".ppstate") { paths.push(std.path.join(folder, entry.name)) }
+    }
+    let times: Vec<u64> = Vec.new()
+    if paths.len() < 2 { return times }
+    for path in paths { if peek_state(path) is .Some(found) { times.push(found.0.created) } }
+    times
 }
 
 priv fn io_reason(path: str, kind: std.sys.IoKind) -> str { "$path: ${os_text(kind)}" }
 
 /// Writes the console's state.
 pub fn StateStore.save(s: StateStore, which: StatePlace, field: u64, thumbnail: [u8]) needs { Console, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { StateFailed } {
-    save_state_file(s.path(which), s.game, s.host, field, thumbnail)?
+    let (path, seen) = s.locate(which)
+    // Neither the file name nor a shortened digest alone proves ownership.
+    if occupied(path) && !(seen is .Some(found) && found.0.game == s.game && found.1 <= STATE_VERSION) {
+        fail StateFailed { reason: "Couldn't verify the existing state at $path. It was left in place." }
+    }
+    save_state_file(path, s.game, s.host, field, thumbnail)?
 }
 
 /// Writes the console's state to `path`.
@@ -184,15 +258,28 @@ priv fn StateStore.read_at(s: StateStore, path: str) -> StateFile needs { std.sy
     decode_state(bytes, s.game)?
 }
 
-/// The version of the console's state in a file, and the file's header.
+/// Read only the header and version. A menu can check several slots and builds at once.
 priv fn peek_state(path: str) -> Option<(StateHeader, u8)> needs { std.sys.Fs } {
     try {
-        let bytes = std.sys.Fs.read(path)?
-        let (header, at) = split_state(bytes)?
-        let picture = passed(bytes, at, 4)?
-        let end = passed(bytes, picture, std.bytes.load_u32_be(bytes, at).to_u64())?
-        let _ = passed(bytes, end, 8)?
-        .Some((header, bytes[end + 7]))
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 12 {
+            if std.sys.Fs.read_some_max(file, mut bytes, 12 - bytes.len())? == 0 { return .None }
+        }
+        let length = std.bytes.load_u32_be(bytes, 8).to_u64()
+        if length > 65_536 { return .None }
+        while bytes.len() < 16 + length {
+            if std.sys.Fs.read_some_max(file, mut bytes, 16 + length - bytes.len())? == 0 { return .None }
+        }
+        let (header, at) = split_state(bytes.view_of())?
+        let start = at + 4 + std.bytes.load_u32_be(bytes, at).to_u64()
+        let magic = std.bytes.Bytes.new()
+        while magic.len() < 8 {
+            if std.sys.Fs.read_at(file, start + magic.len(), 8 - magic.len(), mut magic)? == 0 { return .None }
+        }
+        if magic.view_of()[..7] != STATE_MAGIC[..] { return .None }
+        .Some((header, magic.view_of()[7]))
     } catch {
         std.sys.IoError { .. } => .None
         StateFailed { .. } => .None
@@ -204,7 +291,9 @@ pub fn StateStore.list(s: StateStore) -> Vec<Option<u64>> needs { std.sys.Fs } {
     let times: Vec<Option<u64>> = Vec.new()
     for slot in 1u8..STATE_SLOTS + 1 {
         let time: Option<u64> = .None
-        if peek_state(s.path(.Slot(slot))) is .Some(found) && found.0.game == s.game { time = .Some(found.0.created) }
+        let (path, seen) = s.locate(.Slot(slot))
+        let there = if seen is .Some(_) { seen } else { peek_state(path) }
+        if there is .Some(found) && found.0.game == s.game { time = .Some(found.0.created) }
         times.push(time)
     }
     times
@@ -226,20 +315,23 @@ pub fn StateStore.places(s: StateStore) -> Vec<(u64, str)> needs { std.sys.Fs } 
 
 /// Whether there is a kept place that a build of this game can load.
 pub fn StateStore.has_kept_place(s: StateStore) -> bool needs { std.sys.Fs } {
-    let places = s.places()
-    if places.is_empty() { return false }
-    peek_state(places[places.len() - 1].1) is .Some(found) && found.0.game.folder() == s.game.folder()
+    for place in s.places() {
+        // The home screen does not know the executable's digest.
+        if peek_state(place.1) is .Some(found) && found.0.game.folder() == s.game.folder() && found.0.game.revision == s.game.revision
+            && (s.game.dol_hash.is_empty() || found.0.game.dol_hash == s.game.dol_hash) { return true }
+    }
+    false
 }
 
-/// Makes the file at `from` the newest kept place, and removes the oldest beyond `PLACES`. Files of
-/// older versions stay: only an older program can load them.
+/// Makes the file at `from` the newest kept place, and removes this build's oldest beyond `PLACES`.
+/// Files of older versions and of other builds stay: only they can load them.
 priv fn StateStore.keep(s: StateStore, from: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let places = s.places()
     let time = now_ms()
     if !places.is_empty() { time = std.num.max(time, places[places.len() - 1].0 + 1) }
     std.sys.Fs.rename(from, std.path.join(s.folder, "kept-$time.ppstate"))?
     let compact: Vec<str> = Vec.new()
-    for place in places { if peek_state(place.1) is .Some(found) && found.1 >= 8 { compact.push(place.1.clone()) } }
+    for place in places { if peek_state(place.1) is .Some(found) && found.1 >= 8 && found.0.game == s.game { compact.push(place.1.clone()) } }
     for i in 0..compact.len() { if i + PLACES <= compact.len() { std.sys.Fs.remove(compact[i])? } }
 }
 
@@ -255,26 +347,77 @@ priv fn StateStore.carry_on(s: StateStore, path: str, mut session: Session) need
     trace_handoff("resume state loaded")
 }
 
-/// Goes on where the player left the last time, once: the state is gone afterwards, so a state that
-/// ends the program does not do so at every start. False when there is none.
+/// Goes on where the player left the last time, once: the state is not taken again afterwards, so a
+/// state that ends the program does not do so at every start. A state that was not loaded stays on the
+/// disk. False when there is none.
 pub fn StateStore.resume(s: StateStore, mut session: Session) -> bool needs { Console, Saves, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ResumeFailed } {
+    let loading = std.path.join(s.folder, "resume.${s.build_key()}.loading")
+    let interrupted = s.keep_interrupted(loading)?
+    let shared = s.shared_path(.Resume)
+    let own = s.own_path(.Resume)
     let path = s.path(.Resume)
-    let loading = std.path.join(s.folder, "resume.loading")
+    if occupied(path) && s.is_foreign(path) { return false }
+    // A damaged file under the shared name is reported and set aside, not passed over.
+    if !occupied(own) && occupied(shared) && !s.is_foreign(shared) { path = shared.clone() }
     try { std.sys.Fs.rename(path, loading)? } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { return false }
-            fail ResumeFailed { reason: io_reason(path, kind), kept: true }
+            if kind != .NotFound { fail ResumeFailed { reason: io_reason(path, kind), kept: true } }
+            if interrupted { fail ResumeFailed { reason: "the last resume was interrupted", kept: true } }
+            return false
         }
     }
+    // The one that this state superseded must not be what the next start resumes.
+    let other = if path == own { shared.clone() } else { own.clone() }
+    if peek_state(other) is .Some(found) && found.0.game == s.game { let _ = s.is_kept(other) }
     try { s.carry_on(loading, mut session)? } catch {
         ResumeFailed { reason, kept } => {
-            let still = kept && s.is_kept(loading)
-            if !still { remove_quietly(loading) }
-            fail ResumeFailed { reason, kept: still }
+            // If the file cannot be moved it stays under this name, and the next start keeps it.
+            if kept { let _ = s.is_kept(loading) } else { s.set_aside_quietly(loading) }
+            fail ResumeFailed { reason, kept }
         }
     }
     remove_quietly(loading)
     true
+}
+
+/// Keeps what a load that never finished left behind. Whether it was a state of this build.
+priv fn StateStore.keep_interrupted(s: StateStore, loading: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ResumeFailed } {
+    let mine = false
+    // The second name is that of older versions.
+    for left in [loading.clone(), std.path.join(s.folder, "resume.loading")] {
+        if !occupied(left) { continue }
+        if s.is_foreign(left) {
+            if left == loading { fail ResumeFailed { reason: "another build's interrupted resume is at $left", kept: true } }
+            continue
+        }
+        let readable = peek_state(left) is .Some(_)
+        try {
+            if readable {
+                s.keep(left)?
+                mine = true
+            } else { s.set_aside(left)? }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // The next load would write over this one.
+                if left == loading { fail ResumeFailed { reason: io_reason(left, kind), kept: true } }
+                std.sys.Stdio.eprintln("resume state: not kept: ${io_reason(left, kind)}")
+            }
+        }
+    }
+    mine
+}
+
+/// Moves a file that cannot be loaded out of the way.
+priv fn StateStore.set_aside(s: StateStore, from: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let time = now_ms()
+    while std.sys.Fs.exists(std.path.join(s.folder, "rejected-$time.ppstate"))? { time += 1 }
+    std.sys.Fs.rename(from, std.path.join(s.folder, "rejected-$time.ppstate"))?
+}
+
+priv fn StateStore.set_aside_quietly(s: StateStore, from: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try { s.set_aside(from)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("resume state: not set aside: ${io_reason(from, kind)}")
+    }
 }
 
 priv fn StateStore.is_kept(s: StateStore, path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -298,16 +441,18 @@ priv fn remove_quietly(path: str) needs { std.sys.Fs, std.sys.Stdio } {
 /// Goes on from the newest kept place, which stays. The resume state becomes one too. False without
 /// a kept place.
 pub fn StateStore.resume_kept(s: StateStore, mut session: Session) -> bool needs { Console, Saves, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ResumeFailed } {
-    let places = s.places()
-    if places.is_empty() { return false }
+    let newest: Option<str> = .None
+    for place in s.places() {
+        if peek_state(place.1) is .Some(found) && found.0.game == s.game { newest = .Some(place.1.clone()) }
+    }
+    let .Some(place) = newest else { return false }
     let failed: Option<ResumeFailed> = try {
-        s.carry_on(places[places.len() - 1].1, mut session)?
+        s.carry_on(place, mut session)?
         .None
     } catch { ResumeFailed { reason, kept } => .Some(ResumeFailed { reason, kept }) }
     // Refused or not, the game writes a new resume state when the player leaves. The place may run by
     // now, so a failure here cannot stop it.
-    let resume = s.path(.Resume)
-    let there = try { std.sys.Fs.exists(resume)? } catch { std.sys.IoError { .. } => false }
+    let (resume, there) = s.resume_place()
     if there { let _ = s.is_kept(resume) }
     if move failed is .Some(why) { fail ResumeFailed { reason: why.reason.clone(), kept: why.kept } }
     true
@@ -382,5 +527,138 @@ test "slots, the resume state and kept places" {
             memory.with_mutex { mut m => m.refuses = false }
         }
         assert store.places().len() == 2 && store.has_kept_place() && store.resume_kept(mut session)? && store.places().len() == 2
+    } }
+}
+
+priv fn build(revision: u8, dol_hash: str) -> GameIdentity {
+    GameIdentity { identifier: "GABC01", number: 0, revision, dol_hash: dol_hash.clone() }
+}
+
+/// A resume that fails, with whether its place is kept.
+priv fn refused_resume(store: StateStore, mut session: Session) -> Option<bool> needs { Console, Saves, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let _ = store.resume(mut session)?
+        .None
+    } catch { ResumeFailed { kept, .. } => .Some(kept) }
+}
+
+/// The files of a folder whose names start so.
+priv fn named(folder: str, start: str) -> Vec<str> needs { std.sys.Fs } {
+    try { [std.path.join(folder, e.name) for e in std.sys.Fs.list(folder)? if e.name.starts_with(start)] } catch { std.sys.IoError { .. } => Vec.new() }
+}
+
+test "other revisions and executables leave each other's states alone" {
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let memory = std.sync.Shared.new_mutex<Memory>(Memory { state: small_state(1) })
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), SmallConsole(memory) } {
+        let first = StateStore.new("/u", build(0, "0011"), "native")
+        let session = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 1_000, Arguments {})
+        first.save(.Resume, 88, [])?
+        first.save(.Slot(1), 22, [])?
+        let resume = std.sys.Fs.read("/u/states/GABC01/resume.ppstate")?
+        let slot = std.sys.Fs.read("/u/states/GABC01/slot-1.ppstate")?
+        // Another revision, and the same revision with another executable.
+        for (other, value) in [(build(1, "0022"), 2u8), (build(0, "0033"), 3)] {
+            let store = StateStore.new("/u", other, "native")
+            assert store.list() == [.None, .None, .None] && !store.resume(mut session)? && !store.resume_kept(mut session)?
+            memory.with_mutex { mut m => m.state = small_state(value) }
+            store.save(.Slot(1), value.to_u64(), [])?
+            store.save(.Resume, value.to_u64(), [])?
+            assert store.list()[0] is .Some(_) && store.read(.Slot(1))?.state == small_state(value)
+            memory.with_mutex { mut m => m.state = [] }
+            assert store.resume(mut session)? && memory.with_mutex({ mut m => m.state.clone() }) == small_state(value)
+        }
+        assert std.sys.Fs.read("/u/states/GABC01/resume.ppstate")? == resume && std.sys.Fs.read("/u/states/GABC01/slot-1.ppstate")? == slot
+        assert first.read(.Slot(1))?.header.field == 22 && first.resume(mut session)? && memory.with_mutex({ mut m => m.state.clone() }) == small_state(1)
+        // With the shared name free again, a build keeps to the file it already has.
+        let second = StateStore.new("/u", build(1, "0022"), "native")
+        std.sys.Fs.remove("/u/states/GABC01/slot-1.ppstate")?
+        assert second.read(.Slot(1))?.header.field == 2
+    } }
+}
+
+test "a slot under the shared name that cannot be read is not written over" {
+    let memory = std.sync.Shared.new_mutex<Memory>(Memory { state: small_state(1) })
+    defer std.sync.Shared.release_mutex(move memory)
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), SmallConsole(memory) } {
+        let store = StateStore.new("/u", build(0, "0011"), "native")
+        std.sys.Fs.make_dir_all("/u/states/GABC01")?
+        std.sys.Fs.write("/u/states/GABC01/slot-3.ppstate", std.bytes.of_str("half a file"))?
+        store.save(.Slot(3), 5, [])?
+        assert store.read(.Slot(3))?.header.field == 5 && std.sys.Fs.read("/u/states/GABC01/slot-3.ppstate")? == std.bytes.of_str("half a file")
+        // Both possible names are now occupied by files this build cannot verify.
+        let own = store.own_path(.Slot(3))
+        std.sys.Fs.write(own, [3u8, 5].to_vec())?
+        let refused = try {
+            store.save(.Slot(3), 6, [])?
+            false
+        } catch { StateFailed { .. } => true }
+        assert refused && std.sys.Fs.read(own)? == [3u8, 5]
+    } }
+}
+
+test "rejected and interrupted resume files stay on the disk" {
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let memory = std.sync.Shared.new_mutex<Memory>(Memory { state: small_state(1) })
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), SmallConsole(memory) } {
+        let game = build(0, "0011")
+        let store = StateStore.new("/u", game, "native")
+        let folder = "/u/states/GABC01"
+        let session = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 1_000, Arguments {})
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/resume.ppstate", std.bytes.of_str("damaged"))?
+        assert refused_resume(store, mut session) == .Some(false) && !store.resume(mut session)?
+        let rejected = named(folder, "rejected-")
+        assert rejected.len() == 1 && std.sys.Fs.read(rejected[0])? == std.bytes.of_str("damaged") && store.places().is_empty()
+        // What a load that never finished left, under this build's name and under the older one.
+        let leftovers = ["$folder/resume.${store.build_key()}.loading", "$folder/resume.loading"]
+        for i in 0..2u64 {
+            let left = leftovers[i].clone()
+            store.save(.Slot(1), 40 + i, [])?
+            std.sys.Fs.rename(store.path(.Slot(1)), left)?
+            assert refused_resume(store, mut session) == .Some(true) && !std.sys.Fs.exists(left)? && store.places().len() == i + 1
+        }
+        assert store.resume_kept(mut session)?
+        // Another build leaves an older version's leftover to the build that made it.
+        store.save(.Slot(2), 50, [])?
+        std.sys.Fs.rename(store.path(.Slot(2)), "$folder/resume.loading")?
+        let other = StateStore.new("/u", build(1, "0022"), "native")
+        assert !other.resume(mut session)? && std.sys.Fs.exists("$folder/resume.loading")? && !other.has_kept_place() && !other.resume_kept(mut session)?
+        // Its places do not crowd out another build's.
+        for i in 0..3u64 {
+            other.save(.Resume, 60 + i, [])?
+            memory.with_mutex { mut m => m.refuses = true }
+            assert refused_resume(other, mut session) == .Some(true)
+            memory.with_mutex { mut m => m.refuses = false }
+        }
+        assert store.places().len() == 4 && store.has_kept_place() && other.has_kept_place()
+    } }
+}
+
+test "resume states of older versions and both names load once" {
+    let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+    defer std.sync.Shared.release_mutex(move queue)
+    let memory = std.sync.Shared.new_mutex<Memory>(Memory { state: [] })
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null } { provide { DirectSaves(queue), SmallConsole(memory) } {
+        let game = build(0, "0011")
+        let store = StateStore.new("/u", game, "native")
+        let session = Session.new(Cards.new([.Empty, .Empty], [.None, .None]), .None, 1_000, Arguments {})
+        std.sys.Fs.make_dir_all("/u/states/GABC01")?
+        let old: Vec<u8> = [byte for byte in STATE_MAGIC]
+        old.push(1)
+        std.sys.Fs.write("/u/states/GABC01/resume.ppstate", encode_state(StateHeader { game: game.clone(), created: 1, field: 9 }, [], old))?
+        std.sys.Fs.write(store.own_path(.Resume), encode_state(StateHeader { game: game.clone(), created: 2, field: 10 }, [], small_state(4)))?
+        assert store.resume(mut session)? && memory.with_mutex({ mut m => m.state.clone() }) == small_state(4)
+        // The superseded one is a kept place now, not the next start's resume.
+        assert !store.resume(mut session)? && store.places().len() == 1
+        std.sys.Fs.write("/u/states/GABC01/resume.ppstate", encode_state(StateHeader { game: game.clone(), created: 1, field: 9 }, [], old))?
+        assert store.resume(mut session)? && memory.with_mutex({ mut m => m.state.clone() }) == old
     } }
 }

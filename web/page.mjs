@@ -3,6 +3,7 @@ import { combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay
 import { EXTENSION_REQUEST, mapGameCube, mapRemote, remoteExtension, stickByte } from "./dsu-host.mjs";
 import { probeDisc } from "./disc-range.mjs";
 import { titleDisc } from "./library.mjs";
+import { maxSlotBytes } from "./storage-format.mjs";
 import { mountShell } from "./shell.mjs";
 import { remoteCursor } from "./pointer.mjs";
 import { REST, RemoteMotion } from "./motion.mjs";
@@ -545,11 +546,16 @@ async function main() {
         if (!wakeWanted) updateWake();
     }
     document.addEventListener("visibilitychange", updateWake);
-    let persisted = false;
+    let persisted = false, temporary = false;
     const showPersistence = persistent => {
         persisted = !!persistent;
-        ui.persistence.textContent = persistent ? "Storage is persistent."
-            : "Storage is not persistent: the browser may clear saves when it runs short of space. Export storage to keep a copy.";
+        if (temporary) {
+            ui.persistence.textContent = ui.export.disabled ? "Saves last only in this tab."
+                : "Saves last only in this tab. Export storage before you close it.";
+        } else {
+            ui.persistence.textContent = persistent ? "Storage is persistent."
+                : "Your browser may clear saves when it runs short of space. Export storage to keep a copy.";
+        }
     };
     navigator.storage?.persisted?.().then(showPersistence).catch(() => {});
     let persistenceAsked = false;
@@ -848,7 +854,9 @@ async function main() {
                 }
                 ui.progressive.disabled = false;
                 ui.progressive.checked = progressiveScan(build, data.settings);
-                ui.export.disabled = ui.import.disabled = !data.persistent;
+                temporary = !data.persistent;
+                ui.export.disabled = ui.import.disabled = !(data.canTransfer ?? data.persistent);
+                showPersistence(persisted);
                 shell?.refresh();
                 ui.apply.disabled = false;
                 ui.start.disabled = !(selected || served);
@@ -1346,7 +1354,7 @@ async function main() {
         try {
             const file = ui.import.files[0];
             if (!file) return;
-            if (file.size > 64 * 1024 * 1024) throw new Error("Storage archive exceeds 64 MiB.");
+            if (file.size > maxSlotBytes) throw new Error(`Storage archive exceeds ${maxSlotBytes / 1024 / 1024} MiB.`);
             const data = await file.arrayBuffer();
             if (selected) startTiming();
             worker.postMessage({ type: "import", data: new Uint8Array(data) }, [data]);
@@ -1838,7 +1846,7 @@ async function main() {
                 calibration,
                 calibrationItems: menuItems,
                 phone: phones.info(),
-                storage: { persistent: persisted, enabled: !ui.export.disabled },
+                storage: { persistent: !temporary && persisted, enabled: !ui.export.disabled },
                 downloads: { report: !ui.report.disabled, recording: !ui.record.disabled, capture: !ui.capture.disabled },
                 saveStates: stateSlots,
                 statePictures: stateReports,

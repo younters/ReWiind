@@ -14,9 +14,17 @@ const machineSessionStubs = Object.fromEntries([
 export async function instantiate(module, files, options, host = {}) {
     const sideFiles = new Map([
         [-1, encoder.encode(JSON.stringify(options))],
-        [-2, host.wii ?? new Uint8Array()],
         [-3, host.card ?? new Uint8Array()],
     ]);
+    // Let the module choose one storage representation. Building both can cost
+    // hundreds of megabytes for a Wii library.
+    const sideFile = id => {
+        if (!sideFiles.has(id)) {
+            if (id === -6) sideFiles.set(id, host.wiiRecords);
+            if (id === -2) sideFiles.set(id, host.wii ?? new Uint8Array());
+        }
+        return sideFiles.get(id);
+    };
     let memory;
     let error, observation;
     const bytes = (address, length) => new Uint8Array(memory.buffer, address >>> 0, length);
@@ -24,7 +32,7 @@ export async function instantiate(module, files, options, host = {}) {
         const position = Number(offset);
         if (!Number.isSafeInteger(position) || position < 0) return 1;
         if (id >= 0) return files.read(id, position, output) ? 0 : 1;
-        const source = sideFiles.get(id);
+        const source = sideFile(id);
         if (!source || position + output.length > source.length) return 1;
         output.set(source.subarray(position, position + output.length));
         return 0;
@@ -32,7 +40,7 @@ export async function instantiate(module, files, options, host = {}) {
     const { exports } = await WebAssembly.instantiate(module, {
         rewiind: {
             open_file: (address, length) => files.open(decode.decode(bytes(address, length))),
-            file_size: id => BigInt(id < 0 ? (sideFiles.get(id)?.length ?? -1) : files.size(id)),
+            file_size: id => BigInt(id < 0 ? (sideFile(id)?.length ?? -1) : files.size(id)),
             read_file: (id, offset, address, length) => read(id, offset, bytes(address, length)),
             send: (kind, address, length) => {
                 const data = bytes(address, length);
@@ -70,6 +78,7 @@ export async function instantiate(module, files, options, host = {}) {
         return status;
     };
     checked(exports.rewiind_init());
+    sideFiles.clear();
     return {
         step: () => !!checked(exports.rewiind_step()),
         finish: () => checked(exports.rewiind_command(0)),

@@ -5,6 +5,7 @@ import {
 } from "./gamepads.mjs";
 import { addGame, addedGames, removeGame } from "./library.mjs";
 import { hasKeptPlace } from "./states.mjs";
+import { collectSite, restoreSite } from "./storage-format.mjs";
 import { mapRemote } from "./dsu-host.mjs";
 import { phoneHost } from "./phone-host.mjs";
 import { POINTER } from "./phone-link.mjs";
@@ -67,30 +68,12 @@ function keep(key, value) {
     try { localStorage.setItem(key, value); } catch { /* this visit only */ }
 }
 
-// Site-wide storage for Options → Data management: every title's OPFS record (the machine
-// worker's two slots, copied as they are) and the site's `rewiind-*` preferences in one file.
+// Site-wide storage for Options → Data management: each title's latest saved data
+// and the site's `rewiind-*` preferences in one file.
 // Added discs stay out (they are large and kept apart), and so does their list.
 const STORAGE_FORMAT = "rewiind-site-storage";
-const toBase64 = bytes => {
-    let text = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return btoa(text);
-};
-const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 async function exportSite() {
-    const root = await navigator.storage.getDirectory();
-    const scopes = {};
-    for await (const [name, handle] of root.entries()) {
-        if (handle.kind !== "directory" || name === "rewiind-games") continue;
-        const files = {};
-        for (const slot of ["storage-a", "storage-b"]) {
-            try {
-                const file = await (await handle.getFileHandle(slot)).getFile();
-                if (file.size) files[slot] = toBase64(new Uint8Array(await file.arrayBuffer()));
-            } catch { /* not a title's storage */ }
-        }
-        if (Object.keys(files).length) scopes[name] = files;
-    }
+    const scopes = await collectSite(await navigator.storage.getDirectory());
     const local = {};
     for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
@@ -106,24 +89,14 @@ async function exportSite() {
 }
 async function importSite(file) {
     const archive = JSON.parse(await file.text());
-    if (archive?.format !== STORAGE_FORMAT || archive.version !== 1 || typeof archive.scopes !== "object") {
+    if (archive?.format !== STORAGE_FORMAT || archive.version !== 1) {
         throw new Error("This isn't a ReWiind site storage file.");
     }
-    const root = await navigator.storage.getDirectory();
-    for (const [name, files] of Object.entries(archive.scopes)) {
-        if (!/^[\w.-]+$/.test(name) || name === "rewiind-games") continue;
-        const dir = await root.getDirectoryHandle(name, { create: true });
-        for (const slot of ["storage-a", "storage-b"]) {
-            const handle = await dir.getFileHandle(slot, { create: true });
-            const writable = await handle.createWritable();
-            await writable.write(typeof files[slot] === "string" ? fromBase64(files[slot]) : new Uint8Array());
-            await writable.close();
-        }
-    }
+    const count = await restoreSite(await navigator.storage.getDirectory(), archive.scopes);
     for (const [key, value] of Object.entries(archive.local ?? {})) {
         if (key.startsWith("rewiind-") && key !== "rewiind-added" && typeof value === "string") keep(key, value);
     }
-    return Object.keys(archive.scopes).length;
+    return count;
 }
 
 /**

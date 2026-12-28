@@ -44,6 +44,9 @@ A negative file handle selects one of these buffers. The host supplies it direct
 | −3 | Memory card A image, raw (browser session) |
 | −4 | Boot ROM when the machine session requests one |
 | −5 | Save state to load or resume with `rewiind_command(5)` or `rewiind_command(7)` |
+| −6 | Optional Wii storage with raw file contents, used at browser startup |
+
+For handle −6, prefix each part with its length in bytes as an unsigned 32-bit big-endian integer. The first part is the JSON array used for −2, with empty arrays for `File.contents` and `SparseFile.prefix`. Each file or sparse file contributes one more part containing those bytes, in array order. Include a zero-length part for an empty file. Directories have no payload. A host that only implements −2 returns −1 for the size of −6, and the module reads the JSON array instead.
 
 The first argument to `send` identifies the payload.
 

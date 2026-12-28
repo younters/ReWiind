@@ -1,0 +1,408 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, PAUSED } from "../web/shared.mjs";
+import { allocateHidRing } from "../web/hid-ring.mjs";
+import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
+import { openStorage } from "../web/storage.mjs";
+import { decodeStorage } from "../web/storage-format.mjs";
+import { FakeFolder, installOpfs, slotFile } from "./fake-opfs.mjs";
+import { install } from "./fake-machine.mjs";
+
+install();
+
+const build = { id: "GQAE01", scope: "demo", module: "demo", discNumber: 0, revision: 0, console: "GameCube" };
+const game = { identifier: "GQAE01", number: 0 };
+const state = (fill, size) => slotFile(game, fill, size);
+
+async function open() {
+    const root = installOpfs();
+    const dir = await root.getDirectoryHandle("demo", { create: true });
+    const states = await openStates(dir, build);
+    const folder = (await dir.getDirectoryHandle("states")).children.get("GQAE01");
+    return { root, dir, states, folder };
+}
+
+const bytesOf = async (states, name) => (await states.readState(name))?.bytes;
+const names = folder => [...folder.children.keys()];
+
+// The failures a write can meet, set on whichever file it goes to.
+const faults = {
+    "partial write then quota": { write: 40 },
+    "trailer cut short": { write: state(2, 512).length + 5 },
+    "truncate error": { truncate: true },
+    "flush error": { flush: 0 },
+    "trailer flush error": { flush: 1 },
+};
+
+for (const [label, fail] of Object.entries(faults)) {
+    test(`a slot keeps its state after a ${label}, over several saves and a reopening`, async () => {
+        const { dir, states, folder } = await open();
+        let good = state(1, 512);
+        await states.writeState("slot-1", good);
+        for (let round = 0; round < 3; round++) {
+            const [time] = await states.stateTimes(1);
+            await states.writePicture(1, time, Uint8Array.of(7));
+            // Both files, so that the target is among them.
+            await folder.getFileHandle("slot-1.ppstate", { create: true });
+            for (const name of ["slot-1.ppstate", "slot-1.b.ppstate"]) folder.children.get(name).fail = { ...fail };
+            await assert.rejects(states.writeState("slot-1", state(2, 512)), { name: "QuotaExceededError" });
+            for (const name of ["slot-1.ppstate", "slot-1.b.ppstate"]) folder.children.get(name).fail = {};
+            const reopened = await openStates(dir, build);
+            assert.deepEqual(await bytesOf(reopened, "slot-1"), good);
+            assert.deepEqual(await reopened.stateTimes(1), [time]);
+            assert.deepEqual(await reopened.readPicture(1, time), Uint8Array.of(7));
+            good = state(3 + round, 512);
+            await reopened.writeState("slot-1", good);
+            assert.deepEqual(await bytesOf(states, "slot-1"), good);
+        }
+    });
+
+    test(`the resume writer keeps the last state after a ${label}`, async () => {
+        const { states, folder } = await open();
+        await states.writeState("resume", state(1, 512));
+        const writer = await states.stateWriter("resume");
+        for (const name of ["resume.ppstate", "resume.b.ppstate"]) folder.children.get(name).fail = { ...fail };
+        assert.throws(() => writer.write(state(2, 512)), { name: "QuotaExceededError" });
+        writer.close();
+        assert.deepEqual(await bytesOf(states, "resume"), state(1, 512));
+    });
+}
+
+test("a failed first save of a slot leaves it empty", async () => {
+    const { states, folder } = await open();
+    (await folder.getFileHandle("slot-2.b.ppstate", { create: true })).fail = { write: 40 };
+    await assert.rejects(states.writeState("slot-2", state(1)));
+    assert.equal(await states.readState("slot-2"), undefined);
+    assert.deepEqual(await states.stateTimes(2), [null, null]);
+});
+
+test("slots from before are read, replaced and removed", async () => {
+    const { states, folder } = await open();
+    const legacy = await (await folder.getFileHandle("slot-1.ppstate", { create: true })).createSyncAccessHandle();
+    legacy.write(state(1), { at: 0 });
+    legacy.close();
+    assert.deepEqual(await bytesOf(states, "slot-1"), state(1));
+    for (const fill of [2, 3, 4]) {
+        await states.writeState("slot-1", state(fill));
+        assert.deepEqual(await bytesOf(states, "slot-1"), state(fill));
+    }
+    await states.removeState("slot-1");
+    assert.equal(await states.readState("slot-1"), undefined);
+    assert.deepEqual(names(folder).filter(name => name.startsWith("slot-1")), []);
+});
+
+test("states shared by all games move to the game's folder, even after a cut-off copy", async () => {
+    const root = installOpfs();
+    const dir = await root.getDirectoryHandle("demo", { create: true });
+    const shared = await dir.getDirectoryHandle("states", { create: true });
+    const put = async (folder, name, bytes) => {
+        const handle = await (await folder.getFileHandle(name, { create: true })).createSyncAccessHandle();
+        handle.write(bytes, { at: 0 });
+        handle.close();
+    };
+    await put(shared, "slot-1.ppstate", state(1));
+    await put(await shared.getDirectoryHandle("GQAE01", { create: true }), "slot-1.ppstate", state(1).subarray(0, 30));
+    const states = await openStates(dir, build);
+    assert.deepEqual(await bytesOf(states, "slot-1"), state(1));
+    assert.equal(shared.children.has("slot-1.ppstate"), false);
+});
+
+test("kept places: only whole ones, old names too, the newest two", async () => {
+    const { states, folder } = await open();
+    const old = await (await folder.getFileHandle("kept-5.ppstate", { create: true })).createSyncAccessHandle();
+    old.write(state(1), { at: 0 });
+    old.close();
+    assert.deepEqual(await states.readPlace(), state(1));
+
+    folder.full = () => true;
+    await assert.rejects(states.keepPlace(state(2)), { name: "QuotaExceededError" });
+    folder.full = () => false;
+    // A tab closed in the middle of keeping a place.
+    await folder.getFileHandle("kept-9999999999999.c.ppstate", { create: true });
+    assert.deepEqual(await states.readPlace(), state(1));
+    assert.equal(await hasKeptPlace("demo", build), true);
+
+    await states.keepPlace(state(2));
+    await states.keepPlace(state(2));
+    assert.deepEqual(await states.readPlace(), state(2));
+    await states.keepPlace(state(3));
+    assert.deepEqual(await states.readPlace(), state(3));
+    const whole = names(folder).filter(name => name.startsWith("kept-") && folder.children.get(name).data.length);
+    assert.equal(whole.length, 2);
+    assert.equal(await states.keepPlace(Uint8Array.of(1, 2, 3)), false);
+});
+
+test("memory states offer the same calls", async () => {
+    const states = memoryStates();
+    assert.equal(await states.keepPlace(state(1)), true);
+    assert.deepEqual(await states.readPlace(), state(1));
+    await states.markResume(4);
+    assert.equal(await states.resumeAttempted(4), true);
+});
+
+test("the storage interface carries the state calls", async () => {
+    installOpfs();
+    const storage = await openStorage("demo", "demo", build);
+    await storage.writeState("slot-1", state(1));
+    assert.deepEqual(await bytesOf(storage, "slot-1"), state(1));
+    storage.close();
+});
+
+// The machine worker over the fake OPFS and guest.
+
+Object.assign(globalThis, {
+    FileReaderSync: class {},
+    self: { location: { href: "https://example.invalid/titles/demo/machine-worker.mjs" } },
+});
+let instances = 0;
+// Each worker's tick channel, closed with its page so that the test process can end.
+const channels = [];
+globalThis.MessageChannel = class extends MessageChannel {
+    constructor() {
+        super();
+        channels.push(this);
+    }
+};
+
+async function until(condition) {
+    for (let i = 0; i < 400; i++) {
+        if (await condition()) return;
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail("timed out");
+}
+
+/** A page load: a fresh worker over the stored files. `close` ends it as closing the tab does. */
+async function launch(root, { resume = true, earlier = false, autoResume = true, offline = false, refuse = false } = {}) {
+    const messages = [];
+    const fake = globalThis.fakeMachine = { stops: [], loaded: [], refuse, state: () => state(9) };
+    globalThis.postMessage = message => messages.push(message);
+    globalThis.fetch = async () => offline ? new Response("", { status: 503 })
+        : new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), { headers: { "content-type": "application/wasm" } });
+    await import(`../web/machine-worker.mjs?${++instances}`);
+    const onmessage = globalThis.self.onmessage;
+    const send = data => onmessage({ data });
+    const control = new SharedArrayBuffer(4 * CONTROL_WORDS);
+    await send({
+        type: "setup", control, input: new SharedArrayBuffer(INPUT_BYTES), audio: new SharedArrayBuffer(4 * AUDIO_WORDS),
+        hidIn: allocateHidRing(), hidOut: allocateHidRing(), build, resume, earlier, autoResume,
+    });
+    const statuses = () => messages.filter(m => m.type === "states-status").map(m => m.status);
+    return {
+        fake, messages, send, statuses,
+        pause() { Atomics.store(new Int32Array(control), PAUSED, 1); },
+        async start() {
+            await send({ type: "start", files: [{ path: "demo.iso", file: new File(["test"], "demo.iso") }], options: { console: "GameCube" } });
+        },
+        async close() {
+            for (const stop of fake.stops) stop();
+            Atomics.store(new Int32Array(control), PAUSED, 0);
+            await new Promise(resolve => setTimeout(resolve, 40));
+            for (const channel of channels.splice(0)) channel.port1.close();
+            // The browser releases a closed page's files.
+            const release = folder => {
+                for (const child of folder.children.values()) {
+                    if (child instanceof FakeFolder) release(child);
+                    else child.locked = false;
+                }
+            };
+            release(root);
+        },
+    };
+}
+
+async function withResume(bytes = state(1)) {
+    const opened = await open();
+    await opened.states.writeState("resume", bytes);
+    return opened;
+}
+
+test("an unavailable browser store allows a session backup without claiming persistence", async () => {
+    const root = installOpfs();
+    navigator.storage.getDirectory = async () => { throw new Error("Storage disabled"); };
+    const page = await launch(root);
+    try {
+        assert.ok(page.messages.some(m => m.type === "notice" && m.message.includes("Export")));
+        const initial = page.messages.find(m => m.type === "settings");
+        assert.equal(initial.persistent, false);
+        assert.equal(initial.canTransfer, true);
+        page.fake.card = Uint8Array.of(4, 2);
+        await page.start();
+        await page.send({ type: "export" });
+        const backup = page.messages.find(m => m.type === "archive").data;
+        assert.deepEqual(decodeStorage("demo", backup).state.card, page.fake.card);
+        page.fake.card = undefined;
+        await page.send({ type: "import", data: backup });
+        const restored = page.messages.filter(m => m.type === "settings").at(-1);
+        assert.notEqual(initial, restored);
+        assert.equal(restored.persistent, false);
+        assert.equal(restored.canTransfer, true);
+        assert.ok(!page.messages.some(m => m.type === "error"));
+    } finally {
+        await page.close();
+    }
+});
+
+test("running out of space keeps the game running and export includes the pending card", async () => {
+    const { root, dir } = await open();
+    const page = await launch(root);
+    const slot = await dir.getFileHandle("storage-b");
+    slot.fail.write = 0;
+    try {
+        page.fake.card = Uint8Array.of(3);
+        await page.start();
+        page.pause();
+        await until(() => page.messages.some(m => m.type === "notice" && m.message.includes("export")));
+        await page.send({ type: "export" });
+        const exported = page.messages.find(m => m.type === "archive");
+        assert.deepEqual(decodeStorage("demo", exported.data).state.card, page.fake.card);
+        assert.ok(!page.messages.some(m => m.type === "error"));
+        assert.equal(page.messages.filter(m => m.type === "notice" && m.message.includes("export")).length, 1);
+        slot.fail = {};
+        await page.send({ type: "export" });
+        assert.deepEqual(decodeStorage("demo", slot.data).state.card, page.fake.card);
+        assert.ok(page.messages.some(m => m.type === "notice" && m.message.includes("has been saved")));
+    } finally {
+        await page.close();
+    }
+});
+
+test("a failed download, then quitting and closing, leaves the resume state", async () => {
+    const { root, states } = await withResume();
+    for (const options of [{ offline: true }, { offline: true, resume: false }, { offline: true, earlier: true }]) {
+        const page = await launch(root, options);
+        await page.start();
+        assert.ok(page.messages.some(m => m.type === "error" && m.message.includes("503")), "launch failed");
+        await page.send({ type: "state", op: "quit" });
+        await page.close();
+        assert.deepEqual(await bytesOf(states, "resume"), state(1));
+    }
+    // Closing before Start, and with no disc.
+    await (await launch(root)).close();
+    const page = await launch(root);
+    await page.start();
+    assert.deepEqual(page.fake.loaded, [state(1)]);
+    await page.close();
+});
+
+test("quitting keeps the new place, and the next launch resumes it", async () => {
+    const { root, states } = await withResume();
+    let page = await launch(root);
+    await page.start();
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+    page = await launch(root);
+    await page.start();
+    assert.deepEqual(page.fake.loaded, [state(9)]);
+    await page.close();
+});
+
+test("a state that was loaded and never followed is kept, not loaded again", async () => {
+    const { root, states } = await withResume();
+    let page = await launch(root);
+    await page.start();
+    await page.close();
+
+    page = await launch(root);
+    await page.start();
+    assert.deepEqual(page.fake.loaded, []);
+    assert.deepEqual(page.statuses(), ["The game started fresh. Your place is kept."]);
+    assert.equal(await states.readState("resume"), undefined);
+    assert.deepEqual(await states.readPlace(), state(1));
+    await page.close();
+});
+
+test("with no room to keep a place, the resume state is not written over", async () => {
+    const { root, states, folder } = await withResume();
+    folder.full = name => name.startsWith("kept-");
+    for (const options of [{ refuse: true }, {}]) {
+        const page = await launch(root, options);
+        await page.start();
+        assert.deepEqual(page.fake.loaded, []);
+        await page.send({ type: "state", op: "quit" });
+        await page.close();
+        assert.deepEqual(await bytesOf(states, "resume"), state(1));
+    }
+});
+
+test("a refused state in an unknown format stays in place through quit", async () => {
+    const unknown = Uint8Array.of(3, 7, 8);
+    const { root, states } = await withResume(unknown);
+    const page = await launch(root, { refuse: true });
+    try {
+        await page.start();
+        assert.ok(page.statuses().some(status => status.includes("still saved")));
+        await page.send({ type: "state", op: "quit" });
+    } finally {
+        await page.close();
+    }
+    assert.deepEqual(await bytesOf(states, "resume"), unknown);
+});
+
+for (const fault of ["read", "writer"]) {
+    test(`a resume ${fault} failure leaves the file alone and warns the player`, async () => {
+        const { root, states, folder } = await withResume();
+        const file = await folder.getFileHandle("resume.b.ppstate");
+        if (fault === "read") file.getFile = async () => { throw new Error("read failed"); };
+        else file.locked = true;
+        const page = await launch(root);
+        try {
+            await page.start();
+            assert.ok(page.messages.some(m => m.type === "notice" && m.message.includes("Automatic resume")));
+            assert.deepEqual(page.fake.loaded, []);
+            await page.send({ type: "state", op: "quit" });
+        } finally {
+            await page.close();
+            if (fault === "read") delete file.getFile;
+        }
+        assert.deepEqual(await bytesOf(states, "resume"), state(1));
+    });
+}
+
+test("a refused state becomes a kept place and the game starts fresh", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root, { refuse: true });
+    await page.start();
+    await until(() => page.statuses().length);
+    assert.deepEqual(page.statuses(), ["Couldn't resume, so the game started fresh. Your place is kept."]);
+    assert.deepEqual(await states.readPlace(), state(1));
+    assert.equal(await states.readState("resume"), undefined);
+    await page.close();
+});
+
+test("a fresh launch discards the resume state once the game runs", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root, { resume: false });
+    assert.deepEqual(await bytesOf(states, "resume"), state(1));
+    await page.start();
+    assert.equal(await states.readState("resume"), undefined);
+    assert.deepEqual(page.fake.loaded, []);
+    await page.close();
+});
+
+test("starting over from the running game discards the resume state", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root);
+    await page.start();
+    await page.send({ type: "state", op: "fresh" });
+    assert.equal(await states.readState("resume"), undefined);
+    await page.close();
+});
+
+test("an earlier place loads the older state and keeps the resume state beside it", async () => {
+    const { root, states } = await withResume(state(2));
+    await states.keepPlace(state(1));
+    let page = await launch(root, { earlier: true, offline: true });
+    await page.start();
+    await page.close();
+    assert.deepEqual(await states.readPlace(), state(1));
+    assert.deepEqual(await bytesOf(states, "resume"), state(2));
+
+    page = await launch(root, { earlier: true });
+    await page.start();
+    assert.deepEqual(page.fake.loaded, [state(1)]);
+    assert.deepEqual(await states.readPlace(), state(2));
+    assert.equal(await states.readState("resume"), undefined);
+    await page.close();
+});

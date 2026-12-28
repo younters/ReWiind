@@ -177,4 +177,12 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 | macOS | `~/Library/Application Support/ReWiind` |
 | Windows | `%APPDATA%\ReWiind` |
 
+## Saves and recovery
+
+Use **Save data → Back up everything** in the library before switching versions. Use a game’s own save feature for progress you want to carry between releases. Save slots and resume points depend on the game revision and executable.
+
+If a slot looks empty after you switch revisions, open the original disc again. ReWiind keeps each version’s slots separate when their names would collide. If a game couldn’t resume, look for **Earlier place** on its library page. An unreadable resume file may be set aside in the game’s `states` folder under a name beginning with `rejected-`.
+
+If a drive fills up or disconnects, free some space or reconnect it before quitting. ReWiind retries pending writes. If it still can’t save, check the path in the error message. A recovery copy may be in `unwritten` beside the save, in `Recovered Saves` in the user data folder, or in a card file ending in `.unsaved`. Keep the original and the copy until you’ve checked both. ReWiind doesn’t restore these files automatically.
+
 If a game fails, include the ReWiind version, your OS and GPU, the game ID and what you did. Leave private paths, keys, game images and compiled game files out of public reports.

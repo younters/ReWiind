@@ -1,0 +1,34 @@
+// Stands in for web/machine.mjs under the machine worker: a guest that only records what the
+// worker asks of it. `globalThis.fakeMachine` steers it and `install` puts it in place.
+import { register } from "node:module";
+
+export const encoder = new TextEncoder();
+export class DiscError extends Error {}
+
+export async function instantiate(module, source, options, host) {
+    const fake = globalThis.fakeMachine;
+    let cycles = 0, stopped = false;
+    fake.stops.push(() => { stopped = true; });
+    return {
+        step: () => { cycles += 1000; return !stopped; },
+        finish() {}, save() { if (fake.card) host.send(6, fake.card); }, report() {}, record() {},
+        saveState: () => host.send(15, fake.state()),
+        saveStateNow: () => host.send(15, fake.state()),
+        loadState(bytes) {
+            if (fake.refuse) throw new Error("refused");
+            fake.loaded.push(bytes.slice());
+        },
+        displayAspect() {}, calibrate() {}, observe() {}, memoryBytes: () => 0,
+        metric: index => index === 4 ? 1000 : index === 0 ? cycles : 0,
+        realRemote: () => 0, realPoll() {},
+    };
+}
+
+export function install() {
+    const hook = `export function resolve(specifier, context, next) {
+        if (specifier === "./machine.mjs" && context.parentURL?.includes("/machine-worker.mjs"))
+            return { url: ${JSON.stringify(import.meta.url)}, shortCircuit: true };
+        return next(specifier, context);
+    }`;
+    register(`data:text/javascript,${encodeURIComponent(hook)}`);
+}
