@@ -125,33 +125,40 @@ class Radio:
                 logging.info("Reconnect failed (%s). Select Sync Wii Remote to retry.", type(exc).__name__)
 
     async def connect(self):
-        # A Remote in sync mode advertises a gamepad/joystick device class.
-        candidates = asyncio.Queue()
+        # Prioritize HID devices, but require the exact model name for all classes.
+        candidates = asyncio.PriorityQueue()
+        checked = set()
         answers = peripherals = 0
         def found(address, cod, *_):
             nonlocal answers, peripherals
             answers += 1
             if (cod & 0x1f00) == 0x0500:
                 peripherals += 1
-                logging.info("Peripheral responded, checking model")
-                candidates.put_nowait(address)
+            if address not in checked:
+                checked.add(address)
+                logging.info("Checking model (device class 0x%06x)", cod)
+                candidates.put_nowait(((cod & 0x1f00) != 0x0500, answers, address))
 
         self.device.on(self.device.EVENT_INQUIRY_RESULT, found)
         try:
             while True:
-                await self.device.start_discovery()
-                try:
-                    address = await candidates.get()
-                finally:
-                    await self.device.stop_discovery()
+                if candidates.empty():
+                    await self.device.start_discovery()
+                    try:
+                        _, _, address = await candidates.get()
+                    finally:
+                        await self.device.stop_discovery()
+                else:
+                    _, _, address = candidates.get_nowait()
                 try:
                     name = await asyncio.wait_for(self.device.request_remote_name(address), 4)
                 except Exception as exc:
+                    checked.discard(address)
                     logging.info("Remote name unavailable (%s)", type(exc).__name__)
                     continue
                 if name in NAMES:
                     break
-                logging.info("Peripheral name did not match a Wii Remote")
+                logging.info("Device name did not match a Wii Remote")
         finally:
             self.device.remove_listener(self.device.EVENT_INQUIRY_RESULT, found)
             logging.info("Search ended with %d replies, %d peripheral replies", answers, peripherals)

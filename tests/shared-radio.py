@@ -24,6 +24,18 @@ async def test(folder):
     event = hci.HCI_Inquiry_Result_Event([hci.Address.ANY], [1], [0], [0], [0x2504], [0])
     host.on_hci_event_packet(hci.HCI_Packet.from_bytes(bytes(event)))
     assert answers == [0x2504]
+
+    # Misclassified models are eligible, unrelated devices never get a connection.
+    from unittest.mock import AsyncMock
+    simulated = Radio(device)
+    device.start_discovery = AsyncMock(side_effect=lambda: [
+        device.emit(device.EVENT_INQUIRY_RESULT, addr, 0, None, 0)
+        for addr in ("other", "remote")])
+    device.stop_discovery = AsyncMock()
+    device.request_remote_name = AsyncMock(side_effect=["Other", "Nintendo RVL-CNT-01"])
+    simulated.open_channels = AsyncMock()
+    await asyncio.wait_for(simulated.connect(), 1)
+    simulated.open_channels.assert_awaited_once_with("remote", "Nintendo RVL-CNT-01")
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True)
     output = folder / "radio.so"
     subprocess.run(["cc", "-std=gnu17", "-fPIC", "-shared", "-Wall", "-Werror",
