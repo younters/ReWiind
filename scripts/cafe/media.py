@@ -418,6 +418,8 @@ def audio_faults(seed):
                 if rng.random() < 0.9:
                     args[1] = rng.choice(places[:8:2]) if name.endswith(pointers) else rng.choice((0, 1, 1, 2, 40))
                     args[2:4] = rng.choice((0, 1)), rng.choice((BLOCK, SENDS))
+            if name == "MIXInitInputControl":
+                args[2] = 0 if args[2] in (0, BLOCK) else 9  # The reference mutes with bit 0.
             if name == "AXSetVoiceSrc" and args[1] in places:
                 args[1] = RATE  # The reference refuses rates above eight.
             if name in ("AXSetVoiceAdpcm", "AXSetVoiceAdpcmLoop") and args[1] in (SOURCE, SOURCE + 8, BLOCK, BLOCK + 2, AREA, AREA + 4, OFFSETS):
