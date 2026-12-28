@@ -17,6 +17,30 @@ kernel void untile_raw(device uchar* rows [[buffer(0)]], device const uchar* gue
     if (j.bytes < 4u) { for (uint b = 0u; b < j.bytes; b++) rows[i * j.bytes + b] = guest[at + b]; return; }
     for (uint b = 0u; b < j.bytes; b += 4u) *(device uint*)(rows + i * j.bytes + b) = *(device const uint*)(guest + at + b);
 }
+// Metal rewrites some bits even when it only copies: a packed float that is no number becomes one
+// certain pattern, and the lowest signed fraction the one above it.
+static inline uint altered(uint w, uint kind) {
+    if (kind == 1u) {
+        if ((w & 0x7c0u) == 0x7c0u && (w & 0x3fu) != 0u) w = (w & ~0x7ffu) | 0x7e0u;
+        if ((w & 0x3e0000u) == 0x3e0000u && (w & 0x1f800u) != 0u) w = (w & ~0x3ff800u) | 0x3f0000u;
+        if ((w & 0xf8000000u) == 0xf8000000u && (w & 0x7c00000u) != 0u) w = (w & 0x3fffffu) | 0xfc000000u;
+        return w;
+    }
+    if (kind == 2u) { for (uint b = 0u; b < 32u; b += 8u) if (((w >> b) & 255u) == 128u) w += 1u << b; return w; }
+    for (uint b = 0u; b < 32u; b += 16u) if (((w >> b) & 65535u) == 32768u) w += 1u << b;
+    return w;
+}
+kernel void tile_kept(device const uint* rows [[buffer(0)]], device uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], device const uint* kept [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] + j.shift, n = j.bytes / 4u;
+    if (!inside(at, j, j.bytes)) return;
+    bool same = true;
+    for (uint k = 0u; k < n; k++) same = same && altered(kept[i * n + k], j.pad) == rows[i * n + k];
+    for (uint k = 0u; k < n; k++) guest[at / 4u + k] = same ? kept[i * n + k] : rows[i * n + k];
+}
+kernel void untile_kept(device uint* rows [[buffer(0)]], device const uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], device uint* kept [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint at = table[i] / 4u, n = j.bytes / 4u;
+    for (uint k = 0u; k < n; k++) { uint w = guest[at + k]; rows[i * n + k] = w; kept[i * n + k] = w; }
+}
 kernel void tile_depth(device const float* rows [[buffer(0)]], device uint* guest [[buffer(1)]], device const uint* table [[buffer(2)]], constant Job& j [[buffer(3)]], device const uchar* held [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     uint at = table[i] + j.shift;
     if (!inside(at, j, 4u)) return;
@@ -70,7 +94,12 @@ kernel void untile_small(device uchar4* rows [[buffer(0)]], device const uchar* 
 }
 "
 
-const KERNELS: [str; 10] = ["tile_raw", "untile_raw", "tile_depth", "untile_depth", "tile_short", "untile_short", "tile_half", "untile_half", "tile_small", "untile_small"]
+const KERNELS: [str; 12] = ["tile_raw", "untile_raw", "tile_depth", "untile_depth", "tile_short", "untile_short", "tile_half", "untile_half", "tile_small", "untile_small", "tile_kept", "untile_kept"]
+
+const ORIGINAL: u64 = 10
+
+/// How Metal alters the bits of a format, for `altered`, or zero if it leaves all of them alone.
+fn alters(format: u64) -> u32 { match format { 92 => 1, 72 => 2, 62 | 112 => 3, _ => 0 } }
 
 /// The first of the two programs for a surface, or nothing when the CPU has to rearrange it.
 fn kernel(s: Surface) -> Option<u64> {
@@ -145,7 +174,7 @@ fn Gpu.rearrange(mut g: Gpu, i: u64, program: u64, guest: Place, base: u32, size
     let p = image.level.main
     let table = g.table(image)?
     let state = g.kernel_state(program)?
-    let words: Vec<u32> = [image.storage.base.wrapping_sub(base), size, p.format.bytes(), 0]
+    let words: Vec<u32> = [image.storage.base.wrapping_sub(base), size, p.format.bytes(), alters(g.surfaces[i].how.format)]
     let fields = p.format.fields()
     for f in fields { words.push(f.0) }
     for f in fields { words.push(((1u64 << f.1.to_u64()) - 1).to_u32()) }
@@ -181,6 +210,9 @@ fn Gpu.gather(mut g: Gpu, i: u64, guest: Place, base: u32, size: u32) needs { me
     g.say_copy(COPY_OUT, rows, 0, row, extent, object, 0, if how.way == .Apart { 1 } else { 0 })
     if held is .Some(o) { g.say_copy(COPY_OUT, o, 0, extent.width, extent, object, 0, 2) }
     g.end_encoder()
+    // What no draw touched goes on with the bits it came with.
+    let kept = g.surfaces[i].kept
+    if !kept.is_nil() { program = ORIGINAL; held = .Some(kept) }
     g.rearrange(i, program, guest, base, size, held)?
 }
 
@@ -197,9 +229,14 @@ fn Gpu.scatter(mut g: Gpu, i: u64, guest: Place) needs { metal.Sys, Calls, std.s
     let rows = g.scratch(0, len)?
     let held: Option<metal.Obj> = .None
     if how.way == .Apart { held = .Some(g.scratch(1, extent.width * extent.height)?) }
+    if alters(how.format) != 0 {
+        if g.surfaces[i].kept.is_nil() { g.surfaces[i].kept = metal.Sys.new_buffer(g.device.object, len, 32) ?? metal.NIL }
+        if !g.surfaces[i].kept.is_nil() { program = ORIGINAL; held = .Some(g.surfaces[i].kept) }
+    }
     g.rearrange(i, program + 1, guest, storage.base, storage.size, held)?
     g.blit()
     g.say_copy(COPY_IN, rows, 0, row, extent, object, 0, if how.way == .Apart { 1 } else { 0 })
+    if how.way != .Apart { held = .None }
     if held is .Some(o) { g.say_copy(COPY_IN, o, 0, extent.width, extent, object, 0, 2) }
     g.end_encoder()
 }
