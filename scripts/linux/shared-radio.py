@@ -57,12 +57,12 @@ class ClassicDevice(Device):
     async def start_discovery(self, auto_restart=True):
         # Keep auto-restarts in the same mode as the initial inquiry.
         await self.send_sync_command(hci.HCI_Write_Inquiry_Mode_Command(
-            inquiry_mode=hci.HCI_STANDARD_INQUIRY_MODE))
+            inquiry_mode=hci.HCI_INQUIRY_WITH_RSSI_MODE))
         await self.send_async_command(hci.HCI_Inquiry_Command(
             lap=hci.HCI_GENERAL_INQUIRY_LAP, inquiry_length=8, num_responses=0))
         self.auto_restart_inquiry = auto_restart
         self.discovering = True
-        logging.info("Classic inquiry started")
+        logging.info("Classic inquiry started (RSSI, mode 1)")
 
 
 class Radio:
@@ -246,8 +246,12 @@ class Radio:
 
 
 async def main(args):
-    config = DeviceConfiguration(name="ReWiind", classic_enabled=True, le_enabled=False,
-                                 classic_accept_any=False, discoverable=False, connectable=False)
+    # Match the console's Classic page scan and device class. Keep unsolicited
+    # peers out: this host connects only to a Remote identified during SYNC.
+    config = DeviceConfiguration(name="Wii", class_of_device=0x000448,
+                                 classic_enabled=True, le_enabled=False,
+                                 classic_interlaced_scan_enabled=True,
+                                 classic_accept_any=False, discoverable=False, connectable=True)
     async with await open_transport(transport_for(args.adapter)) as transport:
         host = ClassicHost(controller_source=transport.source, controller_sink=transport.sink)
         device = ClassicDevice(config=config, host=host)
@@ -256,6 +260,10 @@ async def main(args):
         logging.info("Dedicated Bluetooth adapter ready")
         try:
             if args.probe:
+                cod = await device.send_sync_command(hci.HCI_Read_Class_Of_Device_Command())
+                page = await device.send_sync_command(hci.HCI_Read_Page_Scan_Type_Command())
+                logging.info("Device class 0x%06x, page scan type %d, connectable=%s",
+                             cod.class_of_device, page.page_scan_type, device.connectable)
                 await device.start_discovery()
                 await asyncio.sleep(1)
                 await device.stop_discovery()
