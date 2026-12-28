@@ -18,6 +18,8 @@ FREE = DATA + 0x10000
 HOLE = 0x0F000000
 SECOND = 62_156_250
 USER = 0x80000001
+# Functions from here on are not in the first reference.
+SINCE = 0x01022100
 cases = []
 
 
@@ -410,7 +412,7 @@ def random_accounts(seed):
     modules = [("nn_boss",), ("nn_fp", "nn_nfp", "nn_act"), ("nn_olv",), ("nn_boss", "nn_fp", "nn_olv")][seed % 4]
     r = random.Random(seed)
     # Destroying the shared objects or allocating in a loop would end most programs early.
-    names = [k for k in symbols(*modules) if ":__dt__" not in k and "Finalize" not in k or r.random() < .1]
+    names = [k for k in symbols(*modules) if SLOTS[k] < SINCE and (":__dt__" not in k and "Finalize" not in k or r.random() < .1)]
     sweep("accounts", names, places, [0, 0, 1, 1, 2, 4, 5, 96, 100, 112, USER, 0xFFFFFFFF], seed, 60, prepare, routines=targets, ranges=((FREE, 0x100),))
 
 
