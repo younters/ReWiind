@@ -56,6 +56,7 @@ This opens a window with both screens, or one window for each, plays their sound
 | `--storage FOLDER` | Keep the saves here. The default is `Wii U` in the ReWiind folder. |
 | `--config FILE` | Take the key and controller bindings and the volume from this file instead of the Wii settings. |
 | `--volume N`, `--mute`, `--no-audio` | Loudness from 0 to 1, silence, or no sound output at all. |
+| `--vpad-state RECORD` | Add one recorded GamePad state, as with `run`. If there are any, they replace the input of the player. |
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
