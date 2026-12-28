@@ -53,24 +53,18 @@ fn resource(slot: u32) -> u32 { RESOURCES + 28 * slot }
 fn words(m: cafe.Memory, base: u32, count: u32, arg: u32) -> Vec<u32> fails { cafe.Failure } {
     let length = try { count.checked_mul(4)? } catch { _ => fail cafe.argument() }
     aligned(m, arg, base, length, 4, false)?
-    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
-    for i in 0..count { out.push(m.word(base + 4 * i) ?? 0) }
-    out
+    m.words(base, count) ?? []
 }
 
 fn push_sequential(mut changes: Vec<(u32, u32)>, base: u32, values: [u32]) {
     for i in 0..values.len { changes.push((base + i.to_u32() * 4, values[i])) }
 }
 
-fn sequential(base: u32, values: [u32]) -> Vec<(u32, u32)> {
-    let out: Vec<(u32, u32)> = Vec.with_capacity(values.len)
-    push_sequential(mut out, base, values)
-    out
-}
-
 pub struct Registers {
     values: Vec<u32>
     pub context: Option<Binding> = .None
+    /// The mappings under which the context was found usable.
+    checked: Option<u64> = .None
     pub index_type: u32 = 0
     pub instances: u32 = 1
     pub cycle: u64 = 0
@@ -79,9 +73,14 @@ pub struct Registers {
     pub identities: Set<u64> = Set.new()
     pub shader_inputs: Map<u32, ShaderInput> = Map.new()
     bindings: Map<u32, Binding> = Map.new()
+    /// The registers whose binding was released.
+    stale: Vec<u32> = []
     pub colour_records: [[u32; 39]; 8] = [[0; 39]; 8]
     pub depth_record: [u32; 43] = [0; 43]
     pub views: Views
+    decoded: Decoded = Decoded {}
+    /// The storage of the last `Pending`.
+    spare: Vec<(u32, bool)> = []
 }
 
 pub fn Registers.new() -> Registers {
@@ -116,7 +115,7 @@ pub fn Registers.free(mut r: Registers, base: u32, size: u32) {
     for key in r.bindings.keys_view() {
         if r.bindings.lookup(key) is .Some(b) { if !b.stale && size != 0 && b.size != 0 && cafe.overlaps(b.base, b.size, base, size) { hit.push(key) } }
     }
-    for key in hit { if r.bindings.lookup(key) is .Some(b) { r.bindings.insert(key, Binding { stale: true, ..b }) } }
+    for key in hit { if r.bindings.lookup(key) is .Some(b) { r.bindings.insert(key, Binding { stale: true, ..b }); r.stale.push(key) } }
 }
 
 /// The owning stage checks declared bounds. Errors name the exact attempted access even when
@@ -131,9 +130,11 @@ pub fn Registers.span(r: Registers, m: cafe.Memory, register: u32, address: u32,
 }
 
 /// The context is an implicit shadow target, independent of any setter or draw argument.
-pub fn Registers.live(r: Registers, m: cafe.Memory) fails { cafe.Failure } {
+pub fn Registers.live(mut r: Registers, m: cafe.Memory) fails { cafe.Failure } {
     if r.context is .Some(c) {
+        if !c.stale && r.checked == .Some(m.layout) { return }
         if !c.usable(m, true) { fail command_fault(cafe.unreadable(0, c.base, c.size, true), false) }
+        r.checked = .Some(m.layout)
     }
 }
 
@@ -191,37 +192,98 @@ fn touched(mut list: Vec<(u32, bool)>, register: u32, rebound: bool) {
     list.push((register, rebound))
 }
 
-pub fn Registers.write(mut r: Registers, mut m: cafe.Memory, changes: [(u32, u32)]) fails { cafe.Failure } {
-    r.live(m)?
-    let hit: Vec<(u32, bool)> = []
-    let views = Dirty {}
-    for (address, value) in changes {
-        let b = BANKS[bank(address)?]
-        if changed(address) is .Some(register) {
-            touched(mut hit, register, register == address)
-            if register >= RESOURCES {
-                let slot = (register - RESOURCES) / 28
-                for stage in 0..3u32 {
-                    let i = slot.wrapping_sub(UNIFORM[stage.to_u64()])
-                    if i < 16 { touched(mut hit, 0x28940 + stage * 64 + i * 4, false) }
-                }
-            }
+/// What a group of writes still has to bring up to date. Registers that keep their value need
+/// nothing, unless what they bind was released or replaced since.
+struct Pending { hit: Vec<(u32, bool)> = [], views: Dirty = Dirty {} }
+
+const PROGRAMS: [u32; 5] = [0x28840, 0x28858, 0x2886c, 0x28880, 0x28894]
+
+fn Pending.note(mut p: Pending, address: u32) {
+    p.views.touch(address)
+    let .Some(register) = changed(address) else { return }
+    touched(mut p.hit, register, register == address)
+    if register >= RESOURCES {
+        let slot = (register - RESOURCES) / 28
+        for stage in 0..3u32 {
+            let i = slot.wrapping_sub(UNIFORM[stage.to_u64()])
+            if i < 16 { touched(mut p.hit, 0x28940 + stage * 64 + i * 4, false) }
         }
-        views.touch(address)
-        r.values[(address / 4).to_u64()] = value
-        if r.context is .Some(c) { if b.offset is .Some(offset) { let _ = m.set_word(c.base + offset + address - b.base, value) } }
     }
+}
+
+fn Registers.pending(mut r: Registers) -> Pending { Pending { hit: std.mem.take(mut r.spare) } }
+
+/// Note the changes of a run of registers, whose new values are `values` or in memory at `source`.
+fn Registers.compare(r: Registers, m: cafe.Memory, mut p: Pending, address: u32, count: u32, values: [u32], source: Option<u32>) {
+    let n = count.to_u64()
+    let old = r.run(address, count)
+    if source is .Some(from) {
+        let i = m.differs(from, old, 0)
+        while i < n { p.note(address + 4 * i.to_u32()); i = m.differs(from, old, i + 1) }
+    } else {
+        for i in 0..n { if old[i] != values[i] { p.note(address + 4 * i.to_u32()) } }
+    }
+    if r.stale.is_empty() && r.views.stale == 0 && r.shader_inputs.is_empty() { return }
+    for register in r.stale { if register.wrapping_sub(address) < 4 * count { p.note(register) } }
+    if !r.shader_inputs.is_empty() {
+        for register in PROGRAMS { if register.wrapping_sub(address) < 4 * count && r.shader_inputs.contains(register) { p.note(register) } }
+    }
+    r.views.note_stale(mut p.views, address, count)
+}
+
+/// Registers of one bank, starting at `address`. The context is already checked.
+fn Registers.put(mut r: Registers, mut m: cafe.Memory, mut p: Pending, index: u64, address: u32, values: [u32]) {
+    r.compare(m, mut p, address, values.len.to_u32(), values, .None)
+    r.fill(mut m, index, address, values)
+}
+
+fn Registers.fill(mut r: Registers, mut m: cafe.Memory, index: u64, address: u32, values: [u32]) {
+    let b = BANKS[index]
+    if r.context is .Some(c) { if b.offset is .Some(offset) { let _ = m.set_words(c.base + offset + address - b.base, values) } }
+    let at = (address / 4).to_u64()
+    for i in 0..values.len { r.values[at + i] = values[i] }
+}
+
+/// The views in `replaced` are about to be bound anew.
+fn Registers.settle(mut r: Registers, m: cafe.Memory, move p: Pending, replaced: u64) {
+    let Pending { hit, views } = move p
+    views.touched = views.touched & ~replaced
     views.refresh(mut r, m)
     for (register, rebound) in hit {
-        if rebound { let _ = r.shader_inputs.remove(register) }
+        if rebound {
+            let _ = r.shader_inputs.remove(register)
+            if r.stale.find_index({ n => n == register }) is .Some(i) { let _ = try r.stale.remove(i) }
+        }
         let old = r.bindings.lookup(register)
         let stale = !rebound && (if old is .Some(b) { b.stale } else { false })
         if r.binding(register) is .Some(b) { r.bindings.insert(register, Binding { stale, ..b }) }
         else if !stale && old.is_some() { let _ = r.bindings.remove(register) }
     }
+    hit.clear()
+    r.spare = move hit
 }
 
-fn Registers.store_record(r: Registers, mut m: cafe.Memory, offset: u32, values: [u32]) fails { cafe.Failure } {
+pub fn Registers.write(mut r: Registers, mut m: cafe.Memory, changes: [(u32, u32)]) fails { cafe.Failure } {
+    r.live(m)?
+    let p = r.pending()
+    for (address, value) in changes { r.put(mut m, mut p, bank(address)?, address, [value]) }
+    r.settle(m, move p, 0)
+}
+
+/// Write consecutive registers of one bank.
+fn Registers.write_run(mut r: Registers, mut m: cafe.Memory, address: u32, values: [u32]) fails { cafe.Failure } {
+    if values.is_empty() { return r.live(m)? }
+    r.write_bank(mut m, bank(address)?, address, values)?
+}
+
+fn Registers.write_bank(mut r: Registers, mut m: cafe.Memory, index: u64, address: u32, values: [u32]) fails { cafe.Failure } {
+    r.live(m)?
+    let p = r.pending()
+    r.put(mut m, mut p, index, address, values)
+    r.settle(m, move p, 0)
+}
+
+fn Registers.store_record(mut r: Registers, mut m: cafe.Memory, offset: u32, values: [u32]) fails { cafe.Failure } {
     r.live(m)?
     if r.context is .Some(c) { put_words(mut m, c.base + offset, values) }
 }
@@ -231,12 +293,14 @@ fn Registers.setup(mut r: Registers, mut m: cafe.Memory, base: u32, flags: u32) 
     require(flags < 4)?
     let fresh = Registers.new()
     fresh.context = .Some(Binding.new(base, CONTEXT_SIZE))
+    fresh.checked = .None
     fresh.identities = std.mem.replace(mut r.identities, Set.new())
+    fresh.decoded = std.mem.replace(mut r.decoded, Decoded {})
     r = move fresh
     let _ = m.fill(base, CONTEXT_SIZE, 0)
     r.write(mut m, defaults())?
-    r.write(mut m, sequential(0x28380, [0xffu32; 32]))?
-    r.write(mut m, sequential(0x28614, [0xffff_ffffu32; 10]))?
+    r.write_run(mut m, 0x28380, [0xffu32; 32])?
+    r.write_run(mut m, 0x28614, [0xffff_ffffu32; 10])?
     r.store_record(mut m, 0x9800, [flags & 1])?
     if flags & 2 != 0 { return }
     let list: Vec<u32> = []
@@ -254,12 +318,20 @@ fn Registers.setup(mut r: Registers, mut m: cafe.Memory, base: u32, flags: u32) 
 
 fn Registers.attach(mut r: Registers, m: cafe.Memory, base: u32) fails { cafe.Failure } {
     aligned(m, 1, base, CONTEXT_SIZE, 256, true)?
+    let views = Dirty {}
     for i in 0..8u32 {
-        for j in 0..39u32 { r.colour_records[i.to_u64()][j.to_u64()] = m.word(base + 0x9808 + 0x9c * i + 4 * j) ?? 0 }
+        let at = base + 0x9808 + 0x9c * i
+        if m.differs(at, r.colour_records[i.to_u64()], 0) == 39 && r.views.stale & 1 << i.to_u64() == 0 { continue }
+        for j in 0..39u32 { r.colour_records[i.to_u64()][j.to_u64()] = m.word(at + 4 * j) ?? 0 }
+        views.mark(i, true, true)
     }
-    for i in 0..43u32 { r.depth_record[i.to_u64()] = m.word(base + 0x9ce8 + 4 * i) ?? 0 }
+    if m.differs(base + 0x9ce8, r.depth_record, 0) != 43 || r.views.stale & 256 != 0 {
+        for i in 0..43u32 { r.depth_record[i.to_u64()] = m.word(base + 0x9ce8 + 4 * i) ?? 0 }
+        views.mark(8, true, true)
+    }
     r.context = .Some(Binding.new(base, CONTEXT_SIZE))
-    Dirty.targets().refresh(mut r, m)
+    r.checked = .None
+    views.refresh(mut r, m)
 }
 
 /// Select a context. Answers the list that restores it, if it has one.
@@ -272,7 +344,7 @@ fn Registers.switch(mut r: Registers, mut m: cafe.Memory, base: u32) -> Option<(
     if size != 0 { return .Some((base + LIST, size)) }
     for i in 0..BANKS.len {
         let b = BANKS[i]
-        if b.offset is .Some(offset) { r.write(mut m, sequential(b.base, words(m, base + offset, b.count, 1)?))? }
+        if b.offset is .Some(offset) { r.write_run(mut m, b.base, words(m, base + offset, b.count, 1)?)? }
     }
     .None
 }
@@ -281,7 +353,7 @@ fn Registers.load(mut r: Registers, mut m: cafe.Memory, index: u64, payload: [u3
     require(payload.len >= 4 && payload[1] == 0 && payload.len % 2 == 0)?
     let base = payload[0]
     let b = BANKS[index]
-    let changes: Vec<(u32, u32)> = []
+    let runs: Vec<(u32, u32, u32)> = []
     let i: u64 = 2
     while i < payload.len {
         let first = payload[i]
@@ -289,14 +361,30 @@ fn Registers.load(mut r: Registers, mut m: cafe.Memory, index: u64, payload: [u3
         let address = b.start(first, count)?
         let source = base.wrapping_add(first * 4)
         if source < base { fail cafe.unreadable(1, source, count * 4, false) }
-        push_sequential(mut changes, address, words(m, source, count, 1)?)
+        aligned(m, 1, source, count * 4, 4, false)?
+        runs.push((source, address, count))
         i += 2
     }
     if index == 0 && payload.len == 4 && payload[2] == 0 && payload[3] == b.count && base & 255 == 0 && m.check(base, CONTEXT_SIZE, true) {
         let size = m.word(base + 0x9804) ?? 1
         if (m.word(base + 0x9800) ?? 2) <= 1 && size <= 0x300 && size & 3 == 0 { r.attach(m, base)? }
     }
-    r.write(mut m, changes)?
+    r.live(m)?
+    let p = r.pending()
+    // Restoring a context compares it in place. Anything else could change what it reads.
+    let own = match (r.context, b.offset) { (.Some(c), .Some(offset)) => c.base.wrapping_add(offset) == base, _ => false }
+    if !own {
+        let loaded: Vec<Vec<u32>> = []
+        for (source, _, count) in runs { loaded.push(words(m, source, count, 1)?) }
+        for i in 0..runs.len() { r.put(mut m, mut p, index, runs[i].1, loaded[i]) }
+        r.settle(m, move p, 0)
+        return
+    }
+    for (source, address, count) in runs {
+        r.compare(m, mut p, address, count, [], .Some(source))
+        m.load_words(source, mut r.values[(address / 4).to_u64()..(address / 4 + count).to_u64()])
+    }
+    r.settle(m, move p, 0)
 }
 
 fn context_implemented(symbol: str) -> bool {

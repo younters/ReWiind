@@ -18,24 +18,52 @@ fn code(memory: cafe.Memory, p: cafe.graphics.Program) -> Code fails { Unsupport
     Code { words, entry: p.entry }
 }
 
-fn code_hash(memory: cafe.Memory, p: cafe.graphics.Program, seed: u64) -> u64 {
+@derive(Copy)
+struct Hashed { size: u32, seen: u64, hash: u64 }
+
+fn Gpu.code_hash(mut g: Gpu, mut memory: cafe.Memory, p: cafe.graphics.Program, seed: u64) -> u64 {
     if p.storage.length == 0 || p.storage.base + p.storage.length > 0xe800_0000 { return seed }
     let base = p.storage.base.to_u32()
     if !memory.check(base, p.storage.length.to_u32(), false) { return seed }
-    std.hash.wyhash(memory.span(base, p.storage.length.to_u32()), seed ^ p.entry.to_u64() << 32)
+    let size = p.storage.length.to_u32()
+    let key = std.hash.wymix(base.to_u64() << 32 | p.entry.to_u64(), seed ^ 0x9e37_79b9_7f4a_7c15)
+    let seen = memory.version_of(base, size)
+    if g.codes.lookup(key) is .Some(old) { if old.size == size && old.seen == seen { return old.hash } }
+    let hash = std.hash.wyhash(memory.span(base, size), seed ^ p.entry.to_u64() << 32)
+    if g.codes.len() >= 65536 { g.codes.clear() }
+    g.codes.insert(key, Hashed { size, seen, hash })
+    hash
+}
+
+const RECENT: u64 = 256
+
+/// Whether a target's memory can be written, which only a change of the mappings can alter.
+fn Gpu.usable(mut g: Gpu, memory: cafe.Memory, b: cafe.graphics.Binding) -> bool {
+    let i = (b.base >> 12).to_u64() % 32
+    let now = Mapped { base: b.base, size: b.size, layout: memory.layout }
+    if !b.stale && g.mapped[i] == now { return true }
+    if !b.usable(memory, true) { return false }
+    g.mapped[i] = now
+    true
 }
 
 /// The translation of a stage's program that fits the present state.
-fn Gpu.variant(mut g: Gpu, regs: cafe.graphics.Registers, memory: cafe.Memory, vertex: bool, rectangle: bool, exports: u32) -> u64
+fn Gpu.variant(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, vertex: bool, rectangle: bool, exports: u32) -> u64
     needs { metal.Sys, std.sys.Fs, std.sys.Clock } fails { Unsupported, cafe.Failure } {
     let main = cafe.graphics.Program.load(regs, memory, if vertex { .Vertex } else { .Pixel })?
     let fetch = cafe.graphics.Program {}
     if vertex { fetch = try { cafe.graphics.Program.load(regs, memory, .Fetch)? } catch { _ => cafe.graphics.Program {} } }
     let l = main.limits
     let kind: u64 = (if vertex { 1 } else { 0 }) | (if rectangle { 2 } else { 0 }) | l.count.to_u64() << 8 | l.first_temporary.to_u64() << 20
-    let key = std.hash.wymix(code_hash(memory, main, kind), code_hash(memory, fetch, 0x5851_f42d_4c95_7f2d))
-    let known = g.programs.lookup(key) ?? []
-    for i in known { if g.variants[i.to_u64()].shader.holds(regs, exports) { return i.to_u64() } }
+    let key = std.hash.wymix(g.code_hash(mut memory, main, kind), g.code_hash(mut memory, fetch, 0x5851_f42d_4c95_7f2d))
+    // The state of the last draw with these programs often stays.
+    let recent = g.recent[key % RECENT]
+    if recent.key == key && g.variants[recent.number].shader.holds(regs, exports) { return recent.number }
+    let known: Vec<u32> = []
+    if g.programs.get_view(key) is .Some(list) {
+        for i in list.view_of() { if g.variants[i.to_u64()].shader.holds(regs, exports) { g.recent[key % RECENT] = Recent { key, number: i.to_u64() }; return i.to_u64() } }
+        known = list.to_owned()
+    }
     let own = code(memory, main)?
     let shader = if vertex {
         let other = if fetch.storage.length == 0 { Code { words: [] } } else { code(memory, fetch)? }
@@ -71,7 +99,7 @@ fn Gpu.variant(mut g: Gpu, regs: cafe.graphics.Registers, memory: cafe.Memory, v
 }
 
 /// The inputs of a stage. `least` and `most` are the first and last vertex number.
-fn Gpu.bind_stage(mut g: Gpu, regs: cafe.graphics.Registers, memory: cafe.Memory, v: u64, vertex: bool, facts: [u32; 112], least: u32, most: u32) -> Vec<(u64, Place)>
+fn Gpu.bind_stage(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, v: u64, vertex: bool, facts: [u32; 112], least: u32, most: u32) -> Vec<(u64, Place)>
     needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported, cafe.Failure } {
     let bank: u32 = if vertex { 1 } else { 0 }
     let words = facts
@@ -105,7 +133,7 @@ fn Gpu.bind_stage(mut g: Gpu, regs: cafe.graphics.Registers, memory: cafe.Memory
         words[LENGTHS.to_u64() + i] = from.length.to_u32()
         words[STARTS.to_u64() + i] = start.to_u32()
         if b.uniform { words[LENGTHS.to_u64() + i] = end.to_u32() }
-        out.push((MEMORY.to_u64() + i, g.place(memory.span(base.to_u32(), (end - start).to_u32()), b.need.to_u64())?))
+        out.push((MEMORY.to_u64() + i, g.place_memory(mut memory, base.to_u32(), (end - start).to_u32(), b.need.to_u64())?))
     }
     out.push((0, g.place_words(words)?))
     out
@@ -169,13 +197,12 @@ fn Gpu.pipeline(mut g: Gpu, vertex: u64, pixel: Option<u64>, colours: [Wanted], 
 }
 
 /// The faces that stay away, 1 for front and 2 for back, and the depth offset of the others.
-fn Gpu.cull(g: Gpu, regs: cafe.graphics.Registers, away: u32) needs { Calls } {
+fn Gpu.cull(mut g: Gpu, regs: cafe.graphics.Registers, away: u32) {
     let back = away & 1 != 0
     let at: u32 = if back { 0x28e08 } else { 0x28e00 }
-    Calls.set_cull(g.encoder, away.to_u64())
     if (regs.get(0x28814) >> 11) & (if back { 2 } else { 1 }) != 0 {
-        Calls.set_bias(g.encoder, real(regs, at + 4), real(regs, at) / 16.0, real(regs, 0x28dfc))
-    } else { Calls.set_bias(g.encoder, 0.0, 0.0, 0.0) }
+        g.say([FACES, away.to_u64(), regs.get(at + 4).to_u64(), (real(regs, at) / 16.0).to_bits().to_u64(), regs.get(0x28dfc).to_u64()])
+    } else { g.say([FACES, away.to_u64(), 0, 0, 0]) }
 }
 
 /// Draw. A failure means that nothing was drawn.
@@ -188,8 +215,8 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
     if clip & 1 << 22 != 0 { return }
     if (regs.get(0x28d28) | regs.get(0x28d2c)) & 1 << 24 != 0 { no<()>("a stencil summary")? }
     let polygon = regs.get(0x28814)
-    let listed = list(mut g.list, regs, indices, d)?
-    if g.list.len() == 0 { return }
+    let (listed, key) = g.listed(regs, mut memory, indices, d)?
+    if listed.count == 0 { return }
     let solid = listed.primitive == TRIANGLE
     if solid && polygon & 8 != 0 && ((polygon >> 5) & 7 != 2 || (polygon >> 8) & 7 != 2) { no<()>("outlined polygons")? }
     if solid && polygon & 3 == 3 { return }
@@ -207,10 +234,10 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
     if scale[0] == 0.0 || scale[1] == 0.0 { return }
 
     // Programs.
-    let v = g.variant(regs, memory, true, listed.rectangle, 0)?
+    let v = g.variant(regs, mut memory, true, listed.rectangle, 0)?
     let has_pixel = cafe.graphics.has_pixel(regs)
     let pixel: Option<u64> = .None
-    if has_pixel { let exports = g.variants[v].shader.exports; pixel = .Some(g.variant(regs, memory, false, false, exports)?) }
+    if has_pixel { let exports = g.variants[v].shader.exports; pixel = .Some(g.variant(regs, mut memory, false, false, exports)?) }
 
     // Targets and textures. Making a surface can renumber the others.
     let control = regs.get(0x28800)
@@ -235,7 +262,7 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
                 if mask == 0 { continue }
                 let .Some(target) = regs.colour(i) else { no<()>("a missing target")?; continue }
                 if target.enabled { no<()>("compressed samples")? }
-                if !target.image.storage.usable(memory, true) { no<()>("a target without memory")? }
+                if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
                 let format = target.image.level.main.format
                 let s = g.surface(mut memory, target.image)?
                 let blend = cafe.graphics.blend_control(regs, i)
@@ -249,7 +276,7 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
         }
         if control & 3 != 0 {
             if regs.depth_view()? is .Some(target) {
-                if !target.image.storage.usable(memory, true) { no<()>("a target without memory")? }
+                if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
                 if control & 2 != 0 || target.image.level.main.format.stencil() {
                     let s = g.surface(mut memory, target.image)?
                     depth = .Some(s)
@@ -326,13 +353,10 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
     facts[6] = scale[0].to_bits()
     facts[7] = scale[1].to_bits()
 
-    let (least, most): (u32, u32) = (0xffff_ffff, 0)
-    for i in g.list { least = std.num.min(least, i); most = std.num.max(most, i) }
-    let vertex_places = g.bind_stage(regs, memory, v, true, facts, least, most)?
+    let vertex_places = g.bind_stage(regs, mut memory, v, true, facts, listed.least, listed.most)?
     let pixel_places: Vec<(u64, Place)> = []
-    if pixel is .Some(p) { pixel_places = g.bind_stage(regs, memory, p, false, pixel_facts, 0, 0)? }
-    let words = g.room(4 * g.list.len())?
-    let _ = Calls.words(words.address, g.list, 4 * g.list.len())
+    if pixel is .Some(p) { pixel_places = g.bind_stage(regs, mut memory, p, false, pixel_facts, 0, 0)? }
+    let words = g.place_list(regs, memory, d, listed, key)?
     let samplers: [Vec<metal.Obj>; 2] = [[], []]
     for stage in 0..2u64 {
         let which = if stage == 0 { pixel ?? continue } else { v }
@@ -348,41 +372,39 @@ fn Gpu.draw(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, 
         if g.tallied == TALLIES { no<()>("too many counted passes")? }
         pass.counted = true
     }
-    g.begin_pass(pass)?
-    let e = g.encoder
-    metal.Sys.set_pipeline(e, state)
-    metal.Sys.set_viewport(e, metal.Viewport {
-        x: (offset[0] - scale[0].abs()).to_f64(), y: (offset[1] - scale[1].abs()).to_f64()
-        width: 2.0 * scale[0].abs().to_f64(), height: 2.0 * scale[1].abs().to_f64(), near: near.to_f64(), far: far.to_f64()
-    })
-    metal.Sys.set_scissor(e, metal.Scissor { x: left.to_u64(), y: top.to_u64(), width: (right - left).to_u64(), height: (bottom - top).to_u64() })
+    g.begin_pass(pass)
+    g.say([STATE, state.address()])
+    g.say([
+        WINDOW, (offset[0] - scale[0].abs()).to_f64().to_bits(), (offset[1] - scale[1].abs()).to_f64().to_bits()
+        (2.0 * scale[0].abs().to_f64()).to_bits(), (2.0 * scale[1].abs().to_f64()).to_bits(), near.to_f64().to_bits(), far.to_f64().to_bits()
+        left.to_u64(), top.to_u64(), (right - left).to_u64(), (bottom - top).to_u64()
+    ])
     let masks: [u32; 2] = [regs.get(0x28430), regs.get(0x28434)]
-    if depth.is_some() {
-        let tests = if pass.stencil { control } else { control & ~1 }
-        metal.Sys.set_depth_state(e, .Some(g.depth_state(tests, masks)))
-        if tests & 1 != 0 { Calls.set_references(e, masks[0] & 255, (if control & 128 != 0 { masks[1] } else { masks[0] }) & 255) }
-    } else { metal.Sys.set_depth_state(e, .Some(g.depth_state(0, [0, 0]))) }
+    let tests = if depth.is_none() { 0 } else if pass.stencil { control } else { control & ~1 }
+    let compared = g.depth_state(tests, if depth.is_some() { masks } else { [0, 0] })
+    g.say([COMPARE, compared.address()])
+    if tests & 1 != 0 { g.say([REFERENCES, (masks[0] & 255).to_u64(), ((if control & 128 != 0 { masks[1] } else { masks[0] }) & 255).to_u64()]) }
     if solid {
         // The guest judges the winding before the window transform.
         let turned_over = (scale[0] < 0.0) != (scale[1] > 0.0)
-        Calls.set_winding(e, if (polygon & 4 == 0) != turned_over { 1 } else { 0 })
+        g.say([WINDING, if (polygon & 4 == 0) != turned_over { 1 } else { 0 }])
         g.cull(regs, if split { 2 } else { polygon & 3 })
-    } else { Calls.set_cull(e, 0); Calls.set_bias(e, 0.0, 0.0, 0.0) }
-    Calls.set_clip(e, if clip & 3 << 26 != 0 { 1 } else { 0 })
+    } else { g.say([FACES, 0, 0, 0, 0]) }
+    g.say([CLIP, if clip & 3 << 26 != 0 { 1 } else { 0 }])
     for w in wanted {
-        if w.blend.is_some() { Calls.set_blend_colour(e, real(regs, 0x28414), real(regs, 0x28418), real(regs, 0x2841c), real(regs, 0x28420)); break }
+        if w.blend.is_some() { g.say([BLEND, regs.get(0x28414).to_u64(), regs.get(0x28418).to_u64(), regs.get(0x2841c).to_u64(), regs.get(0x28420).to_u64()]); break }
     }
-    for (slot, p) in vertex_places { metal.Sys.set_vertex_buffer(e, p.object, p.offset, slot) }
-    for (slot, p) in pixel_places { metal.Sys.set_fragment_buffer(e, p.object, p.offset, slot) }
-    for i in 0..textures[1].len() { Calls.set_vertex_texture(e, textures[1][i], i) }
-    for i in 0..textures[0].len() { Calls.set_fragment_texture(e, textures[0][i], i) }
-    for i in 0..samplers[1].len() { Calls.set_vertex_sampler(e, samplers[1][i], i) }
-    for i in 0..samplers[0].len() { Calls.set_fragment_sampler(e, samplers[0][i], i) }
-    if listed.rectangle { metal.Sys.set_vertex_buffer(e, words.object, words.offset, 30) }
+    for (slot, p) in vertex_places { g.set_buffer(1, p.object, p.offset, slot) }
+    for (slot, p) in pixel_places { g.set_buffer(0, p.object, p.offset, slot) }
+    for stage in 0..2u64 {
+        for i in 0..textures[stage].len() { g.say([TEXTURE, stage, textures[stage][i].address(), i]) }
+        for i in 0..samplers[stage].len() { g.say([SAMPLER, stage, samplers[stage][i].address(), i]) }
+    }
+    if listed.rectangle { g.set_buffer(1, words.object, words.offset, 30) }
     for side in 0..(if split { 2u32 } else { 1 }) {
         if side == 1 { g.cull(regs, 1) }
-        if listed.rectangle { Calls.draw(e, TRIANGLE, 0, g.list.len() / 3 * 6, d.instances.to_u64(), d.first_instance.to_u64()) }
-        else { Calls.draw_indexed(e, listed.primitive, g.list.len(), 1, words.object, words.offset, d.instances.to_u64(), 0, d.first_instance.to_u64()) }
+        if listed.rectangle { g.say([DRAW, TRIANGLE, listed.count / 3 * 6, d.instances.to_u64(), d.first_instance.to_u64()]) }
+        else { g.say([DRAW_LIST, listed.primitive, listed.count, words.object.address(), words.offset, d.instances.to_u64(), d.first_instance.to_u64()]) }
     }
     for w in wanted { g.wrote(w.surface) }
     if depth is .Some(s) { if control & 6 == 6 || control & 1 != 0 { g.wrote(s) } }
