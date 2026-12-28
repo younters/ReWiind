@@ -100,12 +100,18 @@ def streamed():
             ("triangles", [("DrawEx", 4, 9, 4, 1)], ("DrawEx", 4, 9, 0, 1)),
             ("strip", [("DrawEx", 6, 7, 20, 1)], ("DrawEx", 4, 15, 0, 1)),
             ("appended", [("DrawEx", 4, 6, 8, 1), ("DrawEx", 4, 6, 30, 1)], ("DrawEx", 4, 12, 0, 1)),
-            ("instances", [("DrawEx", 4, 3, 5, 3)], ("DrawEx", 4, 9, 0, 1))):
+            ("instances", [("DrawEx", 4, 3, 5, 3)], ("DrawEx", 4, 9, 0, 1)),
+            ("points", [("DrawEx", 1, 1, 7, 2), ("DrawEx", 1, 1, 0, 6)], ("DrawEx", 4, 6, 2, 1))):
         for discard in (0, 1):
             p = Scene(depth=0)
             p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1)
             p.write(shaders.RECORD, 0x2000, shaders.STREAM, 64, 0, 0, 0, 0, shaders.STREAM + 0x8000), p.fill(shaders.STREAM, 0, 0x2000)
             p.gx("SetStreamOutBuffer", 0, shaders.RECORD), p.gx("SetStreamOutContext", 0, 0, 1), p.gx("SetStreamOutEnable", 1)
+            if name == "points":
+                # Each instance has a vertex of its own.
+                own = [shaders.semantic(3 + i, 16 * i) for i in range(4)]
+                p.write(shaders.FETCH, shaders.pairs((2, 3 << 23 | 3 << 10), (0, 0x8A000000), *[row for (a, b), rest in own for row in ((a | 3 << 24 | 1 << 5, b), rest)]))
+                p.gx("SetFetchShader", shaders.FS)
             # Either the pixels are cut off or there are none to begin with.
             p.gx("SetRasterizerClipControl", 0, 1) if discard else p.gx("SetScissor", 0, 0, 0, 0)
             for draw, *args in passes:
@@ -120,6 +126,8 @@ def streamed():
             p.write(shaders.FETCH, shaders.pairs(*fetched))
             p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM)
             p.shown(again), p.done(f"streamed-{name}" + "-discarded" * discard)
+    p = Scene(depth=0)
+    p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-off")
     p = Scene(depth=0)
     p.pixel(shaders.export(0, 0, 0, end=True), masks=0), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-nowhere")
 

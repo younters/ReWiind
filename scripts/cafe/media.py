@@ -861,17 +861,22 @@ def compare(cases, original, exe, keep):
         for _ in range(8):
             theirs = subprocess.run([original, *args, "--report", report], capture_output=True, text=True, timeout=50)
             # Its check of the file's timestamps can trip over a file this new.
-            if "source changed" not in theirs.stderr and not (report.exists() and "source changed" in report.read_text()):
+            text = report.read_text() if report.exists() else ""
+            if "source changed" not in theirs.stderr + text and (not text or json.loads(text)["wii_u"]["execution"]):
                 break
             time.sleep(0.1)
         if not report.exists():
             return f"{name}: the reference gave no report: {theirs.stderr[-300:]}"
         expected = json.loads(report.read_text())["wii_u"]["execution"]
+        if not expected:
+            return f"{name}: the reference did not run it: {theirs.stderr[-300:]}"
         ours = subprocess.run([exe, *args], capture_output=True, text=True, timeout=50)
         if not ours.stdout:
             return f"{name}: no report: {ours.stderr[-300:]}"
         path.with_suffix(".ours.json").write_text(ours.stdout)
         actual = json.loads(ours.stdout)
+        if not actual:
+            return f"{name}: an empty report: {ours.stdout[:300]}"
         # Other media providers report beside these.
         if expected.get("media") and actual.get("media"):
             expected["media"] = {k: v for k, v in expected["media"].items() if k in actual["media"]}
