@@ -227,9 +227,9 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 
 ## Saves and recovery
 
-When you first open a newer desktop build, ReWiind makes a local copy of your Wii saves, Miis, default GameCube memory card and settings before launching a game. This works even if you just replaced the app or extracted a ZIP. An empty installation has nothing to back up.
+When you first open a newer desktop build, ReWiind makes a local copy of your Wii saves, Miis, default GameCube memory card and settings before launching a game. It uses your existing saves as usual. You’ll only get a message if the backup fails.
 
-To go back, select the SD card beside the Twin logo in the library. On **Save data**, open **Earlier copies**, choose the version you want to undo and confirm. For example, **Before 0.1.6** restores what you had when you first opened 0.1.6.
+If an update or a restore went wrong, select the SD card beside the Twin logo in the library and open **Save data → Earlier copies**. Choose **Before restore** to undo a restore. **Before 0.1.6** brings back the saves and settings you had when you first opened 0.1.6. The app version stays the same.
 
 | Save data | Earlier copies |
 | --- | --- |
