@@ -9,7 +9,7 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 | Object file layout | The [object](https://github.com/gimli-rs/object) crate, [MIT notice](blood/pkg/codegen/LICENSE-object) |
 | Spatial display filter | AMD FidelityFX Super Resolution 1.0, with the MIT notice in [fsr1.blood](blood/pkg/shader/fsr1.blood) |
 | Inter Medium | The Inter Project Authors, [SIL Open Font License 1.1](blood/pkg/letters/font/Inter-LICENSE.txt) |
-| Hack Regular | Source Foundry Authors, with Bitstream Vera Sans Mono and DejaVu. [MIT and Bitstream Vera licenses](blood/pkg/cafe/platform/Hack-LICENSE.txt). It stands in for the Wii U system font |
+| Rewiind Shared, from Hack Regular with [button symbols added](scripts/cafe/font.py) | Source Foundry Authors, with Bitstream Vera Sans Mono and DejaVu. [MIT and Bitstream Vera licenses](blood/pkg/cafe/platform/Hack-LICENSE.txt). It stands in for the Wii U system font |
 | Disc access | [nod](https://github.com/encounter/nod) and its [MIT notice](crates/nod-ffi/LICENSE-nod) |
 | Input and audio | [SDL3](https://github.com/libsdl-org/SDL), zlib license. The macOS and Windows apps include SDL3. Linux uses the system library. |
 | Phone controller server | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), built into the macOS and Linux apps by the [TLS build script](scripts/build-tls.py) |

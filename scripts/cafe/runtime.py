@@ -307,15 +307,16 @@ def identity():
     p.call("MCP_GetTitleId", 0x20001, DATA), p.call("MCP_GetTitleId", 0x10001, DATA + 16)
     p.call("MCP_GetSysProdSettings", 0x20001, DATA + 33), p.call("MCP_GetSysProdSettings", 0x10001, DATA + 33)
     for i in range(6):
-        p.call("OSGetSharedData", i, i, OUT + 8 * i, OUT + 8 * i + 4)
-    p.call("OSIsAddressRangeDCValid", 0x01710000, 309408), p.call("OSIsAddressRangeDCValid", 0x01710000, 309409), p.call("OSIsAddressValid", 0x0170FFFF)
+        p.call("OSGetSharedData", i, i, OUT + 8 * i, OUT + 8 * i + 4), p.poke(OUT + 8 * i + 4, 0)
+    # The font has button symbols now, so its size and content differ from the original's.
+    p.call("OSIsAddressRangeDCValid", 0x01710000, 309000), p.call("OSIsAddressRangeDCValid", 0x01710000, 309409), p.call("OSIsAddressValid", 0x0170FFFF)
     for family, first in [("MCP_", 0x10001), ("IM_", 0x20001), ("UC", 0x30001)]:
         for _ in range(33):
             p.call(family + "Open")
         for handle in (first, first, first + 40, 0, 0x20001):
             p.call(family + "Close", handle)
         p.call(family + "Open"), p.call(family + "Open")
-    done("identity", p, (DATA, 0x300), (0x01710000, 309408))
+    done("identity", p, (DATA, 0x300))
     fault("title-alignment", lambda p: p.call("MCP_Open"), "MCP_GetTitleId", 0x10001, DATA + 4, stop="service_memory")
     fault("product-end", lambda p: 0, "MCP_GetSysProdSettings", 0, END - 69, stop="service_memory")
     fault("shared-same", lambda p: 0, "OSGetSharedData", 4, 0, DATA, DATA)

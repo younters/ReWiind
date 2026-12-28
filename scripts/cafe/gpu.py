@@ -132,6 +132,17 @@ def streamed():
     p.pixel(shaders.export(0, 0, 0, end=True), masks=0), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-nowhere")
 
 
+def copied():
+    """The CPU copies a drawn picture with a plain copy, and the copy is shown."""
+    for name in ("memcpy", "memmove", "OSBlockMove"):
+        for mode in (1, 4):
+            p = Scene(mode=mode)
+            p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 0, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("DrawDone")
+            image, copy = graphics.COLOUR, graphics.VIDEO + 0x300000
+            p.call(name, copy, image, 0x10000, 0), p.gx("Invalidate", 0x42, copy, 0x10000), p.write(SHOWN + 36, copy)
+            show(p), p.done(f"copied-{name}-{mode}")
+
+
 def cleared():
     """Clear with a program: its colours without blending and the clear depth, whatever the tests are."""
     for name, value, blends, writes in (("near", 0.25, 0, 1), ("far", 0.75, 1, 1), ("kept", 0.25, 0, 0)):
@@ -291,7 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, cleared, wide, reused, chains):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, copied, cleared, wide, reused, chains):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
