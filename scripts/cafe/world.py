@@ -431,6 +431,9 @@ def samples(p):
 
 
 def press(p, source, keys, table=INFO):
+    # The reference reads one record only.
+    for i in range(5):
+        p.poke(SAMPLES + 0x100 * i + 4, 0)
     p.poke(SAMPLES + (0 if source == 4 else 0x100 * (source + 1)) + 4, keys)
     dialog(p, "ErrEulaCalc", table)
 
