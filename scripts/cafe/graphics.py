@@ -266,7 +266,7 @@ def controls():
         ("SetAlphaTest", [1, 8], [0.5]), ("SetAlphaTest", [1, 3], [float("inf")]), ("SetAlphaToMask", [1, 5], []),
         ("SetBlendControl", [8, 0, 0, 0, 0, 0, 0, 0], []), ("SetBlendControl", [0, 21, 0, 0, 0, 0, 0, 0], []),
         ("SetBlendControl", [0, 0, 0, 5, 0, 0, 0, 0], []), ("SetColorControl", [0xC3, 0, 0, 0], []),
-        ("SetDepthOnlyControl", [1, 1, 8], []), ("SetScissor", [8192, 0, 8192, 1], []), ("SetScissor", [0xFFFFFFFF, 0, 1, 1], []),
+        ("SetDepthOnlyControl", [1, 1, 8], []), ("SetScissor", [8192, 0, 8192, 1], []), ("SetScissor", [0xFFFF0000, 0, 1, 1], []),
         ("SetViewport", [], [0, 0, float("nan"), 1, 0, 1]), ("SetPolygonControl", [2, 0, 0, 0, 0, 0, 0, 0, 0], []),
         ("SetPolygonControl", [0, 0, 0, 0, 3, 0, 0, 0, 0], []), ("SetLineWidth", [], [8192.0]), ("SetPointSize", [], [-1.0, 1.0]),
         ("SetPointLimits", [], [3.0, 2.0]), ("SetMinTessellationLevel", [], [0.5]), ("SetMaxTessellationLevel", [], [64.5]),
