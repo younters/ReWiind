@@ -33,6 +33,8 @@ Compatibility and performance vary by game. The screenshots use sample games.
 - [ ] Direct x86-64 code generation without LLVM
 - [ ] Netplay
 - [ ] Gecko codes
+- [ ] Wii U support
+- [ ] Verified remote passthrough on Windows
 
 ## Development
 
