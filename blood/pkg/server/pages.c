@@ -1,28 +1,29 @@
-/* The page that makes a phone the console's GamePad, in the program itself: it is there wherever a title plays. */
+/* The page that makes a phone the console's GamePad, in the program itself: it is there wherever a title plays.
+ * scripts/libraries/pages.py brings the files from web/. */
 #ifndef __wasm__
 #include <stddef.h>
 #include <string.h>
 
 static const unsigned char gamepad_html[] = {
-#embed "../../../web/gamepad.html"
+#embed "lib/gamepad.html"
 };
 static const unsigned char gamepad_mjs[] = {
-#embed "../../../web/gamepad.mjs"
+#embed "lib/gamepad.mjs"
 };
 static const unsigned char phone_motion_mjs[] = {
-#embed "../../../web/phone-motion.mjs"
+#embed "lib/phone-motion.mjs"
 };
 static const unsigned char phone_touch_mjs[] = {
-#embed "../../../web/phone-touch.mjs"
+#embed "lib/phone-touch.mjs"
 };
 static const unsigned char phone_screen_mjs[] = {
-#embed "../../../web/phone-screen.mjs"
+#embed "lib/phone-screen.mjs"
 };
 static const unsigned char picture_stream_mjs[] = {
-#embed "../../../web/picture-stream.mjs"
+#embed "lib/picture-stream.mjs"
 };
 static const unsigned char remote_boot_js[] = {
-#embed "../../../web/remote-boot.js"
+#embed "lib/remote-boot.js"
 };
 
 static const struct { const char *name; const unsigned char *data; size_t length; } files[] = {

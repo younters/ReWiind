@@ -18,7 +18,7 @@ RUST_TARGET = "x86_64-pc-windows-gnu"
 NATIVE = (
     "program/calls", "program/map_ahead", "program/windows", "screens/art", "screens/names",
     "screens/chosen", "screens/remote_search", "machine/test_place", "machine/guest_ram", "real_remote/angles",
-    "desktop/trapped", "desktop/networks_windows", "desktop/file_menu_windows", "desktop/remotes_windows", "jit/code_memory", "vulkan/bitmap_windows",
+    "desktop/trapped", "server/pages", "desktop/networks_windows", "desktop/file_menu_windows", "desktop/remotes_windows", "jit/code_memory", "vulkan/bitmap_windows",
 )
 LIBRARIES = (
     "ws2_32 user32 gdi32 kernel32 bcrypt crypt32 psapi dwrite dwmapi uxtheme synchronization "
@@ -98,6 +98,7 @@ def build_windows(args, build):
     env = {**os.environ, "CC_x86_64_pc_windows_gnu": f"{PLATFORM}-gcc",
            "CXX_x86_64_pc_windows_gnu": f"{PLATFORM}-g++", "AR_x86_64_pc_windows_gnu": f"{PLATFORM}-ar"}
     run(sys.executable, "scripts/libraries/nod.py", "--target-dir", args.target_dir, "--target", RUST_TARGET, env=env)
+    run(sys.executable, "scripts/libraries/pages.py")
     native = compile_native(build, sdl, llvm, common)
     blood = compile_blood(build, llvm, common, native, args.jobs)
     exe = args.target_dir / "rewiind.exe"
