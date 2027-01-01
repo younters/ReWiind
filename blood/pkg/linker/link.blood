@@ -28,12 +28,15 @@ fn link_within(r: Request, limits: Limits) needs { std.sys.Fs, std.os.Libc, std.
         files.push_linear(try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => fail unusable(e) })
     }
     let objects: Vec<Object> = []
-    for n in 0..files.len() { objects.push(read_macho(file_name(r.objects[n]), files[n].view_of())?) }
+    for n in 0..files.len() { objects.push(read_object(file_name(r.objects[n]), files[n].view_of())?) }
+
+    let elf = objects.is_empty() || objects[0].elf
+    for o in objects { if o.elf != elf { fail refuse("${o.name} is for another system than ${objects[0].name}") } }
 
     let layout = Layout.new(objects, files, limits)?
-    layout.arrange(objects, files, HASHED, macho_page())?
+    let exported = layout.exported(r.exports)
+    layout.arrange(objects, files, if elf { elf_shape(objects, exported) } else { macho_shape() })?
     let pointers = layout.pointers(objects, files)?
-    let m = Macho.new(layout, objects, files, pointers, file_name(r.output), r.exports, r.all_names)?
 
     let partial = "${r.output}.part"
     // What an interrupted build left.
@@ -41,7 +44,27 @@ fn link_within(r: Request, limits: Limits) needs { std.sys.Fs, std.os.Libc, std.
     errdefer try { std.sys.Fs.remove(partial)? } catch { std.sys.IoError { .. } => {} }
     let file = try { std.sys.Fs.open(partial, .CreateNew)? } catch { e => fail unusable(e) }
     defer std.sys.Fs.close_quiet(move file)
-    write_library(file, m, layout, objects, files, pointers)?
+    let job = Job { layout, objects: move objects, size: 0, blobs: [], chains: [], hashed: !elf }
+    if elf {
+        let (blobs, size) = Elf.new(job.layout, job.objects, files, pointers, exported, r.all_names)?.blobs(job.layout)
+        job.blobs = move blobs
+        job.size = size
+        let _ = job.write(file, files)?
+    } else {
+        let m = Macho.new(job.layout, job.objects, files, pointers, file_name(r.output), exported, r.all_names)?
+        job.blobs = [Blob { at: 0, bytes: m.header(Vec.zeroed_u8(16))? }, Blob { at: m.links_file, bytes: m.linked() }]
+        job.size = m.signed()
+        job.chains = move pointers
+        let hashes = job.write(file, files)?
+        // The UUID is made from everything else, so the same objects give the same library.
+        let uuid: Vec<u8> = std.crypto.sha256(hashes)[..16].to_vec()
+        uuid[6] = uuid[6] & 0x0f | 0x50
+        uuid[8] = uuid[8] & 0x3f | 0x80
+        let first = m.header(uuid)?
+        write_at(file, 0, first)?
+        let _ = std.slice.copy_bytes(mut hashes[..32], std.crypto.sha256(first))
+        write_at(file, job.size, m.signature(hashes))?
+    }
     try { std.sys.Fs.rename(partial, r.output)? } catch { e => fail unusable(e) }
 }
 
@@ -55,46 +78,39 @@ priv fn unusable(e: std.sys.IoError) -> Refused {
     refuse("${e.path}: $why")
 }
 
+/// Bytes that no object has, and where they go.
+struct Blob { at: u64, bytes: Vec<u8> }
+
+/// What the threads that write share. `chains` are the addresses, where the file has them in chains.
+priv struct Job { layout: Layout, objects: Vec<Object>, size: u64, blobs: Vec<Blob>, chains: Vec<Pointer>, hashed: bool }
+
 priv struct Written { hashes: Vec<u8>, problem: Option<str> }
 
-priv fn write_library(
-    file: std.os.Fd, m: Macho, l: Layout, objects: [Object], files: [std.ReadMap], pointers: [Pointer],
-) needs { std.os.Libc, std.tasks.Tasks } fails { Refused } {
-    let size = m.signed()
-    let none = Vec.zeroed_u8(16)
-    let header = m.header(none)?
-    let linked = m.linked()
-    let order: Vec<u64> = [n for n in 0..(size + WINDOW - 1) / WINDOW]
+/// Writes the file, and returns the hash of each `HASHED` bytes if asked.
+priv fn Job.write(job: Job, file: std.os.Fd, files: [std.ReadMap]) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let order: Vec<u64> = [n for n in 0..(job.size + WINDOW - 1) / WINDOW]
     let done = std.tasks.par_map_dynamic(order, 1, { n =>
         let from = n * WINDOW
-        let window = Vec.zeroed_u8(std.num.min(WINDOW, size - from))
+        let window = Vec.zeroed_u8(std.num.min(WINDOW, job.size - from))
         let problem: Option<str> = .None
         try {
-            lay(mut window, from, 0, header)
-            l.fill(objects, files, mut window, from)?
-            let p = first_from(pointers, from)
-            while p < pointers.len && pointers[p].at < from + window.len() {
-                window.put_u64_le(pointers[p].at - from, chained(pointers, p))
+            job.layout.fill(job.objects, files, mut window, from)?
+            let p = first_from(job.chains, from)
+            while p < job.chains.len() && job.chains[p].at < from + window.len() {
+                window.put_u64_le(job.chains[p].at - from, chained(job.chains, p))
                 p += 1
             }
-            lay(mut window, from, m.links_file, linked)
+            for blob in job.blobs { lay(mut window, from, blob.at, blob.bytes) }
             write_at(file, from, window)?
         } catch { Refused { why } => { problem = .Some(why.clone()) } }
-        Written { hashes: hashes_of(window), problem }
+        Written { hashes: if job.hashed { hashes_of(window) } else { [] }, problem }
     })
-    let hashes: Vec<u8> = Vec.with_capacity(size / HASHED * 32 + 32)
+    let hashes: Vec<u8> = []
     for part in done {
         if part.problem is .Some(why) { fail refuse(why) }
         hashes.push_bytes(part.hashes)
     }
-    // The UUID is made from everything else, so the same objects give the same library.
-    let uuid: Vec<u8> = std.crypto.sha256(hashes)[..16].to_vec()
-    uuid[6] = uuid[6] & 0x0f | 0x50
-    uuid[8] = uuid[8] & 0x3f | 0x80
-    let first = m.header(uuid)?
-    write_at(file, 0, first)?
-    let _ = std.slice.copy_bytes(mut hashes[..32], std.crypto.sha256(first))
-    write_at(file, size, m.signature(hashes))?
+    hashes
 }
 
 priv fn hashes_of(bytes: [u8]) -> Vec<u8> {
