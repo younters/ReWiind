@@ -1,0 +1,682 @@
+/// Writes x86-64 functions whose registers are allocated.
+///
+/// Instructions have any length, so a word of `Pieces` is the number of a whole one in a table: endings are shared without cutting
+/// one in two. Jumps are as short as their distance allows, but for those between often-run and rare code, which the module may
+/// put far apart.
+namespace codegen
+
+// What follows is the distance.
+const X_CALL: u32 = X_ALONE | X_IMM32 | 0xe8
+const X_JMP: u32 = X_ALONE | X_IMM32 | 0xe9
+const X_JMP_NEAR: u32 = X_ALONE | X_IMM8 | 0xeb
+const X_JCC: u32 = X_ALONE | X_0F | X_IMM32 | 0x80
+const X_JCC_NEAR: u32 = X_ALONE | X_IMM8 | 0x70
+
+priv fn plain(form: u32, imm: i32) -> Bytes { encode(form, 0, .Register(0), imm) }
+
+/// The bytes of both, one after the other.
+priv fn Bytes.then(a: Bytes, b: Bytes) -> Bytes {
+    let both = a
+    for n in 0..b.len() { both.push(b.at(n).to_u32()) }
+    both
+}
+
+/// Moves between registers, all 64 bits of an integer.
+priv fn register_move(from: u8, to: u8) -> Bytes { encode(if to < 32 { X_MOV | X_W } else { X_MOVAPS }, to, .Register(from), 0) }
+
+/// A constant to a register. Zero takes an instruction that changes the flags, unless they are `read`.
+priv fn constant_move(r: u8, value: u64, read: bool) -> Bytes {
+    if value == 0 && !read { return encode(X_XOR, r, .Register(r), 0) }
+    if value >> 32 == 0 { return encode(X_MOV_INT, 0, .Register(r), signed(value, 32).to_i32()) }
+    if immediate(value) is .Some(imm) { return encode(X_MOV_IMM | X_W, 0, .Register(r), imm) }
+    encode_wide(r, value)
+}
+
+/// Whether an instruction of this form changes the flags.
+priv fn changes_flags(form: u32) -> bool {
+    let code = form & 0xff
+    match form >> 8 & 3 {
+        0 => {
+            if form & (X_PLUS | X_ALONE) != 0 { return false }
+            if code == 0xf7 || code == 0xf6 { return form >> 13 & 7 != 2 }
+            code < 0x40 || code == 0x69 || code == 0x6b || code >= 0x81 && code <= 0x85 || code == 0xc1 || code == 0xd3
+        }
+        1 => form & X_PLUS == 0 && (code == 0xaf || code == 0xbc || code == 0xbd || code == 0xa3 || code == 0xba || code >= 0xa4 && code <= 0xad || code == 0x2e)
+        _ => false
+    }
+}
+
+/// Whether it reads them.
+priv fn MInst.reads_flags(i: MInst) -> bool {
+    match i.kind {
+        .X(_, _) => i.word >> 8 & 3 == 1 && (i.word & 0xf0 == 0x40 || i.word & 0xf0 == 0x90) && i.word & X_PLUS == 0
+        .Choose(_) | .If(.Flags(_), _, _) => true
+        _ => false
+    }
+}
+
+/// Of each instruction of a block, whether the flags at its start are read later. Refuses where something changes them between.
+priv fn flags_read(m: Machine, block: MBlock) -> Vec<bool> fails { Refused } {
+    let count = (block.end - block.start).to_u64()
+    let list = Vec.filled(count + 1, false)
+    let read = false
+    for back in 1..=count {
+        let i = m.insts[block.end.to_u64() - back]
+        if read {
+            let sets = i.kind is .X(_, _) && i.word & X_FLAGS != 0
+            let calls = i.kind is .Call(_) | .CallReg | .ColdCall(_, _, _) | .Stop
+            if !sets && (calls || i.kind is .X(_, _) && changes_flags(i.word)) { fail refuse("flags that do not last") }
+            if sets { read = false }
+        }
+        if i.reads_flags() { read = true }
+        list[count - back] = read
+    }
+    if read { fail refuse("flags from another block") }
+    list
+}
+
+struct Assembler {
+    regs: Registers
+    /// Every instruction once, and its number.
+    units: Vec<Bytes>
+    numbers: Map<Bytes, u32>
+    words: Vec<u32>
+    /// What goes into the last four bytes of some.
+    fixes: Vec<(u32, Fix)>
+    literals: Vec<Literal>
+    literal_index: Map<Literal, u32>
+    outgoing: u32
+    spills: u32
+    locals: u32
+    /// Where the saved vector registers are.
+    floats: u32
+    /// The registers to give back.
+    saved: u64
+    /// Whether the stack is where calls need it.
+    aligned: bool
+    /// Whether the flags are read later.
+    read: bool = false
+    keep: Keep = Keep { ints: 0, floats: 0 }
+    given: Given = Given {}
+}
+
+fn Assembler.push(mut e: Assembler, bytes: Bytes) {
+    let n = e.numbers.lookup(bytes) ?? e.units.len().to_u32()
+    if n.to_u64() == e.units.len() {
+        e.units.push(bytes)
+        e.numbers.insert(bytes, n)
+    }
+    e.words.push(n)
+}
+
+priv fn Assembler.fix(mut e: Assembler, fix: Fix, bytes: Bytes) {
+    e.fixes.push((e.words.len().to_u32(), fix))
+    e.push(bytes)
+}
+
+priv fn Assembler.slot(e: Assembler, slot: u32) -> Rm { .Memory(RSP, NOWHERE, (e.spills + 8 * slot).to_i32()) }
+
+/// The load of a field of the machine.
+priv fn field_form(size: u32, to: u8) -> u32 {
+    if to < 32 {
+        match size {
+            0 => X_MOVZX8
+            1 => X_MOVZX16
+            2 => X_MOV
+            _ => X_MOV | X_W
+        }
+    } else {
+        match size {
+            2 => X_MOVUPS | X_F3
+            3 => X_MOVQ
+            _ => X_MOVUPS
+        }
+    }
+}
+
+priv fn Assembler.field(e: Assembler, field: u32) -> Rm { .Memory(e.regs.pins[0], NOWHERE, (field & (1 << FIELD_SIZE) - 1).to_i32()) }
+
+/// The instruction that brings a value to a register.
+priv fn Assembler.load(e: Assembler, from: Allocation, to: u8) -> Bytes {
+    match from {
+        .Register(r) => register_move(r, to)
+        .Stack(slot) => encode(if to < 32 { X_MOV | X_W } else { X_MOVAPS }, to, e.slot(slot), 0)
+        .Field(field) => encode(field_form(field >> FIELD_SIZE, to), to, e.field(field), 0)
+        .Nowhere => Bytes {}
+    }
+}
+
+fn Assembler.edit(mut e: Assembler, edit: Edit) {
+    match edit {
+        .Move(.Register(r), .Stack(slot)) => e.push(encode(if r < 32 { X_STORE | X_W } else { X_STOREAPS }, r, e.slot(slot), 0))
+        // The allocator goes through the scratch register from memory to memory.
+        .Move(from, .Register(r)) => if from != .Register(r) { e.push(e.load(from, r)) }
+        .Set(value, .Register(r)) => e.push(constant_move(r, value, e.read))
+        .Set(value, .Stack(slot)) => {
+            if immediate(value) is .Some(imm) { return e.push(encode(X_MOV_IMM | X_W, 0, e.slot(slot), imm)) }
+            e.push(constant_move(R11, value, e.read))
+            e.push(encode(X_STORE | X_W, R11, e.slot(slot), 0))
+        }
+        _ => {}
+    }
+}
+
+priv fn Assembler.add_sp(mut e: Assembler, sub: bool, bytes: u32) {
+    let imm = bytes.to_i32()
+    e.push(encode(digit(if fits_byte(imm) { X_MATH_IMM8 } else { X_MATH_IMM }, if sub { 5 } else { 0 }) | X_W, 0, .Register(RSP), imm))
+}
+
+priv fn Assembler.prologue(mut e: Assembler) {
+    for r in 0..16u8 { if e.saved & one(r) != 0 { e.push(encode(X_PUSH, 0, .Register(r), 0)) } }
+    if e.locals > 0 { e.add_sp(true, e.locals) }
+    let at = e.floats
+    for r in 32..48u8 {
+        if e.saved & one(r) == 0 { continue }
+        e.push(encode(X_STOREAPS, r, .Memory(RSP, NOWHERE, at.to_i32()), 0))
+        at += 16
+    }
+}
+
+priv fn Assembler.epilogue(mut e: Assembler) {
+    let at = e.floats
+    for r in 32..48u8 {
+        if e.saved & one(r) == 0 { continue }
+        e.push(encode(X_MOVAPS, r, .Memory(RSP, NOWHERE, at.to_i32()), 0))
+        at += 16
+    }
+    if e.locals > 0 { e.add_sp(false, e.locals) }
+    for back in 0..16u8 {
+        let r = 15 - back
+        if e.saved & one(r) != 0 { e.push(encode(X_POP, 0, .Register(r), 0)) }
+    }
+}
+
+priv fn Assembler.float(mut e: Assembler, r: u8, low: u64, high: u64, wide: bool) {
+    let whole = wide && high != 0
+    if low == 0 && !whole { return e.push(encode(X_XORPS, r, .Register(r), 0)) }
+    if low == std.u64.MAX && (!wide || high == std.u64.MAX) { return e.push(encode(X_PCMPEQD, r, .Register(r), 0)) }
+    let key = Literal { low, high: if whole { high } else { 0 }, size: if whole { 16 } else if low >> 32 == 0 { 4 } else { 8 } }
+    let n = e.literal_index.lookup(key) ?? e.literals.len().to_u32()
+    if n.to_u64() == e.literals.len() {
+        e.literals.push(key)
+        e.literal_index.insert(key, n)
+    }
+    e.fix(.Literal(n), encode(if whole { X_MOVAPS } else if key.size == 4 { X_MOVUPS | X_F3 } else { X_MOVQ }, r, .Near(0), 0))
+}
+
+/// Where the register or memory operand is read.
+priv fn Assembler.place(mut e: Assembler, at: Allocation, class: Class, form: u32) -> Rm {
+    match at {
+        .Register(r) => .Register(r)
+        .Stack(slot) => e.slot(slot)
+        .Field(field) => {
+            // A field holds no more than its size, and may lie anywhere.
+            let size = memory_size(form)
+            if size <= 1 << (field >> FIELD_SIZE) && size < 16 { return e.field(field) }
+            let spare = e.regs.scratch(class)
+            e.push(e.load(at, spare))
+            .Register(spare)
+        }
+        .Nowhere => .Register(e.regs.scratch(class))
+    }
+}
+
+priv fn Assembler.x(mut e: Assembler, m: Machine, inst: MInst, disp: i32, imm: i32, allocs: [Allocation]) {
+    let form = inst.word & ~X_FLAGS
+    let (reg, base, index) = (0u8, NOWHERE, NOWHERE)
+    let rm: Option<u64> = .None
+    for n in 0..std.num.min(allocs.len, 4) {
+        let r = allocs[n].register() ?? 0
+        match inst.at[n] {
+            1 => { reg = r }
+            2 => { rm = .Some(n) }
+            3 => { base = r }
+            4 => { index = r }
+            _ => {}
+        }
+    }
+    if base != NOWHERE { return e.push(encode(form, reg, .Memory(base, index, disp), imm)) }
+    let .Some(n) = rm else { return e.push(encode(form, reg, .Register(0), imm)) }
+    if inst.may_copy() { return e.edit(.Move(allocs[n], .Register(reg))) }
+    let place = e.place(allocs[n], m.operands_of(inst)[n].vreg.class, form)
+    if place is .Register(r) && imm == 0 && form & ~X_W == digit(X_MATH_IMM8, 7) { return e.push(encode(X_TEST | form & X_W, r, place, 0)) }
+    e.push(encode(form, reg, place, imm))
+}
+
+priv fn Assembler.cold_call(mut e: Assembler, sym: u32, returned: Returns) {
+    if !e.aligned { e.push(encode(X_PUSH, 0, .Register(R11), 0)) }
+    e.fix(.Reloc(.Branch, .Thunk(sym, returned, e.keep, e.given)), plain(X_CALL, 0))
+    if !e.aligned { e.push(encode(X_POP, 0, .Register(R11), 0)) }
+}
+
+priv fn Assembler.inst(mut e: Assembler, m: Machine, inst: MInst, allocs: [Allocation]) -> Leave fails { Refused } {
+    if inst.moves != NONE { for edit in argument_moves(m.regs, m.moves[inst.moves.to_u64()], allocs, e.given) { e.edit(edit) } }
+    let first = if allocs.len > 0 { allocs[0].register() ?? 0 } else { 0u8 }
+    match inst.kind {
+        .X(disp, imm) => e.x(m, inst, disp, imm, allocs)
+        .Choose(cond) => {
+            if allocs[2] == allocs[1] { return .Done }
+            let move_ = e.load(allocs[2], first)
+            let over = move_.len().to_i32()
+            e.push(if cond.code < 16 { plain(on(X_JCC_NEAR, cond.not().code), over).then(move_) }
+                else if cond == CC_EQUAL { plain(on(X_JCC_NEAR, CC_NE.code), over + 2).then(plain(on(X_JCC_NEAR, CC_P.code), over)).then(move_) }
+                else { plain(on(X_JCC_NEAR, CC_P.code), 2).then(plain(on(X_JCC_NEAR, CC_E.code), over)).then(move_) })
+        }
+        .Empty => {}
+        .Int(value) => e.push(constant_move(first, value, e.read))
+        .Float(low, high, wide) => e.float(first, low, high, wide)
+        .Address(sym) => e.fix(.Reloc(.Relative, .Sym(sym)), encode(X_LEA | X_W, first, .Near(0), 0))
+        .Slot(offset) => e.push(encode(X_LEA | X_W, first, .Memory(RSP, NOWHERE, (offset + e.outgoing).to_i32()), 0))
+        .PutArg(offset) => e.push(encode(inst.word, first, .Memory(RSP, NOWHERE, offset.to_i32()), 0))
+        .GetArg(offset) => {
+            // Above the return address.
+            let at = offset + e.locals + 8 * (e.saved & INTS).popcount().to_u32() + 8
+            e.push(encode(inst.word, first, .Memory(RSP, NOWHERE, at.to_i32()), 0))
+        }
+        .Call(sym) => e.fix(.Reloc(.Branch, .Sym(sym)), plain(X_CALL, 0))
+        .CallReg => e.push(encode(X_CALL_RM, 0, .Register(first), 0))
+        .ColdCall(sym, returned, _) => e.cold_call(sym, returned)
+        .Tail(sym) => {
+            e.epilogue()
+            e.fix(.Reloc(.Branch, .Sym(sym)), plain(X_JMP, 0))
+        }
+        .TailReg => {
+            e.epilogue()
+            e.push(encode(X_JMP_RM, 0, .Register(first), 0))
+        }
+        .Ret => {
+            e.epilogue()
+            e.push(plain(X_RET, 0))
+        }
+        .Trap => e.push(plain(X_UD2, 0))
+        .Stop => e.push(encode(X_TEST | X_W, first, .Register(first), 0).then(plain(on(X_JCC_NEAR, CC_E.code), 2)).then(plain(X_UD2, 0)))
+        .Jump(to) => return .Jump(to)
+        .If(check, yes, no) => return .If(check, 0, yes, no)
+        .Switch(table) => return .Table(table, first.to_u32() | (allocs[1].register() ?? 0).to_u32() << 8)
+        .Word | .Far(_) => fail refuse("an instruction of another processor")
+    }
+    .Done
+}
+
+/// Writes a function. `saved` has the registers it gives back, and `theirs` what its cold calls keep beside what it holds.
+fn x86_function(m: Machine, out: Allocated, keeps: Map<u32, Keep>, saved: u64, theirs: Keep) -> Code fails { Refused } {
+    let pushed = (saved & INTS).popcount().to_u32()
+    let spills = m.outgoing + m.slots
+    let floats = round_up_16(spills + 8 * out.spill_slots)
+    let locals = floats + 16 * (saved & ~INTS).popcount().to_u32()
+    // The return address is there when it starts.
+    if (locals > 0 || m.calls) && pushed % 2 == 0 { locals += 8 }
+    if m.regs.c is .Windows && locals > 4000 { fail refuse("a frame of more than a page") }
+    let e = Assembler {
+        regs: m.regs, units: [], numbers: Map.new(), words: Vec.with_capacity(m.insts.len() * 2), fixes: []
+        literals: [], literal_index: Map.new()
+        outgoing: m.outgoing, spills, locals, floats, saved, aligned: (8 + 8 * pushed + locals) % 16 == 0
+    }
+    let pieces = e.x86_blocks(m, out, keeps, theirs)?
+    let Assembler { units, words, fixes, literals, .. } = move e
+    let code = Pieces.new(move words, fixes, move pieces, Set.new())
+    let rare = Vec.from_fn(m.blocks.len() + 1, { b => b == m.blocks.len() || is_rare(m, b.to_u32()) })
+    let split: u64 = 0
+    while !rare[split] { split += 1 }
+    code.share(rare)
+    let shapes: Vec<(u32, Shape)> = []
+    for (sym, shape) in m.shapes.entries() { shapes.push((sym, shape)) }
+    x86_assemble(m.tables, code, units, fixes, literals, split, shapes)
+}
+
+/// Every block's instructions, then how it leaves, and last the way out that rare returns share.
+priv fn Assembler.x86_blocks(mut e: Assembler, m: Machine, out: Allocated, keeps: Map<u32, Keep>, theirs: Keep) -> Vec<Piece> fails { Refused } {
+    let exit = m.blocks.len().to_u32()
+    let returns: u32 = 0
+    for b in 0..exit {
+        if is_rare(m, b) && m.insts[m.blocks[b.to_u64()].end.to_u64() - 1].kind is .Ret { returns += 1 }
+    }
+    let shared = returns > 1 && (e.locals > 0 || e.saved != 0)
+    let pieces: Vec<Piece> = Vec.with_capacity(m.blocks.len() + 1)
+    for b in 0..exit {
+        let (start, fixes) = (e.words.len().to_u32(), e.fixes.len())
+        if b == 0 { e.prologue() }
+        let block: view MBlock = m.blocks[b.to_u64()]
+        let read = flags_read(m, block)?
+        let next = first_edit(out.edits, block.start * 2)
+        let leave: Leave = .Done
+        for i in block.start..block.end {
+            e.read = read[(i - block.start).to_u64()]
+            while next < out.edits.len() && out.edits[next].point == 2 * i {
+                e.edit(out.edits[next].edit)
+                next += 1
+            }
+            let inst = m.insts[i.to_u64()]
+            if inst.kind is .Ret && shared && is_rare(m, b) {
+                leave = .Jump(exit)
+                continue
+            }
+            if inst.kind is .ColdCall(_, _, _) { e.keep = (keeps.lookup(i) ?? m.regs.keep(ALL)).with(theirs) }
+            let allocs = out.of(i.to_u64())
+            e.given = m.given(inst, allocs)
+            // What the instruction itself reads is behind what is written for it, and what it makes may be read later.
+            e.read = read[(i - block.start).to_u64()] || read[(i - block.start).to_u64() + 1]
+            leave = e.inst(m, inst, allocs)?
+            e.read = read[(i - block.start).to_u64() + 1]
+            while next < out.edits.len() && out.edits[next].point == 2 * i + 1 {
+                e.edit(out.edits[next].edit)
+                next += 1
+            }
+        }
+        pieces.push(Piece { start, end: e.words.len().to_u32(), fixes, leave })
+    }
+    let (start, fixes) = (e.words.len().to_u32(), e.fixes.len())
+    if shared {
+        e.epilogue()
+        e.push(plain(X_RET, 0))
+    }
+    pieces.push(Piece { start, end: e.words.len().to_u32(), fixes, leave: .Done })
+    pieces
+}
+
+/// Where the pieces go, in bytes.
+priv struct Sizes {
+    leaves: Vec<Go>
+    next: Vec<Spot>
+    skipped: Vec<bool>
+    /// Whether the branch and the jump that end a piece take four bytes for their distance.
+    far: Vec<(bool, bool)>
+    starts: Vec<u32>
+    /// Of each instruction, where it is in its piece.
+    offsets: Vec<u32>
+    sizes: Vec<u32>
+    end: u32
+}
+
+/// How long a branch is, and how long the part of it that leads away.
+priv fn branch_size(cond: Cond, far: bool) -> u32 {
+    let one_ = if far { 6u32 } else { 2 }
+    if cond.code < 16 { one_ } else if cond == CC_EQUAL { 2 + one_ } else { 2 * one_ }
+}
+
+priv fn jump_size(far: bool) -> u32 { if far { 5 } else { 2 } }
+
+priv fn Sizes.at(s: Sizes, code: Pieces, to: Spot) -> u32 {
+    let start = s.starts[to.piece.to_u64()]
+    if to.at == 0 { return start }
+    let size = code.size(to.piece)
+    if to.at >= size { return start + s.sizes[to.piece.to_u64()] }
+    start + s.offsets[(code.pieces[to.piece.to_u64()].start + to.at).to_u64()]
+}
+
+/// The instructions of a jump through a table, before the branch to the default and behind it. The first of the second part ends
+/// in how far the table is.
+priv fn table_code(registers: u32, count: u32) -> (Bytes, [Bytes; 4]) {
+    let (index, t) = ((registers & 0xff).to_u8(), (registers >> 8).to_u8())
+    let imm = count.to_i32()
+    let compare = encode(digit(if fits_byte(imm) { X_MATH_IMM8 } else { X_MATH_IMM }, 7), 0, .Register(index), imm)
+    (compare, [
+        encode(X_LEA | X_W, R11, .Near(0), 0), encode(scaled(X_MOVSXD, 2), t, .Memory(R11, index, 0), 0)
+        encode(X_ADD | X_W, R11, .Register(t), 0), encode(X_JMP_RM, 0, .Register(R11), 0)
+    ])
+}
+
+priv fn table_size(registers: u32, count: u32, far: bool) -> u32 {
+    let (compare, rest) = table_code(registers, count)
+    let size = compare.len() + branch_size(CC_AE, far)
+    for one_ in rest { size += one_.len() }
+    size
+}
+
+priv fn Spot.beyond(s: Spot, split: u64) -> bool { s.piece.to_u64() >= split }
+
+priv fn x86_lay_out(jumps: [Vec<u32>], code: Pieces, units: [Bytes], split: u64) -> Sizes {
+    let count = code.pieces.len()
+    let skipped = Vec.from_fn(count, { n => n != 0 && code.empty(n.to_u32()) })
+    let next = Vec.filled(count, NO_SPOT)
+    let after = NO_SPOT
+    for back in 0..count {
+        let n = count - 1 - back
+        next[n] = if n < split && after != NO_SPOT && after.piece.to_u64() >= split { NO_SPOT } else { after }
+        if !skipped[n] { after = Spot { piece: n.to_u32(), at: 0 } }
+    }
+    let s = Sizes { leaves: [], next, skipped, far: [], starts: Vec.filled(count, 0u32), offsets: Vec.filled(code.words.len(), 0u32), sizes: [], end: 0 }
+    for n in 0..count {
+        let go = code.leave(n.to_u32())
+        if go is .If(check, r, yes, no) && s.next[n] == yes { go = .If(check.not(), r, no, yes) }
+        // The two parts may end up far from each other.
+        let rare = n >= split
+        s.far.push(match go {
+            .If(_, _, yes, no) => (yes.beyond(split) != rare, no.beyond(split) != rare)
+            .Jump(to) => (false, to.beyond(split) != rare)
+            .Table(table, _) => (code.block(jumps[table.to_u64()][0]).beyond(split) != rare, false)
+            .Done => (false, false)
+        })
+        s.leaves.push(go)
+        let size: u32 = 0
+        for at in code.pieces[n].start..code.pieces[n].end {
+            s.offsets[at.to_u64()] = size
+            size += units[code.words[at.to_u64()].to_u64()].len()
+        }
+        s.sizes.push(size)
+    }
+    let grown = true
+    while grown {
+        grown = false
+        let at: u32 = 0
+        for n in 0..count {
+            s.starts[n] = at
+            if s.skipped[n] { continue }
+            at += s.sizes[n]
+            let (branch, jump) = s.far[n]
+            match s.leaves[n] {
+                .Done => {}
+                .Jump(to) => if s.next[n] != to { at += jump_size(jump) }
+                .If(check, _, _, no) => {
+                    at += branch_size(check.condition(), branch)
+                    if s.next[n] != no { at += jump_size(jump) }
+                }
+                .Table(table, r) => { at += table_size(r, jumps[table.to_u64()].len().to_u32() - 1, branch) }
+            }
+        }
+        s.end = at
+        for n in 0..count {
+            if s.skipped[n] { continue }
+            let (branch, jump) = s.far[n]
+            let from = s.starts[n] + s.sizes[n]
+            match s.leaves[n] {
+                .Done => {}
+                .Jump(to) => { jump = jump || !near(from + 2, s.at(code, to)) }
+                .If(check, _, yes, no) => {
+                    let size = branch_size(check.condition(), branch)
+                    // From the first of two branches it is further.
+                    branch = branch || !near(from + 2, s.at(code, yes)) || !near(from + size, s.at(code, yes))
+                    jump = jump || !near(from + size + 2, s.at(code, no))
+                }
+                .Table(table, r) => {
+                    let (compare, _) = table_code(r, jumps[table.to_u64()].len().to_u32() - 1)
+                    branch = branch || !near(from + compare.len() + 2, s.at(code, code.block(jumps[table.to_u64()][0])))
+                }
+            }
+            if (branch, jump) != s.far[n] {
+                s.far[n] = (branch, jump)
+                grown = true
+            }
+        }
+    }
+    s
+}
+
+priv fn near(from: u32, to: u32) -> bool {
+    let distance = to.to_i64() - from.to_i64()
+    distance >= -128 && distance <= 127
+}
+
+/// What a branch of this processor tests.
+fn Check.condition(check: Check) -> Cond { if check is .Flags(c) { c } else { CC_NE } }
+
+priv struct Text { bytes: Vec<u8>, cross: Vec<Cross> }
+
+priv fn Text.put(mut t: Text, one_: Bytes) { for n in 0..one_.len() { t.bytes.push(one_.at(n)) } }
+
+/// Fills the last four bytes with how far `to` is from here.
+priv fn Text.reach(mut t: Text, to: u32) {
+    let at = t.bytes.len() - 4
+    t.cross.push(Cross { at: at.to_u32(), to, field: .Entry })
+    std.bytes.store_u32_le_slice(mut t.bytes, at, distance(at.to_u32() + 4, to))
+}
+
+@overflow(wrap)
+priv fn distance(from: u32, to: u32) -> u32 { to - from }
+
+priv fn Text.go(mut t: Text, form: u32, near_form: u32, far: bool, to: u32) {
+    if far {
+        t.put(plain(form, 0))
+        return t.reach(to)
+    }
+    t.put(plain(near_form, distance(t.bytes.len().to_u32() + 2, to).to_i32()))
+}
+
+priv fn Text.branch(mut t: Text, cond: Cond, far: bool, to: u32) {
+    if cond.code < 16 { return t.go(on(X_JCC, cond.code), on(X_JCC_NEAR, cond.code), far, to) }
+    if cond == CC_EQUAL {
+        // Past the second where the two are not ordered.
+        t.put(plain(on(X_JCC_NEAR, CC_P.code), if far { 6 } else { 2 }))
+        return t.go(on(X_JCC, CC_E.code), on(X_JCC_NEAR, CC_E.code), far, to)
+    }
+    t.go(on(X_JCC, CC_NE.code), on(X_JCC_NEAR, CC_NE.code), far, to)
+    t.go(on(X_JCC, CC_P.code), on(X_JCC_NEAR, CC_P.code), far, to)
+}
+
+/// The function's bytes, its tables and literals behind the code, and its relocations.
+priv fn x86_assemble(
+    jumps: [Vec<u32>], code: Pieces, units: [Bytes], fixes: [(u32, Fix)], literals: [Literal], split: u64, move shapes: Vec<(u32, Shape)>
+) -> Code {
+    let s = x86_lay_out(jumps, code, units, split)
+    let t = Text { bytes: Vec.with_capacity(s.end.to_u64() + 64), cross: [] }
+    let relocs: Vec<Reloc> = []
+    // Where the distances to literals and tables go.
+    let uses: Vec<(u64, u32)> = []
+    let tables: Vec<(u64, u32)> = []
+    for n in 0..code.pieces.len() {
+        if s.skipped[n] { continue }
+        let p = code.pieces[n]
+        let next = p.fixes
+        for at in p.start..p.end {
+            t.put(units[code.words[at.to_u64()].to_u64()])
+            if next >= fixes.len || fixes[next].0 != at { continue }
+            let offset = t.bytes.len() - 4
+            match code.fixes.lookup(at) ?? fixes[next].1 {
+                .Literal(which) => uses.push((offset, which))
+                .Reloc(kind, target) => relocs.push(Reloc { offset: offset.to_u32(), kind, target })
+            }
+            next += 1
+        }
+        let (branch, jump) = s.far[n]
+        match s.leaves[n] {
+            .Done => {}
+            .Jump(to) => if s.next[n] != to { t.go(X_JMP, X_JMP_NEAR, jump, s.at(code, to)) }
+            .If(check, _, yes, no) => {
+                t.branch(check.condition(), branch, s.at(code, yes))
+                if s.next[n] != no { t.go(X_JMP, X_JMP_NEAR, jump, s.at(code, no)) }
+            }
+            .Table(table, r) => {
+                let ways = jumps[table.to_u64()]
+                let (compare, rest) = table_code(r, ways.len().to_u32() - 1)
+                t.put(compare)
+                t.branch(CC_AE, branch, s.at(code, code.block(ways[0])))
+                t.put(rest[0])
+                tables.push((t.bytes.len() - 4, table))
+                for one_ in rest[1..] { t.put(one_) }
+            }
+        }
+    }
+    let here = t.bytes.len()
+    for (at, table) in tables {
+        pad(mut t.bytes, 4)
+        let start = t.bytes.len().to_u32()
+        t.fill(at, start)
+        for b in jumps[table.to_u64()][1..] {
+            let to = s.at(code, code.block(b))
+            t.cross.push(Cross { at: t.bytes.len().to_u32(), to, field: .Entry })
+            t.bytes.push_u32_le(distance(start, to))
+        }
+    }
+    let places = Vec.filled(literals.len, 0u32)
+    for size in [16u8, 8, 4] {
+        for n in 0..literals.len {
+            if literals[n].size != size { continue }
+            pad(mut t.bytes, size.to_u64())
+            places[n] = t.bytes.len().to_u32()
+            if size == 4 { t.bytes.push_u32_le(literals[n].low.to_u32()) } else { t.bytes.push_u64_le(literals[n].low) }
+            if size == 16 { t.bytes.push_u64_le(literals[n].high) }
+        }
+    }
+    for (at, which) in uses { t.fill(at, places[which.to_u64()]) }
+    let Text { bytes, cross } = move t
+    let hot = if split < code.pieces.len() && s.starts[split].to_u64() < here { s.starts[split] } else { bytes.len().to_u32() }
+    cross.retain { c => (c.at < hot) != (c.to < hot) }
+    Code { bytes, hot, cross, relocs, counts: Counts {}, unit: 1, shapes: move shapes }
+}
+
+/// Writes at `at` how far `to` is from behind it.
+priv fn Text.fill(mut t: Text, at: u64, to: u32) {
+    t.cross.push(Cross { at: at.to_u32(), to, field: .Entry })
+    std.bytes.store_u32_le_slice(mut t.bytes, at, distance(at.to_u32() + 4, to))
+}
+
+/// A function that is a jump to the address stored at symbol `slot`.
+fn x86_jump_through(slot: u32) -> Code {
+    let t = Text { bytes: [], cross: [] }
+    t.put(encode(X_JMP_RM, 0, .Near(0), 0))
+    let size = t.bytes.len().to_u32()
+    Code { bytes: t.bytes.clone(), hot: size, relocs: [Reloc { offset: size - 4, kind: .Relative, target: .Sym(slot) }], counts: Counts {}, unit: 1 }
+}
+
+/// Calls `sym` and gives back every register of `keep` but its result. The arguments come as functions of this generator pass them,
+/// and go where C has them.
+fn x86_thunk(regs: Registers, sym: u32, returned: Returns, keep: Keep, given: Given, shape: Shape) -> Code {
+    let results = match returned {
+        .Nothing => 0u64
+        .Int => one(RAX)
+        .Float => one(32)
+        .Pair => one(RAX) | one(RDX)
+    }
+    let saved = regs.in_keep(keep) & ~results
+    let types: Vec<Ty> = Vec.from_fn(shape.count.to_u64(), { n => if shape.floats >> n.to_u32() & 1 == 0 { .I64 } else { .F64 } })
+    let (from, _) = x86_destinations(types, regs.ours)
+    let (to, stack) = x86_destinations(types, regs.c)
+    let pushed = (saved & INTS).popcount().to_u32()
+    let floats = round_up_16(stack)
+    let locals = floats + 16 * (saved & ~INTS).popcount().to_u32()
+    if pushed % 2 == 0 { locals += 8 }
+    let e = Assembler {
+        regs, units: [], numbers: Map.new(), words: [], fixes: [], literals: [], literal_index: Map.new()
+        outgoing: 0, spills: 0, locals, floats, saved, aligned: true
+    }
+    e.prologue()
+    for r in 0..8u8 {
+        let what = given.what[r.to_u64()]
+        if what >= GIVEN_REGISTER { e.push(register_move(what - GIVEN_REGISTER, r)) } else if what != 0 { e.push(constant_move(r, what.to_u64() - 1, false)) }
+    }
+    let moves: Vec<ArgumentMove> = []
+    let places: Vec<Allocation> = []
+    for n in 0..types.len() {
+        let .Register(r) = from[n] else { continue }
+        match to[n] {
+            .Stack(offset) => e.push(encode(if r < 32 { X_STORE | X_W } else { X_STOREQ }, r, .Memory(RSP, NOWHERE, offset.to_i32()), 0))
+            .Register(q) => {
+                moves.push(ArgumentMove { to: q, from: .Operand(places.len().to_u32()) })
+                places.push(.Register(r))
+            }
+        }
+    }
+    for edit in argument_moves(regs, moves, places, Given {}) { e.edit(edit) }
+    let call = e.words.len()
+    e.push(plain(X_CALL, 0))
+    e.epilogue()
+    e.push(plain(X_RET, 0))
+    let t = Text { bytes: [], cross: [] }
+    let at: u32 = 0
+    for n in 0..e.words.len() {
+        t.put(e.units[e.words[n].to_u64()])
+        if n == call { at = t.bytes.len().to_u32() - 4 }
+    }
+    let size = t.bytes.len().to_u32()
+    Code { bytes: t.bytes.clone(), hot: size, relocs: [Reloc { offset: at, kind: .Branch, target: .Sym(sym) }], counts: Counts {}, unit: 1 }
+}

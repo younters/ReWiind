@@ -113,6 +113,11 @@ enum Returns { Nothing, Int, Float, Pair }
 enum Kind {
     /// One word; operand `i` goes to bit `at[i]`.
     Word
+    /// An x86-64 instruction: displacement and immediate. The word is its form (`encode`), and `at[i]` says what operand `i` is in
+    /// it (`ROLE_REG` and the others).
+    X(i32, i32)
+    /// Operand 2 to the place of operands 0 and 1 if the condition holds. Only x86-64 floats need it.
+    Choose(Cond)
     /// Defines its operand with no code (an undefined value, or a function's arguments).
     Empty
     /// An integer constant to operand 0.
@@ -205,7 +210,10 @@ struct MInst {
 
 /// Whether it may be a copy of a whole register, going by all but its registers. Copying a vector
 /// is `orr` of it with itself.
-fn MInst.may_copy(i: MInst) -> bool { i.kind is .Word && (i.word == 0xaa00_03e0 || i.word == 0x4ea0_1c00) }
+fn MInst.may_copy(i: MInst) -> bool {
+    if i.kind is .X(_, _) { return (i.word == X_MOV | X_W || i.word == X_MOVAPS) && i.count == 2 && i.at[1] == ROLE_RM }
+    i.kind is .Word && (i.word == 0xaa00_03e0 || i.word == 0x4ea0_1c00)
+}
 
 /// Whether it is, now that `word` has its registers.
 fn MInst.copies(i: MInst, word: u32) -> bool {
@@ -235,6 +243,14 @@ struct Registers {
     changed_by_call: u64
     /// What a function that saves nothing may change.
     changed_by_own: u64
+    /// How C passes arguments, and how functions do that only this generator makes and calls.
+    c: Convention = .Arm
+    ours: Convention = .Arm
+    /// Where the second half of a pair is returned. All else is in the first register of its class.
+    second: u8 = 1
+    /// Where the address of a function called by pointer goes: no argument's register, and none that is given back before a jump.
+    callee: u8 = 9
+    x86: bool = false
 }
 
 /// x28 has the machine, x27 the other value. x16 and x17, v31, x29 to sp and the system's x18 pass.
@@ -244,11 +260,32 @@ const ARM: Registers = Registers {
     changed_by_call: 0x7fff_ffff_0000_ffff, changed_by_own: 0x7fff_ffff_0ff8_ffff
 }
 
+/// How arguments are passed: in order, or on Windows by their position.
+@derive(Copy, Eq)
+enum Convention {
+    Arm
+    SystemV
+    Windows
+    /// On x86-64, between functions of this generator and to its thunks: as `SystemV`, with two more integers in registers.
+    Ours
+}
+
+/// rbx has the machine, r14 the other value. r11 and xmm15 pass.
+const X86: Registers = Registers {
+    usable: 0x7fff_0000_f7ef, saved: 0xf028, costly: 0xf028, pins: [RBX, R14], spare: R11, spare_float: 47
+    passing: 0x8000_0000_0810, foreign: 1 << 4, kept: 0x7fff_0000_07c7, changed_by_call: 0x7fff_0000_07c7, changed_by_own: 0x7fff_0000_f7e7
+    c: .SystemV, ours: .Ours, second: RDX, callee: R10, x86: true
+}
+
+/// There C functions also give back rsi, rdi and xmm6 to xmm15. Ours do, but count on no more than elsewhere.
+const X86_WINDOWS: Registers = Registers { costly: 0xffc0_0000_f0e8, c: .Windows, ..X86 }
+
 fn Registers.scratch(r: Registers, class: Class) -> u8 { if class is .Int { r.spare } else { r.spare_float } }
 
 /// What saves all of `set` that a thunk can save.
 fn Registers.keep(r: Registers, set: u64) -> Keep {
     let keep = Keep { ints: 0, floats: 0 }
+    if r.x86 { return Keep { ints: (set & r.kept & 0xffff).to_u32(), floats: ((set & r.kept) >> 32).to_u32() } }
     for n in 0..8u32 {
         if set >> (2 * n).to_u64() & 3 != 0 { keep.ints |= 1 << n }
     }
@@ -261,6 +298,7 @@ fn Registers.keep(r: Registers, set: u64) -> Keep {
 /// The registers that `keep` saves.
 fn Registers.in_keep(r: Registers, keep: Keep) -> u64 {
     let set: u64 = 0
+    if r.x86 { return keep.ints.to_u64() | keep.floats.to_u64() << 32 }
     for n in 0..8u8 {
         if keep.ints >> n.to_u32() & 1 != 0 { set |= 3u64 << (2 * n).to_u64() }
     }
@@ -271,7 +309,7 @@ fn Registers.in_keep(r: Registers, keep: Keep) -> u64 {
 }
 
 /// The registers a cold call's thunk must save, in pairs: bit `n` is x`2n` and x`2n+1`, or v`2n`
-/// and v`2n+1`.
+/// and v`2n+1`. On x86-64 one by one.
 @derive(Copy, Eq, Hash)
 struct Keep {
     /// x0 to x15.
@@ -388,6 +426,8 @@ struct Machine {
     /// `Order.late`.
     late: bool = false
     allocated_pairs: bool = false
+    /// What the C functions called through thunks take, for these to put it where C has it.
+    shapes: Map<u32, Shape>
     /// The machine's address if that must be in x28, or `NONE`.
     machine: u32 = NONE
 }
@@ -395,7 +435,7 @@ struct Machine {
 fn Machine.new(regs: Registers, slots: u32) -> Machine {
     Machine {
         regs
-        insts: [], operands: [], blocks: [], tables: [], vregs: 0, moves: [], known: Map.new(), fields: Map.new(), accesses: []
+        insts: [], operands: [], blocks: [], tables: [], vregs: 0, moves: [], known: Map.new(), fields: Map.new(), accesses: [], shapes: Map.new()
         slots, outgoing: 0, calls: false
     }
 }
@@ -410,7 +450,7 @@ fn Machine.given(m: Machine, i: MInst, allocs: [Allocation]) -> Given {
     let given = Given {}
     if !(i.kind is .ColdCall(_, _, through) && through) { return given }
     for move_ in m.moves[i.moves.to_u64()] {
-        if move_.to >= 32 { continue }
+        if move_.to >= 8 { continue }
         match move_.from {
             .Int(value) => if value <= 64 { given.what[move_.to.to_u64()] = 1 + value.to_u8() }
             // Long-lived values, such as the machine's address, are there.
@@ -431,7 +471,7 @@ fn Machine.returned(m: Machine, i: MInst, allocs: [Allocation]) -> u64 {
     let given = m.given(i, allocs)
     let set: u64 = 0
     for move_ in m.moves[i.moves.to_u64()] {
-        let provided = move_.to < 32 && given.what[move_.to.to_u64()] != 0
+        let provided = move_.to < 8 && given.what[move_.to.to_u64()] != 0
         let stays = move_.from is .Operand(k) && allocs[k.to_u64()] is .Register(r) && r == move_.to
         if provided || stays || move_.from is .Nothing { set |= one(move_.to) }
     }
@@ -452,7 +492,8 @@ fn Machine.clobbers(m: Machine, i: MInst) -> u64 {
     match i.kind {
         .Call(_) | .CallReg => { set = if i.own { m.regs.changed_by_own } else { m.regs.changed_by_call } }
         .ColdCall(_, _, _) => for move_ in m.moves[i.moves.to_u64()] { set |= one(move_.to) }
-        .Word | .Empty | .Int(_) | .Float(_, _, _) | .Address(_) | .Slot(_) | .Far(_) | .PutArg(_) | .GetArg(_) | .Stop => return 0
+        .Word | .X(_, _) | .Choose(_) | .Empty | .Int(_) | .Float(_, _, _) | .Address(_) | .Slot(_) => return 0
+        .Far(_) | .PutArg(_) | .GetArg(_) | .Stop => return 0
         .Tail(_) | .TailReg | .Ret | .Trap | .Jump(_) | .If(_, _, _) | .Switch(_) => return 0
     }
     set & ~m.fixed_results(i)

@@ -1,0 +1,775 @@
+/// Instructions of x86-64 for integers, tests, loads and stores.
+///
+/// Most write over their first operand, so results take the register of one. Flags are made right before what reads them: nothing
+/// between may be an instruction that changes them, which `x86_emit` checks.
+namespace codegen
+
+// What an operand is in its instruction.
+const ROLE_REG: u8 = 1
+/// The register or memory operand. Where any place will do for it, it is read where it lies.
+const ROLE_RM: u8 = 2
+const ROLE_BASE: u8 = 3
+const ROLE_INDEX: u8 = 4
+
+const CC_B: Cond = Cond { code: 2 }
+const CC_AE: Cond = Cond { code: 3 }
+const CC_E: Cond = Cond { code: 4 }
+const CC_NE: Cond = Cond { code: 5 }
+const CC_BE: Cond = Cond { code: 6 }
+const CC_A: Cond = Cond { code: 7 }
+const CC_S: Cond = Cond { code: 8 }
+const CC_P: Cond = Cond { code: 10 }
+const CC_NP: Cond = Cond { code: 11 }
+/// After comparing floats, equal and not unordered: no one condition of the processor. The next number is its opposite.
+const CC_EQUAL: Cond = Cond { code: 16 }
+
+/// An instruction whose flags are read.
+const X_FLAGS: u32 = 1 << 31
+
+/// The kinds of a call's arguments, for the thunk that puts them where C has them.
+@derive(Copy, Eq, Hash)
+struct Shape { count: u32, floats: u32 }
+
+fn shape_of(types: [Ty]) -> Option<Shape> {
+    if types.len > 16 { return .None }
+    let shape = Shape { count: types.len.to_u32(), floats: 0 }
+    for n in 0..types.len { if !types[n].is_int() { shape.floats |= 1 << n.to_u32() } }
+    .Some(shape)
+}
+
+/// The registers of integer arguments.
+fn x86_arguments(by: Convention) -> [u8; 8] {
+    match by {
+        .Windows => [RCX, RDX, R8, R9, NOWHERE, NOWHERE, NOWHERE, NOWHERE]
+        .SystemV => [RDI, RSI, RDX, RCX, R8, R9, NOWHERE, NOWHERE]
+        .Ours | .Arm => [RDI, RSI, RDX, RCX, R8, R9, R10, RAX]
+    }
+}
+
+/// `destinations` of x86-64. On Windows an argument's position alone says where it goes, and the callee owns 32 bytes below those
+/// on the stack.
+fn x86_destinations(types: [Ty], by: Convention) -> (Vec<Destination>, u32) {
+    let registers = x86_arguments(by)
+    let windows = by is .Windows
+    let (ints, floats, stack) = (0u64, 0u64, if windows { 32u32 } else { 0 })
+    let list: Vec<Destination> = Vec.with_capacity(types.len)
+    for n in 0..types.len {
+        let ty = types[n]
+        let at = if windows { n } else if ty.is_int() { ints } else { floats }
+        let to = if ty.is_int() { if at < 8 { registers[at] } else { NOWHERE } }
+            else if at < (if windows { 4u64 } else { 8 }) { vector_register(at.to_u8()) } else { NOWHERE }
+        if ty.is_int() { ints += 1 } else { floats += 1 }
+        if to != NOWHERE {
+            list.push(.Register(to))
+            continue
+        }
+        let size = std.num.max(ty.bytes(), 8)
+        stack = (stack + size - 1) / size * size
+        list.push(.Stack(stack))
+        stack += size
+    }
+    // The 32 bytes are there for any call.
+    (list, stack)
+}
+
+fn load_form(ty: Ty) -> u32 {
+    match ty {
+        .I1 | .I8 => X_MOVZX8
+        .I16 => X_MOVZX16
+        .I32 => X_MOV
+        .F32 => X_MOVUPS | X_F3
+        .F64 | .V2F32 | .V2I32 => X_MOVQ
+        .V2F64 | .V2I64 => X_MOVUPS
+        .I64 | .Void | .Pair => X_MOV | X_W
+    }
+}
+
+fn store_form(ty: Ty) -> u32 {
+    match ty {
+        .I1 | .I8 => X_STORE8
+        .I16 => X_STORE16
+        .I32 => X_STORE
+        .F32 => X_STOREUPS | X_F3
+        .F64 | .V2F32 | .V2I32 => X_STOREQ
+        .V2F64 | .V2I64 => X_STOREUPS
+        .I64 | .Void | .Pair => X_STORE | X_W
+    }
+}
+
+/// How many bytes of memory an instruction of this form reads or writes.
+fn memory_size(form: u32) -> u32 {
+    let wide = form & X_W != 0
+    let code = form & 0xff
+    if form & X_BYTE_RM != 0 { return 1 }
+    if form >> 8 & 3 == 1 {
+        let prefix = form >> 10 & 3
+        let vector = code >= 0x10 && code <= 0x17 || code >= 0x28 && code <= 0x2f || code >= 0x50 && code <= 0x7f || code == 0xc2
+            || code == 0xc6 || code >= 0xd0
+        if code == 0xb7 || code == 0xbf { return 2 }
+        if code == 0x2a || code == 0x6e || (code == 0x7e && prefix == 1) { return if wide { 8 } else { 4 } }
+        if code == 0x2e { return if prefix == 1 { 8 } else { 4 } }
+        if code == 0x7e || code == 0xd6 || (code == 0x5a && prefix == 0) || code == 0xe6 { return 8 }
+        if code == 0x70 { return 16 }
+        if vector { return if prefix == 2 { 4 } else if prefix == 3 { 8 } else { 16 } }
+    }
+    if form >> 10 & 3 == 1 { return 2 }
+    if wide { 8 } else { 4 }
+}
+
+fn xd(r: VReg) -> Slot { Slot { vreg: r, def: true, bit: ROLE_REG } }
+fn xr(r: VReg) -> Slot { Slot { vreg: r, bit: ROLE_REG } }
+/// Read from wherever it is.
+fn xm(r: VReg) -> Slot { Slot { vreg: r, constraint: .Any, bit: ROLE_RM } }
+
+/// What an address is made of.
+@derive(Copy)
+struct MemoryPlace { base: VReg, index: VReg, scale: u32, disp: i32 }
+
+/// A constant as the sign-extended immediate of a 64-bit instruction.
+fn immediate(value: u64) -> Option<i32> {
+    let n = value.to_i64()
+    if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { .Some(n.to_i32()) } else { .None }
+}
+
+/// The same for an instruction of a type's width, which for the narrow ones is 32 bits.
+fn immediate_of(value: u64, ty: Ty) -> Option<i32> {
+    if ty.bits() > 32 { immediate(value) } else { .Some(signed(value, 32).to_i32()) }
+}
+
+fn wide_form(ty: Ty) -> u32 { if ty.bits() == 64 { X_W } else { 0 } }
+
+fn Select.x(mut s: Select, form: u32, slots: [Slot]) { s.push(.X(0, 0), form, slots) }
+fn Select.xi(mut s: Select, form: u32, imm: i32, slots: [Slot]) { s.push(.X(0, imm), form, slots) }
+
+/// `d` made of `n` alone.
+fn Select.unary(mut s: Select, form: u32, d: VReg, n: VReg) { s.x(form, [xd(d), xm(n)]) }
+
+/// `d = a op b`.
+fn Select.binary(mut s: Select, form: u32, d: VReg, a: VReg, b: VReg) {
+    s.x(form, [hidden(a), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, xm(b)])
+}
+
+/// `d = op a`, in the place of a.
+fn Select.in_place(mut s: Select, form: u32, imm: i32, d: VReg, a: VReg) {
+    s.xi(form, imm, [hidden(a), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_RM }])
+}
+
+/// An instruction with a constant, in the shorter of its two forms.
+fn Select.with_immediate(mut s: Select, which: u32, wide: u32, imm: i32, d: VReg, a: VReg) {
+    s.in_place(digit(if fits_byte(imm) { X_MATH_IMM8 } else { X_MATH_IMM }, which) | wide, imm, d, a)
+}
+
+/// A register with a constant that is no value of the program.
+fn Select.integer_constant(mut s: Select, value: u64) -> VReg {
+    let r = s.int()
+    let made = s.defining(.Int(value), r)
+    s.now.push(made)
+    r
+}
+
+/// Whether what reads `v` now is its last reader, so that its register can take a result.
+fn Select.dies(s: Select, v: u32) -> bool {
+    let r = s.root(v)
+    !s.i(r).op.is_constant() && s.unread(r)
+}
+
+/// The operands of an operation that does not mind their order, the one whose register is free first.
+fn Select.in_order(s: Select, a: u32, b: u32) -> (u32, u32) { if s.dies(b) && !s.dies(a) { (b, a) } else { (a, b) } }
+
+fn Select.x86_refuse(mut s: Select, why: str) { if s.refused is .None { s.refused = .Some("$why") } }
+
+fn Select.note_shape(mut s: Select, sym: u32, shape: Shape) {
+    if s.m.shapes.lookup(sym) is .Some(known) && known != shape { s.x86_refuse("calls of one function with different arguments") }
+    s.m.shapes.insert(sym, shape)
+}
+
+fn Select.x86_zero_extend(mut s: Select, ty: Ty, d: VReg, n: VReg) {
+    s.unary(match ty {
+        .I1 | .I8 => X_MOVZX8
+        .I16 => X_MOVZX16
+        _ => X_MOV
+    }, d, n)
+}
+
+fn Select.x86_sign_extend(mut s: Select, ty: Ty, wide: bool, d: VReg, n: VReg) {
+    if ty is .I1 { return s.in_place(digit(X_ONE, 3) | if wide { X_W } else { 0 }, 0, d, n) }
+    let w = if wide { X_W } else { 0 }
+    s.unary(match ty {
+        .I8 => X_MOVSX8 | w
+        .I16 => X_MOVSX16 | w
+        _ => X_MOVSXD
+    }, d, n)
+}
+
+/// `d = n - by`, in 32 bits.
+@overflow(wrap)
+fn Select.x86_less(mut s: Select, d: VReg, n: VReg, by: u64) {
+    let imm = signed(0u64.wrapping_sub(by) & 0xffff_ffff, 32).to_i32()
+    s.push(.X(imm, 0), X_LEA, [xd(d), Slot { vreg: n, bit: ROLE_BASE }])
+}
+
+/// Chooses the instructions for `v` if something reads it.
+fn Select.x86_value(mut s: Select, v: u32) {
+    let i = s.i(v)
+    match i.op {
+        .Store => {
+            s.x86_store(i)
+            s.now[s.now.len() - 1].change = s.f.change_of(v)
+            return
+        }
+        .Call => return s.call(i.imm.to_u32(), v, i.ty)
+        .Load => return s.x86_load(v, i)
+        _ => {}
+    }
+    if s.unread(v) { return }
+    let d = s.regs[v.to_u64()]
+    if i.ty.is_int() { s.x86_integer(v, i, d) } else if i.ty.is_vector() { s.x86_vector(v, i, d) } else { s.x86_float(v, i, d) }
+}
+
+/// The address `base + offset`, with what only it needs made part of it.
+fn Select.address(mut s: Select, base: u32, offset: i64) -> MemoryPlace {
+    let a = MemoryPlace { base: NO_REG, index: NO_REG, scale: 0, disp: 0 }
+    let from = base
+    let at = offset
+    let i = s.i(s.root(from))
+    while i.op is .Add && s.unread(s.root(from)) && s.f.as_const(i.args[1]) is .Some(more) && immediate((at + more.to_i64()).to_u64()) is .Some(_) {
+        at += more.to_i64()
+        from = i.args[0]
+        i = s.i(s.root(from))
+    }
+    let disp = immediate(at.to_u64())
+    if i.op is .Add && s.unread(s.root(from)) && disp.is_some() {
+        let (x, y) = (i.args[0], i.args[1])
+        if s.scaled_index(x) is .Some(_) && s.scaled_index(y) is .None {
+            x = i.args[1]
+            y = i.args[0]
+        }
+        if s.scaled_index(y) is .Some((value, scale)) {
+            y = value
+            a.scale = scale
+        }
+        a.base = s.reg(x)
+        a.index = s.reg(y)
+    } else {
+        a.base = s.reg(from)
+    }
+    if disp is .Some(n) { a.disp = n } else { a.index = s.integer_constant(at.to_u64()) }
+    a
+}
+
+/// What `v` shifts left by 1 to 3, for this reader only.
+priv fn Select.scaled_index(s: Select, v: u32) -> Option<(u32, u32)> {
+    let i = s.i(s.root(v))
+    if !(i.op is .Shl) || !(i.ty is .I64) || !s.unread(s.root(v)) { return .None }
+    let n = s.f.as_const(i.args[1])?
+    if n >= 1 && n <= 3 { .Some((i.args[0], n.to_u32())) } else { .None }
+}
+
+/// An instruction with a memory operand, after the slots it has besides.
+fn Select.at_memory(mut s: Select, form: u32, a: MemoryPlace, imm: i32, first: [Slot]) {
+    let slots = first.to_vec()
+    slots.push(Slot { vreg: a.base, bit: ROLE_BASE })
+    if a.index != NO_REG { slots.push(Slot { vreg: a.index, bit: ROLE_INDEX }) }
+    s.push(.X(a.disp, imm), scaled(form, a.scale), slots)
+}
+
+/// The load or store that `i` is, of this form.
+fn Select.x86_access(mut s: Select, i: Inst, form: u32, imm: i32, first: [Slot], load: bool) {
+    let a = s.address(i.args[0], i.imm)
+    s.at_memory(form, a, imm, first)
+    let last = s.now.len() - 1
+    s.now[last].access = if a.index == NO_REG { if load { .Load(i.mem, a.disp) } else { .Store(i.mem, a.disp) } }
+        else if load { .LoadAt(i.mem) } else { .StoreAt(i.mem) }
+}
+
+priv fn Select.x86_load(mut s: Select, v: u32, i: Inst) {
+    if s.absorbed.lookup(v) is .Some(how) {
+        match how {
+            .Signed(d, wide) => {
+                let w = if wide { X_W } else { 0 }
+                s.x86_access(i, match i.ty {
+                    .I8 => X_MOVSX8 | w
+                    .I16 => X_MOVSX16 | w
+                    _ => X_MOVSXD
+                }, 0, [xd(d)], true)
+            }
+            .Float(d) => s.x86_access(i, if i.ty.bits() == 32 { X_MOVUPS | X_F3 } else { X_MOVQ }, 0, [xd(d)], true)
+        }
+        return
+    }
+    if s.unread(v) { return }
+    let d = s.regs[v.to_u64()]
+    // Such values are read again where they are needed, as on ARM64.
+    if i.mem == .Fixed && i.ty is .I64 && s.f.own && i.imm >= 0 && i.imm % 8 == 0 && i.imm < 4096 * 8 && s.root(i.args[0]) == s.f.blocks[0].params[0] {
+        s.m.fields.insert(d.id, i.imm.to_u32() | 3 << FIELD_SIZE)
+        s.push(.Empty, 0, [xd(d)])
+        return
+    }
+    if v.to_u64() < s.homes.len() && s.homes[v.to_u64()] {
+        s.m.fields.insert(d.id, i.imm.to_u32() | i.ty.bytes().trailing_zeros() << FIELD_SIZE)
+        let machine = s.reg(i.args[0])
+        s.push(.Empty, load_form(i.ty), [xd(d), Slot { vreg: machine, bit: ROLE_BASE }])
+        s.now[s.now.len() - 1].access = .Load(i.mem, i.imm.to_i32())
+        return
+    }
+    s.x86_access(i, load_form(i.ty), 0, [xd(d)], true)
+}
+
+priv fn Select.x86_store(mut s: Select, i: Inst) {
+    let value = i.args[1]
+    let ty = i.ty
+    if i.mem == .Check {
+        let (there, other) = (s.int(), s.int())
+        let load = i
+        load.mem = .Any
+        s.x86_access(load, load_form(ty), 0, [xd(there)], true)
+        let r = s.reg(value)
+        s.binary(X_XOR | wide_form(ty), other, there, r)
+        s.push(.Stop, 0, [Slot { vreg: other }])
+        s.now[s.now.len() - 1].access = .All
+        return
+    }
+    // A constant, as the bits it is.
+    if s.f.as_const(value) is .Some(bits) && ty.bits() <= 64 {
+        let fits = if ty.bits() == 64 { immediate(bits) } else { Option.Some(signed(bits, 32).to_i32()) }
+        if fits is .Some(imm) {
+            let form = match ty.bits() {
+                1 | 8 => X_MOV_IMM8
+                16 => X_MOV_IMM16
+                32 => X_MOV_IMM
+                _ => X_MOV_IMM | X_W
+            }
+            return s.x86_access(i, form, imm, [], false)
+        }
+    }
+    if (ty is .I32 | .I64) && s.once(value) {
+        // An integer that only comes from a float register.
+        let j = s.i(value)
+        if j.op is .Bitcast && !s.ty(j.args[0]).is_int() && s.unread(value) {
+            let r = s.reg(j.args[0])
+            return s.x86_access(i, store_form(if ty is .I32 { .F32 } else { .F64 }), 0, [xr(r)], false)
+        }
+    }
+    // A store reads no more than its size.
+    let root = value
+    let j = s.i(root)
+    while (j.op is .Zext | .Sext) && !j.ty.is_vector() && s.ty(j.args[0]).bits() >= ty.bits() {
+        root = j.args[0]
+        j = s.i(root)
+    }
+    let r = s.reg(root)
+    s.x86_access(i, store_form(ty), 0, [xr(r)], false)
+}
+
+priv fn Select.x86_integer(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let (a, b, c) = (i.args[0], i.args[1], i.args[2])
+    let ty = i.ty
+    let wide = wide_form(ty)
+    match i.op {
+        .Add => s.x86_add(i, d, wide)
+        .Sub => {
+            if s.f.as_const(b) is .Some(n) && immediate_of((0u64).wrapping_sub(n), ty) is .Some(imm) { return s.x86_add_constant(a, imm, d, wide) }
+            let m = s.reg(b)
+            if s.f.is_const(a, 0) { return s.in_place(digit(X_ONE, 3) | wide, 0, d, m) }
+            let n = s.reg(a)
+            s.binary(X_SUB | wide, d, n, m)
+        }
+        .Mul => {
+            if s.f.as_const(b) is .Some(k) && immediate_of(k, ty) is .Some(imm) {
+                let n = s.reg(a)
+                return s.xi((if fits_byte(imm) { X_IMUL_IMM8 } else { X_IMUL_IMM }) | wide, imm, [xd(d), xm(n)])
+            }
+            let (x, y) = s.in_order(a, b)
+            let n = s.reg(x)
+            let m = s.reg(y)
+            s.binary(X_IMUL | wide, d, n, m)
+        }
+        .Udiv | .Sdiv => s.divide(i, d, wide)
+        .And | .Or | .Xor => s.x86_logic(i, d, wide)
+        .Shl | .Lshr | .Ashr | .Rotl => s.x86_shift(i, d, wide)
+        .Fshr => {
+            let high = s.reg(a)
+            let low = s.reg(b)
+            let to = Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_RM }
+            if s.f.as_const(c) is .Some(n) { return s.xi(X_SHRD | X_W, (n & 63).to_i32(), [hidden(low), to, xr(high)]) }
+            let n = s.reg(c)
+            s.x(X_SHRD_CL | X_W, [hidden(low), to, xr(high), use_in(n, RCX)])
+        }
+        .Umin | .Umax | .Smin | .Smax => {
+            let cc: Cc = match i.op {
+                .Umin => .Ult
+                .Umax => .Ugt
+                .Smin => .Slt
+                _ => .Sgt
+            }
+            let cond = s.x86_compare(cc, a, b)
+            let n = s.reg(a)
+            let m = s.reg(b)
+            s.move_if(wide, cond, d, n, m)
+        }
+        .Clz | .Ctz if ty.bits() >= 32 => {
+            // Of zero there is no first bit: the flags say so, and the register nothing.
+            let n = s.reg(a)
+            let bits = ty.bits().to_u64()
+            let none = s.integer_constant(if i.op is .Clz { 2 * bits - 1 } else { bits })
+            let found = s.int()
+            s.unary((if i.op is .Clz { X_BSR } else { X_BSF }) | wide | X_FLAGS, found, n)
+            if i.op is .Ctz { return s.move_if(wide, CC_E, d, none, found) }
+            let at = s.int()
+            s.move_if(wide, CC_E, at, none, found)
+            s.with_immediate(6, wide, (bits - 1).to_i32(), d, at)
+        }
+        .Bswap => {
+            let n = s.reg(a)
+            if ty is .I16 { return s.in_place(digit(X_SHIFT_IMM, 0) | X_66, 8, d, n) }
+            s.in_place(X_BSWAP | wide, 0, d, n)
+        }
+        .Zext => {
+            let j = s.i(a)
+            if j.op is .Bswap && j.ty is .I16 && s.unread(a) { return s.swapped_half(j, d, 5) }
+            let n = s.reg(a)
+            s.x86_zero_extend(s.ty(a), d, n)
+        }
+        .Sext => {
+            let from = s.ty(a).bits()
+            let root = s.root(a)
+            if (from == 8 || from == 16 || (from == 32 && ty is .I64)) && s.lone_load(root, from) {
+                s.absorbed.insert(root, .Signed(d, ty is .I64))
+                return
+            }
+            let j = s.i(a)
+            if j.op is .Bswap && j.ty is .I16 && ty is .I32 && s.unread(a) { return s.swapped_half(j, d, 7) }
+            let n = s.reg(a)
+            s.x86_sign_extend(s.ty(a), ty is .I64, d, n)
+        }
+        .Trunc => {
+            let (n, bit) = s.bit_of(a, 0)
+            let low = n
+            if bit != 0 {
+                low = s.int()
+                s.in_place(digit(X_SHIFT_IMM, 5) | if bit > 31 { X_W } else { 0 }, bit.to_i32(), low, n)
+            }
+            s.with_immediate(4, 0, 1, d, low)
+        }
+        .Bitcast => {
+            let n = s.reg(a)
+            s.vector_out(ty, d, n)
+        }
+        .Icmp(_) | .Fcmp(_) | .AllOf | .AnyOf => s.x86_condition(v, d)
+        .Select => {
+            let cond = s.x86_flags(a)
+            let n = s.reg(b)
+            let m = s.reg(c)
+            s.move_if(wide, cond, d, n, m)
+        }
+        .Lane => {
+            let n = s.reg(a)
+            if i.imm != 0 {
+                let t = s.float()
+                s.xi(X_PSHUFD, if s.ty(a).bits() == 64 { 0x55 } else { 0xee }, [xd(t), xm(n)])
+                n = t
+            }
+            if ty is .I1 {
+                // A lane of a mask has all bits or none.
+                let t = s.int()
+                s.vector_out(.I32, t, n)
+                return s.with_immediate(4, 0, 1, d, t)
+            }
+            s.vector_out(ty, d, n)
+        }
+        .FptosiSat => s.to_integer(i, d)
+        .SymAddr => {
+            let sym = i.imm.to_u32()
+            if s.preserving[sym.to_u64()] { s.x86_refuse("the address of a function with a convention of its own") }
+            s.push(.Address(sym), 0, [xd(d)])
+        }
+        .SlotAddr => s.push(.Slot(s.slots[i.imm.to_u64()]), 0, [xd(d)])
+        .Param => {}
+        _ => s.fail_on("operation", v)
+    }
+}
+
+/// From a vector register to an integer one. That is the first operand of the instruction, and may not be memory here.
+fn Select.vector_out(mut s: Select, ty: Ty, d: VReg, n: VReg) {
+    s.x(X_MOVD_OUT | wide_form(ty), [Slot { vreg: d, def: true, bit: ROLE_RM }, xr(n)])
+}
+
+/// The bytes of a half exchanged and extended by shift `which`: with the rest exchanged as well, they are on top.
+priv fn Select.swapped_half(mut s: Select, j: Inst, d: VReg, which: u32) {
+    let n = s.reg(j.args[0])
+    let t = s.int()
+    s.in_place(X_BSWAP, 0, t, n)
+    s.in_place(digit(X_SHIFT_IMM, which), 16, d, t)
+}
+
+/// `d = a` if the condition holds, else `b`.
+fn Select.move_if(mut s: Select, wide: u32, cond: Cond, d: VReg, a: VReg, b: VReg) {
+    if cond.code < 16 { return s.binary(on(X_CMOV, cond.code) | wide, d, b, a) }
+    // Not equal or not ordered: two moves. For the opposite the values change places.
+    let (x, y) = if cond == CC_EQUAL { (b, a) } else { (a, b) }
+    let t = s.int()
+    s.binary(on(X_CMOV, CC_NE.code) | wide, t, y, x)
+    s.binary(on(X_CMOV, CC_P.code) | wide, d, t, x)
+}
+
+priv fn Select.x86_add_constant(mut s: Select, a: u32, imm: i32, d: VReg, wide: u32) {
+    let n = s.reg(a)
+    s.push(.X(imm, 0), X_LEA | wide, [xd(d), Slot { vreg: n, bit: ROLE_BASE }])
+}
+
+priv fn Select.x86_add(mut s: Select, i: Inst, d: VReg, wide: u32) {
+    let (a, b) = s.in_order(i.args[0], i.args[1])
+    if s.f.as_const(b) is .Some(k) && immediate_of(k, i.ty) is .Some(imm) { return s.x86_add_constant(a, imm, d, wide) }
+    if s.f.as_const(a) is .Some(k) && immediate_of(k, i.ty) is .Some(imm) { return s.x86_add_constant(b, imm, d, wide) }
+    let n = s.reg(a)
+    let m = s.reg(b)
+    // Where both are read again the result needs a register of its own.
+    if !s.last_read(i.args[0], i.args[1]) {
+        return s.x(X_LEA | wide, [xd(d), Slot { vreg: n, bit: ROLE_BASE }, Slot { vreg: m, bit: ROLE_INDEX }])
+    }
+    s.binary(X_ADD | wide, d, n, m)
+}
+
+/// Whether one of two values has no reader but one.
+priv fn Select.last_read(s: Select, a: u32, b: u32) -> bool { s.once(s.root(a)) || s.once(s.root(b)) }
+
+/// The dividend is in rdx and rax, and so are the rest and the quotient.
+priv fn Select.divide(mut s: Select, i: Inst, d: VReg, wide: u32) {
+    let is_signed = i.op is .Sdiv
+    let n = if is_signed { s.sreg(i.args[0]) } else { s.zreg(i.args[0]) }
+    let m = if is_signed { s.sreg(i.args[1]) } else { s.zreg(i.args[1]) }
+    let (low, top, rest) = (s.int(), s.int(), s.int())
+    s.copy_reg(low, n)
+    if is_signed {
+        // The sign of rax in all of rdx.
+        s.x(X_CDQ | wide, [use_in(low, RAX), def_in(top, RDX)])
+    } else {
+        let zero = s.defining(.Int(0), top)
+        s.now.push(zero)
+    }
+    let quotient = s.int()
+    s.x(digit(X_ONE, if is_signed { 7 } else { 6 }) | wide, [
+        use_in(low, RAX), use_in(top, RDX), Slot { vreg: m, bit: ROLE_RM }, def_in(quotient, RAX), def_in(rest, RDX)
+    ])
+    s.copy_reg(d, quotient)
+}
+
+priv fn Select.x86_logic(mut s: Select, i: Inst, d: VReg, wide: u32) {
+    let wide = wide
+    let (a, b) = (i.args[0], i.args[1])
+    let ty = i.ty
+    let which: u32 = match i.op {
+        .And => 4
+        .Or => 1
+        _ => 6
+    }
+    if ty is .I1 && i.op is .Xor && s.f.is_const(b, 1) && s.x86_flagged(a) {
+        let cond = s.x86_flags(a).not()
+        return s.set_if(d, cond)
+    }
+    if s.f.as_const(b) is .Some(mask) {
+        if i.op is .And {
+            if ty is .I64 && mask == 0xffff_ffff {
+                let n = s.reg(a)
+                return s.unary(X_MOV, d, n)
+            }
+            if mask == 0xff || mask == 0xffff {
+                let n = s.reg(a)
+                return s.unary(if mask == 0xff { X_MOVZX8 } else { X_MOVZX16 }, d, n)
+            }
+            // The top half of the result is zero either way.
+            if mask >> 31 == 0 { wide = 0 }
+        }
+        if i.op is .Xor && mask == ty.mask() && ty.bits() >= 32 {
+            let n = s.reg(a)
+            return s.in_place(digit(X_ONE, 2) | wide, 0, d, n)
+        }
+        if immediate_of(mask, if wide == 0 { .I32 } else { .I64 }) is .Some(imm) {
+            let n = s.reg(a)
+            return s.with_immediate(which, wide, imm, d, n)
+        }
+    }
+    let (x, y) = s.in_order(a, b)
+    let n = s.reg(x)
+    let m = s.reg(y)
+    s.binary((if i.op is .And { X_AND } else if i.op is .Or { X_OR } else { X_XOR }) | wide, d, n, m)
+}
+
+priv fn Select.x86_shift(mut s: Select, i: Inst, d: VReg, wide: u32) {
+    let (a, amount) = (i.args[0], i.args[1])
+    let bits = i.ty.bits()
+    let which: u32 = match i.op {
+        .Shl => 4
+        .Lshr => 5
+        .Ashr => 7
+        _ => 0
+    }
+    if which == 0 && bits < 32 { return s.fail_on("rotate", a) }
+    let n = if which == 5 { s.zreg(a) } else if which == 7 { s.sreg(a) } else { s.reg(a) }
+    if s.f.as_const(amount) is .Some(by) {
+        return s.in_place(digit(X_SHIFT_IMM, which) | wide, (by.to_u32() % std.num.max(bits, 1)).to_i32(), d, n)
+    }
+    // The processor takes the amount modulo the width.
+    let j = s.i(amount)
+    if j.op is .And && bits >= 32 && s.f.as_const(j.args[1]) is .Some(m) {
+        let all = (bits - 1).to_u64()
+        if m & all == all { amount = j.args[0] }
+    }
+    let m = s.reg(amount)
+    s.x(digit(X_SHIFT, which) | wide, [hidden(n), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_RM }, use_in(m, RCX)])
+}
+
+/// An `I1` in a register.
+priv fn Select.x86_condition(mut s: Select, v: u32, d: VReg) {
+    let i = s.i(v)
+    if i.op is .Fcmp(cc) && (cc.bits == 0 || cc.bits == 15) {
+        let made = s.defining(.Int(if cc.bits == 15 { 1 } else { 0 }), d)
+        s.now.push(made)
+        return
+    }
+    if i.op is .Icmp(cc) && cc is .Slt && s.f.is_const(i.args[1], 0) && s.ty(i.args[0]).bits() >= 32 {
+        // The top bit.
+        let ty = s.ty(i.args[0])
+        let n = s.reg(i.args[0])
+        return s.in_place(digit(X_SHIFT_IMM, 5) | wide_form(ty), (ty.bits() - 1).to_i32(), d, n)
+    }
+    let cond = s.x86_flags(v)
+    s.set_if(d, cond)
+}
+
+/// `d` = whether `cond` holds.
+fn Select.set_if(mut s: Select, d: VReg, cond: Cond) {
+    let t = s.int()
+    if cond.code < 16 {
+        s.x(on(X_SETCC, cond.code), [Slot { vreg: t, def: true, bit: ROLE_RM }])
+    } else {
+        let (x, y) = (s.int(), s.int())
+        let equal = cond == CC_EQUAL
+        s.x(on(X_SETCC, if equal { CC_E.code } else { CC_NE.code }), [Slot { vreg: x, def: true, bit: ROLE_RM }])
+        s.x(on(X_SETCC, if equal { CC_NP.code } else { CC_P.code }), [Slot { vreg: y, def: true, bit: ROLE_RM }])
+        s.binary(if equal { X_AND } else { X_OR }, t, x, y)
+    }
+    s.unary(X_MOVZX8, d, t)
+}
+
+/// Whether flags do better than `v`'s register.
+fn Select.x86_flagged(s: Select, v: u32) -> bool {
+    let i = s.i(v)
+    match i.op {
+        .Icmp(_) => s.ty(i.args[0]).is_int()
+        .Fcmp(cc) => !s.ty(i.args[0]).is_vector() && cc.bits != 0 && cc.bits != 15
+        .Xor => i.ty is .I1 && s.f.is_const(i.args[1], 1) && s.x86_flagged(s.root(i.args[0]))
+        .AllOf | .AnyOf => true
+        _ => false
+    }
+}
+
+/// Sets the flags from an `I1`: the condition that means it is set.
+fn Select.x86_flags(mut s: Select, value: u32) -> Cond {
+    let v = s.root(value)
+    let i = s.i(v)
+    if s.x86_flagged(v) {
+        match i.op {
+            .Icmp(cc) => return s.x86_compare(cc, i.args[0], i.args[1])
+            .Fcmp(cc) => return s.x86_float_compare(cc, i.args[0], i.args[1])
+            .Xor => return s.x86_flags(i.args[0]).not()
+            _ => return s.test_lanes(i.args[0], i.op is .AllOf)
+        }
+    }
+    if i.op is .Xor && s.f.is_const(i.args[1], 1) && s.unread(v) { return s.x86_flags(i.args[0]).not() }
+    if i.op is .Trunc && s.unread(v) {
+        let (r, bit) = s.bit_of(i.args[0], 0)
+        return s.test_bit(r, bit)
+    }
+    let r = s.reg(v)
+    s.test_zero(r, 0)
+    CC_NE
+}
+
+/// Flags of `r` against zero. In a register `test` with itself does the same in less.
+priv fn Select.test_zero(mut s: Select, r: VReg, wide: u32) { s.xi(digit(X_MATH_IMM8, 7) | wide | X_FLAGS, 0, [xm(r)]) }
+
+/// The condition that means a bit is set.
+priv fn Select.test_bit(mut s: Select, r: VReg, bit: u32) -> Cond {
+    if bit < 31 {
+        s.test_mask_of(r, 1 << bit, 0)
+        return CC_NE
+    }
+    if bit == 31 || bit == 63 {
+        s.test_zero(r, if bit == 63 { X_W } else { 0 })
+        return CC_S
+    }
+    s.xi(X_BT_IMM | X_W | X_FLAGS, bit.to_i32(), [Slot { vreg: r, bit: ROLE_RM }])
+    CC_B
+}
+
+/// Flags of `r & mask`. Of the lowest byte one is enough.
+priv fn Select.test_mask_of(mut s: Select, r: VReg, mask: u32, wide: u32) {
+    if mask < 256 { return s.xi(X_TEST_IMM8 | X_FLAGS, mask.to_i32(), [xm(r)]) }
+    s.xi(X_TEST_IMM | wide | X_FLAGS, mask.to_i32(), [xm(r)])
+}
+
+priv fn x86_condition_of(cc: Cc) -> Cond {
+    Cond { code: match cc {
+        .Eq => 4
+        .Ne => 5
+        .Ult => 2
+        .Uge => 3
+        .Ule => 6
+        .Ugt => 7
+        .Slt => 12
+        .Sge => 13
+        .Sle => 14
+        .Sgt => 15
+    } }
+}
+
+/// Compares two integers.
+@overflow(wrap)
+fn Select.x86_compare(mut s: Select, cc: Cc, a: u32, b: u32) -> Cond {
+    if s.f.as_const(a) is .Some(_) && s.f.as_const(b) is .None { return s.x86_compare(cc.swap(), b, a) }
+    let ty = s.ty(a)
+    let bits = ty.bits()
+    let wide = wide_form(ty)
+    let is_signed = cc is .Slt | .Sle | .Sgt | .Sge
+    let cond = x86_condition_of(cc)
+    if s.f.is_const(b, 0) && (cc is .Eq | .Ne) {
+        let j = s.i(s.root(a))
+        if j.op is .And && s.unread(s.root(a)) && j.ty.bits() >= bits && !j.ty.is_vector() {
+            if s.f.as_const(j.args[1]) is .Some(all) {
+                let mask = all & ty.mask()
+                if mask.popcount() == 1 {
+                    let (r, bit) = s.bit_of(j.args[0], mask.trailing_zeros().to_u32())
+                    let set = s.test_bit(r, bit)
+                    return if cc is .Ne { set } else { set.not() }
+                }
+                if mask < 1 << 31 {
+                    let r = s.reg(j.args[0])
+                    s.test_mask_of(r, mask.to_u32(), 0)
+                    return cond
+                }
+                if bits == 32 || immediate(mask) is .Some(_) {
+                    let r = s.reg(j.args[0])
+                    s.xi(X_TEST_IMM | wide | X_FLAGS, signed(mask, 32).to_i32(), [xm(r)])
+                    return cond
+                }
+            } else if bits >= 32 && j.ty == ty {
+                let n = s.reg(j.args[0])
+                let m = s.reg(j.args[1])
+                s.x(X_TEST | wide | X_FLAGS, [xr(n), xm(m)])
+                return cond
+            }
+        }
+    }
+    let n = if is_signed { s.sreg(a) } else { s.compared(a) }
+    if s.f.as_const(b) is .Some(k) {
+        let value = if is_signed { signed(k, bits).to_u64() } else { k }
+        if immediate_of(value, ty) is .Some(imm) {
+            s.xi(digit(if fits_byte(imm) { X_MATH_IMM8 } else { X_MATH_IMM }, 7) | wide | X_FLAGS, imm, [xm(n)])
+            return cond
+        }
+    }
+    let m = if is_signed { s.sreg(b) } else { s.compared(b) }
+    s.x(X_CMP | wide | X_FLAGS, [xr(n), xm(m)])
+    cond
+}
