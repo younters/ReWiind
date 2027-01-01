@@ -38,6 +38,8 @@ python3 scripts/windows/build.py --package 0.1.6
 
 The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources and links the Twin icon. With `--package`, it makes a [Windows installer and portable ZIP](packaging.md#windows). Both include the game compiler. You can omit `--package` and skip NSIS if you only need the app binary. The app uses DirectWrite for text and Vulkan for graphics.
 
+Wii games read memory through mapped views that differ on each system. [The test of the views](../tests/guest-view.c) is a small program that you can also compile for Windows and run there. Its first lines have the commands.
+
 ## Running a game
 
 On macOS or Linux, run these commands from the repository root. Replace the example paths with your own.
