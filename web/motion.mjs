@@ -18,10 +18,15 @@ const STICK_METRES = 0.3;
 const REACH = 0.5;
 const REACH_KNEE = 0.2;
 // How far the wheel can turn the Remote either way, in degrees, and how many steps of that an input record has.
-export const MOST_ROLL = 90;
+const MOST_ROLL = 90;
 const ROLL_STEPS = 127;
 // Degrees for a step of a wheel, as on the desktop.
 const NOTCH = 22;
+// The fewest points a step of a wheel is told as, how long nothing comes before one that stands alone, and how soon
+// the next event of a trackpad follows, in milliseconds.
+const LEAST_STEP = 3;
+const ALONE_MS = 200;
+const FOLLOWS_MS = 50;
 // The hand is back from there when it is this near.
 const BACK = 0.001;
 const STICK_CENTRE = 0.2;
@@ -156,14 +161,56 @@ function twisted([x, y, z], roll) {
     return [x * cos + z * sin, y, z * cos - x * sin];
 }
 
-// How far a wheel event turns the Remote, in degrees clockwise: as what is under the pointer goes, right or down.
-export function wheelTurn({ deltaX, deltaY, deltaMode, wheelDeltaX = 0, wheelDeltaY = 0 }) {
-    const along = (delta, steps) => {
+// How far the wheel has the Remote turned during one swing, in degrees clockwise: as what is under the pointer goes,
+// right or down. `changed` is called when it turns on its own.
+export class WheelTurn {
+    degrees = 0;
+    #changed;
+    #last = -Infinity;
+    #notch = false;
+    #alone;
+
+    constructor(changed) {
+        this.#changed = changed;
+    }
+
+    // Some browsers tell a slow step of a wheel as a few points. Fingers on a trackpad send a stream of events, so a
+    // step is one that stands alone, and it is filled up once nothing has followed it.
+    add(event) {
+        const turn = wheelTurn(event), quiet = event.timeStamp - this.#last;
+        const first = quiet >= (this.#notch ? FOLLOWS_MS : ALONE_MS);
+        clearTimeout(this.#alone);
+        this.#last = event.timeStamp;
+        this.#notch = false;
+        this.#by(turn);
+        if (!first || Math.abs(turn) < LEAST_STEP || Math.abs(turn) >= NOTCH) return;
+        this.#alone = setTimeout(() => {
+            this.#notch = true;
+            this.#by(Math.sign(turn) * NOTCH - turn);
+            this.#changed();
+        }, FOLLOWS_MS);
+    }
+
+    clear() {
+        clearTimeout(this.#alone);
+        this.degrees = 0;
+    }
+
+    #by(turn) {
+        this.degrees = clamp(this.degrees + turn, MOST_ROLL);
+    }
+}
+
+function wheelTurn(event) {
+    // Firefox tells lines only to a page that asks for the mode first.
+    const mode = event.deltaMode;
+    const along = (delta, steps = 0) => {
         // A wheel goes in whole steps of 120, and a trackpad in points.
         if (steps && steps % 120 === 0) return NOTCH * steps / 120;
-        return -delta * (deltaMode === 1 ? NOTCH / 3 : deltaMode === 2 ? MOST_ROLL : 1);
+        if (!delta || !mode) return delta ? -delta : 0;
+        return -Math.sign(delta) * Math.max(NOTCH, Math.abs(delta) * (mode === 1 ? NOTCH / 3 : MOST_ROLL));
     };
-    return along(deltaX, wheelDeltaX) + along(deltaY, wheelDeltaY);
+    return along(event.deltaX, event.wheelDeltaX) + along(event.deltaY, event.wheelDeltaY);
 }
 
 // A follower exists while its target does; it starts at rest when the target appears.

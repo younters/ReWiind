@@ -6,7 +6,7 @@ import { titleDisc } from "./library.mjs";
 import { maxSlotBytes } from "./storage-format.mjs";
 import { mountShell } from "./shell.mjs";
 import { remoteCursor } from "./pointer.mjs";
-import { MOST_ROLL, REST, RemoteMotion, wheelTurn } from "./motion.mjs";
+import { REST, RemoteMotion, WheelTurn } from "./motion.mjs";
 import { phoneHost } from "./phone-host.mjs";
 import { GAMECUBE, GAMECUBE_BUTTONS, menuButtons, MOTION, NUNCHUK, POINTER } from "./phone-link.mjs";
 import { allocateGraphicsRing, graphicsRing } from "./graphics-ring.mjs";
@@ -1451,7 +1451,8 @@ async function main() {
     // where each swing key went down.
     const remoteMotion = [0, 1, 2, 3].map(() => new RemoteMotion(performance.now()));
     const swingKeys = { remote: "swing", nunchuk: "swing_nunchuk" };
-    let mouse, swingOrigins = {}, swingFrozen, turn = 0;
+    let mouse, swingOrigins = {}, swingFrozen;
+    const wheel = new WheelTurn(() => sample());
     const swingState = () => {
         const state = {};
         for (const [part, name] of Object.entries(swingKeys)) {
@@ -1469,11 +1470,11 @@ async function main() {
         }
         if (!state.remote && !state.nunchuk) {
             swingFrozen = undefined;
-            turn = 0;
+            wheel.clear();
             return undefined;
         }
-        if (state.remote) state.turn = turn;
-        else turn = 0;
+        if (state.remote) state.turn = wheel.degrees;
+        else wheel.clear();
         // The pointer as it was when the first swing key went down, even if off the picture.
         swingFrozen ??= { point: picturePoint(cursor) };
         return { ...state, point: swingFrozen.point };
@@ -1483,7 +1484,7 @@ async function main() {
     document.addEventListener("wheel", event => {
         if (!running || !held.has(bindings.motionKeys.swing)) return;
         event.preventDefault();
-        turn = Math.max(-MOST_ROLL, Math.min(MOST_ROLL, turn + wheelTurn(event)));
+        wheel.add(event);
         sample();
     }, { capture: true, passive: false });
     document.addEventListener("pointerdown", event => { mouse = [event.clientX, event.clientY]; }, { capture: true });
