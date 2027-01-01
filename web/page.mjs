@@ -8,6 +8,7 @@ import { mountShell } from "./shell.mjs";
 import { remoteCursor } from "./pointer.mjs";
 import { REST, RemoteMotion, WheelTurn } from "./motion.mjs";
 import { phoneHost } from "./phone-host.mjs";
+import { playTogether, togetherWish } from "./together.mjs";
 import { GAMECUBE, GAMECUBE_BUTTONS, menuButtons, MOTION, NUNCHUK, POINTER } from "./phone-link.mjs";
 import { allocateGraphicsRing, graphicsRing } from "./graphics-ring.mjs";
 import {
@@ -469,6 +470,10 @@ async function main() {
         }
     } catch { /* the page's own defaults */ }
     const worker = new Worker("./machine-worker.mjs", { type: "module" });
+    const wish = togetherWish();
+    const together = wish && playTogether({
+        wish, game: build.id, mount: ui.display, control, tell: message => worker.postMessage(message), leave: () => goHome(true),
+    });
     const paint = softwarePresenter(ui.screen);
     const captures = new Map();
     let selected, served, directory, bindings = mapping({}), ready = false, running = false, hasRun = false;
@@ -817,6 +822,18 @@ async function main() {
     let wantReport = false;
     worker.onmessage = ({ data }) => {
         switch (data.type) {
+            case "packets":
+                together.packets(data.packets);
+                break;
+            case "together":
+                together.view(data.view);
+                break;
+            case "together-ended":
+                running = false;
+                holdWake(false);
+                toParent({ type: "lobby" });
+                together.ended(data);
+                break;
             case "served-disc-waiting":
                 // The game stands still until the disc answers.
                 if (data.slow) {
@@ -911,6 +928,7 @@ async function main() {
                 break;
             case "running":
                 running = true;
+                together?.running();
                 selectRenderer(data.gpu);
                 pictureFilter(data.display);
                 ui.stats.dataset.scale = data.scale;
@@ -1057,7 +1075,7 @@ async function main() {
     worker.onerror = event => say(event.message || "The machine worker failed.");
     worker.postMessage({
         type: "setup", build, control: control.buffer, input: input.buffer, audio: audio.buffer,
-        hidIn: hidInBuffer, hidOut: hidOutBuffer,
+        hidIn: hidInBuffer, hidOut: hidOutBuffer, packets: together?.buffer,
         resume: resumeLaunch, autoResume: resumeLaunch || freshLaunch, earlier: earlierLaunch,
     });
 
@@ -1178,6 +1196,8 @@ async function main() {
             await graphicsReady;
             if (build.site && ui.home.disabled) return;
             const global = await readGlobalDisplay();
+            const session = await together?.open();
+            if (session) toParent({ type: "lobby" });
             const { effective } = resolveDisplay(global, displaySettings, displayIdentity(build), graphicsCapability);
             selectRenderer(effective.renderer === "gpu");
             startInfo();
@@ -1185,7 +1205,7 @@ async function main() {
             worker.postMessage({
                 type: "start", files: selected, disc: served, options: {
                     directory, script, frames, max_cycles, capture, frame_hashes: capture,
-                    channel: !!build.channel, launched,
+                    channel: !!build.channel, launched, together: session,
                     unpaced: ui.unpaced.checked, console: build.console, capability: graphicsCapability,
                     // `?capture=selected` keeps the selected mode in a capture instead of Exact
                     // settings, so a scripted Play run can be captured and timed.
@@ -1194,14 +1214,17 @@ async function main() {
             });
         } catch (error) {
             say(error.message);
+            toParent({ type: "lobby" });
+            together?.failed(error);
         }
     };
-    const goHome = () => {
+    const goHome = ended => {
         if (!build.site || ui.home.disabled) return;
+        if (together?.playing && ended !== true) return together.leave();
         ui.home.disabled = true;
         worker.postMessage({ type: "home" });
     };
-    ui.home.onclick = goHome;
+    ui.home.onclick = () => goHome();
     for (const screen of [ui.screen, ui["gpu-screen"]]) {
         screen.addEventListener("pointerdown", () => {
             if (running) startAudio().catch(error => warn(error.message));
@@ -1213,7 +1236,8 @@ async function main() {
         }
     });
     function setPaused(paused) {
-        Atomics.store(control, PAUSED, Number(paused));
+        // The others would have to wait.
+        if (!together) Atomics.store(control, PAUSED, Number(paused));
         // The HOME screen keeps the DSU pointer (the guest is paused under it).
         dsu.pause(paused && !shell);
         sample();
@@ -1383,6 +1407,7 @@ async function main() {
         "target", [ui["target-x"].valueAsNumber, ui["target-y"].valueAsNumber]);
     ui.pause.onclick = () => showMenu(!menuOpen());
     function reset() {
+        if (together) return toast("You can't restart a game that you play together.");
         startTiming();
         worker.postMessage({ type: "reset" });
     }

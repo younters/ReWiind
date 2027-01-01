@@ -436,6 +436,11 @@ async function startRune(titles, pending) {
                 game.start.end();
                 fade(0);
                 break;
+            case "lobby":
+                // The page shows something itself before its game does.
+                clearTimeout(game.timer);
+                fade(0);
+                break;
             case "status":
                 game.start.say(String(data.message ?? ""));
                 break;

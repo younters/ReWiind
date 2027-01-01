@@ -20,6 +20,8 @@ export async function instantiate(module, files, options, host = {}) {
     // Let the module choose one storage representation. Building both can cost
     // hundreds of megabytes for a Wii library.
     const sideFile = id => {
+        // Packets of a session over the network, as they come.
+        if (id === -7) return packets;
         if (!sideFiles.has(id)) {
             if (id === -6) sideFiles.set(id, host.wiiRecords);
             if (id === -2) sideFiles.set(id, host.wii ?? new Uint8Array());
@@ -27,7 +29,7 @@ export async function instantiate(module, files, options, host = {}) {
         return sideFiles.get(id);
     };
     let memory;
-    let error, observation;
+    let error, observation, packets = new Uint8Array();
     const bytes = (address, length) => new Uint8Array(memory.buffer, address >>> 0, length);
     const read = (id, offset, output) => {
         const position = Number(offset);
@@ -79,10 +81,26 @@ export async function instantiate(module, files, options, host = {}) {
         if (status < 0) throw new Error(error ?? "Machine stopped");
         return status;
     };
+    // A session of several players (docs/web.md): `exchange` takes the packets that came and has those to send and how it
+    // stands go out as kinds 17 and 18.
+    const together = {
+        open: () => checked(exports.rewiind_together_open()),
+        exchange(bytes = new Uint8Array()) {
+            packets = bytes;
+            try { return checked(exports.rewiind_together_exchange()); } finally { packets = new Uint8Array(); }
+        },
+        view: () => checked(exports.rewiind_together_view()),
+        begin: () => checked(exports.rewiind_together_command(0, 0)),
+        leave: () => checked(exports.rewiind_together_command(1, 0)),
+        lose: peer => checked(exports.rewiind_together_command(2, peer)),
+    };
+    if (host.meet) await host.meet(together);
     checked(exports.rewiind_init());
     sideFiles.clear();
     return {
-        step: () => !!checked(exports.rewiind_step()),
+        /** 0 at the end of the game, 2 while a session waits for the others, and 3 once it ended. */
+        step: () => checked(exports.rewiind_step()),
+        together,
         finish: () => checked(exports.rewiind_command(0)),
         save: () => checked(exports.rewiind_command(1)),
         report: () => checked(exports.rewiind_command(2)),
@@ -119,6 +137,8 @@ export async function instantiate(module, files, options, host = {}) {
             all.exports.rewiind_complete();
             exports = all.exports;
         },
+        // How large the picture is drawn, and whether the game thinks that the television is wide.
+        picture: () => ({ scale: Number(exports.rewiind_metric(8)), wide: Number(exports.rewiind_metric(9)) === 1 }),
         memoryBytes: () => memory.buffer.byteLength,
         metric: index => Number(exports.rewiind_metric(index)),
         // Real Remotes by player slot for the page's menus (older builds lack the exports).
