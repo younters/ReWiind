@@ -33,6 +33,9 @@ def named(module, start):
     if f"{module}:{start}" in SLOTS:
         return f"{module}:{start}"
     found = [k for k in symbols(module) if k.startswith(f"{module}:{start}__")] or [k for k in symbols(module) if k.startswith(f"{module}:{start}")]
+    if len(found) > 1:
+        # A later function may share the short name. The programs mean the first one.
+        found = [k for k in found if SLOTS[k] < SINCE]
     assert len(found) == 1, (module, start, found)
     return found[0]
 
