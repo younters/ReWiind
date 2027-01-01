@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the bridge to IOBluetooth (spec 03f section 2) that the Blood program `rewiind` links on macOS.
 
-usage: scripts/build-bluetooth.py
+usage: scripts/libraries/bluetooth.py
 
 blood/pkg/program/macos.m becomes blood/pkg/program/lib/librewiind_bluetooth.a, which git
 ignores like the other libraries.
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "blood/pkg/program/macos.m"
 LIBRARY = ROOT / "blood/pkg/program/lib/librewiind_bluetooth.a"
 

@@ -11,10 +11,10 @@ import re
 import sys
 from pathlib import Path
 
-PACKAGES = Path(__file__).resolve().parent.parent / "blood/pkg"
-NOTE = "/// Made by scripts/blood-exports.py from pkg/machine/abi.blood. Change that file, not this one.\n"
+PACKAGES = Path(__file__).resolve().parents[2] / "blood/pkg"
+NOTE = "/// Made by scripts/blood/exports.py from pkg/machine/abi.blood. Change that file, not this one.\n"
 BARE = ("// Not for signal handlers: `signal_safe` leaves out Blood's guard around the entry, which this needs not, as it\n"
-        "// cannot trap. scripts/blood-check.sh checks that in the built program.\n")
+        "// cannot trap. scripts/blood/check.sh checks that in the built program.\n")
 ADDRESSES = ["rewiind_machine_address", "rewiind_machine_record_address"]
 # Each program's package, its name in the symbols, its host and the key of its machine.
 PROGRAMS = [("player", "player", "Watching(record.own.host)", "KEY"),
@@ -28,7 +28,7 @@ ALWAYS_EXPANDED = """/// Always expanded, so that each export has only the code 
 /// otherwise keeps one body that decides operation, precision and flags again at every call.
 @inline(always)
 fn compute("""
-CALLS_NOTE = """// Made by scripts/blood-exports.py from pkg/machine/abi.blood. Change those, not this one.
+CALLS_NOTE = """// Made by scripts/blood/exports.py from pkg/machine/abi.blood. Change those, not this one.
 //
 // These functions first try the flat record alone, and only then take the machine out. A Blood function that can
 // call C anywhere in it saves the arena in thread variables whenever it is called, and taking the machine out does.
@@ -135,7 +135,7 @@ def write(package, program, host, key):
     helpers = re.findall(rf'@c_fn\("rewiind_{program}_jit_(\w+)"\)', body)
     body, inner, calls = split(body, program)
     # An export that works from the record alone needs neither the arena nor a guard for traps: its entry can be a bare
-    # call. No signal handler calls it. `blood-bare-exports.py` checks that it reaches no trap. The float operations have some.
+    # call. No signal handler calls it. `bare-exports.py` checks that it reaches no trap. The float operations have some.
     body = re.sub(r'(?ms)^@c_fn\("(\w+)"\)\n((?:(?!^}|^@c_fn).)*)',
                   lambda f: f[0] if "provide {" in f[2] or "quietly(" in f[2] or "compute(" in f[2] or "counted(" in f[2] or "machine.float_" in f[2] or "block_float_op(" in f[2]
                   else f'{BARE}@c_fn("{f[1]}", signal_safe: true)\n{f[2]}', body)
@@ -206,7 +206,7 @@ def write_web():
 def main():
     current = [write(*program) for program in PROGRAMS if (PACKAGES / program[0]).exists()] + [write_web()]
     if "--check" in sys.argv and not all(current):
-        sys.exit("run scripts/blood-exports.py")
+        sys.exit("run scripts/blood/exports.py")
 
 
 main()

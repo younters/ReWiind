@@ -226,7 +226,7 @@ def web(folder):
     args = json.loads((source / "link.json").read_text(encoding="utf-8"))
     objects = [word for word in args if word.endswith(".o")]
     if not objects or any(not re.fullmatch(r"\{host\}/[\w.-]+\.o", word) for word in objects):
-        sys.exit("Expected WebAssembly object files from scripts/build-web-host.py.")
+        sys.exit("Expected WebAssembly object files from scripts/web/build-host.py.")
     flags = [word for word in args if word.startswith(("--mllvm=", "--lto-", "-O"))]
     subprocess.run(["wasm-ld", "-r", "--strip-debug", *flags,
                     *(source / Path(word).name for word in objects), "-o", host / "runtime.o"], check=True)

@@ -1,4 +1,4 @@
-// Made by scripts/blood-exports.py from pkg/machine/abi.blood. Change those, not this one.
+// Made by scripts/blood/exports.py from pkg/machine/abi.blood. Change those, not this one.
 //
 // These functions first try the flat record alone, and only then take the machine out. A Blood function that can
 // call C anywhere in it saves the arena in thread variables whenever it is called, and taking the machine out does.

@@ -97,7 +97,7 @@ def build_windows(args, build):
     gcc_libs = Path(output(f"{PLATFORM}-gcc", "-print-libgcc-file-name")).parent
     env = {**os.environ, "CC_x86_64_pc_windows_gnu": f"{PLATFORM}-gcc",
            "CXX_x86_64_pc_windows_gnu": f"{PLATFORM}-g++", "AR_x86_64_pc_windows_gnu": f"{PLATFORM}-ar"}
-    run(sys.executable, "scripts/build_nod.py", "--target-dir", args.target_dir, "--target", RUST_TARGET, env=env)
+    run(sys.executable, "scripts/libraries/nod.py", "--target-dir", args.target_dir, "--target", RUST_TARGET, env=env)
     native = compile_native(build, sdl, llvm, common)
     blood = compile_blood(build, llvm, common, native, args.jobs)
     exe = args.target_dir / "rewiind.exe"
