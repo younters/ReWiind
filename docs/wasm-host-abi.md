@@ -83,7 +83,7 @@ In GPU mode, the module sends packed render commands to the host with
 | 7 | WINDOW_FIELD | JSON `WindowField` for the next present | none |
 | 10 | CONFIGURE | One byte with bit 0 for fast depth and bit 1 for fast transforms | none |
 | 11 | FIELD | Stream bytes ending with `Present` | none |
-| 12 | BOX | none | The pixel engine's bounding box: left, right, top, bottom and whether it is rough (u16 each) |
+| 12 | BOX | none | The pixel engine's bounding box: left, right, top, bottom and whether it is rough (u16 each); then the plane that draws with a frozen depth take it from: the depth of the first pixel, its change to the next column and line (f64 each), and whether the plane's triangle may be drawn (u64) |
 
 (5, 6, 8, 9 are browser page ↔ graphics worker packets and never come from the module.)
 
