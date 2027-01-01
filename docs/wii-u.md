@@ -111,6 +111,17 @@ The arrow keys, a controller, a Wii Remote and the mouse choose as over other ga
 
 Set `REWIIND_SCREENS=0` to play without the screen. Then the title sees HOME, and Escape ends the play.
 
+### The system keyboard and the error window
+
+Titles can ask for the console's keyboard and for a window with an error. ReWiind has its own, in the look of the HOME screen:
+
+- Touch a key on the GamePad, point at it with a Wii Remote, or choose it with the D-pad and A.
+- B cancels, and plus takes the text. X erases, Y changes between small and capital letters, and L and R move the caret. ZL and ZR also select.
+- **More**, or minus, opens a menu with the suggested word, copy, paste and select all.
+- Without the online service, a title often shows an error with only a code, such as 103-1601. OK closes it, and the title goes on.
+
+`wii-u run` and programs that are built without the screens draw both as plain boxes of text.
+
 ### A phone as the GamePad
 
 A phone on the same network can show the GamePad's picture and be its touch screen, buttons, sticks and motion sensors:
