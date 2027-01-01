@@ -126,6 +126,27 @@ def streamed():
             p.write(shaders.FETCH, shaders.pairs(*fetched))
             p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM)
             p.shown(again), p.done(f"streamed-{name}" + "-discarded" * discard)
+    # The start of a buffer is written again and again, and each time all of it is read, also where only the program wrote.
+    p = Scene(depth=0)
+    fetched = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000)]
+    for i in range(4):
+        words, (at, last) = shaders.semantic(3 + i, 16 * i)
+        fetched += [words, (at & ~(3 << 16), last)]
+    plain = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000), *[row for i in range(4) for row in shaders.semantic(3 + i, 16 * i)]]
+    p.fill(shaders.STREAM, 0, 0x2000)
+    for turn, (first, count) in enumerate(((4, 9), (20, 6), (30, 12), (8, 3))):
+        if turn != 2:
+            corner = [(-0.9, -0.9), (0.9, -0.8), (0.1 * turn, 0.9)]
+            rows = [v for i, (x, y) in enumerate(corner) for v in (x, y, 0.5, 1, turn / 4, i / 2, 1, 1, *[0.5] * 8)]
+            p.write(shaders.STREAM + 64 * 15, b"".join(shaders.bits(v).to_bytes(4, "little") for v in rows))
+        p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1)
+        p.write(shaders.FETCH, shaders.pairs(*plain)), p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 64 * 64, 64, shaders.CORNERS)
+        p.write(shaders.RECORD, 0x2000, shaders.STREAM, 64, 0, 0, 0, 0, shaders.STREAM + 0x8000)
+        p.gx("SetStreamOutBuffer", 0, shaders.RECORD), p.gx("SetStreamOutContext", 0, 0, 1), p.gx("SetStreamOutEnable", 1)
+        p.gx("SetRasterizerClipControl", 0, 1), p.gx("DrawEx", 4, count, first, 1), p.gx("SetStreamOutEnable", 0), p.vertex()
+        p.gx("SetRasterizerClipControl", 1, 1), p.write(shaders.FETCH, shaders.pairs(*fetched)), p.gx("SetFetchShader", shaders.FS)
+        p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM), p.shown(("DrawEx", 4, 18, 0, 1))
+    p.done("streamed-again")
     p = Scene(depth=0)
     p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-off")
     p = Scene(depth=0)
@@ -236,6 +257,85 @@ def chains():
         p.done(f"chain-{name}", limit=100_000_000)
 
 
+def sliced_chains():
+    """Draw each slice of each level of a texture, then look at all levels from one slice on, again after a change, and as another number."""
+    width, height, levels, slices = 64, 64, 2, 6
+    image, small = graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
+    for name, dim, other in (("array", 5, 0x1A), ("numeric", 5, 0x41A), ("cube", 3, 0x1A)):
+        p = Scene(depth=0)
+        def surface(at, form, *view, usage=3):
+            p.surface(at, width, height, form, 4, image, dim=dim, depth=slices, mips=levels, mip_base=small, usage=usage, view=view)
+        def draw(level, slot, first):
+            surface(SHOWN + 0x400, 0x1A, level, slot, 1)
+            p.gx("InitColorBufferRegs", SHOWN + 0x400), p.gx("SetColorBuffer", SHOWN + 0x400, 0)
+            p.gx("SetViewport", f=[0, 0, width >> level, height >> level, 0, 1]), p.gx("SetScissor", 0, 0, width >> level, height >> level)
+            p.pixel(shaders.export(0, 0, 0, end=True)), p.gx("QueryBegin", 0, shaders.QUERY)
+            p.gx("DrawEx", 5, 4, 0, 1), p.gx("DrawEx", 4, 9, first, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("Invalidate", 0x42, 0, 0xFFFFFFFF)
+        def look(first):
+            # The slices of a cube are looked at as those of an array.
+            p.surface(shaders.SURFACE, width, height, other, 4, image, dim=5, depth=slices, mips=levels, mip_base=small, view=(0, levels, first, slices - first, 0x00010203))
+            p.gx("InitTextureRegs", shaders.SURFACE), p.gx("SetPixelTexture", shaders.SURFACE, 1), p.gx("SetColorBuffer", SHOWN, 0)
+            p.gx("SetViewport", f=[0, 0, p.width, p.height, 0, 1]), p.gx("SetScissor", 0, 0, p.width, p.height)
+            p.pixel((2, 1 << 23), shaders.export(0, 0, 3, end=True), (0x10 | 1 << 8 | 1 << 16, 3 | shaders.SAME << 9 | 3 << 28), (2 << 15 | shaders.SAME << 20, 0))
+            for level in range(levels):
+                p.gx("InitSampler", shaders.SAMPLER, 0, 0), p.gx("InitSamplerZMFilter", shaders.SAMPLER, 0, 1)
+                p.gx("InitSamplerLOD", shaders.SAMPLER, f=[level, level, 0]), p.gx("SetPixelSampler", shaders.SAMPLER, 2)
+                p.shown(("DrawEx", 5, 4, 0, 1))
+        for level in range(levels):
+            for slot in range(slices):
+                draw(level, slot, 4 + 5 * slot + level)
+        for first in range(0, slices, 2):
+            look(first)
+        draw(1, 2, 40), look(2), look(0)
+        p.frames = [0x1A] * len(p.frames)
+        p.done(f"chain-sliced-{name}", limit=100_000_000)
+
+
+def sliced():
+    """Draw to each slice of an image, let the program copy its memory, and show the slices of the copy."""
+    width, height, slices = 128, 64, 3
+    image, copy = graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
+
+    def moved(p):
+        p.gx("DrawDone"), p.call("memcpy", copy, image, 0x40000), p.gx("Invalidate", 0x42, copy, 0x40000)
+
+    def colour(p, form, base, slot, mode=4):
+        p.surface(SHOWN + 0x400, width, height, form, mode, base, dim=5, depth=slices, usage=3, view=(0, slot, 1))
+        p.gx("InitColorBufferRegs", SHOWN + 0x400)
+
+    def scan(p, form):
+        p.gx("CopyColorBufferToScanBuffer", SHOWN + 0x400, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(form)
+
+    for form, mode in ((0x1A, 4), (0x1A, 2), (0x1A, 1), (0x08, 4), (0x19, 4), (0x816, 4), (0x41A, 4)):
+        p = Scene(width, height, depth=0)
+        p.fill(image, 0, 0x40000), p.gx("QueryBegin", 0, shaders.QUERY)
+        for slot in range(slices):
+            colour(p, form, image, slot, mode), p.gx("SetColorBuffer", SHOWN + 0x400, 0), p.gx("DrawEx", 4, 9, 4 + 9 * slot, 1)
+        p.gx("QueryEnd", 0, shaders.QUERY), moved(p)
+        for slot in range(slices):
+            colour(p, form, copy, slot, mode), scan(p, form)
+        # A plain image in the same memory takes part of the first slice and gives it back changed.
+        p.surface(SHOWN + 0x500, 64, 32, form, 1, image, usage=2), p.gx("InitColorBufferRegs", SHOWN + 0x500), p.gx("SetColorBuffer", SHOWN + 0x500, 0)
+        p.gx("SetScissor", 8, 4, 40, 8), p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 40, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+        for slot in range(slices):
+            colour(p, form, image, slot, mode), scan(p, form)
+        p.done(f"sliced-{form:02x}-{mode}", limit=100_000_000)
+    for form in (0x05, 0x11, 0x80E):
+        p = Scene(width, height, depth=0)
+        def depth(base, slot):
+            p.surface(shaders.SURFACE, width, height, form, 4, base, dim=5, depth=slices, usage=4, size=43, view=(0, slot, 1))
+            p.gx("InitDepthBufferRegs", shaders.SURFACE), p.gx("SetDepthBuffer", shaders.SURFACE)
+        p.fill(image, 0, 0x40000), p.gx("SetDepthOnlyControl", 1, 1, 7), p.gx("QueryBegin", 0, shaders.QUERY)
+        for slot in range(slices):
+            depth(image, slot), p.gx("DrawEx", 5, 4, 0, 1), p.gx("DrawEx", 4, 9, 4 + 9 * slot, 1)
+        p.gx("QueryEnd", 0, shaders.QUERY), moved(p)
+        # Later draws pass where they are nearer than the copied slice.
+        p.gx("SetDepthOnlyControl", 1, 0, 1)
+        for slot in range(slices):
+            depth(copy, slot), p.shown(("DrawEx", 4, 12, 13 + slot, 1))
+        p.done(f"sliced-depth-{form:02x}", limit=100_000_000)
+
+
 def run(exe, path, renderer, folder, frames, limit):
     folder.mkdir(parents=True, exist_ok=True)
     report = folder / "report.json"
@@ -281,6 +381,8 @@ def one(exe, case, tolerance, keep):
             # The GPU keeps eight bits where the guest has four to six.
             coarse = {0x08: 9, 0x0A: 9, 0x0B: 18}.get(form & 63, 0)
             found.append((i, form, *differences(a, b, p.width, p.height, max(tolerance, coarse)), p.width * p.height))
+        if not found:
+            return label, found, Counter(), "nothing was shown"
         renderer = reports[1]["gx2"]["renderer"]
         why = Counter({k: v for k, v in renderer["fallbacks"].items()})
         why["drawn on the GPU"] = renderer["draws"]
@@ -302,7 +404,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, copied, cleared, wide, reused, chains):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, copied, cleared, wide, reused, chains, sliced_chains, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
