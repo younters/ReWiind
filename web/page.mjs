@@ -388,7 +388,16 @@ async function main() {
         ui.status.textContent = message;
         toParent({ type: "status", message });
     };
-    const warn = message => { ui.notice.textContent = message; };
+    // The library shows only the picture, so a notice is over it there, for a while.
+    let noticeTimer;
+    if (embedded) ui.display.append(ui.notice);
+    const warn = (message, more = false) => {
+        ui.notice.textContent = more && !ui.notice.hidden ? `${ui.notice.textContent} ${message}`.trim() : message;
+        if (!embedded) return;
+        ui.notice.hidden = false;
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => { ui.notice.hidden = true; }, 15_000);
+    };
     checkFeatures();
     const response = await fetch("./build.json");
     if (!response.ok) throw new Error("Build manifest unavailable.");
@@ -831,7 +840,7 @@ async function main() {
                 ui.home.disabled = false;
                 break;
             case "notice":
-                warn(ui.notice.textContent + " " + data.message);
+                warn(data.message, true);
                 break;
             case "states":
                 stateSlots = data.slots;
