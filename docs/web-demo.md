@@ -52,7 +52,7 @@ The browser needs WebGPU, shared memory, service workers and the origin private 
 
 The QR code opens `/remote`. Each tab creates a room with a random 128-bit ID and separate secrets for the host and phones. The phone secret goes after the `#` in the link, so the browser leaves it out of the page request. WebRTC uses `stun.cloudflare.com` to discover public addresses.
 
-The `rewiind-rooms` Worker runs each [room](../cloudflare/rooms/rooms.mjs) as a Cloudflare Durable Object. It forgets a disconnected phone after a minute and removes an empty room after half an hour.
+The `rewiind-rooms` Worker runs each [room](../web/demo/server/rooms/rooms.mjs) as a Cloudflare Durable Object. It forgets a disconnected phone after a minute and removes an empty room after half an hour.
 
 ## Build and deploy
 
@@ -72,12 +72,13 @@ To check the compiler in Node.js, run `node web/compile-check.mjs target/web-hos
 Use Wrangler to try the site and the room service together.
 
 ```sh
-cd cloudflare
+cd web/demo/server
 wrangler pages dev -c wrangler.toml -c rooms/wrangler.toml
 ```
 
-For the first deployment, run `wrangler deploy -c rooms/wrangler.toml` from `cloudflare` so Pages can connect to the room service. For site updates, including sample changes, deploy just the Pages project.
+For the first deployment, run `wrangler deploy -c rooms/wrangler.toml` from `web/demo/server` so Pages can connect to the room service. For site updates, including sample changes, deploy just the Pages project.
 
 ```sh
+cd web/demo/server
 wrangler pages deploy
 ```

@@ -3,7 +3,7 @@
 
     python3 scripts/build-demo-site.py WEB_HOST [OUT] [--no-samples]
 
-WEB_HOST is what scripts/build-web-host.py made. OUT is cloudflare/site if not given, and is replaced.
+WEB_HOST is what scripts/build-web-host.py made. OUT is web/demo/server/site if not given, and is replaced.
 """
 
 import argparse
@@ -43,7 +43,7 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=Path)
-    parser.add_argument("out", nargs="?", type=Path, default=ROOT / "cloudflare/site")
+    parser.add_argument("out", nargs="?", type=Path, default=ROOT / "web/demo/server/site")
     parser.add_argument("--no-samples", action="store_true", help="Only play images added by the user")
     args = parser.parse_args()
     host, out = args.host, args.out
