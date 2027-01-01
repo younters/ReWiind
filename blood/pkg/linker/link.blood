@@ -1,0 +1,141 @@
+/// Joins the objects of a game into a library.
+///
+/// The objects are mapped, not read. The library is written in windows, by as many threads as there are. Each copies
+/// what lies in its window, puts the addresses in, and takes the hashes of the signature while it has the bytes at hand.
+namespace linker
+
+pub struct Request {
+    /// The objects, in the order that they have in the library.
+    pub objects: Vec<str>
+    pub output: str
+    /// The symbols that programs find in the library. One that no object defines is left out.
+    pub exports: Vec<str>
+    /// Whether the library keeps the names of everything else too, for profilers.
+    pub all_names: bool = false
+}
+
+/// A multiple of every page and of what is hashed at once.
+priv const WINDOW: u64 = 8 << 20
+
+/// Writes the library beside its name and gives it the name when it is whole. A program that runs the library which had
+/// the name before keeps that file.
+pub fn link(r: Request) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Refused } { link_within(r, Limits {})? }
+
+fn link_within(r: Request, limits: Limits) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let files = Vec.new_linear<std.ReadMap>()
+    defer std.Vec.drain_with(move files) { move file => let _ = try file.close() }
+    for path in r.objects {
+        files.push_linear(try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => fail unusable(e) })
+    }
+    let objects: Vec<Object> = []
+    for n in 0..files.len() { objects.push(read_object(file_name(r.objects[n]), files[n].view_of())?) }
+
+    let elf = objects.is_empty() || objects[0].elf
+    for o in objects { if o.elf != elf { fail refuse("${o.name} is for another system than ${objects[0].name}") } }
+
+    let layout = Layout.new(objects, files, limits)?
+    let exported = layout.exported(r.exports)
+    layout.arrange(objects, files, if elf { elf_shape(objects, exported) } else { macho_shape() })?
+    let pointers = layout.pointers(objects, files)?
+
+    let partial = "${r.output}.part"
+    // What an interrupted build left.
+    try { if std.sys.Fs.exists(partial)? { std.sys.Fs.remove(partial)? } } catch { e => fail unusable(e) }
+    errdefer { let _ = try std.sys.Fs.remove(partial) }
+    let file = try { std.sys.Fs.open(partial, .CreateNew)? } catch { e => fail unusable(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let job = Job { layout, objects: move objects, size: 0, blobs: [], chains: [], hashed: !elf }
+    if elf {
+        let (blobs, size) = Elf.new(job.layout, job.objects, files, pointers, exported, r.all_names)?.blobs(job.layout)
+        job.blobs = move blobs
+        job.size = size
+        let _ = job.write(file, files)?
+    } else {
+        let m = Macho.new(job.layout, job.objects, files, pointers, file_name(r.output), exported, r.all_names)?
+        job.blobs = [Blob { at: 0, bytes: m.header(Vec.zeroed_u8(16))? }, Blob { at: m.links_file, bytes: m.linked() }]
+        job.size = m.signed()
+        job.chains = move pointers
+        let hashes = job.write(file, files)?
+        // The UUID is made from everything else, so the same objects give the same library.
+        let uuid: Vec<u8> = std.crypto.sha256(hashes)[..16].to_vec()
+        uuid[6] = uuid[6] & 0x0f | 0x50
+        uuid[8] = uuid[8] & 0x3f | 0x80
+        let first = m.header(uuid)?
+        write_at(file, 0, first)?
+        let _ = std.slice.copy_bytes(mut hashes[..32], std.crypto.sha256(first))
+        write_at(file, job.size, m.signature(hashes))?
+    }
+    try { std.sys.Fs.rename(partial, r.output)? } catch { e => fail unusable(e) }
+}
+
+priv fn unusable(e: std.sys.IoError) -> Refused {
+    let why = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Other { code } => "system error $code"
+        _ => "cannot be read or written"
+    }
+    refuse("${e.path}: $why")
+}
+
+/// Bytes that no object has, and where they go.
+struct Blob { at: u64, bytes: Vec<u8> }
+
+/// What the threads that write share. `chains` are the addresses, where the file has them in chains.
+priv struct Job { layout: Layout, objects: Vec<Object>, size: u64, blobs: Vec<Blob>, chains: Vec<Pointer>, hashed: bool }
+
+priv struct Written { hashes: Vec<u8>, problem: Option<str> }
+
+/// Writes the file, and returns the hash of each `HASHED` bytes if asked.
+priv fn Job.write(job: Job, file: std.os.Fd, files: [std.ReadMap]) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let order: Vec<u64> = [n for n in 0..(job.size + WINDOW - 1) / WINDOW]
+    let done = std.tasks.par_map_dynamic(order, 1, { n =>
+        let from = n * WINDOW
+        let window = Vec.zeroed_u8(std.num.min(WINDOW, job.size - from))
+        let problem: Option<str> = .None
+        try {
+            job.layout.fill(job.objects, files, mut window, from)?
+            let p = first_from(job.chains, from)
+            while p < job.chains.len() && job.chains[p].at < from + window.len() {
+                window.put_u64_le(job.chains[p].at - from, chained(job.chains, p))
+                p += 1
+            }
+            for blob in job.blobs { lay(mut window, from, blob.at, blob.bytes) }
+            write_at(file, from, window)?
+        } catch { Refused { why } => { problem = .Some(why.clone()) } }
+        Written { hashes: if job.hashed { hashes_of(window) } else { [] }, problem }
+    })
+    let hashes: Vec<u8> = []
+    for part in done {
+        if part.problem is .Some(why) { fail refuse(why) }
+        hashes.push_bytes(part.hashes)
+    }
+    hashes
+}
+
+priv fn hashes_of(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32 * (bytes.len / HASHED + 1))
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + HASHED, bytes.len)
+        out.push_bytes(std.crypto.sha256(bytes[at..end]))
+        at = end
+    }
+    out
+}
+
+priv fn write_at(file: std.os.Fd, at: u64, bytes: [u8]) needs { std.os.Libc } fails { Refused } {
+    let done: u64 = 0
+    while done < bytes.len {
+        let count = try { file.pwrite(bytes[done..], at + done)? } catch { e => fail refuse("the library cannot be written: ${trouble(e)}") }
+        if count == 0 { fail refuse("the library cannot be written") }
+        done += count
+    }
+}
+
+priv fn trouble(e: std.os.Errno) -> str { if e.code == 28 { "the disk is full" } else { "system error ${e.code}" } }
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
