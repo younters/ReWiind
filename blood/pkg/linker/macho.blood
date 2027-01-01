@@ -1,0 +1,357 @@
+/// A library for macOS on arm64: headers, the addresses to change at load, the exported names and the signature.
+///
+/// The file holds the segments one behind the other, and each byte but those of `__LINKEDIT` is at its own address:
+/// only the zeros take no room in the file, and they come last.
+namespace linker
+
+/// The pages of the system, and the room for the headers: one page of the signature, so that only its hash changes with the UUID.
+priv const PAGE: u64 = 0x4000
+const HASHED: u64 = 0x1000
+
+/// macOS 15.
+priv const VERSION: u32 = 15 << 16
+
+/// What a library for macOS is made of besides its code and constants.
+struct Macho {
+    /// The name that programs know it by, `@rpath/NAME`, and its signature has.
+    name: str
+    sections: Vec<MachoSection>
+    /// From what address on `__LINKEDIT` is, and from where in the file.
+    links: u64
+    links_file: u64
+    /// Its parts, in the order of the file: the addresses to change, the exports, the symbols and their names.
+    fixups: Vec<u8>
+    exports: Vec<u8>
+    symbols: Vec<u8>
+    strings: Vec<u8>
+    /// Symbols that are not exported come first.
+    locals: u64
+}
+
+/// The sections of an area, where there is one.
+@derive(Copy)
+priv struct MachoSection { area: Area, span: Span, align: u64 }
+
+priv fn Area.macho(area: Area) -> (str, str, u32) {
+    match area {
+        .Code => ("__TEXT", "__text", 0x8000_0400)
+        .Constants => ("__TEXT", "__const", 0)
+        .Addresses => ("__DATA_CONST", "__const", 0)
+        .Zeros => ("__DATA", "__bss", 1)
+    }
+}
+
+priv fn Area.segment(area: Area) -> u64 {
+    match area {
+        .Code | .Constants => 0
+        .Addresses => 1
+        .Zeros => 2
+    }
+}
+
+priv fn put_words(mut out: Vec<u8>, values: [u32]) { for value in values { out.push_u32_le(value) } }
+
+priv fn put_text(mut out: Vec<u8>, text: str, width: u64) {
+    out.push_str(text)
+    for _ in text.len..width { out.push(0) }
+}
+
+priv fn pad(mut out: Vec<u8>, align: u64) {
+    let size = round_up(out.len(), align)
+    if size != out.len() { out.resize_u8(size, 0) }
+}
+
+fn macho_page() -> u64 { PAGE }
+
+/// Where the signature begins, which is as much of the file as it covers.
+fn Macho.signed(m: Macho) -> u64 {
+    round_up(m.links_file + m.fixups.len() + m.exports.len() + m.symbols.len() + m.strings.len(), 16)
+}
+
+/// `exported` are the names that programs find, `all_names` adds the others for profilers.
+fn Macho.new(
+    l: Layout, objects: [Object], files: [std.ReadMap], pointers: [Pointer], name: str, exported: [str], all_names: bool,
+) -> Macho fails { Refused } {
+    let m = Macho { name: name.clone(), sections: [], links: 0, links_file: 0, fixups: [], exports: [], symbols: [], strings: [], locals: 0 }
+    for n in 0..AREAS.len {
+        let span = l.spans[n]
+        if span.from == span.to { continue }
+        let align: u64 = 1
+        for o in objects { for part in o.parts { if part.area == AREAS[n] && part.size != 0 { align = std.num.max(align, part.align) } } }
+        m.sections.push(MachoSection { area: AREAS[n], span, align })
+    }
+    m.links_file = round_up(l.spans[2].to, PAGE)
+    m.links = round_up(l.spans[3].to, PAGE)
+    m.fixups = m.chains(pointers)?
+
+    let names: Vec<(str, u64)> = []
+    for name in exported {
+        let id = l.find("_$name") ?? NONE
+        if id == NONE || l.defined[id.to_u64()].0 == NONE { continue }
+        names.push(("_$name", l.shared[id.to_u64()]))
+    }
+    names.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    m.exports = export_trie(names)
+    pad(mut m.exports, 8)
+
+    m.strings = [0]
+    if all_names {
+        for n in 0..objects.len {
+            let o: view Object = objects[n]
+            let bytes = files[n].view_of()
+            for symbol in 0..o.count {
+                let s = o.symbol(bytes, symbol.to_u32())?
+                let title = o.symbol_name(bytes, symbol.to_u32())
+                if s.part == NONE || title.is_empty() || names.any({ x => x.0 == title }) { continue }
+                m.add_symbol(title, 0x0e, l.places[n][s.part.to_u64()] + s.offset, o.parts[s.part.to_u64()].area)
+                m.locals += 1
+            }
+        }
+    }
+    for (title, address) in names { m.add_symbol(title, 0x0f, address, l.area_of(objects, files, l.find(title) ?? NONE)?) }
+    pad(mut m.strings, 8)
+    if m.signed() + m.signature_size() >= 1 << 32 { fail refuse("the library would be larger than 4 GiB") }
+    m
+}
+
+priv fn Macho.add_symbol(mut m: Macho, name: str, kind: u8, address: u64, area: Area) {
+    m.symbols.push_u32_le(m.strings.len().to_u32())
+    m.symbols.push(kind)
+    m.symbols.push((1 + (m.sections.find_index({ s => s.area == area }) ?? 0)).to_u8())
+    m.symbols.push_u16_le(0)
+    m.symbols.push_u64_le(address)
+    m.strings.push_str(name)
+    m.strings.push(0)
+}
+
+/// The numbers of the segments that there are. `__TEXT` always is, as it has the headers.
+priv fn Macho.segments(m: Macho) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for s in m.sections { if !out.contains(s.area.segment()) { out.push(s.area.segment()) } }
+    out
+}
+
+/// The form of an address in the file: where it goes from the start of the library, and how many steps of four bytes
+/// the next one in the same page is away. 0 ends the chain.
+fn chained(pointers: [Pointer], n: u64) -> u64 {
+    let next: u64 = 0
+    if n + 1 < pointers.len && pointers[n + 1].at / PAGE == pointers[n].at / PAGE { next = (pointers[n + 1].at - pointers[n].at) / 4 }
+    pointers[n].to | next << 51
+}
+
+/// Where the chain of each page begins.
+priv fn Macho.chains(m: Macho, pointers: [Pointer]) -> Vec<u8> fails { Refused } {
+    let out: Vec<u8> = []
+    let segments = m.segments()
+    let count = segments.len() + 1
+    // The head, then the place of each segment's list, counted from here on.
+    let lists = round_up(4 + 4 * count, 8)
+    let from: u64 = 0
+    let pages: u64 = 0
+    for s in m.sections {
+        if s.area != .Addresses { continue }
+        from = s.span.from
+        pages = (s.span.to - from + PAGE - 1) / PAGE
+    }
+    if pages > 0xffff { fail refuse("the library has more than 1 GiB of constants with addresses") }
+    let size = if pointers.len == 0 { 0 } else { round_up(22 + 2 * pages, 4) }
+    let end = (32 + lists + size).to_u32()
+    put_words(mut out, [0, 32, end, end, 0, 1, 0, 0])
+    out.push_u32_le(count.to_u32())
+    for segment in segments { out.push_u32_le(if segment == 1 && size != 0 { lists.to_u32() } else { 0 }) }
+    out.push_u32_le(0)
+    pad(mut out, 8)
+    if size == 0 { return out }
+    out.push_u32_le(size.to_u32())
+    out.push_u16_le(PAGE.to_u16())
+    // Distances from the start of the library.
+    out.push_u16_le(6)
+    out.push_u64_le(from)
+    out.push_u32_le(0)
+    out.push_u16_le(pages.to_u16())
+    for page in 0..pages {
+        let n = first_from(pointers, from + page * PAGE)
+        let here = n < pointers.len && pointers[n].at < from + (page + 1) * PAGE
+        out.push_u16_le(if here { (pointers[n].at - from - page * PAGE).to_u16() } else { 0xffff })
+    }
+    pad(mut out, 8)
+    out
+}
+
+/// Names that share their beginnings, as a tree: what a name that ends here means, then the ways on.
+priv struct Branching { address: Option<u64>, ways: Vec<(str, u64)> }
+
+priv fn export_trie(names: [(str, u64)]) -> Vec<u8> {
+    let nodes: Vec<Branching> = []
+    let _ = grow(mut nodes, names, 0)
+    // A node's place depends on the lengths of the numbers before it, and those on the places.
+    let places = Vec.filled(nodes.len(), 0u64)
+    loop {
+        let out: Vec<u8> = []
+        let same = true
+        for n in 0..nodes.len() {
+            if places[n] != out.len() {
+                places[n] = out.len()
+                same = false
+            }
+            let node: view Branching = nodes[n]
+            let end: Vec<u8> = []
+            if node.address is .Some(address) {
+                end.push(0)
+                put_number(mut end, address)
+            }
+            put_number(mut out, end.len())
+            out.push_bytes(end)
+            out.push(node.ways.len().to_u8())
+            for (text, to) in node.ways {
+                out.push_str(text)
+                out.push(0)
+                put_number(mut out, places[to])
+            }
+        }
+        if same { break out }
+    }
+}
+
+/// Adds the tree for sorted `names`, which agree in their first `depth` bytes, and returns its node.
+priv fn grow(mut nodes: Vec<Branching>, names: [(str, u64)], depth: u64) -> u64 {
+    let own = nodes.len()
+    nodes.push(Branching { address: .None, ways: [] })
+    let at: u64 = 0
+    if names.len != 0 && names[0].0.len() == depth {
+        nodes[own].address = .Some(names[0].1)
+        at = 1
+    }
+    while at < names.len {
+        let first: view str = names[at].0
+        let end = at + 1
+        let shared = first.len
+        while end < names.len && names[end].0.byte(depth) == first.byte(depth) {
+            let other: view str = names[end].0
+            let same = depth
+            while same < std.num.min(shared, other.len) && other.byte(same) == first.byte(same) { same += 1 }
+            shared = same
+            end += 1
+        }
+        let text = first[depth..shared].clone()
+        let to = grow(mut nodes, names[at..end], shared)
+        nodes[own].ways.push((move text, to))
+        at = end
+    }
+    own
+}
+
+/// A number in groups of seven bits, the lowest first.
+priv fn put_number(mut out: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 128 {
+        out.push((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+/// The headers, as long as `HASHED`.
+fn Macho.header(m: Macho, uuid: [u8]) -> Vec<u8> fails { Refused } {
+    let out: Vec<u8> = []
+    let commands: u32 = 0
+    for segment in m.segments() {
+        let own: Vec<MachoSection> = [s for s in m.sections if s.area.segment() == segment]
+        let (title, rights, flags): (str, u32, u32) = match segment {
+            0 => ("__TEXT", 5, 0)
+            // Nothing writes there once the addresses are changed.
+            1 => ("__DATA_CONST", 3, 0x10)
+            _ => ("__DATA", 3, 0)
+        }
+        let from = if segment == 0 { 0 } else { own[0].span.from }
+        let end = if own.is_empty() { PAGE } else { round_up(own[own.len() - 1].span.to, PAGE) }
+        let held = if segment == 2 { 0 } else { end - from }
+        put_words(mut out, [0x19, (72 + 80 * own.len()).to_u32()])
+        put_text(mut out, title, 16)
+        for value in [from, end - from, if segment == 2 { 0u64 } else { from }, held] { out.push_u64_le(value) }
+        put_words(mut out, [rights, rights, own.len().to_u32(), flags])
+        for s in own {
+            let (segment_name, name, kind) = s.area.macho()
+            put_text(mut out, name, 16)
+            put_text(mut out, segment_name, 16)
+            out.push_u64_le(s.span.from)
+            out.push_u64_le(s.span.to - s.span.from)
+            let file = if s.area == .Zeros { 0u64 } else { s.span.from }
+            put_words(mut out, [file.to_u32(), s.align.trailing_zeros().to_u32(), 0, 0, kind, 0, 0, 0])
+        }
+        commands += 1
+    }
+    let size = m.signed() + m.signature_size() - m.links_file
+    put_words(mut out, [0x19, 72])
+    put_text(mut out, "__LINKEDIT", 16)
+    for value in [m.links, round_up(size, PAGE), m.links_file, size] { out.push_u64_le(value) }
+    put_words(mut out, [1, 1, 0, 0])
+    put_library(mut out, 0xd, "@rpath/${m.name}", 1, 0)
+    let at = m.links_file
+    for (command, part) in [(0x8000_0034u32, m.fixups.len()), (0x8000_0033, m.exports.len())] {
+        put_words(mut out, [command, 16, at.to_u32(), part.to_u32()])
+        at += part
+    }
+    let count = (m.symbols.len() / 16).to_u32()
+    put_words(mut out, [0x2, 24, at.to_u32(), count, (at + m.symbols.len()).to_u32(), m.strings.len().to_u32()])
+    let locals = m.locals.to_u32()
+    put_words(mut out, [0xb, 80, 0, locals, locals, count - locals, count, 0])
+    for _ in 0..12 { out.push_u32_le(0) }
+    put_words(mut out, [0x1b, 24])
+    out.push_bytes(uuid)
+    put_words(mut out, [0x32, 24, 1, VERSION, VERSION, 0])
+    // Nothing of it is used, but the system expects every library to name it.
+    put_library(mut out, 0xc, "/usr/lib/libSystem.B.dylib", 2, 1 << 16)
+    put_words(mut out, [0x1d, 16, m.signed().to_u32(), m.signature_size().to_u32()])
+    commands += 10
+
+    let all: Vec<u8> = []
+    // A library for arm64 that needs no name from outside, is for dyld, and passes no other library on.
+    put_words(mut all, [0xfeed_facf, 0x0100_000c, 0, 6, commands, out.len().to_u32(), 0x10_0085, 0])
+    all.push_bytes(out)
+    if all.len() > HASHED { fail refuse("the headers need more than a page") }
+    pad(mut all, HASHED)
+    all
+}
+
+priv fn put_library(mut out: Vec<u8>, command: u32, name: str, stamp: u32, version: u32) {
+    let size = round_up(24 + name.len + 1, 8)
+    put_words(mut out, [command, size.to_u32(), 24, stamp, version, version])
+    put_text(mut out, name, size - 24)
+}
+
+/// What `__LINKEDIT` holds before the signature.
+fn Macho.linked(m: Macho) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(m.signed() - m.links_file)
+    for part in [m.fixups.view_of(), m.exports.view_of(), m.symbols.view_of(), m.strings.view_of()] { out.push_bytes(part) }
+    out.resize_u8(m.signed() - m.links_file, 0)
+    out
+}
+
+priv fn Macho.signature_used(m: Macho) -> u64 { 20 + 88 + m.name.len() + 1 + 32 * ((m.signed() + HASHED - 1) / HASHED) }
+
+/// The room for it in the file.
+priv fn Macho.signature_size(m: Macho) -> u64 { round_up(m.signature_used(), 16) }
+
+/// The signature without an identity, as linkers make it: the SHA-256 of every 4 KiB, in `hashes`. `code` is where `__TEXT` ends.
+fn Macho.signature(m: Macho, hashes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(m.signature_size())
+    let code: u64 = PAGE
+    for s in m.sections { if s.area.segment() == 0 { code = round_up(s.span.to, PAGE) } }
+    let size = m.signature_used().to_u32()
+    for value in [
+        // One part, which starts behind this head.
+        0xfade_0cc0u32, size, 1, 0, 20
+        // Version, marks (made by a linker, no identity), where the hashes and the name begin.
+        0xfade_0c02, size - 20, 0x2_0400, 0x2_0002, 88 + m.name.len().to_u32() + 1, 88
+        0, (hashes.len / 32).to_u32(), m.signed().to_u32()
+        // 32 bytes of SHA-256 for each 1 << 12 bytes.
+        0x2002_000c, 0, 0, 0, 0, 0, 0
+    ] { out.push_u32_be(value) }
+    for value in [0u64, code, 0] { out.push_u64_be(value) }
+    out.push_str(m.name)
+    out.push(0)
+    out.push_bytes(hashes)
+    pad(mut out, 16)
+    out
+}
