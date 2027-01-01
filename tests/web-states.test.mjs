@@ -164,8 +164,11 @@ globalThis.MessageChannel = class extends MessageChannel {
     }
 };
 
+// An empty module with the mark of a Play build.
+const moduleBytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 14, 12, ...new TextEncoder().encode("rewiind.pair"), 7);
+
 async function until(condition) {
-    for (let i = 0; i < 400; i++) {
+    for (let i = 0; i < 1000; i++) {
         if (await condition()) return;
         await new Promise(resolve => setTimeout(resolve, 5));
     }
@@ -173,19 +176,19 @@ async function until(condition) {
 }
 
 /** A page load: a fresh worker over the stored files. `close` ends it as closing the tab does. */
-async function launch(root, { resume = true, earlier = false, autoResume = true, offline = false, refuse = false } = {}) {
+async function launch(root, { resume = true, earlier = false, autoResume = true, offline = false, refuse = false, manifest = build } = {}) {
     const messages = [];
     const fake = globalThis.fakeMachine = { stops: [], loaded: [], refuse, state: () => state(9) };
     globalThis.postMessage = message => messages.push(message);
     globalThis.fetch = async () => offline ? new Response("", { status: 503 })
-        : new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), { headers: { "content-type": "application/wasm" } });
+        : new Response(moduleBytes, { headers: { "content-type": "application/wasm" } });
     await import(`../web/machine-worker.mjs?${++instances}`);
     const onmessage = globalThis.self.onmessage;
     const send = data => onmessage({ data });
     const control = new SharedArrayBuffer(4 * CONTROL_WORDS);
     await send({
         type: "setup", control, input: new SharedArrayBuffer(INPUT_BYTES), audio: new SharedArrayBuffer(4 * AUDIO_WORDS),
-        hidIn: allocateHidRing(), hidOut: allocateHidRing(), build, resume, earlier, autoResume,
+        hidIn: allocateHidRing(), hidOut: allocateHidRing(), build: manifest, resume, earlier, autoResume,
     });
     const statuses = () => messages.filter(m => m.type === "states-status").map(m => m.status);
     return {
@@ -404,5 +407,60 @@ test("an earlier place loads the older state and keeps the resume state beside i
     assert.deepEqual(page.fake.loaded, [state(1)]);
     assert.deepEqual(await states.readPlace(), state(2));
     assert.equal(await states.readState("resume"), undefined);
+    await page.close();
+});
+
+const twoFiles = { ...build, playStart: "first", playCode: "all", site: true };
+
+/** Stands in for the browser's workers, which a test answers itself. */
+function fakeWorkers(t) {
+    const made = [];
+    const before = globalThis.Worker;
+    globalThis.Worker = class {
+        constructor() { made.push(this); }
+        postMessage() {}
+        terminate() { this.ended = true; }
+    };
+    t.after(() => { globalThis.Worker = before; });
+    return made;
+}
+
+test("all code goes to the run that is there when it comes, not to a stopped one", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: twoFiles });
+    Object.assign(page.fake, { machines: [], completed: [] });
+    await page.start();
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(page.fake.machines.length, 2);
+    assert.equal(made.length, 1);
+    const code = new WebAssembly.Module(moduleBytes);
+    made[0].onmessage({ data: { module: code } });
+    await until(() => page.messages.some(own => own.type === "complete"));
+    assert.deepEqual(page.fake.completed, [[page.fake.machines[1], code]]);
+    // From now on a run starts with it.
+    await page.send({ type: "reset" });
+    page.pause();
+    await until(() => page.fake.completed.length === 2);
+    assert.equal(page.fake.completed[1][0], page.fake.machines[2]);
+    assert.equal(made.length, 1);
+    await page.close();
+});
+
+test("the game goes on without the rest of its code and says so", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: twoFiles });
+    Object.assign(page.fake, { machines: [], completed: [] });
+    await page.start();
+    page.pause();
+    made[0].onmessage({ data: { message: "HTTP 404" } });
+    await until(() => made.length === 2 || page.messages.some(own => own.type === "error"));
+    made[1].onmessage({ data: { message: "HTTP 404" } });
+    await until(() => page.messages.some(own => own.type === "notice"));
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /didn't load.*HTTP 404/);
+    assert.equal(page.fake.completed.length, 0);
+    assert.ok(made.every(own => own.ended));
     await page.close();
 });

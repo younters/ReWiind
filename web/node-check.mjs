@@ -1,4 +1,4 @@
-import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { instantiate } from "./machine.mjs";
 
@@ -66,7 +66,9 @@ const source = {
 const compileStart = performance.now();
 const read = name => WebAssembly.compile(readFileSync(new URL(name, import.meta.url)));
 const module = await read(codeAt === undefined ? "rewiind-game.wasm" : "rewiind-game-play-start.wasm");
-const code = codeAt === undefined ? undefined : await read("rewiind-game-play-code.wasm");
+// A small game has all its code in the first file.
+const more = "rewiind-game-play-code.wasm";
+const code = codeAt !== undefined && existsSync(new URL(more, import.meta.url)) ? await read(more) : undefined;
 const compileMs = performance.now() - compileStart;
 const machine = await instantiate(module, source, options, {
     send(kind, bytes) {

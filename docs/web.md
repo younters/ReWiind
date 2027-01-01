@@ -56,7 +56,7 @@ The optimized version of a large game can take seconds to load. So a library has
 | `rewiind-game-play-start.wasm` | The runtime, the game’s tables and up to 32 MB of its code |
 | `rewiind-game-play-code.wasm` | The runtime and all of the game’s code |
 
-The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. Until then, the interpreter runs any code that the first file lacks. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
+The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. Until then, the interpreter runs any code that the first file lacks. Both files have the same mark, and the player refuses a second file from another build. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
 
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
