@@ -55,7 +55,7 @@ sudo dnf install ./rewiind-0.1.7-1.x86_64.rpm
 
 ## macOS
 
-On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game, so it can’t build a game without them.
+On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. ReWiind builds games without the Xcode command line tools. In the rare case that its own compiler can’t handle part of a game, it says so, and you can install them with `xcode-select --install`.
 
 The preview has an ad hoc signature and hasn’t been notarized. macOS may block it on first launch.
 
@@ -173,7 +173,7 @@ If the player uses a connected Wii Remote, turn on **Use this Remote’s own acc
 
 Open **Motion & pointer** on the **Wii Remotes** tab to set gamepad orientation or mouse swing strength. During a game, this page also shows the calibration controls available for your input device.
 
-Hold **Space** and move the mouse to swing the Remote. If a game asks you to push the Remote toward the screen, hold **Space** and move the mouse up. Move it down to pull the Remote back.
+Hold **Space** and move the mouse to swing the Remote. If a game asks you to push the Remote toward the screen, hold **Space** and move the mouse up. Move it down to pull the Remote back. To twist the Remote, hold **Space** and turn the mouse wheel, or scroll with two fingers on a trackpad.
 
 ![Motion and pointer during a game with manual and automatic pointer calibration available](images/rewiind-motion.png)
 

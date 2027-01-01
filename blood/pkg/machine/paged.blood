@@ -1,0 +1,257 @@
+/// Compiled code for paged memory. Its pages lie anywhere in main memory, and one can go while the others stay. So such a
+/// section does not bind as a whole at a physical address: each of its pages has a slot, found by the effective address.
+///
+/// A page is bound in two steps. The bytes that a fetch sees in its frame must be the section's. That holds until an `icbi`
+/// reaches the frame (spec 01 section 7). And the page table must lead there, as a fetch has found. That holds as long as
+/// the TLB could keep the entry, until a `tlbie` of its class or a change of the segments (spec 01 section 4). After that the next
+/// instruction there looks in the page table again, and so the R bit is set again too.
+///
+/// A function can start only while every page it touches is bound (`Section.reach`). Blocks and the interpreter run it else.
+namespace machine
+
+/// No page of memory.
+priv const NO_FRAME: u32 = 0xffff_ffff
+/// In `Section.reach`: the function goes too far, or none starts here.
+priv const NO_REACH: u8 = 255
+
+@derive(Copy)
+struct PageSlot {
+    /// The physical address of the page whose bytes are the section's.
+    frame: u32
+    /// Whether the page table led there, for programs in user mode or for the others.
+    mapped: bool
+    user: bool
+    /// Where the bytes were others, and `Machine.visibility` then.
+    refused: u32
+    seen: u64
+}
+
+priv const EMPTY_SLOT: PageSlot = PageSlot { frame: NO_FRAME, mapped: false, user: false, refused: NO_FRAME, seen: 0 }
+
+struct PagedSection {
+    section: u64
+    start: u32
+    /// The last byte.
+    last: u32
+    /// The number of its first page in `PagedCode.bound`.
+    first: u64
+    pages: Vec<PageSlot>
+}
+
+pub struct PagedCode {
+    sections: Vec<PagedSection> = []
+    /// For each page of memory, whether a slot has it as its frame. Empty without paged sections.
+    frames: Vec<bool> = []
+    /// 1 for each page of the sections, one behind the other, that is bound and mapped, as `PageSlot.mapped`, for code that goes on in another page. It
+    /// must not move. Code may ask for eight pages at once.
+    bound: Vec<u8> = []
+}
+
+fn Section.is_paged(section: Section) -> bool { !section.reach.is_empty() }
+
+fn PagedCode.new(sections: Vec<Section>) -> PagedCode {
+    let paged = PagedCode {}
+    let first: u64 = 0
+    for i in 0..sections.len() {
+        let .Some(start) = sections[i].address else { continue }
+        if !sections[i].is_paged() || sections[i].original.is_empty() { continue }
+        let last = start + (sections[i].original.len() - 1).to_u32()
+        paged.sections.push(PagedSection { section: i, start, last, first, pages: std.Vec.filled(((last >> 12) - (start >> 12) + 1).to_u64(), EMPTY_SLOT) })
+        first += paged.sections[paged.sections.len() - 1].pages.len()
+    }
+    if !paged.sections.is_empty() {
+        paged.frames = std.Vec.filled(MEMORY_PAGES, false)
+        paged.bound = std.Vec.zeroed_u8(first + 8)
+    }
+    paged
+}
+
+@inline
+fn PagedCode.is_empty(paged: PagedCode) -> bool { paged.sections.is_empty() }
+
+/// Which paged section has an address.
+@inline
+priv fn PagedCode.place(paged: PagedCode, effective: u32) -> Option<u64> {
+    for i in 0..paged.sections.len() {
+        if effective >= paged.sections[i].start && effective <= paged.sections[i].last { return .Some(i) }
+    }
+    .None
+}
+
+@inline
+fn PagedCode.has(paged: PagedCode, effective: u32) -> bool { !paged.is_empty() && paged.place(effective).is_some() }
+
+@inline
+priv fn PagedSection.slot(paged: PagedSection, effective: u32) -> u64 { ((effective >> 12) - (paged.start >> 12)).to_u64() }
+
+/// The slots that the function needs whose entry `id` is at an address: first and last. None if it cannot run as a whole.
+@inline
+priv fn Code.needed(code: Code, at: u64, effective: u32, id: u32) -> Option<(u64, u64)> {
+    let slot = code.paged.sections[at].slot(effective)
+    // The interpreter runs these, and asks for each page that it comes to.
+    if id >> code.region_bits == 0 { return .Some((slot, slot)) }
+    let reach = code.sections[code.paged.sections[at].section].reach[((effective - code.paged.sections[at].start) >> 2).to_u64()]
+    let (before, after) = ((reach >> 4).to_u64(), (reach & 15).to_u64())
+    if reach == NO_REACH || before > slot || slot + after >= code.paged.sections[at].pages.len() { return .None }
+    .Some((slot - before, slot + after))
+}
+
+/// The dispatch id at an effective address that no BAT register covers, if all pages it needs are bound, or 0.
+fn Code.paged_entry(code: Code, effective: u32, user: bool) -> u32 {
+    let .Some(at) = code.paged.place(effective) else { return 0 }
+    let id = code.sections[code.paged.sections[at].section].entry(effective - code.paged.sections[at].start)
+    if id == 0 { return 0 }
+    let .Some((first, last)) = code.needed(at, effective, id) else { return 0 }
+    for slot in first..=last {
+        let page = code.paged.sections[at].pages[slot]
+        if !page.mapped || page.user != user { return 0 }
+    }
+    id
+}
+
+/// Has the next instruction in each page look in the page table again. Returns whether any was bound.
+fn Code.unmap_paged(mut code: Code) -> bool {
+    let any = false
+    for i in 0..code.paged.sections.len() {
+        for slot in 0..code.paged.sections[i].pages.len() {
+            any = any || code.paged.sections[i].pages[slot].mapped
+            code.paged.sections[i].pages[slot].mapped = false
+        }
+    }
+    if any { refill(mut code.paged.bound, 0) }
+    any
+}
+
+/// The same for the pages that the TLB keeps in the place of this one.
+fn Code.unmap_paged_class(mut code: Code, effective: u32) -> bool {
+    let any = false
+    for i in 0..code.paged.sections.len() {
+        let first = (effective >> 12).wrapping_sub(code.paged.sections[i].start >> 12).to_u64() % TLB_CLASSES
+        let slot = first
+        while slot < code.paged.sections[i].pages.len() {
+            any = any || code.paged.sections[i].pages[slot].mapped
+            code.paged.sections[i].pages[slot].mapped = false
+            code.paged.bound[code.paged.sections[i].first + slot] = 0
+            slot += TLB_CLASSES
+        }
+    }
+    any
+}
+
+/// Forgets what was in all frames.
+fn Code.forget_paged(mut code: Code) {
+    if code.paged.is_empty() { return }
+    for section in mut code.paged.sections { refill(mut section.pages, EMPTY_SLOT) }
+    refill(mut code.paged.frames, false)
+    refill(mut code.paged.bound, 0)
+}
+
+/// Forgets what was in the frame of a line, after an `icbi`.
+fn Code.forget_frame(mut code: Code, line: u32) {
+    if code.paged.is_empty() { return }
+    let .Some(page) = memory_page(line) else { return }
+    if !code.paged.frames[page] { return }
+    code.paged.frames[page] = false
+    for i in 0..code.paged.sections.len() {
+        for slot in 0..code.paged.sections[i].pages.len() {
+            if code.paged.sections[i].pages[slot].frame != line & ~0xfff { continue }
+            code.paged.sections[i].pages[slot] = EMPTY_SLOT
+            code.paged.bound[code.paged.sections[i].first + slot] = 0
+        }
+    }
+}
+
+/// The dispatch id of the instruction at `cpu.pc`, which a fetch has just found in page `frame` of memory, after binding the pages
+/// it needs. 0 if there is none or it cannot run now.
+@inline(never)
+fn Machine.enter_paged<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, physical: u32) -> u32 {
+    let .Some(at) = machine.code.paged.place(cpu.pc) else { return 0 }
+    if cpu.msr & ppc.MSR_IR == 0 || !machine.instructions.valid || machine.instructions.address(cpu, cpu.pc).is_some() { return 0 }
+    let own = machine.code.paged.sections[at].slot(cpu.pc)
+    if !machine.bind_page(cpu, at, own, physical & ~0xfff) { return 0 }
+    let section = machine.code.paged.sections[at].section
+    let id = machine.code.sections[section].entry(cpu.pc - machine.code.paged.sections[at].start)
+    if id == 0 { return 0 }
+    let .Some((first, last)) = machine.code.needed(at, cpu.pc, id) else { return 0 }
+    for slot in first..=last {
+        if slot == own { continue }
+        let address = ((machine.code.paged.sections[at].start >> 12) + slot.to_u32()) << 12
+        // Not one that only comes into the TLB by this: the program sees in its R bit that it was used.
+        if machine.instructions.address(cpu, address).is_some() { return 0 }
+        let .To { physical: other, .. } = machine.tlb.translate(cpu, machine.devices.cx.memory, address, .Fetch, true) else { return 0 }
+        if !machine.bind_page(cpu, at, slot, other & ~0xfff) { return 0 }
+    }
+    id
+}
+
+/// `enter_paged` for compiled code that goes on at `target`, which then need not leave for it. Fetches the instruction there as
+/// the dispatcher would. 0 also where that fails: the dispatcher tries again and takes the exception.
+@inline(never)
+fn Machine.enter_paged_from_code<S: render.Sink>(mut machine: Machine<S>, mut record: Record, target: u32) -> u32 {
+    let pc = record.cpu.pc
+    record.cpu.pc = target
+    let id = try { machine.enter_paged(record.cpu, machine.fetch_address(record.cpu)?) } catch { ppc.Error.Fault(_) | ppc.Error.Fatal(_) => 0 }
+    record.cpu.pc = pc
+    if region_or_none(id) != 0 { region_or_none(machine.place_id(record.cpu, target)) } else { 0 }
+}
+
+/// Binds a page to the frame that the page table gives, if its bytes are the section's.
+priv fn Machine.bind_page<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, at: u64, slot: u64, frame: u32) -> bool {
+    let user = cpu.msr & ppc.MSR_PR != 0
+    let page = machine.code.paged.sections[at].pages[slot]
+    if page.frame != frame {
+        if page.refused == frame && page.seen == machine.visibility { return false }
+        let .Some(number) = memory_page(frame) else { return false }
+        // A pending frame copy might still change lines that no one has fetched.
+        if !machine.devices.cx.memory.holds(frame, 0x1000) || machine.devices.copy_overlaps(frame, 0x1000) { return false }
+        if machine.page_differs(at, slot, frame) {
+            machine.code.paged.sections[at].pages[slot].refused = frame
+            machine.code.paged.sections[at].pages[slot].seen = machine.visibility
+            return false
+        }
+        machine.code.paged.frames[number] = true
+        machine.renew_range(frame, frame + 0x1000)
+    } else if page.mapped && page.user == user { return true }
+    machine.code.paged.sections[at].pages[slot] = PageSlot { frame, mapped: true, user, ..EMPTY_SLOT }
+    machine.code.paged.bound[machine.code.paged.sections[at].first + slot] = 1
+    true
+}
+
+/// Compares the part of a section that is in one page with a frame, as a fetch sees it. If there is no difference, its lines count
+/// as fetched from now on.
+priv fn Machine.page_differs<S: render.Sink>(mut machine: Machine<S>, at: u64, slot: u64, frame: u32) -> bool {
+    let start = machine.code.paged.sections[at].start
+    let page = ((start >> 12) + slot.to_u32()) << 12
+    let from = most(page, start)
+    let last = least(page | 0xfff, machine.code.paged.sections[at].last)
+    let section = machine.code.paged.sections[at].section
+    let address = from
+    while address <= last {
+        let end = least(address | 31, last)
+        let own = machine.code.sections[section].original[(address - start).to_u64()..(end - start).to_u64() + 1]
+        let physical = frame | (address & 0xfff)
+        let count = own.len()
+        let same = if machine.lines.raw.get_view(physical & ~31) is .Some(raw) {
+            let within = (physical & 31).to_u64()
+            std.bytes.eq(raw[within..within + count], own)
+        } else { std.bytes.eq(machine.devices.cx.memory.bytes(physical, count), own) }
+        if !same { return true }
+        if last - end == 0 { break }
+        address = end + 1
+    }
+    let line = (frame | (from & 0xfff)) & ~31
+    while line <= frame | (last & 0xfff) {
+        if !machine.lines.raw.contains(line) { machine.lines.remember(line, machine.memory_line(line)) }
+        line += 32
+    }
+    false
+}
+
+/// Follows a `tlbie`: bits 14 to 19 of the address choose one of 64 classes, and all entries of that class go, whatever the rest of
+/// the address is (spec 01 section 4).
+pub fn Machine.forget_page_class<S: render.Sink>(mut machine: Machine<S>, effective: u32) {
+    machine.devices.cx.memory.marks.forget_ready_class((effective >> 12).to_u64())
+    let code = machine.tlb.forget_class(effective)
+    // What runs or was looked up does not depend on data pages.
+    if machine.code.unmap_paged_class(effective) || code { machine.bump_mapping() }
+}
