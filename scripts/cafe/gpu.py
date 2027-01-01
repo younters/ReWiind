@@ -347,6 +347,46 @@ def sliced_chains():
         p.done(f"chain-sliced-{name}", limit=100_000_000)
 
 
+def moved():
+    """Draw, copy the colours or the depth into another image with one call, and look at that as a texture, again after more draws."""
+    other, there, seen = SHOWN + 0x400, graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
+
+    def scene(name, form, call, source, slices=1, **options):
+        p = Scene(**options)
+        depth = options.get("depth", 0x11)
+        for turn in range(2):
+            slot = slices - 1 - turn if slices > 1 else 0
+            p.gx("SetColorBuffer", SHOWN, 0), p.pixel(shaders.export(0, 0, 0, end=True))
+            if depth:
+                if not turn:
+                    p.gx("ClearDepthStencilEx", shaders.SURFACE, 0x42, 3, f=[1])
+                p.gx("SetDepthOnlyControl", 1, 1, 1)
+            p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 12, 4 + 13 * turn, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+            p.surface(other, p.width, p.height, form, 4, there, dim=5 if slices > 1 else 1, depth=slices)
+            if call == "CopySurface":
+                p.gx(call, source, 0, 0, other, 0, slot)
+            else:
+                p.gx(call, source, other, 0, slot)
+            p.gx("Invalidate", 0x42, 0, 0xFFFFFFFF)
+            p.surface(shaders.SURFACE + 0x400, p.width, p.height, form, 4, there, dim=5 if slices > 1 else 1, depth=slices, view=(0, 1, slot, 1, 0x00010203))
+            p.gx("InitTextureRegs", shaders.SURFACE + 0x400), p.gx("SetPixelTexture", shaders.SURFACE + 0x400, 1)
+            p.surface(other, p.width, p.height, 0x1A, 4, seen, usage=2), p.gx("InitColorBufferRegs", other), p.gx("SetColorBuffer", other, 0)
+            p.gx("InitSampler", shaders.SAMPLER, 0, 0), p.gx("SetPixelSampler", shaders.SAMPLER, 2), p.gx("SetDepthOnlyControl", 0, 0, 7)
+            p.pixel((2, 1 << 23), shaders.export(0, 0, 3, end=True), (0x10 | 1 << 8 | 1 << 16, 3 | shaders.SAME << 9 | (3 if slices > 1 else 0xF) << 28), (2 << 15 | shaders.SAME << 20, 0))
+            p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 5, 4, 0, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+            p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(form if form in (8,) else 0x1A)
+        p.done(f"moved-{name}", limit=100_000_000)
+
+    for name, form in (("same", 0x1A), ("numeric", 0x41A), ("small", 0x08), ("half", 0x820), ("real", 0x823)):
+        scene(name, form, "CopySurface", SHOWN, depth=0)
+    scene("slices", 0x1A, "CopySurface", SHOWN, 3, depth=0), scene("slices-half", 0x820, "CopySurface", SHOWN, 3, depth=0)
+    for depth in (0x05, 0x11, 0x811, 0x80E):
+        for form in (0x05, 0x11, 0x811, 0x80E):
+            scene(f"depth-{depth:x}-{form:x}", form, "ConvertDepthBufferToTextureSurface", shaders.SURFACE, depth=depth)
+        scene(f"depth-{depth:x}-plain", depth, "CopySurface", shaders.SURFACE, depth=depth)
+    scene("depth-slices", 0x80E, "ConvertDepthBufferToTextureSurface", shaders.SURFACE, 2)
+
+
 def sliced():
     """Draw to each slice of an image, let the program copy its memory, and show the slices of the copy."""
     width, height, slices = 128, 64, 3
@@ -460,7 +500,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, chains, sliced_chains, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, chains, sliced_chains, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
