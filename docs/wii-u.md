@@ -31,6 +31,7 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 | `--system FOLDER` | Take the files of the console's own titles, `/vol/storage_mlc01/sys/title/...`, from this folder. |
 | `--application` | Run a loose module or folder as an application, with threads, callbacks and every system library. Titles from an archive always run this way. |
 | `--interpret` | Run every instruction in the interpreter. |
+| `--float-status` | Have compiled code keep all status bits of floating-point results too. It leaves out those that titles do not read. |
 | `--max-cycles N` | Limit execution to N steps. The default is 10,000,000. |
 | `--max-host-seconds N` | Stop after N seconds of real time. |
 | `--report FILE` | Write the report to a file, and one line on standard error when the program did not end by itself. Folders are created. |
@@ -133,7 +134,7 @@ Up to four players can hold a Wii Remote beside the GamePad. The devices and the
 - The second to fourth controller play the Remotes of players 2 to 4.
 - F3 makes the keyboard, the mouse and the first controller the Remote of player 1, and F3 again makes them the GamePad. Until the first F3, and without a real Remote or a phone, player 1 has no Remote.
 
-As a Remote, the keyboard and the mouse work as in Wii games: the mouse points at the television, its buttons are A and B, and the Remote swings with the mouse while the space bar is held. The Remote then tells the title how it turns, as one with MotionPlus. A click on the GamePad's screen still touches it. The sound of the Remote's own speaker is not played yet.
+As a Remote, the keyboard and the mouse work as in Wii games: the mouse points at the television, its buttons are A and B, and the Remote swings with the mouse while the space bar is held. The Remote then tells the title how it turns, as one with MotionPlus. A click on the GamePad's screen still touches it. What a title sends to the speaker of a Remote is heard along with the sound of the screens.
 
 With the layout `windows`, the television stays in the main window and the GamePad gets a second one. It opens next to the main window or below it if the display has room for both, else on another display or over the corner of the main window. Each window can be moved, resized and made fullscreen on its own, on any display, and keeps the shape of its picture. The mouse touches the screen only in the GamePad window, while the keyboard and controllers work whichever of the two is in front. Closing the GamePad window goes back to the layout from before; closing the main window ends the play. A window that is covered, minimized or slow does not hold up the other one or the title. During one play the GamePad window opens again where it was. This layout needs Metal.
 
