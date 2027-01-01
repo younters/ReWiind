@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Peers, isSecret, same } from "../cloudflare/rooms/peers.mjs";
+import { Peers, isSecret, same } from "../web/demo/server/rooms/peers.mjs";
 import { qrCode, qrPicture } from "../web/demo/qr.mjs";
 import { linkGame } from "../web/link-game.mjs";
 import { download, libraryWithSamples, readCatalog } from "../web/demo/samples.mjs";
