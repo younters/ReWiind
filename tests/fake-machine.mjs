@@ -12,6 +12,8 @@ export async function instantiate(module, source, options, host) {
     const machine = {
         step: () => { cycles += 1000; return !stopped; },
         complete: async code => { fake.completed?.push([machine, code]); },
+        wanted: () => fake.wanted?.splice(0) ?? [],
+        bring: packs => { fake.brought?.push([machine, packs.map(pack => pack.regions), cycles]); },
         finish() {}, save() { if (fake.card) host.send(6, fake.card); }, report() {}, record() {},
         saveState: () => host.send(15, fake.state()),
         saveStateNow: () => host.send(15, fake.state()),

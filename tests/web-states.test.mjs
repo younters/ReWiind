@@ -418,7 +418,8 @@ function fakeWorkers(t) {
     const before = globalThis.Worker;
     globalThis.Worker = class {
         constructor() { made.push(this); }
-        postMessage() {}
+        posted = [];
+        postMessage(message) { this.posted.push(message); }
         terminate() { this.ended = true; }
     };
     t.after(() => { globalThis.Worker = before; });
@@ -450,6 +451,37 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     assert.equal(page.fake.completed[1][0], page.fake.machines[2]);
     assert.equal(made.length, 1);
     assert.equal(fetched, 1);
+    await page.close();
+});
+
+test("packs come as the game gets to them, and a new start has them all before its first step", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: { ...build, playStart: "first", playPacks: "index", site: true } });
+    Object.assign(page.fake, { machines: [], brought: [], wanted: [4, 7], fields: 1 });
+    await page.start();
+    const [{ posted }] = made;
+    await until(() => posted.some(own => own.ahead));
+    assert.deepEqual(posted, [
+        { folder: "https://example.invalid/titles/demo/packs/", key: "index" }, { mark: "7" }, { want: [4, 7] }, { ahead: true },
+    ]);
+    for (const regions of [[4, 1], [7, 2]]) made[0].onmessage({ data: { module: {}, regions } });
+    await until(() => page.fake.brought.length);
+    await page.send({ type: "reset" });
+    await until(() => page.fake.brought.length === 2);
+    const [first, second] = page.fake.brought;
+    assert.deepEqual(first.slice(0, 2), [page.fake.machines[0], [[4, 1], [7, 2]]]);
+    assert.deepEqual(second, [page.fake.machines[1], [[4, 1], [7, 2]], 0]);
+    assert.equal(made.length, 1);
+    made[0].onmessage({ data: { late: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /on its way/);
+    // After a rebuild nothing more of this one comes, and a new start gets the files of the other one.
+    made[0].onmessage({ data: { failed: "built again", otherBuild: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /didn't load.*built again/);
+    assert.ok(made[0].ended);
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(made.length, 2);
     await page.close();
 });
 
