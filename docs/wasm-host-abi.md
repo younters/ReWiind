@@ -77,7 +77,7 @@ In GPU mode, the module sends packed render commands to the host with
 | --- | --- | --- | --- |
 | 0 | COMMANDS | Stream bytes, about 256 KiB at a time | none |
 | 1 | CAPTURE | Stream bytes ending with `Present` | Field RGB, width·height·3 |
-| 2 | PEEK | EFB format and address (u32 each), then five u16 PE registers | u32 |
+| 2 | PEEK | PE_CONTROL and the address (u32 each), then five u16 PE registers | u32 |
 | 3 | COPY | JSON `Range` of an EFB copy the guest reads | u32 width, u32 height, RGBA |
 | 4 | RESET | Stream bytes starting with `Reset` | none |
 | 7 | WINDOW_FIELD | JSON `WindowField` for the next present | none |
