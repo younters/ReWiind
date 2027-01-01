@@ -19,7 +19,7 @@ Repeat this step after changing the runtime or [page files](../web). The [game c
 
 ## Build and play one game
 
-Use a disc image you dumped yourself. A plain ISO works with the browser’s file picker.
+Use a disc image you dumped yourself. The browser reads the [same formats as the web demo](web-demo.md#add-your-own-game), such as ISO and RVZ with Zstandard compression.
 
 ```sh
 ./target/rewiind build "/path/to/disc.iso" --target web --out out/web

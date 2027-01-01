@@ -5,7 +5,7 @@ usage: scripts/libraries/tls.py [mbedtls-source-folder]
 
 mbedTLS 3.6 LTS and the small C interface in blood/pkg/server/tls.c become
 blood/pkg/server/lib/librewiind_tls.a, which git ignores like the other libraries. Without a folder
-the pinned release is fetched, checked and unpacked under CARGO_TARGET_DIR (or target).
+the pinned release is fetched once, and checked and unpacked anew each time, under CARGO_TARGET_DIR (or target).
 """
 
 import hashlib
@@ -27,8 +27,6 @@ PACKAGE = ROOT / "blood/pkg/server"
 
 def fetch(work: pathlib.Path) -> pathlib.Path:
     source = work / f"mbedtls-mbedtls-{VERSION}"
-    if source.is_dir():
-        return source
     archive = work / f"mbedtls-{VERSION}.tar.gz"
     if not archive.is_file():
         with urllib.request.urlopen(URL) as reply:
@@ -36,6 +34,8 @@ def fetch(work: pathlib.Path) -> pathlib.Path:
     if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGEST:
         archive.unlink()
         sys.exit("the mbedTLS archive is not the pinned one")
+    # An earlier folder may be cut short or changed.
+    shutil.rmtree(source, ignore_errors=True)
     with tarfile.open(archive) as files:
         files.extractall(work, filter="data")
     return source

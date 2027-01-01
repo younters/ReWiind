@@ -24,7 +24,7 @@ sudo apt install build-essential clang lld llvm pkg-config git python3 curl libs
 ./scripts/build.sh
 ```
 
-The script selects [the Linux compiler wrapper](../scripts/blood/blood-clang). Set `REWIIND_CLANG` to choose a particular Clang binary. If Blood rejects a system header that resolves under `/usr/lib/linux/uapi`, use the container build. It installs the architecture headers under a standard include directory inside the container.
+The program is made for your computer’s processor. To copy it to another computer, set `BLOOD_CPU=generic` when you build. The script selects [the Linux compiler wrapper](../scripts/blood/blood-clang). Set `REWIIND_CLANG` to choose a particular Clang binary. If Blood rejects a system header that resolves under `/usr/lib/linux/uapi`, use the container build. It installs the architecture headers under a standard include directory inside the container.
 
 ## Windows
 
@@ -33,7 +33,7 @@ We build Windows x64 on macOS. Install LLVM, LLD, MinGW-w64 and NSIS, then add t
 ```sh
 brew install llvm lld mingw-w64 makensis
 rustup target add x86_64-pc-windows-gnu
-python3 scripts/windows/build.py --package 0.1.6
+python3 scripts/windows/build.py --package 0.1.7
 ```
 
 The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources and links the Twin icon. With `--package`, it makes a [Windows installer and portable ZIP](packaging.md#windows). Both include the game compiler. You can omit `--package` and skip NSIS if you only need the app binary. The app uses DirectWrite for text and Vulkan for graphics.

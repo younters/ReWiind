@@ -13,6 +13,9 @@ from tempfile import TemporaryDirectory
 from dependencies import COMPILER_SHA, COMPILER_URL, PLATFORM, download, sdl_files
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+from version import of_program, require
+
 TARGET = "x86_64-w64-windows-gnu"
 RUST_TARGET = "x86_64-pc-windows-gnu"
 NATIVE = (
@@ -47,7 +50,9 @@ def compile_native(build, sdl, llvm, common):
         objects.append(obj)
     run(*opts, "-std=c++23", "-fno-exceptions", "-fno-rtti", "blood/pkg/letters/letters_windows.cpp",
         "-o", build / "letters.o")
-    run(llvm / "llvm-windres", f"--target={TARGET}", "scripts/windows/rewiind.rc", "-o", build / "resource.o")
+    own, _ = of_program()
+    run(llvm / "llvm-windres", f"--target={TARGET}", f"-DVERSION={own}", f"-DVERSION_NUMBERS={own.replace('.', ',')}",
+        "scripts/windows/rewiind.rc", "-o", build / "resource.o")
     return [*objects, build / "letters.o", build / "resource.o"]
 
 
@@ -129,6 +134,8 @@ def main():
     args.target_dir.mkdir(parents=True, exist_ok=True)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.package:
+        require(args.package)
     with TemporaryDirectory(prefix="win64-", dir=args.target_dir) as tmp:
         build_windows(args, Path(tmp))
 

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openStorage, temporaryStorage } from "../web/storage.mjs";
-import { collectSite, decodeStorage, restoreSite } from "../web/storage-format.mjs";
+import { collectSite, decodeStorage, encodeFrame, restoreSite } from "../web/storage-format.mjs";
 import { FakeFile, installOpfs } from "./fake-opfs.mjs";
 
 let root;
 function fresh() { root = installOpfs(); }
-const open = (scope = "demo", settingsScope = scope) => openStorage(scope, settingsScope, { id: "GQAE01", discNumber: 0 });
+const open = (scope = "demo", settingsScope = scope) => openStorage(scope, settingsScope, { id: "GAME01", discNumber: 0 });
 const slot = (name, scope = "demo") => root.children.get(scope).children.get(name);
 const slotsBytes = (scope = "demo") => ["storage-a", "storage-b"].map(name => slot(name, scope)?.data.slice());
 const writtenBytes = () => slot("storage-a").written + slot("storage-b").written;
@@ -338,4 +338,14 @@ test("a failed write during a site import keeps every title's current record", a
             assert.equal(await card("other"), expected);
         }
     }
+});
+
+test("a record whose files share their bytes is refused", () => {
+    const share = { "\u0000bytes": [0, 4] };
+    const record = files => encodeFrame(1, {
+        scope: "demo", settings: {}, titleSettings: {}, kept: [], card: new Uint8Array(4),
+        wii: files.map((contents, i) => ({ File: { path: `/${i}`, attributes, contents } })),
+    });
+    assert.equal(decodeStorage("demo", record([new Uint8Array(4)])).state.wii.size, 1);
+    assert.throws(() => decodeStorage("demo", record([share, share])), /Invalid storage record/);
 });

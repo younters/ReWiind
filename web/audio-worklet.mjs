@@ -17,7 +17,6 @@ class ReWiindAudio extends AudioWorkletProcessor {
     restart(epoch) {
         this.epoch = epoch;
         this.stream.audio_init(sampleRate, 60);
-        this.samples = new Int16Array(this.stream.memory.buffer, this.stream.audio_samples(), 16);
         this.head = Atomics.load(this.control, AUDIO_START);
         this.stream.audio_volume(this.volume / 1000, this.mute);
     }
@@ -31,10 +30,12 @@ class ReWiindAudio extends AudioWorkletProcessor {
             const slot = 1 + (this.head & (AUDIO_SLOTS - 1)) * BLOCK_WORDS;
             if (Atomics.load(this.ring, slot) === stamp) {
                 const rate = Atomics.load(this.ring, slot + 1);
+                // A view of its own each time: the module's memory may have grown since the last block.
+                const samples = new Int16Array(this.stream.memory.buffer, this.stream.audio_samples(), 16);
                 for (let i = 0; i < 8; i++) {
                     const pair = Atomics.load(this.ring, slot + 2 + i);
-                    this.samples[2 * i] = pair;
-                    this.samples[2 * i + 1] = pair >> 16;
+                    samples[2 * i] = pair;
+                    samples[2 * i + 1] = pair >> 16;
                 }
                 if (Atomics.load(this.ring, slot) === stamp) this.stream.audio_push(rate);
             }

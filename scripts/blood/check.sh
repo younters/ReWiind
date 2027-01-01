@@ -5,6 +5,7 @@
 # Arguments go to each command, as --db FOLDER. BLOOD_CC is a clang that knows WebAssembly, which Apple's does not.
 set -eu
 cd "$(dirname "$0")/../../blood"
+python3 ../scripts/version.py
 if [ -z "${BLOOD_CC:-}" ] && [ -x /opt/homebrew/opt/llvm/bin/clang ]; then BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang; export BLOOD_CC; fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

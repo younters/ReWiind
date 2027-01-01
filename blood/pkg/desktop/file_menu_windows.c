@@ -24,6 +24,7 @@ static struct {
     UINT restart;
     UINT dpi, flags, command;
     bool fullscreen, tracking, modern, playing;
+    wchar_t version[32];
 } ui;
 
 static wchar_t *wide(const char *s) {
@@ -171,10 +172,12 @@ static void choose(HWND w, POINT anchor) {
     if (action == ABOUT) {
         wchar_t *text = wide(rw_about);
         wchar_t *site = wide(rw_site);
+        wchar_t name[48];
+        swprintf(name, ARRAYSIZE(name), L"ReWiind %ls", ui.version);
         TASKDIALOGCONFIG info = {.cbSize = sizeof info, .hwndParent = w, .hInstance = ui.instance,
             .dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
             .dwCommonButtons = TDCBF_OK_BUTTON, .pszWindowTitle = L"About ReWiind",
-            .pszMainIcon = MAKEINTRESOURCEW(1), .pszMainInstruction = L"ReWiind", .pszContent = text, .pszFooter = site};
+            .pszMainIcon = MAKEINTRESOURCEW(1), .pszMainInstruction = name, .pszContent = text, .pszFooter = site};
         if (FAILED(TaskDialogIndirect(&info, NULL, NULL, NULL))) MessageBoxW(w, text, L"About ReWiind", MB_OK);
         free(site);
         free(text);
@@ -347,6 +350,12 @@ void rewiind_desktop_rename(uint64_t handle, const char *title) {
     wchar_t *text = wide(title);
     SetWindowTextW(ui.frame, text);
     InvalidateRect(ui.frame, NULL, FALSE);
+    free(text);
+}
+
+void rewiind_desktop_version(const char *version) {
+    wchar_t *text = wide(version);
+    wcsncpy(ui.version, text ? text : L"", ARRAYSIZE(ui.version) - 1);
     free(text);
 }
 

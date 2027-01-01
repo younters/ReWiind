@@ -4,7 +4,8 @@ Release: %{rw_revision}
 Summary: GameCube and Wii recompiler
 License: MIT
 URL: https://github.com/younters/ReWiind
-Requires: clang, lld, /usr/bin/curl, xdg-utils, vulkan-loader, librsvg2, hicolor-icon-theme
+# rpmbuild adds the shared libraries and the glibc version that the program itself names.
+Requires: clang, lld, /usr/bin/curl, ca-certificates, SDL3 >= 3.2.10, xdg-utils, vulkan-loader, librsvg2, hicolor-icon-theme
 Recommends: bluez
 
 # The binary and non-native resources are already staged and checked.

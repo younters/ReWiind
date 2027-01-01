@@ -10,15 +10,15 @@ import { install } from "./fake-machine.mjs";
 
 install();
 
-const build = { id: "GQAE01", scope: "demo", module: "demo", discNumber: 0, revision: 0, console: "GameCube" };
-const game = { identifier: "GQAE01", number: 0 };
+const build = { id: "GAME01", scope: "demo", module: "demo", discNumber: 0, revision: 0, console: "GameCube" };
+const game = { identifier: "GAME01", number: 0 };
 const state = (fill, size) => slotFile(game, fill, size);
 
 async function open() {
     const root = installOpfs();
     const dir = await root.getDirectoryHandle("demo", { create: true });
     const states = await openStates(dir, build);
-    const folder = (await dir.getDirectoryHandle("states")).children.get("GQAE01");
+    const folder = (await dir.getDirectoryHandle("states")).children.get("GAME01");
     return { root, dir, states, folder };
 }
 
@@ -101,7 +101,7 @@ test("states shared by all games move to the game's folder, even after a cut-off
         handle.close();
     };
     await put(shared, "slot-1.ppstate", state(1));
-    await put(await shared.getDirectoryHandle("GQAE01", { create: true }), "slot-1.ppstate", state(1).subarray(0, 30));
+    await put(await shared.getDirectoryHandle("GAME01", { create: true }), "slot-1.ppstate", state(1).subarray(0, 30));
     const states = await openStates(dir, build);
     assert.deepEqual(await bytesOf(states, "slot-1"), state(1));
     assert.equal(shared.children.has("slot-1.ppstate"), false);

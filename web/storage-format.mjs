@@ -157,11 +157,15 @@ function readFrame(bytes, at) {
     const length = view.getUint32(frameHeader);
     if (length > size - 4) return undefined;
     const data = payload.subarray(4 + length);
+    let used = 0;
     const value = JSON.parse(decoder.decode(payload.subarray(4, 4 + length)), (key, item) => {
         const range = item && typeof item === "object" ? item[bytesKey] : undefined;
         if (!range) return item;
         const [start, count] = range;
-        if (!(start >= 0 && count >= 0 && start + count <= data.length)) throw new Error("Invalid storage record");
+        // Each byte belongs to one file, so that a small record cannot fill the memory.
+        if (!(start >= 0 && count >= 0 && start + count <= data.length && (used += count) <= data.length)) {
+            throw new Error("Invalid storage record");
+        }
         return data.slice(start, start + count);
     });
     return { sequence, value, end: at + frameHeader + size };
