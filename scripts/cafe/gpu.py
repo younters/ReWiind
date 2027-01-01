@@ -194,14 +194,19 @@ def copied():
 
 
 def cleared():
-    """Clear with a program: its colours without blending and the clear depth, whatever the tests are."""
+    """Clear with a program: its colours without blending and the clear depth, whatever the tests are. It gives its corners in pixels."""
     for name, value, blends, writes in (("near", 0.25, 0, 1), ("far", 0.75, 1, 1), ("kept", 0.25, 0, 0)):
         p = Scene()
         p.gx("QueryBegin", 0, shaders.QUERY), p.gx("SetClearDepth", shaders.SURFACE, f=[1]), p.gx("SetDepthOnlyControl", 1, 1, 7)
-        p.gx("SetSpecialState", 0, 1), p.gx("DrawEx", 5, 4, 0, 1)
+        at, pick = shaders.CORNERS + 0x2000, random.Random(5)
+        places = [(0, 0), (32, 0), (0, 24), (32, 24), *[(pick.uniform(-6, 38), pick.uniform(-4, 28)) for _ in range(12)]]
+        p.write(at, *[shaders.bits(v) for x, y in places for v in (x, y, pick.random(), 1, *[pick.random() for _ in range(12)])])
+        p.gx("SetAttribBuffer", 0, 64 * 16, 64, at)
+        p.gx("SetSpecialState", 0, 1), p.gx("DrawEx", 17, 4, 0, 1)
         p.gx("SetClearDepth", shaders.SURFACE, f=[value]), p.gx("SetDepthBuffer", shaders.SURFACE)
         p.gx("SetDepthOnlyControl", 1, writes, 0), p.gx("SetColorControl", 0xCC, blends, 0, 1)
         p.gx("DrawEx", 4, 9, 4, 1), p.gx("SetSpecialState", 0, 0)
+        p.gx("SetAttribBuffer", 0, 64 * 64, 64, shaders.CORNERS)
         # Later draws see that depth.
         p.gx("SetDepthOnlyControl", 1, 1, 1), p.gx("SetColorControl", 0xCC, 0, 0, 1)
         p.gx("DrawEx", 4, 12, 13, 1), p.gx("QueryEnd", 0, shaders.QUERY), show(p), p.done(f"cleared-{name}")
