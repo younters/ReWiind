@@ -5,6 +5,9 @@ import {
     GAMECUBE, GAMECUBE_BUTTONS, MOTION, NUNCHUK, NUNCHUK_BUTTONS, PING, PONG, POINTER, REMOTE, RUMBLE,
     encodeState, mailbox, neutralState, rooms, rtcConfiguration, toBase64,
 } from "./phone-link.mjs";
+import { DEGREES, Motion, askForMotion, clamp, fromPage, length, toPage, toWorld } from "./phone-motion.mjs";
+import { fillScreen, setUpFullScreen, stayAwake } from "./phone-screen.mjs";
+import { dpadDirections, keepStill, placeStick, restStick } from "./phone-touch.mjs";
 
 const $ = id => document.getElementById(id);
 const [roomId, joinSecret] = location.hash.slice(1).split(".");
@@ -12,10 +15,8 @@ const [roomId, joinSecret] = location.hash.slice(1).split(".");
 const isHere = window.parent !== window && new URLSearchParams(location.search).has("here");
 const toHere = message => window.parent.postMessage({ rewiind: true, type: "pad", ...message }, location.origin);
 const SAVED = "rewiind-phone-peer:" + roomId;
-const DEGREES = Math.PI / 180;
 // Degrees of turn across the whole picture, roughly a Wii Remote's view of its sensor bar.
 const WIDTH_DEGREES = 34, HEIGHT_DEGREES = 26;
-const STICK_RADIUS = 44;
 const HEARTBEAT_MS = 16;
 const pointerLayouts = new Set(["remote", "nunchuk"]);
 
@@ -32,77 +33,22 @@ const sticks = { nunchuk: [0, 0], main: [0, 0], c: [0, 0] };
 const triggers = [0, 0];
 let shaking = false;
 
-// Motion state, in the phone's hardware frame (x right, y toward the top, z out of the screen).
-const motion = { raw: undefined, sign: 0, up: undefined, samples: 0, available: false };
+const motion = new Motion();
 const aim = {
     motion: true, yaw0: undefined, pitch0: undefined, rotation: undefined, current: undefined,
     offset: [0, 0], lastTap: 0, dragged: false,
 };
-let landscapeAngle;
 
-// ---- Vectors and frames ----
-
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const length = a => Math.hypot(a[0], a[1], a[2]);
-const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
-
-// Gravity's reaction ("up", what an accelerometer at rest reads) from the orientation angles.
-function upFromOrientation(beta, gamma) {
-    const b = beta * DEGREES, g = gamma * DEGREES;
-    return [-Math.sin(g) * Math.cos(b), Math.sin(b), Math.cos(b) * Math.cos(g)];
-}
-
-// Rotation of a device-frame vector into the world frame (x east, y north, z up) for the
-// orientation angles: R = Rz(alpha) Rx(beta) Ry(gamma).
-function toWorld([x, y, z], alpha, beta, gamma) {
-    const [ca, sa] = [Math.cos(alpha * DEGREES), Math.sin(alpha * DEGREES)];
-    const [cb, sb] = [Math.cos(beta * DEGREES), Math.sin(beta * DEGREES)];
-    const [cg, sg] = [Math.cos(gamma * DEGREES), Math.sin(gamma * DEGREES)];
-    [x, z] = [cg * x + sg * z, -sg * x + cg * z];
-    [y, z] = [cb * y - sb * z, sb * y + cb * z];
-    [x, y] = [ca * x - sa * y, sa * x + ca * y];
-    return [x, y, z];
-}
-
-// The page's rotation relative to the hardware: 0 in portrait; in landscape 90 when the phone
-// is turned counterclockwise (its top to the left) and 270 when turned clockwise. Gravity says
-// which way up the phone is whenever it is clear; the browser's value covers the rest.
-function screenAngle() {
-    if (innerWidth <= innerHeight) return 0;
-    const up = hardwareUp();
-    if (up && Math.abs(up[0]) > 0.5) landscapeAngle = up[0] > 0 ? 90 : 270;
-    if (landscapeAngle) return landscapeAngle;
-    const legacy = typeof window.orientation === "number" ? window.orientation : screen.orientation?.angle ?? 90;
-    return ((legacy % 360) + 360) % 360 === 270 ? 270 : 90;
-}
-
-// Hardware vector into the page's frame (x right on screen, y up on screen, z toward the user).
-function toPage([x, y, z], angle) {
-    switch (angle) {
-        case 90: return [-y, x, z];
-        case 270: return [y, -x, z];
-        case 180: return [-x, -y, z];
-        default: return [x, y, z];
-    }
-}
-
-function fromPage([x, y, z], angle) {
-    return toPage([x, y, z], (360 - angle) % 360);
-}
-
-function hardwareUp() {
-    if (motion.raw && motion.sign) return motion.raw.map(value => value * motion.sign);
-    return motion.up;
-}
+// ---- Motion ----
 
 // Acceleration in g in the Wii Remote's frame (x left, y toward the player, z up out of the
 // buttons), spec 03c. The phone's top edge is the remote's pointing end, except sideways, where
 // the left edge of the screen is (D-pad on the left, 1 and 2 on the right).
 function remoteAcceleration() {
-    const hardware = hardwareUp();
+    const hardware = motion.hardwareUp();
     let result = [0, 0, 1];
     if (hardware) {
-        const [x, y, z] = toPage(hardware, screenAngle());
+        const [x, y, z] = toPage(hardware, motion.screenAngle());
         result = layout === "sideways" ? [-y, x, z] : [-x, -y, z];
     }
     if (shaking) {
@@ -116,7 +62,7 @@ function remoteAcceleration() {
 // relative to where it pointed when last centred. Touch drags on the aim pad add an offset.
 function updatePointer(event) {
     if (event.alpha === null || event.beta === null || event.gamma === null) return;
-    const front = fromPage(layout === "sideways" ? [-1, 0, 0] : [0, 1, 0], screenAngle());
+    const front = fromPage(layout === "sideways" ? [-1, 0, 0] : [0, 1, 0], motion.screenAngle());
     const world = toWorld(front, event.alpha, event.beta, event.gamma);
     const yaw = Math.atan2(world[1], world[0]) / DEGREES;
     const pitch = Math.asin(clamp(world[2] / (length(world) || 1), -1, 1)) / DEGREES;
@@ -212,19 +158,6 @@ function hit(x, y, selector) {
 // the left of the screen), so the guest gets the buttons the player physically presses.
 const sidewaysDirections = { up: "right", down: "left", left: "up", right: "down" };
 
-function dpadDirections(element, x, y) {
-    const rect = element.getBoundingClientRect();
-    const dx = (x - rect.left) / rect.width - 0.5, dy = (y - rect.top) / rect.height - 0.5;
-    const result = [];
-    if (Math.hypot(dx, dy) < 0.1) return result;
-    const angle = Math.atan2(-dy, dx) / DEGREES;
-    if (angle > -67.5 && angle < 67.5) result.push("right");
-    if (angle > 22.5 && angle < 157.5) result.push("up");
-    if (angle > 112.5 || angle < -112.5) result.push("left");
-    if (angle < -22.5 && angle > -157.5) result.push("down");
-    return result;
-}
-
 function refresh() {
     const before = JSON.stringify([...held.remote, "|", ...held.nunchuk, "|", ...held.gamecube]);
     for (const set of Object.values(held)) set.clear();
@@ -257,25 +190,13 @@ function refresh() {
     send();
 }
 
-function placeStick(touch) {
-    const { element, origin } = touch;
-    const rect = element.getBoundingClientRect();
-    let dx = touch.x - origin[0], dy = touch.y - origin[1];
-    const distance = Math.hypot(dx, dy);
-    if (distance > STICK_RADIUS) [dx, dy] = [dx * STICK_RADIUS / distance, dy * STICK_RADIUS / distance];
-    sticks[element.dataset.stick] = [dx / STICK_RADIUS, -dy / STICK_RADIUS];
-    const base = element.querySelector(".base"), knob = element.querySelector(".knob");
-    base.style.left = origin[0] - rect.left + "px";
-    base.style.top = origin[1] - rect.top + "px";
-    knob.style.left = origin[0] + dx - rect.left + "px";
-    knob.style.top = origin[1] + dy - rect.top + "px";
+function moveStick(touch) {
+    sticks[touch.element.dataset.stick] = placeStick(touch);
 }
 
 function releaseStick(element) {
     sticks[element.dataset.stick] = [0, 0];
-    element.classList.remove("active");
-    const knob = element.querySelector(".knob");
-    knob.style.left = knob.style.top = "";
+    restStick(element);
 }
 
 document.addEventListener("pointerdown", event => {
@@ -287,7 +208,7 @@ document.addEventListener("pointerdown", event => {
     if (element.dataset.stick) {
         Object.assign(touch, { kind: "stick", origin: [event.clientX, event.clientY] });
         element.classList.add("active");
-        placeStick(touch);
+        moveStick(touch);
     } else if (element.hasAttribute("data-aim")) {
         Object.assign(touch, { kind: "aim" });
         const now = performance.now();
@@ -318,7 +239,7 @@ document.addEventListener("pointermove", event => {
     touch.x = event.clientX;
     touch.y = event.clientY;
     if (touch.kind === "stick") {
-        placeStick(touch);
+        moveStick(touch);
         send();
     } else if (touch.kind === "aim") {
         const rect = touch.element.getBoundingClientRect();
@@ -345,67 +266,8 @@ function lift(event) {
 }
 document.addEventListener("pointerup", lift);
 document.addEventListener("pointercancel", lift);
-document.addEventListener("contextmenu", event => event.preventDefault());
-
-// Nothing zooms, scrolls or selects: Safari does not keep to the viewport's own `user-scalable=no`.
-const isControl = event => event.target.closest?.("header, #menu, #cover, #tip");
-for (const type of ["gesturestart", "gesturechange", "gestureend", "dblclick"]) {
-    document.addEventListener(type, event => event.preventDefault(), { passive: false });
-}
-document.addEventListener("touchstart", event => {
-    if (event.touches.length > 1 || !isControl(event)) event.preventDefault();
-}, { passive: false });
-document.addEventListener("touchmove", event => {
-    if (event.touches.length > 1 || !event.target.closest?.("#menu")) event.preventDefault();
-}, { passive: false });
-let lastTouchEnd = 0;
-document.addEventListener("touchend", event => {
-    // The second tap of a double tap, on a button of the page too, which is pressed here instead.
-    const again = event.timeStamp - lastTouchEnd < 350;
-    lastTouchEnd = event.timeStamp;
-    if (!isControl(event)) event.preventDefault();
-    else if (again && event.cancelable) {
-        event.preventDefault();
-        event.target.closest("button")?.click();
-    }
-}, { passive: false });
-// If it is zoomed all the same, such as by the browser's own menu, the same viewport set anew leads back.
-visualViewport?.addEventListener("resize", () => {
-    if (visualViewport.scale < 1.02) return;
-    const view = document.querySelector('meta[name="viewport"]'), { content } = view;
-    view.content = "width=device-width";
-    requestAnimationFrame(() => { view.content = content; });
-});
-
-// ---- Motion ----
-
-function listenToMotion() {
-    addEventListener("deviceorientation", event => {
-        if (event.beta === null || event.gamma === null) return;
-        motion.up = upFromOrientation(event.beta, event.gamma);
-        motion.available = true;
-        updatePointer(event);
-    });
-    addEventListener("devicemotion", event => {
-        const a = event.accelerationIncludingGravity;
-        if (!a || a.x === null || a.y === null || a.z === null) return;
-        const raw = [a.x, a.y, a.z].map(value => value / 9.80665);
-        // Platforms disagree on the sign of this reading. Learn it once from the orientation
-        // angles while the phone is steady.
-        if (!motion.sign && motion.up && Math.abs(length(raw) - 1) < 0.12) {
-            const agreement = dot(raw, motion.up);
-            if (Math.abs(agreement) > 0.85) motion.sign = Math.sign(agreement);
-        }
-        // Without orientation events, use the platform's usual sign: iOS reports the opposite
-        // of the specification's.
-        if (!motion.sign && !motion.up && ++motion.samples > 30) {
-            motion.sign = /iPhone|iPad|iPod/.test(navigator.userAgent) ? -1 : 1;
-        }
-        motion.raw = raw;
-        motion.available = true;
-        send();
-    });
-}
+keepStill("header, #menu, #cover, #tip", "#menu");
+motion.listen(send, updatePointer);
 
 // ---- Connection ----
 
@@ -612,13 +474,13 @@ function setLayout(name, remember = true) {
     for (const button of document.querySelectorAll("#menu [data-layout]")) {
         button.setAttribute("aria-pressed", String(button.dataset.layout === name));
     }
-    landscapeAngle = undefined;
+    motion.forgetAngle();
     centerPointer();
     send();
 }
 
 addEventListener("resize", () => {
-    landscapeAngle = undefined;
+    motion.forgetAngle();
 });
 
 function showAim() {
@@ -659,35 +521,7 @@ for (const button of document.querySelectorAll("#menu [data-slot]")) {
     };
 }
 
-// ---- Full screen ----
-
-const page = document.documentElement;
-const enter = page.requestFullscreen ?? page.webkitRequestFullscreen;
-const isFull = () => !!(document.fullscreenElement ?? document.webkitFullscreenElement);
-const isApp = navigator.standalone || matchMedia("(display-mode: standalone), (display-mode: fullscreen)").matches;
-const canFill = !!enter && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? false);
-
-async function fillScreen() {
-    try { await enter.call(page, { navigationUI: "hide" }); } catch { /* the page stays as it is */ }
-}
-$("full").hidden = isApp;
-$("full").onclick = () => {
-    if (!canFill) $("tip").hidden = false;
-    else if (isFull()) (document.exitFullscreen ?? document.webkitExitFullscreen).call(document);
-    else fillScreen();
-};
-$("close-tip").onclick = () => { $("tip").hidden = true; };
-for (const type of ["fullscreenchange", "webkitfullscreenchange"]) {
-    document.addEventListener(type, () => {
-        $("full").setAttribute("aria-pressed", String(isFull()));
-        $("full").setAttribute("aria-label", isFull() ? "Leave full screen" : "Full screen");
-    });
-}
-
-let wakeLock;
-async function stayAwake() {
-    try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* optional */ }
-}
+setUpFullScreen($("full"), $("tip"));
 
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
@@ -700,16 +534,6 @@ document.addEventListener("visibilitychange", () => {
         if (via !== "direct" && peer) join().catch(() => {});
     }
 });
-
-// iOS gives motion only after a tap asked for it, and only in a secure context. Joining does not wait for
-// the answer: motion events start arriving whenever access is granted.
-function askForMotion() {
-    for (const kind of [globalThis.DeviceMotionEvent, globalThis.DeviceOrientationEvent]) {
-        try {
-            if (typeof kind?.requestPermission === "function") kind.requestPermission().catch(() => {});
-        } catch { /* motion stays off */ }
-    }
-}
 
 let started = false;
 async function connect() {
@@ -735,7 +559,7 @@ async function connect() {
 $("go").onclick = () => {
     askForMotion();
     // Only a tap may ask for it.
-    if (canFill && !isApp) fillScreen();
+    fillScreen();
     connect();
 };
 
@@ -758,7 +582,6 @@ $("again").onclick = async () => {
     $("again").disabled = false;
 };
 
-listenToMotion();
 setLayout(layout, false);
 showAim();
 status();

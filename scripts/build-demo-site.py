@@ -62,7 +62,7 @@ def main():
         if name not in ("index.html", "site.json"):
             shutil.copy(files / name, out / name)
     shutil.copy(files / "home.html", out / "index.html")
-    for name in ("remote.html", "remote.mjs", "remote-boot.js", "compile-game.mjs", "link-game.mjs"):
+    for name in ("remote.html", "remote.mjs", "phone-motion.mjs", "phone-touch.mjs", "phone-screen.mjs", "remote-boot.js", "compile-game.mjs", "link-game.mjs"):
         shutil.copy(files / name, out / name)
     for name in ("demo.mjs", "samples.mjs", "service-worker.js", "404.html"):
         shutil.copy(web / name, out / name)
