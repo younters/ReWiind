@@ -104,7 +104,8 @@ def dependencies(folder, target):
 
 def notices(folder, system, arch):
     for name in ("LICENSE", "NOTICE.md", "blood/pkg/ppc/LICENSE-ppc750cl",
-                 "blood/pkg/codegen/LICENSE-object", "blood/pkg/letters/font/Inter-LICENSE.txt"):
+                 "blood/pkg/codegen/LICENSE-object", "blood/pkg/letters/font/Inter-LICENSE.txt",
+                 "blood/pkg/cafe/movie/h264/LICENSE-rust_h264", "blood/pkg/cafe/platform/Hack-LICENSE.txt"):
         copy(ROOT / name, folder / name)
     shader = (ROOT / "blood/pkg/shader/fsr1.blood").read_text(encoding="utf-8")
     heading, end = shader.index("// Copyright"), shader.index("// THE SOFTWARE.\n") + len("// THE SOFTWARE.\n")
