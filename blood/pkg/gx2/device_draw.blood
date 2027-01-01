@@ -92,10 +92,10 @@ fn Gpu.bind_stage(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Me
     needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported, cafe.Failure } {
     let bank: u32 = if vertex { 1 } else { 0 }
     let words = facts
-    for i in 0..32u32 { words[(LOOPS + i).to_u64()] = regs.get(0x3e200 + 128 * bank + 4 * i) }
+    std.slice.copy_from(mut words[LOOPS.to_u64()..LOOPS.to_u64() + 32], regs.run(0x3e200 + 128 * bank, 32))
     let out: Vec<(u64, Place)> = []
     for i in 0..2u32 {
-        if g.variants[v].shader.files & 1u32 << i != 0 { out.push(((i + 1).to_u64(), g.place_words(regs.run(0x30000 + 0x1000 * i, 1024))?)) }
+        if g.variants[v].shader.files & 1u32 << i != 0 { out.push(((i + 1).to_u64(), g.place_file(regs, i)?)) }
     }
     for i in 0..g.variants[v].shader.blocks.len() {
         let b = g.variants[v].shader.blocks[i]
@@ -126,6 +126,16 @@ fn Gpu.bind_stage(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Me
     }
     out.push((0, g.place_words(words)?))
     out
+}
+
+/// A constant file. Draws of a command buffer share it until it changes.
+fn Gpu.place_file(mut g: Gpu, regs: cafe.graphics.Registers, i: u32) -> Place needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported } {
+    let _ = g.commands()
+    let seen = regs.revisions[cafe.graphics.FILES + i.to_u64()]
+    if g.files[i.to_u64()] is .Some(old) { if old.serial == g.serial && old.seen == seen { return old.place } }
+    let place = g.place_words(regs.run(0x30000 + 0x1000 * i, 1024))?
+    g.files[i.to_u64()] = .Some(Placed { serial: g.serial, seen, kept: false, place })
+    place
 }
 
 /// Metal's mask has red as its highest bit.
@@ -195,7 +205,7 @@ fn Gpu.mesh_variant(mut g: Gpu, exported: u32) -> u64 needs { metal.Sys, Calls }
 }
 
 /// The part of the targets that a draw is for.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Part { left: u32 = 0, top: u32 = 0, right: u32 = 16384, bottom: u32 = 16384 }
 
 /// What is left of a draw: the columns from `beside` on, and the rows from `below` on that are left of `width`.
@@ -204,6 +214,82 @@ struct Rest { beside: u32 = 0, below: u32 = 0, width: u32 = 0 }
 
 /// The GPU gets the draws of a frame in portions of about this many, to work on the first while the next are on their way.
 const PORTION: u64 = 600
+
+/// The targets of a draw and their pass. They serve the next draw too while the registers of `state` and the mappings stay,
+/// with a pixel program for the same channels.
+struct Aim {
+    state: u64 = 0, layout: u64 = 0, epoch: u64 = 0, channels: u32 = 0, control: u32 = 0, part: Part = Part {}
+    wanted: Vec<Wanted> = []
+    /// All surfaces, with that for depth as the last.
+    drawn: Vec<u64> = []
+    depth: Option<u64> = .None
+    depth_format: u64 = 0
+    /// The size of the smallest target, and how far the largest colour target goes.
+    bounds: [u32; 2] = [0; 2]
+    most: [u32; 2] = [0; 2]
+    pass: Pass = Pass {}
+    /// The pass whose encoder has the viewport, the tests and the faces, which also depend on `solid`.
+    told: u64 = 0
+    solid: bool = false
+}
+
+fn Gpu.aim(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Memory, channels: u32, control: u32, part: Part) -> Aim
+    needs { metal.Sys, Calls, std.sys.Clock } fails { Unsupported, cafe.Failure } {
+    let old = std.mem.replace(mut g.aimed, Aim {})
+    if old.state == regs.revisions[cafe.graphics.STATE] && old.layout == memory.layout && old.epoch == g.epoch && old.channels == channels && old.control == control && old.part == part {
+        for s in old.drawn { g.surfaces[s].used = g.frame }
+        return move old
+    }
+    let aim = Aim { layout: memory.layout, epoch: g.epoch, channels, control, part, bounds: [part.right, part.bottom] }
+    for i in 0..8u32 {
+        let mask = (channels >> (4 * i)) & 15
+        if mask == 0 { continue }
+        let .Some(named) = regs.colour(i) else { no<()>("a missing target")?; continue }
+        let target = regs.reached(named)
+        let plane = target.image.level.main
+        if plane.width <= part.left || plane.height <= part.top { continue }
+        if target.enabled { no<()>("compressed samples")? }
+        if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
+        let s = g.surface(mut memory, target.image)?
+        let blend = cafe.graphics.blend_control(regs, i)
+        let how = native(plane.format, false)
+        if blend.is_some() && (plane.format.integer() || !blends(how.format)) { no<()>("blending of format ${plane.format.code}")? }
+        aim.wanted.push(Wanted { slot: i, surface: s, format: how.format, mask, blend })
+        aim.drawn.push(s)
+        aim.bounds = [std.num.min(aim.bounds[0], plane.width), std.num.min(aim.bounds[1], plane.height)]
+        aim.most = [std.num.max(aim.most[0], plane.width), std.num.max(aim.most[1], plane.height)]
+    }
+    if control & 3 == 0 { return move aim }
+    let .Some(named) = regs.depth_view()? else { return move aim }
+    let target = regs.reached(named)
+    if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
+    if control & 2 != 0 || target.image.level.main.format.stencil() {
+        let s = g.surface(mut memory, target.image)?
+        aim.depth = .Some(s)
+        aim.drawn.push(s)
+        let plane = target.image.level.main
+        aim.bounds = [std.num.min(aim.bounds[0], plane.width), std.num.min(aim.bounds[1], plane.height)]
+        aim.most = [std.num.min(aim.most[0], plane.width), std.num.min(aim.most[1], plane.height)]
+    }
+    move aim
+}
+
+/// The pass over the targets, which are up to date.
+fn Gpu.attach(mut g: Gpu, regs: cafe.graphics.Registers, mut aim: Aim) needs { metal.Sys } fails { Unsupported } {
+    for w in aim.wanted {
+        let .Some(target) = regs.colour(w.slot) else { continue }
+        let slices = target.image.level.main.slices
+        let object = g.view(w.surface, w.format, if slices > 1 { 3 } else { 2 }, 0, slices)?
+        aim.pass.colours[w.slot.to_u64()] = Attachment { object, slice: target.first, surface: w.surface.to_u32() }
+    }
+    if aim.depth is .Some(s) {
+        aim.depth_format = g.surfaces[s].how.format
+        let first = if regs.depth() is .Some(target) { target.first } else { 0 }
+        aim.pass.depth = Attachment { object: g.surfaces[s].object, slice: first, surface: s.to_u32() }
+        aim.pass.stencil = aim.depth_format == DEPTH_STENCIL
+    }
+    aim.state = regs.revisions[cafe.graphics.STATE]
+}
 
 /// Draw. A mesh with corners replaces the stages before the pixels. A failure means that nothing
 /// was drawn.
@@ -274,89 +360,30 @@ fn Gpu.draw_part(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Mem
     if clears_depth && pixel is .Some(p) { if g.variants[p].shader.depth || g.variants[p].shader.stencil { no<()>("a clear with other tests")? } }
     // A clear always passes. That of a mesh writes the depth alone.
     let control = if mesh.clears { 0x76 } else if clears_depth { 0x72 | regs.get(0x28800) & 4 } else { regs.get(0x28800) }
-    let wanted: Vec<Wanted> = []
-    let drawn: Vec<u64> = []
+    let channels: u32 = if pixel is .Some(p) { g.variants[p].shader.channels } else { 0 }
     let textures: [Vec<metal.Obj>; 2] = [[], []]
-    let depth: Option<u64> = .None
-    let pass = Pass {}
-    let bounds: [u32; 2] = [0; 2]
-    // How far the largest colour target goes.
-    let most: [u32; 2] = [0; 2]
+    let aim = Aim {}
     let tries: u32 = 0
     loop {
         let epoch = g.epoch
-        wanted.clear()
-        drawn.clear()
-        textures[0].clear()
-        textures[1].clear()
-        depth = .None
-        pass = Pass {}
-        bounds = [part.right, part.bottom]
-        most = [0; 2]
-        if pixel is .Some(p) {
-            for i in 0..8u32 {
-                let mask = (g.variants[p].shader.channels >> (4 * i)) & 15
-                if mask == 0 { continue }
-                let .Some(named) = regs.colour(i) else { no<()>("a missing target")?; continue }
-                let target = regs.reached(named)
-                let plane = target.image.level.main
-                if plane.width <= part.left || plane.height <= part.top { continue }
-                if target.enabled { no<()>("compressed samples")? }
-                if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
-                let format = target.image.level.main.format
-                let s = g.surface(mut memory, target.image)?
-                let blend = cafe.graphics.blend_control(regs, i)
-                let how = native(format, false)
-                if blend.is_some() && (format.integer() || !blends(how.format)) { no<()>("blending of format ${format.code}")? }
-                wanted.push(Wanted { slot: i, surface: s, format: how.format, mask, blend })
-                drawn.push(s)
-                bounds = [std.num.min(bounds[0], plane.width), std.num.min(bounds[1], plane.height)]
-                most = [std.num.max(most[0], plane.width), std.num.max(most[1], plane.height)]
-            }
-            if wanted.is_empty() && (part.left | part.top) != 0 { return Rest {} }
-        }
-        if control & 3 != 0 {
-            if regs.depth_view()? is .Some(named) {
-                let target = regs.reached(named)
-                if !g.usable(memory, target.image.storage) { no<()>("a target without memory")? }
-                if control & 2 != 0 || target.image.level.main.format.stencil() {
-                    let s = g.surface(mut memory, target.image)?
-                    depth = .Some(s)
-                    drawn.push(s)
-                    let plane = target.image.level.main
-                    bounds = [std.num.min(bounds[0], plane.width), std.num.min(bounds[1], plane.height)]
-                    most = [std.num.min(most[0], plane.width), std.num.min(most[1], plane.height)]
-                }
-            }
-        }
-        if !wanted.is_empty() && (regs.get(0x28808) >> 16) & 255 != 0xcc { no<()>("a raster operation")? }
-        if drawn.len() == 0 {
+        aim = g.aim(regs, mut memory, channels, control, part)?
+        if pixel.is_some() && aim.wanted.is_empty() && (part.left | part.top) != 0 { return Rest {} }
+        if !aim.wanted.is_empty() && (regs.get(0x28808) >> 16) & 255 != 0xcc { no<()>("a raster operation")? }
+        if aim.drawn.len() == 0 {
             if g.counting { no<()>("counted samples without a target")? }
             return Rest {}
         }
         for stage in 0..2u64 {
             let which = if stage == 0 { pixel ?? continue } else { v }
-            textures[stage] = g.textures_of(regs, mut memory, stage.to_u32(), which, drawn)?
+            textures[stage] = g.textures_of(regs, mut memory, stage.to_u32(), which, aim.drawn)?
         }
         if g.epoch == epoch { break }
         tries += 1
         if tries == 4 { no<()>("images that share memory")? }
     }
-    for w in wanted {
-        g.refresh(mut memory, w.surface)?
-        let .Some(target) = regs.colour(w.slot) else { continue }
-        let slices = target.image.level.main.slices
-        let object = g.view(w.surface, w.format, if slices > 1 { 3 } else { 2 }, 0, slices)?
-        pass.colours[w.slot.to_u64()] = Attachment { object, slice: target.first, surface: w.surface.to_u32() }
-    }
-    let depth_format: u64 = 0
-    if depth is .Some(s) {
-        g.refresh(mut memory, s)?
-        depth_format = g.surfaces[s].how.format
-        let first = if regs.depth() is .Some(target) { target.first } else { 0 }
-        pass.depth = Attachment { object: g.surfaces[s].object, slice: first, surface: s.to_u32() }
-        pass.stencil = depth_format == DEPTH_STENCIL
-    }
+    for s in aim.drawn { g.refresh(mut memory, s)? }
+    if aim.state == 0 { g.attach(regs, mut aim)? }
+    let (bounds, most, pass, depth) = (aim.bounds, aim.most, aim.pass, aim.depth)
 
     // The scissor.
     let (from, to) = (regs.get(0x28240), regs.get(0x28244))
@@ -377,8 +404,8 @@ fn Gpu.draw_part(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Mem
         offset = [bounds[0].to_f32() / 2.0, bounds[1].to_f32() / 2.0, 0.0]
         clip = 1 << 19
     }
-    let state = g.pipeline(v, pixel, wanted, depth_format, listed.primitive)?
-    if g.tracing() { g.note(regs, memory, d, v, pixel, wanted, depth) }
+    let state = g.pipeline(v, pixel, aim.wanted, aim.depth_format, listed.primitive)?
+    if g.tracing() { g.note(regs, memory, d, v, pixel, aim.wanted, depth) }
 
     // Facts of both stages.
     let facts: [u32; 112] = [0; 112]
@@ -434,28 +461,33 @@ fn Gpu.draw_part(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Mem
     }
     g.begin_pass(pass)
     g.say([STATE, state])
-    g.say([
-        WINDOW, (offset[0] - scale[0].abs()).to_f64().to_bits(), (offset[1] - scale[1].abs()).to_f64().to_bits()
-        (2.0 * scale[0].abs().to_f64()).to_bits(), (2.0 * scale[1].abs().to_f64()).to_bits(), near.to_f64().to_bits(), far.to_f64().to_bits()
-        left.to_u64(), top.to_u64(), (right - left).to_u64(), (bottom - top).to_u64()
-    ])
-    let masks: [u32; 2] = [regs.get(0x28430), regs.get(0x28434)]
-    let tests = if depth.is_none() { 0 } else if pass.stencil { control } else { control & ~1 }
-    let compared = g.depth_state(tests, if depth.is_some() { masks } else { [0, 0] })
-    g.say([COMPARE, compared.address()])
-    if tests & 1 != 0 { g.say([REFERENCES, (masks[0] & 255).to_u64(), ((if control & 128 != 0 { masks[1] } else { masks[0] }) & 255).to_u64()]) }
-    if solid {
-        // The guest judges the winding before the window transform.
-        let turned_over = (scale[0] < 0.0) != (scale[1] > 0.0)
-        g.say([WINDING, if (polygon & 4 == 0) != turned_over { 1 } else { 0 }])
-        g.cull(regs, if split { 2 } else { polygon & 3 })
-    } else {
-        g.say([WINDING, 0])
-        g.say([FACES, 0, 0, 0, 0])
-    }
-    g.say([CLIP, if clip & 3 << 26 != 0 { 1 } else { 0 }])
-    for w in wanted {
-        if w.blend.is_some() { g.say([BLEND, regs.get(0x28414).to_u64(), regs.get(0x28418).to_u64(), regs.get(0x2841c).to_u64(), regs.get(0x28420).to_u64()]); break }
+    // The encoder keeps what the draw before it said from the same registers.
+    if aim.told != g.counts.passes || aim.solid != solid || meshed {
+        g.say([
+            WINDOW, (offset[0] - scale[0].abs()).to_f64().to_bits(), (offset[1] - scale[1].abs()).to_f64().to_bits()
+            (2.0 * scale[0].abs().to_f64()).to_bits(), (2.0 * scale[1].abs().to_f64()).to_bits(), near.to_f64().to_bits(), far.to_f64().to_bits()
+            left.to_u64(), top.to_u64(), (right - left).to_u64(), (bottom - top).to_u64()
+        ])
+        let masks: [u32; 2] = [regs.get(0x28430), regs.get(0x28434)]
+        let tests = if depth.is_none() { 0 } else if pass.stencil { control } else { control & ~1 }
+        let compared = g.depth_state(tests, if depth.is_some() { masks } else { [0, 0] })
+        g.say([COMPARE, compared.address()])
+        if tests & 1 != 0 { g.say([REFERENCES, (masks[0] & 255).to_u64(), ((if control & 128 != 0 { masks[1] } else { masks[0] }) & 255).to_u64()]) }
+        if solid {
+            // The guest judges the winding before the window transform.
+            let turned_over = (scale[0] < 0.0) != (scale[1] > 0.0)
+            g.say([WINDING, if (polygon & 4 == 0) != turned_over { 1 } else { 0 }])
+            g.cull(regs, if split { 2 } else { polygon & 3 })
+        } else {
+            g.say([WINDING, 0])
+            g.say([FACES, 0, 0, 0, 0])
+        }
+        g.say([CLIP, if clip & 3 << 26 != 0 { 1 } else { 0 }])
+        for w in aim.wanted {
+            if w.blend.is_some() { g.say([BLEND, regs.get(0x28414).to_u64(), regs.get(0x28418).to_u64(), regs.get(0x2841c).to_u64(), regs.get(0x28420).to_u64()]); break }
+        }
+        aim.told = if meshed || split { 0 } else { g.counts.passes }
+        aim.solid = solid
     }
     for (slot, p) in vertex_places { g.set_buffer(1, p.object, p.offset, slot) }
     for (slot, p) in pixel_places { g.set_buffer(0, p.object, p.offset, slot) }
@@ -467,10 +499,11 @@ fn Gpu.draw_part(mut g: Gpu, regs: cafe.graphics.Registers, mut memory: cafe.Mem
         else if listed.rectangle { g.say([DRAW, TRIANGLE, listed.count / 3 * 6, d.instances.to_u64(), d.first_instance.to_u64()]) }
         else { g.say([DRAW_LIST, listed.primitive, listed.count, words.object.address(), words.offset, d.instances.to_u64(), listed.base.to_u64(), d.first_instance.to_u64()]) }
     }
-    for w in wanted { g.wrote(mut memory, w.surface) }
+    for w in aim.wanted { g.wrote(mut memory, w.surface) }
     if depth is .Some(s) { if control & 6 == 6 || control & 1 != 0 { g.wrote(mut memory, s) } }
     g.counts.draws += 1
     if g.counting { g.counts.counted += 1 }
+    g.aimed = move aim
     rest
 }
 
