@@ -7,7 +7,7 @@ enum call {
     APPLY_DISPLAY, WINDOW_FIELD, COMMANDS, CONFIGURE, CHECK_FIELD, TAKE_PIPELINE_DESCRIPTION,
     DESCRIPTION_WORDS, WARM_PIPELINE, SERVICE_PIPELINES, GENERAL_DRAWS, TAKE_DISPLAY, FIELD_CYCLE, FIELD_WIDE,
     FIELD_NATIVE_SIZE, FREE_FIELD, SHOWN_SIZE, SHOW, FIELDS_SETTLED, SET_OBSERVATION, TAKE_OBSERVATION,
-    OBSERVATION_LENGTH, CAPTURE, PEEK, COPY, DRAWS,
+    OBSERVATION_LENGTH, CAPTURE, PEEK, COPY, DRAWS, BOX, PIXELS,
 };
 
 double rewiind_webgpu_call(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f);
@@ -75,3 +75,5 @@ uint32_t EXPORT(rewiind_gpu_observation_length)(void) { return (uint32_t)CALL(OB
 void EXPORT(rewiind_gpu_capture)(uint32_t job) { CALL(CAPTURE, job, 0, 0, 0, 0, 0); }
 void EXPORT(rewiind_gpu_peek)(uint32_t job, uint32_t length) { CALL(PEEK, job, length, 0, 0, 0, 0); }
 void EXPORT(rewiind_gpu_copy)(uint32_t job, uint32_t length) { CALL(COPY, job, length, 0, 0, 0, 0); }
+void EXPORT(rewiind_gpu_box)(uint32_t job) { CALL(BOX, job, 0, 0, 0, 0, 0); }
+void EXPORT(rewiind_gpu_pixels)(uint32_t job) { CALL(PIXELS, job, 0, 0, 0, 0, 0); }

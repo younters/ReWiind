@@ -25,6 +25,8 @@ export const PAUSE_DISPLAY = 9;
 export const CONFIGURE = 10;
 // COMMANDS that end with a presented field.
 export const FIELD = 11;
+export const BOX = 12;
+export const PIXELS = 13;
 
 export class GraphicsFailure extends Error {}
 
@@ -104,7 +106,7 @@ export function graphicsRing(buffer) {
             return {
                 submit(kind, bytes) {
                     check();
-                    const sync = [CAPTURE, PEEK, COPY, PREPARE_DISPLAY, PREPARE_START].includes(kind);
+                    const sync = [CAPTURE, PEEK, COPY, BOX, PIXELS, PREPARE_DISPLAY, PREPARE_START].includes(kind);
                     if (sync) publish(REPLY, 0);
                     stats.gpuPackets++;
                     stats.gpuBytes += bytes.length;
@@ -125,7 +127,7 @@ export function graphicsRing(buffer) {
                     let waited = 0;
                     while (!(replyLength = load(REPLY))) waited += waitFor(REPLY, 0);
                     if (kind === CAPTURE) stats.gpuCaptureWaitMs += waited;
-                    else if (kind === PEEK || kind === COPY) {
+                    else if ([PEEK, COPY, BOX, PIXELS].includes(kind)) {
                         stats.gpuReadbacks++;
                         stats.gpuReadbackBytes += replyLength;
                         stats.gpuWaitMs += waited;

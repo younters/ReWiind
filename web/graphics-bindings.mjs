@@ -182,4 +182,12 @@ export class Graphics {
         const length = input(bytes);
         return job(id => exports.rewiind_gpu_copy(id, length));
     }
+
+    box() {
+        return job(id => exports.rewiind_gpu_box(id));
+    }
+
+    pixels() {
+        return job(id => exports.rewiind_gpu_pixels(id));
+    }
 }

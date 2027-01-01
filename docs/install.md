@@ -69,7 +69,7 @@ Setup installs the app and game compiler in `%LOCALAPPDATA%\Programs\ReWiind` fo
 
 For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.6-preview.7/ReWiind-0.1.6-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
 
-Use a recent version of Windows with a Vulkan 1.3 driver. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
+Use a recent version of Windows with a Vulkan 1.3 driver. Wii games need Windows 10 version 1803 or newer. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
 
 ## Updating ReWiind
 

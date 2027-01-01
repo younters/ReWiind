@@ -61,6 +61,8 @@ pub linear struct Hardware<S> {
     serial: Serial
     external: External
     audio: hw_dsp.Audio
+    /// The songs that the drive plays by itself.
+    disc_audio: DiscAudio
     /// Whether another device than the DSP holds the interrupt line.
     others_interrupt: bool
     /// Whether the host was shown a frame since the machine last asked if it wants control.
@@ -101,6 +103,7 @@ pub fn Hardware.new<S: render.Sink>(
         serial: Serial.new()
         external: External.new(config, move rom)
         audio: hw_dsp.Audio.new()
+        disc_audio: DiscAudio {}
         others_interrupt: false
         frame_shown: false
         quanta: .None
@@ -180,7 +183,8 @@ pub fn Hardware.next_events<S: render.Sink>(mut h: Hardware<S>) -> [u64; 18] {
     let requests: [u64; 3] = if h.is_wii() { h.ipc[0].deadlines() } else { [u64.MAX; 3] }
     let sound = h.sound.deadlines()
     let times: [u64; 18] = [
-        video, h.serial.poll_deadline(), h.serial.transfer_deadline(), h.audio.deadline(hz), h.drive.deadline(),
+        video, h.serial.poll_deadline(), h.serial.transfer_deadline(), h.audio.deadline(hz),
+        std.num.min(h.drive.deadline(), h.song_deadline()),
         requests[0], requests[1], requests[2],
         sound[0], sound[1], sound[2], sound[3], sound[4], sound[5],
         h.cx.machine.graphics[0].deadline(), sound[6], u64.MAX, h.external.card_deadline(),
@@ -194,6 +198,7 @@ pub fn Hardware.next_events<S: render.Sink>(mut h: Hardware<S>) -> [u64; 18] {
 /// Does what is due at `cx.time`. May ask for a disc read, whose end `complete_read` takes.
 pub fn Hardware.run_event<S: render.Sink>(mut h: Hardware<S>, event: u64) -> Option<ReadRequest> needs { Host } {
     let _ = h.sync_sound()
+    h.follow_song()
     h.cx.machine.flush()
     let read = h.do_event(event)
     h.cx.machine.flush()
@@ -207,8 +212,8 @@ fn Hardware.do_event<S: render.Sink>(mut h: Hardware<S>, event: u64) -> Option<R
         0 => h.run_field()
         1 => h.serial.run_poll(time, hz, h.video.fields())
         2 => h.serial.finish_transfer(time, h.video.fields())
-        3 => h.audio.service(time, hz)
-        4 => return h.drive.service(mut h.cx, h.disc_present)
+        3 => { let _ = h.audio.service(time, hz) }
+        4 => return h.serve_drive()
         5 => {
             h.sample_remotes()
             h.ipc[0].acknowledge(mut h.cx, h.services, ready)
@@ -228,6 +233,52 @@ fn Hardware.do_event<S: render.Sink>(mut h: Hardware<S>, event: u64) -> Option<R
     .None
 }
 
+// The songs that the drive plays by itself.
+
+/// Switches them on for a title whose disc says so, as the loader of a console does.
+pub fn Hardware.boot_disc_audio<S>(mut h: Hardware<S>, on: bool) { h.disc_audio.boot(on) }
+
+/// Takes the song up to now, which comes before anything that plays sound or changes the stream's clock.
+@inline
+fn Hardware.follow_song<S>(mut h: Hardware<S>) { if h.disc_audio.plays() { h.advance_song() } }
+
+fn Hardware.advance_song<S>(mut h: Hardware<S>) {
+    h.cx.machine.songs.volume = h.audio.volume()
+    h.cx.machine.songs.rate = h.audio.stream_rate()
+    if h.cx.time <= h.audio.counted_until() { return }
+    let count = h.audio.service(h.cx.time, h.cx.hz)
+    h.disc_audio.advance(count, mut h.cx.machine.songs, h.cx.time)
+}
+
+/// When the song needs the drive, or has blocks to send while there is no audio DMA.
+@inline
+fn Hardware.song_deadline<S>(h: Hardware<S>) -> u64 {
+    if !h.disc_audio.plays() { return u64.MAX }
+    let alone = if h.sound.sends_audio() { u64.MAX } else { h.audio.time_after(h.cx.machine.songs.wants(), h.cx.hz) }
+    std.num.min(h.disc_audio.deadline(), alone)
+}
+
+fn Hardware.serve_drive<S: render.Sink>(mut h: Hardware<S>) -> Option<ReadRequest> {
+    let plays = h.disc_audio.plays()
+    if plays && !h.sound.sends_audio() {
+        for block in h.cx.machine.songs.send_alone(h.cx.time, h.cx.hz) { h.cx.machine.outgoing.push(.Samples(block.clone())) }
+    }
+    let read = h.drive.service(mut h.cx, h.disc_present, mut h.disc_audio)
+    // A song takes no samples from before it began.
+    if !plays && h.disc_audio.plays() && h.cx.time > h.audio.counted_until() { let _ = h.audio.service(h.cx.time, h.cx.hz) }
+    if read.is_some() { read } else { h.disc_audio.start_read(h.cx.time) }
+}
+
+/// Whether the read asked for is one of a song, whose bytes do not go to guest memory.
+pub fn Hardware.reads_song<S>(h: Hardware<S>) -> bool { h.disc_audio.is_reading() }
+
+/// Takes what that read gave, or `.None` when it failed.
+pub fn Hardware.complete_song_read<S: render.Sink>(mut h: Hardware<S>, bytes: Option<[u8]>) needs { Host } {
+    if bytes.is_none() { hw_dsp.Machine.log_line(mut h.cx.machine, "a song on the disc cannot be read") }
+    h.disc_audio.complete_read(bytes, h.cx.time)
+    h.cx.machine.flush()
+}
+
 priv fn Hardware.run_field<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
     let field = h.video.fields()
     h.cx.memory.time = h.cx.time
@@ -241,14 +292,19 @@ priv fn Hardware.run_field<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
     let frames = h.cx.machine.graphics[0].take_frames()
     if !frames.is_empty() { h.frame_shown = true }
     for frame in frames { Outlet.show_frame(frame) }
-    if h.video.fields() != field && h.is_wii() { h.sample_remotes() }
+    if h.video.fields() != field && h.is_wii() {
+        h.sample_remotes()
+        h.show_shapes()
+    }
 }
 
-priv fn Hardware.sample_remotes<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
-    h.ipc[0].sample_remotes(h.video.fields(), h.services, h.cx.memory.mem1.all(), h.cx.time, h.cx.hz)
+priv fn Hardware.sample_remotes<S: render.Sink>(mut h: Hardware<S>) needs { Host } { h.ipc[0].sample_remotes(h.video.fields(), h.services, h.cx.memory.mem1.all(), h.cx.time, h.cx.hz) }
+
+/// Shows the host the shapes that it has asked for, once in a field in which the guest can see where a Remote points.
+priv fn Hardware.show_shapes<S: render.Sink>(mut h: Hardware<S>) needs { Host } {
     if !h.ipc[0].aims() { return }
     let shapes = h.cx.machine.graphics[0].take_shapes()
-    if Outlet.take_shapes(h.cx.time, shapes) is .Some(pointing) { h.cx.machine.graphics[0].gather_shapes(pointing) }
+    h.cx.machine.graphics[0].want_shapes(Outlet.take_shapes(shapes))
 }
 
 /// Judges the picture's shape for the window from now on. With `console_only` only a console set to 16:9
