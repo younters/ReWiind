@@ -722,6 +722,7 @@ async function main() {
                     }
                 } else if (data.type === "drawn") {
                     drawn = true;
+                    worker.postMessage({ type: "graphics-drawn" });
                 } else if (data.type === "native-picture-size") {
                     nativePictureSize = data.size;
                 } else if (data.type === "picture-shown") {

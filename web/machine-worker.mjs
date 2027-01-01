@@ -313,6 +313,10 @@ function host(run) {
             run.schedule.push(field, cycle, run.coreHz);
         },
         audio(rate, samples) {
+            if (run.hurrying) {
+                if (run.sound === undefined && samples.every(sample => sample === 0)) return;
+                run.sound ??= Atomics.load(audio, 0);
+            }
             writeAudio(audio, rate, samples);
         },
         rumble(mask) {
@@ -465,6 +469,18 @@ function load(run, bytes, resume) {
     const cycles = run.machine.metric(0);
     run.loadedCycles += cycles - before;
     run.anchor = performance.now() - 1000 * cycles / run.coreHz;
+}
+
+// Until a game draws or sounds, there is nothing to wait for. Many take seconds to get there.
+const HURRY_SECONDS = 10;
+function stopHurrying(run) {
+    run.hurrying = false;
+    const now = performance.now(), cycles = run.machine.metric(0);
+    run.anchor = now - 1000 * cycles / run.coreHz;
+    // The speed figure leaves out what this gained.
+    run.loadedCycles += Math.max(0, cycles - run.loadedCycles - (now - run.begin) / 1000 * run.coreHz);
+    Atomics.store(control, AUDIO_START, run.sound ?? Atomics.load(audio, 0));
+    Atomics.add(control, AUDIO_EPOCH, 1);
 }
 
 function clearResume() {
@@ -671,6 +687,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     const mode = ["exact", "play", "custom"][run.machine.metric(5)];
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
     run.spin = display.pacing === "spin";
+    run.hurrying = gpu && !options.unpaced && !options.capture;
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
     if (discardResume) {
@@ -849,7 +866,8 @@ function tick(run) {
             }
             cycle = machine.metric(0);
             now = performance.now();
-            if (!options.unpaced) {
+            if (run.hurrying && (run.sound !== undefined || cycle - run.loadedCycles > HURRY_SECONDS * run.coreHz)) stopHurrying(run);
+            if (!options.unpaced && !run.hurrying) {
                 const target = run.anchor + 1000 * cycle / run.coreHz;
                 if (target < now - 100) run.anchor = now - 1000 * cycle / run.coreHz - 100;
                 // Only shorten an existing sleep. Guest time, catch-up and
@@ -975,6 +993,9 @@ async function handle(data) {
             // A presentation or a persistent guest write makes an automatic
             // restart unsafe. Leave recovery to the player after that point.
             if (current) stopRetrying(current);
+            break;
+        case "graphics-drawn":
+            if (current?.hurrying) stopHurrying(current);
             break;
         case "graphics-failed":
             graphics = undefined;
