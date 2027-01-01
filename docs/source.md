@@ -2,6 +2,11 @@
 
 Start in [the desktop entry point](../blood/pkg/rewiind/start.blood). For a first look at how a game gets built, follow [the build command](../blood/pkg/commands/build.blood) into [the recompiler](../blood/pkg/recompiler).
 
+Some comments mention files that aren’t on this branch:
+
+- `crates/…` paths other than `nod-ffi` and `wasm-engine` point to [the Rust version](https://github.com/younters/ReWiind/tree/archive/rust/crates) that a package was ported from.
+- Numbers such as “spec 01b” refer to design and hardware notes that aren’t published.
+
 ## From a disc image to a running game
 
 1. [disc](../blood/pkg/disc) opens the image through the [Rust disc reader](../crates/nod-ffi). [boot](../blood/pkg/boot) sets up memory for the game.

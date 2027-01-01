@@ -2,7 +2,7 @@
 // drives GameCube port and Wii Remote 1-4; standard pads use the default bindings and other
 // pads the mapping learned for their identifier.
 
-// Controller inputs the bindings name, as on the desktop (README).
+// Controller inputs the bindings name, as on the desktop.
 export const padSources = [
     "a", "b", "x", "y", "menu", "left", "right", "down", "up", "right_shoulder",
     "right_trigger", "left_trigger", "left_x", "left_y", "right_x", "right_y", "left_shoulder",
