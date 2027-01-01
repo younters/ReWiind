@@ -7,6 +7,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -30,6 +31,19 @@ int rewiind_server_gone(int socket)
 {
     char byte;
     return recv(socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EINTR;
+}
+
+/* Waits for a connection or for bytes, and says whether there are any. */
+int rewiind_server_ready(int socket, int milliseconds)
+{
+    struct pollfd own = { socket, POLLIN, 0 };
+    return poll(&own, 1, milliseconds) > 0;
+}
+
+/* Ends a connection, also for a thread that waits for it. */
+void rewiind_server_hang_up(int socket)
+{
+    (void) shutdown(socket, SHUT_RDWR);
 }
 
 /* The peer's address: 4 or 16 bytes. */
