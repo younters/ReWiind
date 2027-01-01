@@ -301,6 +301,7 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
             coordinates.setFloat32(remote + 41 + 4 * axis, acceleration.nunchuk[axis], true);
         }
         scratch[remote + 37] = EXTENSION_REQUEST[extension];
+        coordinates.setInt16(remote + 38, Math.round(1000 * acceleration.reach), true);
         if (phone) addPhone(scratch, coordinates, gc, remote, phone, acceleration.remote,
             phoneRemote, phoneNunchuk, !dsuRemote || nunchuk);
         if (mappedRemote?.acceleration) {
