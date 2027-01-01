@@ -275,8 +275,8 @@ def tasks():
 
 def objects():
     """Constructors and deleting destructors through both the standard and a guest allocator."""
-    builds = [k for m in ("nn_boss", "nn_olv") for k in symbols(m) if ":__ct__" in k and "FUi" not in k and "Q2_2nn6Result" not in k]
-    drops = [k for m in ("nn_boss", "nn_olv") for k in symbols(m) if ":__dt__" in k]
+    builds = [k for m in ("nn_boss", "nn_olv") for k in symbols(m) if SLOTS[k] < SINCE and ":__ct__" in k and "FUi" not in k and "Q2_2nn6Result" not in k]
+    drops = [k for m in ("nn_boss", "nn_olv") for k in symbols(m) if SLOTS[k] < SINCE and ":__dt__" in k]
     p = Program(size=SIZE)
     for name in builds:
         at = p.call(name, 0)
