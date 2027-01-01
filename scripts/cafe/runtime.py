@@ -667,6 +667,9 @@ def gamepad(seed):
         p.put(0x300 + 36 * i, struct.pack(">9f", *(r.choice([0, 1, -1, .5, r.uniform(-1, 1)]) for _ in range(9))))
     p.put(0x280, bytes(r.getrandbits(8) for _ in range(60)))
     handler = p.routine(lambda p: (p.call("VPADRead", 0, RECORDS + 0xAC0, 2, OUT + 8), p.peek(RECORDS + 0xAC0)), tag=1)
+    # The original leaves this off until a title asks.
+    for channel in range(2):
+        p.call("VPADEnableGyroAccRevise", channel)
     weight = lambda: r.choice([0.0, 1.0, .5, .03125, r.random()])
     choices = [lambda: wait(p, r.choice([.2, 1, 1, 2, 3, 7, 20]))] * 8 + [lambda: look(p, r.choice([0, 1, 1, 17]))] * 5 + [
         lambda: p.call("VPADSetBtnRepeat", 0, floats=[r.choice([0.0, .015625, .02, .1]), r.choice([0.0, .0078125, .0055, .03])]),

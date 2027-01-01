@@ -349,16 +349,16 @@ def sliced_chains():
 
 def moved():
     """Draw, copy the colours or the depth into another image with one call, and look at that as a texture, again after more draws."""
-    other, there, seen = SHOWN + 0x400, graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
+    other, away, seen = SHOWN + 0x400, graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
 
-    def scene(name, form, call, source, slices=1, **options):
+    def scene(name, form, call, source, slices=1, there=away, clears=1, **options):
         p = Scene(**options)
         depth = options.get("depth", 0x11)
         for turn in range(2):
             slot = slices - 1 - turn if slices > 1 else 0
             p.gx("SetColorBuffer", SHOWN, 0), p.pixel(shaders.export(0, 0, 0, end=True))
             if depth:
-                if not turn:
+                if turn < clears:
                     p.gx("ClearDepthStencilEx", shaders.SURFACE, 0x42, 3, f=[1])
                 p.gx("SetDepthOnlyControl", 1, 1, 1)
             p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 12, 4 + 13 * turn, 1), p.gx("QueryEnd", 0, shaders.QUERY)
@@ -384,6 +384,9 @@ def moved():
         for form in (0x05, 0x11, 0x811, 0x80E):
             scene(f"depth-{depth:x}-{form:x}", form, "ConvertDepthBufferToTextureSurface", shaders.SURFACE, depth=depth)
         scene(f"depth-{depth:x}-plain", depth, "CopySurface", shaders.SURFACE, depth=depth)
+        # Where it is, and then drawn to again as it came out or after a clear.
+        for clears in (1, 2):
+            scene(f"depth-{depth:x}-here-{clears}", depth, "ConvertDepthBufferToTextureSurface", shaders.SURFACE, there=shaders.DEPTH, clears=clears, depth=depth)
     scene("depth-slices", 0x80E, "ConvertDepthBufferToTextureSurface", shaders.SURFACE, 2)
 
 
