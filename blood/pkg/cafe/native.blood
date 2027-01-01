@@ -14,14 +14,16 @@ pub struct Guest {
     pages: u64
     /// The cycle at which the chain must end.
     limit: u64
+    ring: jit.Ring
     lane: Lane
 }
 
 /// Offsets in `Guest`.
 const CPU_AT: u32 = 0
 const ARMED_AT: u32 = 4832
+const RING_AT: u32 = 4864
 
-fn Guest.new() -> Guest { Guest { cpu: ppc.Cpu.new(), armed: 0, core: 0, flat: 0, pages: 0, limit: 0, lane: Lane.new() } }
+fn Guest.new() -> Guest { Guest { cpu: ppc.Cpu.new(), armed: 0, core: 0, flat: 0, pages: 0, limit: 0, ring: jit.NO_CALLS, lane: Lane.new() } }
 
 pub shareable extern service Chains {
     /// Enters a chain. The blocks use what follows the first two arguments by the addresses in the chain.
@@ -49,6 +51,8 @@ struct Blocks {
     jit: jit.Jit
     /// Instructions that ran in blocks, by module.
     counts: Vec<u64>
+    /// `Jit.fillings` that the ring is of.
+    fillings: u64 = 0
 }
 
 const LAYOUT: jit.Layout = jit.Layout {
@@ -75,7 +79,7 @@ fn Process.start_blocks(mut p: Process, float_status: bool) needs { Native } {
     p.guest.pages = Places.of_bytes(p.services.system.memory.pages)
     for i in 0..std.num.min(LANE_SLOTS, p.services.system.title.slots.quick.len()) { p.guest.lane.kinds[i] = p.services.system.title.slots.quick[i].number() }
     let layout = LAYOUT
-    layout.flat = .Some(jit.Flat { read: 0, write: 6, functions: 0x0180_0000, status: float_status })
+    layout.flat = .Some(jit.Flat { read: 0, write: 6, functions: LIBRARIES_END, ring: RING_AT, status: float_status })
     p.blocks.push(Blocks { jit: jit.Jit.new_flat(layout, helpers), counts: Vec.filled(p.counts.len(), 0u64) })
 }
 
@@ -85,14 +89,33 @@ fn Process.stop_blocks(mut p: Process) needs { Native } {
 }
 
 /// Run one code section up to a cycle, or up to a store that someone waits for.
-fn Process.translated(mut p: Process, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { Native } {
+fn Process.translated(mut p: Process, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { cafe.graphics.Renderer, Native } fails { Error } {
     let blocks = std.mem.take(mut p.blocks)
-    let failed = p.run_blocks(mut blocks[0], start, end, owner, limit)
+    let failed = try p.run_blocks(mut blocks[0], start, end, owner, limit)
     p.blocks = move blocks
-    failed
+    failed?
 }
 
-fn Process.run_blocks(mut p: Process, mut b: Blocks, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { Native } {
+/// The functions of the system are below.
+const LIBRARIES_END: u32 = 0x0180_0000
+
+/// Answers the call at PC and whether the caller just goes on. Else `owed` has what is left to do, or the call is not for
+/// here.
+fn Process.serve(mut p: Process, pc: u32) -> bool needs { cafe.graphics.Renderer } fails { Error } {
+    if sentinel(pc) || p.services.system.title.relays.contains(pc) || !p.services.system.callable(pc) { return false }
+    let cycle = p.services.system.clock
+    let caller: Option<u32> = if p.caller == 0 { .None } else { .Some(p.caller) }
+    let outcome = p.services.call(mut p.guest.cpu, cycle, caller)?
+    p.services.system.clock += 1
+    p.services.system.memory.reservation = .None
+    p.caller = 0
+    p.served += 1
+    if p.services.quiet && !p.services.system.memory.written { return true }
+    p.owed = .Some((move outcome, cycle))
+    false
+}
+
+fn Process.run_blocks(mut p: Process, mut b: Blocks, start: u32, end: u32, owner: u64, limit: u64) -> Option<Fields> needs { cafe.graphics.Renderer, Native } fails { Error } {
     let chain = jit.Run.new().chain
     chain.record = Places.of_guest(mut p.guest)
     chain.mem1 = p.guest.flat
@@ -102,27 +125,46 @@ fn Process.run_blocks(mut p: Process, mut b: Blocks, start: u32, end: u32, owner
     p.guest.core = p.services.system.running
     let from = jit.NO_BLOCK
     p.services.open_lane(mut p.guest.lane)
+    // A function is done, and its caller can go on where it called.
+    let answered = false
     while p.services.system.clock < limit {
         let pc = p.guest.cpu.pc
-        if pc < 0x0180_0000 && !p.services.system.memory.written && p.services.quick(mut p.guest.cpu, pc, p.services.system.clock) {
-            p.services.system.clock += 1
-            p.services.system.memory.reservation = .None
-            p.caller = 0
-            p.served += 1
-            b.jit.enter_gate(pc, p.guest.cpu.msr)
+        if pc < LIBRARIES_END {
+            if p.services.system.memory.written { return .None }
+            if p.services.quick(mut p.guest.cpu, pc, p.services.system.clock) {
+                p.services.system.clock += 1
+                p.services.system.memory.reservation = .None
+                p.caller = 0
+                p.served += 1
+                b.jit.enter_gate(pc, p.guest.cpu.msr)
+            } else {
+                if !p.serve(pc)? { return .None }
+                p.guest.lane.know_edges(p.services.system.memory)
+            }
             // The block that called has no one place that calls return to.
             from = jit.NO_BLOCK
+            answered = true
             continue
         }
         if pc < start || pc >= end { return .None }
-        let look = b.jit.look(mut p.services.system, mut p.guest.cpu, pc, from)
-        from = jit.NO_BLOCK
-        let .Block(block) = look else {
-            if move p.stretch(start, end, if look == .Never { p.services.system.clock + 1 } else { limit }) is .Some(detail) { return .Some(detail) }
-            if p.services.system.memory.written { return .None }
-            continue
+        let block: u64 = 0
+        if !answered {
+            let look = b.jit.look(mut p.services.system, mut p.guest.cpu, pc, from)
+            from = jit.NO_BLOCK
+            let .Block(at) = look else {
+                if move p.stretch(start, end, if look == .Never { p.services.system.clock + 1 } else { limit }) is .Some(detail) { return .Some(detail) }
+                if p.services.system.memory.written { return .None }
+                continue
+            }
+            block = at
         }
         let .Some(code) = b.jit.flat_entry(mut p.services.system, mut p.guest.cpu) else { return .None }
+        if answered { block = b.jit.flat_answered() }
+        answered = false
+        if b.fillings != b.jit.fillings() {
+            b.fillings = b.jit.fillings()
+            p.guest.ring = jit.NO_CALLS
+        }
         let left = limit - p.services.system.clock
         chain.targets = Places.of_targets(b.jit.flat_targets(p.guest.cpu.msr))
         chain.admitted = left
@@ -133,12 +175,12 @@ fn Process.run_blocks(mut p: Process, mut b: Blocks, start: u32, end: u32, owner
         Chains.enter(code, mut chain, block, mut p.guest, mut p.services.system.memory.flat, p.services.system.memory.pages, p.services.system.memory.quick)
         p.services.system.clock = limit - chain.admitted
         p.guest.lane.give_reservation(mut p.services.system.memory)
-        let answered = p.guest.lane.count.to_u64()
-        b.counts[owner] += left - chain.admitted - answered
-        if answered != 0 {
+        let noted = p.guest.lane.count.to_u64()
+        b.counts[owner] += left - chain.admitted - noted
+        if noted != 0 {
             p.services.close_notes(mut p.guest.lane)
             p.caller = 0
-            p.served += answered
+            p.served += noted
         }
         if chain.ended == jit.ABORTED {
             if chain.completed != 0 { p.caller = p.guest.cpu.pc.wrapping_sub(4) }
