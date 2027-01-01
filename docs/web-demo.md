@@ -41,8 +41,8 @@ If you’re playing on the phone or tablet itself, hold it upright to see touch 
 The browser needs WebGPU, shared memory, service workers and the origin private file system (OPFS). Some private browsing modes disable storage or service workers.
 
 1. The [build worker](../web/demo/build-worker.mjs) runs [ReWiind’s compiler](../blood/pkg/web_compiler) as WebAssembly. It produces the same object files as `rewiind build --target web --play`.
-2. The [linker](../web/link-game.mjs) adds those objects to `base.wasm`, a copy of the runtime built with room for a game.
-3. The [service worker](../web/demo/service-worker.js) serves each game under `/titles/<key>/`. The player comes from the site’s `title` directory. The game module and `build.json` come from browser storage.
+2. The [linker](../web/link-game.mjs) adds those objects to `base.wasm`, a copy of the runtime built with room for a game. The compiler cuts the result into the [two files](web.md#how-a-game-starts) that a library has.
+3. The [service worker](../web/demo/service-worker.js) serves each game under `/titles/<key>/`. The player comes from the site’s `title` directory. The game’s files and `build.json` come from browser storage.
 
 | Storage | Contents |
 | --- | --- |

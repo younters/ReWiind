@@ -14,6 +14,11 @@ const ARM_METRES = 0.6;
 const STEP_MS = 1;
 const GAP_MS = 100;
 const STICK_METRES = 0.3;
+// How far a swing upward can bring the Remote toward the sensor bar, and how soon it comes near that.
+const REACH = 0.5;
+const REACH_KNEE = 0.2;
+// The hand is back from there when it is this near.
+const BACK = 0.001;
 const STICK_CENTRE = 0.2;
 
 export const REMOTE_RANGE = 3;
@@ -72,6 +77,7 @@ export class RemoteMotion {
     remoteSwing;
     nunchukSwing;
     stickSwing;
+    reach;
 
     constructor(now = 0) {
         this.time = now;
@@ -101,11 +107,25 @@ export class RemoteMotion {
             ? stick.map(value => value * STICK_METRES) : stick && !remoteTarget ? [0, 0] : undefined;
         this.stickSwing = follow(this.stickSwing, now, stickTarget);
         for (const swing of [this.remoteSwing, this.stickSwing]) if (swing) remote = add(remote, swing.added());
+        const reach = this.reachOut(now, remoteTarget?.[1] ?? (stickTarget?.[1] || undefined));
         const nunchuk = this.nunchukSwing ? add(REST, this.nunchukSwing.added()) : REST;
         return {
             remote: remote.map(value => clamp(value, REMOTE_RANGE)),
             nunchuk: nunchuk.map(value => clamp(value, NUNCHUK_RANGE)),
+            reach,
         };
+    }
+
+    // Moves the Remote toward the sensor bar as the swing goes up, which for a mouse on a table is
+    // forward, and away from it as it goes down. After the swing it comes back. In metres.
+    reachOut(now, upward) {
+        if (upward === undefined && !this.reach) return 0;
+        const way = upward ?? 0;
+        this.reach = follow(this.reach, now, [0, REACH * way / Math.hypot(way, REACH_KNEE)]);
+        const metres = this.reach.position[1];
+        if (upward !== undefined || Math.abs(metres) >= BACK) return metres;
+        this.reach = undefined;
+        return 0;
     }
 }
 

@@ -9,7 +9,14 @@ const HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
 };
-const BUILT = { "build.json": ["json", "application/json"], "rewiind-game.wasm": ["wasm", "application/wasm"] };
+const BUILT = {
+    "build.json": [() => ".json", "application/json"],
+    // The address says which build. Another one is not served in its place.
+    "rewiind-game-play-start.wasm": [build => `-${build}-start.wasm`, "application/wasm"],
+    "rewiind-game-play-code.wasm": [build => `-${build}-code.wasm`, "application/wasm"],
+    // What earlier versions of the site built.
+    "rewiind-game.wasm": [() => ".wasm", "application/wasm"],
+};
 
 // A copy of the site, for playing without the internet. Without room for it the site works all the same.
 async function copy() {
@@ -43,17 +50,21 @@ async function answer(request) {
     }
 }
 
-async function built(key, name) {
+async function built(key, name, build) {
     const [ending, type] = BUILT[name];
-    try {
-        const root = await navigator.storage.getDirectory();
-        const folder = await root.getDirectoryHandle("rewiind-games");
-        const file = await (await folder.getFileHandle(`build-${key}.${ending}`)).getFile();
-        return new Response(file, {
-            headers: { ...HEADERS, "Content-Type": type, "Content-Length": String(file.size), "Cache-Control": "no-store" },
-        });
-    } catch {
-        return new Response("This game isn't in this browser.", { status: 404, headers: HEADERS });
+    for (let tries = 0; ; tries++) {
+        try {
+            const root = await navigator.storage.getDirectory();
+            const folder = await root.getDirectoryHandle("rewiind-games");
+            const file = await (await folder.getFileHandle(`build-${key}${ending(build)}`)).getFile();
+            return new Response(file, {
+                headers: { ...HEADERS, "Content-Type": type, "Content-Length": String(file.size), "Cache-Control": "no-store" },
+            });
+        } catch (error) {
+            if (error.name === "NotFoundError" || tries === 3) return new Response("This game isn't in this browser.", { status: 404, headers: HEADERS });
+            // The storage of a browser that has just started may not be ready.
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
     }
 }
 
@@ -80,5 +91,5 @@ self.addEventListener("fetch", event => {
         return;
     }
     const [, key, name] = found;
-    event.respondWith(Object.hasOwn(BUILT, name) ? built(key, name) : shared(name || "index.html"));
+    event.respondWith(Object.hasOwn(BUILT, name) ? built(key, name, url.searchParams.get("v")) : shared(name || "index.html"));
 });
