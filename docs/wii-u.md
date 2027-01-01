@@ -58,7 +58,7 @@ Blocks with hashes are checked as they are read. `python3 scripts/cafe/disc.py` 
 ./target/rewiind wii-u play "/path/to/title.wua"
 ```
 
-This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or with Escape. A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
+This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
 On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
 
@@ -85,13 +85,30 @@ A controller's buttons go by their place, and both stick presses count. The keyb
 | --- | --- |
 | A, B, X, Y | Z, X, C, V |
 | L, R, ZL, ZR | W, E, T, G |
-| Plus, minus, HOME | Return, H, B |
+| Plus, minus | Return, H |
+| [HOME screen](#the-home-screen) | B or Escape |
 | D-pad | Arrow keys |
 | Left and right stick | A, D, S, F and J, L, K, I (left, right, down, up) |
 | Presses of the left and right stick | U, O |
 | Touch screen | Click or drag on the GamePad's picture |
 
-F2 goes to the next layout, and F3 changes what the keyboard, the mouse and the first controller are. F4 lets a phone be the GamePad.
+### The HOME screen
+
+HOME opens the same screen as over Wii and GameCube games: on the keyboard (B, or Escape), on a controller, on a real Wii Remote or one played by a phone, and on a phone that is the GamePad. The title stands still meanwhile, its sound stops, and its time goes on from there afterwards. It does not see the press. HOME again or **Resume** goes back.
+
+| Entry | What it does |
+| --- | --- |
+| **Screens** | Chooses the layout: the GamePad in the corner, side by side, the TV only, the GamePad only, or two windows. F2 goes to the next one during the play. |
+| **GamePad** | Chooses whether the keyboard, the mouse and the first controller are the GamePad or a Wii Remote, as F3 does. **Use a phone** shows the code for [a phone as the GamePad](#a-phone-as-the-gamepad), as F4 does. |
+| **Settings** | The volume and the look of the screen. |
+| **Volume** | The loudness. `--volume` and `--mute` fix it for one play. |
+| **Controller Settings** | The bindings, and the [Wii Remotes](#wii-remotes) of each player. |
+| **Reset** | Starts the title over, with the saves that it has written. |
+| **Library** or **Exit game** | Ends the play. |
+
+The arrow keys, a controller, a Wii Remote and the mouse choose as over other games. On a phone that is the GamePad, a finger on the picture leads the light on the television, and lifting it chooses; its buttons work too, with A to choose and B to go back. The phone keeps the last picture of the GamePad. With two windows the screen lies over the television, and the GamePad window keeps its last picture. There are no saved places, captures or display settings for these titles.
+
+Set `REWIIND_SCREENS=0` to play without the screen. Then the title sees HOME, and Escape ends the play.
 
 ### A phone as the GamePad
 
@@ -153,6 +170,12 @@ python3 scripts/cafe/play.py
 
 ```sh
 python3 scripts/cafe/phone.py
+```
+
+`home.py` opens the HOME screen over such a title in each layout, makes its choices with simulated keys, clicks and a phone, and checks that the title stood still and went on where it was. `--pictures FOLDER` keeps the pictures. It shows windows for about a minute and needs Pillow.
+
+```sh
+python3 scripts/cafe/home.py
 ```
 
 `blocks.py` runs random programs in compiled blocks and in the interpreter, stops them at random cycles, and compares the reports. `--seed` and `--count` choose other programs.
