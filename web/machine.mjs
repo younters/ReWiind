@@ -75,6 +75,7 @@ export async function instantiate(module, files, options, host = {}) {
     const mark = markOf(module);
     let { exports } = await WebAssembly.instantiate(module, imports);
     memory = exports.memory;
+    let shared;
     const checked = status => {
         if (status === -2) throw new DiscError(error ?? "Disc verification failed");
         if (status < 0) throw new Error(error ?? "Machine stopped");
@@ -120,6 +121,30 @@ export async function instantiate(module, files, options, host = {}) {
             const all = await WebAssembly.instantiate(code, { rewiind: { ...imports.rewiind, memory } });
             all.exports.rewiind_complete();
             exports = all.exports;
+        },
+        // The regions of a large game that it wanted since the last call and that have no function yet.
+        wanted: () => {
+            const regions = [];
+            for (let region; (region = exports.rewiind_wanted());) regions.push(region);
+            return regions;
+        },
+        // Puts packs of a large game's code in, each `{ module, regions }`. Not during a step. What fails stays away,
+        // and the game goes on without it.
+        bring: packs => {
+            shared ??= { memory, ...Object.fromEntries(Object.entries(exports)
+                .filter(([name]) => name.startsWith("pack.")).map(([name, own]) => [name.slice(5), own])) };
+            let failed;
+            for (const { module: pack, regions } of packs) {
+                try {
+                    if (!samePair(mark, pack)) throw new Error("The code belongs to another build of the game.");
+                    new WebAssembly.Instance(pack, { pack: shared });
+                    for (let i = 0; i < regions.length; i += 2) exports.rewiind_arrived(regions[i], regions[i + 1]);
+                } catch (error) {
+                    failed = error;
+                }
+            }
+            exports.rewiind_settle();
+            if (failed) throw failed;
         },
         // Whether the build had a profile, whose code a worker can warm.
         warms: () => !!exports.rewiind_has_warm_profile(),

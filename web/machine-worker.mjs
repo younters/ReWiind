@@ -6,6 +6,7 @@ import {
     combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
 } from "./display-settings.mjs";
 import { CodeLoader, markOf } from "./code-loader.mjs";
+import { PackLoader } from "./packs.mjs";
 import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { HID_REPORT, hidRing } from "./hid-ring.mjs";
@@ -187,6 +188,7 @@ const hasPlay = () => build.playStart || build.playModule;
 // A game that was built in the browser has no other build. A small game has all its code in the first file.
 const hasStart = settings => build.playStart && (settings.play === true || build.play);
 const startsSmall = settings => hasStart(settings) && build.playCode;
+const hasPacks = settings => hasStart(settings) && build.playPacks;
 
 function fileFor(settings) {
     // Sites of earlier versions have one file for Play.
@@ -264,6 +266,55 @@ function codeFailed(error) {
     if (current?.small && !current.complete) postMessage({
         type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${error.message}`,
     });
+}
+
+// A large game has packs of its code in the place of the second file.
+const packFolder = () => new URL("packs/", self.location.href).href;
+const LATE = "Some of the game's code is still on its way, so the game runs slowly for now.";
+let packs;
+
+/** The packs of the build with this mark, or of any as long as no first file said which one it is. */
+function openPacks(mark) {
+    if (packs && (packs.failed || mark !== undefined && packs.mark !== undefined && packs.mark !== mark)) closePacks();
+    packs ??= new PackLoader(() => new Worker("./pack-worker.mjs", { type: "module" }), { folder: packFolder(), key: build.playPacks }, packNews);
+    if (mark !== undefined) packs.belongTo(mark);
+    return packs;
+}
+
+function closePacks() {
+    packs?.close();
+    packs = undefined;
+}
+
+function packNews({ late, failed, otherBuild }) {
+    if (failed !== undefined) {
+        console.warn("the game's code", failed);
+        if (otherBuild) forgetModule(build.playStart);
+        if (current?.packs) postMessage({
+            type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${failed}`,
+        });
+    } else if (current?.packs) postMessage({ type: "notice", message: late ? LATE : "The game's code is here now." });
+}
+
+/** Before a step: puts in what came, and asks for what the game got to. */
+function exchangePacks(run) {
+    const { arrived } = run.packs;
+    if (run.brought < arrived.length) {
+        const more = arrived.slice(run.brought);
+        run.brought = arrived.length;
+        try {
+            run.machine.bring(more);
+        } catch (error) {
+            console.warn("the game's code", error);
+        }
+    }
+    const wanted = run.machine.wanted();
+    if (wanted.length) run.packs.want(wanted);
+    // Once the game shows its first pictures, there is time for what it does not need yet.
+    if (!run.goesAhead && !run.hurrying && run.machine.metric(3) > 0) {
+        run.goesAhead = true;
+        run.packs.goAhead();
+    }
 }
 
 function forgetModule(key) {
@@ -677,6 +728,8 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     for (const key of [...Object.keys(display), "pointer_calibrations", "display_overrides", "display_preferences_migrated", ...pageSettings]) {
         delete emulationSettings[key];
     }
+    if (hasPacks(runSettings)) openPacks();
+    else closePacks();
     const [{ module, ...timing }] = await Promise.all([moduleFor(runSettings), source.ready]);
     postMessage({ type: "compiled", ...timing });
     const { capability, console, unpaced, captureSelected, ...machineOptions } = run.options;
@@ -695,6 +748,11 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         } else if (codeLoader.module) await putCode(run).catch(error => console.warn("the game's code", error));
         else bringCode(markOf(module));
     } else codeLoader.cancel();
+    if (hasPacks(runSettings)) {
+        run.packs = openPacks(markOf(module));
+        run.brought = 0;
+        if (options.capture) await run.packs.wantAll();
+    }
     run.coreHz = run.machine.metric(4);
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
@@ -746,7 +804,8 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
 // advance the warm-up. This delay applies to every profiled Play build.
 // Only such a one keeps its module for it.
 function warmLater(run, module, key) {
-    if (warmed.has(key) || !run.machine.warms()) return;
+    // With packs, the code of a profile may not be there.
+    if (run.packs || warmed.has(key) || !run.machine.warms()) return;
     function trigger() {
         if (current !== run) return;
         if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
@@ -885,6 +944,7 @@ function tick(run) {
             if (run.options.gpu) graphics.submit(APPLY_DISPLAY, new Uint8Array());
             else run.pendingPolicy = display;
         }
+        if (run.packs) exchangePacks(run);
         const slice = performance.now();
         let cycle, now;
         do {
