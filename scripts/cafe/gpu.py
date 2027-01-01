@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import graphics
+import program
 from graphics import OUT, ROOT, VIDEO, PERIOD, cases
 import shaders
 from shaders import Scene
@@ -282,6 +283,22 @@ def reused():
         p.frames.append(form), p.done(f"reused-{form:02x}")
 
 
+def read():
+    """Draw a small picture and read it frames later without a word to the GPU, twice, the second time over the first."""
+    for form in (0x1A, 0x08, 0x806, 0x80E):
+        p = Scene(form=form, depth=0)
+        other, copy = SHOWN + 0x400, graphics.VIDEO + 0x800000
+        for turn in range(2):
+            p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 4 + 9 * turn, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+            for _ in range(4):
+                p.gx("CopyColorBufferToScanBuffer", SHOWN, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(form)
+            p.value(10, graphics.COLOUR - 4), p.value(11, copy - 4)
+            p.code += [*program.load(12, 1024), 0x7D8903A6, 0x850A0004, 0x950B0004, 0x4200FFF8]
+            p.surface(other, p.width, p.height, form, 4, copy, usage=2), p.gx("InitColorBufferRegs", other), p.gx("Invalidate", 0x42, copy, 4096)
+            p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(form)
+        p.done(f"read-{form:x}", limit=100_000_000)
+
+
 def chains():
     """Draw the levels of a texture one by one, look at each through it, and again after a change by the GPU or the program."""
     width, height, levels = 128, 64, 3
@@ -503,7 +520,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, chains, sliced_chains, moved, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
