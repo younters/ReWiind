@@ -228,6 +228,28 @@ def wide():
         p.gx("SetLineWidth", f=[5]), p.shown(("DrawEx", 2, 6, 0, 1)), p.done(f"wide-{name}")
 
 
+def reaching():
+    """Draw past the width of a target, as far as its rows go in memory, and see that in a wider target of the same memory."""
+    for name, depth, scissor in (("plain", 0, 32), ("depth", 0x11, 32), ("cut", 0, 27)):
+        p = Scene(20, 24, depth=depth)
+        p.gx("SetViewport", f=[0, 0, 32, 24, 0, 1]), p.gx("SetScissor", 0, 0, scissor, 24)
+        p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 5, 4, 0, 1), p.gx("DrawEx", 4, 9, 4, 1), p.gx("QueryEnd", 0, shaders.QUERY)
+        other = SHOWN + 0x400
+        p.surface(other, 32, 24, 0x1A, 4, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
+        p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+        p.frames.append(0x1A), p.done(f"reaching-{name}")
+
+
+def uneven():
+    """Draw into two targets of different sizes, then see each of them."""
+    for name, width, height, depth in (("narrow", 20, 24, 0), ("low", 32, 9, 0), ("both", 11, 13, 0), ("crossed", 40, 13, 0), ("depth", 20, 24, 0x11)):
+        p = Scene(32, 24, depth=depth)
+        p.width, p.height = width, height
+        p.target(1, 0x1A), p.pixel(shaders.export(0, 0, 0), shaders.export(0, 1, 1, end=True), targets=2)
+        p.gx("SetTargetChannelMasks", 15, 15, *[0] * 6), p.gx("SetScissor", 0, 0, 40, 24), p.gx("SetViewport", f=[0, 0, 40, 24, 0, 1])
+        p.shown(("DrawEx", 5, 4, 0, 1), ("DrawEx", 4, 9, 4, 1)), p.done(f"uneven-{name}")
+
+
 def reused():
     """Draw, let the program write into the same memory without a word to the GPU, then see all of it in another layout."""
     for name, at, size in (("nothing", 0, 0), ("piece", 0x100, 0x100), ("words", 0x240, 8), ("end", 0x700, 0x100)):
@@ -438,7 +460,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reused, chains, sliced_chains, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, chains, sliced_chains, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
