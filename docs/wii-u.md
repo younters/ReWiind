@@ -114,7 +114,7 @@ Each title has a folder in the storage folder, named by its title ID, with `user
 - On ARM64, code that runs often is compiled into blocks while the program runs, and the interpreter does the rest. Other processors only have the interpreter. Both give the same report, except for how many instructions were `translated` into blocks.
 - The GPU renderer needs a Mac. It hands draws that it cannot do to the software renderer, and a title that needs many of those is slow. The report lists them under `fallbacks`.
 - Titles that show Miis read shared face files from the console's own system storage. Without `--system`, ReWiind supplies plain faces of its own and an empty Mii collection. `--system` supplies the files of your own console instead.
-- Encrypted disc images and recompiling a title ahead of time are not supported yet.
+- Recompiling a title ahead of time is not supported yet.
 
 ## Checks
 
