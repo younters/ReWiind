@@ -58,6 +58,17 @@ The optimized version of a large game can take seconds to load. So a library has
 
 The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. The page then lets go of the first file, and a new start gets it from the browser’s cache. Until the switch, the interpreter runs any code that the first file lacks. Both files have the same mark, and the player refuses a second file from another build. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
 
+If the first file lacks more than 100 MB of code, one file with all of it would take too much time and memory. Such a game has a `packs` folder in its place.
+
+| File | Contents |
+| --- | --- |
+| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, as a small WebAssembly module compressed with gzip |
+| `packs/index.bin` | Which parts of the game each pack has, and which packs it calls |
+
+All packs share the first file’s memory, function table and globals. When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets and compiles its pack. The player puts the pack in between two slices. Several missing packs come at the same time. Once the game is past its start, the worker also downloads the other packs, two at a time and the nearest first. It only compiles them when the game gets to them, and it doesn’t download ahead if the browser is set to save data.
+
+The browser keeps the packs in its storage, so the next visit doesn’t ask for them again. A new build of the game replaces them. Without storage, which needs a secure address or `localhost`, only the browser’s cache has them. Any web server can serve the files as they are, without special headers for the packs.
+
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
 ## Keep your saves
@@ -78,6 +89,6 @@ Node.js can run the module and save a short capture. The second path is a filena
 node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 ```
 
-For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. The capture is the same for every field.
+For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. With `--code-at wanted`, each pack of a large game comes when the game gets to it. The capture is the same either way, and for every field.
 
 For details on how the module talks to JavaScript and the desktop runtime, see the [host interface](wasm-host-abi.md).
