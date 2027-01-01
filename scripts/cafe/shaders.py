@@ -199,6 +199,24 @@ def conditions():
     p.done("conditions")
 
 
+def gates():
+    p = Scene()
+    seen, unseen = QUERY + 64, QUERY + 128
+    p.write(INDICES, bytes([2, 0, 3, 0, 4, 0, 0, 0]))
+    for turn in range(2):
+        # Nothing waits for the results between the queries and the draws that go by them.
+        for at, draws in ((seen, 1), (unseen, 0)):
+            p.gx("QueryBegin", 0, at), p.gx("DrawEx", 5, 4, 0, draws), p.gx("DrawEx", 5, 4, 0, draws * turn), p.gx("QueryEnd", 0, at)
+        for i, (at, wait, want) in enumerate(((unseen, 0, 1), (seen, 0, 1), (seen, 0, 0), (unseen, 0, 0), (seen, 1, 0), (unseen, 1, 0))):
+            p.gx("QueryBeginConditionalRender", 0, at, wait, want)
+            p.gx("DrawEx", 4, 3, i, 1), p.gx("DrawEx", 17, 3, 3 + i, 1), p.gx("DrawIndexedEx", 4, 3, 0, INDICES, i, 1)
+            for _ in range(40 * (i == 1)):
+                p.gx("DrawEx", 4, 3, 8, 1)
+            p.gx("QueryEndConditionalRender")
+        p.shown(("DrawEx", 4, 3, 2, 1))
+    p.done("gates")
+
+
 def streams():
     p = Scene(depth=0)
     p.vertex(*[store(0x20 + i, 1 + i) for i in range(4)], streams=15)
@@ -345,7 +363,7 @@ if __name__ == "__main__":
     parser.add_argument("--only", default="")
     parser.add_argument("--count", type=int, default=40, help="random programs of each kind")
     args = parser.parse_args()
-    for group in (indices, packets, conditions, streams, uniforms, packed, geometry, patches):
+    for group in (indices, packets, conditions, gates, streams, uniforms, packed, geometry, patches):
         group()
     states(args.count), textures(args.count)
     chosen = [(label, p.image(*ranges), limit, stop) for label, p, ranges, limit, stop in cases if args.only in label]

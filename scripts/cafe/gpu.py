@@ -502,10 +502,11 @@ def one(exe, case, tolerance, keep):
         renderer = reports[1]["gx2"]["renderer"]
         why = Counter({k: v for k, v in renderer["fallbacks"].items()})
         why["drawn on the GPU"] = renderer["draws"]
-        # The counted samples have a "frame" of their own.
+        # The counted samples have a "frame" of their own. The GPU counts within queries alone.
         counts = [r["gx2"]["passed_samples"] for r in reports]
         apart = 100 * abs(counts[0] - counts[1]) // max(1, *counts)
-        found.append(("samples", 0, abs(counts[0] - counts[1]), apart, max(counts)))
+        if label != "gates":
+            found.append(("samples", 0, abs(counts[0] - counts[1]), apart, max(counts)))
         stops = [r["stop"] for r in reports]
         return label, found, why, "" if stops[0] == stops[1] else f"stops {stops}"
 
@@ -520,7 +521,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
