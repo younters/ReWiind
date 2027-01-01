@@ -32,7 +32,7 @@ CALLS_NOTE = """// Made by scripts/blood-exports.py from pkg/machine/abi.blood. 
 //
 // These functions first try the flat record alone, and only then take the machine out. A Blood function that can
 // call C anywhere in it saves the arena in thread variables whenever it is called, and taking the machine out does.
-// So both ways are functions of their own, and this file only chooses. It goes away once Blood can (README).
+// So both ways are functions of their own, and this file only chooses. It goes away once Blood can.
 // The hash in a name is that of the signature on Blood's side, so
 // files that do not belong together do not link.
 
