@@ -453,6 +453,32 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     await page.close();
 });
 
+test("a run goes on when a new start cannot get the first file again", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: twoFiles });
+    Object.assign(page.fake, { machines: [], completed: [] });
+    await page.start();
+    made[0].onmessage({ data: { module: new WebAssembly.Module(moduleBytes) } });
+    await until(() => page.messages.some(own => own.type === "complete"));
+    const get = globalThis.fetch;
+    globalThis.fetch = async () => new Response("", { status: 503 });
+    const before = page.messages.findLast(own => own.type === "settings").settings;
+    for (const asked of [{ type: "reset" }, { type: "settings", settings: { widescreen: true } }]) {
+        page.messages.length = 0;
+        await page.send(asked);
+        assert.match(page.messages.find(own => own.type === "notice").message, /goes on as before.*HTTP 503/);
+        assert.ok(!page.messages.some(own => own.type === "error"));
+        assert.equal(page.fake.machines.length, 1);
+    }
+    assert.deepEqual(page.messages.findLast(own => own.type === "settings").settings, before);
+    globalThis.fetch = get;
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(page.fake.machines.length, 2);
+    await page.close();
+});
+
 test("only a build with a profile has a worker warm its code", async t => {
     for (const warms of [false, true]) {
         const { root } = await open();

@@ -275,8 +275,7 @@ function forgetModule(key) {
     }).catch(() => {});
 }
 
-function storedSettings() {
-    const saved = storage.settings;
+function storedSettings(saved = storage.settings) {
     if (build.play) return { ...saved, play: true };
     // A site can be republished without its Play binary. Do not apply a
     // persisted Play selection to an exact or standalone fast-float module.
@@ -612,6 +611,18 @@ function retrySoftware(failed) {
     graphics = undefined;
     postMessage({ type: "notice", message: "WebGPU launch failed. Retrying with software rendering." });
     return start();
+}
+
+/** Gets the module of a new start while the old run goes on. If that fails, the old run stays, and the player reads why. */
+async function canRestart(next = settings) {
+    if (!current) return true;
+    try {
+        await moduleFor(next);
+        return true;
+    } catch (error) {
+        postMessage({ type: "notice", message: `The game could not start again, so it goes on as before. Check your connection and try again. ${error.message}` });
+        return false;
+    }
 }
 
 async function start(nextFiles, nextOptions, nextDisc, edit) {
@@ -1057,9 +1068,13 @@ async function handle(data) {
             await start(data.files, data.options, data.disc).catch(runError);
             break;
         case "reset":
-            await start().catch(runError);
+            if (await canRestart()) await start().catch(runError);
             break;
         case "settings":
+            if (!await canRestart(storedSettings(data.settings))) {
+                reportSettings();
+                break;
+            }
             if (current) stop(current);
             storage?.setSettings(data.settings);
             storage?.commit();
@@ -1137,6 +1152,7 @@ async function handle(data) {
             break;
         case "import":
             if (!storage?.import) throw new Error("Storage import is unavailable.");
+            if (!await canRestart()) break;
             if (current) stop(current);
             storage.import(data.data);
             storage.commit();
