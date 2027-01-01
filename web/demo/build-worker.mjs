@@ -1,16 +1,16 @@
 // Builds a dropped game in the browser and keeps it there (docs/web-demo.md). Nothing leaves this computer.
 //   in:  { file, keepDisc }    out: { step, part }, then { game, size } or { error }
+import { keep, keepBuild } from "../built-games.mjs";
 import { compilePart, finishGame } from "../compile-game.mjs";
 
 const BLOCK = 1 << 20, BLOCKS = 24, PIECE = 8 << 20;
-const encoder = new TextEncoder();
 let told;
 const tell = (step, part) => {
     const now = `${step} ${part === undefined ? "" : Math.floor(part * 100)}`;
     if (now !== told) postMessage({ step, part });
     told = now;
 };
-const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes instanceof Blob ? await bytes.arrayBuffer() : bytes)), own => own.toString(16).padStart(2, "0")).join("");
+const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), own => own.toString(16).padStart(2, "0")).join("");
 
 /** Reads the file at once, as the compiler wants it. Most reads are small and near the last ones. */
 function discOf(file) {
@@ -41,26 +41,6 @@ function discOf(file) {
             return true;
         },
     };
-}
-
-/** Writes `parts` as one file of `folder`. A failure leaves no file. */
-async function keep(folder, name, parts, wrote = () => {}) {
-    const handle = await folder.getFileHandle(name, { create: true });
-    const access = await handle.createSyncAccessHandle();
-    let at = 0;
-    try {
-        access.truncate(0);
-        for await (const bytes of parts) {
-            if (access.write(bytes, { at }) !== bytes.length) throw new DOMException("", "QuotaExceededError");
-            wrote(at += bytes.length);
-        }
-        access.flush();
-    } catch (error) {
-        access.close();
-        await folder.removeEntry(name).catch(() => {});
-        throw error;
-    }
-    access.close();
 }
 
 function* pieces(file) {
@@ -106,16 +86,14 @@ async function build(file, keepDisc) {
     objects.length = 0;
 
     const { key, code, platform, banner, ...identity } = game;
+    // The first file has the mark of the whole build in it, so its digest names both.
+    const digest = await hex(start);
     const manifest = {
-        ...identity, fastFloat: false, gpu: true, graphics: facts.graphics, handle: key, playStart: await hex(start),
-        playCode: whole && await hex(new Blob(whole)), play: true, site: true,
+        ...identity, fastFloat: false, gpu: true, graphics: facts.graphics, handle: key, playStart: digest,
+        playCode: whole && digest, play: true, site: true,
     };
     tell("Saving the game");
-    await keep(folder, `build-${key}-start.wasm`, [start]);
-    if (whole) await keep(folder, `build-${key}-code.wasm`, whole);
-    await keep(folder, `build-${key}.json`, [encoder.encode(JSON.stringify(manifest))]);
-    // Earlier versions of the site kept one file.
-    await folder.removeEntry(`build-${key}.wasm`).catch(() => {});
+    await keepBuild(folder, key, manifest, start, whole);
     if (keepDisc) await keep(folder, `title-${key}`, pieces(file), at => tell("Saving the disc", at / file.size));
     return { game, version: facts.version };
 }
