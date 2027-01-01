@@ -109,6 +109,9 @@ for code, (width, glyph) in drawn.items():
     name = f"uni{code:04X}"; order.append(name); font["glyf"].glyphs[name] = glyph; glyph.recalcBounds(font["glyf"])
     font["hmtx"][name] = (width, glyph.xMin)
     for table in font["cmap"].tables: table.cmap[code] = name
+# full-width letters, digits and space, which titles use for numbers, look like the ordinary ones
+for table in font["cmap"].tables:
+    if table.format in (4, 12): table.cmap.update({0x3000: letters[0x20], **{code + 0xFEE0: letters[code] for code in range(0x21, 0x7F)}})
 font.setGlyphOrder(order); font["glyf"].glyphOrder = order
 for n in font["name"].names:
     if n.nameID in (1, 3, 4, 6): n.string = NAME.replace(" ", "") if n.nameID == 6 else NAME
