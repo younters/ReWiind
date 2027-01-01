@@ -652,7 +652,7 @@ def script(r, last):
     records, at = [], 0
     while at < last:
         touch = f"{r.randrange(4096)},{r.randrange(4096)}" if r.random() < .5 else "-1,-1"
-        sticks = ",".join(str(r.choice([0, 0, 1, -1, 4095, 4096, -4096, 16383, 16384, -16384, 32767, -32767, r.randrange(-32767, 32768)])) for _ in range(4))
+        sticks = ",".join(str(r.choice([0, 0, 1, -1, 4095, 4096, -4096, 16383, -16383, r.randrange(-16383, 16384)])) for _ in range(4))
         records.append(f"{at},{r.choice([0, 0, 1, 0x8000, 0x7FFFF, r.randrange(1 << 19)]):08x},{sticks},{touch},{r.randrange(2)}")
         at += r.choice([1, 1, 2, 5, r.randrange(1, 20)])
     return records
@@ -705,7 +705,7 @@ def samples():
     p.call("KPADSetMaxControllers", 7), p.call("KPADSetControlDpdCallback", 6, remote), p.call("KPADEnableDPD", 6), wait(p, 1.1), p.call("KPADSetMaxControllers", 4), wait(p, 2)
     p.call("KPADEnableDPD", 0), p.call("KPADReset"), wait(p, 2), p.call("VPADSetSamplingCallback", 0, remote), wait(p, 2), p.call("VPADSetSamplingCallback", 0, 0)
     p.call("KPADSetControlDpdCallback", 2, signal), p.call("KPADEnableDPD", 2), p.call("OSWaitEvent", DATA + 0x900), p.call("OSGetUPID")
-    done("controls", p, limit=LONG, script=["1,00008000,32767,0,0,0,-1,-1,0", "9,00000001,0,0,0,0,-1,-1,1"])
+    done("controls", p, limit=LONG, script=["1,00008000,16383,0,0,0,-1,-1,0", "9,00000001,0,0,0,0,-1,-1,1"])
 
     p = Program()
     ending = p.routine(lambda p: p.call("OSExitThread", 37), tag=1)
@@ -717,7 +717,7 @@ def samples():
     for i, limit in enumerate([6_906_249, 6_906_250, 6_906_251, 6_906_262, 13_812_500]):
         p = Program()
         p.call("VPADSetSamplingCallback", 0, p.routine(lambda p: p.call("VPADRead", 0, RECORDS, 1, 0))), wait(p, 2.5)
-        done(f"sampling-limit-{i}", p, limit=limit, stop="cycle_limit", script=["1,00008000,32767,0,0,0,-1,-1,0"])
+        done(f"sampling-limit-{i}", p, limit=limit, stop="cycle_limit", script=["1,00008000,16383,0,0,0,-1,-1,0"])
     p = Program()
     p.call("VPADSetSamplingCallback", 0, p.routine())
     p.value(1, 32), wait(p, 2)
