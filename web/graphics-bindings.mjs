@@ -186,4 +186,8 @@ export class Graphics {
     box() {
         return job(id => exports.rewiind_gpu_box(id));
     }
+
+    pixels() {
+        return job(id => exports.rewiind_gpu_pixels(id));
+    }
 }

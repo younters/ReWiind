@@ -1,7 +1,7 @@
 import { pipelineCache } from "./pipeline-cache.mjs";
 import {
-    APPLY_DISPLAY, BOX, CAPTURE, COMMANDS, CONFIGURE, COPY, FIELD, PAUSE_DISPLAY, PEEK, PREPARE_DISPLAY,
-    PREPARE_START, RESET, WINDOW_FIELD, graphicsRing,
+    APPLY_DISPLAY, BOX, CAPTURE, COMMANDS, CONFIGURE, COPY, FIELD, PAUSE_DISPLAY, PEEK, PIXELS,
+    PREPARE_DISPLAY, PREPARE_START, RESET, WINDOW_FIELD, graphicsRing,
 } from "./graphics-ring.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { ADVANCE_US, PERIOD_US, REFRESH_US, showAdvance, wake } from "./shared.mjs";
@@ -197,6 +197,8 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
                 await reply(renderer.copy(bytes));
             } else if (kind === BOX) {
                 await reply(renderer.box());
+            } else if (kind === PIXELS) {
+                await reply(renderer.pixels());
             } else if (kind === WINDOW_FIELD) {
                 renderer.window_field(bytes);
             } else if (kind === PREPARE_START || kind === PREPARE_DISPLAY) {
