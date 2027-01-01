@@ -1,0 +1,322 @@
+/// The pixel engine's bounding box (spec 02b section 4.1) from a GPU. No back end counts pixels by place, so while
+/// a program measures, each batch is first drawn into a texture of marks: the same shaders, which drop the same pixels, and the
+/// same depth test, but each pixel that passes only leaves a mark. A read looks for the outermost marks.
+///
+/// That pass leaves the depth as it is, and still marks every pixel that counts: only a pixel that counts changes the
+/// depth, so where any counts, the first one passed the test against the depth from before the batch. Clears and direct
+/// writes do change it, so a marked draw after one begins another batch.
+namespace gpu
+
+/// For so many fields after the last write or read of the box its draws leave marks. Every program sets the box as it starts, and
+/// few ever read it.
+priv const MARKED_FIELDS: u32 = 30
+
+struct Measure {
+    /// What was read of the marks so far.
+    box: render.PixelBox = render.PixelBox {}
+    /// Whether left and right, or top and bottom, hold whole areas of draws that left no marks.
+    rough: [bool; 2] = [false; 2]
+    marking: bool = false
+    fields: u32 = 0
+    marks: Option<Image> = .None
+    /// Where this measurement may have left marks, and where nobody has looked for them yet. In EFB pixels, like `stale`.
+    marked: gfx.Rect = gfx.Rect { width: 0, height: 0 }
+    unread: gfx.Rect = gfx.Rect { width: 0, height: 0 }
+    /// Where the texture still has the marks of an earlier one.
+    stale: gfx.Rect = gfx.Rect { width: 0, height: 0 }
+    /// Which halves of the box were set after the unread marks were made.
+    newer: [bool; 2] = [false; 2]
+    slot: Option<gfx.ReadSlot> = .None
+    /// The slot of the browser, for the whole texture.
+    transfer: Option<Transfer> = .None
+}
+
+priv const NOWHERE: gfx.Rect = gfx.Rect { width: 0, height: 0 }
+
+/// The marks made so far mean nothing any more.
+priv fn Measure.forget_marks(mut m: Measure) {
+    m.stale = m.stale.around(m.marked)
+    m.marked = NOWHERE
+    m.unread = NOWHERE
+    m.newer = [false; 2]
+}
+
+fn Measure.reset(mut m: Measure) {
+    m.forget_marks()
+    m.box = render.PixelBox {}
+    m.rough = [false; 2]
+    m.marking = false
+}
+
+/// The program sets one half of the box.
+priv fn Measure.write(mut m: Measure, down: bool, value: u32) {
+    let half: u64 = if down { 1 } else { 0 }
+    m.newer[half] = true
+    if m.unread.is_empty() || (m.newer[0] && m.newer[1]) { m.forget_marks() }
+    m.box.write(down, value)
+    m.rough[half] = false
+    m.marking = true
+    m.fields = 0
+}
+
+/// Counts an area of EFB pixels whole.
+priv fn Measure.count_area(mut m: Measure, area: gfx.Rect, scale: u32) {
+    if !m.box.set || area.is_empty() { return }
+    m.box.count(area.x / scale, (area.x + area.width - 1) / scale, area.y / scale, (area.y + area.height - 1) / scale)
+    m.rough = [true; 2]
+}
+
+/// Counts the marks in the unread area. `bytes` has the texture's rows from `origin` on. Like a read of the EFB it looks at
+/// the centre of each guest pixel.
+priv fn Measure.count_marks(mut m: Measure, bytes: [u8], stride: u64, origin: [u32; 2], scale: u32) {
+    let before = m.box
+    let area = m.unread
+    let centre = scale / 2
+    let first = [(area.x + scale - 1 - centre) / scale, (area.y + scale - 1 - centre) / scale]
+    let end = [(area.x + area.width + scale - 1 - centre) / scale, (area.y + area.height + scale - 1 - centre) / scale]
+    for y in first[1]..end[1] {
+        let row = (y * scale + centre - origin[1]).to_u64() * stride
+        let left = first[0]
+        while left < end[0] && is_white(bytes, row + (left * scale + centre - origin[0]).to_u64() * 4) { left += 1 }
+        if left == end[0] { continue }
+        let right = end[0] - 1
+        while is_white(bytes, row + (right * scale + centre - origin[0]).to_u64() * 4) { right -= 1 }
+        m.box.count(left, right, y, y)
+    }
+    m.unread = NOWHERE
+    m.finish_marks(before)
+}
+
+@inline
+priv fn is_white(bytes: [u8], at: u64) -> bool { std.bytes.load_u32_le(bytes, at) == u32.MAX }
+
+/// What was set after the marks were made stays as it was set.
+priv fn Measure.finish_marks(mut m: Measure, before: render.PixelBox) {
+    if !m.newer[0] && !m.newer[1] { return }
+    for side in 0..4u64 { if m.newer[side / 2] { m.box.sides[side] = before.sides[side] } }
+    m.forget_marks()
+}
+
+priv fn Measure.answer(m: Measure) -> render.PixelBox { render.PixelBox { rough: m.rough[0] || m.rough[1], ..m.box } }
+
+fn Measure.close(mut m: Measure, mut d: Device) needs { gfx.Gpu } {
+    if m.marks is .Some(marks) { d.drop(marks.id) }
+    if m.slot is .Some(slot) { gfx.Gpu.destroy_read_slot(slot) }
+    if m.transfer is .Some(transfer) { transfer.close(mut d) }
+    m.marks = .None
+    m.slot = .None
+    m.transfer = .None
+}
+
+fn Renderer.set_box(mut e: Renderer, mut d: Device, down: bool, value: u32) needs { gfx.Gpu, Workshop } {
+    // The draws so far belong to what was measured before.
+    e.flush(mut d)
+    e.measure.write(down, value)
+}
+
+/// A field ends.
+fn Renderer.age_box(mut e: Renderer, mut d: Device) needs { gfx.Gpu, Workshop } {
+    if !e.measure.marking { return }
+    e.measure.fields += 1
+    if e.measure.fields < MARKED_FIELDS { return }
+    e.flush(mut d)
+    e.measure.marking = false
+}
+
+/// The pipeline that leaves marks for a state's draws.
+priv fn PipelineKey.marking(p: PipelineKey) -> PipelineKey {
+    let own = p.clone()
+    // It must not look at the pixels below, which are marks.
+    own.shader.output.logic = 0
+    own.shader.output.repack = false
+    own.shader.dual_source = false
+    own.depth.write = false
+    own.mask = gfx.WRITE_ALL
+    let nothing = component(.Zero, .Zero, .Add)
+    own.blend = .Some(gfx.BlendState { color: nothing, alpha: nothing })
+    own
+}
+
+/// Makes what the marks of the pending draws need. False if they can leave none.
+fn Renderer.prepare_marks(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu, Workshop } {
+    if !e.measure.marking { return false }
+    if !e.measure.unread.is_empty() && (e.measure.newer[0] || e.measure.newer[1]) {
+        // Only half of the box was set again, so the other half needs the marks from before.
+        if WEB || !e.read_marks(mut d) {
+            let before = e.measure.box
+            let area = e.measure.unread
+            e.measure.count_area(area, e.scale)
+            e.measure.finish_marks(before)
+        }
+    }
+    if e.measure.marks is .None {
+        let desc = gfx.TextureDesc { width: e.colour.desc.width, height: e.colour.desc.height, roles: gfx.TARGET | gfx.ZEROED | gfx.COPY_SOURCE }
+        let .Some(made) = d.try_create(desc) else { return false }
+        e.measure.marks = .Some(made)
+        e.measure.stale = gfx.Rect { width: desc.width, height: desc.height }
+    }
+    let states = std.mem.take(mut e.batch_states)
+    for at in 0..states.len() {
+        // A draw that stores its depth before the alpha test drops pixels can hide pixels that count here.
+        if !states[at].plan.early.is_empty() { e.measure.rough = [true; 2] }
+        let key = states[at].plan.main.marking()
+        states[at].marking = .Some(e.pipeline_for(mut d, key, true, states[at].plan.general, .Main))
+    }
+    e.batch_states = move states
+    true
+}
+
+/// Records the pass in which the pending draws leave their marks. Their vertices and uniforms are in the list already.
+fn Renderer.record_marks(mut e: Renderer, mut d: Device, area: gfx.Rect, vertices: gfx.Span, vertex_bytes: u32, indices: Option<gfx.Span>, index_bytes: u32, uniforms: gfx.Span) needs { gfx.Gpu } {
+    let .Some(marks) = e.measure.marks else { return }
+    let stale = e.measure.stale
+    let white = render.Clear {
+        rect: render.Rect { x: 0, y: 0, width: 0, height: 0 }, colour: [255; 4], colour_mask: true, alpha_mask: true, depth: .None, format: 0
+    }
+    let wipe = e.blit.fill(mut d, 1, white, .Always, stale)
+    e.submission.list.pass(gfx.PassDesc { colour: marks.id, depth: e.depth.id, area: area.around(stale) })
+    if wipe is .Some(fill) { fill.draw(mut e.submission.list, true) }
+    e.submission.list.geometry(vertices, vertex_bytes, indices, index_bytes)
+    let bound: Option<u32> = .None
+    for index in 0..e.draws.len() {
+        let draw = e.draws[index]
+        let at = draw.state.to_u64()
+        e.submission.list.scissor(draw.scissor.shared(area))
+        if bound != Option.Some(draw.state) {
+            let bindings = e.batch_states[at].bindings
+            e.bind_state(bindings, uniforms.chunk)
+            e.submission.list.uniforms(uniforms.offset + e.batch_states[at].uniform_offset)
+            let compare = e.batch_states[at].plan.main.depth.compare
+            e.submission.list.pipeline(e.batch_states[at].marking ?? gfx.Pipeline {}, gfx.DepthState { compare, write: false })
+            bound = .Some(draw.state)
+        }
+        e.submission.list.draw(draw.start, draw.end - draw.start, draw.indexed)
+    }
+    e.submission.list.end_pass()
+    e.measure.stale = NOWHERE
+    e.measure.marked = e.measure.marked.around(area)
+    e.measure.unread = e.measure.unread.around(area)
+}
+
+/// Counts what has been drawn without marks.
+@inline
+fn Renderer.skip_marks(mut e: Renderer, area: gfx.Rect) { if e.measure.box.set { e.measure.count_area(area, e.scale) } }
+
+/// Waits for the unread marks and counts them. False if the GPU did not give them.
+priv fn Renderer.read_marks(mut e: Renderer, mut d: Device) -> bool needs { gfx.Gpu } {
+    let .Some(marks) = e.measure.marks else { return false }
+    let rect = e.measure.unread
+    let stride = (rect.width * 4 + ROW_ALIGNMENT - 1) / ROW_ALIGNMENT * ROW_ALIGNMENT
+    if e.measure.slot is .Some(old) && gfx.Gpu.read_size(old) < stride * rect.height {
+        gfx.Gpu.destroy_read_slot(old)
+        e.measure.slot = .None
+    }
+    let slot = e.measure.slot ?? gfx.Gpu.create_read_slot(stride * rect.height)
+    e.measure.slot = .Some(slot)
+    d.begin_work(mut e.submission)
+    e.submission.list.read(gfx.Read { texture: marks.id, mip: 0, aspect: .All, rect, slot, offset: 0, bytes_per_row: stride })
+    d.push_work(mut e.submission)
+    d.finish_batch(mut e.submission)
+    let .Some(serial) = d.take_submitted(mut e.submission) else { return false }
+    let _ = wait_for_serial(mut d, serial)
+    gfx.Gpu.poll(false)
+    if !(gfx.Gpu.read_state(slot) is .Ready) { return false }
+    let bytes = gfx.Gpu.take_read(slot)
+    e.measure.count_marks(bytes, stride.to_u64(), [rect.x, rect.y], e.scale)
+    true
+}
+
+/// The box as every command so far left it, waiting for the GPU. Native hosts only.
+pub fn Renderer.read_box_wait(mut e: Renderer, mut d: Device) -> Option<render.PixelBox> needs { gfx.Gpu, Workshop } {
+    e.flush_for(mut d, .Readback)
+    e.measure.fields = 0
+    if !e.measure.unread.is_empty() && !e.read_marks(mut d) { return .None }
+    .Some(e.measure.answer())
+}
+
+/// The same for the browser.
+pub struct BoxRequest { priv reads: Option<SlotRequest>, priv wait: SlotWait }
+
+pub fn Renderer.request_box(mut e: Renderer, mut d: Device) -> BoxRequest needs { gfx.Gpu, Workshop } {
+    e.flush_for(mut d, .Readback)
+    d.finish_batch(mut e.submission)
+    e.measure.fields = 0
+    let reads: Option<SlotRequest> = .None
+    if !e.measure.unread.is_empty() && e.measure.marks is .Some(marks) {
+        let reuse: Vec<Transfer> = Vec.new()
+        if e.measure.transfer is .Some(kept) { reuse.push(kept) }
+        e.measure.transfer = .None
+        reads = .Some(SlotRequest.start(mut d, one(marks), one(gfx.Aspect.All), move reuse, 1))
+    }
+    BoxRequest { reads: move reads, wait: SlotWait {} }
+}
+
+pub fn Renderer.step_box(mut e: Renderer, mut d: Device, mut r: BoxRequest) -> Progress<render.PixelBox> needs { gfx.Gpu } {
+    let .Some(taken) = std.mem.replace(mut r.reads, .None) else { return .Done(e.measure.answer()) }
+    let reads = move taken
+    match reads.step(mut d) {
+        .Waiting => {
+            r.reads = .Some(move reads)
+            return .Waiting
+        }
+        .Failed(why) => return .Failed(why.clone())
+        .Done(_) => {}
+    }
+    let transfer = reads.slots[0]
+    match r.wait.step(mut d, transfer) {
+        .Waiting => {
+            r.reads = .Some(move reads)
+            .Waiting
+        }
+        .Failed(why) => {
+            transfer.close(mut d)
+            .Failed(why.clone())
+        }
+        .Done(_) => {
+            let bytes = gfx.Gpu.take_read(transfer.slot)
+            e.measure.transfer = .Some(transfer)
+            e.measure.count_marks(bytes, transfer.stride.to_u64(), [0, 0], e.scale)
+            .Done(e.measure.answer())
+        }
+    }
+}
+
+priv fn marks_at(points: [[u64; 2]], scale: u64) -> Vec<u8> {
+    let bytes = Vec.filled(16 * 16 * 4 * scale * scale, 255u8)
+    for point in points {
+        for y in 0..scale { for x in 0..scale { bytes.put_u32_le(((point[1] * scale + y) * 16 * scale + point[0] * scale + x) * 4, 0) } }
+    }
+    bytes
+}
+
+test "marks are counted by guest pixels at each scale, and only in the half that was not set since" {
+    for scale in 1u32..5 {
+        let whole = gfx.Rect { width: 16 * scale, height: 16 * scale }
+        let stride = (64 * scale).to_u64()
+        let m = Measure {}
+        m.write(false, 0x3ff)
+        m.write(true, 0x3ff)
+        m.unread = whole
+        m.count_marks(marks_at([], scale.to_u64()), stride, [0, 0], scale)
+        assert m.answer().sides == [1023, 0, 1023, 0]
+        m.marked = whole
+        m.unread = whole
+        m.count_marks(marks_at([[3, 8], [9, 5]], scale.to_u64()), stride, [0, 0], scale)
+        assert m.answer().sides == [2, 9, 4, 9] && m.marked == whole
+        // Nothing waits to be read, so the next measurement begins with the first half that is set.
+        m.write(false, 0x3ff)
+        assert m.marked.is_empty() && m.stale == whole && m.answer().sides == [1023, 0, 4, 9]
+        m.write(true, 0x3ff)
+        m.marked = whole
+        m.unread = whole
+        m.write(false, 0x3ff)
+        m.count_marks(marks_at([[3, 8], [9, 5]], scale.to_u64()), stride, [0, 0], scale)
+        assert m.answer().sides == [1023, 0, 4, 9] && m.marked.is_empty() && !m.answer().rough
+        m.count_area(gfx.Rect { x: 2 * scale, y: 2 * scale, width: scale, height: 3 * scale }, scale)
+        assert m.answer().sides == [2, 3, 2, 9] && m.answer().rough
+        m.write(false, 0x3ff)
+        assert m.answer().rough
+        m.write(true, 0x3ff)
+        assert !m.answer().rough
+    }
+}
