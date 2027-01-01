@@ -2,8 +2,8 @@
 import { joinPieces, linkGame } from "./link-game.mjs";
 
 const decoder = new TextDecoder();
-const DISC = 0, MODULE = 1;
-const STEP = 2, COUNT = 3, OBJECT = 4, GAME = 5, HINTED = 6;
+const DISC = 0, MODULE = 1, ORDER = 2;
+const STEP = 2, COUNT = 3, OBJECT = 4, GAME = 5, REGIONS = 6, START = 7, CODE = 8;
 
 /** A fresh compiler. Its memory never shrinks, so each job has its own. */
 async function start(compiler, { files, received }) {
@@ -35,35 +35,46 @@ async function start(compiler, { files, received }) {
 
 /**
  * Compiles every `parts`th object of a game from `part` on. `disc` has a `size` and a synchronous
- * `read(offset, bytes)` that says whether it filled the bytes. Only the first part gives `game`.
+ * `read(offset, bytes)` that says whether it filled the bytes. Only the first part gives `game`, and the `order` in
+ * which it probably needs its regions.
  */
 export async function compilePart(compiler, disc, { channel = false, part = 0, parts = 1, progress = () => {} } = {}) {
     const objects = [];
-    let game, step = "", count = 0;
+    let game, order, step = "", count = 0;
     const run = await start(compiler, {
         files: { [DISC]: disc },
         received(kind, data) {
             if (kind === STEP) step = decoder.decode(data);
             else if (kind === COUNT) count = new DataView(data.buffer, data.byteOffset, 4).getUint32(0, true);
             else if (kind === GAME) game = JSON.parse(decoder.decode(data));
+            else if (kind === REGIONS) order = data.slice();
             else if (kind === OBJECT) objects.push(data.slice());
             progress({ step, done: objects.length, count });
         },
     });
     run(exports => exports.rewiind_compile(Number(channel), part, parts));
-    return { game, objects };
+    return { game, order, objects };
 }
 
-/** Links the objects of all parts and marks the rare branches. Gives the finished module's bytes. */
-export async function finishGame(compiler, base, room, objects) {
+/**
+ * Links the objects of all parts and cuts the module in the two files of a Play build (docs/web.md): `start`, and `code`
+ * in pieces, unless `start` has all of it.
+ */
+export async function finishGame(compiler, base, room, objects, order) {
     const linked = joinPieces(linkGame(base, room, objects));
-    let hinted;
+    const file = bytes => ({ size: bytes.length, read: (offset, output) => { output.set(bytes.subarray(offset, offset + output.length)); return true; } });
+    let begun, code;
     const run = await start(compiler, {
-        files: {
-            [MODULE]: { size: linked.length, read: (offset, output) => { output.set(linked.subarray(offset, offset + output.length)); return true; } },
+        files: { [MODULE]: file(linked), [ORDER]: file(order) },
+        received(kind, data) {
+            if (kind === START) begun = data.slice();
+            else if (kind === CODE) {
+                // Behind its own part comes this one of the module.
+                const range = new DataView(data.buffer, data.byteOffset);
+                code = [data.slice(16), linked.subarray(Number(range.getBigUint64(0, true)), Number(range.getBigUint64(8, true)))];
+            }
         },
-        received(kind, data) { if (kind === HINTED) hinted = data.slice(); },
     });
-    run(exports => exports.rewiind_hint());
-    return hinted;
+    run(exports => exports.rewiind_split());
+    return { start: begun, code };
 }

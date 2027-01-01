@@ -96,5 +96,5 @@ export async function prepare(title, tell) {
 export async function remove(key) {
     await removeGame(`title-${key}`);
     const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(folderName, { create: true });
-    for (const ending of ["wasm", "json"]) await folder.removeEntry(`build-${key}.${ending}`).catch(() => {});
+    for (const ending of [".wasm", "-start.wasm", "-code.wasm", ".json"]) await folder.removeEntry(`build-${key}${ending}`).catch(() => {});
 }

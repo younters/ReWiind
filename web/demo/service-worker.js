@@ -9,7 +9,12 @@ const HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp",
     "Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
 };
-const BUILT = { "build.json": ["json", "application/json"], "rewiind-game.wasm": ["wasm", "application/wasm"] };
+const BUILT = {
+    "build.json": [".json", "application/json"], "rewiind-game-play-start.wasm": ["-start.wasm", "application/wasm"],
+    "rewiind-game-play-code.wasm": ["-code.wasm", "application/wasm"],
+    // What earlier versions of the site built.
+    "rewiind-game.wasm": [".wasm", "application/wasm"],
+};
 
 // A copy of the site, for playing without the internet. Without room for it the site works all the same.
 async function copy() {
@@ -48,7 +53,7 @@ async function built(key, name) {
     try {
         const root = await navigator.storage.getDirectory();
         const folder = await root.getDirectoryHandle("rewiind-games");
-        const file = await (await folder.getFileHandle(`build-${key}.${ending}`)).getFile();
+        const file = await (await folder.getFileHandle(`build-${key}${ending}`)).getFile();
         return new Response(file, {
             headers: { ...HEADERS, "Content-Type": type, "Content-Length": String(file.size), "Cache-Control": "no-store" },
         });

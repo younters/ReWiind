@@ -25,7 +25,7 @@ const seconds = since => ((performance.now() - since) / 1000).toFixed(2) + " s";
 mkdirSync(out, { recursive: true });
 
 const began = performance.now();
-let game, step;
+let game, order, step;
 const objects = [];
 for (let part = 0; part < Number(parts); part++) {
     const made = await compilePart(compiler, disc, {
@@ -35,15 +35,17 @@ for (let part = 0; part < Number(parts); part++) {
         },
     });
     game ??= made.game;
+    order ??= made.order;
     objects.push(...made.objects);
 }
 closeSync(file);
 objects.forEach((object, index) => writeFileSync(join(out, `object${index}.o`), object));
 const linking = performance.now();
-const module = await finishGame(compiler, base, room, objects);
-writeFileSync(join(out, "rewiind-game.wasm"), module);
+const { start, code } = await finishGame(compiler, base, room, objects, order);
+writeFileSync(join(out, "rewiind-game-play-start.wasm"), start);
+if (code) writeFileSync(join(out, "rewiind-game-play-code.wasm"), Buffer.concat(code));
 writeFileSync(join(out, "game.json"), JSON.stringify(game, null, 1) + "\n");
-console.error(`${seconds(began)}  linked in ${seconds(linking)}: ${module.length} bytes`);
-if (!WebAssembly.validate(module)) await WebAssembly.compile(module);
+console.error(`${seconds(began)}  linked in ${seconds(linking)}: ${start.length} and ${code ? code[0].length + code[1].length : 0} bytes`);
+for (const module of code ? [start, Buffer.concat(code)] : [start]) if (!WebAssembly.validate(module)) await WebAssembly.compile(module);
 console.log(JSON.stringify(game));
 console.error(`peak ${(process.resourceUsage().maxRSS / 1024).toFixed(0)} MiB`);

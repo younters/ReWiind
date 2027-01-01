@@ -10,7 +10,7 @@ const tell = (step, part) => {
     if (now !== told) postMessage({ step, part });
     told = now;
 };
-const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), own => own.toString(16).padStart(2, "0")).join("");
+const hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes instanceof Blob ? await bytes.arrayBuffer() : bytes)), own => own.toString(16).padStart(2, "0")).join("");
 
 /** Reads the file at once, as the compiler wants it. Most reads are small and near the last ones. */
 function discOf(file) {
@@ -97,22 +97,25 @@ async function build(file, keepDisc) {
         throw new Error(`Not enough browser storage: this game needs ${gigabytes(wanted)} and ${gigabytes(Math.max(0, quota - usage))} is free.`);
     }
 
-    const { game, objects } = await compilePart(compiler, discOf(file), {
+    const { game, order, objects } = await compilePart(compiler, discOf(file), {
         channel: await isChannel(file),
         progress: ({ step, done, count }) => tell(step, count ? done / count : undefined),
     });
     tell("Linking the game");
-    const module = await finishGame(compiler, base, facts, objects);
+    const { start, code: whole } = await finishGame(compiler, base, facts, objects, order);
     objects.length = 0;
 
     const { key, code, platform, banner, ...identity } = game;
     const manifest = {
-        ...identity, fastFloat: false, gpu: true, graphics: facts.graphics, handle: key, module: await hex(module),
-        play: true, site: true,
+        ...identity, fastFloat: false, gpu: true, graphics: facts.graphics, handle: key, playStart: await hex(start),
+        playCode: whole && await hex(new Blob(whole)), play: true, site: true,
     };
     tell("Saving the game");
-    await keep(folder, `build-${key}.wasm`, [module]);
+    await keep(folder, `build-${key}-start.wasm`, [start]);
+    if (whole) await keep(folder, `build-${key}-code.wasm`, whole);
     await keep(folder, `build-${key}.json`, [encoder.encode(JSON.stringify(manifest))]);
+    // Earlier versions of the site kept one file.
+    await folder.removeEntry(`build-${key}.wasm`).catch(() => {});
     if (keepDisc) await keep(folder, `title-${key}`, pieces(file), at => tell("Saving the disc", at / file.size));
     return { game, version: facts.version };
 }
