@@ -213,6 +213,15 @@ def cleared():
         p.gx("DrawEx", 4, 12, 13, 1), p.gx("QueryEnd", 0, shaders.QUERY), show(p), p.done(f"cleared-{name}")
 
 
+def blended():
+    """Mix colours in targets of 32-bit numbers."""
+    for form in (0x80E, 0x81E, 0x823):
+        for name, source, last, how in (("over", 4, 5, 0), ("add", 1, 1, 0), ("most", 1, 1, 3)):
+            p = Scene(form=form, depth=0)
+            p.gx("SetColorControl", 0xCC, 1, 0, 1), p.gx("SetBlendControl", 0, source, last, how, 0, source, last, how)
+            p.pixel(shaders.export(0, 0, 0, end=True)), p.shown(("DrawEx", 4, 9, 4, 1), ("DrawEx", 4, 12, 13, 1)), p.done(f"blended-{form:x}-{name}")
+
+
 def wide():
     """Lines with a width, alone and in chains, with flat colours, another facing and a program that turns polygons away."""
     for name, draw, width in (("list", (2, 8, 4, 1), 2), ("strip", (3, 6, 4, 1), 5), ("loop", (18, 5, 9, 1), 3), ("instances", (2, 6, 20, 2), 8)):
@@ -521,7 +530,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, blended, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
