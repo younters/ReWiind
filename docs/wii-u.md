@@ -38,7 +38,7 @@ Both commands write one JSON object on success. Execution reports the stop reaso
 | `--observe-cycles START:COUNT` | Record single steps in the report file. |
 | `--png FOLDER N,N` | Save the numbered frames of both screens. |
 | `--vpad-state RECORD` | Add one recorded GamePad state. |
-| `--wiimote-state RECORD` | Add one recorded state of a Wii Remote, or `SAMPLE,CHANNEL,none` for none: `SAMPLE,CHANNEL,KIND`, then the buttons as a hexadecimal number and up to eight numbers for the acceleration, the turning and the pointer. `KIND` is `core`, `nunchuk` or `classic`, or `plus`, `plus+nunchuk` or `plus+classic` with MotionPlus. |
+| `--wiimote-state RECORD` | Add one recorded state of a Wii Remote, or `SAMPLE,CHANNEL,none` for none: `SAMPLE,CHANNEL,KIND`, then the buttons as a hexadecimal number and up to eight numbers for the acceleration, the turning and the pointer. `KIND` is `core`, `nunchuk` or `classic`, `plus`, `plus+nunchuk` or `plus+classic` with MotionPlus, or `pro` for a Pro Controller, which takes two more numbers for its right stick. |
 
 Outputs must lie outside the title's own folder.
 
