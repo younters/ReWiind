@@ -36,12 +36,16 @@ struct Plan {
     compared: Option<Compared>
     /// The bytes of one iteration of a fill loop.
     pattern: Vec<u8>
+    /// Where a copy would have read under a pending frame copy: why it failed with `PendingCopy`.
+    pending: Option<(u32, u32)>
+    /// Only to find what the routine reads, so how much time there is does not matter.
+    looking: bool = false
 }
 
 fn Plan.new() -> Plan {
     Plan {
         cpu: ppc.Cpu.new(), context: Context { mode: 0, spans: [], path: [] }, effects: [], instructions: 0, interval: 0
-        work: Work {}, compared: .None, pattern: []
+        work: Work {}, compared: .None, pattern: [], pending: .None
     }
 }
 
@@ -66,6 +70,7 @@ fn Plan.begin(mut plan: Plan, cpu: ppc.Cpu, interval: u16) {
     plan.work = Work { calls: 1 }
     plan.compared = .None
     plan.pattern.clear()
+    plan.pending = .None
 }
 
 fn Plan.retire(mut plan: Plan, count: u32, backward: bool) {
@@ -206,6 +211,99 @@ fn Machine.loop_span<S: render.Sink>(
     fail .Region
 }
 
+/// Finishes the frame copies under everything that a loop reads from here to its end. Compiled loads do not look for them,
+/// so a routine may neither run at once nor go on as guest code before this. Returns whether there were any.
+fn Machine.settle_sources<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, routine: Routine) -> bool needs { gx.Answers } {
+    if !machine.devices.copies_pending() { return false }
+    let .Some(proof) = routine.proof else { return false }
+    if proof.operation == .Fill { return false }
+    let .Some((effective, size)) = (try proof.kernels[0].reads(cpu)).ok() else { return false }
+    machine.settle_reads(cpu, effective, size)
+}
+
+/// The same for a function that cannot run at once for this reason. That it has a loop that copies does not make it a copy
+/// from r4 of r5 bytes: r5 can be anything, and a span up to the end of memory would finish every copy there is. So the
+/// plan tells what its loops read.
+fn Machine.settle_function<S: render.Sink>(
+    mut machine: Machine<S>, cpu: ppc.Cpu, deadline: u64, routine: Routine, reason: Reason, mut plan: Plan
+) -> bool needs { gx.Answers } {
+    if !machine.devices.copies_pending() { return false }
+    let .Some(proof) = routine.proof else { return false }
+    if proof.operation == .Fill { return false }
+    // For any other reason the plan has failed beside the copies, and its loops look for themselves.
+    if reason != .PendingCopy && reason != .Observation && reason != .TooLittleWork && reason != .Disabled { return false }
+    let size = cpu.gpr[5]
+    if proof.operation == .Compare {
+        return (machine.reads_pending(cpu, cpu.gpr[3], size) || machine.reads_pending(cpu, cpu.gpr[4], size))
+            && machine.settle_compared(cpu, cpu.gpr[3], cpu.gpr[4], size)
+    }
+    if reason != .PendingCopy && !machine.reads_pending(cpu, cpu.gpr[4], size) { return false }
+    let found = false
+    plan.looking = true
+    while machine.function_refused(cpu, deadline, routine, mut plan) == .Some(.PendingCopy) {
+        let .Some((effective, bytes)) = plan.pending else { break }
+        if machine.settle_reads(cpu, effective, bytes) { found = true }
+        // The renderer can have lost a copy.
+        if machine.reads_pending(cpu, effective, bytes) { break }
+    }
+    plan.looking = false
+    found
+}
+
+/// Finishes the frame copies under two runs of bytes as far as a comparison reads them: to the first difference.
+fn Machine.settle_compared<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, left: u32, right: u32, size: u32) -> bool needs { gx.Answers } {
+    let found = false
+    let at: u32 = 0
+    while at < size {
+        let (a, b) = (left.to_u64() + at.to_u64(), right.to_u64() + at.to_u64())
+        if a > 0xffff_ffff || b > 0xffff_ffff { break }
+        let (a, b) = (a.to_u32(), b.to_u32())
+        // Within a page both ways, so each piece lies in one place.
+        let piece = least(least(size - at, PIECE - a % PIECE), PIECE - b % PIECE)
+        if machine.settle_reads(cpu, a, piece) { found = true }
+        if machine.settle_reads(cpu, b, piece) { found = true }
+        let .To { physical: x, .. } = machine.translate(cpu, a, .Load, true) else { break }
+        let .To { physical: y, .. } = machine.translate(cpu, b, .Load, true) else { break }
+        if !machine.devices.cx.memory.holds(x, piece.to_u64()) || !machine.devices.cx.memory.holds(y, piece.to_u64()) { break }
+        if unequal_at(machine.devices.cx.memory.bytes(x, piece.to_u64()), machine.devices.cx.memory.bytes(y, piece.to_u64())).is_some() { break }
+        at += piece
+    }
+    found
+}
+
+priv const PIECE: u32 = 256
+
+/// Whether a frame copy is pending under these bytes, as far as they are main memory.
+fn Machine.reads_pending<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, effective: u32, size: u32) -> bool {
+    let end = least(effective.to_u64() + size.to_u64(), 0xffff_ffff).to_u32()
+    let at = effective
+    while at < end {
+        let step = machine.mapping_chunk(cpu, at, end)
+        let .To { physical, .. } = machine.translate(cpu, at, .Load, true) else { break }
+        if machine.devices.copy_overlaps(physical, step.to_u64()) { return true }
+        if !machine.devices.cx.memory.holds(physical, step.to_u64()) { break }
+        at += step
+    }
+    false
+}
+
+fn Machine.settle_reads<S: render.Sink>(mut machine: Machine<S>, cpu: ppc.Cpu, effective: u32, size: u32) -> bool needs { gx.Answers } {
+    let end = least(effective.to_u64() + size.to_u64(), 0xffff_ffff).to_u32()
+    let at = effective
+    let found = false
+    while at < end {
+        let step = machine.mapping_chunk(cpu, at, end)
+        let .To { physical, .. } = machine.translate(cpu, at, .Load, true) else { break }
+        if !machine.devices.cx.memory.holds(physical, step.to_u64()) { break }
+        if machine.devices.copy_overlaps(physical, step.to_u64()) {
+            machine.await_copies(cpu, physical, step.to_u64())
+            found = true
+        }
+        at += step
+    }
+    found
+}
+
 /// Compares two runs of bytes. Returns how many it looked at, and how the last ones differ.
 fn Machine.compare_memory<S: render.Sink>(
     machine: Machine<S>, cpu: ppc.Cpu, mut spans: Vec<SpanKey>, left: u32, right: u32, size: u32
@@ -245,7 +343,7 @@ fn Machine.memory_word<S: render.Sink>(machine: Machine<S>, physical: u32, width
 fn Machine.plan_function<S: render.Sink>(
     machine: Machine<S>, cpu: ppc.Cpu, deadline: u64, routine: Routine, mut plan: Plan
 ) fails { Reason } {
-    if machine.is_observed() || machine.flow.limits_dirty { fail .Observation }
+    if !plan.looking && (machine.is_observed() || machine.flow.limits_dirty) { fail .Observation }
     let .Some(proof) = routine.proof else { fail .Structure }
     plan.begin(cpu, machine.flow.interval)
     for _ in 0..MAX_SLOTS {
@@ -353,7 +451,7 @@ fn Machine.plan_kernel<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, proof:
     let skipped = (count - 1) * body
     // The time comes before any look at the memory.
     let end = machine.flow.time.saturating_add((plan.instructions + skipped + body).to_u64() * machine.cost())
-    if end >= machine.flow.back_limit { fail .Observation }
+    if end >= machine.flow.back_limit && !plan.looking { fail .Observation }
     let (effective, size) = kernel.destination.bounds(plan.cpu, count)?
     let descending = kernel.descends()
     let copy: Option<Effect> = .None
@@ -367,7 +465,10 @@ fn Machine.plan_kernel<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, proof:
     } else if kernel.operation == .Copy {
         let .Some(from) = kernel.source else { fail .Inputs }
         let (source_effective, _) = from.bounds(plan.cpu, count)?
-        let source = machine.settled_span(cpu, mut plan.context.spans, source_effective, size, false)?
+        let source = try { machine.settled_span(cpu, mut plan.context.spans, source_effective, size, false)? } catch { error => {
+            if error == .PendingCopy { plan.pending = .Some((source_effective, size)) }
+            fail error
+        } }
         let physical = machine.settled_span(cpu, mut plan.context.spans, effective, size, true)?
         let crosses = overlap(physical, size, source, size)
         // Within an iteration wider loads and stores could depend on each other.
@@ -584,6 +685,7 @@ fn Machine.compare_function<S: render.Sink>(
 /// slice when it is, so the next iteration runs as guest code and meets the service.
 fn Machine.plan_loop<S: render.Sink>(machine: Machine<S>, cpu: ppc.Cpu, routine: Routine, budget: u64, mut plan: Plan) fails { Reason } {
     let .Some(proof) = routine.proof else { fail .Structure }
+    if !proof.kernels[0].runs_alone() { fail .Structure }
     plan.begin(cpu, machine.flow.interval)
     plan.cpu.pc = routine.entry
     let total = proof.kernels[0].iterations(plan.cpu)?
