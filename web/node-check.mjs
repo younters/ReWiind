@@ -1,15 +1,17 @@
-import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { instantiate } from "./machine.mjs";
 
 const [disc, prefix, ...args] = process.argv.slice(2);
 if (!disc || !prefix || args.length % 2) {
-    throw new Error("Usage: node node-check.mjs DISC OUTPUT_PREFIX [--input FILE] [--config FILE] [--cycles N] [--frames N]");
+    throw new Error("Usage: node node-check.mjs DISC OUTPUT_PREFIX [--input FILE] [--config FILE] [--cycles N] [--frames N] [--code-at FIELD]");
 }
 const root = resolve(disc);
 const directory = statSync(root).isDirectory();
 const channel = !directory && root.toLowerCase().endsWith(".wad");
 const options = { directory, channel, frame_hashes: true, capture: true };
+// Runs the Play build of a site's title: with its first file, and from this field on with the second (docs/web.md).
+let codeAt;
 for (let i = 0; i < args.length; i += 2) {
     const [name, value] = args.slice(i, i + 2);
     if (name === "--input") {
@@ -24,6 +26,7 @@ for (let i = 0; i < args.length; i += 2) {
     if (!Number.isSafeInteger(number) || number < 0) throw new Error("Expected a non-negative integer");
     if (name === "--cycles" || name === "--max-cycles") options.max_cycles = number;
     else if (name === "--frames") options.frames = number;
+    else if (name === "--code-at") codeAt = number;
     else throw new Error(`Unknown option ${name}`);
 }
 if (options.max_cycles === undefined && options.frames === undefined) options.frames = 60;
@@ -61,7 +64,11 @@ const source = {
 };
 
 const compileStart = performance.now();
-const module = await WebAssembly.compile(readFileSync(new URL("rewiind-game.wasm", import.meta.url)));
+const read = name => WebAssembly.compile(readFileSync(new URL(name, import.meta.url)));
+const module = await read(codeAt === undefined ? "rewiind-game.wasm" : "rewiind-game-play-start.wasm");
+// A small game has all its code in the first file.
+const more = "rewiind-game-play-code.wasm";
+const code = codeAt !== undefined && existsSync(new URL(more, import.meta.url)) ? await read(more) : undefined;
 const compileMs = performance.now() - compileStart;
 const machine = await instantiate(module, source, options, {
     send(kind, bytes) {
@@ -72,7 +79,13 @@ const machine = await instantiate(module, source, options, {
 const startMemoryBytes = machine.memoryBytes();
 const started = performance.now();
 try {
-    while (machine.step()) {}
+    for (let whole = !code; ;) {
+        if (!whole && machine.metric(3) >= codeAt) {
+            await machine.complete(code);
+            whole = true;
+        }
+        if (!machine.step()) break;
+    }
 } finally {
     const runMs = performance.now() - started;
     machine.finish();

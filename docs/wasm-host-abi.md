@@ -1,6 +1,6 @@
 # WebAssembly host interface
 
-ReWiind’s [web build](web.md) translates the game directly into WebAssembly and links it with the runtime. A single-game build writes `rewiind-game.wasm`. A library built with `--site` and `--play` also includes `rewiind-game-play.wasm` for the optimized version.
+ReWiind’s [web build](web.md) translates the game directly into WebAssembly and links it with the runtime. A single-game build writes `rewiind-game.wasm`. A library built with `--site` and `--play` also includes the optimized version as [two files](web.md#how-a-game-starts), `rewiind-game-play-start.wasm` and `rewiind-game-play-code.wasm`.
 
 Two hosts can load a game module.
 
@@ -14,7 +14,7 @@ The tables below describe calls between the module and its host. The [C declarat
 | | |
 | --- | --- |
 | Target | `wasm32-unknown-unknown`, `+simd128,+bulk-memory`, no threads, no atomics |
-| Memory | One linear memory, **defined and exported** by the module as `memory`. Not shared. It only grows |
+| Memory | One linear memory, **defined and exported** by the module as `memory`. Not shared. It only grows. `rewiind-game-play-code.wasm` imports the memory of the first file as `rewiind.memory` and has no data of its own. Both have a custom section, `rewiind.pair`, which is the same only for files of one build |
 | Threads | The module is single-threaded. All exports are called from one host thread, never reentrantly except as noted |
 | Imports | Only `rewiind.*` (below). No WASI, no `env`, no JavaScript glue |
 | Panics | Abort with `unreachable`. The host treats a trap as a fatal stop |
@@ -107,6 +107,7 @@ The page provides input and requests work through [these exports](../blood/pkg/w
 | `rewiind_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, −1 error |
 | `rewiind_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 resume a saved state |
 | `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle cycles skipped |
+| `rewiind_complete()` | Call it on an instance of the second file, made with the memory of the first, before anything else. The run goes on with all code. If it fails, the first instance can go on |
 | `rewiind_warm_profile()` | Warm the direct regions when the build supplies a profile |
 | `rewiind_real_remote`, `rewiind_real_poll`, `rewiind_calibrate`, `rewiind_observe`, `rewiind_display_aspect` | Page menus and calibration |
 

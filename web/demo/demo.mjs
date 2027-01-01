@@ -1,4 +1,5 @@
 // The home page of a site that builds games in the browser (docs/web-demo.md): what it does in place of a server.
+import { removeBuild } from "./built-games.mjs";
 import { addedGames, gameFile, keepEntry, removeGame } from "./library.mjs";
 import { download, libraryWithSamples, readCatalog } from "./samples.mjs";
 export { sampleBanner } from "./samples.mjs";
@@ -96,5 +97,5 @@ export async function prepare(title, tell) {
 export async function remove(key) {
     await removeGame(`title-${key}`);
     const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(folderName, { create: true });
-    for (const ending of ["wasm", "json"]) await folder.removeEntry(`build-${key}.${ending}`).catch(() => {});
+    await removeBuild(folder, key);
 }
