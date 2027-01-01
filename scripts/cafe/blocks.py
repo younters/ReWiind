@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -32,8 +33,8 @@ SPECIAL = [0, 1 << 63, 0x3FF0000000000000, 0xBFF8000000000000, 0x7FF000000000000
 class Body:
     """Random instructions. r24 to r27 hold data addresses, r28 counts, r29 to r31 are left alone."""
 
-    def __init__(self, dice, odd):
-        self.dice, self.odd = dice, odd
+    def __init__(self, dice, odd, status):
+        self.dice, self.odd, self.status = dice, odd, status
 
     def target(self):
         return self.dice.randrange(3, 24)
@@ -111,7 +112,7 @@ class Body:
 
     def float(self):
         d, a, b = (self.dice.randrange(32) for _ in range(3))
-        rc = self.dice.random() < 0.1
+        rc = self.status and self.dice.random() < 0.1
         return [self.dice.choice([
             lambda: 63 << 26 | d << 21 | self.operands(FLOAT) | rc,
             lambda: 59 << 26 | d << 21 | self.operands(FLOAT[:-1]) | rc,
@@ -123,9 +124,9 @@ class Body:
             lambda: 4 << 26 | (d & 7) << 23 | a << 16 | b << 11 | self.dice.choice([0, 32, 64, 96]) << 1,
             lambda: 63 << 26 | d << 21 | b << 11 | self.dice.choice([40, 72, 264, 136, 12, 14, 15, 26]) << 1 | rc,
             lambda: 63 << 26 | (d & 7) << 23 | a << 16 | b << 11 | self.dice.choice([0, 32]) << 1,
-            lambda: 63 << 26 | d << 21 | 583 << 1 | rc,
+            lambda: 63 << 26 | d << 21 | (583 << 1 | rc if self.status else b << 11 | 72 << 1),
             lambda: 59 << 26 | d << 21 | b << 11 | 24 << 1 | rc,
-            lambda: 63 << 26 | self.dice.choice([28, 30, 31]) << 21 | self.dice.choice([38, 70, 70, 70]) << 1,
+            lambda: 63 << 26 | self.dice.choice([28, 30, 31]) << 21 | self.dice.choice([38, 70, 70, 70] if self.status or self.odd else [70]) << 1,
         ])()]
 
     def straight(self):
@@ -145,9 +146,14 @@ class Body:
         return [w for part in parts for w in part]
 
 
-def program(dice):
+def program(dice, status):
     data = bytearray(dice.randbytes(SIZE))
     for at in range(0, 0x400, 8):
+        if not status and dice.random() < 0.9:
+            # Most registers start with singles, as in most programs.
+            number = dice.choice([0.0, -0.0, 1.0, -1.0, 2.0 ** -126, 3e38, 1e-44, math.inf]) if dice.random() < 0.2 else dice.uniform(-1e3, 1e3)
+            data[at:at + 8] = struct.pack(">d", struct.unpack(">f", struct.pack(">f", number))[0])
+            continue
         data[at:at + 8] = struct.pack(">Q", dice.choice(SPECIAL) if dice.random() < 0.4 else dice.choice([
             struct.unpack(">Q", struct.pack(">d", dice.uniform(-1e3, 1e3)))[0], dice.getrandbits(64)]))
     kinds = [0, 0, 4, 5, 6, 7]
@@ -174,25 +180,26 @@ def program(dice):
     if dice.random() < 0.06:
         # Sometimes the first turns are fine, and a later one leaves the data.
         code += [0x7C1C0000 | 25 << 21 | 28 << 11 | 266 << 1] if dice.random() < 0.5 else [*load(26, 0x0FFFFFF0)]
-    code += Body(dice, odd and not late).build()
+    code += Body(dice, odd and not late, status).build()
     code += [0x379CFFFF, 0x41820008, 0x48000000 | (4 * start - 4 * (len(code) + 2) & 0x03FFFFFC)]
     # Keep every register, and answer with a digest of all data.
     code += [0xBC7F0000, 0x7C000026, 0x901F0080, 0x7C0102A6, 0x901F0084, 0x7C0902A6, 0x901F0088]
     code += [0xD81F0100 | register << 21 | 8 * register for register in range(32)]
     code += [w for register in range(32) for w in (0x10000420 | register << 21 | register << 16 | register << 11, 0xD81F0200 | register << 21 | 8 * register)]
-    code += [0xFC00048E, 0xD81F0300, 0x38600000, *load(5, DATA - 4), *load(6, SIZE // 4), 0x7CC903A6,
+    code += [0xFC00048E if status else 0xFC000890, 0xD81F0300, 0x38600000, *load(5, DATA - 4), *load(6, SIZE // 4), 0x7CC903A6,
              0x84850004, 0x5463283E, 0x7C632278, 0x38630001 | 0x7F0, 0x4200FFF0, 0x7FC803A6, 0x4E800020]
     return module(code, payload=bytes(data))
 
 
-def compare(exe, folder, seed):
+def compare(exe, folder, seed, status):
+    """Without `status` the program never looks at the result bits of FPSCR, and blocks do not keep them."""
     dice = random.Random(seed)
     path = folder / f"{seed}.rpx"
-    path.write_bytes(program(dice))
+    path.write_bytes(program(dice, status))
     stops, compiled = [], 0
     for limit in [2_000_000, *(dice.randrange(300, 4000) for _ in range(4))]:
         reports = []
-        for extra in (["--interpret"], []):
+        for extra in (["--interpret"], ["--float-status"] if status else []):
             result = subprocess.run([exe, "run", path, "--application", "--max-cycles", str(limit), *extra], capture_output=True, text=True, timeout=60)
             assert result.stdout, (seed, limit, result.stderr)
             reports.append(json.loads(result.stdout))
@@ -210,11 +217,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
     parser.add_argument("--seed", type=int, default=0, help="the first seed")
-    parser.add_argument("--count", type=int, default=400)
+    parser.add_argument("--count", type=int, default=400, help="half of them for each way to treat FPSCR")
     args = parser.parse_args()
     ends, compiled, wrong = {}, 0, 0
     with tempfile.TemporaryDirectory(dir=args.exe.resolve().parent) as folder, ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
-        jobs = [pool.submit(compare, args.exe.resolve(), Path(folder), args.seed + i) for i in range(args.count)]
+        jobs = [pool.submit(compare, args.exe.resolve(), Path(folder), args.seed + i, i % 2 == 0) for i in range(args.count)]
         for job in jobs:
             try:
                 stop, count = job.result()

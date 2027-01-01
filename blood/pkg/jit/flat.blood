@@ -17,11 +17,11 @@ namespace jit
 pub struct Flat {
     pub read: u32
     pub write: u32
-    /// Set if the page after it allows the same, so that an access may cross into that.
-    pub read_on: u32
-    pub write_on: u32
     /// Functions of the system have the addresses below this, and code of the program has none of them.
     pub functions: u32
+    /// Whether blocks keep FR, FI and FPRF of FPSCR, and FPCC after comparisons. Few programs look at them, and without
+    /// them floating-point values stay in registers of the host. Values are the same either way.
+    pub status: bool = true
 }
 
 /// Runs of an address before it is compiled.
@@ -104,8 +104,9 @@ const R_RING_AT: u32 = 24
 
 fn flat_entry_code(layout: Layout, answer: u64) -> EntryCode {
     let a = Assembler.new()
-    a.push_pair(X29, X30, SP, 96)
+    a.push_pair(X29, X30, SP, 160)
     for i in 0u32..5 { a.stp64(19 + i * 2, 20 + i * 2, SP, 16 + i * 16) }
+    for i in 0u32..8 { a.simd_memory(V_STR_D, 8 + i, SP, 96 + i * 8, 8) }
     a.sub64_imm(SP, SP, RING_BYTES + 16)
     a.add64_imm(R_RING, SP, 0)
     a.movz32(R_RING_AT, 0)
@@ -120,7 +121,7 @@ fn flat_entry_code(layout: Layout, answer: u64) -> EntryCode {
     a.ldr64(R_MEM1, R_CHAIN, CHAIN_MEM1)
     a.ldr64(R_WATCHED, R_CHAIN, CHAIN_WATCHED1)
     a.ldr64(R_ADMITTED, R_CHAIN, CHAIN_ADMITTED)
-    a.ldr32(R_MASK, R_CHAIN, CHAIN_MASK)
+    a.find_store_pages(layout.at.fast_mem_mask)
     a.br(X1)
     a.bind(back)
     a.str64(R_ADMITTED, R_CHAIN, CHAIN_ADMITTED)
@@ -129,7 +130,8 @@ fn flat_entry_code(layout: Layout, answer: u64) -> EntryCode {
         let i = 4 - back
         a.ldp64(19 + i * 2, 20 + i * 2, SP, 16 + i * 16)
     }
-    a.pop_pair(X29, X30, SP, 96)
+    for i in 0u32..8 { a.simd_memory(V_LDR_D, 8 + i, SP, 96 + i * 8, 8) }
+    a.pop_pair(X29, X30, SP, 160)
     a.ret()
     let gate = a.position()
     flat_gate(mut a, layout, answer)
@@ -218,14 +220,53 @@ fn Lowering.flat_push(mut c: Lowering, pc: u32, back: Label) {
 
 /// Where a call at `pc` returns to, from a branch at the address in `T4`. This must follow the host's call.
 fn Lowering.flat_back(mut c: Lowering, pc: u32, back: Label) {
-    let target = pc.wrapping_add(4)
     c.a.bind(back)
-    c.exits.push(Exit { target, backward: false, at: c.a.position() })
-    c.a.nop()
-    c.a.mov_imm32(T0, target)
+    c.flat_exit(pc.wrapping_add(4), .None, false)
+}
+
+/// An exit to a known address, from the branch at `branch` or the one in `T4`. Until it leads to a block it goes to code
+/// that ends the chain.
+fn Lowering.flat_exit(mut c: Lowering, target: u32, branch: Option<u32>, call: bool) {
+    let leave = c.a.label()
+    c.exits.push(Exit { target, backward: false, at: c.a.position(), call })
+    c.leaves.push(leave)
+    c.a.b(leave)
+    c.stubs.push(.ChainEnd(ChainEnd { label: leave, target: .Some(target), branch }))
+}
+
+/// Ends the chain at a known address or the one in `T0`, from the branch at a known address or the one in `T4`.
+@derive(Copy)
+struct ChainEnd { label: Label, target: Option<u32>, branch: Option<u32>, returns: bool = false }
+
+fn Lowering.finish_end(mut c: Lowering, s: ChainEnd) {
+    c.a.bind(s.label)
+    if s.returns { return c.flat_leave_for_register(s.branch ?? 0) }
+    if s.target is .Some(target) { c.a.mov_imm32(T0, target) }
     c.a.str32(T0, R_RECORD, c.at.pc)
+    if s.branch is .Some(branch) { c.a.mov_imm32(T4, branch) }
     c.a.str32(T4, R_CHAIN, CHAIN_LAST_PC)
     c.flat_end_block()
+}
+
+/// Ends the chain at the top of a loop.
+@derive(Copy)
+struct LoopEnd { label: Label, branch: u32, changed: Changed }
+
+fn Lowering.finish_loop_end(mut c: Lowering, s: LoopEnd) {
+    c.a.bind(s.label)
+    c.give_back(c.length)
+    c.store_changed(s.changed)
+    c.end_chain(c.start, s.branch)
+}
+
+/// The ways out in the middle follow the main path, as they are taken often.
+fn Lowering.finish_side_exits(mut c: Lowering) {
+    for i in 0..c.stubs.len() {
+        if c.stubs[i] is .SideExit(s) {
+            c.finish_side_exit(s)
+            c.stubs[i] = .Done
+        }
+    }
 }
 
 fn Lowering.flat_end_block(mut c: Lowering) {
@@ -237,7 +278,7 @@ fn Lowering.flat_end_block(mut c: Lowering) {
 
 /// Leaves for a function, whose address is in `T0` if it is not known.
 fn Lowering.flat_call(mut c: Lowering, target: Option<u32>, pc: u32) {
-    let (back, leave) = (c.a.label(), c.a.label())
+    let back = c.a.label()
     c.flat_push(pc, back)
     let target = target
     if target is .Some(address) && c.is_function(address) {
@@ -245,23 +286,18 @@ fn Lowering.flat_call(mut c: Lowering, target: Option<u32>, pc: u32) {
         target = .None
     }
     if target is .Some(address) {
-        let at = c.a.position()
-        c.a.b(leave)
-        c.flat_back(pc, back)
-        c.exits.push(Exit { target: address, backward: address <= pc, at, call: .Some((c.a.position() - at).to_u32()) })
-        c.a.bind(leave)
-        return c.end_chain(address, pc)
+        c.flat_exit(address, .Some(pc), true)
+        return c.flat_back(pc, back)
     }
-    c.flat_find_target(leave)
+    c.flat_find_target(pc)
     c.a.mov_imm32(T4, pc)
     c.a.blr(X16)
     c.flat_back(pc, back)
-    c.a.bind(leave)
-    c.flat_miss(pc)
 }
 
 /// A call whose function goes on in this block.
 fn Lowering.flat_call_inside(mut c: Lowering, pc: u32) {
+    c.settle_saved()
     let (back, on) = (c.a.label(), c.a.label())
     c.flat_push(pc, back)
     c.a.bl(on)
@@ -281,14 +317,13 @@ fn Lowering.flat_return(mut c: Lowering, branch: u32) {
     c.a.and32_imm(R_RING_AT, R_RING_AT, RING_BYTES - 16)
     c.a.mov_imm32(T4, branch)
     c.a.ret_to(T2)
-    c.a.bind(other)
-    c.flat_leave_for_register(branch)
+    c.stubs.push(.ChainEnd(ChainEnd { label: other, target: .None, branch: .Some(branch), returns: true }))
 }
 
 /// What an exit has while it leads nowhere, and to go to a block.
 fn flat_unlinked(exit: Exit) -> Vec<u32> {
     let a = Assembler.new()
-    if exit.call is .Some(words) { a.b_by(words.to_i64()) } else { a.nop() }
+    a.b_by(exit.leave.to_i64() - exit.at.to_i64())
     Assembler.finish(move a)
 }
 
@@ -296,7 +331,7 @@ fn flat_link(exit: Exit, from: u64, to: u64) -> Option<Vec<u32>> {
     let words = (to.to_i64() - from.to_i64()) >> 2
     if distance(words, .Bits26).is_none() { return .None }
     let a = Assembler.new()
-    if exit.call.is_some() { a.bl_by(words) } else { a.b_by(words) }
+    if exit.call { a.bl_by(words) } else { a.b_by(words) }
     .Some(Assembler.finish(move a))
 }
 
@@ -313,8 +348,10 @@ fn Lowering.give_back(mut c: Lowering, instructions: u32) {
     if instructions != 0 { c.a.add64_imm(R_ADMITTED, R_ADMITTED, instructions) }
 }
 
-/// Puts the code for the address in `T0` into `X16`, if the table has it.
-fn Lowering.flat_find_target(mut c: Lowering, miss: Label) {
+/// Puts the code for the address in `T0` into `X16`. Ends the chain if the table does not have it.
+fn Lowering.flat_find_target(mut c: Lowering, branch: u32) {
+    let miss = c.a.label()
+    c.stubs.push(.ChainEnd(ChainEnd { label: miss, target: .None, branch: .Some(branch) }))
     c.a.ldr64(T1, R_CHAIN, CHAIN_TARGETS)
     c.a.ubfx32(T2, T0, 2, c.setting.layout.target_bits)
     c.a.add64_shifted(T1, T1, T2, 4)
@@ -324,30 +361,17 @@ fn Lowering.flat_find_target(mut c: Lowering, miss: Label) {
     c.a.b_if(.Ne, miss)
 }
 
-fn Lowering.flat_miss(mut c: Lowering, branch: u32) {
-    c.a.str32(T0, R_RECORD, c.at.pc)
-    c.a.mov_imm32(T1, branch)
-    c.a.str32(T1, R_CHAIN, CHAIN_LAST_PC)
-    c.flat_end_block()
-}
-
 /// `leave_for_register` for blocks that look at the time themselves.
 fn Lowering.flat_leave_for_register(mut c: Lowering, branch: u32) {
-    let miss = c.a.label()
-    c.flat_find_target(miss)
+    c.flat_find_target(branch)
     c.a.mov_imm32(T4, branch)
     c.a.br(X16)
-    c.a.bind(miss)
-    c.flat_miss(branch)
 }
 
 fn Lowering.flat_loop_back(mut c: Lowering, top: Label, stop: Label, branch: u32) {
     c.charge(stop)
     c.a.b(top)
-    c.a.bind(stop)
-    c.give_back(c.length)
-    c.store_changed(c.guests.changed())
-    c.end_chain(c.start, branch)
+    c.stubs.push(.LoopEnd(LoopEnd { label: stop, branch, changed: c.guests.changed() }))
 }
 
 /// Ends the chain at the address in `T0`, after the instructions of the block in `T1`.
@@ -368,15 +392,15 @@ fn Lowering.atomic(mut c: Lowering, transfer: ppc.Transfer, pc: u32, ran: u32) {
     // The functions use the registers in the record.
     c.flush_and_forget()
     let abort = c.a.label()
-    c.before_call(0)
+    let live = c.guests.live()
+    c.before_call(live)
     c.a.mov64(X0, R_RECORD)
     c.a.mov32(X1, T4)
     c.a.mov_imm32(X2, transfer.register.to_u32())
     c.call(if transfer.store { c.setting.helpers.conditional } else { c.setting.helpers.reserve })
     c.a.mov32(T5, X0)
-    c.after_call(0)
+    c.after_call(live)
     c.float_constants = false
-    c.stores_checked = false
     c.a.cbz32(T5, abort)
     c.push_abort(abort, pc, ran, NO_CHANGES)
 }
@@ -409,6 +433,29 @@ struct Place {
     look: Finds
     /// Whether the address is known to be a multiple of 4.
     aligned: bool
+    /// The register that gets the host's address of this access, for those after it.
+    leads: Option<u32> = .None
+    /// Where the access is from such a register.
+    near: Option<Near> = .None
+}
+
+/// A number of bytes from the address in a register.
+@derive(Copy)
+struct Near { register: u32, at: i32 }
+
+/// Registers that only blocks in flat memory have free. Calls keep them.
+const POINTERS: [u32; 2] = [R_INTERVAL, R_UNSERVICED]
+
+/// Whether a load or store has room for the distance.
+fn reaches(at: i64, bytes: i64) -> bool { at >= -256 && at < 256 || at >= 0 && at % bytes == 0 && at / bytes < 4096 }
+
+/// Loads or stores `bytes` near a register.
+fn Assembler.access_near(mut a: Assembler, rt: u32, near: Near, bytes: u32, store: bool) {
+    let size = bytes.trailing_zeros()
+    let word = 0x3800_0000u32 | (size << 30) | (if store { 0 } else { 0x0040_0000 }) | (near.register << 5) | rt
+    let at = near.at
+    if at >= 0 && at.to_u32() % bytes == 0 { a.put(word | 0x0100_0000 | ((at.to_u32() / bytes) << 10)) }
+    else { a.put(word | (((at.to_i64() & 0x1ff).to_u32()) << 12)) }
 }
 
 /// An access whose address is a register plus a number: the bytes from there, and whether they are floats.
@@ -432,6 +479,8 @@ fn Lowering.fixed(c: Lowering, op: ppc.Op) -> Option<Fixed> {
 /// Lets one access look for all that follow it with the same base. The interpreter gets it if they reach too far.
 fn Lowering.plan_places(mut c: Lowering, insns: [Insn]) {
     c.places = Vec.filled(insns.len(), Place { look: .Itself, aligned: false })
+    // The last access that uses each of the pointers.
+    let busy: [i64; 2] = [-1; 2]
     for i in 0..insns.len() {
         let first = c.fixed(insns[i].op) ?? continue
         // From here on the base is where an update puts it.
@@ -439,8 +488,11 @@ fn Lowering.plan_places(mut c: Lowering, insns: [Insn]) {
         let (low, high) = (at, at + first.bytes)
         let leads = !(c.places[i].look is .Done)
         let grows = false
+        let close: Vec<(u64, i32)> = []
         if !first.transfer.update && Used.of([insns[i].clone()]).written & (1u32 << first.base.to_u32()) != 0 { continue }
         for j in i + 1..insns.len() {
+            // After these, stores may have to go another way.
+            if insns[j].op is .Memory(t) && t.kind is .Reserve | .Conditional { break }
             if c.fixed(insns[j].op) is .Some(next) && next.base == first.base {
                 if first.float && next.float && (next.at - at) & 3 == 0 { c.places[j].aligned = true }
                 let (from, to) = (std.num.min(low, next.at), std.num.max(high, next.at + next.bytes))
@@ -450,11 +502,23 @@ fn Lowering.plan_places(mut c: Lowering, insns: [Insn]) {
                     high = to
                     grows = true
                     c.places[j].look = .Done
+                    // A float at an address that may be odd needs it for the helper.
+                    if !next.transfer.update && (is_scalar(next.transfer.kind) || c.keeps_floats()) && reaches(next.at - at, next.bytes) && (!next.float || c.places[j].aligned) {
+                        close.push((j, (next.at - at).to_i32()))
+                    }
                 }
             }
             if Used.of([insns[j].clone()]).written & (1u32 << first.base.to_u32()) != 0 || loads_besides(insns[j].op, first.base) { break }
         }
         if grows { c.places[i].look = .Ahead { before: (at - low).to_u32(), bytes: (high - low).to_u32() } }
+        if close.is_empty() { continue }
+        for k in 0u64..2 {
+            if busy[k] >= i.to_i64() { continue }
+            busy[k] = close[close.len() - 1].0.to_i64()
+            c.places[i].leads = .Some(POINTERS[k])
+            for member in close { c.places[member.0].near = .Some(Near { register: POINTERS[k], at: member.1 }) }
+            break
+        }
     }
 }
 
@@ -462,36 +526,48 @@ fn Lowering.plan_places(mut c: Lowering, insns: [Insn]) {
 @derive(Copy)
 struct FarLook { label: Label, before: u32, bytes: u32, store: bool, direct: Label, abort: Label, constants: bool, live: u32 }
 
-/// Goes to `slow` unless the access at `T4` can surely go in place.
-fn Lowering.flat_place(mut c: Lowering, flat: Flat, bytes: u32, store: bool, slow: Label) {
-    c.flat_mask(store, slow)
-    c.a.lsr32_imm(T7, T4, 12)
-    c.a.ldrb_reg(T7, R_WATCHED, T7)
-    // A byte cannot cross into the next page.
-    let bit = if bytes == 1 { if store { flat.write } else { flat.read } } else if store { flat.write_on } else { flat.read_on }
-    c.a.tbz(T7, bit, slow)
+/// The pages where a store may go in place, as `R_WATCHED` is for loads. It points to zeros while stores must not.
+const R_STORE_PAGES: u32 = R_MASK
+const PAGES: u32 = 0x10_0000
+
+/// Finds the pages for stores, as the word at `armed` in the record says, which is 0 or 1. Changes `T6`.
+fn Assembler.find_store_pages(mut a: Assembler, armed: u32) {
+    a.ldr32(T6, R_RECORD, armed)
+    a.add32_imm(T6, T6, 1)
+    a.add64_shifted(R_STORE_PAGES, R_WATCHED, T6, PAGES.trailing_zeros())
 }
 
-/// Goes to `slow` if no store may go in place. That stays as it is in a chain, so once is enough.
-fn Lowering.flat_mask(mut c: Lowering, store: bool, slow: Label) {
-    if store && !c.stores_checked {
-        c.a.tbnz(R_MASK, 0, slow)
-        c.stores_checked = true
-    }
+/// Goes to `slow` unless the access that begins `before` bytes before `T4` can surely go in place.
+fn Lowering.flat_place(mut c: Lowering, before: u32, store: bool, slow: Label) {
+    if before != 0 { c.a.sub32_imm(T7, T4, before) }
+    c.a.lsr32_imm(T7, if before != 0 { T7 } else { T4 }, 12)
+    c.a.ldrb_reg(T7, if store { R_STORE_PAGES } else { R_WATCHED }, T7)
+    c.a.cbz32(T7, slow)
+}
+
+/// Goes to `other` if the page of the address in `at` does not have a bit. Changes `T7` and `T8`.
+fn Lowering.need_page_bit(mut c: Lowering, at: u32, bit: u32, other: Label) {
+    c.a.ldr64(T8, R_CHAIN, CHAIN_CHANGED)
+    c.a.lsr32_imm(T7, at, 12)
+    c.a.ldrb_reg(T7, T8, T7)
+    c.a.tbz(T7, bit, other)
+}
+
+/// Goes to `abort` if no store may go in place now.
+fn Lowering.need_stores(mut c: Lowering, abort: Label) {
+    c.a.ldr32(T7, R_RECORD, c.at.fast_mem_mask)
+    c.a.cbnz32(T7, abort)
 }
 
 /// `flat_place` for an access that `plan_places` knows, which goes on at `direct`.
 fn Lowering.flat_planned(mut c: Lowering, flat: Flat, bytes: u32, store: bool, ran: u32, slow: Label, direct: Label, abort: Label) {
+    if c.places[ran.to_u64()].leads is .Some(pointer) { c.a.add64(pointer, R_MEM1, T4) }
     match c.places[ran.to_u64()].look {
-        .Done => c.flat_mask(store, abort)
-        .Itself => c.flat_place(flat, bytes, store, slow)
+        .Done => {}
+        .Itself => c.flat_place(0, store, slow)
         .Ahead { before, bytes } => {
             let label = c.a.label()
-            c.flat_mask(store, abort)
-            if before != 0 { c.a.sub32_imm(T7, T4, before) }
-            c.a.lsr32_imm(T7, if before != 0 { T7 } else { T4 }, 12)
-            c.a.ldrb_reg(T7, R_WATCHED, T7)
-            c.a.tbz(T7, if store { flat.write_on } else { flat.read_on }, label)
+            c.flat_place(before, store, label)
             c.stubs.push(.FarLook(FarLook { label, before, bytes, store, direct, abort, constants: c.float_constants, live: c.guests.live() }))
         }
     }
@@ -502,14 +578,11 @@ fn Lowering.finish_far_look(mut c: Lowering, s: FarLook) {
     let flat = c.setting.layout.flat ?? return
     let bit = if s.store { flat.write } else { flat.read }
     let ask = if s.store { s.abort } else { c.a.label() }
+    if s.store { c.need_stores(s.abort) }
     c.a.sub32_imm(T6, T4, s.before)
-    c.a.lsr32_imm(T7, T6, 12)
-    c.a.ldrb_reg(T7, R_WATCHED, T7)
-    c.a.tbz(T7, bit, ask)
+    c.need_page_bit(T6, bit, ask)
     c.a.add32_imm(T6, T6, s.bytes - 1)
-    c.a.lsr32_imm(T7, T6, 12)
-    c.a.ldrb_reg(T7, R_WATCHED, T7)
-    c.a.tbz(T7, bit, ask)
+    c.need_page_bit(T6, bit, ask)
     c.a.b(s.direct)
     if !s.store {
         c.a.bind(ask)
@@ -535,23 +608,19 @@ fn Lowering.flat_ask(mut c: Lowering, before: u32, bytes: u32, constants: bool, 
 /// Looks at the pages of both ends of the access at `T4`. Goes to `direct`, or to `abort` if one does not allow it.
 fn Lowering.flat_retry(mut c: Lowering, flat: Flat, bytes: u32, store: bool, direct: Label, abort: Label) {
     let bit = if store { flat.write } else { flat.read }
-    if store { c.a.tbnz(R_MASK, 0, abort) }
+    if store { c.need_stores(abort) }
     c.a.add32_imm(T6, T4, bytes - 1)
-    for at in [T4, T6] {
-        c.a.lsr32_imm(T7, at, 12)
-        c.a.ldrb_reg(T7, R_WATCHED, T7)
-        c.a.tbz(T7, bit, abort)
-    }
+    for at in [T4, T6] { c.need_page_bit(at, bit, abort) }
     c.a.b(direct)
 }
 
 /// Clears a line of 32 bytes.
 fn Lowering.flat_zero(mut c: Lowering, flat: Flat, address: ppc.Address, pc: u32, ran: u32) {
-    c.flags = .None
+    c.lose_flags()
     c.address(address)
     let abort = c.a.label()
     c.a.and32_imm(T4, T4, ~31u32)
-    c.flat_place(flat, 1, true, abort)
+    c.flat_place(0, true, abort)
     c.a.add64(T4, R_MEM1, T4)
     for at in [0u32, 8, 16, 24] { c.a.str64(ZR, T4, at) }
     c.push_abort(abort, pc, ran, c.guests.changed())

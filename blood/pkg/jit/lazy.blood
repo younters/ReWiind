@@ -1,0 +1,178 @@
+/// Condition fields that blocks in flat memory write only where something can see them.
+///
+/// A comparison leaves its result in the flags of the host. Few programs read a condition field but for the branch after
+/// it, so the field goes to the record where the block ends or an instruction reads it. The code off the main path writes
+/// it for itself. Until then the result is in the flags, or a copy of them, or the comparison is done again.
+namespace jit
+
+@derive(Copy, Eq)
+enum Whereabouts {
+    Flags
+    /// A copy of the flags is in `R_FLAGS`.
+    Copied
+    /// The flags are others, but the operands are still the same.
+    Operands
+}
+
+/// A condition field that the record does not have, of the comparison of `a` and `b`. For floating-point numbers those are
+/// not known.
+@derive(Copy)
+struct Lazy { compared: Compared, a: ppc.Value, b: ppc.Value, at: Whereabouts }
+
+/// The link register, which chains in flat memory do not need.
+const R_FLAGS: u32 = X30
+
+fn Assembler.read_flags(mut a: Assembler, rt: u32) { a.put(0xd53b_4200 | rt) }
+fn Assembler.write_flags(mut a: Assembler, rt: u32) { a.put(0xd51b_4200 | rt) }
+
+/// Puts the address of an access near a pointer into `T4`.
+fn Assembler.address_near(mut a: Assembler, near: Near) {
+    a.sub64(T4, near.register, R_MEM1)
+    if near.at > 0 {
+        a.mov_imm32(T5, near.at.to_u32())
+        a.add32(T4, T4, T5)
+    } else if near.at < 0 { a.sub32_imm(T4, T4, (-near.at).to_u32()) }
+}
+
+@inline
+fn Lowering.near(c: Lowering, ran: u32) -> Option<Near> { if c.is_flat() { c.places[ran.to_u64()].near } else { .None } }
+
+/// Whether an earlier access has looked at the pages of this one.
+@inline
+fn Lowering.has_looked(c: Lowering, ran: u32) -> bool { c.is_flat() && c.places[ran.to_u64()].look is .Done }
+
+/// Notes a comparison that the flags are of. The caller has called `lose_flags` before it.
+fn Lowering.add_lazy(mut c: Lowering, compared: Compared, a: ppc.Value, b: ppc.Value) {
+    c.drop_lazy(compared.field)
+    let free: u64 = 0
+    if c.guests.lazy[0].is_some() {
+        free = 1
+        if c.guests.lazy[1] is .Some(other) {
+            // A third. This one is in the flags, which the other may need.
+            c.a.read_flags(T3)
+            if other.at == .Copied { c.a.write_flags(R_FLAGS) } else { c.compare(other.a, other.b) }
+            c.store_condition(other.compared)
+            c.a.write_flags(T3)
+        }
+    }
+    c.guests.lazy[free] = .Some(Lazy { compared, a, b, at: .Flags })
+}
+
+/// Another instruction writes the whole field.
+fn Lowering.drop_lazy(mut c: Lowering, field: u8) {
+    for i in 0u64..2 { if c.guests.lazy[i] is .Some(l) && l.compared.field == field { c.guests.lazy[i] = .None } }
+}
+
+/// Before the flags change.
+fn Lowering.lose_flags(mut c: Lowering) {
+    c.flags = .None
+    for i in 0u64..2 {
+        if c.guests.lazy[i] is .Some(l) && l.at == .Flags {
+            if l.compared.float { c.copy_flags(i) } else { c.guests.lazy[i] = .Some(Lazy { at: .Operands, ..l }) }
+        }
+    }
+}
+
+/// Keeps a result that is in the flags.
+fn Lowering.copy_flags(mut c: Lowering, i: u64) {
+    let .Some(l) = c.guests.lazy[i] else { return }
+    if c.guests.lazy[1 - i] is .Some(other) && other.at == .Copied {
+        c.store_condition(l.compared)
+        c.guests.lazy[i] = .None
+        return
+    }
+    c.a.read_flags(R_FLAGS)
+    c.guests.lazy[i] = .Some(Lazy { at: .Copied, ..l })
+}
+
+/// Writes a field to the record. The flags are of its comparison afterwards.
+fn Lowering.settle(mut c: Lowering, i: u64) {
+    let .Some(l) = c.guests.lazy[i] else { return }
+    if l.at != .Flags { c.lose_flags() }
+    c.guests.lazy[i] = .None
+    if l.at == .Copied { c.a.write_flags(R_FLAGS) }
+    if l.at == .Operands { c.compare(l.a, l.b) }
+    c.flags = .Some(l.compared)
+    c.store_condition(l.compared)
+}
+
+fn Lowering.settle_all(mut c: Lowering) { for i in 0u64..2 { c.settle(i) } }
+
+/// Before a call, which changes the link register.
+fn Lowering.settle_saved(mut c: Lowering) {
+    for i in 0u64..2 { if c.guests.lazy[i] is .Some(l) && l.at == .Copied { c.settle(i) } }
+}
+
+fn Lowering.settle_field(mut c: Lowering, field: u8) {
+    for i in 0u64..2 { if c.guests.lazy[i] is .Some(l) && l.compared.field == field { c.settle(i) } }
+}
+
+/// What the instruction reads and overwrites decides about the fields that are not written yet.
+fn Lowering.before_conditions(mut c: Lowering, insn: Insn) {
+    if c.guests.lazy[0].is_none() && c.guests.lazy[1].is_none() { return }
+    match insn.op {
+        .CrBit { dst, a, b, .. } => { for bit in [dst, a, b] { c.settle_field(bit / 4) } }
+        .CrField { src, .. } => c.settle_field(src)
+        .Special { special: .Cr, .. } => c.settle_all()
+        // These change SO, which the fields get too.
+        .Special { special: .XerToCr(_), .. } => c.settle_all()
+        .Special { special: .Spr(1), write: true, .. } => c.settle_all()
+        .Assign(a) if a.overflow => c.settle_all()
+        .Float(f) => { if !is_quick(f) || !c.keeps_floats() { c.settle_all() } else if f.op is .Compare { .. } { c.drop_lazy(f.dst >> 2) } }
+        .Memory(t) if t.kind is .Multiple | .Reserve | .Conditional => c.settle_all()
+        _ => {}
+    }
+    for field in 0u8..8 { if overwrites(insn.op, field) { c.drop_lazy(field) } }
+    let written = Used.of([insn.clone()]).written
+    for i in 0u64..2 {
+        let l = c.guests.lazy[i] ?? continue
+        if l.at == .Copied || !(writes(written, l.a) || writes(written, l.b)) { continue }
+        if l.at == .Flags { c.copy_flags(i) } else { c.settle(i) }
+    }
+}
+
+fn writes(written: u32, value: ppc.Value) -> bool { if value is .Reg(guest) { written & (1u32 << guest.to_u32()) != 0 } else { false } }
+
+/// Before a branch on a field: gets the flags of its comparison, if they are not.
+fn Lowering.bring_flags(mut c: Lowering, b: ppc.Branch) {
+    let field = b.condition >> 2
+    if b.condition & 3 == 3 { return c.settle_field(field) }
+    if c.flags is .Some(compared) && compared.field == field { return }
+    for i in 0u64..2 {
+        let l = c.guests.lazy[i] ?? continue
+        if l.compared.field != field { continue }
+        c.lose_flags()
+        // Losing them may have written this one.
+        let .Some(l) = c.guests.lazy[i] else { return }
+        if l.at == .Copied { c.a.write_flags(R_FLAGS) } else {
+            c.compare(l.a, l.b)
+            c.guests.lazy[i] = .Some(Lazy { at: .Flags, ..l })
+        }
+        c.flags = .Some(l.compared)
+    }
+}
+
+/// Writes fields to the record, which has the general registers already. Changes `T5` to `T7` and the flags.
+fn Lowering.store_lazy(mut c: Lowering, lazy: [Option<Lazy>; 2]) {
+    for first in [true, false] {
+        for entry in lazy {
+            let l = entry ?? continue
+            if (l.at == .Flags) != first { continue }
+            if l.at == .Copied { c.a.write_flags(R_FLAGS) }
+            if l.at == .Operands {
+                c.a.operand_from_record(T5, l.a, c.at.gpr)
+                c.a.operand_from_record(T6, l.b, c.at.gpr)
+                c.a.cmp32(T5, T6)
+            }
+            c.store_condition(l.compared)
+        }
+    }
+}
+
+fn Assembler.operand_from_record(mut a: Assembler, to: u32, value: ppc.Value, gpr: u32) {
+    match value {
+        .Reg(guest) => a.ldr32(to, R_RECORD, gpr + guest.to_u32() * 4)
+        .Imm(number) => a.mov_imm32(to, number)
+        _ => { assert false }
+    }
+}

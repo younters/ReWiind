@@ -61,11 +61,15 @@ const CHUNK_BYTES: u64 = 0x20_0000
 /// MB in 25 seconds and 190 MB in two minutes. The chunks lie side by side, as a direct branch
 /// reaches 128 MiB.
 const MAX_CHUNKS: u64 = 128
+/// The size of a chunk that holds code in two parts: a conditional branch reaches 1 MiB.
+const SPLIT_BYTES: u64 = 0x10_0000
 
 @derive(Copy)
 struct Chunk {
     start: u64
     used: u64
+    /// The bytes at the end that hold code which rarely runs.
+    rare: u64
     /// Whether it has pages of its own, not in `CodeBuffer.range`.
     own: bool
 }
@@ -85,25 +89,30 @@ pub struct CodeBuffer {
     chunks: Vec<Chunk>
     /// Whether the chunks lie in one range, so that blocks can branch to each other.
     one_range: bool
+    /// Whether the chunks are small enough for `emit_split`.
+    split: bool
     /// Room for `MAX_CHUNKS`. `None` before the first chunk, or if the system refused it.
     range: Option<u64>
     /// The most bytes in use before the buffer counts as full.
     pub limit: Option<u64>
 }
 
-pub fn CodeBuffer.new(one_range: bool) -> CodeBuffer {
-    CodeBuffer { chunks: [], one_range, range: .None, limit: .None }
+pub fn CodeBuffer.new(one_range: bool, split: bool) -> CodeBuffer {
+    CodeBuffer { chunks: [], one_range, split, range: .None, limit: .None }
 }
 
 @inline
 fn align_up(value: u64, align: u64) -> u64 { (value + align - 1) & ~(align - 1) }
 
-fn chunk_bytes() -> u64 needs { CodePages } { align_up(CHUNK_BYTES, CodePages.page_bytes()) }
+fn CodeBuffer.chunk_bytes(b: CodeBuffer) -> u64 needs { CodePages } {
+    align_up(if b.split { SPLIT_BYTES } else { CHUNK_BYTES }, CodePages.page_bytes())
+}
+fn CodeBuffer.most_chunks(b: CodeBuffer) -> u64 { if b.split { MAX_CHUNKS * (CHUNK_BYTES / SPLIT_BYTES) } else { MAX_CHUNKS } }
 
 /// Bytes in use since the last reset, with alignment.
 pub fn CodeBuffer.used(b: CodeBuffer) -> u64 {
     let used: u64 = 0
-    for chunk in b.chunks { used += chunk.used }
+    for chunk in b.chunks { used += chunk.used + chunk.rare }
     used
 }
 
@@ -116,24 +125,58 @@ fn write_code(at: u64, words: [u32]) -> Written needs { CodePages } {
 
 /// Puts code into the buffer, and gives its address.
 pub fn CodeBuffer.emit(mut b: CodeBuffer, words: [u32]) -> u64 needs { CodePages } fails { BufferError } {
-    let bytes = words.len() * 4
-    let size = chunk_bytes()
-    if bytes == 0 || bytes > size { fail .Full }
-    if b.limit is .Some(limit) && align_up(b.used(), CODE_ALIGN) + bytes > limit { fail .Full }
-    let room = b.chunks.len() != 0 && align_up(b.chunks[b.chunks.len() - 1].used, CODE_ALIGN) + bytes <= size
-    if !room {
-        if b.chunks.len() >= MAX_CHUNKS { fail .Full }
-        b.add_chunk(size)?
+    b.make_room(words.len() * 4, 0)?
+    b.put(words)?
+}
+
+/// The same for code that rarely runs from `cut` on. That goes to the other end of the chunk, so that the rest of all
+/// blocks lies close together. Gives the instructions between the parts too.
+fn CodeBuffer.emit_split(mut b: CodeBuffer, mut words: [u32], cut: u64, crossings: [Crossing]) -> (u64, u64) needs { CodePages } fails { BufferError } {
+    let rare = align_up((words.len() - cut) * 4, CODE_ALIGN)
+    b.make_room(cut * 4, rare)?
+    let last = b.chunks.len() - 1
+    let chunk = b.chunks[last]
+    let to = b.chunk_bytes() - chunk.rare - rare
+    let gap = (to - align_up(chunk.used, CODE_ALIGN)) / 4 - cut
+    if rare == 0 || !stretch(mut words, crossings, gap.to_i64()) {
+        let _ = stretch(mut words, crossings, 0)
+        return (b.emit(words)?, 0)
     }
+    b.write(chunk.start + to, words[cut..])?
+    b.chunks[last].rare += rare
+    (b.put(words[..cut])?, gap)
+}
+
+/// Makes the last chunk one that has room for code and for code that rarely runs.
+fn CodeBuffer.make_room(mut b: CodeBuffer, bytes: u64, rare: u64) needs { CodePages } fails { BufferError } {
+    let size = b.chunk_bytes()
+    if bytes == 0 || bytes + rare > size { fail .Full }
+    if b.limit is .Some(limit) && align_up(b.used(), CODE_ALIGN) + bytes + rare > limit { fail .Full }
+    if !b.chunks.is_empty() {
+        let last = b.chunks[b.chunks.len() - 1]
+        if align_up(last.used, CODE_ALIGN) + bytes + rare + last.rare <= size { return }
+    }
+    if b.chunks.len() >= b.most_chunks() { fail .Full }
+    b.add_chunk(size)?
+}
+
+/// Writes words into the last chunk.
+fn CodeBuffer.write(b: CodeBuffer, at: u64, words: [u32]) needs { CodePages } fails { BufferError } {
+    let chunk = b.chunks[b.chunks.len() - 1]
+    match write_code(at, words) {
+        .Done => {}
+        .NotOpened => { fail (if chunk.used + chunk.rare == 0 { BufferError.Refused } else { BufferError.Unprotected }) }
+        .NotClosed => { fail .Unprotected }
+    }
+}
+
+/// Puts words where the last chunk has room.
+fn CodeBuffer.put(mut b: CodeBuffer, words: [u32]) -> u64 needs { CodePages } fails { BufferError } {
     let last = b.chunks.len() - 1
     let chunk = b.chunks[last]
     let offset = align_up(chunk.used, CODE_ALIGN)
-    match write_code(chunk.start + offset, words) {
-        .Done => {}
-        .NotOpened => { fail (if chunk.used == 0 { BufferError.Refused } else { BufferError.Unprotected }) }
-        .NotClosed => { fail .Unprotected }
-    }
-    b.chunks[last].used = offset + bytes
+    b.write(chunk.start + offset, words)?
+    b.chunks[last].used = offset + words.len() * 4
     chunk.start + offset
 }
 
@@ -141,13 +184,17 @@ pub fn CodeBuffer.emit(mut b: CodeBuffer, words: [u32]) -> u64 needs { CodePages
 pub fn CodeBuffer.patch(b: CodeBuffer, at: u64, words: [u32]) needs { CodePages } fails { BufferError } {
     let end = at + words.len() * 4
     let known = false
-    for chunk in b.chunks { if at >= chunk.start && end <= chunk.start + chunk.used { known = true } }
+    let size = b.chunk_bytes()
+    for chunk in b.chunks {
+        let from = chunk.start + size - chunk.rare
+        if at >= chunk.start && end <= chunk.start + chunk.used || at >= from && end <= chunk.start + size { known = true }
+    }
     if !known { fail .Refused }
     if write_code(at, words) != .Done { fail .Unprotected }
 }
 
 fn CodeBuffer.add_chunk(mut b: CodeBuffer, size: u64) needs { CodePages } fails { BufferError } {
-    if b.one_range && b.chunks.is_empty() && b.range.is_none() { b.range = CodePages.map(size * MAX_CHUNKS, true) }
+    if b.one_range && b.chunks.is_empty() && b.range.is_none() { b.range = CodePages.map(size * b.most_chunks(), true) }
     let own = b.range.is_none()
     let start: u64 = match b.range {
         .Some(range) => range + b.chunks.len() * size
@@ -160,27 +207,30 @@ fn CodeBuffer.add_chunk(mut b: CodeBuffer, size: u64) needs { CodePages } fails 
         if own { CodePages.unmap(start, size) }
         fail .Refused
     }
-    b.chunks.push(Chunk { start, used: 0, own })
+    b.chunks.push(Chunk { start, used: 0, rare: 0, own })
 }
 
 /// Forgets all code, and keeps the first chunk for the next.
 pub fn CodeBuffer.reset(mut b: CodeBuffer) needs { CodePages } {
     // Only unmapping gives memory back on macOS, and a range cannot be filled in again there.
     if b.range.is_some() && b.chunks.len() > 1 { return b.release() }
-    let size = chunk_bytes()
+    let size = b.chunk_bytes()
     while b.chunks.len() > 1 {
         let last = b.chunks[b.chunks.len() - 1]
         CodePages.unmap(last.start, size)
         b.chunks.truncate(b.chunks.len() - 1)
     }
-    if b.chunks.len() == 1 { b.chunks[0].used = 0 }
+    if b.chunks.len() == 1 {
+        b.chunks[0].used = 0
+        b.chunks[0].rare = 0
+    }
 }
 
 /// Forgets all code and gives all pages back, also after a change of protection failed.
 pub fn CodeBuffer.release(mut b: CodeBuffer) needs { CodePages } {
-    let size = chunk_bytes()
+    let size = b.chunk_bytes()
     for chunk in b.chunks { if chunk.own { CodePages.unmap(chunk.start, size) } }
-    if b.range is .Some(range) { CodePages.unmap(range, size * MAX_CHUNKS) }
+    if b.range is .Some(range) { CodePages.unmap(range, size * b.most_chunks()) }
     b.chunks.clear()
     b.range = .None
 }
