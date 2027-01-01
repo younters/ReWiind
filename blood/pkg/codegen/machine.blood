@@ -21,6 +21,9 @@ fn number(r: u8) -> u32 { (r & 31).to_u32() }
 
 fn one(r: u8) -> u64 { 1u64 << r.to_u64() }
 
+/// Every register.
+const ALL: u64 = 0xffff_ffff_ffff_ffff
+
 @derive(Copy, Eq)
 enum Constraint {
     /// Wherever it is, a stack slot too.
@@ -209,6 +212,64 @@ fn MInst.copies(i: MInst, word: u32) -> bool {
     i.may_copy() && (i.word == 0xaa00_03e0 || (word >> 5) & 31 == (word >> 16) & 31)
 }
 
+/// What the passes have to know of a processor's registers and its C convention, in sets of them.
+@derive(Copy)
+struct Registers {
+    /// Those the allocator may give out, but for the pinned ones.
+    usable: u64
+    /// Integer registers that C functions leave alone.
+    saved: u64
+    /// Registers that cost a C function a save.
+    costly: u64
+    /// Where the machine is, and another value read everywhere (`pin`).
+    pins: [u8; 2]
+    /// The register of each class for what the allocator and the emitter do themselves.
+    spare: u8
+    spare_float: u8
+    /// Those that hold nothing from one instruction to the next.
+    passing: u64
+    /// Those that belong to the system.
+    foreign: u64
+    /// What the thunk of a cold call can save. The rest is saved by any function, or holds nothing.
+    kept: u64
+    changed_by_call: u64
+    /// What a function that saves nothing may change.
+    changed_by_own: u64
+}
+
+/// x28 has the machine, x27 the other value. x16 and x17, v31, x29 to sp and the system's x18 pass.
+const ARM: Registers = Registers {
+    usable: 0x7fff_ffff_1ff8_ffff, saved: 0x1ff8_0000, costly: 0xff00_1ff8_0000, pins: [28, 27], spare: 17, spare_float: 63
+    passing: 0x8000_0000_e007_0000, foreign: 1 << 18, kept: 0xffff_ffff_0000_ffff
+    changed_by_call: 0x7fff_ffff_0000_ffff, changed_by_own: 0x7fff_ffff_0ff8_ffff
+}
+
+fn Registers.scratch(r: Registers, class: Class) -> u8 { if class is .Int { r.spare } else { r.spare_float } }
+
+/// What saves all of `set` that a thunk can save.
+fn Registers.keep(r: Registers, set: u64) -> Keep {
+    let keep = Keep { ints: 0, floats: 0 }
+    for n in 0..8u32 {
+        if set >> (2 * n).to_u64() & 3 != 0 { keep.ints |= 1 << n }
+    }
+    for n in 0..16u32 {
+        if set >> (32 + 2 * n).to_u64() & 3 != 0 { keep.floats |= 1 << n }
+    }
+    keep
+}
+
+/// The registers that `keep` saves.
+fn Registers.in_keep(r: Registers, keep: Keep) -> u64 {
+    let set: u64 = 0
+    for n in 0..8u8 {
+        if keep.ints >> n.to_u32() & 1 != 0 { set |= 3u64 << (2 * n).to_u64() }
+    }
+    for n in 0..16u8 {
+        if keep.floats >> n.to_u32() & 1 != 0 { set |= 3u64 << (32 + 2 * n).to_u64() }
+    }
+    set
+}
+
 /// The registers a cold call's thunk must save, in pairs: bit `n` is x`2n` and x`2n+1`, or v`2n`
 /// and v`2n+1`.
 @derive(Copy, Eq, Hash)
@@ -218,22 +279,8 @@ struct Keep {
     floats: u32
 }
 
-const KEEP_ALL: Keep = Keep { ints: 0xff, floats: 0xffff }
-
 /// What saves all that either does.
 fn Keep.with(a: Keep, b: Keep) -> Keep { Keep { ints: a.ints | b.ints, floats: a.floats | b.floats } }
-
-/// The registers of the pairs it does not save.
-fn Keep.others(k: Keep) -> u64 {
-    let set: u64 = 0
-    for n in 0..8u8 {
-        if k.ints >> n.to_u32() & 1 == 0 { set |= one(2 * n) | one(2 * n + 1) }
-    }
-    for n in 0..16u8 {
-        if k.floats >> n.to_u32() & 1 == 0 { set |= one(32 + 2 * n) | one(33 + 2 * n) }
-    }
-    set
-}
 
 fn Keep.pairs(k: Keep) -> u32 { k.ints.popcount() + k.floats.popcount() }
 
@@ -308,6 +355,7 @@ struct MBlock {
 const FIELD_SIZE: u32 = 24
 
 struct Machine {
+    regs: Registers
     insts: Vec<MInst>
     operands: Vec<Operand>
     blocks: Vec<MBlock>
@@ -344,8 +392,9 @@ struct Machine {
     machine: u32 = NONE
 }
 
-fn Machine.new(slots: u32) -> Machine {
+fn Machine.new(regs: Registers, slots: u32) -> Machine {
     Machine {
+        regs
         insts: [], operands: [], blocks: [], tables: [], vregs: 0, moves: [], known: Map.new(), fields: Map.new(), accesses: []
         slots, outgoing: 0, calls: false
     }
@@ -365,7 +414,7 @@ fn Machine.given(m: Machine, i: MInst, allocs: [Allocation]) -> Given {
         match move_.from {
             .Int(value) => if value <= 64 { given.what[move_.to.to_u64()] = 1 + value.to_u8() }
             // Long-lived values, such as the machine's address, are there.
-            .Operand(k) => if allocs[k.to_u64()] is .Register(r) && (r == 28 || r == 27) {
+            .Operand(k) => if allocs[k.to_u64()] is .Register(r) && (r == m.regs.pins[0] || r == m.regs.pins[1]) {
                 given.what[move_.to.to_u64()] = GIVEN_REGISTER + r
             }
             .Nothing => {}
@@ -397,14 +446,11 @@ fn Machine.fixed_results(m: Machine, i: MInst) -> u64 {
     set
 }
 
-/// What a function that saves nothing may change: all but x28, the scratch registers, x18, which is the system's, and v31.
-const CHANGED_BY_OWN: u64 = 0x7fff_ffff_0ff8_ffff
-
 /// The registers `i` changes besides its results.
 fn Machine.clobbers(m: Machine, i: MInst) -> u64 {
     let set: u64 = 0
     match i.kind {
-        .Call(_) | .CallReg => { set = if i.own { CHANGED_BY_OWN } else { 0x7fff_ffff_0000_ffff } }
+        .Call(_) | .CallReg => { set = if i.own { m.regs.changed_by_own } else { m.regs.changed_by_call } }
         .ColdCall(_, _, _) => for move_ in m.moves[i.moves.to_u64()] { set |= one(move_.to) }
         .Word | .Empty | .Int(_) | .Float(_, _, _) | .Address(_) | .Slot(_) | .Far(_) | .PutArg(_) | .GetArg(_) | .Stop => return 0
         .Tail(_) | .TailReg | .Ret | .Trap | .Jump(_) | .If(_, _, _) | .Switch(_) => return 0
