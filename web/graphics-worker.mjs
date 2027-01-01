@@ -6,6 +6,8 @@ import {
 import { FieldSchedule } from "./field-schedule.mjs";
 import { ADVANCE_US, PERIOD_US, REFRESH_US, showAdvance, wake } from "./shared.mjs";
 
+// Bytes of a field's commands: a picture of 640 by 480 in them, and more than what only clears one.
+const WHOLE_PICTURE = 600_000, A_FEW_COMMANDS = 1500;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 // Presented fields the GPU may still be working on before the worker stops taking commands.
@@ -46,6 +48,24 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
             maxTextureSize: renderer.max_texture_size(), samples: Array.from(renderer.samples()),
         });
         let first = true, wide = false, native;
+        // Whether the game has drawn yet, for the page's line about the start. The first fields of most games are a
+        // blank picture from memory. Reading the canvas back instead would hold up the graphics.
+        let drawn = false, sent = 0, lit = false;
+        const look = bytes => {
+            sent += bytes.length;
+            if (bytes.length < WHOLE_PICTURE) return;
+            let bright = 0;
+            for (let at = bytes.length >> 3; at < bytes.length; at += 997) bright += bytes[at] > 24;
+            lit ||= bright > bytes.length / 997 / 100;
+        };
+        const looked = () => {
+            // A complete GX scene can be a single triangle. Count actual draws
+            // too, keeping the byte checks for games that write pixels directly.
+            drawn = lit || sent > A_FEW_COMMANDS && sent < WHOLE_PICTURE || renderer.draws() > 0;
+            sent = 0;
+            lit = false;
+            if (drawn) postMessage({ type: "drawn" });
+        };
         let placed;
         // Settings say when the picture is too large for its place to be upscaled.
         const tellShown = () => {
@@ -138,6 +158,9 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
                 if (kind === RESET) {
                     pipelines.restart();
                     first = true;
+                    drawn = false;
+                    sent = 0;
+                    lit = false;
                     scheduler.reset(launch?.frame_pacing ?? "default");
                     hz = launch?.hz;
                     if (launch) pictureFilter = launch;
@@ -152,7 +175,9 @@ self.onmessage = async ({ data: { buffer, canvas, port, control, version, scope 
                     scheduler.reset(next?.frame_pacing);
                     next = undefined;
                 }
+                if (!drawn) look(bytes);
                 const field = renderer.take_display();
+                if (field && !drawn) looked();
                 if (field) scheduler.push(field, field.cycle, hz);
                 if (kind === CAPTURE) await reply(renderer.capture());
                 // Keep at most a few presented fields on the GPU (see Graphics.settled).

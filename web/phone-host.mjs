@@ -2,7 +2,7 @@
 // code, and connects each phone that joins over a direct WebRTC data channel.
 import {
     CONTROL_CHANNEL, GAMECUBE, INPUT_CHANNEL, NUNCHUK, PING, PONG, RUMBLE, STATE, decodeState,
-    fromBase64, mailbox, neutralState, newer, rtcConfiguration, withAddress,
+    fromBase64, mailbox, neutralState, newer, rooms, rtcConfiguration, withAddress,
 } from "./phone-link.mjs";
 import { dsuHost } from "./dsu-host.mjs";
 
@@ -10,13 +10,12 @@ const BASE = "/__rewiind/phone/";
 const KEY = "rewiind-phone-room";
 // A phone that stops sending (locked screen, lost network) has its buttons released.
 const STALE_MS = 500;
-const ICE_SERVERS = [];
 
 // `game`: { console: "wii" | "gamecube", title } sent to phones, or undefined on the site's
 // home menu (the phones show a Remote). `changed` runs whenever input arrives.
-export function phoneHost({ game, changed = () => {} } = {}) {
+export function phoneHost({ game, changed = () => {}, menu } = {}) {
     const peers = new Map();
-    const panel = buildPanel();
+    const panel = buildPanel(menu);
     const dsu = dsuHost({ changed, mount: section => panel.body.append(section) });
     let room, link, closed = false;
 
@@ -25,25 +24,29 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         try { saved = JSON.parse(sessionStorage.getItem(KEY) ?? "null"); } catch { /* fresh room */ }
         let opened;
         try {
-            const response = await fetch(BASE + "room", {
+            if (rooms) opened = await (await rooms()).hostRoom(saved);
+            const response = !opened && await fetch(BASE + "room", {
                 method: "POST", cache: "no-store",
                 headers: { "ReWiind-Phone": "1", "Content-Type": "application/json" },
                 body: JSON.stringify(saved ?? {}),
             });
-            if (response.ok) opened = await response.json();
+            if (response?.ok) opened = await response.json();
         } catch { /* try the site listener's DSU relay */ }
-        if (closed) return;
+        if (closed) {
+            opened?.link?.close();
+            return;
+        }
         if (!opened) {
             room = undefined;
             if (await dsu.probe()) panel.unavailable();
             return;
         }
         room = opened;
-        try { sessionStorage.setItem(KEY, JSON.stringify({ room: room.room, host: room.host })); } catch { /* optional */ }
-        link = mailbox(BASE, { "ReWiind-Room": room.room, "ReWiind-Token": room.host });
+        try { sessionStorage.setItem(KEY, JSON.stringify({ room: room.room, host: room.host, join: room.join })); } catch { /* optional */ }
+        link = room.link ?? mailbox(BASE, { "ReWiind-Room": room.room, "ReWiind-Token": room.host });
         panel.show(room);
         void dsu.probe();
-        for (const id of room.peers) connect(id, "Phone");
+        for (const peer of room.peers) connect(peer.id ?? peer, peer.name ?? "Phone");
         receive();
     }
 
@@ -55,10 +58,11 @@ export function phoneHost({ game, changed = () => {} } = {}) {
             } catch (error) {
                 if (error.status === 403 || error.status === 410) {
                     try { sessionStorage.removeItem(KEY); } catch { /* optional */ }
-                    for (const peer of peers.values()) drop(peer);
+                    for (const peer of peers.values()) if (peer !== here) drop(peer);
+                    if (rooms) for (const id of peers.keys()) if (id !== here?.id) peers.delete(id);
                     return open();
                 }
-                await new Promise(resolve => setTimeout(resolve, 1000));
+                if (!closed) await new Promise(resolve => setTimeout(resolve, 1000));
                 continue;
             }
             for (const { from, data } of messages) handle(from, data);
@@ -124,7 +128,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         peer.state = undefined;
         peer.last = undefined;
         panel.list(peers);
-        const pc = new RTCPeerConnection(rtcConfiguration(ICE_SERVERS));
+        const pc = new RTCPeerConnection(rtcConfiguration(room.iceServers));
         peer.pc = pc;
         const inputChannel = pc.createDataChannel("input", INPUT_CHANNEL);
         const control = pc.createDataChannel("control", CONTROL_CHANNEL);
@@ -178,7 +182,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         };
         try {
             await pc.setLocalDescription(await pc.createOffer());
-            send(peer, { t: "offer", sdp: pc.localDescription.sdp, iceServers: ICE_SERVERS });
+            send(peer, { t: "offer", sdp: pc.localDescription.sdp, iceServers: room.iceServers ?? [] });
         } catch {
             closedChannel();
         }
@@ -198,6 +202,26 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         }
         changed();
     }
+
+    // The controller on this very screen, under the game (home.mjs): its packets come from the page around this one.
+    let here;
+    function onScreen({ origin, source, data }) {
+        if (origin !== location.origin || source !== window.parent || !data?.rewiind || data.type !== "pad") return;
+        if (!here) {
+            const tell = message => source.postMessage({ rewiind: true, type: "to-pad", ...message }, location.origin);
+            here = {
+                id: "here", name: "This device", slot: freeSlot(), via: "direct",
+                input: { readyState: "open", send: bytes => tell({ bytes }) },
+                control: { readyState: "open", send: text => tell({ text }) },
+            };
+            peers.set(here.id, here);
+            panel.list(peers);
+        }
+        if (data.bytes instanceof Uint8Array) input(here, data.bytes, "direct");
+        else if (data.message?.t === "hello") sendInfo(here);
+        else if (data.message?.t === "slot") choose(here, data.message.slot);
+    }
+    if (window.parent !== window) addEventListener("message", onScreen);
 
     return {
         // The newest state of the phone in each player slot (spec 06 section 2 slot order), or
@@ -232,6 +256,7 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         info() {
             return {
                 available: !!room,
+                anywhere: !!rooms,
                 url: room?.url ?? null,
                 qr: room?.qr ?? null,
                 peers: [...peers.values()].map(peer => ({ slot: peer.slot, name: peer.name, via: peer.via })),
@@ -244,6 +269,8 @@ export function phoneHost({ game, changed = () => {} } = {}) {
         start: open,
         close() {
             closed = true;
+            removeEventListener("message", onScreen);
+            link?.close?.();
             dsu.setSession(false, false);
             for (const peer of peers.values()) drop(peer);
             panel.aside.remove();
@@ -257,7 +284,7 @@ function element(tag, properties = {}, ...children) {
     return node;
 }
 
-function buildPanel() {
+function buildPanel(menu) {
     const aside = element("aside", { id: "phone-panel", hidden: true });
     aside.setAttribute("aria-label", "Phone controller");
     const toggle = element("button", { type: "button", className: "phone-toggle" }, "Phone controller");
@@ -267,8 +294,8 @@ function buildPanel() {
     const typed = element("p", { className: "phone-note" });
     const qrBody = element("div", {},
         qr,
-        element("p", {}, "Scan with your phone's camera. The phone must be on the same Wi-Fi as this computer."),
-        element("p", { className: "phone-note" },
+        element("p", {}, `Scan with your phone's camera. The phone ${rooms ? "works best" : "must be"} on the same Wi-Fi as this computer.`),
+        rooms ? "" : element("p", { className: "phone-note" },
             "First time on a phone: it warns that the connection is not private, because this computer made the certificate. Choose ",
             element("b", {}, "Show Details"), " then ", element("b", {}, "visit this website"),
             " (iPhone), or ", element("b", {}, "Advanced"), " then ", element("b", {}, "Proceed"), " (Android)."),
@@ -280,9 +307,12 @@ function buildPanel() {
         expanded = value;
         body.hidden = !expanded;
         aside.dataset.expanded = String(expanded);
+        toggle.setAttribute("aria-expanded", String(expanded));
     };
     toggle.onclick = () => expand(!expanded);
-    const mount = () => document.body.append(aside);
+    // Embedded games keep pairing inside the pause menu, including when WebGPU is unavailable.
+    expand(!menu);
+    const mount = () => (menu ?? document.body).append(aside);
     if (document.body) mount(); else addEventListener("DOMContentLoaded", mount, { once: true });
     return {
         body,
@@ -308,7 +338,7 @@ function buildPanel() {
         list(peers) {
             const rows = [...peers.values()].sort((a, b) => a.slot - b.slot).map(peer => {
                 const how = peer.via === "direct" ? (peer.rtt !== undefined ? `direct, ${Math.round(peer.rtt)} ms round trip` : "direct")
-                    : peer.via === "relay" ? "through this computer (slower)" : "connecting…";
+                    : peer.via === "relay" ? rooms ? "through the internet (slower)" : "through this computer (slower)" : "connecting…";
                 return element("li", {}, `Player ${peer.slot + 1}: ${peer.name} · ${how}`);
             });
             list.replaceChildren(...rows);

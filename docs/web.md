@@ -1,12 +1,14 @@
 # Running a game in the browser
 
-ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` links those objects with the browser runtime to make `rewiind-game.wasm`. You can reuse the same runtime for every game.
+To play without installing anything, [open the web demo](https://rewiind.pages.dev/) in a browser with WebGPU. Choose a [sample game](web-demo.md#sample-games) or drop a disc image onto the library. See [the demo guide](web-demo.md) for supported formats, storage and phone controls.
+
+You can also build a game on your computer and serve it yourself. ReWiind translates PowerPC code directly into WebAssembly objects. `wasm-ld` links them with the browser runtime to make `rewiind-game.wasm`. You can reuse the same runtime for every game.
 
 ## Build the runtime from source
 
 On macOS or Linux, start with a [desktop build](build.md) and run these commands from the repository root. You’ll need the Rust WebAssembly target for the disc reader, `wasm-ld` from LLD and a compiler that can build the runtime’s small C adapters for WebAssembly.
 
-On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/build-web-host.py) looks for Homebrew’s Clang there. On Linux, make sure `clang` and `wasm-ld` are on your PATH. Set `BLOOD_CC` if you need to select a different compiler for the adapters.
+On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/build-web-host.py) looks for Homebrew’s Clang and `llvm-ar` there. On Linux, make sure `clang`, `llvm-ar` and `wasm-ld` are on your PATH. Set `BLOOD_CC` to select a different Clang with WebAssembly support.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -44,6 +46,16 @@ Use a separate folder for a library. Repeat the build command with another image
 ```
 
 With `--site`, adding `--play` builds a second, optimized module alongside the standard one. A single-game `--out out/web --play` build instead puts its page in `out/web/play-v2`. Serve that directory to run it.
+
+## Keep your saves
+
+Use the same browser profile and site address, including the port, to get back to your saves. Wii titles in a library share storage. If the player says saves will last only in this tab, export them before closing it. A temporary session starts without your previous saves. Importing its backup replaces the destination’s saves, so back those up first.
+
+In the player, use **Export storage** and **Import storage**, or open **Saves and settings** in the HOME menu and choose **Export to file** or **Import from file**. For a library, open **Save data** and choose **Back up everything** or **Restore everything**. The backup includes in-game saves and settings. Keep disc images separately. Save slots and resume points stay in the browser.
+
+If a write fails, leave the page open. Free some space and let ReWiind retry, or use **Export storage** to download the current saves while they’re still in memory. A failed download or interrupted slot replacement leaves the previous complete state available.
+
+The player reads Preview 5 backups and writes a newer format. Keep a copy of your old backup if you plan to use an earlier build.
 
 ## Check a build without a browser
 

@@ -33,7 +33,7 @@ Section: games
 Priority: optional
 Maintainer: younters <8783993+younters@users.noreply.github.com>
 Homepage: https://github.com/younters/ReWiind
-Depends: libc6 (>= 2.38), libgcc-s1, clang, lld, curl, libgtk-3-0t64, libsdl3-0 (>= 3.2.10), libvulkan1, libwayland-client0, librsvg2-common, hicolor-icon-theme, libfontconfig1, libfreetype6, libharfbuzz0b, liblzma5, zlib1g
+Depends: libc6 (>= 2.38), libgcc-s1, clang, lld, curl, xdg-utils, libgtk-3-0t64, libsdl3-0 (>= 3.2.10), libvulkan1, libwayland-client0, librsvg2-common, hicolor-icon-theme, libfontconfig1, libfreetype6, libharfbuzz0b, liblzma5, zlib1g
 Recommends: bluez
 Description: GameCube and Wii recompiler
  ReWiind compiles games from your own disc images.

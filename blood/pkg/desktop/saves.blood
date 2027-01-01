@@ -4,6 +4,11 @@
 ///
 /// A file that keeps changing is handed over with a time before which it is not written again. So its latest contents
 /// are always here, where they survive a trap in the game's task (trapped.blood).
+///
+/// A job leaves the queue only when it succeeds or a newer one for its file replaces it. A failed one is tried again,
+/// with longer pauses. After `ATTEMPTS` failures it counts as lasting: the player is told, the contents are copied
+/// elsewhere if possible, and every flush fails until the job goes through. A removal waits for the files still to be
+/// written into its folder, so that nothing old goes before what takes its place is there.
 namespace desktop
 
 /// A save that did not reach the disk.
@@ -49,20 +54,52 @@ priv struct SaveJob {
     bytes: Option<Vec<u8>>
     context: str
     due: u64 = 0
+    /// Failures since it was last given a fresh chance, up to `ATTEMPTS`.
+    tries: u32 = 0
+    retry_at: u64 = 0
+    error: Option<str> = .None
+    /// Whether a check has reported it.
+    told: bool = false
+    /// Where a copy of the contents was put, and whether it holds these contents.
+    copy: Option<str> = .None
+    copied: bool = false
+    /// Whether `LastWrites` counts it.
+    owed: bool = false
 }
+
+/// The failures after which a job counts as lasting.
+const ATTEMPTS: u32 = 5
+/// The pause after the first failure. It doubles with each one.
+const RETRY_PAUSE: u64 = 100_000_000
+/// The same while someone waits.
+const HURRIED_PAUSE: u64 = 50_000_000
+/// The pause between attempts at a job that keeps failing.
+const LASTING_PAUSE: u64 = 5_000_000_000
 
 /// The jobs that wait for the task.
 pub struct SaveQueue {
     jobs: std.VecDeque<SaveJob>
     busy: bool = false
+    ended: bool = false
     /// Files are in place whose folders were not flushed yet.
     unsettled: bool = false
     /// How many wait for all of it to be written.
     hurries: u32 = 0
+    /// A failure that `submit_failure` was given.
     failure: Option<str> = .None
+    /// Where copies go when none can be put beside the file.
+    spare: Option<str> = .None
 }
 
 pub fn SaveQueue.new() -> SaveQueue { SaveQueue { jobs: std.VecDeque.new<SaveJob>() } }
+
+/// Keep a second destination available if a custom save drive goes away.
+pub fn SaveQueue.for_user() -> SaveQueue needs { std.sys.Env } {
+    let folder = try { rewiind_folder()? } catch { NoFolder { .. } => return SaveQueue.new() }
+    let q = SaveQueue.new()
+    q.rescue_into(std.path.join(folder, "Recovered Saves"))
+    move q
+}
 
 /// The folder that `path` is in: "." for a bare name, whose `std.path.parent` is empty.
 pub fn folder_above(path: str) -> str {
@@ -111,32 +148,60 @@ priv fn write_apart(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys
     }
 }
 
-/// A folder in which files were replaced since it was last flushed.
-priv struct Unsettled { folder: str, context: str }
+/// A folder in which files were replaced since it was last flushed, and the jobs that did it.
+priv struct Unsettled { folder: str, jobs: Vec<SaveJob> }
 
-/// Flushes each of the folders once. Gives the first message if one fails.
-priv fn settle_folders(mut folders: Vec<Unsettled>) -> Option<str> needs { std.sys.Fs } {
-    let first: Option<str> = .None
-    for each in folders {
-        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(each.folder))? } catch {
-            // A later job may have removed the folder.
-            std.sys.IoError { kind, .. } => if (first is .None) && kind != .NotFound { first = .Some("${each.context}: ${os_text(kind)}") }
-        }
+/// Until a directory sync completes, keep the bytes, recovery copy and trap count together.
+/// A second write to the same file or a removal must wait for this batch to settle.
+priv fn awaiting_sync(folders: [Unsettled], job: SaveJob) -> bool {
+    if folders.is_empty() { return false }
+    if job.bytes is .None { return true }
+    for folder in folders {
+        for earlier in folder.jobs { if earlier.path == job.path { return true } }
     }
-    folders.clear()
-    first
+    false
 }
 
-/// Does the job for a task that flushes the folders when it has nothing else to write: the first start of a Wii game
-/// writes some 40 files into two folders.
-priv fn SaveJob.run_apart(j: SaveJob, mut folders: Vec<Unsettled>) -> Option<str> needs { std.sys.Fs } {
-    let .Some(bytes) = j.bytes else { return j.run() }
-    try { write_apart(j.path, bytes)? } catch {
-        std.sys.IoError { kind, .. } => return .Some("${j.context}: ${os_text(kind)}")
+priv fn settle_folders(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, mut folders: Vec<Unsettled>) needs { LastWrites, std.sys.Clock, std.sys.Fs } {
+    let batch = std.mem.replace(mut folders, [])
+    for each in move batch {
+        let failed: Option<str> = try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(each.folder))?
+            .None
+        } catch { std.sys.IoError { kind, .. } => .Some(os_text(kind)) }
+        for job in move each.jobs {
+            if failed is .Some(reason) {
+                let message = "${job.context}: $reason"
+                SaveQueue.failed_on_task(queue, move job, message)
+            } else {
+                job.drop_copy()
+                if job.owed { LastWrites.settle_file() }
+            }
+        }
     }
-    let folder = folder_above(j.path)
-    if !folders.any({ known => known.folder == folder }) { folders.push(Unsettled { folder, context: j.context.clone() }) }
-    .None
+    queue.with_mutex { mut q => q.unsettled = false }
+}
+
+/// The first start of a Wii game writes some 40 files into two folders. Flush each folder once.
+priv fn SaveJob.run_apart(j: SaveJob) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = j.bytes else { return j.run() }
+    try {
+        write_apart(j.path, bytes)?
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some("${j.context}: ${os_text(kind)}") }
+}
+
+priv fn remember_write(mut folders: Vec<Unsettled>, move job: SaveJob) {
+    let folder = folder_above(job.path)
+    for at in 0..folders.len() {
+        if folders[at].folder == folder {
+            folders[at].jobs.push(move job)
+            return
+        }
+    }
+    let jobs: Vec<SaveJob> = []
+    jobs.push(move job)
+    folders.push(Unsettled { folder, jobs: move jobs })
 }
 
 /// Does the job. Gives the message if it fails.
@@ -155,14 +220,171 @@ priv fn SaveQueue.take_failure(mut q: SaveQueue) fails { SaveFailed } {
     if std.mem.replace(mut q.failure, .None) is .Some(reason) { fail SaveFailed { reason: reason.clone() } }
 }
 
-priv fn SaveQueue.add(mut q: SaveQueue, move job: SaveJob) needs { LastWrites } {
+/// Names a folder, best on another drive, for copies that cannot be put beside their file.
+pub fn SaveQueue.rescue_into(mut q: SaveQueue, folder: str) { q.spare = .Some(folder.clone()) }
+
+/// What is still not on the disk, after the task that writes has ended.
+pub fn SaveQueue.unwritten(q: SaveQueue) -> Option<str> {
+    match q.stuck_reason() {
+        .Some(reason) => .Some(reason.clone())
+        .None => q.failure.clone()
+    }
+}
+
+/// Whether a removal has to wait for a file of its folder.
+priv fn SaveQueue.blocks(q: SaveQueue, job: SaveJob) -> bool {
+    if job.bytes is .Some(_) { return false }
+    let folder = folder_above(job.path)
+    for at in 0..q.jobs.len() {
+        if q.jobs.get(at) is .Some(other) && (other.bytes is .Some(_)) && folder_above(other.path) == folder { return true }
+    }
+    false
+}
+
+/// Whether an attempt is still to come before someone who waits may be told the outcome.
+priv fn SaveQueue.has_work(q: SaveQueue) -> bool {
+    for at in 0..q.jobs.len() {
+        if q.jobs.get(at) is .Some(job) && job.tries < ATTEMPTS && !q.blocks(job) { return true }
+    }
+    false
+}
+
+/// What to say of the jobs that did not go through: of a lasting failure first.
+priv fn SaveQueue.stuck_reason(q: SaveQueue) -> Option<str> {
+    let found: Option<str> = .None
+    for at in 0..q.jobs.len() {
+        let .Some(job) = q.jobs.get(at) else { continue }
+        if job.tries >= ATTEMPTS { return .Some(job.describe()) }
+        if found is .None { found = .Some(job.describe()) }
+    }
+    found
+}
+
+priv fn SaveJob.describe(j: SaveJob) -> str {
+    let reason = match j.error {
+        .Some(text) => text.clone()
+        .None => "${j.context}: waits for a file that is not written"
+    }
+    if j.bytes is .None { return reason }
+    match j.copy {
+        .Some(place) => if j.copied { "$reason. A copy is at $place" } else { "$reason. An older copy is at $place" }
+        .None => "$reason. No copy could be written"
+    }
+}
+
+/// Marks every job as told of.
+priv fn SaveQueue.mark_told(mut q: SaveQueue) {
+    let line = std.VecDeque.new<SaveJob>()
+    while q.jobs.pop_front() is .Some(job) {
+        let told = move job
+        if told.tries >= ATTEMPTS { told.told = true }
+        line.push_back(move told)
+    }
+    q.jobs = move line
+}
+
+/// Gives every job its attempts again.
+priv fn SaveQueue.retry_all(mut q: SaveQueue) {
+    let line = std.VecDeque.new<SaveJob>()
+    while q.jobs.pop_front() is .Some(job) {
+        let again = move job
+        again.tries = 0
+        line.push_back(move again)
+    }
+    q.jobs = move line
+}
+
+/// Fails once for each job whose failure lasts.
+priv fn SaveQueue.check(mut q: SaveQueue) fails { SaveFailed } {
+    let reason: Option<str> = .None
+    for at in 0..q.jobs.len() {
+        if q.jobs.get(at) is .Some(job) && job.tries >= ATTEMPTS && !job.told && (reason is .None) { reason = .Some(job.describe()) }
+    }
+    if reason is .Some(text) {
+        q.mark_told()
+        fail SaveFailed { reason: text.clone() }
+    }
+    q.take_failure()?
+}
+
+/// Fails as long as anything is not on the disk.
+priv fn SaveQueue.outcome(mut q: SaveQueue) fails { SaveFailed } {
+    if q.stuck_reason() is .Some(reason) {
+        q.mark_told()
+        fail SaveFailed { reason: reason.clone() }
+    }
+    q.take_failure()?
+}
+
+/// Takes a job that failed back, unless a newer one for its file came meanwhile. True if `LastWrites` is to
+/// forget the one that was given.
+priv fn SaveQueue.put_back(mut q: SaveQueue, move job: SaveJob) -> bool {
+    let line = std.VecDeque.new<SaveJob>()
+    let replaced = false
+    while q.jobs.pop_front() is .Some(old) {
+        let other = move old
+        if other.path == job.path {
+            replaced = true
+            other.tries = std.num.max(other.tries, std.num.min(job.tries, ATTEMPTS - 1))
+            other.retry_at = job.retry_at
+            other.error = job.error.clone()
+            other.told = job.told
+            other.copy = job.copy.clone()
+        }
+        line.push_back(move other)
+    }
+    let forget = replaced && job.owed
+    if !replaced { line.push_back(move job) }
+    q.jobs = move line
+    forget
+}
+
+/// The job for `path`, if it may be tried now.
+priv fn SaveQueue.take_path(mut q: SaveQueue, path: str) -> Option<SaveJob> {
+    let line = std.VecDeque.new<SaveJob>()
+    let found: Option<SaveJob> = .None
+    while q.jobs.pop_front() is .Some(job) {
+        if job.path == path && !q.blocks(job) && !((job.bytes is .None) && holds_file(line, folder_above(job.path))) { found = .Some(move job) } else { line.push_back(move job) }
+    }
+    q.jobs = move line
+    move found
+}
+
+/// Removals that wait for a lasting failure no longer hold up a task that trapped. Gives how many.
+priv fn SaveQueue.release_blocked(mut q: SaveQueue) -> u64 {
+    let line = std.VecDeque.new<SaveJob>()
+    let count = 0u64
+    while q.jobs.pop_front() is .Some(job) {
+        let other = move job
+        let folder = folder_above(other.path)
+        if other.owed && (other.bytes is .None) && (q.blocks(other) || holds_file(line, folder)) && !may_write(q.jobs, folder) && !may_write(line, folder) {
+            other.owed = false
+            count += 1
+        }
+        line.push_back(move other)
+    }
+    q.jobs = move line
+    count
+}
+
+/// Queues a job in place of any for its file. True if `LastWrites` is to count it.
+priv fn SaveQueue.add(mut q: SaveQueue, move job: SaveJob) -> bool {
     // A queued job for the file keeps its place in line.
     let line = std.VecDeque.new<SaveJob>()
     let placed = false
+    let count = false
     while q.jobs.pop_front() is .Some(old) {
         if old.path == job.path {
             let newer = job.clone()
             newer.due = std.num.min(old.due, job.due)
+            // New contents get at least one attempt.
+            newer.tries = std.num.min(old.tries, ATTEMPTS - 1)
+            newer.retry_at = old.retry_at
+            newer.error = old.error.clone()
+            newer.told = old.told
+            newer.copy = old.copy.clone()
+            newer.owed = true
+            count = !old.owed
             line.push_back(move newer)
             placed = true
         } else {
@@ -170,22 +392,29 @@ priv fn SaveQueue.add(mut q: SaveQueue, move job: SaveJob) needs { LastWrites } 
         }
     }
     if !placed {
-        line.push_back(move job)
-        LastWrites.owe_file()
+        let new = move job
+        new.owed = true
+        count = true
+        line.push_back(move new)
     }
     q.jobs = move line
+    count
 }
 
 /// The first job that is due, or how long none is. None without a job.
-priv fn SaveQueue.next(mut q: SaveQueue, now: u64, hurries: bool) -> (Option<SaveJob>, Option<u64>) {
+priv fn SaveQueue.next(mut q: SaveQueue, now: u64, hurries: bool, folders: [Unsettled]) -> (Option<SaveJob>, Option<u64>) {
     let line = std.VecDeque.new<SaveJob>()
     let found: Option<SaveJob> = .None
     let wait: Option<u64> = .None
+    let hurried = hurries || q.hurries > 0
     while q.jobs.pop_front() is .Some(job) {
-        if (found is .None) && (hurries || q.hurries > 0 || job.due <= now) {
+        // Those taken from the line so far count too.
+        let blocked = awaiting_sync(folders, job) || q.blocks(job) || (job.bytes is .None) && holds_file(line, folder_above(job.path))
+        let from = if job.tries == 0 { job.due } else { job.retry_at }
+        if (found is .None) && !blocked && (if hurried { job.tries < ATTEMPTS } else { from <= now }) {
             found = .Some(move job)
         } else {
-            wait = .Some(std.num.min(wait ?? u64.MAX, job.due.saturating_sub(now)))
+            if !blocked && !hurried { wait = .Some(std.num.min(wait ?? u64.MAX, from.saturating_sub(now))) }
             line.push_back(move job)
         }
     }
@@ -194,20 +423,125 @@ priv fn SaveQueue.next(mut q: SaveQueue, now: u64, hurries: bool) -> (Option<Sav
     (move found, wait)
 }
 
-/// Writes at once: a program without tasks, and tests.
+/// Whether a file of `folder` in the line has attempts left.
+priv fn may_write(line: std.VecDeque<SaveJob>, folder: str) -> bool {
+    for at in 0..line.len() {
+        if line.get(at) is .Some(job) && (job.bytes is .Some(_)) && job.tries < ATTEMPTS && folder_above(job.path) == folder { return true }
+    }
+    false
+}
+
+priv fn holds_file(line: std.VecDeque<SaveJob>, folder: str) -> bool {
+    for at in 0..line.len() {
+        if line.get(at) is .Some(job) && (job.bytes is .Some(_)) && folder_above(job.path) == folder { return true }
+    }
+    false
+}
+
+/// Both recovery folders need a single filename, even when the save is on another drive.
+priv fn recovery_name(flavor: std.path.PathFlavor, path: str, process: i32, count: u64) -> str {
+    let name = std.path.file_name_in(flavor, path) ?? "save"
+    "$name.$process-$count"
+}
+
+test "recovery copies keep only the filename from the original drive" {
+    assert recovery_name(.Windows, "D:\\Games\\card-a.raw", 12, 34) == "card-a.raw.12-34"
+    assert recovery_name(.Windows, "\\\\server\\saves/card.raw", 12, 34) == "card.raw.12-34"
+    assert recovery_name(.Posix, "/games/card.raw", 12, 34) == "card.raw.12-34"
+    assert recovery_name(.Posix, "/games/a\\b.raw", 12, 34) == "a\\b.raw.12-34"
+}
+
+/// Try the previous copy, the folder beside the file and then the user's recovery folder.
+priv fn SaveJob.keep_copy(mut j: SaveJob, spare: Option<str>) needs { std.sys.Fs } {
+    if j.copied { return }
+    let .Some(bytes) = j.bytes else { return }
+    let folder = folder_above(j.path)
+    let (process, count) = std.sys.Fs.temp_seed(j.path)
+    let name = recovery_name(std.path.host_flavor(), j.path, process, count)
+    let places: Vec<str> = Vec.new()
+    if j.copy is .Some(place) { places.push(place.clone()) }
+    places.push(std.path.join(std.path.join(folder, "unwritten"), name))
+    if spare is .Some(other) { places.push(std.path.join(other, name)) }
+    for place in places {
+        let written = try {
+            write_whole(place, bytes)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if written {
+            j.copy = .Some(place.clone())
+            j.copied = true
+            return
+        }
+    }
+}
+
+/// The contents are where they belong, so a copy made on the way is stale.
+priv fn SaveJob.drop_copy(j: SaveJob) needs { std.sys.Fs } {
+    let .Some(place) = j.copy else { return }
+    // One left behind only takes space.
+    let _ = try {
+        std.sys.Fs.remove(place)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Counts a failure, and copies the contents elsewhere once it lasts.
+priv fn SaveJob.note_failure(mut j: SaveJob, reason: str, now: u64, spare: Option<str>) needs { std.sys.Fs } {
+    j.error = .Some(reason.clone())
+    j.tries = std.num.min(j.tries + 1, ATTEMPTS)
+    j.retry_at = now.saturating_add(if j.tries >= ATTEMPTS { LASTING_PAUSE } else { RETRY_PAUSE << (j.tries - 1) })
+    if j.tries >= ATTEMPTS { j.keep_copy(spare) }
+}
+
+/// Tries a job on the calling task, and keeps it if it fails.
+priv fn write_now(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, move job: SaveJob) needs { std.sys.Fs } {
+    let tried = move job
+    if tried.run() is .Some(reason) {
+        let spare = queue.with_mutex { mut q => q.spare.clone() }
+        tried.note_failure(reason, 0, spare)
+        let _ = queue.with_mutex { mut q => q.put_back(move tried) }
+    } else {
+        tried.drop_copy()
+    }
+}
+
+/// Tries everything that is left on the calling task.
+priv fn drain_now(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>) needs { std.sys.Fs } {
+    queue.with_mutex { mut q => q.retry_all() }
+    loop {
+        let (next, _) = queue.with_mutex { mut q => q.next(0, true, []) }
+        let .Some(job) = next else { break }
+        write_now(queue, move job)
+    }
+    queue.with_mutex { mut q => q.busy = false }
+}
+
+priv fn submit_now(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, move job: SaveJob) needs { std.sys.Fs } {
+    let path = job.path.clone()
+    let _ = queue.with_mutex { mut q => q.add(move job) }
+    if queue.with_mutex({ mut q => q.take_path(path) }) is .Some(own) { write_now(queue, move own) }
+}
+
+/// Writes at once: a program without tasks, and tests. A failed job is tried again at each check and flush.
 pub layer DirectSaves(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>): Saves needs { std.sys.Fs } {
     fn submit_file(path: str, move bytes: Vec<u8>, context: str) {
-        if (SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() }).run() is .Some(reason) { queue.with_mutex { mut q => q.keep(reason) } }
+        submit_now(queue, SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() })
     }
     fn submit_file_by(path: str, move bytes: Vec<u8>, context: str, due: u64) {
-        if (SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() }).run() is .Some(reason) { queue.with_mutex { mut q => q.keep(reason) } }
+        submit_now(queue, SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() })
     }
     fn submit_removal(path: str, context: str) {
-        if (SaveJob { path: path.clone(), bytes: .None, context: context.clone() }).run() is .Some(reason) { queue.with_mutex { mut q => q.keep(reason) } }
+        submit_now(queue, SaveJob { path: path.clone(), bytes: .None, context: context.clone() })
     }
     fn submit_failure(reason: str) { queue.with_mutex { mut q => q.keep(reason) } }
-    fn check_saves() fails { SaveFailed } { queue.with_mutex { mut q => q.take_failure()? } }
-    fn flush_saves() fails { SaveFailed } { queue.with_mutex { mut q => q.take_failure()? } }
+    fn check_saves() fails { SaveFailed } {
+        drain_now(queue)
+        queue.with_mutex { mut q => q.outcome()? }
+    }
+    fn flush_saves() fails { SaveFailed } {
+        drain_now(queue)
+        queue.with_mutex { mut q => q.outcome()? }
+    }
 }
 
 /// Leaves the writing to `serve_saves`. `wake` tells it of work, and `idle` tells of its end; each
@@ -216,63 +550,121 @@ pub layer QueuedSaves(
     queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, wake: std.sync.Channel<bool>, idle: std.sync.Channel<bool>,
 ): Saves needs { LastWrites } {
     fn submit_file(path: str, move bytes: Vec<u8>, context: str) {
-        queue.with_mutex { mut q => q.add(SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() }) }
+        queue.with_mutex { mut q => if q.add(SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone() }) { LastWrites.owe_file() } }
         let _ = wake.try_send(true)
     }
     fn submit_file_by(path: str, move bytes: Vec<u8>, context: str, due: u64) {
-        queue.with_mutex { mut q => q.add(SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone(), due }) }
+        queue.with_mutex { mut q => if q.add(SaveJob { path: path.clone(), bytes: .Some(move bytes), context: context.clone(), due }) { LastWrites.owe_file() } }
         let _ = wake.try_send(true)
     }
     fn submit_removal(path: str, context: str) {
-        queue.with_mutex { mut q => q.add(SaveJob { path: path.clone(), bytes: .None, context: context.clone() }) }
+        queue.with_mutex { mut q => if q.add(SaveJob { path: path.clone(), bytes: .None, context: context.clone() }) { LastWrites.owe_file() } }
         let _ = wake.try_send(true)
     }
     fn submit_failure(reason: str) { queue.with_mutex { mut q => q.keep(reason) } }
-    fn check_saves() fails { SaveFailed } { queue.with_mutex { mut q => q.take_failure()? } }
+    fn check_saves() fails { SaveFailed } { queue.with_mutex { mut q => q.check()? } }
     fn flush_saves() fails { SaveFailed } {
-        queue.with_mutex { mut q => q.hurries += 1 }
+        queue.with_mutex { mut q =>
+            if !q.ended { q.retry_all() }
+            q.hurries += 1
+        }
         let _ = wake.try_send(true)
-        while queue.with_mutex({ mut q => q.busy || q.unsettled || !q.jobs.is_empty() }) { let _ = idle.recv_timeout(IDLE_LOOK) }
-        queue.with_mutex { mut q => q.hurries -= 1 }
-        queue.with_mutex { mut q => q.take_failure()? }
+        // Decide the outcome under the same lock as the last busy check. Otherwise the
+        // writer can take a failed job off the queue for a retry in between.
+        loop {
+            let done = queue.with_mutex { mut q =>
+                if !q.ended && (q.busy || q.unsettled || q.has_work()) { false } else {
+                    q.hurries -= 1
+                    // Resume timed retries even when the outcome below is an error.
+                    let _ = wake.try_send(true)
+                    q.outcome()?
+                    true
+                }
+            }
+            if done { break }
+            let _ = idle.recv_timeout(IDLE_LOOK)
+        }
     }
 }
 
 /// How long a flush sleeps before it looks at the queue again by itself.
 const IDLE_LOOK: u64 = 20_000_000
 
-/// The task that writes, until `wake` is closed and the queue is empty.
+/// Takes a failed job back into the queue.
+priv fn SaveQueue.failed_on_task(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, move job: SaveJob, reason: str) needs { LastWrites, std.sys.Clock, std.sys.Fs } {
+    let kept = move job
+    let spare = queue.with_mutex { mut q => q.spare.clone() }
+    kept.note_failure(reason, std.sys.Clock.now(), spare)
+    let lasting = kept.tries >= ATTEMPTS
+    // Nothing more can be done before the program ends, so a trap need not wait.
+    if lasting && kept.owed {
+        kept.owed = false
+        LastWrites.settle_file()
+    } else if !lasting && !kept.owed {
+        kept.owed = true
+        LastWrites.owe_file()
+    }
+    let released = queue.with_mutex { mut q =>
+        let forget = q.put_back(move kept)
+        (if forget { 1u64 } else { 0u64 }) + (if lasting { q.release_blocked() } else { 0u64 })
+    }
+    for _ in 0..released { LastWrites.settle_file() }
+}
+
+/// The task that writes, until `wake` is closed and the queue holds nothing that may still be tried.
 pub fn serve_saves(queue: std.sync.Shared<std.sync.Mutex<SaveQueue>>, wake: std.sync.Channel<bool>, idle: std.sync.Channel<bool>) needs { LastWrites, std.sys.Clock, std.sys.Fs } {
     LastWrites.write_here()
+    queue.with_mutex { mut q => q.ended = false }
     let is_over = false
     let folders: Vec<Unsettled> = []
+    // The failures of a job after which the last pause was made.
+    let paused = 0u32
     loop {
         let now = std.sys.Clock.now()
         let hurries = is_over || LastWrites.is_trapped()
-        let (next, wait) = queue.with_mutex { mut q => q.next(now, hurries) }
+        let (next, wait) = queue.with_mutex { mut q => q.next(now, hurries, folders) }
         if next is .Some(job) {
-            let failed = job.run_apart(mut folders)
-            let unsettled = !folders.is_empty()
-            queue.with_mutex { mut q =>
-                q.unsettled = unsettled
-                if failed is .Some(reason) { q.keep(reason) }
+            let tried = move job
+            let waited = hurries || queue.with_mutex({ mut q => q.hurries > 0 })
+            if tried.tries == 0 { paused = 0 }
+            if waited && tried.tries > paused {
+                paused = tried.tries
+                std.sys.Clock.sleep(std.time.Duration { ns: (HURRIED_PAUSE << (paused - 1)).to_i64() })
             }
-            LastWrites.settle_file()
+            if !tried.owed {
+                LastWrites.owe_file()
+                tried.owed = true
+            }
+            if tried.run_apart() is .Some(reason) {
+                SaveQueue.failed_on_task(queue, move tried, reason)
+            } else if tried.bytes is .Some(_) {
+                remember_write(mut folders, move tried)
+            } else {
+                tried.drop_copy()
+                LastWrites.settle_file()
+            }
+            queue.with_mutex { mut q =>
+                q.unsettled = !folders.is_empty()
+                q.busy = false
+            }
             continue
         }
         if !folders.is_empty() {
-            let failed = settle_folders(mut folders)
-            queue.with_mutex { mut q =>
-                q.unsettled = false
-                if failed is .Some(reason) { q.keep(reason) }
-            }
+            settle_folders(queue, mut folders)
+            continue
         }
         if wait is .None {
             let _ = idle.try_send(true)
-            if is_over { return }
+            if is_over {
+                queue.with_mutex { mut q => q.ended = true }
+                return
+            }
         }
         // Whoever waits with a job looks now and then whether another task trapped.
-        is_over = if wait is .Some(rest) { wake.recv_timeout(std.num.min(rest, TRAP_LOOK)) is .Err(.Closed) } else { try { !wake.recv()? } catch { std.sync.ChannelClosed { .. } => true } }
+        let closed = if wait is .Some(rest) { wake.recv_timeout(std.num.min(rest, TRAP_LOOK)) is .Err(.Closed) } else { try { !wake.recv()? } catch { std.sync.ChannelClosed { .. } => true } }
+        // At the end everything gets its attempts once more.
+        if closed && !is_over { queue.with_mutex { mut q => q.retry_all() } }
+        is_over = closed
     }
 }
 
@@ -309,9 +701,8 @@ test "queued saves coalesce, land in order and report failures" {
             outcome.push(failure_of())
             outcome.push(failure_of())
         }
-        assert outcome[0] is .None && outcome[2] is .None
-        let said = outcome[1].clone() ?? ""
-        assert said.starts_with("card x: ")
+        assert outcome[0] is .None
+        for said in [outcome[1].clone() ?? "", outcome[2].clone() ?? ""] { assert said.starts_with("card x: ") }
     }
 }
 
@@ -339,11 +730,11 @@ test "a file held back keeps its latest contents, and a trap lets it out" {
             Saves.submit_file_by("/s/a", [2u8].to_vec(), "test", now + 900)
         }
         assert owed.with_mutex({ mut n => n }) == 1
-        let (early, wait) = queue.with_mutex { mut q => q.next(now, false) }
+        let (early, wait) = queue.with_mutex { mut q => q.next(now, false, []) }
         assert (early is .None) && wait == .Some(500)
         // Another file does not wait for it, and a removal waits for nothing.
         provide { QueuedSaves(queue, wake, idle) } { Saves.submit_file("/s/b", [3u8].to_vec(), "test") }
-        let (other, _) = queue.with_mutex { mut q => q.next(now, false) }
+        let (other, _) = queue.with_mutex { mut q => q.next(now, false, []) }
         assert other is .Some(job) && job.path == "/s/b"
         LastWrites.settle_file()
         scope {
@@ -362,4 +753,168 @@ fn failure_of() -> Option<str> needs { Saves } {
         Saves.flush_saves()?
         .None
     } catch { SaveFailed { reason } => .Some(reason) }
+}
+
+/// Takes the drive away, or brings it back.
+priv fn unplug(away: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if away {
+        std.sys.Fs.rename("/disk", "/present")?
+        std.sys.Fs.write("/disk", [0u8].to_vec())?
+    } else if std.sys.Fs.exists("/present")? {
+        std.sys.Fs.remove("/disk")?
+        std.sys.Fs.rename("/present", "/disk")?
+    }
+}
+
+/// A clock whose first pause brings the drive back.
+priv layer HealingClock: std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let _ = try {
+            unplug(false)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn old_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/disk/area")?
+    std.sys.Fs.write("/disk/a.raw", [1u8].to_vec())?
+    std.sys.Fs.write("/disk/area/record", [1u8].to_vec())?
+    std.sys.Fs.write("/disk/area/gone", [1u8].to_vec())?
+}
+
+priv fn submit_changes() needs { Saves } {
+    Saves.submit_file("/disk/a.raw", [2u8].to_vec(), "card")
+    Saves.submit_removal("/disk/area/gone", "storage")
+    Saves.submit_file("/disk/area/record", [2u8].to_vec(), "storage")
+}
+
+test "a write that fails once is made again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, NoLastWrites } { provide { HealingClock } {
+        old_files()?
+        let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+        defer std.sync.Shared.release_mutex(move queue)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let idle = std.sync.Channel.new<bool>(1)
+        defer idle.release()
+        provide { QueuedSaves(queue, wake, idle) } {
+            submit_changes()
+            unplug(true)?
+            wake.close()
+            serve_saves(queue, wake, idle)
+            Saves.check_saves()?
+            Saves.flush_saves()?
+        }
+        assert std.sys.Fs.read("/disk/a.raw")? == [2u8] && std.sys.Fs.read("/disk/area/record")? == [2u8]
+        assert !std.sys.Fs.exists("/disk/area/gone")?
+        assert queue.with_mutex({ mut q => q.jobs.is_empty() })
+    } }
+}
+
+test "a lasting failure keeps the changes, copies them and fails every flush" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        old_files()?
+        let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+        defer std.sync.Shared.release_mutex(move queue)
+        queue.with_mutex { mut q => q.rescue_into("/spare") }
+        let owed = std.sync.Shared.new_mutex<i32>(0)
+        defer std.sync.Shared.release_mutex(move owed)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer wake.release()
+        let idle = std.sync.Channel.new<bool>(1)
+        defer idle.release()
+        provide { QueuedSaves(queue, wake, idle), CountedWrites(owed) } {
+            submit_changes()
+            unplug(true)?
+            wake.close()
+            serve_saves(queue, wake, idle)
+            // A trap would not wait for what cannot be written.
+            assert owed.with_mutex({ mut n => n }) == 0
+            let first = try {
+                Saves.check_saves()?
+                ""
+            } catch { SaveFailed { reason } => reason }
+            assert first.starts_with("card: ") && first.contains("A copy is at /spare/a.raw.")
+            Saves.check_saves()?
+            let still = queue.with_mutex { mut q => q.unwritten() } ?? ""
+            assert still.starts_with("card: ")
+            // A final flush after the writer has ended must fail without waiting on it.
+            assert failure_of() is .Some(_)
+            // The removal waits, and newer contents take the place of older ones.
+            assert queue.with_mutex({ mut q => q.jobs.len() }) == 3
+            Saves.submit_file("/disk/a.raw", [3u8].to_vec(), "card")
+            serve_saves(queue, wake, idle)
+            let copies = std.sys.Fs.list("/spare")?
+            assert copies.len() == 2
+            let newest = false
+            for copy in copies {
+                if copy.name.starts_with("a.raw.") { newest = std.sys.Fs.read(std.path.join("/spare", copy.name))? == [3u8] }
+            }
+            assert newest
+            unplug(false)?
+            assert std.sys.Fs.read("/disk/a.raw")? == [1u8] && std.sys.Fs.exists("/disk/area/gone")?
+            serve_saves(queue, wake, idle)
+            Saves.flush_saves()?
+        }
+        assert std.sys.Fs.read("/disk/a.raw")? == [3u8] && std.sys.Fs.read("/disk/area/record")? == [2u8]
+        assert !std.sys.Fs.exists("/disk/area/gone")? && std.sys.Fs.list("/spare")?.is_empty()
+    }
+}
+
+test "a direct write that failed stays until it goes through, and a removal waits for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_files()?
+        let queue = std.sync.Shared.new_mutex<SaveQueue>(SaveQueue.new())
+        defer std.sync.Shared.release_mutex(move queue)
+        provide { DirectSaves(queue) } {
+            unplug(true)?
+            submit_changes()
+            assert (failure_of() ?? "").contains("No copy could be written")
+            assert failure_of() is .Some(_)
+            unplug(false)?
+            assert std.sys.Fs.exists("/disk/area/gone")?
+            assert failure_of() is .None
+            assert std.sys.Fs.read("/disk/a.raw")? == [2u8] && std.sys.Fs.read("/disk/area/record")? == [2u8]
+            assert !std.sys.Fs.exists("/disk/area/gone")?
+            // A removal takes the place of a write that failed.
+            unplug(true)?
+            Saves.submit_file("/disk/a.raw", [4u8].to_vec(), "card")
+            Saves.submit_removal("/disk/a.raw", "card")
+            unplug(false)?
+            assert failure_of() is .None && !std.sys.Fs.exists("/disk/a.raw")?
+        }
+    }
+}
+
+test "a failed job does not take the place of a newer one" {
+    let queue = SaveQueue.new()
+    assert queue.add(SaveJob { path: "/a", bytes: .Some([1u8].to_vec()), context: "test" })
+    let (old, _) = queue.next(0, true, [])
+    assert queue.add(SaveJob { path: "/a", bytes: .Some([2u8].to_vec()), context: "test" })
+    assert old is .Some(_)
+    let .Some(job) = old else { return }
+    assert queue.put_back(move job) && queue.jobs.len() == 1
+    let (newer, _) = queue.next(0, true, [])
+    assert newer is .Some(kept) && kept.bytes == .Some([2u8].to_vec())
+}
+
+test "a second write and a removal wait for the directory sync of the first write" {
+    let queue = SaveQueue.new()
+    let folders: Vec<Unsettled> = []
+    remember_write(mut folders, SaveJob { path: "/a", bytes: .Some([1u8].to_vec()), context: "test" })
+    assert queue.add(SaveJob { path: "/old", bytes: .None, context: "test" })
+    assert queue.add(SaveJob { path: "/a", bytes: .Some([2u8].to_vec()), context: "test" })
+    assert queue.add(SaveJob { path: "/b", bytes: .Some([3u8].to_vec()), context: "test" })
+    let (first, _) = queue.next(0, true, folders)
+    assert first is .Some(job) && job.path == "/b"
+    assert queue.next(0, true, folders).0 is .None
+    let (after, _) = queue.next(0, true, [])
+    assert after is .Some(job) && job.path == "/a"
+    remember_write(mut folders, SaveJob { path: "/a", bytes: .Some([2u8].to_vec()), context: "test" })
+    assert queue.next(0, true, folders).0 is .None
+    assert queue.next(0, true, []).0 is .Some(job) && job.path == "/old"
 }

@@ -126,6 +126,7 @@ export class Graphics {
 
     service_pipelines() { exports.rewiind_gpu_service_pipelines(); }
     general_draws() { return exports.rewiind_gpu_general_draws(); }
+    draws() { return exports.rewiind_gpu_draws?.() ?? this.general_draws(); }
 
     warm_pipeline(words) {
         exports.rewiind_gpu_warm_pipeline(input(new Uint8Array(words.buffer, words.byteOffset, words.byteLength)) / 4);

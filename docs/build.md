@@ -28,15 +28,15 @@ The script selects [the Linux compiler wrapper](../scripts/blood-clang). Set `RE
 
 ## Windows
 
-We build Windows x64 on macOS. Install Homebrew’s LLVM, LLD and MinGW-w64, then add the Windows GNU target to Rust.
+We build Windows x64 on macOS. Install LLVM, LLD, MinGW-w64 and NSIS, then add the Windows GNU target to Rust.
 
 ```sh
-brew install llvm lld mingw-w64
+brew install llvm lld mingw-w64 makensis
 rustup target add x86_64-pc-windows-gnu
-python3 scripts/windows/build.py --package 0.1.4
+python3 scripts/windows/build.py --package 0.1.6
 ```
 
-The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources, links the Twin icon and includes the game compiler in the [Windows ZIP](packaging.md#windows). Extract the whole ZIP on Windows before running `ReWiind.exe`. The app uses DirectWrite for text and Vulkan for graphics.
+The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources and links the Twin icon. With `--package`, it makes a [Windows installer and portable ZIP](packaging.md#windows). Both include the game compiler. You can omit `--package` and skip NSIS if you only need the app binary. The app uses DirectWrite for text and Vulkan for graphics.
 
 ## Running a game
 

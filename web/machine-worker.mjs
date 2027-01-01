@@ -28,7 +28,9 @@ let graphics, graphicsStopped;
 // Save states (spec 06e): slots 1-3, and the resume state of a tile launch (`autoResume`
 // saves it on leaving; `resumeWanted` loads it, or a kept place, once after the first start).
 const STATE_SLOTS = 3;
-let autoResume = false, resumeWanted = false, resumeWriter, pendingResume;
+// The stored resume state stays until a newer one, a refused one's kept copy or a fresh boot that
+// runs takes its place.
+let autoResume = false, resumeWanted = false, resumeWriter, pendingResume, discardResume = false, resumeNotice;
 const queued = [];
 const reader = new FileReaderSync();
 const reportError = error => postMessage({ type: "error", message: String(error.message ?? error) });
@@ -164,6 +166,7 @@ async function compile(key, file, retry) {
             const response = await fetch(url, { cache: retry ? "reload" : "default" });
             if (!response.ok) throw new Error(`Wasm download returned HTTP ${response.status}`);
             transferBytes = Number(response.headers.get("content-length")) || 0;
+            postMessage({ type: "preparing", bytes: transferBytes });
             module = await WebAssembly.compileStreaming(response);
             if (db) {
                 try {
@@ -202,6 +205,10 @@ function storedSettings() {
     return build.playModule ? { play: !("fast" in saved), ...saved } : saved;
 }
 
+function reportSettings() {
+    postMessage({ type: "settings", settings, persistent: !storage.temporary, canTransfer: !!storage.export });
+}
+
 function host(run) {
     return {
         graphics: graphics && {
@@ -214,8 +221,9 @@ function host(run) {
             },
             receive: bytes => graphics.receive(bytes),
         },
-        wii: run.options.capture ? undefined : storage?.wii,
-        card: run.options.capture ? undefined : storage?.card,
+        get wii() { return run.options.capture ? undefined : storage?.wii; },
+        get wiiRecords() { return run.options.capture ? undefined : storage?.wiiRecords; },
+        get card() { return run.options.capture ? undefined : storage?.card; },
         input(index, output) {
             const offset = index * INPUT_ENTRY_BYTES;
             for (;;) {
@@ -303,7 +311,7 @@ function host(run) {
             if (kind === 5 || kind === 6) {
                 if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
                 else {
-                    run.canRetry = false;
+                    stopRetrying(run);
                     storeGuest(kind, bytes);
                 }
             }
@@ -319,7 +327,9 @@ function receivedState(run, bytes) {
     const name = run.stateTarget;
     run.stateTarget = undefined;
     if (name === "resume") {
-        try { resumeWriter?.write(bytes); } catch (error) { console.warn("resume state", error); }
+        try { resumeWriter?.write(bytes); } catch (error) {
+            postMessage({ type: "notice", message: `Couldn't save your place. ${error.message}` });
+        }
         return;
     }
     if (!name) return;
@@ -348,7 +358,7 @@ async function keepPicture({ slot, time, bytes }) {
 
 // Keeps where the game was for the next tile launch (spec 06e section 5).
 function saveResume(run) {
-    if (!autoResume || !resumeWriter || !run) return;
+    if (!autoResume || resumeWanted || !resumeWriter || !run) return;
     try {
         run.stateTarget = "resume";
         run.machine.saveStateNow();
@@ -368,9 +378,9 @@ async function stateCommand({ op, slot }) {
         return;
     }
     if (op === "load") {
-        const file = await storage.readState(`slot-${slot}`);
-        if (!file) return reportStates(`Slot ${slot} is empty.`);
         try {
+            const file = await storage.readState(`slot-${slot}`);
+            if (!file) return reportStates(`Slot ${slot} is empty.`);
             load(run, file.bytes, false);
             return reportStates(`Loaded slot ${slot}.`);
         } catch (error) {
@@ -378,9 +388,9 @@ async function stateCommand({ op, slot }) {
         }
     }
     if (op === "fresh") {
-        // No resume state for this session until the next quit, then a fresh boot.
-        try { resumeWriter?.write(new Uint8Array()); } catch { /* none kept */ }
+        // A fresh boot, and then no resume state until the next quit.
         await start().catch(runError);
+        if (current && current !== run) clearResume();
         return;
     }
     if (op === "quit") saveResume(run);
@@ -396,27 +406,67 @@ function load(run, bytes, resume) {
     run.anchor = performance.now() - 1000 * cycles / run.coreHz;
 }
 
-// The resume state of a tile launch, once: taken from storage, then loaded, or kept beside it
-// when the machine refuses it.
+function clearResume() {
+    try { resumeWriter?.write(new Uint8Array()); } catch (error) { console.warn("resume state", error); }
+}
+
+// The stored resume state could not be copied: nothing writes over it in this session.
+function holdResume() {
+    autoResume = false;
+    resumeWriter?.close();
+    resumeWriter = undefined;
+}
+
+// Makes a kept place of the stored resume state and then empties it. Whether nothing was lost.
+async function setAside(bytes) {
+    try {
+        if (!await storage.keepPlace(bytes)) {
+            // An unrecognized format may still be readable by a different build.
+            holdResume();
+            return "held";
+        }
+        clearResume();
+        return "kept";
+    } catch (error) {
+        console.warn("resume state: not kept", error);
+        holdResume();
+        return "held";
+    }
+}
+
+const setAsideStatus = { kept: " Your place is kept.", held: " Your last state is still saved." };
+
+// The resume state of a tile launch, once: loaded, or kept beside it when the machine refuses it.
 async function resumeOnce(run) {
     if (!resumeWanted) return;
     resumeWanted = false;
     const file = pendingResume;
     pendingResume = undefined;
     if (!file) return;
+    // An earlier place was chosen: the resume state becomes one too.
+    if (file.displaced) await setAside(file.displaced);
+    if (!file.place) {
+        // A state that crashes the game must not be loaded on its own at the next launch.
+        try {
+            await storage.markResume(file.id);
+        } catch (error) {
+            console.warn("resume state", error);
+            holdResume();
+            postMessage({ type: "states-status", status: `Couldn't resume, so the game started fresh.${setAsideStatus.held}` });
+            return;
+        }
+    }
     try {
         load(run, file.bytes, true);
+        // Keep the state in memory only for a possible early graphics retry.
+        if (run.canRetry) run.resumed = { bytes: file.bytes, id: file.id, place: file.place };
         postMessage({ type: "states-status", status: "Resumed where you left off." });
     } catch (error) {
         console.warn("resume state", error);
-        const place = file.place || await storage.keepPlace(file.bytes).catch(error => {
-            console.warn("resume state", error);
-            return false;
-        });
-        const kept = place ? " Your place is kept." : "";
+        const outcome = file.place ? "kept" : await setAside(file.bytes);
         // Told once the game is there to see: starting can take longer than the line stays.
         await start().then(() => postMessage({
-            type: "states-status", status: `Couldn't resume, so the game started fresh.${kept}`,
+            type: "states-status", status: `Couldn't resume, so the game started fresh.${setAsideStatus[outcome]}`,
         }), runError);
     }
 }
@@ -424,6 +474,23 @@ async function resumeOnce(run) {
 function storeGuest(kind, bytes) {
     if (kind === 5) storage?.change(bytes);
     else storage?.setCard(bytes);
+}
+
+// A temporary storage failure should not stop the machine or make an export impossible.
+// Explicit handovers still require a successful commit before closing this worker.
+let retrySaveAt = 0;
+function commitProgress(force = false) {
+    if (!force && retrySaveAt && performance.now() < retrySaveAt) return;
+    try {
+        storage?.commit();
+        if (retrySaveAt) postMessage({ type: "notice", message: "Your progress has been saved." });
+        retrySaveAt = 0;
+    } catch (error) {
+        if (!retrySaveAt) postMessage({
+            type: "notice", message: `Couldn't save progress. Free some space or export your saves before closing this page. ${error.message}`,
+        });
+        retrySaveAt = performance.now() + 5000;
+    }
 }
 
 function prepareGraphics(kind, display) {
@@ -434,7 +501,18 @@ function prepareGraphics(kind, display) {
     if (length !== 1 || reply[0] !== 0) throw new Error(decoder.decode(reply));
 }
 
-function retrySoftware() {
+function stopRetrying(run) {
+    run.canRetry = false;
+    run.resumed = undefined;
+}
+
+function retrySoftware(failed) {
+    // The run that failed before it showed anything had taken the resume state.
+    if (failed?.resumed) {
+        pendingResume = failed.resumed;
+        stopRetrying(failed);
+        resumeWanted = true;
+    }
     options.capability = undefined;
     graphics = undefined;
     postMessage({ type: "notice", message: "WebGPU launch failed. Retrying with software rendering." });
@@ -528,6 +606,14 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     run.spin = display.pacing === "spin";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
+    if (discardResume) {
+        discardResume = false;
+        clearResume();
+    }
+    if (resumeNotice) {
+        postMessage({ type: "states-status", status: resumeNotice });
+        resumeNotice = undefined;
+    }
     if (!options.capture) await resumeOnce(run);
     schedule();
     // Let the active instance compile its hot code before filling in cold
@@ -647,12 +733,13 @@ function tick(run) {
         if (paused) {
             if (!run.paused) {
                 machine.save();
-                storage?.commit();
+                commitProgress(true);
                 run.schedule.reset();
                 run.pendingField = undefined;
                 if (run.options.gpu) graphics.submit(PAUSE_DISPLAY, new Uint8Array());
             }
             run.paused = true;
+            if (retrySaveAt) commitProgress();
             // The HOME screen reads real Remotes while the guest waits.
             machine.realPoll();
             publishRemotes(machine);
@@ -715,7 +802,7 @@ function tick(run) {
             }
         } while (now - slice < 12 && Atomics.load(control, PAUSED) === 0);
         publishRemotes(machine);
-        storage?.commit();
+        commitProgress();
         if (now - run.previousStats > 500) stats(run, now);
         schedule();
     } catch (error) {
@@ -723,7 +810,7 @@ function tick(run) {
         current = undefined;
         if (error instanceof GraphicsFailure && run.canRetry) {
             run.schedule.reset();
-            retrySoftware().catch(runError);
+            retrySoftware(run).catch(runError);
             return;
         }
         try { run.machine.finish(); storage?.commit(); } catch { /* show the original error */ }
@@ -766,47 +853,59 @@ async function handle(data) {
             hidIn = hidRing(data.hidIn);
             hidOut = hidRing(data.hidOut);
             build = data.build;
+            site = !!build.site;
+            titleId = build.title;
+            let storageScope = site && build.console === "Wii" ? undefined : build.scope;
             try {
-                site = !!data.build.site;
-                titleId = data.build.title;
                 if (site) scope = await siteScope(new URL("../../", self.location.href));
-                const storageScope = site && data.build.console === "Wii" ? scope : data.build.scope;
+                storageScope ??= scope;
                 storage = await openStorage(storageScope, build.scope, build);
             } catch (error) {
-                postMessage({ type: "notice", message: `OPFS unavailable. Saves last until the page closes. ${error.message}` });
-                storage = temporaryStorage();
+                storage = temporaryStorage(storageScope, build.scope);
+                const advice = storage.export ? " Export your saves before closing this page." : "";
+                postMessage({ type: "notice", message: `Browser storage is unavailable. Saves last only in this tab.${advice} ${error.message}` });
             }
             settings = storedSettings();
             autoResume = !!data.autoResume;
             resumeWanted = !!data.resume;
-            // Read the resume state before the writer holds its file, then empty the file so a
-            // state that fails or crashes the game is gone by the next launch.
-            if (resumeWanted) pendingResume = await storage.readState("resume");
-            if (data.earlier) {
-                // The newest kept place instead. It stays, and the resume state becomes one too.
-                const bytes = await storage.readPlace().catch(error => console.warn("kept place", error));
-                if (bytes) {
-                    if (pendingResume) {
-                        await storage.keepPlace(pendingResume.bytes)
-                            .catch(error => console.warn("resume state: not kept", error));
+            // Nothing stored changes until a game runs, so a failed start loses nothing.
+            discardResume = autoResume && !resumeWanted;
+            // Read before the resume state can become the newest place.
+            const earlier = data.earlier
+                ? await storage.readPlace().catch(error => console.warn("kept place", error)) : undefined;
+            if (autoResume || resumeWanted) {
+                try {
+                    // The writer holds the resume files. Read them before opening it.
+                    if (resumeWanted) pendingResume = await storage.readState("resume");
+                    const attempted = pendingResume && await storage.resumeAttempted(pendingResume.id);
+                    resumeWriter = await storage.stateWriter("resume");
+                    if (attempted) {
+                        // No newer state followed the last load, as after a crash.
+                        const outcome = await setAside(pendingResume.bytes);
+                        pendingResume = undefined;
+                        resumeNotice = `The game started fresh.${setAsideStatus[outcome]}`;
                     }
-                    pendingResume = { bytes, place: true };
+                } catch (error) {
+                    holdResume();
+                    pendingResume = undefined;
+                    postMessage({ type: "notice", message: `Automatic resume is unavailable. Your previous place was left alone. ${error.message}` });
                 }
             }
-            if (autoResume || pendingResume) {
-                resumeWriter = await storage.stateWriter("resume").catch(() => undefined);
-                try { resumeWriter?.write(new Uint8Array()); } catch { /* none kept */ }
+            if (earlier) {
+                // The newest kept place instead. It stays.
+                pendingResume = { bytes: earlier, place: true, displaced: pendingResume?.bytes };
+                resumeNotice = undefined;
             }
             reportStates();
             // Report a compile failure from the start attempt. A failed warmup can be retried.
             moduleFor(settings);
-            postMessage({ type: "settings", settings, persistent: !!storage.export });
+            reportSettings();
             break;
         }
         case "graphics-presented":
             // A presentation or a persistent guest write makes an automatic
             // restart unsafe. Leave recovery to the player after that point.
-            if (current) current.canRetry = false;
+            if (current) stopRetrying(current);
             break;
         case "graphics-failed":
             graphics = undefined;
@@ -818,7 +917,7 @@ async function handle(data) {
                 graphicsStopped = undefined;
                 run?.warmer?.terminate();
                 run?.schedule.reset();
-                if (run?.canRetry) await retrySoftware().catch(runError);
+                if (run?.canRetry) await retrySoftware(run).catch(runError);
                 else runError(new Error(`WebGPU stopped. ${data.message} Press Start to retry with software rendering.`));
             }
             break;
@@ -845,7 +944,7 @@ async function handle(data) {
             storage?.setSettings(data.settings);
             storage?.commit();
             settings = storedSettings();
-            postMessage({ type: "settings", settings, persistent: !!storage.export });
+            reportSettings();
             // A failed start leaves the source available for an explicit retry.
             if (lastRun) await start().catch(runError);
             break;
@@ -910,19 +1009,19 @@ async function handle(data) {
             break;
         case "export":
             current?.machine.save();
-            storage?.commit();
+            commitProgress(true);
             if (storage?.export) {
                 const archive = storage.export();
                 postMessage({ type: "archive", data: archive }, [archive.buffer]);
             }
             break;
         case "import":
+            if (!storage?.import) throw new Error("Storage import is unavailable.");
             if (current) stop(current);
-            if (!storage?.import) throw new Error("OPFS unavailable");
             storage.import(data.data);
             storage.commit();
             settings = storedSettings();
-            postMessage({ type: "settings", settings, persistent: true });
+            reportSettings();
             await start().catch(runError);
             break;
     }

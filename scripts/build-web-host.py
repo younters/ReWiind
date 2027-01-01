@@ -9,6 +9,8 @@
     graphics-bindings_bg.wasm    blood/pkg/webgpu_worker
     files/               the page's own files, from web
     shell/               the screens of a site: blood/pkg/web_screens with its JavaScript, letters and pointers
+    demo/                what a site needs to build games in the browser (docs/web-demo.md): the compiler,
+                         blood/pkg/web_compiler, and the runtime linked alone, to which web/link-game.mjs adds a game
 
 Needs the Blood toolchain (REWIIND_BLOOD), wasm-ld, a Clang for WebAssembly (BLOOD_CC; Homebrew's is found)
 and Cargo for nod (crates/nod-ffi).
@@ -37,7 +39,7 @@ HERE = "{host}"
 KEEPER = """#!{python}
 import json, shlex, shutil, subprocess, sys
 from pathlib import Path
-out, words, kept = Path({out!r}), [], []
+out, words, kept, asked = Path({out!r}), [], [], []
 for word in sys.argv[1:]:
     words += shlex.split(Path(word[1:]).read_text()) if word.startswith("@") else [word]
 skip = False
@@ -47,7 +49,7 @@ for at, word in enumerate(words):
     elif word == "-o":
         skip = True
     elif word.startswith("--export=pprt_") or word.startswith("--export=rewiind_web_"):
-        pass
+        asked.append(word)
     elif word.startswith("--thinlto-cache-dir="):  # a folder of this build alone
         pass
     elif not word.startswith("-") and Path(word).is_file():
@@ -57,8 +59,18 @@ for at, word in enumerate(words):
     else:
         kept.append(word)
 (out / "link.json").write_text(json.dumps(kept, indent=1) + "\\n")
+(out / "exports.json").write_text(json.dumps(asked))
 sys.exit(subprocess.run([{linker!r}, *words, "--allow-undefined"]).returncode)
 """
+
+# The runtime alone has this in place of a game. web/link-game.mjs replaces the functions that name it.
+NO_GAME = "__attribute__((used)) const unsigned char rewiind_game[8];\n"
+STACK = 1 << 20
+# Where the runtime's data begins when a game is added in the browser. The game's data goes between the stack and
+# this. Memory that nothing writes costs nothing but addresses.
+GAME_ROOM = 128 << 20
+# What a game's objects and web/link-game.mjs name in the runtime, besides the functions that it exports for them.
+FOR_THE_GAME = ["__stack_pointer", "rewiind_places_word", "rewiind_web_game", "rewiind_web_places"]
 
 
 def run(*command, **options):
@@ -71,27 +83,74 @@ def blood(work, *arguments, **env):
     run(compiler, "--db", work / "store", "build", *arguments, cwd=ROOT / "blood", env=os.environ | env)
 
 
+def link_base(made, demo, linker, clang, work):
+    """The runtime without a game, with room for one."""
+    source = work / "no-game.c"
+    source.write_text(NO_GAME)
+    run(clang, f"--target={WASM}", "-c", source, "-o", work / "no-game.o")
+    words = [word.replace(HERE, str(made)) for word in json.loads((made / "link.json").read_text())]
+    asked = made / "exports.json"
+    names = [word.partition("=")[2] for word in json.loads(asked.read_text())] + FOR_THE_GAME
+    asked.unlink()
+    run(linker, *words, work / "no-game.o", *(f"--export={name}" for name in dict.fromkeys(names)),
+        "--stack-first", f"--global-base={GAME_ROOM}", "--strip-all", "--fatal-warnings", "-o", demo / "base.wasm")
+    (demo / "base.json").write_text(json.dumps({"low": STACK, "high": GAME_ROOM}) + "\n")
+
+
+def build_reader(clang):
+    """Builds nod for the browser. Its RVZ reader times each read, but wasm32 has no clock and panics, so
+    this builds a copy without that."""
+    listed = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", WASM],
+                            cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+    nod = next(Path(own["manifest_path"]).parent for own in json.loads(listed)["packages"] if own["name"] == "nod")
+    # Always in the same place, so that Cargo keeps what it built.
+    copy = TARGET / "web-reader"
+    shutil.rmtree(copy, ignore_errors=True)
+    copy.mkdir()
+    shutil.copytree(ROOT / "crates", copy / "crates")
+    shutil.copytree(nod, copy / "nod")
+    shutil.copy(ROOT / "Cargo.lock", copy)
+    (copy / "Cargo.toml").write_text((ROOT / "Cargo.toml").read_text() + '\n[patch.crates-io]\nnod = { path = "nod" }\n')
+    source = copy / "nod/src/io/wia.rs"
+    text = source.read_text()
+    for old, new in [("let io_start = Instant::now();", ""), ("io_start.elapsed()", "std::time::Duration::ZERO"), ("    time::Instant,\n", "")]:
+        if text.count(old) != 1:
+            sys.exit(f"nod has changed: {old!r} is {text.count(old)} times in wia.rs")
+        text = text.replace(old, new)
+    source.write_text(text)
+    # zstd-sys builds C objects too. On macOS the system archiver can
+    # silently discard WebAssembly objects and leave an empty libzstd.a.
+    compiler = shutil.which(clang)
+    if not compiler:
+        sys.exit(f"Could not find {clang}. Set BLOOD_CC to a Clang with WebAssembly support.")
+    os.environ.setdefault("CC_wasm32_unknown_unknown", compiler)
+    archiver = Path(compiler).resolve().with_name("llvm-ar")
+    if archiver.is_file():
+        os.environ.setdefault("AR_wasm32_unknown_unknown", str(archiver))
+    # Only nod's own entry in the lock file changes.
+    build_nod("-j", "4", "--target", WASM, "--target-dir", TARGET, root=copy, lock="--offline")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     out = Path(sys.argv[1]).absolute()
     linker = shutil.which("wasm-ld") or sys.exit("wasm-ld is missing")
-    build_nod("-j", "4", "--target", WASM)
     TARGET.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=TARGET) as work:
         work = Path(work)
+        clang = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm/bin/clang" if sys.platform == "darwin" else "clang")
+        build_reader(clang)
         made = work / "host"
         made.mkdir()
         keeper = work / "wasm-ld"
         keeper.write_text(KEEPER.format(python=sys.executable, out=str(made), here=HERE, linker=linker))
         keeper.chmod(0o755)
-        # Apple's has no WebAssembly.
-        clang = os.environ.get("BLOOD_CC", "/opt/homebrew/opt/llvm/bin/clang" if sys.platform == "darwin" else "clang")
         module = ("--target", WASM, "--emit", "cdylib", "--release")
         blood(work, "web.abi", *module, "-o", work / "web.wasm", BLOOD_WASM_LD=str(keeper), BLOOD_CC=clang)
         shutil.copy(TARGET / WASM / "release" / LIBRARY, made)
         words = json.loads((made / "link.json").read_text())
-        words += [f"{HERE}/{LIBRARY}", "-z", "stack-size=1048576", "--strip-debug"]
+        words += [f"{HERE}/{LIBRARY}", "-z", f"stack-size={STACK}", "--strip-debug"]
         (made / "link.json").write_text(json.dumps(words, indent=1) + "\n")
         for name, file in [("web_audio", "audio-stream.wasm"), ("webgpu_worker.abi", "graphics-bindings_bg.wasm")]:
             blood(work, name, *module, "-o", made / file, BLOOD_WASM_LD=linker, BLOOD_CC=clang)
@@ -106,6 +165,14 @@ def main():
         for file in (ROOT / "blood/pkg/web_screens/app.js", ROOT / "web/webgpu-imports.mjs", ROOT / "blood/pkg/letters/font/Inter-Medium.ttf",
                      ROOT / "blood/pkg/letters/font/Inter-LICENSE.txt", art / "pointer.png", art / "pressed.png", art / "select-lifted.png"):
             shutil.copy(file, shell)
+        demo = made / "demo"
+        demo.mkdir()
+        link_base(made, demo, linker, clang, work)
+        # The compiler reads the disc through nod too, and takes far more memory than the 16 pages that lld starts with.
+        reader = work / "wasm-ld-reader"
+        reader.write_text(f'#!/bin/sh\nexec {shlex.quote(linker)} "$@" {shlex.quote(str(made / LIBRARY))} -z stack-size=8388608 --strip-debug\n')
+        reader.chmod(0o755)
+        blood(work, "web_compiler.abi", *module, "-o", demo / "compiler.wasm", BLOOD_WASM_LD=str(reader), BLOOD_CC=clang)
         files = made / "files"
         files.mkdir()
         page = ROOT / "web"
