@@ -77,13 +77,13 @@ In GPU mode, the module sends packed render commands to the host with
 | --- | --- | --- | --- |
 | 0 | COMMANDS | Stream bytes, about 256 KiB at a time | none |
 | 1 | CAPTURE | Stream bytes ending with `Present` | Field RGB, width·height·3 |
-| 2 | PEEK | EFB format and address (u32 each), then five u16 PE registers | u32 |
+| 2 | PEEK | PE_CONTROL and the address (u32 each), then five u16 PE registers | u32 |
 | 3 | COPY | JSON `Range` of an EFB copy the guest reads | u32 width, u32 height, RGBA |
 | 4 | RESET | Stream bytes starting with `Reset` | none |
 | 7 | WINDOW_FIELD | JSON `WindowField` for the next present | none |
 | 10 | CONFIGURE | One byte with bit 0 for fast depth and bit 1 for fast transforms | none |
 | 11 | FIELD | Stream bytes ending with `Present` | none |
-| 12 | BOX | none | The pixel engine's bounding box: left, right, top, bottom and whether it is rough (u16 each) |
+| 12 | BOX | none | The pixel engine's bounding box: left, right, top, bottom and whether it is rough (u16 each); then the plane that draws with a frozen depth take it from: the depth of the first pixel, its change to the next column and line (f64 each), and whether the plane's triangle may be drawn (u64) |
 | 13 | PIXELS | none | The embedded frame buffer for a saved state, 640 by 528: RGBA of every pixel, then every depth (f32) |
 
 (5, 6, 8, 9 are browser page ↔ graphics worker packets and never come from the module.)

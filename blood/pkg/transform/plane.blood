@@ -1,0 +1,173 @@
+/// The depth that draws with ZFREEZE take instead of their own.
+namespace transform
+
+/// The plane of the last triangle sent without ZFREEZE. Every draw has to be followed, as nothing tells
+/// beforehand which one a later draw wants.
+pub struct Reference {
+    pub plane: gx.DepthPlane = gx.DepthPlane {}
+    priv viewport: Viewport = Viewport {}
+    priv projection: [f32; 6] = [0.0; 6]
+    priv orthographic: bool = false
+    priv matrix: MatrixCache = MatrixCache.positions()
+    /// Of the XF and BP registers that the fields above come from.
+    priv stamps: [u64; 2] = [NO_STAMP; 2]
+}
+
+pub fn Reference.new() -> Reference { Reference {} }
+
+/// Follows the draws that `counts` divides `vertices` into, or one draw when it is empty. Their last
+/// triangle counts, seen or not, but one wholly outside the view volume or without an area does not.
+pub fn Reference.follow(mut r: Reference, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex], counts: [u16]) {
+    if state.bp(0) & gx.FREEZES_DEPTH != 0 || !(primitive is .Triangles | .Quads | .TriangleStrip | .TriangleFan) { return }
+    r.read_registers(state)
+    if counts.is_empty() {
+        let _ = r.follow_one(state, primitive, vertices)
+        return
+    }
+    let end = vertices.len()
+    for back in 1..=counts.len() {
+        let start = end - counts[counts.len() - back].to_u64()
+        if r.follow_one(state, primitive, vertices[start..end]) { return }
+        end = start
+    }
+}
+
+@inline
+priv fn Reference.read_registers(mut r: Reference, state: gx.State) {
+    let versions = state.bank_versions()
+    if r.stamps[0] == versions[5] && r.stamps[1] == versions[6] { return }
+    r.stamps = [versions[5], versions[6]]
+    r.projection = vector6(state, 0x1020)
+    r.orthographic = state.xf(0x1026) & 1 != 0
+    r.viewport.scale = vector3(state, 0x101a)
+    r.viewport.origin = vector3(state, 0x101d)
+    r.viewport.offset = scissor_offset(state)
+}
+
+/// True if the draw had such a triangle.
+priv fn Reference.follow_one(mut r: Reference, state: gx.State, primitive: gx.Primitive, vertices: [gx.Vertex]) -> bool {
+    let left = triangle_count(primitive, vertices.len())
+    while left != 0 {
+        left -= 1
+        let odd = left & 1
+        // In the corner order of the transform.
+        let (a, b, c): (u64, u64, u64) = match primitive {
+            .Triangles => (3 * left, 3 * left + 1, 3 * left + 2)
+            .Quads => (left / 2 * 4, left / 2 * 4 + 1 + odd, left / 2 * 4 + 2 + odd)
+            .TriangleStrip => (left, left + 1 + odd, left + 2 - odd)
+            _ => (0, left + 1, left + 2)
+        }
+        if r.take(state, Four { a: vertices[a], b: vertices[b], c: vertices[c], d: vertices[c] }) { return true }
+    }
+    false
+}
+
+/// Takes the plane of the triangle in the first three places, with the arithmetic of the exact transform.
+priv fn Reference.take(mut r: Reference, state: gx.State, group: Four) -> bool {
+    let indices = position_indices(group, 63)
+    let _ = r.matrix.prepare(state, indices[0])
+    r.matrix.varying = indices[1] != indices[0] || indices[2] != indices[0]
+    let position = r.matrix.lanes(state, true, indices).transform(positions(group), false)
+    let p = r.projection
+    let (x, y, w) = if r.orthographic {
+        (splat(p[0]) * position.x + splat(p[1]), splat(p[2]) * position.y + splat(p[3]), one())
+    } else {
+        (splat(p[0]) * position.x + splat(p[1]) * position.z, splat(p[2]) * position.y + splat(p[3]) * position.z, -position.z)
+    }
+    let z = splat(p[4]) * position.z + splat(p[5])
+    if !std.simd.boolx4.all(finite(x) & finite(y) & finite(z) & finite(w)) { return false }
+    let outside = clip_planes(x, y, z, w)
+    if outside[0] & outside[1] & outside[2] != 0 { return false }
+
+    let v = r.viewport
+    let found: Option<Tilt> = .None
+    if (outside[0] | outside[1] | outside[2]) == 0 {
+        let inverse = if r.orthographic { one() } else { one() / w }
+        let screen_x = std.simd.f32x4.to_array(x * inverse * splat(v.scale[0]) + splat(v.origin[0]) - splat(v.offset[0]))
+        let screen_y = std.simd.f32x4.to_array(y * inverse * splat(v.scale[1]) + splat(v.origin[1]) - splat(v.offset[1]))
+        let screen_z = std.simd.f32x4.to_array(clamped_depth(z * inverse * splat(v.scale[2]) + splat(v.origin[2])))
+        let places: [[i64; 2]; 3] = [[0; 2]; 3]
+        for n in 0..3u64 { places[n] = [fixed_screen(screen_x[n]), fixed_screen(screen_y[n])] }
+        found = through(places, [screen_z[0].to_f64(), screen_z[1].to_f64(), screen_z[2].to_f64()])
+    } else {
+        let corners: [[f32; 4]; 3] = [[0.0; 4]; 3]
+        for n in 0..3u64 { corners[n] = [x.lane(n), y.lane(n), z.lane(n), w.lane(n)] }
+        if outside[0] != 0 && outside[1] != 0 && outside[2] != 0 && is_clipped_away(corners) { return false }
+        found = v.through_clipped(corners)
+    }
+    let .Some(tilt) = found else { return false }
+    r.plane = tilt.plane
+    let culling = (state.bp(0) >> 14) & 3
+    let tests_and_writes: u32 = 0x11
+    r.plane.drawn = culling != 3 && culling != (if tilt.positive { 2 } else { 1 }) && state.bp(0x40) & tests_and_writes == tests_and_writes
+    true
+}
+
+/// A place on the screen in 1/16 pixels, bounded so that products of two fit even for a malformed viewport.
+pub fn fixed_screen(v: f32) -> i64 {
+    let limit = 268435456.0
+    let fixed = std.f64.round(v.to_f64() * 16.0)
+    (if fixed < -limit { -limit } else if fixed > limit { limit } else { fixed }).to_i64()
+}
+
+/// The plane of a triangle, and whether its area is positive.
+@derive(Copy)
+priv struct Tilt { plane: gx.DepthPlane, positive: bool }
+
+/// The plane through three places in 1/16 pixels, or none if they have no area. In the steps of the software
+/// renderer, which so gives each pixel of the triangle the same depth.
+priv fn through(places: [[i64; 2]; 3], z: [f64; 3]) -> Option<Tilt> {
+    let (a, second, third) = (places[0], places[1], places[2])
+    let area = (second[0] - a[0]) * (third[1] - a[1]) - (second[1] - a[1]) * (third[0] - a[0])
+    if area == 0 { return .None }
+    let (b, c, zb, zc) = if area < 0 { (third, second, z[2], z[1]) } else { (second, third, z[1], z[2]) }
+    let (of_a, of_b) = (weight(b, c), weight(c, a))
+    let inverse = 1.0 / (if area < 0 { -area } else { area }).to_f64()
+    let (p, q) = (z[0] - zc, zb - zc)
+    let plane = gx.DepthPlane {
+        start: zc + (p * of_a[0] + q * of_b[0]) * inverse
+        dx: (p * of_a[1] + q * of_b[1]) * inverse
+        dy: (p * of_a[2] + q * of_b[2]) * inverse
+    }
+    .Some(Tilt { plane, positive: area > 0 })
+}
+
+/// The weight of the corner across from an edge, before it is divided by the area: in the centre of the first
+/// pixel, and its change to the next column and line.
+priv fn weight(from: [i64; 2], to: [i64; 2]) -> [f64; 3] {
+    let (dx, dy) = (from[1] - to[1], to[0] - from[0])
+    [(-dx * from[0] - dy * from[1] + dx * 8 + dy * 8).to_f64(), (dx * 16).to_f64(), (dy * 16).to_f64()]
+}
+
+/// The plane of a whole triangle of which only a part is in view. Its corners can be behind the eye, where
+/// they have no place on the screen.
+@cold
+priv fn Viewport.through_clipped(v: Viewport, corners: [[f32; 4]; 3]) -> Option<Tilt> {
+    // Each corner's place and depth, times its w.
+    let at: [[f64; 4]; 3] = [[0.0; 4]; 3]
+    for n in 0..3u64 {
+        let w = corners[n][3].to_f64()
+        for axis in 0..3u64 {
+            let origin = v.origin[axis].to_f64() - (if axis < 2 { v.offset[axis].to_f64() } else { 0.0 })
+            at[n][axis] = corners[n][axis].to_f64() * v.scale[axis].to_f64() + origin * w
+        }
+        at[n][3] = w
+    }
+    let all = determinant(at, 0, 1, 3)
+    // Rounding must not tilt one of a single depth.
+    let (first, second, third) = (corners[0], corners[1], corners[2])
+    let level = first[2].to_f64() * second[3].to_f64() == second[2].to_f64() * first[3].to_f64()
+        && first[2].to_f64() * third[3].to_f64() == third[2].to_f64() * first[3].to_f64() && first[3] != 0.0
+    let (dx, dy, origin): (f64, f64, f64) = if level {
+        (0.0, 0.0, at[0][2] / at[0][3])
+    } else {
+        (determinant(at, 2, 1, 3) / all, determinant(at, 0, 2, 3) / all, determinant(at, 0, 1, 2) / all)
+    }
+    let plane = gx.DepthPlane { start: origin + 0.5 * (dx + dy), dx, dy }
+    if all != 0.0 && plane.start.is_finite() && dx.is_finite() && dy.is_finite() { .Some(Tilt { plane, positive: all > 0.0 }) } else { .None }
+}
+
+priv fn determinant(rows: [[f64; 4]; 3], a: u64, b: u64, c: u64) -> f64 {
+    let (p, q, r) = (rows[0], rows[1], rows[2])
+    p[a] * (q[b] * r[c] - q[c] * r[b]) - p[b] * (q[a] * r[c] - q[c] * r[a]) + p[c] * (q[a] * r[b] - q[b] * r[a])
+}
