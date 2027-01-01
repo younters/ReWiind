@@ -1,5 +1,5 @@
 // The same imports are used by Node and the dedicated browser worker.
-import { samePair } from "./code-loader.mjs";
+import { markOf, samePair } from "./code-loader.mjs";
 import { INPUT_ENTRY_BYTES } from "./shared.mjs";
 const decode = new TextDecoder();
 export const encoder = new TextEncoder();
@@ -72,6 +72,7 @@ export async function instantiate(module, files, options, host = {}) {
             ...machineSessionStubs,
         },
     };
+    const mark = markOf(module);
     let { exports } = await WebAssembly.instantiate(module, imports);
     memory = exports.memory;
     const checked = status => {
@@ -112,9 +113,10 @@ export async function instantiate(module, files, options, host = {}) {
             }
         },
         // Goes on with `code`, the second file of a Play build, which has all functions (docs/web.md). Everything of
-        // the run is in the memory. Not during a step. After a failure the run goes on as before.
+        // the run is in the memory, so that nothing here keeps the first file. Not during a step. After a failure the run
+        // goes on as before.
         complete: async code => {
-            if (!samePair(module, code)) throw new Error("The code belongs to another build of the game.");
+            if (!samePair(mark, code)) throw new Error("The code belongs to another build of the game.");
             const all = await WebAssembly.instantiate(code, { rewiind: { ...imports.rewiind, memory } });
             all.exports.rewiind_complete();
             exports = all.exports;

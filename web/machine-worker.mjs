@@ -5,7 +5,7 @@ import {
 import {
     combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
 } from "./display-settings.mjs";
-import { CodeLoader } from "./code-loader.mjs";
+import { CodeLoader, markOf } from "./code-loader.mjs";
 import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { HID_REPORT, hidRing } from "./hid-ring.mjs";
@@ -21,8 +21,7 @@ let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
-const codes = new Map();
-const warmed = new WeakSet();
+const warmed = new Set();
 const failedModules = new Set();
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -189,11 +188,15 @@ const hasPlay = () => build.playStart || build.playModule;
 const hasStart = settings => build.playStart && (settings.play === true || build.play);
 const startsSmall = settings => hasStart(settings) && build.playCode;
 
-function moduleFor(settings) {
+function fileFor(settings) {
     // Sites of earlier versions have one file for Play.
-    const [key, file] = hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
+    return hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
         : build.playModule && settings.play === true ? [build.playModule, "rewiind-game-play.wasm"]
         : [build.module, "rewiind-game.wasm"];
+}
+
+function moduleFor(settings) {
+    const [key, file] = fileFor(settings);
     if (!modules.has(key)) {
         const promise = compile(key, file, failedModules.has(key));
         modules.set(key, promise);
@@ -247,6 +250,8 @@ async function putCode(run) {
         run.completing = false;
     }
     run.complete = true;
+    // The first file is large, and only a new start needs it again. The browser's own cache has it for that.
+    modules.delete(build.playStart);
     if (!run.ended) postMessage({ type: "complete", ms: performance.now() - started });
     return true;
 }
@@ -674,10 +679,10 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         run.small = true;
         if (options.capture) {
             // A capture has to run the same each time.
-            await codeLoader.get(codeAddress(), module);
+            await codeLoader.get(codeAddress(), markOf(module));
             await putCode(run);
         } else if (codeLoader.module) await putCode(run).catch(error => console.warn("the game's code", error));
-        else bringCode(module);
+        else bringCode(markOf(module));
     } else codeLoader.cancel();
     run.coreHz = run.machine.metric(4);
     if (gpu) {
@@ -703,7 +708,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     // It can have come since then.
     if (run.small && !run.complete) {
         if (codeLoader.module) putCode(run).catch(codeFailed);
-        else bringCode(module);
+        else bringCode(markOf(module));
     }
     const mode = ["exact", "play", "custom"][run.machine.metric(5)];
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
@@ -722,24 +727,27 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     }
     if (!options.capture) await resumeOnce(run);
     schedule();
-    // Let the active instance compile its hot code before filling in cold
-    // profile targets. Use guest progress so pauses and load speed do not
-    // advance the warm-up. This delay applies to every profiled Play build.
-    if (mode === "play" && !warmed.has(module)) {
-        function trigger() {
-            if (current !== run) return;
-            if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
-                setTimeout(trigger, 100);
-                return;
-            }
-            warmProfile(run, module, codeLoader.module);
-        }
-        setTimeout(trigger, 1000);
-    }
+    if (mode === "play") warmLater(run, module, fileFor(runSettings)[0]);
 }
 
-function warmProfile(run, module, code) {
-    if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
+// Let the active instance compile its hot code before filling in cold
+// profile targets. Use guest progress so pauses and load speed do not
+// advance the warm-up. This delay applies to every profiled Play build,
+// and no other keeps its module for it.
+function warmLater(run, module, key) {
+    if (warmed.has(key) || !WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
+    function trigger() {
+        if (current !== run) return;
+        if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
+            setTimeout(trigger, 100);
+            return;
+        }
+        warmProfile(run, module, codeLoader.module, key);
+    }
+    setTimeout(trigger, 1000);
+}
+
+function warmProfile(run, module, code, key) {
     let worker;
     try {
         worker = new Worker("./warm-worker.mjs", { type: "module" });
@@ -748,7 +756,7 @@ function warmProfile(run, module, code) {
             run.warmer = undefined;
         };
         worker.onmessage = () => {
-            warmed.add(module);
+            warmed.add(key);
             finish();
         };
         worker.onmessageerror = finish;

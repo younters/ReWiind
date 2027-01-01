@@ -430,21 +430,26 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     const made = fakeWorkers(t);
     const page = await launch(root, { manifest: twoFiles });
     Object.assign(page.fake, { machines: [], completed: [] });
+    let fetched = 0;
+    const get = globalThis.fetch;
+    globalThis.fetch = (...asked) => { fetched++; return get(...asked); };
     await page.start();
     await page.send({ type: "reset" });
     page.pause();
+    assert.equal(fetched, 0);
     assert.equal(page.fake.machines.length, 2);
     assert.equal(made.length, 1);
     const code = new WebAssembly.Module(moduleBytes);
     made[0].onmessage({ data: { module: code } });
     await until(() => page.messages.some(own => own.type === "complete"));
     assert.deepEqual(page.fake.completed, [[page.fake.machines[1], code]]);
-    // From now on a run starts with it.
+    // From now on a run starts with it. The first file is not kept, so a new start gets it from the browser's cache.
     await page.send({ type: "reset" });
     page.pause();
     await until(() => page.fake.completed.length === 2);
     assert.equal(page.fake.completed[1][0], page.fake.machines[2]);
     assert.equal(made.length, 1);
+    assert.equal(fetched, 1);
     await page.close();
 });
 
