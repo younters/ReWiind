@@ -31,6 +31,8 @@ The [presenter](../blood/pkg/gpu/presenter.blood) combines interlaced fields, sc
 
 [home](../blood/pkg/home) manages the library and launches games. [screens](../blood/pkg/screens) draws the library, settings and HOME screen. [desktop](../blood/pkg/desktop) owns the windows, gamepads, Wii Remotes, phone input and audio. [web](../web) contains the browser page and workers. [web_screens](../blood/pkg/web_screens) connects the shared screens to that page.
 
+For development, `rewiind steer <library> <disc>` runs a game without a window and takes one command per line on standard input: controller input, a number of fields to run, pictures and states. [steer.blood](../blood/pkg/desktop/steer.blood) lists them. Its `route` command writes the input as a script that `rewiind play --headless --input` repeats.
+
 The [desktop menu](../blood/pkg/desktop/file_menu.blood) uses a native status icon on each platform. The [Sync screen](../blood/pkg/screens/remote_search.blood) starts Bluetooth discovery separately from the [input driver](../blood/pkg/desktop/hid_remotes.blood). The library stops reading input while the game is running. On Linux, it keeps a passive HID handle open during the switch so the system can keep the Remote connected. USB passthrough is separate. The game claims the dongle on startup and returns it to Linux on exit.
 
 The [HOME menu](../blood/pkg/screens/home_page.blood) and the library share the [settings pages](../blood/pkg/screens/settings_view.blood). The [controller layout](../blood/pkg/screens/port_pages.blood) serves the desktop status menu too. When changing a route, check it with a pointer and with the D-pad. Open a player from HOME, edit the assignment and go back. Check the selected family, focus and unsaved changes at each step.

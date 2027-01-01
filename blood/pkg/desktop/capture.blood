@@ -320,6 +320,7 @@ priv fn Arguments.is_pipelined(a: Arguments) -> bool { a.draws_by_gpu() && !a.ex
 priv struct Limits { fields: u64, cycles: u64, ends_at_cycles: bool }
 
 priv fn Limits.of(a: Arguments, hz: u32) -> Limits {
+    if a.is_steered { return Limits { fields: u64.MAX, cycles: u64.MAX, ends_at_cycles: false } }
     Limits {
         fields: a.frames ?? (if a.max_cycles is .Some(_) || a.guest_result { u64.MAX } else { 60 })
         cycles: a.max_cycles ?? 60 * hz.to_u64()
@@ -331,8 +332,7 @@ priv fn Limits.of(a: Arguments, hz: u32) -> Limits {
 /// they ask for. Runs beside `serve_graphics`, whose setup is `GraphicsSetup.of`. Gives the title that is
 /// to run next.
 pub fn capture_game(game: Game, a: Arguments, wires: Wires) -> Option<u64>
-    needs { Boot, Console, DiscDrive, Saves, machine.Addresses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
-    if a.save_state_at is .Some(_) && a.is_pipelined() { fail SessionFailed { reason: "--save-state-at needs synchronous fields (no --gpu pipelining)" } }
+    needs { Boot, Console, DiscDrive, Saves, WorkTime, machine.Addresses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
     let started: Result<(), str> = try { wires.link.ready.recv()? } catch { std.sync.ChannelClosed { .. } => .Err("GPU worker stopped") }
     if move started is .Err(reason) { fail SessionFailed { reason } }
     let .Some(root) = a.storage else {
@@ -348,7 +348,7 @@ pub fn capture_game(game: Game, a: Arguments, wires: Wires) -> Option<u64>
 }
 
 priv fn capture_title(game: Game, a: Arguments, wires: Wires, move area: Option<StorageArea>, initial: Vec<wii.storage.Change>) -> Option<u64>
-    needs { Boot, Console, DiscDrive, Saves, machine.Addresses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+    needs { Boot, Console, DiscDrive, Saves, WorkTime, machine.Addresses, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
     boot_title(a, game.wii, wires, initial)?
     let is_paced = (std.sys.Env.var(PACE_ENV) ?? "0") != "0"
     defer wires.processor.with_mutex { mut own => Boot.end_machine(mut own[0]) }
@@ -359,12 +359,12 @@ priv fn capture_title(game: Game, a: Arguments, wires: Wires, move area: Option<
     session.max_cycles = limits.cycles
     session.max_fields = limits.fields
     session.start([.None, .None])?
-    if a.load_state is .Some(path) { load_state_file(path, game, mut session)? }
+    if a.load_state is .Some(path) { let _ = load_state_file(path, game, mut session)? }
     if a.guest_result { wires.processor.with_mutex { mut own => own[0].ends_at = .Some(RESULT_ADDRESS) } }
     if a.script_mouse { put_pointing(wires.outside, [Pointing.for_script(game, a.auto_calibrate, a.fast.play)]) }
     let film = Film {}
     let began = std.sys.Clock.now()
-    let ended: Result<Option<u64>, str> = try { .Ok(film.roll(game, a, limits, mut session, wires, is_paced)?) } catch { SessionFailed { reason } => .Err(reason) }
+    let ended: Result<Option<u64>, str> = try { .Ok(if a.is_steered { steer(game, a, mut session, wires)? } else { film.roll(game, a, limits, mut session, wires, is_paced)? }) } catch { SessionFailed { reason } => .Err(reason) }
     if ended is .Err(first) {
         // The fields still on their way count for a run that failed, too. Its own reason is the one to tell.
         ended = .Err(try {
@@ -401,7 +401,7 @@ priv fn capture_title(game: Game, a: Arguments, wires: Wires, move area: Option<
     }
     tell_run(a, wires, if ended is .Err(reason) { .Some(reason.clone()) } else { .None }, 0, more)?
     if a.audio is .Some(path) && !a.sound.disabled { write_out(path, std.bytes.of_str("${list_sound(blocks).encode_pretty()}\n"))? }
-    let place = if a.result is .Some(path) { path.clone() } else if ended.is_ok() && !a.guest_result { "frames.json" } else { "" }
+    let place = if a.result is .Some(path) { path.clone() } else if ended.is_ok() && !a.guest_result && !a.is_steered { "frames.json" } else { "" }
     if !place.is_empty() { write_out(place, std.bytes.of_str(film.text()))? }
     match move ended {
         .Err(reason) => fail SessionFailed { reason }
@@ -443,7 +443,11 @@ priv fn Film.roll(mut f: Film, game: Game, a: Arguments, limits: Limits, mut ses
         }
         // As in a window: only a field can bring a frame, or call for a wait.
         if !(step is .Ran { field: false }) { f.take_all(a, wires, outstanding)? }
-        if a.save_state_at is .Some(own) && f.results.len() > before && f.results.len() == own.0 { save_state_at(own.1, own.0, game)? }
+        // The state is the console's at the end of its own field, whose picture may still be on its way.
+        if a.save_state_at is .Some(own) && session.fields == own.0 && step is .Ran { field: true } {
+            f.take_all(a, wires, 0)?
+            save_state_at(own.1, own.0, game)?
+        }
         if a.guest_result {
             let done = wires.processor.with_mutex { mut own => own[0].result_line() }
             if done is .Some(line) {
@@ -473,18 +477,20 @@ priv fn identity_of(game: Game) -> GameIdentity fails { SessionFailed } {
     own.clone()
 }
 
-priv fn save_state_at(path: str, field: u64, game: Game) needs { Console, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+fn save_state_at(path: str, field: u64, game: Game) needs { Console, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
     let own = identity_of(game)?
     try { save_state_file(path, own, game.host, field, [])? } catch { StateFailed { reason } => fail SessionFailed { reason } }
     std.sys.Stdio.eprintln("state saved: field $field")
 }
 
-priv fn load_state_file(path: str, game: Game, mut session: Session) needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
+/// Gives the field of the state.
+fn load_state_file(path: str, game: Game, mut session: Session) -> u64 needs { Console, Saves, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { SessionFailed } {
     let own = identity_of(game)?
     try {
         let file = decode_state(std.sys.Fs.read(path)?, own)?
         session.load_state(file.state, false)?
         std.sys.Stdio.eprintln("state loaded: field ${file.header.field}")
+        file.header.field
     } catch {
         std.sys.IoError { kind, .. } => fail SessionFailed { reason: "$path: ${os_text(kind)}" }
         StateFailed { reason } => fail SessionFailed { reason }
