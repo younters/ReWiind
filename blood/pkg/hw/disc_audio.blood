@@ -1,0 +1,281 @@
+/// The songs that a GameCube's drive plays by itself, from the disc to the audio interface (spec 02a
+/// section 11.4.1). The host reads them in parts, ahead of their time; the machine waits for each part, so that
+/// a run does not depend on how fast that is.
+namespace hw
+
+/// Bytes read at once, which play for six tenths of a second.
+priv const SONG_PART: u64 = 0x8000
+priv const STREAM_BUFFER_UNSET: u32 = 0x0005_2001
+priv const UNKNOWN_STREAM_COMMAND: u32 = 0x0005_2401
+
+/// Where a song is on the disc.
+@derive(Copy, Eq, Show)
+priv struct Song { start: u64, length: u64 }
+
+/// A part of a song, or of the disc.
+@derive(Copy, Eq, Show)
+priv struct SongPart { start: u64, length: u64 }
+
+priv struct SongBytes { place: SongPart, bytes: Vec<u8> }
+
+pub struct DiscAudio {
+    /// What the disc's header says, which the loader of a console would set.
+    priv header: bool = false
+    priv enabled: bool = false
+    /// The song that plays.
+    priv song: Option<Song> = .None
+    /// The one that follows it.
+    priv next: Option<Song> = .None
+    /// Whether nothing follows it.
+    priv ends: bool = false
+    /// The block of the song that is decoded next.
+    priv block: u64 = 0
+    priv filters: [SongFilter; 2] = [SongFilter {}; 2]
+    /// The block that plays, which is the one before, and how many of its pairs are taken.
+    priv pairs: [[i16; 2]; 28] = [[0; 2]; 28]
+    priv taken: u64 = SONG_PAIRS
+    /// Silent pairs still to come after the last song.
+    priv tail: u64 = 0
+    /// The parts that the host has read. Saved states are without them.
+    priv parts: Vec<SongBytes> = []
+    /// Since when a part is missing.
+    priv missing: Option<u64> = .None
+    /// The part that the host reads.
+    priv reading: Option<SongPart> = .None
+}
+
+/// Starts as the disc's header says.
+fn DiscAudio.boot(mut a: DiscAudio, header: bool) {
+    a.header = header
+    a.enabled = header
+}
+
+/// Whether anything of a song is still to be heard.
+@inline
+fn DiscAudio.plays(a: DiscAudio) -> bool { a.song.is_some() || a.tail != 0 }
+
+fn DiscAudio.deadline(a: DiscAudio) -> u64 { a.missing ?? u64.MAX }
+
+fn DiscAudio.is_reading(a: DiscAudio) -> bool { a.reading.is_some() }
+
+priv fn Song.blocks(s: Song) -> u64 { s.length / SONG_BLOCK }
+
+/// The part with this block.
+priv fn Song.part(s: Song, block: u64) -> SongPart {
+    let from = block * SONG_BLOCK / SONG_PART * SONG_PART
+    SongPart { start: s.start + from, length: std.num.min(s.blocks() * SONG_BLOCK - from, SONG_PART) }
+}
+
+/// What begins when the song ends.
+priv fn DiscAudio.following(a: DiscAudio) -> Option<Song> { if a.ends { .None } else if a.next.is_some() { a.next } else { a.song } }
+
+/// The part that plays and the one after it.
+priv fn DiscAudio.needed(a: DiscAudio) -> [Option<SongPart>; 2] {
+    let .Some(song) = a.song else { return [.None, .None] }
+    let block = std.num.min(a.block, song.blocks() - 1)
+    let (now, later) = (song.part(block), (block * SONG_BLOCK / SONG_PART + 1) * SONG_PART / SONG_BLOCK)
+    let after: Option<SongPart> = if later < song.blocks() { .Some(song.part(later)) } else if a.following() is .Some(next) { .Some(next.part(0)) } else { .None }
+    [.Some(now), after]
+}
+
+priv fn DiscAudio.first_missing(a: DiscAudio) -> Option<SongPart> {
+    for part in a.needed() { if part is .Some(own) && !a.parts.any({ kept => kept.place == own }) { return part } }
+    .None
+}
+
+/// Asks for what is missing from `time` on, and drops what nobody needs any more.
+priv fn DiscAudio.look_ahead(mut a: DiscAudio, time: u64) {
+    let needed = a.needed()
+    a.parts.retain({ kept => needed[0] == .Some(kept.place) || needed[1] == .Some(kept.place) })
+    if a.first_missing().is_none() { a.missing = .None } else if a.missing.is_none() { a.missing = .Some(time) }
+}
+
+/// The read that is due for the host. `complete_read` takes its bytes.
+fn DiscAudio.start_read(mut a: DiscAudio, time: u64) -> Option<ReadRequest> {
+    if a.missing is .Some(since) { if since > time { return .None } } else { return .None }
+    a.reading = a.first_missing()
+    let part = a.reading?
+    .Some(ReadRequest { offset: part.start, address: 0, size: part.length.to_u32() })
+}
+
+/// Takes the part, or silence in its place if the disc cannot be read there.
+fn DiscAudio.complete_read(mut a: DiscAudio, bytes: Option<[u8]>, time: u64) {
+    let .Some(place) = a.reading else { return }
+    a.reading = .None
+    a.missing = .None
+    let own = if bytes is .Some(read) && read.len() == place.length { std.slice.to_vec(read) } else { Vec.zeroed_u8(place.length) }
+    a.parts.push(SongBytes { place, bytes: move own })
+    a.look_ahead(time)
+}
+
+priv fn DiscAudio.begin(mut a: DiscAudio, song: Option<Song>) {
+    a.song = song
+    a.next = .None
+    a.ends = false
+    a.block = 0
+    a.filters = [SongFilter {}; 2]
+}
+
+/// Decodes the next block. Returns false when its part is not there yet.
+priv fn DiscAudio.next_block(mut a: DiscAudio) -> bool {
+    let .Some(song) = a.song else { return false }
+    let place = song.part(a.block)
+    let .Some(index) = a.parts.find_index({ kept => kept.place == place }) else { return false }
+    let start = song.start + a.block * SONG_BLOCK - place.start
+    decode_song_block(a.parts[index].bytes[start..start + SONG_BLOCK], mut a.filters, mut a.pairs)
+    a.taken = 0
+    a.block += 1
+    true
+}
+
+/// Passes the pairs of `count` sample clocks on.
+fn DiscAudio.advance(mut a: DiscAudio, count: u64, mut mixer: SongMixer, time: u64) {
+    let left = count
+    while left != 0 {
+        if a.taken == SONG_PAIRS && !a.next_block() {
+            // The song stands still until the host has read on.
+            if a.song.is_some() || a.tail == 0 { break }
+            mixer.push([[0; 2]])
+            a.tail -= 1
+            left -= 1
+            if a.tail == 0 { mixer.clear() }
+            continue
+        }
+        let end = std.num.min(a.taken + left, SONG_PAIRS)
+        mixer.push(a.pairs[a.taken..end])
+        left -= end - a.taken
+        a.taken = end
+        if end == SONG_PAIRS && a.song is .Some(song) && a.block == song.blocks() {
+            if a.ends {
+                a.begin(.None)
+                a.tail = SONG_TAIL
+            } else if a.next.is_some() {
+                let next = a.next
+                a.begin(next)
+            } else {
+                // The filters go on from the last block. Songs without a pause at their end are made for that.
+                a.block = 0
+            }
+        }
+    }
+    a.look_ahead(time)
+}
+
+/// A command of the drive: its first word, a place on the disc and a length. Gives the answer, or the
+/// error.
+fn DiscAudio.command(mut a: DiscAudio, words: [u32; 3], disc_size: u64, mut mixer: SongMixer, time: u64) -> Result<u32, u32> {
+    let (command, part) = (words[0] >> 24, words[0] >> 16 & 255)
+    if command != 0xe4 && !a.enabled { return .Err(STREAM_BUFFER_UNSET) }
+    let answer = 0u32
+    match command << 8 | part {
+        0xe100 => {
+            let song = Song { start: words[1].to_u64() * 4, length: words[2].to_u64() }
+            if song.start == 0 && song.length == 0 { a.ends = a.song.is_some() } else {
+                if song.start + song.length > disc_size { return .Err(OUT_OF_RANGE) }
+                // One without a whole block has nothing to play.
+                if !a.ends && song.blocks() != 0 { if a.song.is_some() { a.next = .Some(song) } else { a.begin(.Some(song)) } }
+            }
+        }
+        0xe101 => a.stop(mut mixer)
+        0xe200 => answer = number(a.song.is_some())
+        0xe201 => answer = if a.song is .Some(song) { ((song.start + a.position()) / SONG_PART * SONG_PART / 4).to_u32() } else { 0 }
+        0xe202 => answer = if a.song is .Some(song) { (song.start / 4).to_u32() } else { 0 }
+        0xe203 => answer = if a.song is .Some(song) { song.length.to_u32() } else { 0 }
+        0xe400 => {
+            a.enabled = false
+            a.stop(mut mixer)
+        }
+        0xe401 => a.enabled = true
+        _ => { return .Err(UNKNOWN_STREAM_COMMAND) }
+    }
+    a.look_ahead(time)
+    .Ok(answer)
+}
+
+/// The start of the block that plays, in bytes from the song's.
+priv fn DiscAudio.position(a: DiscAudio) -> u64 { a.block.saturating_sub(1) * SONG_BLOCK }
+
+priv fn DiscAudio.stop(mut a: DiscAudio, mut mixer: SongMixer) {
+    a.begin(.None)
+    a.taken = SONG_PAIRS
+    a.tail = 0
+    mixer.clear()
+}
+
+// Saved states.
+
+priv fn write_song(mut w: saved.Writer, name: str, song: Option<Song>) {
+    w.key(name)
+    if song is .Some(own) {
+        w.open_list()
+        w.num(own.start)
+        w.num(own.length)
+        w.close_list()
+    } else { w.null() }
+}
+
+fn DiscAudio.write_to(a: DiscAudio, mixer: SongMixer, mut w: saved.Writer) {
+    w.open()
+    w.bool_field("enabled", a.enabled)
+    write_song(mut w, "song", a.song)
+    write_song(mut w, "next", a.next)
+    w.bool_field("ends", a.ends)
+    w.num_field("block", a.block)
+    w.key("filters")
+    w.open_list()
+    for filter in a.filters {
+        w.signed(filter.newest.to_i64())
+        w.signed(filter.older.to_i64())
+    }
+    w.close_list()
+    w.key("pairs")
+    w.open_list()
+    for pair in a.pairs[a.taken..] { write_pair(mut w, pair) }
+    w.close_list()
+    w.num_field("tail", a.tail)
+    write_song(mut w, "reading", if a.reading is .Some(part) { .Some(Song { start: part.start, length: part.length }) } else { .None })
+    w.key("mixer")
+    mixer.write_to(mut w)
+    w.close()
+}
+
+priv fn read_song(n: std.json.DocNode) -> Song fails { saved.Bad } {
+    Song { start: saved.num(item_of(n, 0, 2)?)?, length: saved.num32(item_of(n, 1, 2)?)?.to_u64() }
+}
+
+/// What nothing but a damaged state has is refused.
+fn DiscAudio.read_from(n: std.json.DocNode) -> (DiscAudio, SongMixer) fails { saved.Bad } {
+    let a = DiscAudio {
+        enabled: saved.truth_field(n, "enabled")?
+        song: saved.maybe_field(n, "song") { v => read_song(v)? }?
+        next: saved.maybe_field(n, "next") { v => read_song(v)? }?
+        ends: saved.truth_field(n, "ends")?
+        block: saved.num_field(n, "block")?
+        tail: saved.num_field(n, "tail")?
+    }
+    let filters: [i32; 4] = [0; 4]
+    saved.fill(saved.field(n, "filters")?, mut filters) { v => signed32(v)? }?
+    a.filters = [SongFilter { newest: filters[0], older: filters[1] }, SongFilter { newest: filters[2], older: filters[3] }]
+    let pairs = read_pairs(saved.field(n, "pairs")?, SONG_PAIRS)?
+    a.taken = SONG_PAIRS - pairs.len()
+    for i in 0..pairs.len() { a.pairs[a.taken + i] = pairs[i] }
+    let good = a.tail <= SONG_TAIL
+    for song in [a.song, a.next] { if song is .Some(own) { good = good && own.blocks() != 0 && own.start < 1 << 34 } }
+    if a.song is .Some(own) { good = good && a.block <= own.blocks() && (a.block < own.blocks() || a.taken < SONG_PAIRS) }
+    let reading = saved.maybe_field(n, "reading") { v => read_song(v)? }?
+    if reading is .Some(part) {
+        a.reading = .Some(SongPart { start: part.start, length: part.length })
+        good = good && part.length <= SONG_PART
+    }
+    if !good { fail saved.Bad {} }
+    (move a, SongMixer.read_from(saved.field(n, "mixer")?)?)
+}
+
+/// Goes on from a state at `time`. `kept` is this machine's until now, with the setting of the disc's header. A
+/// state from before songs has none.
+fn DiscAudio.resume(move from_state: Option<DiscAudio>, kept: DiscAudio, time: u64) -> DiscAudio {
+    let a = from_state ?? DiscAudio { enabled: kept.header }
+    a.header = kept.header
+    a.look_ahead(time)
+    a
+}

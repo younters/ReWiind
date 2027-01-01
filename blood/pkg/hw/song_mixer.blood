@@ -1,0 +1,174 @@
+/// Adds the songs of the drive to the sound of the audio DMA (spec 02a section 11.4.1). Both have clocks
+/// of their own and come in pieces of different sizes, so about a millisecond of the song waits here.
+namespace hw
+
+/// Pairs that the ring holds.
+priv const RING: u64 = 256
+/// Positions count in sixths of a pair, so that both rates have whole steps.
+priv const SIXTHS: u64 = 6
+/// Each sample is made of the 15 before its position, the one at it and the 16 after it.
+priv const BEFORE: u64 = 15
+priv const AFTER: u64 = 16
+/// Where the first pair is heard, behind silence.
+priv const START: u64 = 90
+/// Pairs that must wait before the first is heard: what one block needs at most, and as much again as comes
+/// between two blocks.
+priv const ENOUGH: u64 = 40
+/// Pairs that are sent at once while there is no audio DMA.
+priv const ALONE: u64 = 32
+/// What ends a song: silence that pushes its last pairs out, also without the audio DMA.
+const SONG_TAIL: u64 = 80
+
+// Kaiser-windowed low-pass filters in 1/16384. The first two are for 48,000 samples per second heard at 32,000, at a
+// whole position and halfway between two, with half the level at 16 kHz. The last is for 32,000 heard at 48,000, a third
+// of the way; backwards it is for two thirds.
+priv const AT_WHOLE: [i32; 32] = [
+    0, -26, 44, 0, -104, 149, 0, -286, 386, 0, -700, 960, 0, -2170, 4472, 10928,
+    4472, -2170, 0, 960, -700, 0, 386, -286, 0, 149, -104, 0, 44, -26, 0, 6,
+]
+priv const AT_HALF: [i32; 32] = [
+    9, -19, 0, 56, -85, 0, 177, -245, 0, 448, -602, 0, 1140, -1696, 0, 9009,
+    9009, 0, -1696, 1140, 0, -602, 448, 0, -245, 177, 0, -85, 56, 0, -19, 9,
+]
+priv const AT_THIRD: [i32; 32] = [
+    -11, 21, -37, 60, -91, 133, -187, 258, -350, 470, -633, 861, -1211, 1833, -3329, 13539,
+    6747, -2636, 1577, -1075, 775, -573, 426, -316, 232, -167, 118, -80, 52, -31, 17, -8,
+]
+
+/// Pairs on their way from the drive to the host.
+pub struct SongMixer {
+    /// Left and right. Empty until the first song.
+    priv ring: Vec<[i16; 2]> = []
+    /// Pairs put in so far. Those before the first one are silence.
+    priv pushed: u64 = BEFORE
+    /// The position that is heard next.
+    priv at: u64 = START
+    /// Whether it is heard, or waits for more pairs.
+    priv flows: bool = false
+    /// The audio interface's volume register.
+    volume: u32 = 0
+    /// Songs' samples per second.
+    rate: u32 = 48_000
+}
+
+/// Forgets what waits, without giving the memory back.
+fn SongMixer.clear(mut m: SongMixer) {
+    for pair in mut m.ring { pair = [0, 0] }
+    m.pushed = BEFORE
+    m.at = START
+    m.flows = false
+}
+
+priv fn SongMixer.waiting(m: SongMixer) -> u64 { m.pushed - m.at / SIXTHS }
+
+/// How many more pairs must come before `send_alone` has something to do.
+fn SongMixer.wants(m: SongMixer) -> u64 { std.num.max((ENOUGH + ALONE).saturating_sub(m.waiting()), 1) }
+
+fn SongMixer.push(mut m: SongMixer, pairs: [[i16; 2]]) {
+    if m.ring.is_empty() { m.ring = std.Vec.filled(RING, [0i16; 2]) }
+    for pair in pairs {
+        m.ring[m.pushed % RING] = pair
+        m.pushed += 1
+    }
+    // Nobody takes them that fast, or nobody takes them.
+    if m.waiting() > RING - ENOUGH { m.at = (m.pushed - ENOUGH) * SIXTHS }
+}
+
+/// The pair at a position, before the volume.
+@inline
+priv fn SongMixer.sample(m: SongMixer, at: u64, lowers: bool) -> [i32; 2] {
+    let (pair, part) = (at / SIXTHS, at % SIXTHS)
+    if part == 0 && !lowers {
+        let own = m.ring[pair % RING]
+        return [own[0].to_i32(), own[1].to_i32()]
+    }
+    let table = if part == 0 { AT_WHOLE } else if part == 3 { AT_HALF } else { AT_THIRD }
+    let (left, right) = (0i32, 0i32)
+    for i in 0..32u64 {
+        let own = m.ring[(pair + RING - BEFORE + i) % RING]
+        let factor = table[if part == 4 { 31 - i } else { i }]
+        left += own[0].to_i32() * factor
+        right += own[1].to_i32() * factor
+    }
+    [(left + 0x2000) >> 14, (right + 0x2000) >> 14]
+}
+
+priv fn add_song(sample: i16, song: i32, volume: u32) -> i16 {
+    let gain = (volume + (volume >> 7)).to_i32()
+    std.num.clamp(sample.to_i32() + ((song * gain + 128) >> 8), -0x8000, 0x7fff).to_i16()
+}
+
+/// Adds the song to a block, whose pairs are right and left.
+fn SongMixer.mix(mut m: SongMixer, mut block: hw_dsp.AudioBlock) {
+    if !m.flows && m.waiting() < ENOUGH { return }
+    let step = (m.rate.to_u64() * SIXTHS) / block.rate.to_u64()
+    // After a change of the rate the position is between two that this rate has.
+    if step == SIXTHS { m.at -= m.at % SIXTHS } else if step > SIXTHS { m.at -= m.at % 3 } else { m.at -= m.at % 2 }
+    m.flows = (m.at + step * 8) / SIXTHS + AFTER <= m.pushed
+    if !m.flows { return }
+    for i in 0..8u64 {
+        let song = m.sample(m.at, step > SIXTHS)
+        block.samples[i][0] = add_song(block.samples[i][0], song[1], m.volume >> 8 & 255)
+        block.samples[i][1] = add_song(block.samples[i][1], song[0], m.volume & 255)
+        m.at += step
+    }
+}
+
+/// The blocks that the song fills by itself while there is no audio DMA.
+fn SongMixer.send_alone(mut m: SongMixer, time: u64, hz: u32) -> Vec<hw_dsp.AudioBlock> {
+    let blocks: Vec<hw_dsp.AudioBlock> = []
+    if m.waiting() < ENOUGH + ALONE { return blocks }
+    while m.waiting() >= ENOUGH + 8 {
+        let later = blocks.len() * 8 * hz.to_u64() / m.rate.to_u64()
+        let block = hw_dsp.AudioBlock { time: time + later, rate: m.rate, samples: [[0; 2]; 8] }
+        m.mix(mut block)
+        blocks.push(move block)
+    }
+    blocks
+}
+
+// Saved states.
+
+fn SongMixer.write_to(m: SongMixer, mut w: saved.Writer) {
+    w.open()
+    w.num_field("part", m.at % SIXTHS)
+    w.bool_field("flows", m.flows)
+    let first = m.at / SIXTHS - BEFORE
+    w.key("pairs")
+    w.open_list()
+    for i in first..m.pushed { write_pair(mut w, if m.ring.is_empty() { [0, 0] } else { m.ring[i % RING] }) }
+    w.close_list()
+    w.close()
+}
+
+fn write_pair(mut w: saved.Writer, pair: [i16; 2]) {
+    w.signed(pair[0].to_i64())
+    w.signed(pair[1].to_i64())
+}
+
+/// Pairs that `write_pair` wrote, at most `limit`.
+fn read_pairs(n: std.json.DocNode, limit: u64) -> Vec<[i16; 2]> fails { saved.Bad } {
+    let values = saved.list(n) { v => signed32(v)? }?
+    if values.len() % 2 != 0 || values.len() / 2 > limit { fail saved.Bad {} }
+    let pairs: Vec<[i16; 2]> = []
+    for i in 0..values.len() / 2 {
+        let pair: [i16; 2] = [0; 2]
+        for channel in 0..2u64 {
+            let value = values[i * 2 + channel]
+            if value < -0x8000 || value > 0x7fff { fail saved.Bad {} }
+            pair[channel] = value.to_i16()
+        }
+        pairs.push(pair)
+    }
+    pairs
+}
+
+fn SongMixer.read_from(n: std.json.DocNode) -> SongMixer fails { saved.Bad } {
+    let pairs = read_pairs(saved.field(n, "pairs")?, RING)?
+    let part = saved.num_field(n, "part")?
+    if pairs.len() < BEFORE || part >= SIXTHS { fail saved.Bad {} }
+    let m = SongMixer { pushed: 0, at: 0, flows: saved.truth_field(n, "flows")? }
+    if pairs.len() > BEFORE { m.push(pairs) } else { m.pushed = BEFORE }
+    m.at = START + part
+    m
+}
