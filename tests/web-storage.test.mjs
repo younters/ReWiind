@@ -6,7 +6,7 @@ import { FakeFile, installOpfs } from "./fake-opfs.mjs";
 
 let root;
 function fresh() { root = installOpfs(); }
-const open = (scope = "demo", settingsScope = scope) => openStorage(scope, settingsScope, { id: "GQAE01", discNumber: 0 });
+const open = (scope = "demo", settingsScope = scope) => openStorage(scope, settingsScope, { id: "GAME01", discNumber: 0 });
 const slot = (name, scope = "demo") => root.children.get(scope).children.get(name);
 const slotsBytes = (scope = "demo") => ["storage-a", "storage-b"].map(name => slot(name, scope)?.data.slice());
 const writtenBytes = () => slot("storage-a").written + slot("storage-b").written;
