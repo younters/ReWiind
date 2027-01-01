@@ -17,6 +17,11 @@ const STICK_METRES = 0.3;
 // How far a swing upward can bring the Remote toward the sensor bar, and how soon it comes near that.
 const REACH = 0.5;
 const REACH_KNEE = 0.2;
+// How far the wheel can turn the Remote either way, in degrees, and how many steps of that an input record has.
+export const MOST_ROLL = 90;
+const ROLL_STEPS = 127;
+// Degrees for a step of a wheel, as on the desktop.
+const NOTCH = 22;
 // The hand is back from there when it is this near.
 const BACK = 0.001;
 const STICK_CENTRE = 0.2;
@@ -78,14 +83,16 @@ export class RemoteMotion {
     nunchukSwing;
     stickSwing;
     reach;
+    twist;
 
     constructor(now = 0) {
         this.time = now;
     }
 
     // Input for one write: shake and tilt keys, swing targets in metres while the swing keys are
-    // held (undefined otherwise), and the right stick when it may swing.
-    update(now, { shake, tiltLeft, tiltRight, remoteTarget, nunchukTarget, stick }) {
+    // held (undefined otherwise), where the wheel has the Remote turned meanwhile in degrees, and the
+    // right stick when it may swing.
+    update(now, { shake, tiltLeft, tiltRight, remoteTarget, nunchukTarget, turn, stick }) {
         const dt = Math.max(0, (now - this.time) / 1000);
         this.time = now;
 
@@ -108,11 +115,14 @@ export class RemoteMotion {
         this.stickSwing = follow(this.stickSwing, now, stickTarget);
         for (const swing of [this.remoteSwing, this.stickSwing]) if (swing) remote = add(remote, swing.added());
         const reach = this.reachOut(now, remoteTarget?.[1] ?? (stickTarget?.[1] || undefined));
+        const roll = this.rollTo(now, remoteTarget ? turn ?? 0 : 0);
+        if (roll) remote = twisted(remote, roll);
         const nunchuk = this.nunchukSwing ? add(REST, this.nunchukSwing.added()) : REST;
         return {
             remote: remote.map(value => clamp(value, REMOTE_RANGE)),
             nunchuk: nunchuk.map(value => clamp(value, NUNCHUK_RANGE)),
             reach,
+            roll,
         };
     }
 
@@ -127,6 +137,33 @@ export class RemoteMotion {
         this.reach = undefined;
         return 0;
     }
+
+    // Turns the Remote about its length, clockwise for its player, and level again after the swing. In steps
+    // of the input record, so that the lights turn exactly as far as the acceleration says.
+    rollTo(now, turn) {
+        if (!turn && !this.twist) return 0;
+        this.twist = follow(this.twist, now, [turn, 0]);
+        const roll = Math.round(this.twist.position[0] * ROLL_STEPS / MOST_ROLL);
+        if (!turn && !roll && Math.abs(this.twist.velocity[0]) < 1) this.twist = undefined;
+        return roll;
+    }
+}
+
+// What a Remote that is turned by `roll` steps feels of `acceleration`.
+function twisted([x, y, z], roll) {
+    const angle = roll / ROLL_STEPS * MOST_ROLL * Math.PI / 180;
+    const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
+    return [x * cos + z * sin, y, z * cos - x * sin];
+}
+
+// How far a wheel event turns the Remote, in degrees clockwise: as what is under the pointer goes, right or down.
+export function wheelTurn({ deltaX, deltaY, deltaMode, wheelDeltaX = 0, wheelDeltaY = 0 }) {
+    const along = (delta, steps) => {
+        // A wheel goes in whole steps of 120, and a trackpad in points.
+        if (steps && steps % 120 === 0) return NOTCH * steps / 120;
+        return -delta * (deltaMode === 1 ? NOTCH / 3 : deltaMode === 2 ? MOST_ROLL : 1);
+    };
+    return along(deltaX, wheelDeltaX) + along(deltaY, wheelDeltaY);
 }
 
 // A follower exists while its target does; it starts at rest when the target appears.

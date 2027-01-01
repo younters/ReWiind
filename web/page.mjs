@@ -6,7 +6,7 @@ import { titleDisc } from "./library.mjs";
 import { maxSlotBytes } from "./storage-format.mjs";
 import { mountShell } from "./shell.mjs";
 import { remoteCursor } from "./pointer.mjs";
-import { REST, RemoteMotion } from "./motion.mjs";
+import { MOST_ROLL, REST, RemoteMotion, wheelTurn } from "./motion.mjs";
 import { phoneHost } from "./phone-host.mjs";
 import { GAMECUBE, GAMECUBE_BUTTONS, menuButtons, MOTION, NUNCHUK, POINTER } from "./phone-link.mjs";
 import { allocateGraphicsRing, graphicsRing } from "./graphics-ring.mjs";
@@ -257,6 +257,7 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
             tiltRight: motionKey("tilt_right"),
             remoteTarget: swinging ? motion.swing.remote : undefined,
             nunchukTarget: swinging && nunchuk ? motion.swing.nunchuk : undefined,
+            turn: swinging ? motion.swing.turn : undefined,
             stick: pad && !dsuRemote ? [source("right_x"), source("right_y")] : undefined,
         });
         const gc = slot * INPUT_ENTRY_BYTES;
@@ -302,6 +303,8 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
         }
         scratch[remote + 37] = EXTENSION_REQUEST[extension];
         coordinates.setInt16(remote + 38, Math.round(1000 * acceleration.reach), true);
+        // A sender that feels for itself how the Remote lies has the last word.
+        coordinates.setInt8(remote + 40, mappedRemote?.acceleration ? 0 : acceleration.roll);
         if (phone) addPhone(scratch, coordinates, gc, remote, phone, acceleration.remote,
             phoneRemote, phoneNunchuk, !dsuRemote || nunchuk);
         if (mappedRemote?.acceleration) {
@@ -1448,7 +1451,7 @@ async function main() {
     // where each swing key went down.
     const remoteMotion = [0, 1, 2, 3].map(() => new RemoteMotion(performance.now()));
     const swingKeys = { remote: "swing", nunchuk: "swing_nunchuk" };
-    let mouse, swingOrigins = {}, swingFrozen;
+    let mouse, swingOrigins = {}, swingFrozen, turn = 0;
     const swingState = () => {
         const state = {};
         for (const [part, name] of Object.entries(swingKeys)) {
@@ -1466,13 +1469,23 @@ async function main() {
         }
         if (!state.remote && !state.nunchuk) {
             swingFrozen = undefined;
+            turn = 0;
             return undefined;
         }
+        if (state.remote) state.turn = turn;
+        else turn = 0;
         // The pointer as it was when the first swing key went down, even if off the picture.
         swingFrozen ??= { point: picturePoint(cursor) };
         return { ...state, point: swingFrozen.point };
     };
     document.addEventListener("pointermove", event => { mouse = [event.clientX, event.clientY]; }, { capture: true });
+    // During a swing the wheel turns the Remote, and the page stays where it is.
+    document.addEventListener("wheel", event => {
+        if (!running || !held.has(bindings.motionKeys.swing)) return;
+        event.preventDefault();
+        turn = Math.max(-MOST_ROLL, Math.min(MOST_ROLL, turn + wheelTurn(event)));
+        sample();
+    }, { capture: true, passive: false });
     document.addEventListener("pointerdown", event => { mouse = [event.clientX, event.clientY]; }, { capture: true });
     const learned = loadLearned();
     const connected = () => Array.from(navigator.getGamepads?.() ?? []);
