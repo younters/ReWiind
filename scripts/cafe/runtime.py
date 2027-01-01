@@ -643,8 +643,8 @@ def wait(p, samples=1, extra=0):
 
 def look(p, count=1):
     p.call("VPADRead", 0, RECORDS, count, OUT), p.peek(OUT)
-    # The original has gravity the wrong way round, and holds the screen upright.
-    for offset in [*range(0, 0x20, 4), 0x24, 0x28, 0x2C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, *range(0x68, 0xAC, 4)]:
+    # The original has gravity the wrong way round, holds the screen upright and calls a place valid that nobody touches.
+    for offset in [*range(0, 0x20, 4), 0x24, 0x28, 0x2C, 0x50, 0x54, 0x5C, 0x64, *range(0x6C, 0xAC, 4)]:
         p.peek(RECORDS + offset)
 
 
@@ -681,7 +681,8 @@ def gamepad(seed):
         r.choice(choices)()
     p.call("VPADSetSamplingCallback", 0, 0), look(p, 16)
     for at in range(RECORDS, RECORDS + 0xC18, 0xAC):
-        p.poke(at + 0x20, 0), p.poke(at + 0x30, 0), p.poke(at + 0x34, 0)
+        for offset in (0x20, 0x30, 0x34, 0x58, 0x60, 0x68):
+            p.poke(at + offset, 0)
     done(f"gamepad-{seed}", p, (RECORDS, 0xC18), limit=LONG, script=script(r, 150) if seed else ())
 
 
