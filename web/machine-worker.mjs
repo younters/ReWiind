@@ -732,10 +732,10 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
 
 // Let the active instance compile its hot code before filling in cold
 // profile targets. Use guest progress so pauses and load speed do not
-// advance the warm-up. This delay applies to every profiled Play build,
-// and no other keeps its module for it.
+// advance the warm-up. This delay applies to every profiled Play build.
+// Only such a one keeps its module for it.
 function warmLater(run, module, key) {
-    if (warmed.has(key) || !WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
+    if (warmed.has(key) || !run.machine.warms()) return;
     function trigger() {
         if (current !== run) return;
         if (run.machine.metric(3) < 2150 || run.small && !run.complete) {

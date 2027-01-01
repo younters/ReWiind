@@ -19,8 +19,8 @@ export async function instantiate(module, source, options, host) {
             if (fake.refuse) throw new Error("refused");
             fake.loaded.push(bytes.slice());
         },
-        displayAspect() {}, calibrate() {}, observe() {}, memoryBytes: () => 0,
-        metric: index => index === 4 ? 1000 : index === 0 ? cycles : 0,
+        displayAspect() {}, calibrate() {}, observe() {}, memoryBytes: () => 0, warms: () => !!fake.warms,
+        metric: index => [cycles, 0, 0, fake.fields ?? 0, 1000, Number(!!fake.fields)][index] ?? 0,
         realRemote: () => 0, realPoll() {},
     };
     fake.machines?.push(machine);

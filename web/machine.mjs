@@ -121,6 +121,8 @@ export async function instantiate(module, files, options, host = {}) {
             all.exports.rewiind_complete();
             exports = all.exports;
         },
+        // Whether the build had a profile, whose code a worker can warm.
+        warms: () => !!exports.rewiind_has_warm_profile(),
         memoryBytes: () => memory.buffer.byteLength,
         metric: index => Number(exports.rewiind_metric(index)),
         // Real Remotes by player slot for the page's menus (older builds lack the exports).

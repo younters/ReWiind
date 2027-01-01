@@ -453,6 +453,20 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     await page.close();
 });
 
+test("only a build with a profile has a worker warm its code", async t => {
+    for (const warms of [false, true]) {
+        const { root } = await open();
+        const made = fakeWorkers(t);
+        const page = await launch(root, { manifest: { ...build, playModule: "play", site: true } });
+        Object.assign(page.fake, { warms, fields: 2150 });
+        await page.start();
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        page.pause();
+        assert.equal(made.length, Number(warms));
+        await page.close();
+    }
+});
+
 test("the game goes on without the rest of its code and says so", async t => {
     const { root } = await open();
     const made = fakeWorkers(t);

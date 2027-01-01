@@ -109,6 +109,7 @@ The page provides input and requests work through [these exports](../blood/pkg/w
 | `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle cycles skipped |
 | `rewiind_complete()` | Call it on an instance of the second file, made with the memory of the first, before anything else. The run goes on with all code. If it fails, the first instance can go on |
 | `rewiind_warm_profile()` | Warm the direct regions when the build supplies a profile |
+| `rewiind_has_warm_profile() -> i32` | Whether it does |
 | `rewiind_real_remote`, `rewiind_real_poll`, `rewiind_calibrate`, `rewiind_observe`, `rewiind_display_aspect` | Page menus and calibration |
 
 The page stores eight 53-byte input records. Records 0–3 correspond to GameCube ports and 4–7 to Remotes. `input(index, out)` returns a presence flag and copies the remaining 52 bytes for a connected device. The other browser imports are `frame`, `audio` (eight stereo pairs of 16-bit samples), `rumble`, `observed_pixels`, `hid_read` and `hid_write`.
