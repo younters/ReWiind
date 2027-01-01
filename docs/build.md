@@ -24,7 +24,7 @@ sudo apt install build-essential clang lld llvm pkg-config git python3 curl libs
 ./scripts/build.sh
 ```
 
-The script selects [the Linux compiler wrapper](../scripts/blood/blood-clang). Set `REWIIND_CLANG` to choose a particular Clang binary. If Blood rejects a system header that resolves under `/usr/lib/linux/uapi`, use the container build. It installs the architecture headers under a standard include directory inside the container.
+The program is made for your computer’s processor. To copy it to another computer, set `BLOOD_CPU=generic` when you build. The script selects [the Linux compiler wrapper](../scripts/blood/blood-clang). Set `REWIIND_CLANG` to choose a particular Clang binary. If Blood rejects a system header that resolves under `/usr/lib/linux/uapi`, use the container build. It installs the architecture headers under a standard include directory inside the container.
 
 ## Windows
 

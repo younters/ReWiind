@@ -35,7 +35,7 @@ sudo install -d /usr/local/share/licenses/rewiind
 sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
 ```
 
-On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD too. ReWiind can’t build a game without them. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
 
 ### Debian and Ubuntu
 
@@ -55,7 +55,7 @@ sudo dnf install ./rewiind-0.1.7-1.x86_64.rpm
 
 ## macOS
 
-On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game.
+On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game, so it can’t build a game without them.
 
 The preview has an ad hoc signature and hasn’t been notarized. macOS may block it on first launch.
 
@@ -73,7 +73,7 @@ Use a recent version of Windows with a Vulkan 1.3 driver. Wii games need Windows
 
 ## Updating ReWiind
 
-If you have Preview 6 or earlier, download Preview 7 from GitHub. Starting with Preview 7, the envelope at the bottom right of the library shows a badge when there’s a new build for your computer.
+If you have Preview 6 or earlier, download the latest preview from GitHub. Starting with Preview 7, the envelope at the bottom right of the library shows a badge when there’s a new build for your computer.
 
 Open the envelope and choose **View update**. You can read the release notes or open a download in your browser. ReWiind won’t install anything for you.
 
@@ -84,7 +84,7 @@ Open the envelope and choose **View update**. You can read the release notes or 
 Save your game and quit ReWiind before replacing it. Your [user data](#where-data-lives) stays in place.
 
 - **macOS** — Open the new DMG, drag ReWiind into Applications and choose **Replace**.
-- **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. In Preview 7, choose **Release notes** to find Setup on GitHub. The in-app download button offers the ZIP.
+- **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. The update notice offers both. Preview 7 itself only offers the ZIP, so choose **Release notes** there to find Setup on GitHub.
 - **Linux** — Use the [same package format](#linux) you installed. For a tarball, extract the new archive. If you installed ReWiind in `/usr/local`, repeat the [launcher steps](#arch-and-others).
 
 The library checks GitHub once a day for releases, including previews. If the check fails, you can still play and read the last notice. ReWiind tries again after an hour. Select **Check for updates** to check now. Set `REWIIND_NO_UPDATE_CHECK=1` before launching to check only when you ask.

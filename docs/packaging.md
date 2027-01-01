@@ -34,7 +34,7 @@ git archive HEAD | docker build -f scripts/linux/Dockerfile \
   --build-arg VERSION=0.1.7 --output type=local,dest=target/packages -
 ```
 
-For a [native build](build.md#linux) from the working tree, run these commands after `./scripts/build.sh`. The [installer script](../scripts/linux/installers.py) uses `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format deb` or `--format rpm` to build just one.
+For a [native build](build.md#linux) from the working tree, build with `BLOOD_CPU=generic ./scripts/build.sh` and run these commands. Without `BLOOD_CPU`, the program may need a processor like the one that built it. The [installer script](../scripts/linux/installers.py) uses `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format deb` or `--format rpm` to build just one.
 
 ```sh
 python3 scripts/package.py linux 0.1.7
@@ -69,7 +69,7 @@ To reuse a [browser runtime built from source](web.md#build-the-runtime-from-sou
 
 ## Before publishing
 
-Keep `VERSION` and `release_tag()` in [catalog.blood](../blood/pkg/home/catalog.blood) in sync with the GitHub tag and the Windows manifest. The app recognizes `vX.Y.Z` and `vX.Y.Z-preview.N`. Use a new version number for each set of packages so package managers can upgrade them.
+Set `VERSION` and the preview number in [release.blood](../blood/pkg/desktop/release.blood) to match the GitHub tag. The app, the packages and ReWiind.exe take the version from there. The Windows manifest and the download links in these guides repeat it, so run `python3 scripts/version.py` to find any that differ. The app recognizes `vX.Y.Z` and `vX.Y.Z-preview.N`. Use a new version number for each set of packages so package managers can upgrade them.
 
 1. Verify each checksum with `shasum -a 256 -c FILE.sha256` on macOS or `sha256sum -c FILE.sha256` on Linux. On Windows use `Get-FileHash` in PowerShell on both the installer and the ZIP.
 2. Set `REWIIND_TEST_DIRECTORY` to an empty directory. Check the app icon, library and both themes. Follow the [display and controller checks](source.md#testing-changes).
