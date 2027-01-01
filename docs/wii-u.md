@@ -72,6 +72,8 @@ On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file
 | `--volume N`, `--mute`, `--no-audio` | Loudness from 0 to 1, silence, or no sound output at all. |
 | `--vpad-state RECORD` | Add one recorded GamePad state, as with `run`. If there are any, they replace the input of the player. |
 | `--wiimote-state RECORD` | Add one recorded state of a Wii Remote, as with `run`. |
+| `--phone` | Show a code for a phone at once, as F4 does during the play. |
+| `--phone-address IP`, `--phone-port N` | Let phones in at this address of the computer and this port. The default is the address of the local network and port 8002, or any free port if that one is taken. |
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
@@ -89,7 +91,21 @@ A controller's buttons go by their place, and both stick presses count. The keyb
 | Presses of the left and right stick | U, O |
 | Touch screen | Click or drag on the GamePad's picture |
 
-F2 goes to the next layout, and F3 changes what the keyboard, the mouse and the first controller are.
+F2 goes to the next layout, and F3 changes what the keyboard, the mouse and the first controller are. F4 lets a phone be the GamePad.
+
+### A phone as the GamePad
+
+A phone on the same network can show the GamePad's picture and be its touch screen, buttons, sticks and motion sensors:
+
+1. Press F4 during the play, or start it with `--phone`. A code takes the place of the GamePad's picture. F4 again hides it.
+2. Scan the code with the phone's camera and open the link. The browser warns about the certificate, because the computer made it itself. Go on to the page anyway.
+3. Tap **Connect**, and allow the motion sensors if the phone asks.
+
+Held sideways, the phone has the picture in the middle and the controls on both sides. A stick begins where the thumb lands, and a double tap presses it. The buttons above the picture turn the motion sensors off, show the picture alone and fill the screen. On an iPhone, a page fills the screen once it is on the Home Screen.
+
+The keyboard, the mouse and the controllers keep working beside the phone. While a finger is on the phone's picture, it goes before the mouse. If the phone sends nothing for a second, everything that it held is let go. One phone is the GamePad at a time, and the last to connect takes over. Only devices on the local network that have the code get in, and the code is good for one play. Sound stays on the computer.
+
+Only changed pictures are sent, and a slow connection gets fewer of them. It never slows the title down.
 
 ### Wii Remotes
 
@@ -131,6 +147,12 @@ python3 scripts/cafe/blocks.py
 
 ```sh
 python3 scripts/cafe/play.py
+```
+
+`phone.py` plays a title that colors its GamePad screen by what is touched and pressed, and joins it as a phone would. It checks the pictures, the input, who is let in, and what happens when the phone goes silent or is slow. It also needs Pillow.
+
+```sh
+python3 scripts/cafe/phone.py
 ```
 
 `blocks.py` runs random programs in compiled blocks and in the interpreter, stops them at random cycles, and compares the reports. `--seed` and `--count` choose other programs.
