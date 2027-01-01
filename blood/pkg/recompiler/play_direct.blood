@@ -298,27 +298,56 @@ fn block_uses(block: RegionBlock) -> u64 {
         | block_writes(block)
 }
 
-/// The byte-copy or fill loop that block `index` ends, where the loop runs straight from its
-/// head block to it and leaves to a block of the function.
-fn copy_loop_at(blocks: [RegionBlock], index: u64) -> Option<CopyLoopSite> {
+/// The head block and the words of the loop that block `index` ends, where it runs straight from that block to this.
+fn straight_loop(blocks: [RegionBlock], index: u64) -> Option<(u64, Vec<u32>)> {
     let block = blocks[index]
     if block.insns.is_empty() { return .None }
     let .Branch(branch) = block.last_op() else { return .None }
     let .Some(head) = block.branch_target else { return .None }
-    let .Some(exit) = block.fallthrough_target else { return .None }
     let head = head.to_u64()
     if branch.link || head > index { return .None }
     let words: Vec<u32> = []
     let next = blocks[head].offset
-    let uses: u64 = 0
-    let writes: u64 = 0
     for at in head..index + 1 {
         let body = blocks[at]
         if body.offset != next || body.insns.any({ ins => ins.moving.is_some() }) { return .None }
         for ins in body.insns { words.push(ins.word) }
         next = body.offset + 4 * body.insns.len().to_u32()
     }
+    .Some((head, words))
+}
+
+/// A copy loop that reads memory in Play code, by its head block.
+@derive(Copy)
+pub struct CopySource {
+    pub source: LoopSource
+    /// The offset of its backward branch.
+    pub latch: u32
+    /// The registers that it uses, as `DIRTY_*` bits.
+    pub uses: u64
+}
+
+/// For each block, the copy loop it starts.
+pub fn copy_sources(blocks: [RegionBlock]) -> Vec<Option<CopySource>> {
+    let sources: Vec<Option<CopySource>> = Vec.filled(blocks.len, .None)
+    for index in 0..blocks.len {
+        let .Some((head, words)) = straight_loop(blocks, index) else { continue }
+        let .Some(source) = loop_source(blocks[head].offset, words) else { continue }
+        let uses: u64 = 0
+        for at in head..index + 1 { uses |= block_uses(blocks[at]) }
+        sources[head] = .Some(CopySource { source, latch: blocks[head].offset + 4 * (words.len().to_u32() - 1), uses })
+    }
+    sources
+}
+
+/// The byte-copy or fill loop that block `index` ends, where the loop runs straight from its
+/// head block to it and leaves to a block of the function.
+fn copy_loop_at(blocks: [RegionBlock], index: u64) -> Option<CopyLoopSite> {
+    let .Some(exit) = blocks[index].fallthrough_target else { return .None }
+    let .Some((head, words)) = straight_loop(blocks, index) else { return .None }
     let .Some(shape) = mem_loop(blocks[head].offset, words) else { return .None }
+    let uses: u64 = 0
+    let writes: u64 = 0
     for at in head..index + 1 {
         uses |= block_uses(blocks[at])
         writes |= block_writes(blocks[at])
@@ -388,6 +417,41 @@ fn Func.offset_from(mut f: Func, operand: Operand) -> str {
     let .Some(reg) = operand.base else { return "$offset" }
     let reg = f.read_local(.Gpr(reg))
     f.value("add i32 $reg, $offset")
+}
+
+/// At the head of each iteration of a copy loop, whose loads do not look for pending frame copies: if one is marked in a
+/// line that the iteration reads, the runtime finishes those under all that the loop has yet to read.
+/// `pprt_play_copy_loop` does so with no cycles left. A place outside RAM has no mark, and its loads go out of line.
+fn Func.settle_copy_source(mut f: Func, cx: Cx, site: CopySource) {
+    let address = f.offset_from(site.source.first)
+    let width = site.source.width
+    let folded = f.value("and i32 $address, ${c32(0xbfff_ffff)}")
+    let offset = f.bank_offset(folded, 0x8000_0000)
+    let inside = f.value("icmp ule i32 $offset, ${0x0180_0000 - width}")
+    let bank: Bank = .Fixed(false)
+    if f.wii {
+        let second = f.bank_offset(folded, 0x9000_0000)
+        let there = f.value("icmp ule i32 $second, ${f.lay.mem2_fast_len - width}")
+        offset = f.value("select i1 $there, i32 $second, i32 $offset")
+        inside = f.value("or i1 $inside, $there")
+        bank = .Dynamic(there)
+    }
+    let (look, settle, go) = (f.label("source_in"), f.label("source_copy"), f.label("source_ready"))
+    f.br_if(inside, look, go, LIKELY)
+    f.at(look)
+    let pending = f.pending_copy(offset, bank)
+    if width > 1 {
+        let last = f.value("add i32 $offset, ${width - 1}")
+        let other = f.pending_copy(last, bank)
+        pending = f.value("or i1 $pending, $other")
+    }
+    f.br_if(pending, settle, go, UNLIKELY)
+    f.at(settle)
+    f.flush(site.uses & ~(DIRTY_CR | DIRTY_XER))
+    let (head, latch) = (f.pc(cx.off), f.pc(site.latch))
+    let _ = f.value("call i32 @pprt_play_copy_loop(ptr %m, i32 0, i32 $head, i32 $latch)")
+    f.br(go)
+    f.at(go)
 }
 
 /// At the taken backward branch of the byte-copy or fill loop that block `index` ends,
@@ -727,6 +791,7 @@ fn Func.play_direct_block(mut f: Func, mut cx: Cx, blocks: [RegionBlock], link: 
     }
     let cd_next = if grouped { f.budget_behind(cx) } else { f.value("sub i32 $cd_start, $block_cycles") }
     cx.time = cd_start.clone()
+    if f.copy_sources[cx.index] is .Some(site) { f.settle_copy_source(cx, site) }
 
     let last = block.insns[total - 1].op
     let tail_branch: Option<ppc.Branch> = match last {
@@ -1518,6 +1583,7 @@ fn write_direct_play_function(mut out: str, shard: u64, id: u64, unit: CompiledR
     f.polls = [.None for _ in 0..blocks]
     if play.fifo_groups && !compact && locals.has_memory { f.fifo_sites = fifo_plan(unit.blocks) }
     f.copy_loops = copy_loop_sites(unit)
+    f.copy_sources = copy_sources(unit.blocks)
     let moving = moving_plan(unit.blocks, f.copy_loops, play.cache_moving)
     if play.groups && !compact { f.groups = groups_plan(unit.blocks, f.copy_loops) }
     if play.groups && !compact && play.ways > 0 { f.selects = selects_plan(unit.blocks, f.groups, f.copy_loops, play.ways, play.fields) }
@@ -1878,4 +1944,39 @@ fn play_drive(lay: Layout, play: PlayConfig) -> str {
         play.play_lay.code_dirty,
     )
     "declare i32 @pprt_play_enter_slice(ptr, i64)\ndeclare void @pprt_boundary_step(ptr, i64)\ndeclare i64 @pprt_play_return(ptr, i32, i32, i64, i32)\ndeclare i64 @pprt_play_redispatch(ptr, i64, i32)\ndefine hidden i32 @rewiind_play_drive(ptr noalias noundef nonnull %m, ptr %function, i32 %entry, i32 %base_pc, i64 %deadline, i32 %depth) nounwind {\nstart:\n  %deadline_slot = getelementptr inbounds i8, ptr %m, i64 $deadline\n  %saved_deadline = load i64, ptr %deadline_slot\n  store i64 %deadline, ptr %deadline_slot\n  %stale_slot = getelementptr inbounds i8, ptr %m, i64 $stale\n  %saved_stale = load i32, ptr %stale_slot\n  %code_slot = getelementptr inbounds i8, ptr %m, i64 $code_dirty\n  %saved_code = load i32, ptr %code_slot\n  %first = call i32 @pprt_play_enter_slice(ptr %m, i64 %deadline)\n  br label %check\ncheck:\n  %f = phi ptr [ %function, %start ], [ %next_function, %resume ]\n  %e = phi i32 [ %entry, %start ], [ %next_entry, %resume ]\n  %b = phi i32 [ %base_pc, %start ], [ %next_base, %resume ]\n  %cd = phi i32 [ %first, %start ], [ %next_cd, %resume ]\n  %ready = icmp sgt i32 %cd, 0\n  br i1 %ready, label %go, label %refused, !prof !0\nrefused:\n  call void @pprt_boundary_step(ptr %m, i64 %deadline)\n  br label %finish\ngo:\n  %depth_slot = getelementptr inbounds i8, ptr %m, i64 $depth\n  store i32 %depth, ptr %depth_slot\n  store i32 0, ptr %stale_slot\n  %lr_slot = getelementptr inbounds i8, ptr %m, i64 $lr\n  %lr = load i32, ptr %lr_slot\n  %top_lr = and i32 %lr, -4\n  %ret_cd = call ${play.convention()}i32 %f(ptr %m, i32 %e, i32 %cd, i32 %b, i32 %top_lr, i32 0)\n  %normal = icmp ne i32 %ret_cd, ${PLAY_UNWIND}\n  br i1 %normal, label %returned, label %unwound\nreturned:\n  %after_return = call i64 @pprt_play_return(ptr %m, i32 %ret_cd, i32 %top_lr, i64 %deadline, i32 %depth)\n  br label %after\nunwound:\n  %after_unwind = call i64 @pprt_play_redispatch(ptr %m, i64 %deadline, i32 %depth)\n  br label %after\nafter:\n  %packed = phi i64 [ %after_return, %returned ], [ %after_unwind, %unwound ]\n  %next = trunc i64 %packed to i32\n  %high = lshr i64 %packed, 32\n  %started = trunc i64 %high to i32\n  %entered = icmp ne i32 %started, 0\n  br i1 %entered, label %lookup, label %leave, !prof !0\nlookup:\n  %pc_slot = getelementptr inbounds i8, ptr %m, i64 $pc\n  %target = load i32, ptr %pc_slot\n  %found = call { ptr, i32 } @rewiind_play_resume(i32 %next, i32 %target)\n  %next_function = extractvalue { ptr, i32 } %found, 0\n  %direct = icmp ne ptr %next_function, null\n  br i1 %direct, label %resume, label %leave, !prof !0\nresume:\n  %next_base = extractvalue { ptr, i32 } %found, 1\n  %next_entry = and i32 %next, $mask\n  %next_cd = sub i32 %started, 1\n  br label %check\nleave:\n  br label %finish\nfinish:\n  %result = phi i32 [ 0, %refused ], [ %next, %leave ]\n  store i64 %saved_deadline, ptr %deadline_slot\n  %code = load i32, ptr %code_slot\n  %moved = icmp ne i32 %code, %saved_code\n  %moved32 = zext i1 %moved to i32\n  %stale_out = or i32 %saved_stale, %moved32\n  store i32 %stale_out, ptr %stale_slot\n  ret i32 %result\n}\n!0 = !{!\"branch_weights\", i32 4095, i32 1}\n"
+}
+
+test "a copy loop says what each iteration reads, whatever its width and direction" {
+    // lwz r0, 0(r4); lwz r6, 4(r4); stw r0, 0(r3); stw r6, 4(r3); addi r4, r4, 8; addi r3, r3, 8; bdnz to the first
+    let pairs: Vec<u32> = [0x8004_0000, 0x80c4_0004, 0x9003_0000, 0x90c3_0004, 0x3884_0008, 0x3863_0008, 0x4200_ffe8]
+    // lwzu r0, -4(r4); stwu r0, -4(r3); bdnz to the first
+    let backward: Vec<u32> = [0x8404_fffc, 0x9403_fffc, 0x4200_fff8]
+    // lhz r0, 0(r4); sth r0, 0(r3); addi r4, r4, 4; addi r3, r3, 2; bdnz to the first: not all it passes over is read
+    let thinned: Vec<u32> = [0xa004_0000, 0xb003_0000, 0x3884_0004, 0x3863_0002, 0x4200_fff0]
+    // stwu r0, 4(r3); bdnz to the first
+    let fill: Vec<u32> = [0x9403_0004, 0x4200_fffc]
+    let base: Option<u8> = .Some(4)
+    for (words, wanted) in [
+        (pairs, Option.Some(LoopSource { first: Operand { base, offset: 0 }, width: 8 }))
+        (backward, Option.Some(LoopSource { first: Operand { base, offset: -4 }, width: 4 }))
+        (thinned, Option<LoopSource>.None), (fill, .None)
+    ] {
+        // Block 0 runs on into the loop, whose first instruction has a block of its own.
+        let pieces: [[u32]; 3] = [[0x6000_0000], words[..1], words[1..]]
+        let blocks: Vec<RegionBlock> = []
+        let offset: u32 = 0
+        for piece in pieces {
+            let insns: Vec<Instruction> = [Instruction { op: ppc.lower(word), word } for word in piece]
+            let index = blocks.len().to_u8()
+            let back: Option<u8> = if index == 2 { .Some(1) } else { .None }
+            blocks.push(RegionBlock {
+                split_branch: false, split_fallthrough: false, offset, insns, fast: true, branch_target: back, fallthrough_target: .Some(index + 1)
+            })
+            offset += 4 * piece.len.to_u32()
+        }
+        let sources = copy_sources(blocks)
+        assert sources[0].is_none() && sources[2].is_none()
+        assert sources[1].map({ move site => site.source }) == wanted
+        if sources[1] is .Some(site) { assert site.latch == offset - 4 && site.uses & 0x18 == 0x18 }
+    }
 }
