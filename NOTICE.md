@@ -12,7 +12,7 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 | Rewiind Shared, from Hack Regular with [button symbols added](scripts/cafe/font.py) | Source Foundry Authors, with Bitstream Vera Sans Mono and DejaVu. [MIT and Bitstream Vera licenses](blood/pkg/cafe/platform/Hack-LICENSE.txt). It stands in for the Wii U system font |
 | Disc access | [nod](https://github.com/encounter/nod) and its [MIT notice](crates/nod-ffi/LICENSE-nod) |
 | Input and audio | [SDL3](https://github.com/libsdl-org/SDL), zlib license. The macOS and Windows apps include SDL3. Linux uses the system library. |
-| Phone controller server | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), built into the macOS and Linux apps by the [TLS build script](scripts/build-tls.py) |
+| Phone controller server | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), built into the macOS and Linux apps by the [TLS build script](scripts/libraries/tls.py) |
 | Windows game compiler | Selected tools and libraries from [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw). Both Windows downloads include the LLVM license in `toolchain/LICENSE.TXT` and MinGW-w64 notices under `toolchain/x86_64-w64-mingw32/share/mingw32/`. |
 | Windows installer | [NSIS](https://nsis.sourceforge.io/License) with zlib compression, under the zlib/libpng license. |
 
@@ -28,7 +28,7 @@ The [browser demo](docs/web-demo.md#sample-games) offers three independent GameC
 | [Mazethingie 1.1](https://github.com/joyrider3774/mazethingie_embedded/releases/tag/v1.1) | Willems Davy, [MIT](https://github.com/joyrider3774/mazethingie_embedded/blob/v1.1/LICENSE) |
 | [Triangle Transmission](https://github.com/bobjrsenior/Triangle_Transmission/tree/5707774829def811b99135ad316de625e4baebaf) | bobjrsenior, [The Unlicense](https://github.com/bobjrsenior/Triangle_Transmission/blob/5707774829def811b99135ad316de625e4baebaf/LICENSE). This build replaces the graphics example with [ReWiind’s renderer](web/demo/samples/triangle.c) and adjusts player placement and hit detection. |
 
-The [site builder](scripts/web_samples.py) includes the [runtime notices compiled by the Crater Crackdown project](https://github.com/nxs8739/crater-crackdown/blob/f78945158eef854149a955dca8e2e9535b21e962/THIRD_PARTY_LICENSES.md) for libogc, Newlib and the other linked libraries.
+The [site builder](scripts/web/samples.py) includes the [runtime notices compiled by the Crater Crackdown project](https://github.com/nxs8739/crater-crackdown/blob/f78945158eef854149a955dca8e2e9535b21e962/THIRD_PARTY_LICENSES.md) for libogc, Newlib and the other linked libraries.
 
 ## Project sources
 

@@ -8,11 +8,11 @@ You can also build a game on your computer and serve it yourself. ReWiind transl
 
 On macOS or Linux, start with a [desktop build](build.md) and run these commands from the repository root. You’ll need the Rust WebAssembly target for the disc reader, `wasm-ld` from LLD and a compiler that can build the runtime’s small C adapters for WebAssembly.
 
-On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/build-web-host.py) looks for Homebrew’s Clang and `llvm-ar` there. On Linux, make sure `clang`, `llvm-ar` and `wasm-ld` are on your PATH. Set `BLOOD_CC` to select a different Clang with WebAssembly support.
+On Apple Silicon, `brew install llvm lld` supplies the tools. The [runtime script](../scripts/web/build-host.py) looks for Homebrew’s Clang and `llvm-ar` there. On Linux, make sure `clang`, `llvm-ar` and `wasm-ld` are on your PATH. Set `BLOOD_CC` to select a different Clang with WebAssembly support.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-python3 scripts/build-web-host.py target/web-host
+python3 scripts/web/build-host.py target/web-host
 ```
 
 Repeat this step after changing the runtime or [page files](../web). The [game compiler](../blood/pkg/wasm_emit) writes WebAssembly directly. Clang is only needed when building the runtime. ReWiind looks for `web-host` next to its executable. If you build it elsewhere, set `REWIIND_WEB_HOST` to the folder containing `link.json`.

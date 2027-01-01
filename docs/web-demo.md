@@ -52,32 +52,33 @@ The browser needs WebGPU, shared memory, service workers and the origin private 
 
 The QR code opens `/remote`. Each tab creates a room with a random 128-bit ID and separate secrets for the host and phones. The phone secret goes after the `#` in the link, so the browser leaves it out of the page request. WebRTC uses `stun.cloudflare.com` to discover public addresses.
 
-The `rewiind-rooms` Worker runs each [room](../cloudflare/rooms/rooms.mjs) as a Cloudflare Durable Object. It forgets a disconnected phone after a minute and removes an empty room after half an hour.
+The `rewiind-rooms` Worker runs each [room](../web/demo/server/rooms/rooms.mjs) as a Cloudflare Durable Object. It forgets a disconnected phone after a minute and removes an empty room after half an hour.
 
 ## Build and deploy
 
 Follow the [runtime setup](web.md#build-the-runtime-from-source) first. From the repository root, build the runtime and the static site.
 
 ```sh
-python3 scripts/build-web-host.py target/web-host
-python3 scripts/build-demo-site.py target/web-host
+python3 scripts/web/build-host.py target/web-host
+python3 scripts/web/build-demo.py target/web-host
 ```
 
-The sample build needs Node.js, curl and Docker. It downloads two release binaries, builds Triangle Transmission with devkitPPC and checks all three images with the browser compiler. [The build script](../scripts/web_samples.py) pins each download and its license by SHA-256. It caches inputs in `target/web-samples`. Only the compact discs and their notices go into the site alongside the catalog and credits.
+The sample build needs Node.js, curl and Docker. It downloads two release binaries, builds Triangle Transmission with devkitPPC and checks all three images with the browser compiler. [The build script](../scripts/web/samples.py) pins each download and its license by SHA-256. It caches inputs in `target/web-samples`. Only the compact discs and their notices go into the site alongside the catalog and credits.
 
-To build a site with just the file picker and your own library, run `python3 scripts/build-demo-site.py target/web-host --no-samples`. This skips the downloads and Docker.
+To build a site with just the file picker and your own library, run `python3 scripts/web/build-demo.py target/web-host --no-samples`. This skips the downloads and Docker.
 
 To check the compiler in Node.js, run `node web/compile-check.mjs target/web-host DISC OUT` with a disc image and an output directory. Keep your own game files private.
 
 Use Wrangler to try the site and the room service together.
 
 ```sh
-cd cloudflare
+cd web/demo/server
 wrangler pages dev -c wrangler.toml -c rooms/wrangler.toml
 ```
 
-For the first deployment, run `wrangler deploy -c rooms/wrangler.toml` from `cloudflare` so Pages can connect to the room service. For site updates, including sample changes, deploy just the Pages project.
+For the first deployment, run `wrangler deploy -c rooms/wrangler.toml` from `web/demo/server` so Pages can connect to the room service. For site updates, including sample changes, deploy just the Pages project.
 
 ```sh
+cd web/demo/server
 wrangler pages deploy
 ```

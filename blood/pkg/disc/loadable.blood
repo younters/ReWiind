@@ -1,4 +1,4 @@
-/// The code a title can load besides its main executable and plain `.rel` files.
+/// The code a title can load besides its main executable and plain `.rel` files. It can be in archives and compressed.
 namespace disc
 
 // Limits on decoding, so that a disc cannot exhaust memory (spec 05 section 3.1 item 2).
@@ -6,21 +6,46 @@ priv const EXECUTABLES_LIMIT: u64 = 128 << 20
 priv const MODULE_LIMIT: u64 = 64 << 20
 priv const MODULES_LIMIT: u64 = 512 << 20
 priv const DOL_HEADER: u64 = 0x100
-priv const REL_HEADER: u64 = 0x4c
 
-/// Adds other executables (spec 01 section 1) and Yaz0-compressed modules (spec 05 section 3.1 item 2)
-/// to the metadata. It reads the start of every file, so only translation calls it, not running a game.
+/// Where discs have the apploader, and how large the program behind it can be.
+priv const APPLOADER: u64 = 0x2440
+priv const LAUNCHER_LIMIT: u64 = 4 << 20
+
+/// How deep files are looked for in each other.
+priv const LAYERS: u64 = 4
+
+/// What a file is, as far as its first bytes tell.
+@derive(Copy)
+priv enum FileKind {
+    Rel
+    Rso
+    /// With the length of its directory.
+    Archive(u64)
+    Packed(Packing)
+    Other
+}
+
+/// What the search has found.
+struct Loadable {
+    modules: Vec<Module> = []
+    rsos: Vec<RsoStart> = []
+    notes: Vec<str> = []
+    /// The bytes decoded or kept so far.
+    used: u64 = 0
+    /// Compressed archives without a sign of a module in their directory.
+    passed_over: u64 = 0
+}
+
+/// Adds the modules in other files than plain `.rel` ones, and other executables (spec 01 section 1), to the metadata.
+/// It reads the start of every file, so only translation calls it, not running a game.
 pub fn Disc.add_loadable_code(mut d: Disc) -> () needs { Reading } fails { Error } {
     let console = d.metadata.identity.console
     let executables: Vec<Executable> = if d.channel is .Some(wad) { wad.other_executables() } else { [] }
-    let ids: Set<u32> = Set.new()
-    for module in d.metadata.modules { let _ = ids.insert(module.rel.id) }
-    let decoded: u64 = 0
-    let found: Vec<Module> = []
-    let notes: Vec<str> = []
+    let found = Loadable {}
     for n in 0..d.metadata.files.len() {
         let file = d.metadata.files[n].clone()
-        if is_module(file.path) || file.size.to_u64() < disc.yaz0.HEADER { continue }
+        if file.size.to_u64() < disc.yaz0.HEADER { continue }
+        if is_module(file.path) && d.metadata.modules.any({ module => module.path == file.path }) { continue }
         let header = d.read_part(file.offset, std.num.min(file.size.to_u64(), DOL_HEADER))?
         let is_executable = try { Dol.header(header, console)?.enters_code(console) } catch { Error { .. } => false }
         if is_executable {
@@ -30,16 +55,11 @@ pub fn Disc.add_loadable_code(mut d: Disc) -> () needs { Reading } fails { Error
             if move dol is .Some(dol) { executables.push(Executable { name: file.path, dol, bytes }) }
             continue
         }
-        if disc.yaz0.decoded_size(header).is_none() { continue }
-        try {
-            if d.compressed_module(file, mut decoded)? is .Some(module) {
-                if ids.insert(module.rel.id) {
-                    found.push(module)
-                } else {
-                    notes.push("${file.path}: repeats REL module ID ${module.rel.id}, ignored")
-                }
-            }
-        } catch { e => notes.push("${file.path}: ${e.message}") }
+        d.look_on_disc(file.path, file.offset, file.size.to_u64(), 0, mut found)
+    }
+    if d.channel is .None { if d.launcher()? is .Some(own) { executables.push(own) } }
+    if d.channel is .Some(wad) {
+        for (name, bytes) in wad.other_contents() { found.look_in(name, bytes, 0) }
     }
 
     // Many discs keep a copy of the main executable, or one per language.
@@ -49,46 +69,273 @@ pub fn Disc.add_loadable_code(mut d: Disc) -> () needs { Reading } fails { Error
         if std.bytes.starts_with(executable.bytes, d.metadata.dol_bytes)
             || distinct.find_index({ other => other.bytes == executable.bytes }).is_some() { continue }
         if total + executable.bytes.len() > EXECUTABLES_LIMIT {
-            notes.push("${executable.name}: executables are over the size limit, ignored")
+            found.notes.push("${executable.name}: executables are over the size limit, ignored")
             continue
         }
         total += executable.bytes.len()
         distinct.push(executable.clone())
     }
+    let ids: Set<u32> = Set.new()
+    for module in d.metadata.modules { let _ = ids.insert(module.rel.id) }
+    for module in found.modules {
+        if d.metadata.modules.any({ other => other.bytes == module.bytes }) { continue }
+        let own = module.clone()
+        if !ids.insert(own.rel.id) {
+            // The game loads one or the other. Only the bytes in memory tell which, so both are there.
+            own.rel.renumber(own_id(digest_of(own.bytes, 0), mut ids))
+            found.notes.push("${own.path}: repeats REL module ID ${module.rel.id}, here ${own.rel.id}")
+        }
+        d.metadata.modules.push(move own)
+    }
+    found.modules = []
+    for module in d.rso_modules(found.rsos, distinct, mut ids, mut found.used, mut found.notes) { d.metadata.modules.push(module.clone()) }
     d.metadata.executables = distinct
-    for module in found { d.metadata.modules.push(module.clone()) }
-    for note in notes { d.metadata.notes.push(note.clone()) }
+    if found.passed_over != 0 { found.notes.push("${found.passed_over} compressed archives list no module and were not unpacked") }
+    for note in found.notes { d.metadata.notes.push(note.clone()) }
 }
 
-/// The module in a Yaz0 file, or `None` when it decodes to something else.
-priv fn Disc.compressed_module(
-    mut d: Disc, file: FileEntry, mut decoded: u64,
-) -> Option<Module> needs { Reading } fails { Error } {
-    // The header of the module comes first. Most Yaz0 files are archives and fail on it.
-    let prefix = d.read_part(file.offset, std.num.min(file.size.to_u64(), 0x200))?
-    let size = disc.yaz0.decoded_size(prefix) ?? 0
-    let malformed = "malformed Yaz0 data, ignored"
-    let .Some(head) = disc.yaz0.decode(prefix, REL_HEADER) else { fail invalid(malformed) }
-    if !could_be_module(head, size) { return .None }
-    if size > MODULE_LIMIT || decoded + size > MODULES_LIMIT {
-        fail invalid("decoded size $size is over the limit, ignored")
+/// The program that follows the apploader, if there is one. It runs when a title starts another of its executables.
+priv fn Disc.launcher(mut d: Disc) -> Option<Executable> needs { Reading } fails { Error } {
+    let head = d.read_part(APPLOADER, 0x20)?
+    let start = APPLOADER + 0x20 + (u32_at(head, 0x14) ?? 0)
+    let size = u32_at(head, 0x18) ?? 0
+    if size < DOL_HEADER || size > LAUNCHER_LIMIT || start + size > d.len { return .None }
+    let bytes = d.read_part(start, size)?
+    let console = d.metadata.identity.console
+    let dol = try { Dol.parse(bytes, console)? } catch { Error { .. } => return .None }
+    if dol.enters_code(console) { .Some(Executable { name: "sys/apploader.img", dol, bytes }) } else { .None }
+}
+
+priv fn FileKind.of(head: [u8], size: u64) -> FileKind {
+    if could_be_module(head, size) { return .Rel }
+    if RsoHeader.read(head) is .Some(_) { return .Rso }
+    if directory_size(head) is .Some(length) { return .Archive(length) }
+    if Packing.of(head) is .Some(packing) { .Packed(packing) } else { .Other }
+}
+
+/// Looks for modules in a file of the disc, by what it holds and not by its name. Reads no more than it has to.
+priv fn Disc.look_on_disc(mut d: Disc, path: str, start: u64, size: u64, layer: u64, mut found: Loadable) needs { Reading } {
+    try {
+        match FileKind.of(d.read_part(start, std.num.min(size, DOL_HEADER))?, size) {
+            .Archive(length) => {
+                for file in found.listed(d.read_part(start, std.num.min(size, length))?, size, layer)? {
+                    d.look_on_disc("$path:${file.path}", start + file.start, file.size, layer + 1, mut found)
+                }
+            }
+            .Packed(packing) => {
+                let head = packing.decode(d.read_part(start, std.num.min(size, packing.input_for(DOL_HEADER)))?, DOL_HEADER) ?? return
+                let directory: Vec<u8> = []
+                if FileKind.of(head, packing.size) is .Archive(length) { directory = d.read_part(start, std.num.min(size, packing.input_for(length)))? }
+                if found.is_wanted(packing, head, directory)? {
+                    allow_module(size)?
+                    found.look_in(path, d.read_part(start, size)?, layer)
+                }
+            }
+            .Rel | .Rso => {
+                allow_module(size)?
+                found.look_in(path, d.read_part(start, size)?, layer)
+            }
+            .Other => {}
+        }
+    } catch { e => found.notes.push("$path: ${e.message}, ignored") }
+}
+
+/// The same in memory.
+fn Loadable.look_in(mut found: Loadable, path: str, bytes: [u8], layer: u64) {
+    try { found.search(path, bytes, layer)? } catch { e => found.notes.push("$path: ${e.message}, ignored") }
+}
+
+priv fn Loadable.search(mut found: Loadable, path: str, bytes: [u8], layer: u64) fails { Error } {
+    match FileKind.of(bytes[..std.num.min(bytes.len, DOL_HEADER)], bytes.len) {
+        .Rel => {
+            found.allow(bytes.len)?
+            let rel = try { Rel.parse(bytes)? } catch { e => fail invalid("invalid REL (${e.message})") }
+            found.modules.push(Module { path: path.clone(), rel, bytes: std.slice.to_vec(bytes) })
+        }
+        .Rso => {
+            found.allow(bytes.len)?
+            found.rsos.push(RsoStart { path: path.clone(), bytes: std.slice.to_vec(bytes) })
+        }
+        .Archive(length) => {
+            for file in found.listed(part(bytes, 0, length)?, bytes.len, layer)? {
+                found.look_in("$path:${file.path}", bytes[file.start..file.start + file.size], layer + 1)
+            }
+        }
+        .Packed(packing) => {
+            let head = packing.decode(bytes, DOL_HEADER) ?? return
+            if !found.is_wanted(packing, head, bytes)? { return }
+            if layer == LAYERS { fail invalid("more than $LAYERS layers deep") }
+            found.allow(packing.size)?
+            // What is decoded goes again with this call. Only the modules in it stay.
+            let whole = packing.decode(bytes, packing.size) ?? fail invalid("damaged compression")
+            found.look_in(path, whole, layer + 1)
+        }
+        .Other => {}
     }
-    decoded += size
-    let packed = d.read_part(file.offset, file.size.to_u64())?
-    let .Some(bytes) = disc.yaz0.decode(packed, size) else { fail invalid(malformed) }
-    let rel = try { Rel.parse(bytes)? } catch {
-        e => fail invalid("decodes to an invalid REL (${e.message}), ignored")
+}
+
+priv fn allow_module(size: u64) fails { Error } { if size > MODULE_LIMIT { fail invalid("size $size is over the limit") } }
+
+/// Counts bytes that are decoded or kept.
+fn Loadable.allow(mut found: Loadable, size: u64) fails { Error } {
+    allow_module(size)?
+    if found.used + size > MODULES_LIMIT { fail invalid("size $size is over the limit for all modules") }
+    found.used += size
+}
+
+/// The files of an archive that could be or have a module.
+priv fn Loadable.listed(found: Loadable, directory: [u8], size: u64, layer: u64) -> Vec<ArchiveFile> fails { Error } {
+    let files = archive_files(directory, size) ?? fail invalid("damaged archive")
+    if layer == LAYERS {
+        if files.any({ file => file.hints() }) { fail invalid("more than $LAYERS layers deep") }
+        return []
     }
-    .Some(Module { path: file.path.clone(), rel, bytes })
+    files.retain({ file => file.size >= disc.yaz0.HEADER })
+    files
+}
+
+/// Whether to decode a whole file: it is a module, or an archive that lists one. `input` has at least what the directory needs.
+priv fn Loadable.is_wanted(mut found: Loadable, packing: Packing, head: [u8], input: [u8]) -> bool fails { Error } {
+    match FileKind.of(head, packing.size) {
+        .Rel | .Rso => true
+        .Archive(length) => {
+            if length > packing.size { return false }
+            let directory = packing.decode(input, length) ?? fail invalid("damaged compression")
+            let files = archive_files(directory, packing.size) ?? fail invalid("damaged archive")
+            let listed = files.any({ file => file.hints() })
+            if !listed { found.passed_over += 1 }
+            listed
+        }
+        .Packed(_) | .Other => false
+    }
+}
+
+/// Whether the archive's listing says that the file is or has a module.
+priv fn ArchiveFile.hints(file: ArchiveFile) -> bool {
+    file.is_code || [".rel", ".rso", ".sel"].any({ name => file.path.contains(name) })
+}
+
+@derive(Copy, Eq)
+enum PackingKind { Yaz0, Yay0, Lz }
+
+@derive(Copy)
+struct Packing { kind: PackingKind, size: u64 }
+
+fn Packing.of(head: [u8]) -> Option<Packing> {
+    if disc.yaz0.decoded_size(head) is .Some(size) { return .Some(Packing { kind: .Yaz0, size }) }
+    if disc.lz.yay0_size(head) is .Some(size) { return .Some(Packing { kind: .Yay0, size }) }
+    if disc.lz.decoded_size(head) is .Some(size) { .Some(Packing { kind: .Lz, size }) } else { .None }
+}
+
+/// How much of the file the first `want` decoded bytes need at most. The tables of Yay0 can be anywhere in it.
+priv fn Packing.input_for(packing: Packing, want: u64) -> u64 { if packing.kind == .Yay0 { std.u64.MAX } else { 2 * want + 0x20 } }
+
+priv fn Packing.decode(packing: Packing, bytes: [u8], want: u64) -> Option<Vec<u8>> {
+    match packing.kind {
+        .Yaz0 => disc.yaz0.decode(bytes, want)
+        .Yay0 => disc.lz.yay0_decode(bytes, want)
+        .Lz => disc.lz.decode(bytes, want)
+    }
 }
 
 /// The checks of spec 01 section 1.2 that need only the header.
 priv fn could_be_module(head: [u8], size: u64) -> bool {
-    let .Some(id) = u32_at(head, 0) else { return false }
-    let .Some(count) = u32_at(head, 0xc) else { return false }
-    let .Some(table) = u32_at(head, 0x10) else { return false }
-    let .Some(version) = u32_at(head, 0x1c) else { return false }
-    let .Some(imports) = u32_at(head, 0x28) else { return false }
-    let .Some(import_size) = u32_at(head, 0x2c) else { return false }
-    id != 0 && version >= 1 && version <= 3 && count != 0 && table + count * 8 <= size && imports + import_size <= size
+    let words: [u64; 16] = [0; 16]
+    for i in 0..16u64 {
+        let .Some(word) = u32_at(head, 4 * i) else { return false }
+        words[i] = word
+    }
+    let (count, table, version) = (words[3], words[4], words[7])
+    let least: u64 = if version == 1 { 0x40 } else if version == 2 { 0x48 } else { 0x4c }
+    words[0] != 0 && version >= 1 && version <= 3 && count != 0 && table >= least && table + count * 8 <= size
+        && words[10] + words[11] <= size && words[11] % 8 == 0 && head[0x30..0x33].all({ section => section.to_u64() < count })
+}
+
+// Modules in archives and compressed, all made here.
+
+/// A module of 4 instructions without relocations.
+priv fn sample_rel(id: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in [id, 0, 0, 2, 0x4c, 0, 0, 3, 0, 0, 0x5c, 0, 0x0100_0000, 0, 0, 0, 32, 32, 0, 0, 0, 0x5d, 16, 0x4e80_0020, 0, 0, 0] { out.push_u32_be(word) }
+    out
+}
+
+/// All of `bytes` as they are, in the given compression.
+priv fn packed_as(kind: str, bytes: Vec<u8>) -> Vec<u8> {
+    let size = bytes.len().to_u32()
+    let out: Vec<u8> = []
+    if kind == "Yaz0" {
+        out.append_copy(std.bytes.of_str("Yaz0"))
+        for word in [size, 0, 0] { out.push_u32_be(word) }
+    } else if kind == "Yay0" {
+        out.append_copy(std.bytes.of_str("Yay0"))
+        let flags = (size + 31) / 32
+        for word in [size, 16 + 4 * flags, 16 + 4 * flags] { out.push_u32_be(word) }
+        for _ in 0..flags { out.push_u32_be(0xffff_ffff) }
+        out.append_copy(bytes)
+        return out
+    } else {
+        if kind == "LZ77" { out.append_copy(std.bytes.of_str("LZ77")) }
+        out.push_u32_le(size << 8 | (if kind == "0x11" { 0x11 } else { 0x10 }))
+    }
+    for i in 0..bytes.len() {
+        if i % 8 == 0 { out.push_byte(if kind == "Yaz0" { 0xff } else { 0 }) }
+        out.push_byte(bytes[i])
+    }
+    out
+}
+
+/// What is found in a file with these bytes.
+priv fn found_in(bytes: [u8], used: u64 = 0) -> Loadable {
+    let found = Loadable { used }
+    found.look_in("a", bytes, 0)
+    found
+}
+
+test "modules are found in every packing and in packings of packings" {
+    let rel = sample_rel(7)
+    for kind in ["Yaz0", "Yay0", "LZ77", "0x10", "0x11"] {
+        let found = found_in(packed_as(kind, rel))
+        assert found.modules.len() == 1 && found.modules[0].bytes == rel && found.notes.is_empty()
+        assert found_in(packed_as(kind, std.bytes.of_str("This is a text of some length, and not a module."))).modules.is_empty()
+    }
+    let archive = sample_rarc([("x", rel.clone()), ("y", packed_as("Yaz0", sample_rel(8)))], 0x21)
+    for bytes in [archive.clone(), packed_as("Yaz0", archive), packed_as("Yay0", archive), sample_u8([("x.rel", rel.clone()), ("sub.rel.arc", archive.clone())])] {
+        let found = found_in(bytes)
+        assert found.notes.is_empty() && found.modules.len() >= 2 && found.modules[0].path.starts_with("a:sub/x")
+    }
+    let named = packed_as("0x10", sample_u8([("x.rso", sample_rso("fixed")), ("y.sel", sample_list())]))
+    assert found_in(named).rsos.len() == 2
+    // Nothing says that this one has a module.
+    let silent = found_in(packed_as("Yaz0", sample_u8([("x", rel.clone())])))
+    assert silent.passed_over == 1 && silent.modules.is_empty()
+    // A Yaz0 file, and in it three archives, are four layers.
+    let deep = sample_u8([("x.rel", rel)])
+    for _ in 0..2 { deep = sample_u8([("x.rel", deep)]) }
+    assert found_in(packed_as("Yaz0", deep)).modules.len() == 1
+    let deeper = found_in(packed_as("Yaz0", sample_u8([("x.rel", deep)])))
+    assert deeper.modules.is_empty() && deeper.notes.len() == 1
+}
+
+test "a damaged or too large file gives a note and no module" {
+    let archive = sample_rarc([("x", sample_rel(7))], 0x21)
+    let packed = packed_as("Yaz0", archive)
+    for bytes in [std.slice.to_vec(archive[..archive.len() - 64]), std.slice.to_vec(packed[..packed.len() - 1])] {
+        let found = found_in(bytes)
+        assert found.notes.len() == 1 && found.modules.is_empty()
+    }
+    assert found_in(packed, MODULES_LIMIT - 8).notes.len() == 1
+    std.bytes.store_u32_be_slice(mut packed, 4, 0x7fff_ffff)
+    let large = found_in(packed)
+    assert large.notes.len() == 1 && large.modules.is_empty()
+}
+
+test "a module whose ID another one has gets an own one, and its references to itself follow" {
+    let rel = try { Rel.parse(sample_rel(7))? } catch { _ => { assert false; return } }
+    for target in [7u32, 9] { rel.relocations.push(Relocation { source_section: 1, offset: 0, kind: 10, target_module: target, target_section: 1, addend: 0 }) }
+    let ids: Set<u32> = Set.new()
+    let _ = ids.insert(own_id(5, mut Set.new()))
+    rel.renumber(own_id(5, mut ids))
+    assert rel.id == own_id(6, mut Set.new()) && ids.contains(rel.id)
+    assert rel.relocations[0].target_module == rel.id && rel.relocations[1].target_module == 9
 }

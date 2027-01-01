@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Put together the site that builds games in the browser (docs/web-demo.md), for Cloudflare Pages.
 
-    python3 scripts/build-demo-site.py WEB_HOST [OUT] [--no-samples]
+    python3 scripts/web/build-demo.py WEB_HOST [OUT] [--no-samples]
 
-WEB_HOST is what scripts/build-web-host.py made. OUT is cloudflare/site if not given, and is replaced.
+WEB_HOST is what scripts/web/build-host.py made. OUT is web/demo/server/site if not given, and is replaced.
 """
 
 import argparse
@@ -14,9 +14,9 @@ import shutil
 import sys
 from pathlib import Path
 
-from web_samples import build_samples
+from samples import build_samples
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 25 * 1024 * 1024  # a file of Cloudflare Pages
 SECURITY = """  Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
@@ -43,7 +43,7 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=Path)
-    parser.add_argument("out", nargs="?", type=Path, default=ROOT / "cloudflare/site")
+    parser.add_argument("out", nargs="?", type=Path, default=ROOT / "web/demo/server/site")
     parser.add_argument("--no-samples", action="store_true", help="Only play images added by the user")
     args = parser.parse_args()
     host, out = args.host, args.out

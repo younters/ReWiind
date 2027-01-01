@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Writes blood/link-order.txt: the functions of the Blood program that games spend their time in, hottest first.
 
-The linker places them next to each other (scripts/blood-clang), so that the processor needs few pages of code at a time.
+The linker places them next to each other (scripts/blood/blood-clang), so that the processor needs few pages of code at a time.
 
-usage: scripts/link-order.py PROFILE... [--out FILE]
+usage: scripts/blood/link-order.py PROFILE... [--out FILE]
 
 Each profile is one game, and all count the same. Build the program with --symbols, and record a game with
     perf record -F 2500 -e cycles:u -o GAME.data rewiind play LIBRARY DISC --headless --renderer gpu --frames 2400 ...
@@ -14,7 +14,7 @@ import collections
 import pathlib
 import subprocess
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHARE = 0.995
 
 

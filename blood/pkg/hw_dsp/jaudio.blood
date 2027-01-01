@@ -1,5 +1,6 @@
 /// JAudio, the sound library of a few Nintendo games, for play mode (spec 02c sections 3 and 8).
-/// Its later version counts the mails of each packet.
+/// Its later version counts the mails of each packet. On the Wii that one has its sample memory in main
+/// memory, from an address that the game tells it.
 namespace hw_dsp
 
 const BLOCK: u64 = 80
@@ -9,6 +10,9 @@ const REAR_LEFT: u64 = 2
 const REAR_RIGHT: u64 = 3
 const REVERB_SENDS: u64 = 4
 const EXTRAS: u64 = 8
+/// How many samples later the reverb gets the sends of the rear speakers, in the later version.
+const LEFT_DELAY: u64 = 80
+const RIGHT_DELAY: u64 = 40
 const VOICE_BYTES: u32 = 0x180
 /// Where the program keeps each plane in DSP memory. Voices name them by these addresses.
 const DESTINATIONS: [u16; 10] = [0x0d00, 0x0d60, 0x0f40, 0x0ca0, 0x0e80, 0x0ee0, 0x0c00, 0x0c50, 0x0dc0, 0x0e20]
@@ -27,9 +31,14 @@ struct JAudio {
     render: Option<Render>
     render_suspended: bool = false
     retained_address: u32 = 0
+    /// Where sample memory starts in main memory, on the Wii.
+    sample_base: u32 = 0
     reverb: Vec<Reverb>
     rear_left: Vec<i32>
     rear_right: Vec<i32>
+    /// The rear sends that are still to come, in the later version.
+    delayed_left: Vec<i32> = []
+    delayed_right: Vec<i32> = []
 }
 
 @derive(std.Json)
@@ -107,10 +116,11 @@ priv fn jaudio_opcode(header: u32) -> u32 { header >> 24 & 0x7f }
 /// Takes one mail, and renders a block when it completes a sync.
 fn JAudio.take<M: Machine>(mut j: JAudio, mail: u32, mut cx: Context<M>, aux: [u8], mut notes: Vec<str>) -> JAudioAction {
     if j.render_suspended { return .Nothing }
+    // The answer to the end of a render. The next request may have begun by then, and no mail of one is like it.
+    if j.counted && mail == 0xcdd1_0003 { return .Nothing }
     if std.mem.replace(mut j.render, .None) is .Some(render) { return j.sync(render.clone(), mail, mut cx, aux, mut notes) }
     if j.packet.is_empty() && j.count == 0 {
         if j.counted {
-            if mail == 0xcdd1_0003 { return .Nothing }
             j.count = (mail & 0xffff).to_u64()
             if j.count == 0 { notes.push("JAUDIO sync without render") }
             return .Nothing
@@ -194,7 +204,8 @@ fn JAudio.command<M: Machine>(mut j: JAudio, packet: [u32], mut cx: Context<M>, 
     if count == 0 && (opcode == 0 || opcode == 3) { return }
     if count == 4 && opcode == 1 {
         j.set_up(packet, low, mut cx)?
-    } else if count == 2 && opcode == 2 {
+    } else if (count == 2 || (count == 4 && cx.profile == .Wii)) && opcode == 2 {
+        // The program does nothing with the third and the fourth operand.
         let blocks = (header >> 16 & 0xff).to_u8()
         if blocks == 0 { return }
         j.render = .Some(Render {
@@ -216,8 +227,8 @@ fn JAudio.command<M: Machine>(mut j: JAudio, packet: [u32], mut cx: Context<M>, 
         }
     } else if j.counted && count == 2 && opcode == 6 {
         let first = (packet[1] & 0x7fff_fffe).to_u64()
-        if first + bytes > aux.len() { fail refuse("ARAM range") }
-        play_write(mut cx, packet[2], aux[first..first + bytes])?
+        let copy = j.sample_bytes(mut cx, aux, first.to_u32(), bytes)?.to_vec()
+        play_write(mut cx, packet[2], copy)?
     } else if j.counted && count == 2 && opcode == 7 {
         let first = play_read(mut cx, packet[1], bytes)?.to_vec()
         let second = play_read(mut cx, packet[2], bytes)?.to_vec()
@@ -230,6 +241,8 @@ fn JAudio.command<M: Machine>(mut j: JAudio, packet: [u32], mut cx: Context<M>, 
         play_write(mut cx, packet[2], copy)?
     } else if j.counted && count == 1 && opcode == 0x0d {
         j.retained_address = packet[1]
+    } else if j.counted && count == 1 && opcode == 0x0e && cx.profile == .Wii {
+        j.sample_base = packet[1]
     } else if !j.counted && count == 2 && opcode == 0x0c {
         j.filter_buffer(packet[1], packet[2], mut cx)?
     } else {
@@ -251,6 +264,8 @@ fn JAudio.set_up<M: Machine>(mut j: JAudio, packet: [u32], voices: u16, mut cx: 
     j.reverb = silent_reverb()
     std.slice.fill(mut j.rear_left, 0i32)
     std.slice.fill(mut j.rear_right, 0i32)
+    j.delayed_left.clear()
+    j.delayed_right.clear()
 }
 
 /// Adds one buffer of samples to another at a gain.
@@ -344,15 +359,42 @@ fn JAudio.block<M: Machine>(mut j: JAudio, render: Render, mut cx: Context<M>, a
     }
     std.slice.copy_from(mut j.rear_left, planes[REAR_LEFT * BLOCK..(REAR_LEFT + 1) * BLOCK])
     std.slice.copy_from(mut j.rear_right, planes[REAR_RIGHT * BLOCK..(REAR_RIGHT + 1) * BLOCK])
+    let delayed = if j.counted { j.delay_sends(planes) } else { [0i32; 160] }
     for written in returns {
         let words: [u16; 80] = [0; 80]
-        let send = (REVERB_SENDS + written.slot % 2) * BLOCK
-        for i in 0..BLOCK { words[i] = clamp16(written.samples[i].to_i64() + planes[send + i].to_i64()).to_u16() }
+        let side = written.slot % 2
+        // The first two buffers of the later version have sends of their own.
+        let send = (if j.counted && written.slot < 2 { EXTRAS + side } else { REVERB_SENDS + side }) * BLOCK
+        for i in 0..BLOCK {
+            let rear: i32 = if written.slot < 2 { 0 } else { delayed[side * BLOCK + i] }
+            words[i] = clamp16(written.samples[i].to_i64() + planes[send + i].to_i64() + rear.to_i64()).to_u16()
+        }
         try { write_words(mut cx, written.pointer, words)? } catch {
             Refused { reason } => notes.push("JAUDIO reverb write: $reason")
         }
         j.reverb[written.slot].slot = (j.reverb[written.slot].slot + 1) % written.length
     }
+}
+
+/// Puts the rear sends of a block into their delay lines. Returns what comes out for the left and the right, each with
+/// part of the other side taken away.
+@overflow(wrap)
+fn JAudio.delay_sends(mut j: JAudio, planes: [i32]) -> [i32; 160] {
+    while j.delayed_left.len() < LEFT_DELAY { j.delayed_left.push(0) }
+    while j.delayed_right.len() < RIGHT_DELAY { j.delayed_right.push(0) }
+    for i in 0..BLOCK {
+        j.delayed_left.push(planes[(REVERB_SENDS + REAR_LEFT) * BLOCK + i])
+        j.delayed_right.push(planes[(REVERB_SENDS + REAR_RIGHT) * BLOCK + i])
+    }
+    let sends: [i32; 160] = [0; 160]
+    for i in 0..BLOCK {
+        let (left, right) = (j.delayed_left[i].to_i64(), j.delayed_right[i].to_i64())
+        sends[i] = (left - round_q15(right * 18396)).to_i32()
+        sends[BLOCK + i] = (right - round_q15(left * 18396)).to_i32()
+    }
+    j.delayed_left = j.delayed_left[BLOCK..].to_vec()
+    j.delayed_right = j.delayed_right[BLOCK..].to_vec()
+    sends
 }
 
 /// The samples of one front speaker, with the rear planes of the block before folded in.
@@ -362,11 +404,13 @@ fn JAudio.output(j: JAudio, channel: u64, planes: [i32], gain: u16) -> [u16; 80]
     for i in 0..BLOCK {
         let (left, right) = (j.rear_left[i].to_i64(), j.rear_right[i].to_i64())
         let cross = if j.counted {
-            (if channel == 0 { left * 52 - right * 29 } else { right * 52 - left * 29 }) / 64
+            if channel == 0 { round_q15(left * 26500) + round_q15(right * 14876) } else { -round_q15(left * 14876) - round_q15(right * 26500) }
         } else {
             if channel == 0 { left - right / 2 } else { right / 2 - left }
         }
-        let sample = planes[channel * BLOCK + i].to_i64() + planes[(EXTRAS + channel) * BLOCK + i].to_i64() + cross
+        // In the later version these only go to the reverb.
+        let extra: i32 = if j.counted { 0 } else { planes[(EXTRAS + channel) * BLOCK + i] }
+        let sample = planes[channel * BLOCK + i].to_i64() + extra.to_i64() + cross
         output[i] = clamp16((sample * gain.to_i64()) >> 12).to_u16()
     }
     output
@@ -594,21 +638,17 @@ fn JAudio.source<M: Machine>(
         }
         if format == 0x08 {
             cursor = base + position
-            if cursor.to_u64() >= aux.len() { fail refuse("PCM8 ARAM range") }
-            last = (aux[cursor.to_u64()].to_u16() << 8).to_i16()
+            last = (j.sample_bytes(mut cx, aux, cursor, 1)?[0].to_u16() << 8).to_i16()
         } else if main {
             cursor = base + position * 2
             last = std.bytes.load_i16_be(play_read(mut cx, cursor, 2)?, 0)
         } else if format == 0x10 {
             cursor = base + position * 2
-            if cursor.to_u64() + 2 > aux.len() { fail refuse("PCM16 ARAM range") }
-            last = std.bytes.load_i16_be(aux, cursor.to_u64())
+            last = std.bytes.load_i16_be(j.sample_bytes(mut cx, aux, cursor, 2)?, 0)
         } else {
             if pending == 0 {
                 cursor = base + position / 16 * packet_bytes
-                let start = cursor.to_u64()
-                if start + packet_bytes.to_u64() > aux.len() { fail refuse("AFC ARAM range") }
-                j.decode_packet(aux[start..start + packet_bytes.to_u64()], mut history, mut voice)
+                j.decode_packet(j.sample_bytes(mut cx, aux, cursor, packet_bytes.to_u64())?, mut history, mut voice)
                 pending = 16 - (position % 16).to_u64()
                 cursor += packet_bytes
             }
@@ -645,19 +685,30 @@ priv fn store_pair(mut words: [u16], at: u64, value: u32) {
     words[at + 1] = (value & 0xffff).to_u16()
 }
 
+/// Bytes of sample memory: auxiliary RAM, or on the Wii main memory.
+fn JAudio.sample_bytes<M: Machine>(j: JAudio, mut cx: Context<M>, aux: [u8], address: u32, len: u64) -> [u8] from { cx, aux } fails { Refused } {
+    if cx.profile == .Wii { return play_read(mut cx, j.sample_base.wrapping_add(address), len)? }
+    if run_of(aux, address, len) is .Some(bytes) { return bytes }
+    fail refuse("sample outside ARAM")
+}
+
 /// Decodes a packet of 16 samples to the voice: a header byte, then four or two bits a sample.
-/// The history has the newest sample first.
+/// The history has the newest sample first. Within a packet, a sample that is clamped counts for the next one with the
+/// low 16 bits it had before, and for the one after that as it is.
 @overflow(wrap)
 fn JAudio.decode_packet(j: JAudio, packet: [u8], mut history: [i16; 2], mut voice: [u16]) {
     let bits: u64 = if packet.len() == 9 { 4 } else { 2 }
-    let scale = 1i64 << (packet[0] >> 4).to_i64()
+    // A code of two bits counts as the upper half of one of four.
+    let scale = 1i64 << ((packet[0] >> 4).to_i64() + 4 - bits.to_i64())
     let index = (packet[0] & 15).to_u64()
     let (newest, older) = (j.afc[index].first.to_i64(), j.afc[index].second.to_i64())
+    let before = history[0]
     for sample in 0..16u64 {
         let bit = sample * bits
         let packed = (packet[1 + bit / 8].to_u32() << (bit % 8).to_u32() & 0xff).to_u8()
         let code = (packed.to_i8() >> (8 - bits).to_i8()).to_i64()
-        let sum = 2048 * code * scale + newest * history[0].to_i64() + older * history[1].to_i64()
+        let sum = 2048 * code * scale + newest * before.to_i64() + older * history[1].to_i64()
+        before = (sum >> 11 & 0xffff).to_u16().to_i16()
         let decoded = clamp16(sum >> 11).to_i16()
         history = [decoded, history[0]]
         voice[0x58 + sample] = decoded.to_u16()
@@ -672,15 +723,15 @@ priv fn resample(source: [i16], taps: [i16], phase: u16, ratio: u16, mut samples
     let step = ratio.to_u64()
     for i in 0..BLOCK {
         if ratio >= 0x4000 {
-            position += step
             samples[i] = source[position >> 12]
+            position += step
             continue
         }
         let (first, tap) = (position >> 12, ((position & 0xfff) >> 6) * 4)
         position += step
         let sum: i64 = 0
         for k in 0..4u64 { sum += source[first + k].to_i64() * taps[tap + k].to_i64() }
-        samples[i] = clamp16(sum >> 15).to_i16()
+        samples[i] = clamp16(round_q15(sum)).to_i16()
     }
     (position & 0xfff).to_u16()
 }
@@ -725,4 +776,93 @@ priv fn filter_jaudio_voice(mut voice: [u16], mut samples: [i16]) {
     }
     voice[0x68] = output.to_u16()
     voice[0x69] = input.to_u16()
+}
+
+/// A voice of 0xc0 words that plays from `base` with 4096 samples left.
+priv fn sampled_voice(format: u16, base: u32) -> Vec<u16> {
+    let voice = std.Vec.filled(0xc0, 0u16)
+    voice[2] = 0x4000
+    voice[0x80] = format
+    voice[0x8b] = 0x1000
+    store_pair(mut voice, 0x8c, base)
+    voice
+}
+
+test "the samples of a voice come from main memory on the Wii and from auxiliary memory on the GameCube" {
+    let j = JAudio.new(true)
+    let aux = std.Vec.filled(0x1000, 0x20u8)
+    for (profile, base, expected) in [(Profile.Wii, 0x100u32, 0x1000i16), (.Wii, MEM2_BASE + 0x100, 0x3000), (.GameCube, 0x100, 0x2000)] {
+        let cx = private_context(1_000_000)
+        cx.profile = profile
+        cx.memory.mem1 = Ram.new(0x1000)
+        let low = cx.memory.mem1.slice_mut(0, 0x1000)
+        std.slice.fill(mut low, 0x10u8)
+        if profile == .Wii {
+            cx.memory.mem2 = Ram.new(0x1000)
+            let high = cx.memory.mem2.slice_mut(0, 0x1000)
+            std.slice.fill(mut high, 0x30u8)
+        }
+        let samples: [i16; 80] = [0; 80]
+        let voice = sampled_voice(0x08, base)
+        try { j.source(mut voice, mut cx, aux, true, mut samples)? } catch { Refused { .. } => assert false }
+        // The first is the silence before the voice.
+        assert samples[0] == 0 && std.slice.all(samples[1..], { sample => sample == expected })
+        let outside = sampled_voice(0x10, 0x0fff_0000)
+        let refused = try {
+            j.source(mut outside, mut cx, aux, true, mut samples)?
+            false
+        } catch { Refused { .. } => true }
+        assert refused
+    }
+}
+
+test "codes of two bits are as loud as the upper halves of codes of four" {
+    let j = JAudio.new(true)
+    let four = std.Vec.filled(0xc0, 0u16)
+    let two = four.clone()
+    let (after_four, after_two): ([i16; 2], [i16; 2]) = ([0; 2], [0; 2])
+    j.decode_packet([0x30, 0x04, 0x8c, 0x04, 0x8c, 0x04, 0x8c, 0x04, 0x8c], mut after_four, mut four)
+    j.decode_packet([0x30, 0x1b, 0x1b, 0x1b, 0x1b], mut after_two, mut two)
+    assert four == two && after_four == after_two
+    assert std.slice.eq(two[0x58..0x5c], [0, 32, 0xffc0, 0xffe0])
+}
+
+test "a clamped sample counts for the next one with the low bits it had before" {
+    let j = JAudio.new(true)
+    j.afc[1] = Pair { first: 1024, second: 0 }
+    let voice = std.Vec.filled(0xc0, 0u16)
+    let history: [i16; 2] = [0; 2]
+    j.decode_packet([0xf1, 0x70, 0, 0, 0, 0, 0, 0, 0], mut history, mut voice)
+    // 7 << 15 is clamped. Its low 16 bits are -32768, of which the next sample is half.
+    assert std.slice.eq(voice[0x58..0x5b], [0x7fff, 0xc000, 0xe000])
+}
+
+test "resampled values are rounded, a half to the even one" {
+    let taps = std.Vec.filled(256, 0i16)
+    taps[0] = 0x4000
+    let samples: [i16; 80] = [0; 80]
+    let _ = resample(std.Vec.filled(100, 3i16), taps, 0, 0x1000, mut samples)
+    assert std.slice.all(samples, { sample => sample == 2 })
+    let _ = resample(std.Vec.filled(100, 1i16), taps, 0, 0x1000, mut samples)
+    assert std.slice.all(samples, { sample => sample == 0 })
+}
+
+test "the rear speakers reach both front ones a block later and the reverb after a delay for each" {
+    let j = JAudio.new(true)
+    let planes = std.Vec.filled(DESTINATIONS.len() * BLOCK, 0i32)
+    j.rear_left[0] = 1000
+    j.rear_right[1] = 1000
+    let (left, right) = (j.output(0, planes, 0x1000), j.output(1, planes, 0x1000))
+    assert left[0].to_i16() == 809 && right[0].to_i16() == -454
+    assert left[1].to_i16() == 454 && right[1].to_i16() == -809
+    planes[(REVERB_SENDS + REAR_LEFT) * BLOCK] = 1000
+    planes[(REVERB_SENDS + REAR_RIGHT) * BLOCK] = 2000
+    let first = j.delay_sends(planes)
+    std.slice.fill(mut planes, 0i32)
+    let second = j.delay_sends(planes)
+    for i in 0..BLOCK * 2 {
+        // The right one is 40 samples late, the left one a whole block.
+        assert first[i] == (if i == 40 { -1123 } else if i == BLOCK + 40 { 2000 } else { 0 })
+        assert second[i] == (if i == 0 { 1000 } else if i == BLOCK { -561 } else { 0 })
+    }
 }

@@ -1,6 +1,6 @@
 // Adds a game's objects to the ready-made runtime, in the browser and without wasm-ld (docs/web-demo.md).
 //
-// scripts/build-web-host.py links the runtime alone into `base.wasm`, with nothing between `low` and `high` in its
+// scripts/web/build-host.py links the runtime alone into `base.wasm`, with nothing between `low` and `high` in its
 // memory. A game only adds to that: its functions, types and table entries go behind those of the runtime, and its data
 // goes into the gap. So no index in the runtime changes, and its code is copied as it is, but for the two functions that
 // say where the game's descriptor is. It reads the objects of blood/pkg/wasm_emit/object.blood and no others.

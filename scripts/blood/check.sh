@@ -4,7 +4,7 @@
 # that the browser's target refuses. WITHOUT_SCREENS=1 leaves out the program with the screens, where what they need is missing.
 # Arguments go to each command, as --db FOLDER. BLOOD_CC is a clang that knows WebAssembly, which Apple's does not.
 set -eu
-cd "$(dirname "$0")/../blood"
+cd "$(dirname "$0")/../../blood"
 if [ -z "${BLOOD_CC:-}" ] && [ -x /opt/homebrew/opt/llvm/bin/clang ]; then BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang; export BLOOD_CC; fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -36,11 +36,11 @@ while left:
 if bad := seen & {"ui", "letters", "screens"}: sys.exit(f"rewiind_plain must not depend on {', '.join(sorted(bad))}")
 PLAIN
 # The entries without Blood's guard must not reach a trap, which only the built program shows. The system's own clang compiles its C,
-# on Linux through blood-clang, without which Blood cannot compile the C of `ui` (README).
-if [ "$(uname)" = Linux ]; then BLOOD_CC=$PWD/../scripts/blood-clang; export BLOOD_CC; else unset BLOOD_CC; fi
+# on Linux through blood-clang, without which Blood cannot compile the C of `ui`.
+if [ "$(uname)" = Linux ]; then BLOOD_CC=$PWD/../scripts/blood/blood-clang; export BLOOD_CC; else unset BLOOD_CC; fi
 for name in rewiind_plain rewiind; do
     if [ "$name" = rewiind ] && [ "${WITHOUT_SCREENS:-}" = 1 ]; then echo "blood-check: rewiind with its screens left out"; continue; fi
     blood "$@" build "$name.main.main" --release --lto thin --symbols -o "$out/$name"
-    python3 ../scripts/blood-bare-exports.py "$out/$name"
+    python3 ../scripts/blood/bare-exports.py "$out/$name"
 done
 echo "blood-check: ok"

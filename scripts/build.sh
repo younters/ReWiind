@@ -21,16 +21,16 @@ case "$(uname -s)" in
         test -f "$sdl" || { echo 'Install SDL3 or set SDL3_LIB to libSDL3.dylib.' >&2; exit 1; }
         mkdir -p blood/pkg/program/lib
         cp -fL "$sdl" blood/pkg/program/lib/libSDL3.dylib
-        python3 scripts/build-bluetooth.py
+        python3 scripts/libraries/bluetooth.py
         ;;
-    Linux) export BLOOD_CC="$root/scripts/blood-clang" ;;
+    Linux) export BLOOD_CC="$root/scripts/blood/blood-clang" ;;
     *) echo 'The desktop build supports macOS and Linux.' >&2; exit 1 ;;
 esac
 
 (cd blood && "$blood" pkg fetch)
-python3 scripts/build_nod.py --target-dir target
+python3 scripts/libraries/nod.py --target-dir target
 mkdir -p blood/pkg/program/lib
 cp target/release/librewiind_nod_ffi.a blood/pkg/program/lib/
-python3 scripts/build-tls.py
+python3 scripts/libraries/tls.py
 cd blood
 "$blood" build rewiind.main.main --release --opt 3 --lto thin -o "$root/target/rewiind"
