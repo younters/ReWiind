@@ -1,0 +1,154 @@
+/// The connections of the phone that is a GamePad. Everything goes over plain HTTPS, as some phones refuse WebSockets to
+/// a certificate that their owner only accepted for the page: the phone posts what it holds, one record after the other,
+/// and reads one long answer with the pictures.
+namespace server
+
+/// A phone's browser keeps some open beside the two that work, and the next phone needs its own.
+pub const MAX_PAD_LINES: u64 = 16
+priv const PAD_PREFIX: str = "/__pad/"
+priv const QUALITY: u32 = 80
+/// A sign of life while the picture stays the same.
+priv const HEARTBEAT: u64 = 500_000_000
+/// How often the tasks look whether it is over.
+priv const GLANCE_MS: i32 = 250
+priv const STOPPED: str = "Another phone is the GamePad now."
+
+/// The head of a picture: its length, number, width and height, and zeros for later. A head alone is a sign of life.
+priv const PICTURE_HEAD: u64 = 16
+
+priv enum PadAnswer { File { mime: str, name: str }, Said(Reply), Heard, Pictures(str), Unknown }
+
+priv fn Pad.answer(p: Pad, request: Request, body: [u8]) -> PadAnswer needs { std.sys.Clock, std.sys.Random } {
+    let authority = "${host_of(p.ip)}:${p.port}"
+    if !request.has_plain_target() || request.only("Host") != .Some(authority.clone()) { return .Said(refused("400 Bad Request", "invalid Host")) }
+    let path = request.path()
+    if path.starts_with(PAD_PREFIX) {
+        if !is_from_page(request, authority) { return .Said(refused("403 Forbidden", "cross-origin request")) }
+        return match "${request.method} ${path[PAD_PREFIX.len()..]}" {
+            "POST join" => .Said(p.let_in(gui.json.Value.parse(body) ?? .Null))
+            "POST held" => {
+                let token = request.only("ReWiind-Token") ?? ""
+                let .Some(record) = PadRecord.parse(body) else { return .Said(refused("400 Bad Request", "invalid record")) }
+                let now = std.sys.Clock.now()
+                let is_guest = p.room.with_mutex { mut r => if r.is_guest(token) { r.hear(record, now); true } else { false } }
+                if !is_guest { return .Said(refused("410 Gone", STOPPED)) }
+                let _ = p.bell.try_send(true)
+                .Heard
+            }
+            "GET pictures" => {
+                let token = request.only("ReWiind-Token") ?? ""
+                if p.room.with_mutex({ mut r => r.is_guest(token) }) { .Pictures(token) } else { .Said(refused("410 Gone", STOPPED)) }
+            }
+            _ => .Said(refused("404 Not Found", "unknown route"))
+        }
+    }
+    if request.method != "GET" && request.method != "HEAD" { return .Unknown }
+    match path {
+        "/" => .File { mime: "text/html; charset=utf-8", name: "gamepad.html" }
+        "/gamepad.mjs" | "/phone-motion.mjs" | "/phone-touch.mjs" | "/phone-screen.mjs" | "/picture-stream.mjs" | "/remote-boot.js" => .File { mime: "text/javascript; charset=utf-8", name: path[1..].clone() }
+        _ => .Unknown
+    }
+}
+
+priv fn Pad.let_in(p: Pad, wanted: gui.json.Value) -> Reply needs { std.sys.Random } {
+    let secret = (wanted.text_at("secret") ?? "").to_owned()
+    let token = new_secret()
+    let (is_in, name) = p.room.with_mutex { mut r => (r.join(secret, token), r.name.clone()) }
+    if !is_in { return refused("404 Not Found", "This link has expired. Scan the code on the computer's screen again.") }
+    let _ = p.bell.try_send(true)
+    done("{\"token\":${quoted(token)},\"title\":${quoted(name)}}")
+}
+
+priv fn page_bytes(name: str) -> Vec<u8> needs { System } {
+    let none: [u8; 0] = []
+    let out = Vec.zeroed_u8(System.page(std.bytes.of_str(name), mut none))
+    let _ = System.page(std.bytes.of_str(name), mut out)
+    out
+}
+
+/// Sends each new picture until the phone goes or another one comes.
+priv fn Pad.stream(p: Pad, socket: std.os.Fd, tls: u64, token: str) needs { Tls, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 200 OK\r\n${PHONE_HEADERS}Connection: close\r\nContent-Type: application/octet-stream\r\n\r\n"
+    if !say_to(socket, tls, std.bytes.of_str(head))? { return }
+    // Nothing that an earlier answer sent is on its way to this page.
+    p.room.with_mutex { mut r => r.seen = r.sent }
+    let encoder = jpeg.Encoder.new(QUALITY)
+    let before = PadPicture { width: 0, height: 0, rgba: [] }
+    let out: Vec<u8> = []
+    let last: u64 = 0
+    loop {
+        let (is_guest, fresh) = p.room.with_mutex { mut r => if r.is_guest(token) { (true, r.next_picture()) } else { (false, Option<PadPicture>.None) } }
+        if !is_guest { return }
+        let now = std.sys.Clock.now()
+        out.clear()
+        if move fresh is .Some(own) {
+            if own.width != before.width || own.height != before.height || own.rgba != before.rgba {
+                let file = encoder.encode(own.width, own.height, own.rgba)
+                let number = p.room.with_mutex { mut r => r.sent = r.sent.wrapping_add(1); r.sent }
+                for word in [file.len.to_u32(), number, own.width | own.height << 16, 0] { out.push_u32_le(word) }
+                out.push_bytes(file)
+                before = move own
+            }
+        } else if now - last < HEARTBEAT {
+            let _ = p.bell.recv_timeout(HEARTBEAT - (now - last))
+            continue
+        }
+        if out.is_empty() && now - last >= HEARTBEAT { for _ in 0..PICTURE_HEAD { out.push(0) } }
+        if !out.is_empty() {
+            last = now
+            if !say_to(socket, tls, out)? { return }
+        }
+    }
+}
+
+priv fn Pad.converse(p: Pad, socket: std.os.Fd, tls: u64) needs { System, Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let held = std.bytes.Bytes.new()
+    while next_call(socket, tls, mut held)? is .Some(call) {
+        let answer: PadAnswer = if call.valid { p.answer(call.request, call.body) } else { .Said(refused("400 Bad Request", "invalid request")) }
+        let said = match answer {
+            .File { mime, name } => answer_bytes("200 OK", mime, page_bytes(name), call.request.method != "HEAD")
+            .Said(reply) => answer_bytes(reply.status, "application/json", std.bytes.of_str(reply.body), true)
+            .Heard => b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\n\r\n"[..].to_vec()
+            .Pictures(token) => return p.stream(socket, tls, token)?
+            .Unknown => answer_bytes("404 Not Found", "text/plain; charset=utf-8", [], true)
+        }
+        if !say_to(socket, tls, said)? || !call.valid { return }
+    }
+}
+
+/// Answers phones, one connection after the other, until `jobs` closes.
+pub fn serve_pad_lines(jobs: std.sync.Channel<i32>, tls: u64, p: Pad) needs { System, Tls, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    loop {
+        let raw = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let socket = std.os.from_raw(raw)
+        let is_open = is_from_nearby(socket) && p.room.with_mutex { mut r => if r.closed { false } else { r.lines.push(raw); true } }
+        if is_open {
+            let _ = System.timeout(raw, 0, 60_000)
+            let _ = System.timeout(raw, 1, 5_000)
+            let line = Tls.open(tls)
+            if line != 0 {
+                // One that failed has nobody left to tell.
+                let _done: Result<(), std.sys.IoError> = try p.converse(socket, line)
+                Tls.finish(line)
+                let _told: Result<(), std.sys.IoError> = try flush(socket, line)
+                Tls.close(line)
+            }
+            p.room.with_mutex { mut r => r.lines.retain({ own => own != raw }) }
+        }
+        std.sys.Net.close_quiet(move socket)
+    }
+}
+
+/// Takes connections until the room closes, then closes `jobs`.
+pub fn accept_pad_lines(listener: std.os.Fd, jobs: std.sync.Channel<i32>, p: Pad) needs { System, std.sys.Net, std.sys.Clock } {
+    while !p.room.with_mutex({ mut r => r.closed }) {
+        if System.ready(number_of(listener), GLANCE_MS) == 0 { continue }
+        let raw: i32 = try { std.os.into_raw(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        } }
+        // All tasks are busy.
+        if jobs.try_send(raw).is_err() { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    }
+    jobs.close()
+}
