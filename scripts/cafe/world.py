@@ -490,7 +490,7 @@ def dialogs(seed):
 
 def dialog_faults():
     make = lambda p: (samples(p), dialog(p, "ErrEulaCreate", VIEW, 1, 1, 0))
-    for i, (offset, value, stop) in enumerate(((0, 4, "service_argument"), (4, 3, "service_argument"), (8, 5, "service_argument"), (0x18, HOLE, "service_memory"), (0x24, DATA + 1, "service_memory"),
+    for i, (offset, value, stop) in enumerate(((0, 4, "service_argument"), (4, 3, "service_argument"), (8, 6, "service_argument"), (0x18, HOLE, "service_memory"), (0x24, DATA + 1, "service_memory"),
                                                (0x1C, DATA + 0x10000, "service_argument"), (0x20, 0xFFFFFFFE, "service_memory"), (0x18, DATA + SIZE - 4, "service_memory"))):
         def prepare(p):
             make(p)
