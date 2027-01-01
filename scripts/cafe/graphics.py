@@ -13,7 +13,8 @@ from program import DATA, LOG, Program, SLOTS, compare, execute, load
 
 STAGING = DATA + 0x10000
 STAGED = 0x40000
-END = 0x50000000
+STACK_END = 0x50000000
+END = STACK_END + 0x1000  # past the zeros behind the first stack
 CODE = 0x02000000
 VIDEO = 0x18000000
 POOL = VIDEO + 0x700000
