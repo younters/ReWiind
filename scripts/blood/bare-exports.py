@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check the exports that `blood-exports.py` makes with `signal_safe: true`, in a built program (with `--symbols`).
+"""Check the exports that `exports.py` makes with `signal_safe: true`, in a built program (with `--symbols`).
 
-    blood-bare-exports.py PROGRAM [program|player]
+    bare-exports.py PROGRAM [program|player]
 
 Blood calls such an entry without its guard, so a trap in it ends the program by a signal: without the message, and
 without waiting for files that are still being written. Nothing that these entries can reach may trap or read a
@@ -15,7 +15,7 @@ from collections import deque
 from pathlib import Path
 
 program, package = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "program"
-source = (Path(__file__).resolve().parent.parent / f"blood/pkg/{package}/exports.blood").read_text()
+source = (Path(__file__).resolve().parents[2] / f"blood/pkg/{package}/exports.blood").read_text()
 bare = re.findall(r'@c_fn\("(\w+)", signal_safe: true\)', source)
 
 mac = sys.platform == "darwin"

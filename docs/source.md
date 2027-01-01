@@ -39,7 +39,7 @@ The [screenshot renderer](../blood/pkg/screens_shots/main.blood) draws the same 
 After building the desktop app, run these commands from the repository root on Linux. The guide shows the Linux Bluetooth adapter picker and Vulkan upscaling options.
 
 ```sh
-export BLOOD_CC="$PWD/scripts/blood-clang"
+export BLOOD_CC="$PWD/scripts/blood/blood-clang"
 export LIBRARY_PATH="$PWD/blood/pkg/program/lib"
 (cd blood && blood build screens_shots.main.main --release --lto thin -o ../target/shots)
 ./target/shots docs/images readme
@@ -67,7 +67,7 @@ Compare the [installation guide](install.md) with the new images. Files starting
 After [building the desktop app](build.md), run these checks from the repository root. On Linux, use the two environment variables above.
 
 ```sh
-python3 scripts/blood-exports.py --check
+python3 scripts/blood/exports.py --check
 (cd blood && blood check && blood test)
 ```
 
@@ -92,7 +92,7 @@ xcrun clang -fobjc-arc -Werror -framework Foundation -framework IOBluetooth \
 
 For a hardware check, sync a Wii Remote from the library, navigate with the D-pad, launch a game with **A** and return to the library. Launch another game with the same Remote. Check that a short press of HOME and Esc both follow **HOME Button in Games**, that holding either opens ReWiind’s menu and that A and B work there. On Linux, repeat with a specific system adapter. Test dedicated USB passthrough separately because the adapter returns to Linux when the game exits. Minimize and restore both windows during a graphics test and check that the picture returns.
 
-When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood-exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
+When changing the machine interface, update [the ABI](../blood/pkg/machine/abi.blood) and [the import signatures](../blood/pkg/commands/imports.blood) together. Run `python3 scripts/blood/exports.py` to regenerate the desktop, test player and browser wrappers. Use [the packaging guide](packaging.md) to test an archive.
 
 For a bug report, include your platform, the commit you built, the command or steps you used, and what you expected to happen. For an issue with one game, include the title, region and revision. Remove personal paths from logs. Keep disc images, translated game code, console backups, keys and saves out of the report.
 

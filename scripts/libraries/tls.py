@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the TLS library of `rewiind serve --phone` (spec 06b) for the Blood program.
 
-usage: scripts/build-tls.py [mbedtls-source-folder]
+usage: scripts/libraries/tls.py [mbedtls-source-folder]
 
 mbedTLS 3.6 LTS and the small C interface in blood/pkg/server/tls.c become
 blood/pkg/server/lib/librewiind_tls.a, which git ignores like the other libraries. Without a folder
@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 VERSION = "3.6.8"
 DIGEST = "245c192db137c25224b02f72c06f77144d1f2f29823648a022e20fc159b45260"
 URL = f"https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-{VERSION}.tar.gz"
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "blood/pkg/server"
 
 

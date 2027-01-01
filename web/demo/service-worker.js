@@ -1,7 +1,7 @@
 // Gives each game that was built in this browser its own title page (docs/web-demo.md): the site has the page's
 // files once, in `title`, and this browser has the game's module and manifest.
 "use strict";
-// The site's version and files, which scripts/build-demo-site.py fills in.
+// The site's version and files, which scripts/web/build-demo.py fills in.
 const VERSION = "", FILES = [];
 const CACHE = `rewiind-site-${VERSION}`;
 const PATIENCE_MS = 5000;

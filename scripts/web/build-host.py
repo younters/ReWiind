@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the browser's half of the Blood version once: everything of a web build but the game.
 
-    python3 scripts/build-web-host.py OUT
+    python3 scripts/web/build-host.py OUT
 
 `rewiind build --target web` links a game's objects to what is in OUT and copies the rest. OUT gets
     link.json            the arguments for wasm-ld, with the objects of blood/pkg/web beside it
@@ -25,9 +25,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from build_nod import build_nod
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 
-ROOT = Path(__file__).resolve().parent.parent
+from libraries.nod import build_nod
+
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 WASM = "wasm32-unknown-unknown"
 LIBRARY = "librewiind_nod_ffi.a"
