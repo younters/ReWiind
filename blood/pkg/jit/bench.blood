@@ -1,6 +1,7 @@
 /// A small console for the comparison with the Rust machine: MEM1 through the BAT registers of the
 /// boot, the time base and the decrementer, exceptions, the instruction cache, and one bound section
-/// whose instructions run one by one, as in exact recompiled code. No hardware and no page table.
+/// whose instructions run one by one, as in exact recompiled code. No hardware. Some tests also have paged memory, watched
+/// blocks and pending copies, which each `tlbie` changes.
 ///
 /// It also shows how a program runs blocks: the machine and the `Jit` are in a `std.hot` box, taken
 /// out for each step and each helper, and in it while a block runs.
@@ -44,6 +45,10 @@ struct Console {
     /// A bit for each 4 KiB page of MEM1 that a store changed, as long as they are tracked.
     changed: Vec<u64>
     tracks: bool
+    copy_lines: Vec<u8>
+    marked_pages: Vec<u8>
+    ready: Vec<u64>
+    extras: Extras
 }
 
 /// `toggles` is where the section starts or ends the tracking of changed pages. Before `first_entry` it has no entries.
@@ -79,7 +84,7 @@ const LAYOUT: jit.Layout = jit.Layout {
         mem1_copy_lines: 0x6000, mem2: RECORD_AT + 16, watched2: RECORD_AT + 24, copy_lines: RECORD_AT + 32
     }
     enable: .None
-    target_bits: 12, pages_first: .Never
+    target_bits: 12
     play: .None
     pages: jit.PageOffsets { pointer: RECORD_AT + 8, code_pages: 0, direct: 4096 }
 }
@@ -102,6 +107,24 @@ struct Held {
     /// The chain that `return_to_blocks` made ready. `next_chain` must make the same one.
     told: Option<(jit.Call, jit.Chain)> = .None
 }
+
+/// What only some tests have. Every `tlbie` changes one thing.
+struct Extras {
+    on: bool = false
+    turns: u32 = 0
+    /// The pages of MEM1 at `PAGED`, or `NO_FRAME`. Every third is for loads only.
+    frames: Vec<u32> = []
+    /// Where the bytes of a copy go once something reads there, from a place in MEM1 to before another.
+    copies: Vec<(u64, u64)> = []
+    /// A sum of the watched blocks that stores were told of. Each is told of once.
+    told: u64 = 0
+}
+
+const PAGED: u32 = 0x7f20_0000
+const PAGED_PAGES: u32 = 80
+const NO_FRAME: u32 = 0xffff_ffff
+/// Where the tests keep their data.
+const DATA: u32 = 0x0020_0000
 
 const KEY: std.hot.BoxKey<Vec<Held>> = std.hot.box_key<Vec<Held>>()
 
@@ -142,10 +165,14 @@ fn Console.new() -> Console {
         back_limit: 0, limits_dropped: true, decrementer_due: false, at_handler: false, exception_time: FOREVER
         started: false, stopped: false, probe: .Never
         section: Section { start: 0, end: 0, first_entry: 0, toggles: 0 }, originals: [], changed: std.Vec.filled(MEM1_BYTES / 4096 / 64, 0), tracks: false
+        copy_lines: std.Vec.filled(MEM1_BYTES / 1024 + 1, 0), marked_pages: std.Vec.filled(MEM1_BYTES / 4096 + 1, 0)
+        ready: std.Vec.filled(jit.READY_PAGES.to_u64() * 3, jit.NOT_READY), extras: Extras {}
     }
 }
 
-fn Console.mask(c: Console, cpu: ppc.Cpu) -> u32 { if cpu.msr & ppc.MSR_DR != 0 { MEM1_IN_PLACE } else { 0 } }
+fn Console.mask(c: Console, cpu: ppc.Cpu) -> u32 {
+    if cpu.msr & ppc.MSR_DR == 0 { 0 } else if c.extras.copies.is_empty() { MEM1_IN_PLACE } else { MEM1_IN_PLACE & ~1u32 }
+}
 
 /// The offset in MEM1 of a data access.
 fn Console.data(c: Console, cpu: ppc.Cpu, address: u32, bytes: u64) -> Option<u64> {
@@ -153,9 +180,99 @@ fn Console.data(c: Console, cpu: ppc.Cpu, address: u32, bytes: u64) -> Option<u6
     if offset + bytes <= MEM1_BYTES { .Some(offset) } else { .None }
 }
 
+/// The same through the page table, for an access in one page.
+fn Console.paged(c: Console, cpu: ppc.Cpu, address: u32, bytes: u64, write: bool) -> Option<u64> {
+    let page = address.wrapping_sub(PAGED) >> 12
+    if !c.extras.on || cpu.msr & ppc.MSR_DR == 0 || page >= PAGED_PAGES || (address & 0xfff).to_u64() + bytes > 0x1000 { return .None }
+    let frame = c.extras.frames[page.to_u64()]
+    if frame == NO_FRAME || write && page % 3 == 0 { .None } else { .Some((frame | (address & 0xfff)).to_u64()) }
+}
+
+/// The place of an access of a block, which then finds the page at once.
+fn Console.enter(mut c: Console, cpu: ppc.Cpu, address: u32, bytes: u64, write: bool) -> Option<u64> {
+    if c.data(cpu, address, bytes) is .Some(offset) { return .Some(offset) }
+    let .Some(offset) = c.paged(cpu, address, bytes, write) else { return .None }
+    let at = ((address >> 12) % 64 * 4).to_u64() + 1024
+    let tag = (address >> 12) + 1
+    if c.pages[at] != tag { c.pages[at + 1] = 0 }
+    c.pages[at] = tag
+    if write { c.pages[at + 1] = tag }
+    c.pages[at + 2] = (offset & 0xff_f000).to_u32()
+    .Some(offset)
+}
+
+/// Stores the bytes of the copies that a load needs.
+fn Console.finish_copies(mut c: Console, offset: u64, bytes: u64) {
+    let i: u64 = 0
+    while i < c.extras.copies.len() {
+        let (start, end) = c.extras.copies[i]
+        if start >= offset + bytes || end <= offset {
+            i += 1
+            continue
+        }
+        for at in start..end { c.mem1[at] = ((at * 7 + start) & 0xff).to_u8() }
+        let _ = c.extras.copies.try_remove(i)
+        c.mark_copies()
+    }
+}
+
+fn Console.mark_copies(mut c: Console) {
+    std.slice.fill(mut c.copy_lines, 0)
+    for page in mut c.marked_pages { page &= ~2u8 }
+    for (start, end) in c.extras.copies {
+        for line in start >> 10..((end - 1) >> 10) + 1 { c.copy_lines[line] = 1 }
+        for page in start >> 12..((end - 1) >> 12) + 1 { c.marked_pages[page] |= 2 }
+    }
+}
+
+/// What the program's stores to watched blocks do.
+fn Console.tell(mut c: Console, offset: u64, bytes: u64) {
+    if !c.extras.on { return }
+    for block in offset >> 5..((offset + bytes - 1) >> 5) + 1 {
+        if c.watched[block >> 6] & (1u64 << (block & 63)) == 0 { continue }
+        c.watched[block >> 6] &= ~(1u64 << (block & 63))
+        c.extras.told = c.extras.told.wrapping_mul(31).wrapping_add(block)
+    }
+}
+
+/// Changes the mapping, or what is watched, or has a copy wait.
+fn Console.turn(mut c: Console) {
+    if !c.extras.on { return }
+    c.extras.turns += 1
+    let n = c.extras.turns
+    let some = n.wrapping_mul(0x9e37_79b9) >> 8
+    match n % 3 {
+        0 => {
+            for i in 0..PAGED_PAGES {
+                c.extras.frames[i.to_u64()] = if (i + some) % 11 == 0 { NO_FRAME } else { DATA + ((i * 5 + some) % 64 << 12) }
+            }
+            for i in 1024..c.pages.len() { c.pages[i] = 0 }
+            std.slice.fill(mut c.ready, jit.NOT_READY)
+        }
+        1 => {
+            for i in 0..200u32 {
+                let block = ((DATA + ((i * i * 37 + some) % 0x4_0000)) >> 5).to_u64()
+                c.watched[block >> 6] |= 1u64 << (block & 63)
+                c.marked_pages[block >> 7] |= 1
+            }
+        }
+        _ => {
+            let start = (DATA + some % 0x3_0000).to_u64()
+            c.extras.copies.push((start, start + 1 + (some % 3000).to_u64()))
+            c.mark_copies()
+            for i in 0..jit.READY_PAGES.to_u64() {
+                if c.ready[i] == jit.NOT_READY { continue }
+                let place = ((c.ready[i] & 0xf_ffff) << 12) + (c.ready[i] >> 32)
+                if c.marked_pages[(place & 0xffff_ffff) >> 12] & 2 != 0 { c.ready[i] = jit.NOT_READY }
+            }
+        }
+    }
+}
+
 fn Console.reach(c: Console, cpu: ppc.Cpu, access: ppc.Access, write: bool) -> u64 fails { ppc.Error } {
     let ppc.Access { address, width } = access
-    let .Some(offset) = c.data(cpu, address, width.to_u64()) else {
+    if c.data(cpu, address, width.to_u64()) is .Some(offset) { return offset }
+    let .Some(offset) = c.paged(cpu, address, width.to_u64(), write) else {
         let cause: u32 = if write { 0x4200_0000 } else { 0x4000_0000 }
         fail ppc.Error.Fault(.Storage { address, cause, instruction: false })
     }
@@ -273,11 +390,14 @@ fn Console.fetch(mut c: Console, physical: u32) -> u32 {
 
 impl ppc.State for Console {
     fn load(mut c: Console, mut cpu: ppc.Cpu, access: ppc.Access) -> u64 fails { ppc.Error } {
-        c.read(c.reach(cpu, access, false)?, access.width.to_u64())
+        let offset = c.reach(cpu, access, false)?
+        c.finish_copies(offset, access.width.to_u64())
+        c.read(offset, access.width.to_u64())
     }
     fn store(mut c: Console, mut cpu: ppc.Cpu, store: ppc.Store) fails { ppc.Error } {
         let offset = c.reach(cpu, store.access, true)?
         c.write(offset, store.value, store.access.width.to_u64())
+        c.tell(offset, store.access.width.to_u64())
     }
     fn check(mut c: Console, mut cpu: ppc.Cpu, access: ppc.Access, write: bool) fails { ppc.Error } {
         let _ = c.reach(cpu, access, write)?
@@ -326,7 +446,7 @@ impl ppc.State for Console {
         let _ = c.lines.remove(line)
         c.dropped.push(line)
     }
-    fn translation_changed(mut c: Console, mut cpu: ppc.Cpu) {}
+    fn translation_changed(mut c: Console, mut cpu: ppc.Cpu) { c.turn() }
 }
 
 impl jit.Console for Console {
@@ -339,7 +459,6 @@ impl jit.Console for Console {
     fn touch_code_page(mut c: Console, mut cpu: ppc.Cpu, address: u32) {}
     fn code_word(mut c: Console, cpu: ppc.Cpu, slot: u32) -> u32 { c.pages[slot.to_u64()] }
     fn set_code_word(mut c: Console, slot: u32, value: u32) { c.pages[slot.to_u64()] = value }
-    fn has_page_table(c: Console, cpu: ppc.Cpu) -> bool { false }
     fn code_line(c: Console, physical: u32) -> Option<[u32; 8]> { c.lines.get_cloned(physical) }
     fn is_bound_code(c: Console, physical: u32) -> bool { physical >= c.section.first_entry && physical < c.section.end }
     fn is_passed_over(c: Console, physical: u32) -> bool { physical >= c.section.start && physical < c.section.first_entry }
@@ -370,7 +489,8 @@ impl jit.Console for Console {
     fn finish_block_run(mut c: Console, mut cpu: ppc.Cpu) { c.sync(mut cpu) }
 
     fn load_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, bytes: u32) -> Option<u64> {
-        let .Some(offset) = c.data(cpu, address, bytes.to_u64()) else { return .None }
+        let .Some(offset) = c.enter(cpu, address, bytes.to_u64(), false) else { return .None }
+        c.finish_copies(offset, bytes.to_u64())
         .Some(c.read(offset, bytes.to_u64()))
     }
     fn load_pair_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, register: u8, gqr: u8, single: bool) -> bool {
@@ -379,7 +499,10 @@ impl jit.Console for Console {
     fn move_multiple_for_block(mut c: Console, mut cpu: ppc.Cpu, address: u32, first: u8, write: bool) -> bool {
         c.data(cpu, address, (32 - first.to_u64()) * 4).is_some() && c.interpret(mut cpu, .Multiple, address, first, write)
     }
-    fn note_block_store(mut c: Console, cpu: ppc.Cpu, offset: u32, bytes: u32) { assert false }
+    fn note_block_store(mut c: Console, cpu: ppc.Cpu, offset: u32, bytes: u32) {
+        assert c.extras.on
+        c.tell(offset.to_u64(), bytes.to_u64())
+    }
     fn arm_locked_cache(mut c: Console, cpu: ppc.Cpu, address: u32) {}
     fn time_base_after(c: Console, instructions: u32) -> u64 {
         c.ticks.wrapping_add((c.fraction + c.pending + instructions.to_u64()) / TICK)
@@ -412,8 +535,9 @@ fn Console.no_port(c: Console) -> bool {
 
 fn Console.put(mut c: Console, cpu: ppc.Cpu, store: jit.PlainStore) -> jit.Stored {
     let bytes = store.bytes.to_u64()
-    let .Some(offset) = c.data(cpu, store.address, bytes) else { return .Refused }
+    let .Some(offset) = c.enter(cpu, store.address, bytes, true) else { return .Refused }
     c.write(offset, store.value, bytes)
+    c.tell(offset, bytes)
     .Memory
 }
 
@@ -486,6 +610,7 @@ fn Console.toggle(mut c: Console, mut cpu: ppc.Cpu) {
         std.slice.fill(mut c.changed, 0)
     }
     c.tracks = !c.tracks
+    for page in mut c.marked_pages { page = if c.tracks { page | 4 } else { page & ~4u8 } }
 }
 
 fn Held.interpret_one(mut h: Held, mut cpu: ppc.Cpu) needs { jit.CodePages } { let _ = h.run_one(mut cpu, h.on) }
@@ -626,6 +751,7 @@ fn run(mut record: Record, at: u64, budget: u64) needs { std.Unsafe, jit.System,
             let places = jit.Places {
                 record: at, mem1: Places.of_bytes(held[0].console.mem1)
                 watched1: Places.of_doublewords(held[0].console.watched), changed_pages: held[0].console.changed_pages()
+                ready: Places.of_doublewords(held[0].console.ready), marked_pages: Places.of_bytes(held[0].console.marked_pages)
             }
             held[0].step(mut record.cpu, mut blocks, places, deadline)
         }
@@ -654,7 +780,10 @@ pub fn test_start(mut record: Record, helpers: [u64], blocks: bool, runs: u16) {
     compiler.set_threshold(runs)
     compiler.count_kinds(true)
     compiler.call_for_multiples()
-    provide { Places } { record.pages = Places.of_words(console.pages) }
+    provide { Places } {
+        record.pages = Places.of_words(console.pages)
+        record.copy_lines = Places.of_bytes(console.copy_lines)
+    }
     let held: Vec<Held> = []
     held.push(Held { console, jit: compiler, on: blocks })
     record.held = std.hot.box_new_shared(move held)
@@ -676,7 +805,19 @@ pub fn test_count(mut record: Record, on: bool) {
 /// nobody to tell of the others.
 @export("rewiind_jit_test_watch")
 pub fn test_watch(mut record: Record, offset: u64) {
-    on_loan(mut record) { mut held, mut _record => held[0].console.watched[offset >> 11] |= 1u64 << ((offset >> 5) & 63) }
+    on_loan(mut record) { mut held, mut _record =>
+        held[0].console.watched[offset >> 11] |= 1u64 << ((offset >> 5) & 63)
+        held[0].console.marked_pages[offset >> 12] |= 1
+    }
+}
+
+/// Adds paged memory. From here on each `tlbie` changes how it is mapped, which blocks are watched, or what copies wait.
+@export("rewiind_jit_test_pages")
+pub fn test_pages(mut record: Record) {
+    on_loan(mut record) { mut held, mut _record =>
+        held[0].console.extras.on = true
+        held[0].console.extras.frames = std.Vec.filled(PAGED_PAGES.to_u64(), NO_FRAME)
+    }
 }
 
 /// Binds the section at these physical addresses.
@@ -717,13 +858,14 @@ pub fn test_fill(mut record: Record) {
     }
 }
 
-/// The time, the time base, the interval, and `jit.Stats`. Gives how many.
+/// The time, the time base, the interval, `jit.Stats`, and the sum of what was told of stores. Gives how many.
 @export("rewiind_jit_test_report")
 pub fn test_report(mut record: Record, mut out: [u64]) -> u64 {
     let list = on_loan(mut record) { mut held, mut _record =>
         let c = held[0].console
         let list: Vec<u64> = [c.time, c.ticks, c.fraction, c.interval.to_u64()]
         list.append_copy(held[0].jit.stats().list())
+        list.push(c.extras.told)
         list
     }
     for i in 0..list.len() { out[i] = list[i] }
