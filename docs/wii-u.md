@@ -142,7 +142,7 @@ Up to four players can hold a Wii Remote beside the GamePad. The devices and the
 
 - A real Wii Remote is there as soon as it connects, with its Nunchuk, Classic Controller and MotionPlus, its motor and its player light. Pointing needs a sensor bar below the television.
 - A phone or another controller on the network plays the Remote that its settings name.
-- The second to fourth controller play the Remotes of players 2 to 4.
+- The second to fourth controller are Pro Controllers if the title knows those, as many games for several players do. In other titles they play the Remotes of players 2 to 4. **GamePad** on the HOME screen has the choice between the two.
 - F3 makes the keyboard, the mouse and the first controller the Remote of player 1, and F3 again makes them the GamePad. Until the first F3, and without a real Remote or a phone, player 1 has no Remote.
 
 As a Remote, the keyboard and the mouse work as in Wii games: the mouse points at the television, its buttons are A and B, and the Remote swings with the mouse while the space bar is held. The Remote then tells the title how it turns, as one with MotionPlus. A click on the GamePad's screen still touches it. What a title sends to the speaker of a Remote is heard along with the sound of the screens.
