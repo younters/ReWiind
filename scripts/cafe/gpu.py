@@ -4,6 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,22 @@ def streamed():
             p.write(shaders.FETCH, shaders.pairs(*fetched))
             p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM)
             p.shown(again), p.done(f"streamed-{name}" + "-discarded" * discard)
+    # The program takes one of the values from a picture.
+    for form in (0x1A, 0x31):
+        p = Scene(depth=0)
+        p.write(shaders.IMAGE, random.Random(form).randbytes(0x4000)), p.texture(shaders.SURFACE, 16, 16, form, 4, shaders.IMAGE, mips=1, mip_base=0, swizzle_map=0x00010203)
+        p.gx("SetVertexTexture", shaders.SURFACE, 1), p.gx("InitSampler", shaders.SAMPLER, 2, 0), p.gx("SetVertexSampler", shaders.SAMPLER, 2)
+        p.vertex((10, 1 << 23), *[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1,
+                 tail=[(0x13 | 1 << 8 | 2 << 16, 2 | shaders.SAME << 9 | 0xF << 28), (2 << 15 | shaders.SAME << 20, 0)])
+        p.write(shaders.RECORD, 0x2000, shaders.STREAM, 64, 0, 0, 0, 0, shaders.STREAM + 0x8000), p.fill(shaders.STREAM, 0, 0x2000)
+        p.gx("SetStreamOutBuffer", 0, shaders.RECORD), p.gx("SetStreamOutContext", 0, 0, 1), p.gx("SetStreamOutEnable", 1)
+        p.gx("SetRasterizerClipControl", 0, 1), p.gx("DrawEx", 4, 9, 4, 1), p.gx("SetStreamOutEnable", 0), p.vertex(), p.gx("SetRasterizerClipControl", 1, 1)
+        fetched = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000)]
+        for i in range(4):
+            words, (at, last) = shaders.semantic(3 + i, 16 * i)
+            fetched += [words, (at & ~(3 << 16), last)]
+        p.write(shaders.FETCH, shaders.pairs(*fetched)), p.gx("SetFetchShader", shaders.FS), p.gx("SetAttribBuffer", 0, 0x2000, 64, shaders.STREAM)
+        p.shown(("DrawEx", 4, 9, 0, 1)), p.done(f"streamed-picture-{form:x}")
     # The start of a buffer is written again and again, and each time all of it is read, also where only the program wrote.
     p = Scene(depth=0)
     fetched = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000)]
@@ -151,6 +168,18 @@ def streamed():
     p.vertex(*[shaders.store(0x20, 1 + i, base=4 * i) for i in range(4)], streams=1), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-off")
     p = Scene(depth=0)
     p.pixel(shaders.export(0, 0, 0, end=True), masks=0), p.shown(("DrawEx", 4, 9, 4, 1)), p.done("streamed-nowhere")
+
+
+def beyond():
+    """Vertices whose colours lie past the end of their buffer get zeros."""
+    p = Scene()
+    p.gx("SetAttribBuffer", 1, 64 * 8 + 24, 64, shaders.CORNERS)
+    body = [(2, 3 << 23 | 3 << 10), (0, 0x8A000000)]
+    for i in range(4):
+        (a, b), rest = shaders.semantic(3 + i, 16 * i)
+        body += [(a + 0x100 * (i == 1), b), rest]
+    p.write(shaders.FETCH, shaders.pairs(*body)), p.gx("SetFetchShader", shaders.FS)
+    p.shown(("DrawEx", 4, 15, 4, 1)), p.done("beyond")
 
 
 def copied():
@@ -404,7 +433,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, copied, cleared, wide, reused, chains, sliced_chains, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, wide, reused, chains, sliced_chains, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)

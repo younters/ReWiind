@@ -84,8 +84,8 @@ class Scene(Guest):
         self.write(CORNERS, *[bits(v) for v in rows])
         self.gx("SetAttribBuffer", 0, 64 * 64, 64, CORNERS)
 
-    def vertex(self, *extra, streams=0, control=0):
-        body = [CALL, *extra, *[export(2, i, i + 2) for i in range(3)], position(1)]
+    def vertex(self, *extra, streams=0, control=0, tail=()):
+        body = [CALL, *extra, *[export(2, i, i + 2) for i in range(3)], position(1), *tail]
         self.write(VERTEX, pairs(*body))
         record = [0] * 77
         record[0], record[2], record[3:5] = 8, 2 << 1, [1, 0xFF090807]
@@ -151,7 +151,6 @@ def indices():
     p.memory_fault("index-odd", "DrawIndexedEx", 4, 3, 9, INDICES + 2, 0, 1)
     p.fault("index-kind", "DrawIndexedEx", 4, 3, 2, INDICES, 0, 1), p.fault("topology", "DrawEx", 7, 3, 0, 1)
     p.fault("patch-mismatch", "DrawEx", 0x84, 3, 0, 1, kind=None), p.fault("instance-limit", "DrawIndexedEx2", 4, 3, 9, INDICES, 0, 2, 0xFFFFFFFF)
-    p.memory_fault("vertex-end", "DrawEx", 4, 6, 62, 1)
     p.done("indices")
     p = Scene(seed=2)
     p.write(INDICES, *[0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7, 8, 0xFFFF, 0xFFFF, 9, 10, 11, 12, 13, 14, 15]), p.gx("SetPrimitiveRestartIndex", 0xFFFF)
@@ -198,9 +197,6 @@ def conditions():
                 p.gx("QueryEndConditionalRender")
         p.gx("QueryBegin", 0, other), p.gx("DrawEx", 5, 4, 0, 1), p.gx("QueryEnd", 0, other)
     p.done("conditions")
-    p = Scene()
-    p.gx("SetAttribBuffer", 0, 64 * 5 + 8, 64, CORNERS)
-    p.memory_fault("late-vertex", "DrawEx", 4, 6, 0, 1), p.shown(("DrawEx", 4, 3, 0, 1)), p.done("bounded-vertices")
 
 
 def streams():
