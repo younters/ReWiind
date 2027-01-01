@@ -127,6 +127,10 @@ uint64_t rewiind_machine_address(const void *items, size_t count) {
 }
 uint64_t rewiind_machine_record_address(const void *record) { return (uint64_t)(uintptr_t)record; }
 
+// The regions that this file of the game lacks (blood/pkg/recompiler/start_file.blood).
+extern const uint8_t rewiind_play_away[] __attribute__((weak));
+uint64_t rewiind_web_away(void) { return (uint64_t)(uintptr_t)rewiind_play_away; }
+
 // The function that stands in for a region without code, as the number that indirect calls take.
 extern uint32_t rewiind_web_unbound(void *record, uint32_t block, uint64_t deadline, uint32_t depth);
 uint64_t rewiind_web_unbound_address(void) { return (uint64_t)(uintptr_t)rewiind_web_unbound; }

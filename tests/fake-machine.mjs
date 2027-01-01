@@ -9,8 +9,9 @@ export async function instantiate(module, source, options, host) {
     const fake = globalThis.fakeMachine;
     let cycles = 0, stopped = false;
     fake.stops.push(() => { stopped = true; });
-    return {
+    const machine = {
         step: () => { cycles += 1000; return !stopped; },
+        complete: async code => { fake.completed?.push([machine, code]); },
         finish() {}, save() { if (fake.card) host.send(6, fake.card); }, report() {}, record() {},
         saveState: () => host.send(15, fake.state()),
         saveStateNow: () => host.send(15, fake.state()),
@@ -22,6 +23,8 @@ export async function instantiate(module, source, options, host) {
         metric: index => index === 4 ? 1000 : index === 0 ? cycles : 0,
         realRemote: () => 0, realPoll() {},
     };
+    fake.machines?.push(machine);
+    return machine;
 }
 
 export function install() {

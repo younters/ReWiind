@@ -1,4 +1,5 @@
 // The same imports are used by Node and the dedicated browser worker.
+import { samePair } from "./code-loader.mjs";
 import { INPUT_ENTRY_BYTES } from "./shared.mjs";
 const decode = new TextDecoder();
 export const encoder = new TextEncoder();
@@ -37,7 +38,7 @@ export async function instantiate(module, files, options, host = {}) {
         output.set(source.subarray(position, position + output.length));
         return 0;
     };
-    const { exports } = await WebAssembly.instantiate(module, {
+    const imports = {
         rewiind: {
             open_file: (address, length) => files.open(decode.decode(bytes(address, length))),
             file_size: id => BigInt(id < 0 ? (sideFile(id)?.length ?? -1) : files.size(id)),
@@ -70,7 +71,8 @@ export async function instantiate(module, files, options, host = {}) {
             // drives a module that way, but instantiation needs every import.
             ...machineSessionStubs,
         },
-    });
+    };
+    let { exports } = await WebAssembly.instantiate(module, imports);
     memory = exports.memory;
     const checked = status => {
         if (status === -2) throw new DiscError(error ?? "Disc verification failed");
@@ -108,6 +110,14 @@ export async function instantiate(module, files, options, host = {}) {
             } finally {
                 observation = undefined;
             }
+        },
+        // Goes on with `code`, the second file of a Play build, which has all functions (docs/web.md). Everything of
+        // the run is in the memory. Not during a step. After a failure the run goes on as before.
+        complete: async code => {
+            if (!samePair(module, code)) throw new Error("The code belongs to another build of the game.");
+            const all = await WebAssembly.instantiate(code, { rewiind: { ...imports.rewiind, memory } });
+            all.exports.rewiind_complete();
+            exports = all.exports;
         },
         memoryBytes: () => memory.buffer.byteLength,
         metric: index => Number(exports.rewiind_metric(index)),

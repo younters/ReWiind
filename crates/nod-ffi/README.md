@@ -22,4 +22,4 @@ The output is `librewiind_nod_ffi.a` in the selected target’s release director
 
 `open_page` uses `rewiind_page_read` and `rewiind_page_size` to read from the host. The WebAssembly build uses Blood’s `blood_alloc`, so it must link with the Blood runtime. A Rust panic traps the module.
 
-Use a plain ISO in the browser file picker. This build omits the compression libraries, and WIA and RVZ reads can trap when the reader asks for a clock. A desktop host can provide decoded bytes instead.
+The browser build reads ISO, GCM, CISO and WBFS images, WAD files, and RVZ with Zstandard compression. It leaves out the bzip2, LZMA and zlib libraries, so it can’t read GCZ or other RVZ compression. A desktop host can provide decoded bytes instead.

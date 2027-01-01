@@ -4,17 +4,19 @@ ReWiind is distributed under the [MIT license](LICENSE). Some files carry their 
 
 | Component | Source and terms |
 | --- | --- |
+| Runtime, standard library and UI | [Blood](https://github.com/anomalyco/blood) and its `ui` package, MIT license. Downloads include its license and [third-party notices](https://github.com/anomalyco/blood/blob/v0.0.20/THIRD-PARTY-NOTICES.md) in the `Blood` folder of the licenses. |
 | PowerPC instruction table | [ppc750cl](https://github.com/encounter/ppc750cl) 0.3.3 by Luke Street and contributors, used under the [MIT license](blood/pkg/ppc/LICENSE-ppc750cl) |
 | Object file layout | The [object](https://github.com/gimli-rs/object) crate, [MIT notice](blood/pkg/codegen/LICENSE-object) |
 | Spatial display filter | AMD FidelityFX Super Resolution 1.0, with the MIT notice in [fsr1.blood](blood/pkg/shader/fsr1.blood) |
 | Inter Medium | The Inter Project Authors, [SIL Open Font License 1.1](blood/pkg/letters/font/Inter-LICENSE.txt) |
-| Disc access | [nod](https://github.com/encounter/nod) and its [MIT notice](crates/nod-ffi/LICENSE-nod) |
+| Disc access | [nod](https://github.com/encounter/nod) and its [MIT notice](crates/nod-ffi/LICENSE-nod). It brings the Rust packages in the [Cargo lockfile](Cargo.lock). |
+| Compressed disc images | [bzip2](https://sourceware.org/bzip2/) (bzip2 license), liblzma from [XZ Utils](https://tukaani.org/xz/) (BSD Zero Clause License), [zlib](https://zlib.net/) (zlib license) and [Zstandard](https://github.com/facebook/zstd) (BSD license), built into the disc library. The browser version has only Zstandard. |
 | Input and audio | [SDL3](https://github.com/libsdl-org/SDL), zlib license. The macOS and Windows apps include SDL3. Linux uses the system library. |
 | Phone controller server | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), built into the macOS and Linux apps by the [TLS build script](scripts/libraries/tls.py) |
 | Windows game compiler | Selected tools and libraries from [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw). Both Windows downloads include the LLVM license in `toolchain/LICENSE.TXT` and MinGW-w64 notices under `toolchain/x86_64-w64-mingw32/share/mingw32/`. |
 | Windows installer | [NSIS](https://nsis.sourceforge.io/License) with zlib compression, under the zlib/libpng license. |
 
-The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) record the package versions used to build ReWiind. Each download includes license texts for the components it distributes.
+The [Blood lockfile](blood/package.lock) and [Cargo lockfile](Cargo.lock) record the package versions used to build ReWiind. Each download includes license texts for the components it distributes. Those of the Rust packages and the compression libraries are in `Rust-dependencies.txt`.
 
 ## Web demo games
 

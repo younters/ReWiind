@@ -1,0 +1,245 @@
+/// Which regions a title probably needs first, for the small file that a browser starts with (`recompiler.start`).
+///
+/// A walk from the entry point over calls and over the addresses that code builds: those of functions, and those of data
+/// that holds addresses of functions, such as the table of a class. What fewer steps over less code lead to comes first. It
+/// is only a guess: what it misses is interpreted until the other file is there.
+namespace recompiler
+
+/// What a call and an address count for, in units of this many bytes of code.
+priv const UNIT: u64 = 32
+priv const CALL_COST: u64 = 4
+priv const ADDRESS_COST: u64 = 8
+/// How many regions of at most so many bytes right behind a region go with it: parts of the same routine that a computed
+/// jump leads to, as in a copy.
+priv const FOLLOWERS: u64 = 8
+priv const FOLLOWER_BYTES: u32 = 64
+/// The words read at an address in data, and how many of them may in a row not be addresses of functions.
+priv const TABLE_WORDS: u64 = 256
+priv const TABLE_GAP: u64 = 2
+
+/// Where a region is.
+@derive(Copy)
+priv struct Spot { at: u64, slot: u64 }
+
+@derive(Copy)
+priv enum Edge { Call(Spot), Function(Spot), Address(u32) }
+
+priv struct StartWalk {
+    dol: view disc.Dol
+    file: [u8]
+    regions: [Region]
+    entries: [Vec<u32>]
+    bits: u32
+    spots: Vec<Option<Spot>>
+    /// The bytes of each region.
+    bytes: Vec<u32>
+    /// The region behind each, or 0.
+    behind: Vec<u32>
+    seen: Vec<bool>
+    /// The regions to visit, by their distance from the entry point.
+    levels: Vec<Vec<u32>>
+    /// The sections of the main executable and the modules beside it.
+    sections: std.Map<(u32, u64), u64>
+    /// Addresses in data that were read.
+    read: Set<u32>
+}
+
+pub fn start_order(game: disc.Metadata, regions: [Region], emission: Emission) -> Vec<u32> {
+    let count = emission.compiled.len()
+    let w = StartWalk {
+        dol: game.dol, file: game.dol_bytes, regions, entries: emission.entries, bits: emission.bits
+        spots: Vec.filled(count + 1, .None), bytes: [0], behind: Vec.filled(count + 1, 0), seen: Vec.filled(count + 1, false), levels: [], sections: std.Map.new(), read: Set.new()
+    }
+    for own in emission.compiled { w.bytes.push(own.span_bytes) }
+    for at in 0..regions.len {
+        let last: u64 = 0
+        for slot in 0..w.entries[at].len() {
+            let id = w.entries[at][slot]
+            let number = (id >> w.bits).to_u64()
+            if number == 0 || id & ((1u32 << w.bits) - 1) != 0 || w.spots[number].is_some() { continue }
+            w.spots[number] = .Some(Spot { at, slot })
+            if last != 0 { w.behind[last] = number.to_u32() }
+            last = number
+        }
+        if regions[at].image == 0 { let _ = w.sections.ensure((regions[at].module, regions[at].section.index), at) }
+    }
+    for at in 0..regions.len {
+        if regions[at].image != 0 || regions[at].module != 0 { continue }
+        for offset in regions[at].entry_points { w.enter(at, offset.to_u64() / 4, 0) }
+    }
+    let order: Vec<u32> = []
+    let level: u64 = 0
+    while level < w.levels.len() {
+        let next: u64 = 0
+        while next < w.levels[level].len() {
+            let number = w.levels[level][next]
+            next += 1
+            if w.seen[number.to_u64()] { continue }
+            w.seen[number.to_u64()] = true
+            order.push(number)
+            let after = w.behind[number.to_u64()]
+            for _ in 0..FOLLOWERS {
+                if after == 0 || w.bytes[after.to_u64()] > FOLLOWER_BYTES { break }
+                // It is still visited when something leads there.
+                order.push(after)
+                after = w.behind[after.to_u64()]
+            }
+            if w.spots[number.to_u64()] is .Some(spot) { w.visit(spot, w.bytes[number.to_u64()].to_u64() / 4, level) }
+        }
+        level += 1
+    }
+    order
+}
+
+/// Notes the region with code at a slot, if there is one.
+priv fn StartWalk.enter(mut w: StartWalk, at: u64, slot: u64, level: u64) -> bool {
+    if slot >= w.entries[at].len() { return false }
+    let number = w.entries[at][slot] >> w.bits
+    if number == 0 { return false }
+    if w.seen[number.to_u64()] { return true }
+    let level = level + w.bytes[number.to_u64()].to_u64() / UNIT
+    while w.levels.len() <= level { w.levels.push([]) }
+    w.levels[level].push(number)
+    true
+}
+
+/// The section of the main executable with this address, and the slot there.
+priv fn StartWalk.locate(w: StartWalk, address: u32) -> Option<Spot> {
+    if address % 4 != 0 { return .None }
+    for at in 0..w.regions.len {
+        if w.regions[at].image != 0 || w.regions[at].module != 0 { continue }
+        let base = w.regions[at].base()
+        if address >= base && ((address - base) / 4).to_u64() < w.regions[at].slots() { return .Some(Spot { at, slot: ((address - base) / 4).to_u64() }) }
+    }
+    .None
+}
+
+/// An address that code builds.
+priv fn StartWalk.address(mut w: StartWalk, address: u32, level: u64) {
+    if w.locate(address) is .Some(spot) && w.enter(spot.at, spot.slot, level) { return }
+    if address % 4 != 0 || w.read.contains(address) { return }
+    w.read.insert(address)
+    for spot in w.table(address) { let _ = w.enter(spot.at, spot.slot, level) }
+}
+
+/// The functions whose addresses are at an address in data.
+priv fn StartWalk.table(w: StartWalk, address: u32) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for section in w.dol.sections {
+        let base = section.address ?? 0
+        if address < base || address - base >= section.size { continue }
+        let bytes = try { section.bytes(w.file)? } catch { disc.Error { .. } => return out }
+        let offset = (address - base).to_u64()
+        let gap: u64 = 0
+        for _ in 0..TABLE_WORDS {
+            if offset + 4 > bytes.len || gap > TABLE_GAP { break }
+            if w.locate(std.bytes.load_u32_be(bytes, offset)) is .Some(spot) {
+                out.push(spot)
+                gap = 0
+            } else { gap += 1 }
+            offset += 4
+        }
+        break
+    }
+    out
+}
+
+priv fn StartWalk.visit(mut w: StartWalk, spot: Spot, slots: u64, level: u64) {
+    for edge in w.edges(spot, slots) {
+        match edge {
+            .Call(to) => { let _ = w.enter(to.at, to.slot, level + CALL_COST) }
+            .Function(to) => { let _ = w.enter(to.at, to.slot, level + ADDRESS_COST) }
+            .Address(address) => w.address(address, level + ADDRESS_COST)
+        }
+    }
+}
+
+/// What the code of a region names outside it.
+priv fn StartWalk.edges(w: StartWalk, spot: Spot, slots: u64) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let regions = w.regions
+    let r: view Region = regions[spot.at]
+    let end = std.num.min(spot.slot + slots, r.slots())
+    let known: [Option<u32>; 32] = [.None; 32]
+    let relocs = r.relocs.view_of()
+    let (next, past) = (0u64, relocs.len)
+    while next < past {
+        let middle = (next + past) / 2
+        if relocs[middle].offset.to_u64() < spot.slot * 4 { next = middle + 1 } else { past = middle }
+    }
+    for slot in spot.slot..end {
+        let moved = false
+        while next < relocs.len && relocs[next].offset.to_u64() < slot * 4 + 4 {
+            let own = relocs[next]
+            next += 1
+            moved = true
+            if own.target_module == 0 { out.push(.Address(own.addend)) }
+            else if w.sections.get_cloned((own.target_module, own.target_section.to_u64())) is .Some(at) {
+                out.push(.Function(Spot { at, slot: own.addend.to_u64() / 4 }))
+            }
+        }
+        if moved { continue }
+        let op = ppc.lower(r.word(slot))
+        if op is .Branch(branch) {
+            let target: Option<i64> = match branch.target {
+                .Relative(delta) => .Some(slot.to_i64() + delta.to_i64() / 4)
+                _ => .None
+            }
+            if target is .Some(to) && to >= 0 && (to < spot.slot.to_i64() || to >= end.to_i64()) {
+                if to < r.slots().to_i64() { out.push(.Call(Spot { at: spot.at, slot: to.to_u64() })) }
+                else if r.module == 0 && w.locate(r.base().wrapping_add((to * 4).to_u32())) is .Some(far) { out.push(.Call(far)) }
+            }
+            continue
+        }
+        if op is .Memory(m) && m.address.base is .Some(base) && known[base.to_u64()] is .Some(from) && m.address.offset is .Imm(offset) {
+            out.push(.Address(from.wrapping_add(offset)))
+        }
+        let value: Option<u32> = if op is .Assign(own) && own.op is .Add | .Or { combined(known, own) } else { .None }
+        if value is .Some(address) && !(op is .Assign(own) && own.a is .Imm(_) && own.b is .Imm(_)) { out.push(.Address(address)) }
+        if written_register(op) is .Some(register) { known[register.to_u64()] = value }
+    }
+    out
+}
+
+test "the walk follows calls and the tables that code names, and takes what is near first" {
+    // 0: bl 0x10; lis r3, 0x8000; addi r3, r3, 0x2000; blr
+    // 0x10: called   0x18: right behind it   0x20: long, and nothing leads there   0x6c: in the table
+    let words: Vec<u32> = [
+        0x4800_0011, 0x3c60_8000, 0x3863_2000, 0x4e80_0020, 0x3860_0001, 0x4e80_0020, 0x3860_0002, 0x4e80_0020
+    ]
+    for value in 0..18u32 { words.push(0x38a0_0000 | value) }
+    for word in [0x4e80_0020u32, 0x3860_0003, 0x4e80_0020] { words.push(word) }
+    let file: Vec<u8> = []
+    for word in words { file.push_u32_be(word) }
+    // The table: no function, and then one.
+    for word in [0u32, 0x8000_106c, 0, 0] { file.push_u32_be(word) }
+    let text = disc.Section { index: 0, file_offset: 0, address: .Some(0x8000_1000), size: 116, executable: true }
+    let data = disc.Section { index: 7, file_offset: 116, address: .Some(0x8000_2000), size: 16, executable: false }
+    let dol = disc.Dol { entry: 0x8000_1000, bss_address: 0, bss_size: 0, sections: [text, data] }
+    let game = disc.Metadata {
+        identity: disc.Identity { identifier: "TEST01", disc_number: 0, revision: 0, console: .GameCube }, fst: [], files: [], directories: [], dol
+        dol_bytes: file, modules: [], executables: [], notes: []
+    }
+    let regions: Vec<Region> = [Region {
+        image: 0, module: 0, section: text, bytes: std.slice.to_vec(game.dol_bytes[0..116]), relocs: [], unresolved: .None, entry_points: [0]
+    }]
+    let marks: Vec<u16> = Vec.filled(29, FLOW)
+    marks[0] = ENTRY
+    for slot in [4u64, 6, 8, 27] { marks[slot] = CALL }
+    let program = lower_regions_play(regions, [marks], true, false, false)
+    let first = program.regions[0][0] >> program.region_bits
+    let called = program.regions[0][4] >> program.region_bits
+    let behind = program.regions[0][6] >> program.region_bits
+    let unknown = program.regions[0][8] >> program.region_bits
+    let listed = program.regions[0][27] >> program.region_bits
+    let order = start_order(game, regions, Emission.new(move program, .None, [], .None))
+    assert order[0] == first
+    let place = [0u64; 3]
+    for i in 0..order.len() {
+        if order[i] == called { place[0] = i }
+        if order[i] == behind { place[1] = i }
+        if order[i] == listed { place[2] = i }
+    }
+    assert place[0] > 0 && place[1] > place[0] && place[2] > 0
+    assert !order.contains(0) && !order.contains(unknown)
+}

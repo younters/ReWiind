@@ -301,6 +301,7 @@ export function pressedControls(pads, learned, held, point, pointerButtons, { ke
             coordinates.setFloat32(remote + 41 + 4 * axis, acceleration.nunchuk[axis], true);
         }
         scratch[remote + 37] = EXTENSION_REQUEST[extension];
+        coordinates.setInt16(remote + 38, Math.round(1000 * acceleration.reach), true);
         if (phone) addPhone(scratch, coordinates, gc, remote, phone, acceleration.remote,
             phoneRemote, phoneNunchuk, !dsuRemote || nunchuk);
         if (mappedRemote?.acceleration) {
@@ -388,7 +389,16 @@ async function main() {
         ui.status.textContent = message;
         toParent({ type: "status", message });
     };
-    const warn = message => { ui.notice.textContent = message; };
+    // The library shows only the picture, so a notice is over it there, for a while.
+    let noticeTimer;
+    if (embedded) ui.display.append(ui.notice);
+    const warn = (message, more = false) => {
+        ui.notice.textContent = more && !ui.notice.hidden ? `${ui.notice.textContent} ${message}`.trim() : message;
+        if (!embedded) return;
+        ui.notice.hidden = false;
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => { ui.notice.hidden = true; }, 15_000);
+    };
     checkFeatures();
     const response = await fetch("./build.json");
     if (!response.ok) throw new Error("Build manifest unavailable.");
@@ -415,7 +425,7 @@ async function main() {
     ui.home.hidden = !build.site;
     const mode = ui["play-mode"];
     mode.querySelector('[value="exact"]').disabled = !!build.fastFloat;
-    mode.querySelector('[value="play"]').disabled = !build.playModule && !build.play;
+    mode.querySelector('[value="play"]').disabled = !build.playStart && !build.playModule && !build.play;
     if (build.channel) {
         ui.media.textContent = "Channel WAD";
         ui.directory.parentElement.hidden = true;
@@ -722,6 +732,7 @@ async function main() {
                     }
                 } else if (data.type === "drawn") {
                     drawn = true;
+                    worker.postMessage({ type: "graphics-drawn" });
                 } else if (data.type === "native-picture-size") {
                     nativePictureSize = data.size;
                 } else if (data.type === "picture-shown") {
@@ -830,7 +841,7 @@ async function main() {
                 ui.home.disabled = false;
                 break;
             case "notice":
-                warn(ui.notice.textContent + " " + data.message);
+                warn(data.message, true);
                 break;
             case "states":
                 stateSlots = data.slots;
