@@ -20,6 +20,7 @@ let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
+const codes = new Map();
 const warmed = new WeakSet();
 const failedModules = new Set();
 const decoder = new TextDecoder();
@@ -182,11 +183,18 @@ async function compile(key, file, retry) {
     }
 }
 
+const hasPlay = () => build.playStart || build.playModule;
+// A game that was built in the browser has no other build. A small game has all its code in the first file.
+const hasStart = settings => build.playStart && (settings.play === true || build.play);
+const startsSmall = settings => hasStart(settings) && build.playCode;
+
 function moduleFor(settings) {
-    const play = build.playModule && settings.play === true;
-    const key = play ? build.playModule : build.module;
+    // Sites of earlier versions have one file for Play.
+    const [key, file] = hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
+        : build.playModule && settings.play === true ? [build.playModule, "rewiind-game-play.wasm"]
+        : [build.module, "rewiind-game.wasm"];
     if (!modules.has(key)) {
-        const promise = compile(key, play ? "rewiind-game-play.wasm" : "rewiind-game.wasm", failedModules.has(key));
+        const promise = compile(key, file, failedModules.has(key));
         modules.set(key, promise);
         promise.catch(() => {
             failedModules.add(key);
@@ -196,13 +204,66 @@ function moduleFor(settings) {
     return modules.get(key);
 }
 
+// The second file of a Play build, which has all code: got and compiled while the game runs with the first.
+let codeModule, codeLoading;
+const CODE_RETRY_MS = 3000, CODE_LATE_MS = 15_000;
+
+function loadCode(retry) {
+    const worker = new Worker("./code-worker.mjs", { type: "module" });
+    return new Promise((resolve, reject) => {
+        const failed = message => reject(new Error(message));
+        worker.onmessage = ({ data }) => data.module ? resolve(data.module) : failed(data.message);
+        worker.onmessageerror = () => failed("The browser could not hand it over.");
+        worker.onerror = event => {
+            event.preventDefault();
+            failed(event.message || "Its worker did not start.");
+        };
+        worker.postMessage({ url: new URL(`rewiind-game-play-code.wasm?v=${build.playCode}`, self.location.href).href, retry });
+    }).finally(() => worker.terminate());
+}
+
+function codeFor() {
+    codeLoading ??= loadCode(false)
+        .catch(() => new Promise(resolve => setTimeout(resolve, CODE_RETRY_MS)).then(() => loadCode(true)))
+        .then(module => codeModule = module);
+    codeLoading.catch(() => { codeLoading = undefined; });
+    return codeLoading;
+}
+
+/** Puts all code in the place of what the run started with. */
+async function complete(run) {
+    const late = setTimeout(() => {
+        run.late = true;
+        if (!run.ended) postMessage({ type: "notice", message: "The rest of the game's code is still on its way, so the game runs slowly for now." });
+    }, CODE_LATE_MS);
+    let module;
+    try {
+        module = await codeFor();
+    } finally {
+        clearTimeout(late);
+    }
+    if (run.ended) return;
+    const started = performance.now();
+    await run.machine.complete(module);
+    run.complete = true;
+    postMessage({ type: "complete", ms: performance.now() - started });
+    if (run.late) postMessage({ type: "notice", message: "All of the game's code is here now." });
+}
+
+function codeFailed(run, error) {
+    console.warn("the game's code", error);
+    if (!run.ended) postMessage({
+        type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${error.message}`,
+    });
+}
+
 function storedSettings() {
     const saved = storage.settings;
     if (build.play) return { ...saved, play: true };
     // A site can be republished without its Play binary. Do not apply a
     // persisted Play selection to an exact or standalone fast-float module.
-    if (playPreset(saved)) return build.playModule ? { ...saved, play: true } : { ...saved, ...exactOptions };
-    return build.playModule ? { play: !("fast" in saved), ...saved } : saved;
+    if (playPreset(saved)) return hasPlay() ? { ...saved, play: true } : { ...saved, ...exactOptions };
+    return hasPlay() ? { play: !("fast" in saved), ...saved } : saved;
 }
 
 function reportSettings() {
@@ -580,6 +641,12 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         card: !options.capture && console === "GameCube", display_aspect: false,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
+    if (startsSmall(runSettings)) {
+        run.small = true;
+        // A capture has to run the same each time.
+        if (options.capture || codeModule) await complete(run);
+        else complete(run).catch(error => codeFailed(run, error));
+    }
     run.coreHz = run.machine.metric(4);
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
@@ -622,17 +689,17 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     if (mode === "play" && !warmed.has(module)) {
         function trigger() {
             if (current !== run) return;
-            if (run.machine.metric(3) < 2150) {
+            if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
                 setTimeout(trigger, 100);
                 return;
             }
-            warmProfile(run, module);
+            warmProfile(run, module, codeModule);
         }
         setTimeout(trigger, 1000);
     }
 }
 
-function warmProfile(run, module) {
+function warmProfile(run, module, code) {
     if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
     let worker;
     try {
@@ -650,7 +717,7 @@ function warmProfile(run, module) {
             event.preventDefault();
             finish();
         };
-        worker.postMessage(module);
+        worker.postMessage({ module, code });
         run.warmer = worker;
     } catch {
         // Nested workers and cloning Wasm modules are optional.
@@ -659,6 +726,7 @@ function warmProfile(run, module) {
 }
 
 function stop(run) {
+    run.ended = true;
     run.warmer?.terminate();
     run.machine.save();
     storage?.commit();
@@ -764,6 +832,7 @@ function tick(run) {
         do {
             if (!machine.step()) {
                 run.warmer?.terminate();
+                run.ended = true;
                 current = undefined;
                 machine.finish();
                 storage?.commit();

@@ -45,7 +45,20 @@ Use a separate folder for a library. Repeat the build command with another image
 ./target/rewiind serve out/library
 ```
 
-With `--site`, adding `--play` builds a second, optimized module alongside the standard one. A single-game `--out out/web --play` build instead puts its page in `out/web/play-v2`. Serve that directory to run it.
+With `--site`, adding `--play` builds a second, optimized version alongside the standard one. A single-game `--out out/web --play` build instead puts its page in `out/web/play-v2`. Serve that directory to run it.
+
+### How a game starts
+
+The optimized version of a large game can take seconds to load. So a library has it as two files.
+
+| File | Contents |
+| --- | --- |
+| `rewiind-game-play-start.wasm` | The runtime, the game’s tables and up to 32 MB of its code |
+| `rewiind-game-play-code.wasm` | The runtime and all of the game’s code |
+
+The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. Until then, the interpreter runs any code that the first file lacks. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
+
+The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
 ## Keep your saves
 
@@ -64,5 +77,7 @@ Node.js can run the module and save a short capture. The second path is a filena
 ```sh
 node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 ```
+
+For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. The capture is the same for every field.
 
 For details on how the module talks to JavaScript and the desktop runtime, see the [host interface](wasm-host-abi.md).

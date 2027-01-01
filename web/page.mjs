@@ -415,7 +415,7 @@ async function main() {
     ui.home.hidden = !build.site;
     const mode = ui["play-mode"];
     mode.querySelector('[value="exact"]').disabled = !!build.fastFloat;
-    mode.querySelector('[value="play"]').disabled = !build.playModule && !build.play;
+    mode.querySelector('[value="play"]').disabled = !build.playStart && !build.playModule && !build.play;
     if (build.channel) {
         ui.media.textContent = "Channel WAD";
         ui.directory.parentElement.hidden = true;

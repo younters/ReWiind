@@ -37,7 +37,7 @@ export async function instantiate(module, files, options, host = {}) {
         output.set(source.subarray(position, position + output.length));
         return 0;
     };
-    const { exports } = await WebAssembly.instantiate(module, {
+    const imports = {
         rewiind: {
             open_file: (address, length) => files.open(decode.decode(bytes(address, length))),
             file_size: id => BigInt(id < 0 ? (sideFile(id)?.length ?? -1) : files.size(id)),
@@ -70,7 +70,8 @@ export async function instantiate(module, files, options, host = {}) {
             // drives a module that way, but instantiation needs every import.
             ...machineSessionStubs,
         },
-    });
+    };
+    let { exports } = await WebAssembly.instantiate(module, imports);
     memory = exports.memory;
     const checked = status => {
         if (status === -2) throw new DiscError(error ?? "Disc verification failed");
@@ -108,6 +109,13 @@ export async function instantiate(module, files, options, host = {}) {
             } finally {
                 observation = undefined;
             }
+        },
+        // Goes on with `code`, the second file of a Play build, which has all functions (docs/web.md). Everything of
+        // the run is in the memory. Not during a step.
+        complete: async code => {
+            const all = await WebAssembly.instantiate(code, { rewiind: { ...imports.rewiind, memory } });
+            exports = all.exports;
+            exports.rewiind_complete();
         },
         memoryBytes: () => memory.buffer.byteLength,
         metric: index => Number(exports.rewiind_metric(index)),
