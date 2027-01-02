@@ -1,11 +1,11 @@
-// The packs of a large game's code (docs/web.md): which comes when, what the browser keeps of them, and that only those
+// The packs of a large game's code (docs/web.md): how its pieces become modules, which come when, what the browser keeps of them, and that only those
 // of the same build reach the game.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { markOf } from "../web/code-loader.mjs";
 import { instantiate } from "../web/machine.mjs";
-import { PackLoader, PackQueue, PackStore, readIndex, readPack } from "../web/packs.mjs";
+import { PackLoader, PackQueue, PackStore, joined, readIndex, readPiece } from "../web/packs.mjs";
 
 const text = word => [word.length, ...new TextEncoder().encode(word)];
 const section = (id, bytes) => [id, bytes.length, ...bytes];
@@ -21,7 +21,7 @@ function firstFile(mark) {
         ...header(mark),
         ...section(1, list([[0x60, 0, 1, 0x7f], [0x60, 0, 0], [0x60, 2, 0x7f, 0x7f, 0]])),
         ...section(3, list([[0], [0], [0], [1], [2], [0]])),
-        ...section(4, list([[0x70, 1, 1, 1]])),
+        ...section(4, list([[0x70, 1, 2, 2]])),
         ...section(5, list([[0, 1]])),
         ...section(6, list([[0x7f, 1, 0x41, 0, 0x0b]])),
         ...section(7, list([...names.map((name, at) => [...text(name), 0, at]), [...text("memory"), 2, 0], [...text("pack.table"), 1, 0]])),
@@ -30,35 +30,63 @@ function firstFile(mark) {
     ]));
 }
 
-/** A pack with a function for entry 0 that gives 1. */
-const pack = mark => Uint8Array.from([
-    ...header(mark),
-    ...section(1, list([[0x60, 0, 1, 0x7f]])),
-    ...section(2, list([[...text("pack"), ...text("table"), 1, 0x70, 1, 1, 1]])),
-    ...section(3, list([[0]])),
-    ...section(9, list([[0, 0x41, 0, 0x0b, 1, 0]])),
-    ...section(10, list([[4, 0, 0x41, 1, 0x0b]])),
+/** An index of the build with this mark, whose modules can also call the first file's function, which gives 0. */
+const index = (number, rest) => new TextEncoder().encode(JSON.stringify({
+    mark: `0${number}`.repeat(16), shared: 1, packs: [], regions: [[]], near: [[]], ...rest,
+    head: Buffer.from([
+        ...header(number),
+        ...section(1, list([[0x60, 0, 1, 0x7f]])),
+        ...section(2, list([[...text("pack"), ...text("table"), 1, 0x70, 1, 2, 2], [...text("pack"), ...text("f0"), 0, 0]])),
+    ]).toString("hex"),
+}));
+/** For each function its entry, its hints, where its calls in the piece are, and its code. */
+const piece = (number, functions) => Uint8Array.from([
+    ...Array(16).fill(number),
+    ...list(functions.map(([entry, hints, sites, body]) => [0, entry, hints.length, ...hints, ...list(sites.map(site => [site])), body.length, ...body])),
 ]);
+// The first function calls the second one, which gives 1. With `other` in front, both have other numbers.
+const own = number => piece(number, [
+    [0, [1, 2, 1, 0], [2], [0, 0x10, 0x81, 0x80, 0x80, 0x80, 0, 0x0b]],
+    [1, [], [], [0, 0x41, 1, 0x0b]],
+]);
+const other = piece(1, [[1, [], [], [0, 0x10, 0, 0x0b]]]);
 const mark = markOf(firstFile(1));
 
-test("a pack puts its functions where the first file has others, and its regions arrive", async () => {
+test("pieces become a module that puts its functions where the first file has others", async () => {
+    const compiled = async (number, pieces) => WebAssembly.compile(joined(await readIndex(index(number), markOf(firstFile(number))), pieces));
     const machine = await instantiate(firstFile(1), {}, {});
     assert.equal(machine.step(), false);
-    const [own, other] = await Promise.all([1, 2].map(number => WebAssembly.compile(pack(number))));
-    assert.throws(() => machine.bring([{ module: other, regions: [7, 1] }]), /another build/);
+    const right = await compiled(1, [other, own(1)]), wrong = await compiled(2, [own(2)]);
+    assert.throws(() => machine.bring([{ module: wrong, regions: [7, 1] }]), /another build/);
     assert.equal(machine.step(), false);
-    assert.throws(() => machine.bring([{ module: other, regions: [7, 1] }, { module: own, regions: [5, 1] }]), /another build/);
+    assert.throws(() => machine.bring([{ module: wrong, regions: [7, 1] }, { module: right, regions: [5, 1] }]), /another build/);
+    assert.equal(machine.step(), true);
+    // The hint is now that of function 2, after the shared one and the other piece's.
+    const [hints] = WebAssembly.Module.customSections(right, "metadata.code.branch_hint");
+    assert.deepEqual([...new Uint8Array(hints)], [1, 2, 1, 2, 1, 0]);
+    await assert.rejects(compiled(1, [own(1).subarray(0, 40)]));
+});
+
+test("a module holds more functions and code than one byte can count", async () => {
+    const of = await readIndex(index(1), mark);
+    const module = await WebAssembly.compile(joined(of, Array(3000).fill(own(1))));
+    const machine = await instantiate(firstFile(1), {}, {});
+    machine.bring([{ module, regions: [5, 1] }]);
     assert.equal(machine.step(), true);
 });
 
 test("files are read compressed or not, and only those of the same build", async () => {
-    const index = number => new TextEncoder().encode(JSON.stringify({ mark: `0${number}`.repeat(16), packs: [] }));
     for (const way of [bytes => bytes, bytes => new Uint8Array(gzipSync(bytes))]) {
-        assert.deepEqual(await readIndex(way(index(1)), mark), []);
+        const read = await readIndex(way(index(1, { packs: [[3, 4], [5]] })), mark);
+        assert.deepEqual(read.places, [undefined, { pack: 1, from: 0, end: 3 }, { pack: 1, from: 3, end: 7 }, { pack: 2, from: 0, end: 5 }]);
+        assert.deepEqual(read.sizes, [0, 7, 5]);
         await assert.rejects(readIndex(way(index(2)), mark), { otherBuild: true });
-        assert.ok(await readPack(way(pack(1)), mark) instanceof WebAssembly.Module);
-        await assert.rejects(readPack(way(pack(2)), mark), { otherBuild: true });
+        assert.deepEqual(await readPiece(way(own(1)), read), own(1));
+        await assert.rejects(readPiece(way(own(2)), read), { otherBuild: true });
     }
+    const damaged = new Uint8Array(gzipSync(own(1)));
+    damaged[damaged.length - 6] ^= 1;
+    await assert.rejects(readPiece(damaged, await readIndex(index(1), mark)));
 });
 
 /** The browser's storage. */
@@ -72,7 +100,11 @@ function fakeCaches() {
             return {
                 keys: async () => [...own.keys()].map(url => ({ url })),
                 match: async url => own.get(String(url))?.clone(),
-                put: async (url, response) => { own.set(String(url), response); },
+                put: async (url, response) => {
+                    // As a browser does.
+                    if (response.status === 206) throw new TypeError("Partial response");
+                    own.set(String(url), response);
+                },
                 delete: async url => own.delete(String(url)),
             };
         },
@@ -105,67 +137,108 @@ test("without storage, or with little room left, nothing is kept and nothing fai
     }
 });
 
-/** Packs 1 to 5 with a region each, 11 to 15. The first file calls 3, which calls 5, which calls 1. */
-const packs = [[3], [], [], [5], [], [1]].map((near, at) => ({ regions: at ? [10 + at, 1] : [], near }));
+/** Pieces 1 to 6 of 4 bytes and with a region each, 11 to 16, in three packs. The first file calls 4, which calls 6, which calls 1. */
+const places = await readIndex(index(1, {
+    packs: [[4, 4, 4], [4], [4, 4]], regions: [[], ...[1, 2, 3, 4, 5, 6].map(number => [10 + number, 1])], near: [[4], [], [], [], [6], [], [1]],
+}), mark);
+const contents = places.sizes.map((_, pack) => Uint8Array.from(places.places.flatMap((own, number) => own?.pack === pack ? Array(4).fill(number) : [])));
 
-/** A queue with a site whose answers `answer` gives: a number for the pack's bytes, or an error. */
-async function site({ answer = name => parseInt(name), store, saves = () => false, limits } = {}) {
+/** A queue with a site that gives parts of files if `ranges`. `answer` can give other bytes or an error. */
+async function site({ answer = (_, bytes) => bytes, ranges = true, store, saves = () => false, limits } = {}) {
     const asked = [], told = [];
     let now = 0, most = 0;
-    const queue = new PackQueue(packs, {
+    const queue = new PackQueue(places, {
         store: store ?? await openStore(fakeCaches()), saves, tell: message => told.push(message),
         fetch: async (name, options) => {
-            asked.push([parseInt(name), options]);
+            const pack = parseInt(name), whole = !ranges || options.end === undefined;
+            asked.push({ pack, ...options });
             most = Math.max(most, ++now);
             await pause(2);
             now--;
-            const own = answer(name, asked.length);
-            if (own instanceof Error) throw own;
-            return Uint8Array.of(own);
+            const bytes = answer(asked.length, whole ? contents[pack] : contents[pack].slice(options.from, options.end), asked.at(-1));
+            if (bytes instanceof Error) throw bytes;
+            return { bytes, whole };
         },
-        compile: async bytes => {
+        read: async bytes => {
             if (bytes[0] === 99) throw Object.assign(new Error("built again"), { otherBuild: true });
-            return `module ${bytes[0]}`;
+            if (bytes.length !== 4 || bytes.some(byte => byte !== bytes[0] || !byte)) throw new Error("damaged");
+            return bytes;
         },
-    }, { wanted: 8, ahead: 2, retry: 1, longest: 4, late: 1000, ...limits });
-    const got = () => asked.map(([number]) => number);
-    return { queue, asked, got, told, most: () => most, came: () => told.filter(own => own.module).map(own => own.regions[0]).sort() };
+        compile: async pieces => `module ${pieces.map(own => own[0])}`,
+    }, { wanted: 8, ahead: 2, gap: 0, retry: 1, longest: 4, late: 1000, ...limits });
+    /** The requests as pack, first byte and end, without the last two for a whole pack. */
+    const got = () => asked.map(({ pack, from, end }) => end === undefined ? [pack] : [pack, from, end]);
+    const came = () => told.filter(own => own.module).flatMap(own => own.regions.filter((_, at) => at % 2 === 0)).sort();
+    return { queue, asked, got, told, most: () => most, came };
 }
 
-test("wanted packs come all at once, each only once, and by the region", async () => {
+test("wanted pieces come all at once, each only once, and by the region", async () => {
     const own = await site();
-    own.queue.want([12, 14, 12]);
-    own.queue.want([14, 11]);
+    own.queue.want([12, 15, 12]);
+    own.queue.want([15, 14]);
     await pause(20);
-    assert.deepEqual(own.got(), [2, 4, 1]);
+    assert.deepEqual(own.got(), [[1, 4, 8], [3, 0, 4], [2, 0, 4]]);
     assert.equal(own.most(), 3);
-    assert.deepEqual(own.came(), [11, 12, 14]);
-    assert.ok(own.asked.every(([, { high }]) => high));
+    assert.deepEqual(own.came(), [12, 14, 15]);
+    assert.ok(own.asked.every(({ high }) => high));
 });
 
-test("the others come ahead, the nearest first and two at a time, and are not put in", async () => {
-    const own = await site();
-    own.queue.goAhead();
-    await pause(50);
-    assert.deepEqual(own.got(), [3, 5, 1, 2, 4]);
-    assert.equal(own.most(), 2);
-    assert.deepEqual(own.came(), []);
-    assert.ok(own.asked.every(([, { high }]) => !high));
+test("wanted pieces that are close together come in one request", async () => {
+    for (const [regions, gap, got] of [[[12, 11], 0, [[1, 0, 8]]], [[11, 13], 0, [[1, 0, 4], [1, 8, 12]]], [[11, 13], 4, [[1, 0, 12]]]]) {
+        const own = await site({ limits: { gap } });
+        own.queue.want(regions);
+        await pause(20);
+        assert.deepEqual(own.got(), got);
+        assert.deepEqual(own.came(), regions.sort());
+    }
+});
+
+test("from a server that gives only whole files, the rest of a pack is kept too", async () => {
+    const own = await site({ ranges: false });
+    own.queue.want([12]);
+    await pause(20);
     own.queue.want([13]);
     await pause(20);
-    assert.deepEqual(own.came(), [13]);
-    assert.equal(own.asked.length, 5);
+    assert.deepEqual(own.got(), [[1, 4, 8]]);
+    assert.deepEqual(own.came(), [12, 13]);
 });
 
-test("a wanted pack goes before those ahead, and one under way is not asked for twice", async () => {
+test("whole packs come ahead, the nearest first and two at a time, and are not put in", async () => {
     const own = await site();
     own.queue.goAhead();
-    own.queue.want([14, 13]);
-    await pause(1);
-    assert.deepEqual(own.got(), [3, 5, 4]);
     await pause(50);
-    assert.deepEqual(own.got().sort(), [1, 2, 3, 4, 5]);
-    assert.deepEqual(own.came(), [13, 14]);
+    assert.deepEqual(own.got(), [[2], [3], [1]]);
+    assert.equal(own.most(), 2);
+    assert.deepEqual(own.came(), []);
+    assert.ok(own.asked.every(({ high }) => !high));
+});
+
+test("what a wanted piece calls goes in with it if it is here, up to a limit", async () => {
+    for (const [early, came] of [[1000, [14, 16]], [10, [14]]]) {
+        const own = await site({ limits: { early } });
+        own.queue.want([14]);
+        await pause(20);
+        // Nothing is asked for because of that.
+        assert.deepEqual(own.got(), [[2, 0, 4]]);
+        const later = await site({ limits: { early } });
+        later.queue.goAhead();
+        await pause(50);
+        later.queue.want([14]);
+        await pause(20);
+        assert.deepEqual(later.came(), came);
+        assert.equal(later.asked.length, 3);
+    }
+});
+
+test("a wanted piece goes before the packs ahead, and waits for its pack if that is under way", async () => {
+    const own = await site();
+    own.queue.goAhead();
+    own.queue.want([15, 12]);
+    await pause(1);
+    assert.deepEqual(own.got(), [[2], [3], [1, 4, 8]]);
+    await pause(50);
+    assert.deepEqual(own.got(), [[2], [3], [1, 4, 8], [1]]);
+    assert.deepEqual(own.came(), [12, 15]);
 });
 
 test("nothing comes ahead while the player saves data", async () => {
@@ -173,50 +246,71 @@ test("nothing comes ahead while the player saves data", async () => {
     own.queue.goAhead();
     own.queue.want([12]);
     await pause(20);
-    assert.deepEqual(own.got(), [2]);
+    assert.deepEqual(own.got(), [[1, 4, 8]]);
 });
 
 test("a second visit asks for nothing that the first one got", async () => {
     const caches = fakeCaches();
     const first = await site({ store: await openStore(caches) });
-    first.queue.goAhead();
-    await pause(50);
-    const second = await site({ store: await openStore(caches) });
-    second.queue.all();
+    first.queue.want([12]);
     await pause(20);
+    const second = await site({ store: await openStore(caches) });
+    second.queue.want([12]);
+    await pause(20);
+    assert.deepEqual(second.came(), [12]);
     assert.deepEqual(second.got(), []);
-    assert.deepEqual(second.came(), [11, 12, 13, 14, 15]);
-    assert.deepEqual(second.told.at(-1), { whole: true });
+    second.queue.goAhead();
+    await pause(50);
+    const third = await site({ store: await openStore(caches) });
+    third.queue.all();
+    await pause(20);
+    assert.deepEqual(third.got(), []);
+    assert.deepEqual(third.came(), [11, 12, 13, 14, 15, 16]);
+    assert.deepEqual(third.told.at(-1), { whole: true });
 });
 
-test("a pack that fails comes later, past the browser's copy, and the player learns of a long wait", async () => {
-    const own = await site({ answer: (_, count) => count < 4 ? new Error("offline") : 2, limits: { late: 3 } });
-    own.queue.want([12]);
-    await pause(60);
-    assert.deepEqual(own.asked.map(([, { fresh }]) => fresh), [false, true, true, true]);
-    assert.deepEqual(own.told.map(({ module, ...rest }) => module ?? rest), [{ late: true }, "module 2", { late: false }]);
+test("a piece that fails comes again past the browser's copy, then with its whole pack, and the player learns of a long wait", async () => {
+    for (const bad of [() => new Error("offline"), bytes => bytes.map(() => 0), bytes => bytes.slice(1)]) {
+        const own = await site({ answer: (count, bytes) => count < 4 ? bad(bytes) : bytes, limits: { late: 3 } });
+        own.queue.want([12]);
+        await pause(60);
+        assert.deepEqual(own.asked.map(({ fresh }) => fresh), [false, true, true, true]);
+        assert.deepEqual(own.got(), [[1, 4, 8], [1, 4, 8], [1], [1]]);
+        assert.deepEqual(own.told.map(({ module, ...rest }) => module ?? rest), [{ late: true }, "module 2", { late: false }]);
+    }
+});
+
+test("of several pieces, only the damaged one comes again", async () => {
+    const own = await site({ answer: (count, bytes) => count === 1 ? Uint8Array.of(1, 1, 1, 1, 2, 0, 2, 2) : bytes });
+    own.queue.want([11, 12]);
+    await pause(20);
+    assert.deepEqual(own.got(), [[1, 0, 8], [1, 4, 8]]);
+    assert.deepEqual(own.came(), [11, 12]);
 });
 
 test("failures ahead are tried again without a word", async () => {
-    const own = await site({ answer: (name, count) => count < 4 ? new Error("offline") : parseInt(name) });
+    const own = await site({ answer: (count, bytes) => count < 4 ? new Error("offline") : bytes });
     own.queue.goAhead();
     await pause(80);
-    assert.deepEqual([...new Set(own.got())].sort(), [1, 2, 3, 4, 5]);
+    assert.deepEqual([...new Set(own.asked.map(({ pack }) => pack))].sort(), [1, 2, 3]);
     assert.deepEqual(own.told, []);
 });
 
-test("a kept pack that is damaged or of another build comes from the site again, and then ends it", async () => {
-    const store = await openStore(fakeCaches());
-    await store.write("2.bin", Uint8Array.of(99));
-    const mended = await site({ store });
-    mended.queue.want([12]);
-    await pause(20);
-    assert.deepEqual(mended.came(), [12]);
-    assert.deepEqual(await store.read("2.bin"), Uint8Array.of(2));
-    const gone = await site({ answer: () => 99 });
+test("what the browser kept is got again if it is damaged, and another build on the site ends it", async () => {
+    for (const [name, bytes] of [["1.bin", Uint8Array.from([1, 1, 1, 1, 99, 99, 99, 99, 3, 3, 3, 3])], ["2.piece", Uint8Array.of(2, 2, 0, 2)]]) {
+        const store = await openStore(fakeCaches());
+        await store.write(name, bytes);
+        const mended = await site({ store });
+        mended.queue.want([12]);
+        await pause(20);
+        assert.deepEqual(mended.got(), [[1, 4, 8]]);
+        assert.deepEqual(mended.came(), [12]);
+        assert.deepEqual(await store.read("2.piece"), Uint8Array.of(2, 2, 2, 2));
+    }
+    const gone = await site({ answer: (_, bytes) => bytes.map(() => 99) });
     gone.queue.goAhead();
     gone.queue.want([12]);
-    await pause(20);
+    await pause(40);
     assert.deepEqual(gone.told, [{ failed: "built again", otherBuild: true }]);
 });
 

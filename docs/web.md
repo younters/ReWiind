@@ -62,12 +62,14 @@ If the first file lacks more than 100 MB of code, one file with all of it would 
 
 | File | Contents |
 | --- | --- |
-| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, as a small WebAssembly module compressed with gzip |
-| `packs/index.bin` | Which parts of the game each pack has, and which packs it calls |
+| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, in pieces of about 32 KB that are compressed one by one |
+| `packs/index.bin` | Which parts of the game each piece has, where the piece is, and which pieces it calls |
 
-All packs share the first file’s memory, function table and globals. When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets and compiles its pack. The player puts the pack in between two slices. Several missing packs come at the same time. Once the game is past its start, the worker also downloads the other packs, two at a time and the nearest first. It only compiles them when the game gets to them, and it doesn’t download ahead if the browser is set to save data.
+When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets its piece. The worker joins all pieces that are wanted at the same time into one WebAssembly module, which shares the first file’s memory, function table and globals. The player puts the module in between two slices. Once the game is past its start, the worker also downloads the whole packs, two at a time and the nearest first. Their code goes into the game when it gets to a piece or to one that calls it. The worker doesn’t download ahead if the browser is set to save data.
 
-The browser keeps the packs in its storage, so the next visit doesn’t ask for them again. A new build of the game replaces them. Without storage, which needs a secure address or `localhost`, only the browser’s cache has them. Any web server can serve the files as they are, without special headers for the packs.
+For a single piece, the worker asks for a part of the pack with a `Range` header, which `rewiind serve` answers. A web server without ranges sends the whole pack, and then the game waits longer on a slow connection. The worker checks the length and checksum of each piece and gets a damaged one again.
+
+The browser keeps what it downloaded in its storage, so the next visit doesn’t ask for it again. A new build of the game replaces it. Without storage, which needs a secure address or `localhost`, only the browser’s cache has it. Any web server can serve the files as they are, without special headers for the packs, as long as it doesn’t change them.
 
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
@@ -89,6 +91,6 @@ Node.js can run the module and save a short capture. The second path is a filena
 node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 ```
 
-For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. With `--code-at wanted`, each pack of a large game comes when the game gets to it. The capture is the same either way, and for every field.
+For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. With `--code-at wanted`, each piece of a large game comes when the game gets to it. The capture is the same either way, and for every field.
 
 For details on how the module talks to JavaScript and the desktop runtime, see the [host interface](wasm-host-abi.md).
