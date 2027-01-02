@@ -254,10 +254,19 @@ test("only so much comes ahead in a visit, and the rest when it is wanted", asyn
 test("the game goes on when the browser refuses to keep a pack", async () => {
     const caches = fakeCaches();
     const { open } = caches;
-    caches.open = async name => ({ ...await open(name), put: async () => { throw new DOMException("full", "QuotaExceededError"); } });
+    let puts = 0;
+    caches.open = async name => {
+        const own = await open(name);
+        return { ...own, put: async (...entry) => {
+            if (puts++) throw new DOMException("full", "QuotaExceededError");
+            return own.put(...entry);
+        } };
+    };
     const own = await site({ store: await openStore(caches) });
     own.queue.all();
     await own.idle();
+    // The room is for the game's saves.
+    assert.equal(caches.all.size, 0);
     assert.deepEqual(own.came(), [11, 12, 13, 14, 15, 16]);
     assert.deepEqual(own.told.at(-1), { whole: true });
     assert.deepEqual(own.got().sort(), [1, 2, 3]);

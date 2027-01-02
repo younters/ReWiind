@@ -138,6 +138,8 @@ const ROOM = 1e9;
  * browser's own cache has the packs. `room` gives how many bytes more the site may store.
  */
 export class PackStore {
+    #caches;
+    #name;
     #cache;
     #folder;
     #room;
@@ -147,13 +149,15 @@ export class PackStore {
     /** Opens the store for the build `key` of the game in `folder`, and removes those of its earlier builds. */
     static async open(caches, folder, key, room) {
         const store = new PackStore();
+        store.#caches = caches;
         store.#folder = folder;
         store.#room = room;
         try {
             const own = `rewiind-packs ${folder} `;
-            store.#cache = await caches?.open(own + key);
+            store.#name = own + key;
+            store.#cache = await caches?.open(store.#name);
             for (const { url } of await store.#cache?.keys() ?? []) store.#kept.add(url.slice(url.lastIndexOf("/") + 1));
-            for (const name of await caches?.keys() ?? []) if (name.startsWith(own) && name !== own + key) await caches.delete(name);
+            for (const name of await caches?.keys() ?? []) if (name.startsWith(own) && name !== store.#name) await caches.delete(name);
         } catch {
             store.#cache = undefined;
         }
@@ -171,16 +175,22 @@ export class PackStore {
         }
     }
 
-    /** The game's saves need the room more than its code does. */
     async write(name, bytes) {
         if (!this.#cache) return;
         try {
-            if (this.#writes++ % 64 === 0 && await this.#room() < ROOM) this.#cache = undefined;
+            if (this.#writes++ % 64 === 0 && await this.#room() < ROOM) return await this.#leave();
             await this.#cache?.put(new URL(name, this.#folder), new Response(bytes));
             if (this.#cache) this.#kept.add(name);
         } catch {
-            this.#cache = undefined;
+            await this.#leave();
         }
+    }
+
+    /** The game's saves need the room more than its code does. */
+    async #leave() {
+        this.#cache = undefined;
+        this.#kept.clear();
+        await this.#caches.delete(this.#name).catch(() => {});
     }
 
     async drop(name) {
@@ -195,8 +205,8 @@ const RECENT = 64;
 
 /**
  * `index` is that of `readIndex`. `fetch(name, { high, fresh })` gets a file's bytes from the site, `read(bytes, pack)` unpacks
- * and checks them, and `compile` makes a module of some pieces. `saves()` says whether the player asked the browser to save data, and `tell` takes what the
- * machine has to know.
+ * and checks them, and `compile` makes a module of some pieces. `saves()` says whether the player asked the browser to save
+ * data, and `tell` takes what the machine has to know.
  */
 export class PackQueue {
     #index;
