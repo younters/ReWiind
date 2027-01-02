@@ -60,6 +60,19 @@ function write(slot, bytes, at) {
     slot.flush();
 }
 
+// After a reload in Chrome, the worker of the page before can hold its files a little longer.
+// Another tab with the game holds them until it closes, so this gives up after some seconds.
+async function openAlone(file) {
+    for (let left = 100; ; left--) {
+        try {
+            return await file.createSyncAccessHandle();
+        } catch (error) {
+            if (error.name !== "NoModificationAllowedError" || !left) throw error;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    }
+}
+
 export async function openStorage(scope, settingsScope, build) {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle(scope, { create: true });
@@ -79,7 +92,7 @@ export async function openStorage(scope, settingsScope, build) {
     try {
         for (const [index, name] of slotNames.entries()) {
             const file = await dir.getFileHandle(name, { create: true });
-            const slot = await file.createSyncAccessHandle();
+            const slot = await openAlone(file);
             slots.push(slot);
             const size = slot.getSize();
             if (!size) continue;
