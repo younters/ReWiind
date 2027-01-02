@@ -1,0 +1,320 @@
+/// Values while a program is written: constants, results, and places in memory that are read when they are needed.
+namespace msl
+
+@derive(Copy, Eq)
+enum Kind { Nothing, Result, Literal, Place, Uniform, Field, Buffer, Group, Texture, Sampler }
+
+/// What `id`, `word` and `slot` mean depends on the kind:
+/// - `Result`, `Literal`: the id of the value, and the bits of a scalar constant
+/// - `Place`: a pointer in storage `class`. With `of`, it is `lanes` of a vector of so many. `slot` is one more than its
+///   resource, if it has one
+/// - `Uniform`: words from `word` of resource `slot`
+/// - `Field`: an input of the stage, number `word`
+/// - `Buffer`: a pointer into resource `slot`, `id` elements after its start, or none
+/// - `Group`: a struct of inputs, the first of which is number `word`
+/// - `Texture`, `Sampler`: resource `slot`
+@derive(Copy)
+struct Value {
+    kind: Kind = .Nothing, type: Type = VOID, id: u32 = 0, word: u32 = 0, slot: u32 = 0, class: u32 = 0, lanes: u32 = 0, of: u32 = 0
+}
+
+/// A way to see a buffer: as elements of a type, through a variable or an address.
+@derive(Copy)
+struct View { slot: u32, element: Type, id: u32 }
+
+struct Resource { role: Role, number: u32, type: Type, id: u32 = 0, image: u32 = 0, views: Vec<View> = [], written: bool = false, addressed: bool = false }
+
+/// An input or output of the stage. The variable exists once something uses it.
+@derive(Copy)
+struct Field { type: Type, traits: Traits, id: u32 = 0 }
+
+@derive(Copy)
+struct Local { name: u32, value: Value, body: u32, before: u32 }
+
+/// The function being written.
+struct Body {
+    number: u32 = 0
+    variables: Vec<u32> = []
+    /// Addresses of buffers, which have to be known before every use.
+    opening: Vec<u32> = []
+    words: Vec<u32> = []
+    views: Vec<View> = []
+    result: Type = VOID
+    entry: bool = false
+    block: u32 = 0
+    /// Nothing can follow in this block.
+    ended: bool = false
+    exits: Vec<u32> = []
+}
+
+/// A function for certain buffers, textures and inputs.
+struct Made { key: Vec<u32>, id: u32 }
+
+struct Generator {
+    options: Options
+    stage: Stage
+    tree: Tree
+    m: Module
+    line: u32 = 0
+    glsl: u32 = 0
+    capabilities: Vec<u32> = [CAPABILITY_SHADER, CAPABILITY_KEEP_ZERO_AND_NAN]
+    /// Ids of scalars and vectors, by base and lanes.
+    types: [u32; 48] = [0; 48]
+    resources: Vec<Resource> = []
+    /// Structs around the array of a buffer.
+    blocks: Vec<View> = []
+    fields: Vec<Field> = []
+    outputs: Vec<Field> = []
+    interface: Vec<u32> = []
+    locals: Vec<Local> = []
+    /// For each name, its latest local and one more.
+    bound: Vec<u32> = []
+    body: Body = Body {}
+    bodies: u32 = 0
+    nested: u32 = 0
+    made: Vec<Made> = []
+    /// For each function: not known yet, without effects or memory, or with them.
+    purity: Vec<u8> = []
+}
+
+fn Generator.refuse<T>(g: Generator, reason: str) -> T fails { Refusal } { no<T>(g.line, reason)? }
+
+fn Generator.need(mut g: Generator, capability: u32) { if !g.capabilities.contains(capability) { g.capabilities.push(capability) } }
+
+fn Generator.type(mut g: Generator, t: Type) -> u32 {
+    if t.way is .Array { return g.m.declare(OP_TYPE_ARRAY, 0, [g.type(t.plain()), g.literal(UINT, t.of).id]) }
+    if t.base is .Struct {
+        let members: Vec<u32> = []
+        for i in 0..g.tree.structs[t.of.to_u64()].members.len() { members.push(g.type(g.tree.structs[t.of.to_u64()].members[i].type)) }
+        return g.m.declare(OP_TYPE_STRUCT, 0, members)
+    }
+    let (place, code): (u64, u32) = match t.wide().base { .Bool => (1, OP_TYPE_BOOL), .Int => (2, OP_TYPE_INT), .Uint => (3, OP_TYPE_INT), .Float => (4, OP_TYPE_FLOAT), _ => (0, OP_TYPE_VOID) }
+    let at = 4 * place + t.lanes.to_u64() - 1
+    if g.types[at] == 0 {
+        g.types[at] = if t.lanes > 1 { g.m.declare(OP_TYPE_VECTOR, 0, [g.type(t.by(1)), t.lanes]) } else { match place {
+            2 => g.m.declare(code, 0, [32, 1]), 3 => g.m.declare(code, 0, [32, 0]), 4 => g.m.declare(code, 0, [32]), _ => g.m.declare(code, 0, [])
+        } }
+    }
+    g.types[at]
+}
+
+/// The type in memory, where small numbers are small.
+fn Generator.stored(mut g: Generator, t: Type) -> u32 {
+    if !t.is_small() || !(t.way is .Plain) { return g.type(t) }
+    g.need(if t.base is .Uchar { CAPABILITY_BYTES } else { CAPABILITY_SHORTS })
+    let scalar = match t.base { .Half => g.m.declare(OP_TYPE_FLOAT, 0, [16]), .Short => g.m.declare(OP_TYPE_INT, 0, [16, 1]), _ => g.m.declare(OP_TYPE_INT, 0, [8 * t.width(), 0]) }
+    if t.lanes == 1 { scalar } else { g.m.declare(OP_TYPE_VECTOR, 0, [scalar, t.lanes]) }
+}
+
+fn Generator.pointer(mut g: Generator, class: u32, to: u32) -> u32 { g.m.declare(OP_TYPE_POINTER, 0, [class, to]) }
+
+fn Generator.literal(mut g: Generator, t: Type, bits: u32) -> Value {
+    let type = g.type(t)
+    let id = if t.base is .Bool { g.m.declare(if bits != 0 { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, 1, [type]) } else { g.m.declare(OP_CONSTANT, 1, [type, bits]) }
+    Value { kind: .Literal, type: t, id, word: bits }
+}
+
+/// A number in every lane.
+fn Generator.all(mut g: Generator, t: Type, bits: u32) -> Value {
+    let one = g.literal(t.by(1), bits)
+    if t.lanes == 1 { one } else { g.composite(t, [one.id; 4][..t.lanes.to_u64()]) }
+}
+
+fn Generator.composite(mut g: Generator, t: Type, ids: [u32]) -> Value {
+    let operands: Vec<u32> = [g.type(t)]
+    for id in ids { operands.push(id) }
+    Value { kind: .Literal, type: t, id: g.m.declare(OP_CONSTANT_COMPOSITE, 1, operands) }
+}
+
+fn Generator.emit(mut g: Generator, code: u32, operands: [u32]) { put(mut g.body.words, code, operands) }
+
+/// An instruction with a result of type `t`.
+fn Generator.op(mut g: Generator, t: Type, code: u32, operands: [u32]) -> Value {
+    let type = g.type(t)
+    Value { kind: .Result, type: t, id: g.raw(type, code, operands, []) }
+}
+
+/// The same with the id of a type, and operands in two parts.
+fn Generator.raw(mut g: Generator, type: u32, code: u32, first: [u32], rest: [u32]) -> u32 {
+    let id = g.m.id()
+    g.body.words.push((first.len + rest.len).to_u32() + 3 << 16 | code)
+    g.body.words.push(type)
+    g.body.words.push(id)
+    for operand in first { g.body.words.push(operand) }
+    for operand in rest { g.body.words.push(operand) }
+    id
+}
+
+/// A sum or product of reals, which must not merge with another: that would round once instead of twice.
+fn Generator.exact(mut g: Generator, t: Type, code: u32, a: u32, b: u32) -> Value {
+    let v = g.op(t, code, [a, b])
+    g.m.decorate(v.id, DECORATION_NO_CONTRACTION, [])
+    v
+}
+
+fn Generator.glsl(mut g: Generator, t: Type, number: u32, operands: [u32]) -> Value {
+    let type = g.type(t)
+    Value { kind: .Result, type: t, id: g.raw(type, OP_EXT_INST, [g.glsl, number], operands) }
+}
+
+fn Generator.label(mut g: Generator, id: u32) {
+    g.emit(OP_LABEL, [id])
+    g.body.block = id
+    g.body.ended = false
+}
+
+fn Generator.branch(mut g: Generator, id: u32) {
+    if !g.body.ended { g.emit(OP_BRANCH, [id]) }
+    g.body.ended = true
+}
+
+/// A variable of the function.
+fn Generator.variable(mut g: Generator, t: Type) -> Value {
+    let type = g.type(t)
+    let pointer = g.pointer(STORAGE_FUNCTION, type)
+    let id = g.m.id()
+    put(mut g.body.variables, OP_VARIABLE, [pointer, id, STORAGE_FUNCTION])
+    Value { kind: .Place, type: t, id, class: STORAGE_FUNCTION }
+}
+
+/// A variable of the module.
+fn Generator.global(mut g: Generator, class: u32, type: u32) -> u32 {
+    let pointer = g.pointer(class, type)
+    let id = g.m.id()
+    put(mut g.m.declarations, OP_VARIABLE, [pointer, id, class])
+    g.interface.push(id)
+    id
+}
+
+/// A part of what `base` points to, a `t`.
+fn Generator.chain(mut g: Generator, t: Type, class: u32, base: u32, path: [u32]) -> Value {
+    let type = g.stored(t)
+    let pointer = g.pointer(class, type)
+    Value { kind: .Place, type: t, id: g.raw(pointer, OP_ACCESS_CHAIN, [base], path), class }
+}
+
+/// Uniforms and inputs as places.
+fn Generator.settle(mut g: Generator, v: Value) -> Value fails { Refusal } {
+    if v.kind is .Field { return g.input(v) }
+    if !(v.kind is .Uniform) { return v }
+    if !(v.type.base is .Uint) || !(v.type.way is .Plain) { g.refuse<()>("a uniform that is no uint")? }
+    let base = g.view(v.slot, UINT.by(4))?
+    let (first, at) = (g.literal(UINT, 0).id, g.literal(UINT, v.word / 4).id)
+    if v.type.lanes == 1 { return g.chain(UINT, STORAGE_UNIFORM, base, [first, at, g.literal(UINT, v.word % 4).id]) }
+    let four = g.chain(UINT.by(4), STORAGE_UNIFORM, base, [first, at])
+    if v.type.lanes == 4 { return four }
+    Value { type: v.type, lanes: 0xe4 >> 2 * (v.word % 4), of: 4, ..four }
+}
+
+fn Generator.input(mut g: Generator, v: Value) -> Value {
+    let field = g.fields[v.word.to_u64()]
+    let grid = field.traits.role is .Thread
+    let type = if grid { UINT.by(3) } else { v.type }
+    if field.id == 0 {
+        field.id = g.global(STORAGE_INPUT, g.type(type))
+        g.fields[v.word.to_u64()].id = field.id
+        g.placed(field.id, field.traits)
+    }
+    Value { kind: .Place, type: v.type, id: field.id, class: STORAGE_INPUT, of: if grid { 3 } else { 0 } }
+}
+
+/// Where a variable of the stage's interface stands.
+fn Generator.placed(mut g: Generator, id: u32, traits: Traits) {
+    let builtin: Option<u32> = match traits.role {
+        .Position => .Some(if g.stage is .Fragment { BUILTIN_FRAGMENT } else { BUILTIN_POSITION }), .Size => .Some(BUILTIN_POINT_SIZE)
+        .VertexId => .Some(BUILTIN_VERTEX), .InstanceId => .Some(BUILTIN_INSTANCE), .Thread => .Some(BUILTIN_INVOCATION)
+        .Front => .Some(BUILTIN_FRONT), .Point => .Some(BUILTIN_POINT), .Depth => .Some(BUILTIN_DEPTH)
+        .Stencil => .Some(BUILTIN_STENCIL), .Samples => .Some(BUILTIN_SAMPLES), _ => .None
+    }
+    if builtin is .Some(number) { g.m.decorate(id, DECORATION_BUILTIN, [number]) } else { g.m.decorate(id, DECORATION_LOCATION, [traits.number]) }
+    if traits.role is .Colour && traits.index != 0 { g.m.decorate(id, DECORATION_INDEX, [traits.index]) }
+    if traits.invariant { g.m.decorate(id, DECORATION_INVARIANT, []) }
+    if !(traits.role is .User) || !(g.stage is .Fragment) { return }
+    if traits.linear { g.m.decorate(id, DECORATION_NO_PERSPECTIVE, []) }
+    match traits.rate {
+        .Flat => g.m.decorate(id, DECORATION_FLAT, [])
+        .Centroid => g.m.decorate(id, DECORATION_CENTROID, [])
+        .Sample => { g.need(CAPABILITY_SAMPLE_RATE); g.m.decorate(id, DECORATION_SAMPLE, []) }
+        .Middle => {}
+    }
+}
+
+/// The value of an expression, loaded if it is in memory.
+fn Generator.read(mut g: Generator, v: Value) -> Value fails { Refusal } {
+    if v.kind is .Result | .Literal { return v }
+    let v = g.settle(v)?
+    if !(v.kind is .Place) || v.type.way is .Array { g.refuse<()>("expected a value")? }
+    let whole = if v.of != 0 { v.type.by(v.of) } else { v.type }
+    let type = g.stored(whole)
+    let id = if v.class == STORAGE_ADDRESS { g.raw(type, OP_LOAD, [v.id, OPERAND_ALIGNED, whole.width()], []) } else { g.raw(type, OP_LOAD, [v.id], []) }
+    let r = Value { kind: .Result, type: whole, id }
+    if whole.is_small() { r = g.op(whole, match whole.base { .Half => OP_RESIZE_REAL, .Short => OP_RESIZE_SIGNED, _ => OP_RESIZE_UNSIGNED }, [id]) }
+    if v.of != 0 { g.pick(r, v.lanes, v.type.lanes) } else { r }
+}
+
+/// Some lanes of a vector.
+fn Generator.pick(mut g: Generator, v: Value, lanes: u32, count: u32) -> Value {
+    if count == 1 { return g.op(v.type.by(1), OP_COMPOSITE_EXTRACT, [v.id, lanes & 3]) }
+    let all = [lanes & 3, lanes >> 2 & 3, lanes >> 4 & 3, lanes >> 6 & 3]
+    let t = v.type.by(count)
+    let type = g.type(t)
+    Value { kind: .Result, type: t, id: g.raw(type, OP_VECTOR_SHUFFLE, [v.id, v.id], all[..count.to_u64()]) }
+}
+
+fn Generator.store(mut g: Generator, to: Value, from: Value) fails { Refusal } {
+    if !(to.kind is .Place) || to.class == STORAGE_INPUT || to.class == STORAGE_UNIFORM { g.refuse<()>("this cannot change")? }
+    if to.slot != 0 { g.resources[to.slot.to_u64() - 1].written = true }
+    let id = from.id
+    if to.of != 0 {
+        // Lanes of a vector: put the new ones between the others.
+        let old = g.read(Value { type: to.type.by(to.of), of: 0, ..to })?
+        let operands: Vec<u32> = [old.id, id]
+        for lane in 0..to.of {
+            let source = lane
+            for i in 0..to.type.lanes { if to.lanes >> 2 * i & 3 == lane { source = to.of + i } }
+            operands.push(source)
+        }
+        id = if to.type.lanes == 1 { g.op(old.type, OP_COMPOSITE_INSERT, [id, old.id, to.lanes & 3]).id } else { g.op(old.type, OP_VECTOR_SHUFFLE, operands).id }
+    }
+    if to.type.is_small() {
+        let type = g.stored(if to.of != 0 { to.type.by(to.of) } else { to.type })
+        id = g.raw(type, match to.type.base { .Half => OP_RESIZE_REAL, .Short => OP_RESIZE_SIGNED, _ => OP_RESIZE_UNSIGNED }, [id], [])
+    }
+    if to.class == STORAGE_ADDRESS { g.emit(OP_STORE, [to.id, id, OPERAND_ALIGNED, to.type.width()]) } else { g.emit(OP_STORE, [to.id, id]) }
+}
+
+/// A value as another type. One number fills a vector.
+fn Generator.convert(mut g: Generator, v: Value, to: Type) -> Value fails { Refusal } {
+    let v = g.read(v)?
+    if v.type == to { return v }
+    if !v.type.is_number() || !to.is_number() { g.refuse<()>("these types do not fit")? }
+    if v.type.lanes != to.lanes {
+        if v.type.lanes != 1 { g.refuse<()>("${v.type.lanes} lanes where ${to.lanes} are needed")? }
+        let one = g.convert(v, to.by(1))?
+        let ids = [one.id; 4]
+        let lanes = to.lanes.to_u64()
+        return if one.kind is .Literal { g.composite(to, ids[..lanes]) } else { g.op(to, OP_COMPOSITE_CONSTRUCT, ids[..lanes]) }
+    }
+    let (a, b) = (v.type.wide(), to.wide())
+    let r = if a == b { v } else if v.kind is .Literal && a.lanes == 1 && !a.is_real() { g.literal(b, converted(v.word, a.base, b.base)) }
+        else if a.base is .Bool { g.op(b, OP_SELECT, [v.id, g.all(b, converted(1, .Int, b.base)).id, g.all(b, 0).id]) }
+        else if b.base is .Bool { g.op(b, if a.is_real() { OP_UNEQUAL_REAL } else { OP_UNEQUAL }, [v.id, g.all(a, 0).id]) }
+        else { g.op(b, if a.is_real() { if b.is_signed() { OP_REAL_TO_SIGNED } else { OP_REAL_TO_UNSIGNED } }
+            else if b.is_real() { if a.is_signed() { OP_SIGNED_TO_REAL } else { OP_UNSIGNED_TO_REAL } } else { OP_BITCAST }, [v.id]) }
+    // A register holds a small number as it is, so what does not fit has to go. Half keeps the digits of a float until it is stored.
+    if to.base is .Uchar | .Ushort && !(v.type.base is .Uchar) { r = g.op(b, OP_AND, [r.id, g.all(b, if to.base is .Uchar { 255 } else { 65535 }).id]) }
+    if to.base is .Short && !(v.type.base is .Uchar) {
+        let by = g.all(b, 16).id
+        r = g.op(b, OP_SHIFT_RIGHT_SIGNED, [g.op(b, OP_SHIFT_LEFT, [r.id, by]).id, by])
+    }
+    Value { type: to, ..r }
+}
+
+/// The bits of a whole number or a truth as another type.
+fn converted(bits: u32, from: Base, to: Base) -> u32 {
+    match to {
+        .Bool => if bits != 0 { 1 } else { 0 }
+        .Float => (if from is .Int { bits.to_i32().to_f32() } else { bits.to_f32() }).to_bits()
+        _ => bits
+    }
+}
