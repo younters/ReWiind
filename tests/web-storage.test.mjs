@@ -349,3 +349,36 @@ test("a record whose files share their bytes is refused", () => {
     assert.equal(decodeStorage("demo", record([new Uint8Array(4)])).state.wii.size, 1);
     assert.throws(() => decodeStorage("demo", record([share, share])), /Invalid storage record/);
 });
+
+test("a reload waits until the page before it has let go of its saves", async () => {
+    fresh();
+    const before = await open();
+    let after;
+    const opened = open().then(storage => after = storage);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(after, undefined);
+    change(before, file("/late", [7]));
+    before.commit();
+    before.close();
+    await opened;
+    assert.deepEqual(contentsOf(after).get("/late"), [7]);
+    after.close();
+});
+
+test("saves that another tab keeps open are refused after some seconds", async t => {
+    fresh();
+    const other = await open();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let refused;
+    const opened = open().catch(error => refused = error);
+    let waited = 0;
+    for (; !refused && waited < 20_000; waited += 50) {
+        await new Promise(resolve => setImmediate(resolve));
+        t.mock.timers.tick(50);
+    }
+    await opened;
+    assert.equal(refused.name, "NoModificationAllowedError");
+    assert.ok(waited > 4_000 && waited < 7_000, `gave up after ${waited} ms`);
+    other.close();
+    (await open()).close();
+});

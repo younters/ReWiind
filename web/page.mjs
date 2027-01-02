@@ -1894,6 +1894,9 @@ async function main() {
     window.addEventListener("pagehide", event => { if (!event.persisted) phones.close(); });
     // Best effort: keep where the game was when the tab closes (spec 06e section 5).
     window.addEventListener("pagehide", () => worker.postMessage({ type: "state", op: "quit" }));
+    // Firefox keeps a page for its Back button, with the worker asleep and the saves still open, so that
+    // the game could not save when opened again in that tab. It does not keep a page that listens for this.
+    window.addEventListener("unload", () => {});
     const handlePointer = (type, event) => {
         cursor = [event.clientX, event.clientY];
         pointerButtons = event.buttons;
