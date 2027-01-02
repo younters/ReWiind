@@ -135,7 +135,9 @@ You can play a game with up to three friends over the internet. Everybody needs 
 3. Friends with the app copy the link, open **Play together** on any game and choose **Join**. In a browser, they open the link.
 4. Once everybody is there, choose **Start**. The host is player 1, and the others follow in the order they joined.
 
-Everybody plays with the host’s saves. For a Wii game, the friends’ computers get the saves of that game and the host’s Miis with their names. For a GameCube game, they get the host’s whole memory card in Slot A, with the saves of all games on it, and the one in Slot B if there is one. The friends’ own saves stay as they are. When the host leaves the game, ReWiind asks whether to keep what was saved. The friends keep nothing.
+Everybody plays with the host’s saves. For a Wii game, the friends’ computers get the saves of that game and the host’s Miis with their names. For a GameCube game, they get the host’s whole memory card in Slot A, with the saves of all games on it, and the one in Slot B if there is one. The friends’ own saves stay as they are. The friends keep nothing.
+
+When the host leaves, or the game ends because something went wrong, ReWiind asks the host whether to keep what was saved. If the host closes the window or quits ReWiind instead, it’s kept. Before the host’s saves change, ReWiind makes a copy of them. To go back, open **Save data → Earlier copies** and choose the newest **Before restore**. If the progress can’t be loaded, the host’s saves stay as they were, and a message says which folder has the progress.
 
 Each computer runs the whole game, and only controller input travels. A press takes a little longer to count than usual, and ReWiind shows that delay before you start. If one computer is too slow for the game or a connection stalls, everybody waits for it. Players connect directly where their networks allow it, so they can see each other’s internet address. Otherwise the [room service](web-demo.md#how-the-demo-works) passes the input on, which is slower and has a daily limit.
 
