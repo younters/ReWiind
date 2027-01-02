@@ -472,7 +472,7 @@ async function main() {
     const worker = new Worker("./machine-worker.mjs", { type: "module" });
     const wish = togetherWish();
     const together = wish && playTogether({
-        wish, game: build.id, mount: ui.display, control, tell: message => worker.postMessage(message), leave: () => goHome(true),
+        wish, game: build.id, hasCard: build.console === "GameCube", mount: ui.display, control, tell: message => worker.postMessage(message), leave: () => goHome(true),
     });
     const paint = softwarePresenter(ui.screen);
     const captures = new Map();

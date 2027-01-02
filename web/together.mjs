@@ -22,10 +22,10 @@ function element(tag, properties = {}, ...children) {
 }
 
 /**
- * `wish` is from `togetherWish`, `game` the game's number and `mount` the element over which the panel goes. `tell`
- * posts to the machine worker, and `leave` goes back to the library.
+ * `wish` is from `togetherWish`, `game` the game's number and `mount` the element over which the panel goes. `hasCard` says
+ * that the saves are on a memory card. `tell` posts to the machine worker, and `leave` goes back to the library.
  */
-export function playTogether({ wish, game, mount, control, tell, leave }) {
+export function playTogether({ wish, game, hasCard, mount, control, tell, leave }) {
     const buffer = allocateHidRing(RING_BYTES);
     const ring = hidRing(buffer);
     let session, view = {}, over = false, begun = false;
@@ -94,7 +94,7 @@ export function playTogether({ wish, game, mount, control, tell, leave }) {
             body.append(
                 element("p", {}, "Send this link to up to three others. Each needs their own copy of the same game."),
                 element("div", { className: "controls" }, address, copy),
-                element("p", { className: "phone-note" }, "They play from your save, which goes to them with the names of your Miis. Players can see each other's internet address."));
+                element("p", { className: "phone-note" }, `${hasCard ? "They get your whole memory card, with the saves of all games on it." : "They play from your save, which goes to them with the names of your Miis."} Players can see each other's internet address.`));
             actions.prepend(start);
         } else {
             if (!code) throw new Error("This link is incomplete. Ask for it again.");
