@@ -16,7 +16,9 @@ export const PERIOD_US = 12;
 // seen), core buttons, pointer x and y in millionths of the picture (the worker writes them).
 export const REAL_REMOTES = 13;
 export const REAL_REMOTE_WORDS = 4;
-export const CONTROL_WORDS = REAL_REMOTES + 4 * REAL_REMOTE_WORDS;
+// Goes up once the worker has done what it does when the page closes.
+export const LEFT = REAL_REMOTES + 4 * REAL_REMOTE_WORDS;
+export const CONTROL_WORDS = LEFT + 1;
 // Spec 06 section 7.1: GameCube ports 1-4, then Wii Remotes 1-4.
 export const INPUT_ENTRY_BYTES = 53;
 export const INPUT_BYTES = 8 * INPUT_ENTRY_BYTES;
@@ -25,6 +27,9 @@ export const AUDIO_SLOTS = 4096;
 // One slot contains a sequence stamp, rate and eight packed guest pairs.
 export const BLOCK_WORDS = 10;
 export const AUDIO_WORDS = 1 + AUDIO_SLOTS * BLOCK_WORDS;
+
+// Each step of a start with the time of day, for the browser's console. The last one tells where a start hangs.
+export const startStep = name => console.info(`Start ${new Date().toISOString().slice(11, 23)}: ${name}`);
 
 // Track the display's refresh period from animation-frame intervals in ms, at
 // any rate from 30 to 240 Hz. Intervals near the estimate refine it and raise

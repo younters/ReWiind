@@ -13,9 +13,9 @@ import { HID_REPORT, hidRing } from "./hid-ring.mjs";
 import { DiscError, instantiate } from "./machine.mjs";
 import { openStorage, temporaryStorage } from "./storage.mjs";
 import {
-    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, PAUSED,
+    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED,
     REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
-    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, writeAudio,
+    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, startStep, writeAudio,
 } from "./shared.mjs";
 
 let control, input, audio, storage, build, current, source, options, lastRun;
@@ -45,6 +45,7 @@ function present(run) {
     outstandingField = true;
     if (!run.firstFrame) {
         run.firstFrame = performance.now() - run.started;
+        startStep("first picture");
         postMessage({ type: "first-frame", ms: run.firstFrame });
     }
     // Keep the last raw interlaced field while waiting for the page to paint.
@@ -603,6 +604,7 @@ async function resumeOnce(run) {
     }
     try {
         load(run, file.bytes, true);
+        startStep("place loaded");
         // Keep the state in memory only for a possible early graphics retry.
         if (run.canRetry) run.resumed = { bytes: file.bytes, id: file.id, place: file.place };
         postMessage({ type: "states-status", status: "Resumed where you left off." });
@@ -730,7 +732,11 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     }
     if (hasPacks(runSettings)) openPacks();
     else closePacks();
-    const [{ module, ...timing }] = await Promise.all([moduleFor(runSettings), source.ready]);
+    startStep("waits for the code and the disc");
+    const code = moduleFor(runSettings), disc = source.ready;
+    code.then(() => startStep("code ready"), () => {});
+    disc?.then(() => startStep("disc ready"), () => {});
+    const [{ module, ...timing }] = await Promise.all([code, disc]);
     postMessage({ type: "compiled", ...timing });
     const { capability, console, unpaced, captureSelected, ...machineOptions } = run.options;
     run.machine = await instantiate(module, source, {
@@ -739,6 +745,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         card: !options.capture && console === "GameCube", display_aspect: false,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
+    startStep("machine made");
     if (startsSmall(runSettings)) {
         run.small = true;
         if (options.capture) {
@@ -785,6 +792,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     // Guest pacing shows fields by the guest's clock from the first one on, which must not run ahead.
     run.hurrying = gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
+    startStep("runs");
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
     if (discardResume) {
         discardResume = false;
@@ -1047,6 +1055,7 @@ async function handle(data) {
             try {
                 if (site) scope = await siteScope(new URL("../../", self.location.href));
                 storageScope ??= scope;
+                startStep("opens the saves");
                 storage = await openStorage(storageScope, build.scope, build);
             } catch (error) {
                 storage = temporaryStorage(storageScope, build.scope);
@@ -1084,6 +1093,7 @@ async function handle(data) {
                 pendingResume = { bytes: earlier, place: true, displaced: pendingResume?.bytes };
                 resumeNotice = undefined;
             }
+            startStep("saves and place read");
             reportStates();
             // Report a compile failure from the start attempt. A failed warmup can be retried.
             moduleFor(settings);
@@ -1120,6 +1130,7 @@ async function handle(data) {
             break;
         case "state":
             await stateCommand(data);
+            if (data.op === "quit") Atomics.add(control, LEFT, 1);
             break;
         case "state-picture":
             await keepPicture(data);
