@@ -24,7 +24,7 @@ struct Variant { shader: Shader, function: u64 }
 
 struct Counts {
     streams: u64 = 0
-    draws: u64 = 0, declined: u64 = 0, clears: u64 = 0, scans: u64 = 0, passes: u64 = 0, submissions: u64 = 0, waits: u64 = 0
+    draws: u64 = 0, declined: u64 = 0, omitted: u64 = 0, clears: u64 = 0, scans: u64 = 0, passes: u64 = 0, submissions: u64 = 0, waits: u64 = 0
     uploads: u64 = 0, uploaded: u64 = 0, stores: u64 = 0, stored: u64 = 0, hashed: u64 = 0, compiles: u64 = 0, copies: u64 = 0, counted: u64 = 0, rearranged: u64 = 0, detours: u64 = 0, letters: u64 = 0
     /// Nanoseconds inside the renderer, of those for hashes and untiling, and at the ends of frames.
     time: u64 = 0, hashing: u64 = 0, untiling: u64 = 0, waited: u64 = 0
@@ -72,6 +72,14 @@ pub struct Gpu {
     /// Memory for what stays the same over many command buffers. It only fills up.
     store: Vec<Chunk> = []
     stored: u64 = 0
+    /// Chunks that were emptied for the store.
+    spare: Vec<Chunk> = []
+    /// The engine refused memory, so the store stays small from then on. It did in this frame, and the store is full.
+    thrifty: bool = false
+    refusal: bool = false
+    full: bool = false
+    /// This frame's commands use all memory there is for what they read.
+    starved: bool = false
     variants: Vec<Variant> = []
     /// Output that guest memory lacks, and where output goes.
     results: Vec<Output> = []
@@ -164,6 +172,42 @@ fn Gpu.retire(mut g: Gpu, object: u64) needs { Engine } {
     if object != 0 { Engine.release(object, g.serial) }
 }
 
+/// What memory that the engine refused is called at the start of a reason.
+const REFUSED: str = "no memory"
+
+/// Memory from the engine. After a refusal caches give way at the end of the frame.
+fn Gpu.buffer(mut g: Gpu, size: u64, shared: bool) -> Place needs { Engine } fails { Unsupported } {
+    let .Some(made) = Engine.buffer(size, shared) else { g.refusal = true; fail Unsupported { reason: "$REFUSED for a buffer" } }
+    made
+}
+
+/// A chunk that the GPU is done with, other than the one in use. Waits for that if it must.
+fn Gpu.old_chunk(g: Gpu, size: u64) -> Option<u64> needs { Engine } {
+    let found: Option<u64> = .None
+    for i in 0..g.chunks.len() {
+        if g.chunks[i].len < size || g.chunks[i].serial >= g.serial { continue }
+        if found is .Some(k) && g.chunks[k].serial <= g.chunks[i].serial { continue }
+        found = .Some(i)
+    }
+    if found is .Some(i) { Engine.wait(g.chunks[i].serial) }
+    found
+}
+
+/// Give up what is not in use. No submission is under way, and none of this frame's places are needed any more.
+fn Gpu.make_room(mut g: Gpu) needs { Engine } {
+    Engine.wait(g.serial)
+    let size: u64 = 0
+    for c in g.spare { size += c.len }
+    for c in std.mem.take(mut g.store) {
+        size += c.len
+        if size <= SMALL_STORE { g.spare.push(Chunk { serial: 0, ..c }) } else { Engine.release(c.object, 0) }
+    }
+    g.stored = 0
+    g.placed.clear()
+    g.lists.clear()
+    g.full = false
+}
+
 /// Room for `size` bytes that the present command buffer reads.
 fn Gpu.room(mut g: Gpu, size: u64) -> Place needs { Engine } fails { Unsupported } {
     let _ = g.commands()
@@ -176,9 +220,15 @@ fn Gpu.room(mut g: Gpu, size: u64) -> Place needs { Engine } fails { Unsupported
         }
         if found is .Some(i) { g.chunk = i } else {
             let len = std.num.max(size, CHUNK)
-            let .Some(made) = Engine.buffer(len, true) else { fail Unsupported { reason: "no memory for a buffer" } }
-            g.chunk = g.chunks.len()
-            g.chunks.push(Chunk { object: made.object, address: made.address, len, serial: 0 })
+            try {
+                let made = g.buffer(len, true)?
+                g.chunk = g.chunks.len()
+                g.chunks.push(Chunk { object: made.object, address: made.address, len, serial: 0 })
+            } catch { Unsupported { reason } => {
+                let old = g.old_chunk(size)
+                if old.is_none() { g.starved = true }
+                g.chunk = old ?? no<u64>(reason)?
+            } }
         }
         at = 0
     }
@@ -202,9 +252,11 @@ const LARGE: u32 = 2048
 
 /// With more than this in the store everything starts anew.
 const STORE: u64 = 256 << 20
+/// The same where memory is scarce.
+const SMALL_STORE: u64 = 64 << 20
 
-/// Room that keeps its bytes.
-fn Gpu.keep(mut g: Gpu, size: u64) -> Place needs { Engine } fails { Unsupported } {
+/// Room that keeps its bytes, unless the store is full and has to stay small.
+fn Gpu.keep(mut g: Gpu, size: u64) -> Option<Place> needs { Engine } {
     let _ = g.commands()
     if g.stored > STORE {
         for i in 0..g.store.len() { let object = g.store[i].object; g.retire(object) }
@@ -215,15 +267,22 @@ fn Gpu.keep(mut g: Gpu, size: u64) -> Place needs { Engine } fails { Unsupported
     }
     let n = g.store.len()
     if n == 0 || g.store[n - 1].serial + size > g.store[n - 1].len {
-        let len = std.num.max(size, CHUNK)
-        let .Some(made) = Engine.buffer(len, true) else { fail Unsupported { reason: "no memory for a buffer" } }
-        g.store.push(Chunk { object: made.object, address: made.address, len, serial: 0 })
-        g.stored += len
+        if g.full { return .None }
+        if g.spare.find_index({ c => c.len >= size }) is .Some(i) {
+            g.store.push(g.spare[i])
+            let _ = try g.spare.swap_remove(i)
+        } else {
+            let len = std.num.max(size, CHUNK)
+            let made: Option<Place> = if g.thrifty && g.stored + len > SMALL_STORE { .None } else { (try g.buffer(len, true)).ok() }
+            let .Some(own) = made else { g.full = true; return .None }
+            g.store.push(Chunk { object: own.object, address: own.address, len, serial: 0 })
+        }
+        g.stored += g.store[n].len
         n += 1
     }
     let c = g.store[n - 1]
     g.store[n - 1].serial = (c.serial + size + 255) & ~255
-    Place { object: c.object, offset: c.serial, address: c.address + c.serial }
+    .Some(Place { object: c.object, offset: c.serial, address: c.address + c.serial })
 }
 
 /// A copy of guest memory. Draws share it while nothing writes there.
@@ -237,10 +296,11 @@ fn Gpu.place_memory(mut g: Gpu, mut memory: cafe.Memory, base: u32, size: u32, l
         if p.seen == seen && (p.kept || p.serial == g.serial && g.command != 0) { return p.place }
         again = p.seen == seen
     }
-    let place = if again { g.keep(std.num.max(size.to_u64(), least))? } else { g.place(memory.span(base, size), least)? }
-    if again { let _ = Bytes.put(place.address, memory.span(base, size), size.to_u64()) }
+    let stays: Option<Place> = if again { g.keep(std.num.max(size.to_u64(), least)) } else { .None }
+    let place = stays ?? g.place(memory.span(base, size), least)?
+    if stays.is_some() { let _ = Bytes.put(place.address, memory.span(base, size), size.to_u64()) }
     if g.placed.len() >= 65536 { g.placed.clear() }
-    g.placed.insert(key, Placed { serial: g.serial, seen, kept: again, place })
+    g.placed.insert(key, Placed { serial: g.serial, seen, kept: stays.is_some(), place })
     place
 }
 
