@@ -5,7 +5,8 @@ import {
 import {
     combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
 } from "./display-settings.mjs";
-import { CodeLoader } from "./code-loader.mjs";
+import { CodeLoader, markOf } from "./code-loader.mjs";
+import { PackLoader } from "./packs.mjs";
 import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { HID_REPORT, hidRing } from "./hid-ring.mjs";
@@ -14,15 +15,14 @@ import { openStorage, temporaryStorage } from "./storage.mjs";
 import {
     ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED,
     REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
-    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, writeAudio,
+    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, startStep, writeAudio,
 } from "./shared.mjs";
 
 let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
-const codes = new Map();
-const warmed = new WeakSet();
+const warmed = new Set();
 const failedModules = new Set();
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -45,6 +45,7 @@ function present(run) {
     outstandingField = true;
     if (!run.firstFrame) {
         run.firstFrame = performance.now() - run.started;
+        startStep("first picture");
         postMessage({ type: "first-frame", ms: run.firstFrame });
     }
     // Keep the last raw interlaced field while waiting for the page to paint.
@@ -188,12 +189,17 @@ const hasPlay = () => build.playStart || build.playModule;
 // A game that was built in the browser has no other build. A small game has all its code in the first file.
 const hasStart = settings => build.playStart && (settings.play === true || build.play);
 const startsSmall = settings => hasStart(settings) && build.playCode;
+const hasPacks = settings => hasStart(settings) && build.playPacks;
 
-function moduleFor(settings) {
+function fileFor(settings) {
     // Sites of earlier versions have one file for Play.
-    const [key, file] = hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
+    return hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
         : build.playModule && settings.play === true ? [build.playModule, "rewiind-game-play.wasm"]
         : [build.module, "rewiind-game.wasm"];
+}
+
+function moduleFor(settings) {
+    const [key, file] = fileFor(settings);
     if (!modules.has(key)) {
         const promise = compile(key, file, failedModules.has(key));
         modules.set(key, promise);
@@ -247,6 +253,8 @@ async function putCode(run) {
         run.completing = false;
     }
     run.complete = true;
+    // The first file is large, and only a new start needs it again. The browser's own cache has it for that.
+    modules.delete(build.playStart);
     if (!run.ended) postMessage({ type: "complete", ms: performance.now() - started });
     return true;
 }
@@ -261,6 +269,55 @@ function codeFailed(error) {
     });
 }
 
+// A large game has packs of its code in the place of the second file.
+const packFolder = () => new URL("packs/", self.location.href).href;
+const LATE = "Some of the game's code is still on its way, so the game runs slowly for now.";
+let packs;
+
+/** The packs of the build with this mark, or of any as long as no first file said which one it is. */
+function openPacks(mark) {
+    if (packs && (packs.failed || mark !== undefined && packs.mark !== undefined && packs.mark !== mark)) closePacks();
+    packs ??= new PackLoader(() => new Worker("./pack-worker.mjs", { type: "module" }), { folder: packFolder(), key: build.playPacks }, packNews);
+    if (mark !== undefined) packs.belongTo(mark);
+    return packs;
+}
+
+function closePacks() {
+    packs?.close();
+    packs = undefined;
+}
+
+function packNews({ late, failed, otherBuild }) {
+    if (failed !== undefined) {
+        console.warn("the game's code", failed);
+        if (otherBuild) forgetModule(build.playStart);
+        if (current?.packs) postMessage({
+            type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${failed}`,
+        });
+    } else if (current?.packs) postMessage({ type: "notice", message: late ? LATE : "The game's code is here now." });
+}
+
+/** Before a step: puts in what came, and asks for what the game got to. */
+function exchangePacks(run) {
+    const { arrived } = run.packs;
+    if (run.brought < arrived.length) {
+        const more = arrived.slice(run.brought);
+        run.brought = arrived.length;
+        try {
+            run.machine.bring(more);
+        } catch (error) {
+            console.warn("the game's code", error);
+        }
+    }
+    const wanted = run.machine.wanted();
+    if (wanted.length) run.packs.want(wanted);
+    // Once the game shows its first pictures, there is time for what it does not need yet.
+    if (!run.goesAhead && !run.hurrying && run.machine.metric(3) > 0) {
+        run.goesAhead = true;
+        run.packs.goAhead();
+    }
+}
+
 function forgetModule(key) {
     modules.delete(key);
     failedModules.add(key);
@@ -270,8 +327,7 @@ function forgetModule(key) {
     }).catch(() => {});
 }
 
-function storedSettings() {
-    const saved = storage.settings;
+function storedSettings(saved = storage.settings) {
     if (build.play) return { ...saved, play: true };
     // A site can be republished without its Play binary. Do not apply a
     // persisted Play selection to an exact or standalone fast-float module.
@@ -548,6 +604,7 @@ async function resumeOnce(run) {
     }
     try {
         load(run, file.bytes, true);
+        startStep("place loaded");
         // Keep the state in memory only for a possible early graphics retry.
         if (run.canRetry) run.resumed = { bytes: file.bytes, id: file.id, place: file.place };
         postMessage({ type: "states-status", status: "Resumed where you left off." });
@@ -609,6 +666,18 @@ function retrySoftware(failed) {
     return start();
 }
 
+/** Gets the module of a new start while the old run goes on. If that fails, the old run stays, and the player reads why. */
+async function canRestart(next = settings) {
+    if (!current) return true;
+    try {
+        await moduleFor(next);
+        return true;
+    } catch (error) {
+        postMessage({ type: "notice", message: `The game could not start again, so it goes on as before. Check your connection and try again. ${error.message}` });
+        return false;
+    }
+}
+
 async function start(nextFiles, nextOptions, nextDisc, edit) {
     try {
         await launch(nextFiles, nextOptions, nextDisc, edit);
@@ -661,7 +730,13 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     for (const key of [...Object.keys(display), "pointer_calibrations", "display_overrides", "display_preferences_migrated", ...pageSettings]) {
         delete emulationSettings[key];
     }
-    const [{ module, ...timing }] = await Promise.all([moduleFor(runSettings), source.ready]);
+    if (hasPacks(runSettings)) openPacks();
+    else closePacks();
+    startStep("waits for the code and the disc");
+    const code = moduleFor(runSettings), disc = source.ready;
+    code.then(() => startStep("code ready"), () => {});
+    disc?.then(() => startStep("disc ready"), () => {});
+    const [{ module, ...timing }] = await Promise.all([code, disc]);
     postMessage({ type: "compiled", ...timing });
     const { capability, console, unpaced, captureSelected, ...machineOptions } = run.options;
     run.machine = await instantiate(module, source, {
@@ -670,15 +745,21 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         card: !options.capture && console === "GameCube", display_aspect: false,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
+    startStep("machine made");
     if (startsSmall(runSettings)) {
         run.small = true;
         if (options.capture) {
             // A capture has to run the same each time.
-            await codeLoader.get(codeAddress(), module);
+            await codeLoader.get(codeAddress(), markOf(module));
             await putCode(run);
         } else if (codeLoader.module) await putCode(run).catch(error => console.warn("the game's code", error));
-        else bringCode(module);
+        else bringCode(markOf(module));
     } else codeLoader.cancel();
+    if (hasPacks(runSettings)) {
+        run.packs = openPacks(markOf(module));
+        run.brought = 0;
+        if (options.capture) await run.packs.wantAll();
+    }
     run.coreHz = run.machine.metric(4);
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
@@ -703,7 +784,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     // It can have come since then.
     if (run.small && !run.complete) {
         if (codeLoader.module) putCode(run).catch(codeFailed);
-        else bringCode(module);
+        else bringCode(markOf(module));
     }
     const mode = ["exact", "play", "custom"][run.machine.metric(5)];
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
@@ -711,6 +792,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     // Guest pacing shows fields by the guest's clock from the first one on, which must not run ahead.
     run.hurrying = gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
+    startStep("runs");
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
     if (discardResume) {
         discardResume = false;
@@ -722,24 +804,28 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     }
     if (!options.capture) await resumeOnce(run);
     schedule();
-    // Let the active instance compile its hot code before filling in cold
-    // profile targets. Use guest progress so pauses and load speed do not
-    // advance the warm-up. This delay applies to every profiled Play build.
-    if (mode === "play" && !warmed.has(module)) {
-        function trigger() {
-            if (current !== run) return;
-            if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
-                setTimeout(trigger, 100);
-                return;
-            }
-            warmProfile(run, module, codeLoader.module);
-        }
-        setTimeout(trigger, 1000);
-    }
+    if (mode === "play") warmLater(run, module, fileFor(runSettings)[0]);
 }
 
-function warmProfile(run, module, code) {
-    if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
+// Let the active instance compile its hot code before filling in cold
+// profile targets. Use guest progress so pauses and load speed do not
+// advance the warm-up. This delay applies to every profiled Play build.
+// Only such a one keeps its module for it.
+function warmLater(run, module, key) {
+    // With packs, the code of a profile may not be there.
+    if (run.packs || warmed.has(key) || !run.machine.warms()) return;
+    function trigger() {
+        if (current !== run) return;
+        if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
+            setTimeout(trigger, 100);
+            return;
+        }
+        warmProfile(run, module, codeLoader.module, key);
+    }
+    setTimeout(trigger, 1000);
+}
+
+function warmProfile(run, module, code, key) {
     let worker;
     try {
         worker = new Worker("./warm-worker.mjs", { type: "module" });
@@ -748,7 +834,7 @@ function warmProfile(run, module, code) {
             run.warmer = undefined;
         };
         worker.onmessage = () => {
-            warmed.add(module);
+            warmed.add(key);
             finish();
         };
         worker.onmessageerror = finish;
@@ -866,6 +952,7 @@ function tick(run) {
             if (run.options.gpu) graphics.submit(APPLY_DISPLAY, new Uint8Array());
             else run.pendingPolicy = display;
         }
+        if (run.packs) exchangePacks(run);
         const slice = performance.now();
         let cycle, now;
         do {
@@ -968,6 +1055,7 @@ async function handle(data) {
             try {
                 if (site) scope = await siteScope(new URL("../../", self.location.href));
                 storageScope ??= scope;
+                startStep("opens the saves");
                 storage = await openStorage(storageScope, build.scope, build);
             } catch (error) {
                 storage = temporaryStorage(storageScope, build.scope);
@@ -1005,6 +1093,7 @@ async function handle(data) {
                 pendingResume = { bytes: earlier, place: true, displaced: pendingResume?.bytes };
                 resumeNotice = undefined;
             }
+            startStep("saves and place read");
             reportStates();
             // Report a compile failure from the start attempt. A failed warmup can be retried.
             moduleFor(settings);
@@ -1017,6 +1106,7 @@ async function handle(data) {
             if (current) stopRetrying(current);
             break;
         case "graphics-drawn":
+            startStep("first picture");
             if (current?.hurrying) stopHurrying(current);
             break;
         case "graphics-failed":
@@ -1050,9 +1140,13 @@ async function handle(data) {
             await start(data.files, data.options, data.disc).catch(runError);
             break;
         case "reset":
-            await start().catch(runError);
+            if (await canRestart()) await start().catch(runError);
             break;
         case "settings":
+            if (!await canRestart(storedSettings(data.settings))) {
+                reportSettings();
+                break;
+            }
             if (current) stop(current);
             storage?.setSettings(data.settings);
             storage?.commit();
@@ -1130,6 +1224,7 @@ async function handle(data) {
             break;
         case "import":
             if (!storage?.import) throw new Error("Storage import is unavailable.");
+            if (!await canRestart()) break;
             if (current) stop(current);
             storage.import(data.data);
             storage.commit();

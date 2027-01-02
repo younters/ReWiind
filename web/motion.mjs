@@ -169,30 +169,39 @@ export class WheelTurn {
     #last = -Infinity;
     #notch = false;
     #alone;
+    #owed = 0;
 
     constructor(changed) {
         this.#changed = changed;
     }
 
-    // Some browsers tell a slow step of a wheel as a few points. Fingers on a trackpad send a stream of events, so a
-    // step is one that stands alone, and it is filled up once nothing has followed it.
+    // Some browsers tell a wheel's step in points too: a slow one as a few, and others as 40. Fingers on a trackpad send a
+    // stream of events, so a step is one that stands alone. Until that is sure, it turns by no more than either says.
     add(event) {
-        const turn = wheelTurn(event), quiet = event.timeStamp - this.#last;
+        const { turn, whole } = wheelTurn(event), quiet = event.timeStamp - this.#last;
         const first = quiet >= (this.#notch ? FOLLOWS_MS : ALONE_MS);
+        const step = whole || (Math.abs(turn) < NOTCH ? Math.sign(turn) * NOTCH : turn);
         clearTimeout(this.#alone);
         this.#last = event.timeStamp;
         this.#notch = false;
-        this.#by(turn);
-        if (!first || Math.abs(turn) < LEAST_STEP || Math.abs(turn) >= NOTCH) return;
+        this.#by(this.#owed);
+        this.#owed = 0;
+        if (!first || Math.abs(turn) < LEAST_STEP || step === turn) return this.#by(turn);
+        const sure = Math.abs(turn) < Math.abs(step) ? turn : step;
+        this.#by(sure);
+        this.#owed = turn - sure;
         this.#alone = setTimeout(() => {
             this.#notch = true;
-            this.#by(Math.sign(turn) * NOTCH - turn);
+            this.#owed = 0;
+            if (step === sure) return;
+            this.#by(step - sure);
             this.#changed();
         }, FOLLOWS_MS);
     }
 
     clear() {
         clearTimeout(this.#alone);
+        this.#owed = 0;
         this.degrees = 0;
     }
 
@@ -201,16 +210,24 @@ export class WheelTurn {
     }
 }
 
+// `turn` is in degrees, and `whole` too if the event can also be a wheel's whole steps.
 function wheelTurn(event) {
     // Firefox tells lines only to a page that asks for the mode first.
     const mode = event.deltaMode;
+    let whole = 0;
     const along = (delta, steps = 0) => {
-        // A wheel goes in whole steps of 120, and a trackpad in points.
-        if (steps && steps % 120 === 0) return NOTCH * steps / 120;
+        // `steps` has 120 for each step of a wheel, and 3 for each point of a trackpad. So a wheel with 40 points a step
+        // looks like a trackpad.
+        if (steps && steps % 120 === 0) {
+            const turn = NOTCH * steps / 120;
+            if (Math.abs(steps) !== 3 * Math.abs(delta)) return turn;
+            whole += turn;
+        }
         if (!delta || !mode) return delta ? -delta : 0;
         return -Math.sign(delta) * Math.max(NOTCH, Math.abs(delta) * (mode === 1 ? NOTCH / 3 : MOST_ROLL));
     };
-    return along(event.deltaX, event.wheelDeltaX) + along(event.deltaY, event.wheelDeltaY);
+    const turn = along(event.deltaX, event.wheelDeltaX) + along(event.deltaY, event.wheelDeltaY);
+    return { turn, whole };
 }
 
 // A follower exists while its target does; it starts at rest when the target appears.

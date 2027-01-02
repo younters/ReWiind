@@ -1,0 +1,556 @@
+/// Packs: the code that the first file of a large game lacks, in many small files (docs/web.md).
+///
+/// The regions that are not in the first file are cut, in the order of their numbers and so of their addresses, into pieces
+/// of about `PIECE` bytes, and these into packs of about `PACK` bytes, a file each. The page joins the pieces that the game wants
+/// at the same time to one module, which shares the memory, the table and the globals of the first file, and has its regions in the entries of
+/// the table where the first file has what stands in for them. So the page brings code into the running game by making an
+/// instance, between two slices. Calls inside the first file and inside a piece are direct. All others go through the table, which has the region
+/// or what stands in for it.
+///
+/// A region without a direct function stays in the first file, since nothing would call it through the table.
+namespace recompiler.start
+
+/// The bytes of code in a piece. A longer region has one of its own.
+pub const PIECE: u64 = 32_000
+/// The bytes of code in a pack. A site can have only so many files.
+pub const PACK: u64 = 256_000
+/// A game gets packs if the first file lacks this many bytes of code. One file is the better way for less.
+pub const PACKS_FROM: u64 = 100_000_000
+/// What a module of pieces imports, and the beginning of the names under which the first file has all but the memory.
+priv const SHARED: str = "pack"
+/// How many other pieces the index names for each, those that it calls most.
+priv const NEAR: u64 = 8
+
+/// How a game is cut.
+pub struct Plan {
+    mark: Vec<u8>
+    found: recompiler.hints.Found
+    /// The piece of each region by its number, or 0 for the first file.
+    homes: Vec<u32>
+    /// The functions in each piece, counted as in `Linked.bodies`, from piece 1 on.
+    members: Vec<Vec<u64>>
+    /// The place of each function in its piece.
+    places: Vec<u32>
+    /// The entry in the table of each function, or 0.
+    slots: Vec<u32>
+    /// The type of each function, also of those that the module imports.
+    types: Vec<u32>
+    /// The first piece of each pack, and the one after the last.
+    packs: Vec<u32>
+    /// Those that regions in pieces call and that are no regions, and the place of each in this list.
+    shared: Vec<u32>
+    shared_places: Vec<Option<u32>>
+    /// The type and the kind of each global.
+    globals: Vec<[u8; 2]>
+    /// The pieces that each calls most, and first those for the first file.
+    near: Vec<Vec<u32>>
+}
+
+/// How many pieces there are. The first is 1.
+pub fn Plan.count(p: Plan) -> u32 { (p.members.len() - 1).to_u32() }
+
+/// The first piece of each pack, and the one after the last.
+pub fn Plan.packs(p: Plan) -> [u32] { p.packs }
+
+@derive(Copy)
+priv enum Item {
+    Call(u32)
+    /// A call in the place of a return.
+    Leave(u32)
+    /// A constant, and how many bytes it takes.
+    Word(u32, u64)
+    /// Does nothing. Only `recompiler.hints` reads it.
+    Mark
+    Other
+}
+
+priv fn recompiler.hints.Reader.item(mut r: recompiler.hints.Reader) -> Item fails { recompiler.hints.Bad } {
+    let opcode = r.byte()?
+    match opcode {
+        0x01 => return .Mark
+        0x00 | 0x05 | 0x0b | 0x0f => {}
+        0x02 | 0x03 | 0x04 | 0x0c | 0x0d => { let _ = r.leb()? }
+        0x0e => { for _ in 0..r.leb()? + 1 { let _ = r.leb()? } }
+        0x10 => return .Call((r.leb()? & 0xffff_ffff).to_u32())
+        0x12 => return .Leave((r.leb()? & 0xffff_ffff).to_u32())
+        0x11 | 0x13 => {
+            let _ = r.leb()?
+            let _ = r.leb()?
+        }
+        0x41 => {
+            let from = r.at
+            return .Word((r.leb()? & 0xffff_ffff).to_u32(), r.at - from)
+        }
+        _ => r.operands(opcode)?
+    }
+    .Other
+}
+
+/// A reader of a body behind its variables.
+priv fn code_of(body: [u8]) -> recompiler.hints.Reader fails { recompiler.hints.Bad } {
+    let r = recompiler.hints.Reader { bytes: body, at: 0 }
+    for _ in 0..r.leb()? {
+        let _ = r.leb()?
+        let _ = r.leb()?
+    }
+    r
+}
+
+/// An `i32.const`.
+priv fn push_word(mut out: Vec<u8>, value: u32) {
+    out.push(0x41)
+    let left = value.to_i64()
+    if value >= 0x8000_0000 { left -= 0x1_0000_0000 }
+    loop {
+        let low = (left & 0x7f).to_u8()
+        left >>= 7
+        if left == 0 && low & 0x40 == 0 || left == -1 && low & 0x40 != 0 {
+            out.push(low)
+            return
+        }
+        out.push(low | 0x80)
+    }
+}
+
+priv fn Linked.body(l: Linked, module: [u8], at: u64) -> [u8] { module[l.bodies[at].from..l.bodies[at].end] }
+
+/// The region of a function, if it is one.
+priv fn Linked.region_at(l: Linked, function: u32) -> Option<u32> {
+    if function < l.imported { return .None }
+    l.kinds[(function - l.imported).to_u64()].region()
+}
+
+/// The entries of the table by function, with those that the module imports.
+priv fn Linked.read_slots(l: Linked, module: [u8]) -> Vec<u32> fails { recompiler.hints.Bad } {
+    let slots: Vec<u32> = Vec.filled(l.bodies.len(), 0)
+    let .Some(own) = l.part(9) else { fail bad("no table") }
+    let r = recompiler.hints.Reader { bytes: module[..own.end], at: own.from }
+    for _ in 0..r.leb()? {
+        if r.leb()? != 0 { fail bad("table entries of an unknown kind") }
+        let first = r.constant()?
+        for entry in 0..r.leb()? {
+            let function = r.leb()?
+            if function < l.imported.to_u64() { continue }
+            if function - l.imported.to_u64() >= slots.len() { fail bad("a table entry of no function") }
+            slots[function - l.imported.to_u64()] = (first + entry).to_u32()
+        }
+    }
+    slots
+}
+
+/// The types of all functions, first of those that the module imports.
+priv fn Linked.read_types(l: Linked, module: [u8]) -> Vec<u32> fails { recompiler.hints.Bad } {
+    let types: Vec<u32> = []
+    if l.part(2) is .Some(own) {
+        let r = recompiler.hints.Reader { bytes: module[..own.end], at: own.from }
+        for _ in 0..r.leb()? {
+            let _ = r.sized()?
+            let _ = r.sized()?
+            if r.byte()? != 0 { fail bad("an import that is not a function") }
+            types.push(r.leb()?.to_u32())
+        }
+    }
+    let .Some(own) = l.part(3) else { fail bad("no functions") }
+    let r = recompiler.hints.Reader { bytes: module[..own.end], at: own.from }
+    for _ in 0..r.leb()? { types.push(r.leb()?.to_u32()) }
+    if types.len() != l.imported.to_u64() + l.bodies.len() { fail bad("functions without a type") }
+    types
+}
+
+priv fn Linked.read_globals(l: Linked, module: [u8]) -> Vec<[u8; 2]> fails { recompiler.hints.Bad } {
+    let out: Vec<[u8; 2]> = []
+    let .Some(own) = l.part(6) else { return out }
+    let r = recompiler.hints.Reader { bytes: module[..own.end], at: own.from }
+    for _ in 0..r.leb()? {
+        out.push([r.byte()?, r.byte()?])
+        let _ = r.constant()?
+    }
+    out
+}
+
+/// What a module has of memories or tables, without their count, which has to be one.
+priv fn Linked.only(l: Linked, module: [u8], id: u8) -> Span fails { recompiler.hints.Bad } {
+    let .Some(own) = l.part(id) else { fail bad("no memory or no table") }
+    let r = recompiler.hints.Reader { bytes: module[..own.end], at: own.from }
+    if r.leb()? != 1 { fail bad("more than one memory or table") }
+    Span { from: r.at, end: own.end }
+}
+
+/// Cuts the regions that are not `chosen` into pieces of `size` bytes of code, and packs of `most` bytes.
+pub fn Linked.plan(l: Linked, module: [u8], chosen: [bool], size: u64, most: u64) -> Plan fails { recompiler.hints.Bad } {
+    let slots = l.read_slots(module)?
+    let functions: Vec<Vec<u64>> = Vec.filled(l.sizes.len(), [])
+    // Which regions can be called through the table, and so can be elsewhere.
+    let free: Vec<bool> = Vec.filled(l.sizes.len(), false)
+    let bound: Vec<bool> = Vec.filled(l.sizes.len(), false)
+    for at in 0..l.kinds.len() {
+        let .Some(number) = l.kinds[at].region() else { continue }
+        functions[number.to_u64()].push(at)
+        if l.kinds[at] is .Direct(_) { free[number.to_u64()] = true }
+        if slots[at] == 0 { bound[number.to_u64()] = true }
+    }
+    let count = std.bytes.load_u32_le(module, l.away.from - 4).to_u64()
+    for number in 1..count {
+        if number >= l.sizes.len() || l.sizes[number] == 0 { fail bad("region $number of the game is in no file") }
+    }
+    let homes: Vec<u32> = Vec.filled(l.sizes.len(), 0)
+    let members: Vec<Vec<u64>> = [[]]
+    let places: Vec<u32> = Vec.filled(l.bodies.len(), 0)
+    let taken = size
+    let packs: Vec<u32> = []
+    let filled: u64 = 0
+    for number in 1..l.sizes.len() {
+        if number < chosen.len && chosen[number] || !free[number] || bound[number] { continue }
+        if members.len() == 1 || taken + l.sizes[number] > size {
+            if packs.is_empty() || filled >= most {
+                packs.push(members.len().to_u32())
+                filled = 0
+            }
+            members.push([])
+            taken = 0
+        }
+        taken += l.sizes[number]
+        filled += l.sizes[number]
+        let piece = members.len() - 1
+        homes[number] = piece.to_u32()
+        for at in functions[number] {
+            places[at] = members[piece].len().to_u32()
+            members[piece].push(at)
+        }
+    }
+    packs.push(members.len().to_u32())
+    let plan = Plan {
+        mark: pair_section(module), found: recompiler.hints.find(module)?, homes, members, places, slots, types: l.read_types(module)?, packs
+        shared: [], shared_places: Vec.filled(l.imported.to_u64() + l.bodies.len(), .None), globals: l.read_globals(module)?, near: []
+    }
+    l.read_calls(module, mut plan)?
+    plan
+}
+
+/// Notes what pieces call: what they share, and the pieces near each.
+priv fn Linked.read_calls(l: Linked, module: [u8], mut p: Plan) fails { recompiler.hints.Bad } {
+    let counts: Vec<u32> = Vec.filled(p.members.len(), 0)
+    for piece in 0..p.members.len() {
+        let called: Vec<u32> = []
+        let most = if piece == 0 { l.bodies.len() } else { p.members[piece].len() }
+        for at in 0..most {
+            let own = if piece == 0 { at } else { p.members[piece][at] }
+            if piece == 0 && p.home(l, l.imported + at.to_u32()) != 0 { continue }
+            let body = l.body(module, own)
+            let r = code_of(body)?
+            while r.at < body.len {
+                let function = match r.item()? { .Call(function) | .Leave(function) => function, _ => continue }
+                if function.to_u64() >= p.types.len() { fail bad("a call of no function") }
+                let home = p.home(l, function).to_u64()
+                if home != 0 {
+                    if home == piece { continue }
+                    if counts[home] == 0 { called.push(home.to_u32()) }
+                    counts[home] += 1
+                } else if piece != 0 && l.region_at(function).is_none() && p.shared_places[function.to_u64()].is_none() {
+                    p.shared_places[function.to_u64()] = .Some(p.shared.len().to_u32())
+                    p.shared.push(function)
+                }
+            }
+        }
+        called.sort_by_key { other => (0xffff_ffffu32 - counts[other.to_u64()], other) }
+        for other in called { counts[other.to_u64()] = 0 }
+        // The first file is as large as a thousand pieces, so all near it count.
+        if piece != 0 && called.len() > NEAR { called.truncate(NEAR) }
+        p.near.push(called)
+    }
+}
+
+/// The piece of a function, or 0.
+priv fn Plan.home(p: Plan, l: Linked, function: u32) -> u32 {
+    if l.region_at(function) is .Some(number) { p.homes[number.to_u64()] } else { 0 }
+}
+
+/// Branch hints for some functions of a file, whose bodies may be changed.
+priv struct HintList { functions: u64, bytes: Vec<u8> }
+
+priv fn HintList.section(h: HintList) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    recompiler.hints.write_leb(mut bytes, recompiler.hints.SECTION.len())
+    bytes.push_str(recompiler.hints.SECTION)
+    recompiler.hints.write_leb(mut bytes, h.functions)
+    bytes.push_bytes(h.bytes)
+    let out: Vec<u8> = []
+    push_part(mut out, 0, bytes)
+    out
+}
+
+/// Writes a body for a piece, or with 0 for the first file, with its length. Its number there is `function`. `sites` gets where calls
+/// inside the piece name a function.
+priv fn Linked.write_body(l: Linked, module: [u8], p: Plan, piece: u32, at: u64, function: u32, mut out: Vec<u8>, mut hints: HintList, mut sites: Vec<u64>) fails { recompiler.hints.Bad } {
+    let body = l.body(module, at)
+    let marks = recompiler.hints.Reader { bytes: p.found.of(l.imported + at.to_u32()), at: 0 }
+    let left: u64 = 0
+    let marked: u64 = body.len
+    if marks.bytes.len > 0 {
+        let _ = marks.leb()?
+        left = marks.leb()?
+        hints.functions += 1
+        recompiler.hints.write_leb(mut hints.bytes, function.to_u64())
+        recompiler.hints.write_leb(mut hints.bytes, left)
+        marked = marks.leb()?
+    }
+    let r = code_of(body)?
+    let code: Vec<u8> = Vec.with_capacity(body.len + 16)
+    // What is not written yet.
+    let from: u64 = 0
+    while r.at < body.len {
+        let start = r.at
+        let item = r.item()?
+        if item is .Other && start != marked { continue }
+        code.push_bytes(body[from..start])
+        from = r.at
+        if start == marked {
+            recompiler.hints.write_leb(mut hints.bytes, code.len())
+            hints.bytes.push(1)
+            let _ = marks.byte()?
+            hints.bytes.push(marks.byte()?)
+            left -= 1
+            marked = if left == 0 { body.len } else { marks.leb()? }
+        }
+        match item {
+            .Call(called) => p.write_call(l, piece, called, 0, mut code, mut sites)?
+            .Leave(called) => p.write_call(l, piece, called, 2, mut code, mut sites)?
+            // The linker leaves five bytes for each address.
+            .Word(value, length) => if length == 5 { push_word(mut code, value) } else { code.push_bytes(body[start..r.at]) }
+            .Mark => {}
+            .Other => code.push_bytes(body[start..r.at])
+        }
+    }
+    if left != 0 { fail bad("a branch hint without a branch") }
+    code.push_bytes(body[from..])
+    recompiler.hints.write_leb(mut out, code.len())
+    out.push_bytes(code)
+}
+
+/// A call, or with 2 as `way` one in the place of a return.
+priv fn Plan.write_call(p: Plan, l: Linked, piece: u32, function: u32, way: u8, mut out: Vec<u8>, mut sites: Vec<u64>) fails { recompiler.hints.Bad } {
+    let is_region = l.region_at(function).is_some()
+    if is_region && p.home(l, function) != piece {
+        let slot = p.slots[(function - l.imported).to_u64()]
+        if slot == 0 { fail bad("a region that is called has no entry in the table") }
+        push_word(mut out, slot)
+        out.push(0x11 + way)
+        recompiler.hints.write_leb(mut out, p.types[function.to_u64()].to_u64())
+        out.push(0)
+        return
+    }
+    out.push(0x10 + way)
+    if piece == 0 { recompiler.hints.write_leb(mut out, function.to_u64()) } else if is_region {
+        // The page adds what comes before the piece. Five bytes have room for any number.
+        sites.push(out.len())
+        let place = p.places[(function - l.imported).to_u64()]
+        for at in 0..5u32 { out.push((place >> (7 * at) & 0x7f).to_u8() | (if at < 4 { 0x80u8 } else { 0 })) }
+    } else {
+        let .Some(place) = p.shared_places[function.to_u64()] else { fail bad("a piece calls what it does not share") }
+        recompiler.hints.write_leb(mut out, place.to_u64())
+    }
+}
+
+/// The first file of a game with packs.
+pub fn Linked.first_of(l: Linked, module: [u8], p: Plan) -> Vec<u8> fails { recompiler.hints.Bad } {
+    let hints = HintList { functions: 0, bytes: [] }
+    let (bodies, sites): (Vec<u8>, Vec<u64>) = ([], [])
+    recompiler.hints.write_leb(mut bodies, l.bodies.len())
+    for at in 0..l.bodies.len() {
+        let function = l.imported + at.to_u32()
+        if p.home(l, function) != 0 { l.stand_in(l.kinds[at], mut bodies) } else { l.write_body(module, p, 0, at, function, mut bodies, mut hints, mut sites)? }
+    }
+    let exports: Vec<Vec<u8>> = [named([], "$SHARED.table", [1, 0])]
+    for at in 0..p.globals.len() { exports.push(numbered("$SHARED.g$at", 3, at)) }
+    for at in 0..p.shared.len() { exports.push(numbered("$SHARED.f$at", 0, p.shared[at].to_u64())) }
+    let here: Vec<bool> = [home == 0 for home in p.homes]
+    l.first_file(module, p.mark, here, hints.section(), bodies, exports)?
+}
+
+/// An export.
+priv fn numbered(name: str, kind: u8, number: u64) -> Vec<u8> {
+    let out = named([], name, [kind])
+    recompiler.hints.write_leb(mut out, number)
+    out
+}
+
+/// The beginning of each module that the page makes of pieces: the types, and what it shares with the first file.
+priv fn Linked.head(l: Linked, module: [u8], p: Plan) -> Vec<u8> fails { recompiler.hints.Bad } {
+    let out: Vec<u8> = []
+    out.push_bytes(module[..8])
+    push_part(mut out, 0, p.mark)
+    let .Some(types) = l.part(1) else { fail bad("no types") }
+    out.push_bytes(module[types.at..types.end])
+
+    let before: Vec<u8> = []
+    recompiler.hints.write_leb(mut before, SHARED.len())
+    before.push_str(SHARED)
+    let (memory, table) = (l.only(module, 5)?, l.only(module, 4)?)
+    let imports: Vec<Vec<u8>> = [named(before, "memory", [2]), named(before, "table", [1])]
+    imports[0].push_bytes(module[memory.from..memory.end])
+    imports[1].push_bytes(module[table.from..table.end])
+    for at in 0..p.globals.len() { imports.push(named(before, "g$at", [3, p.globals[at][0], p.globals[at][1]])) }
+    for at in 0..p.shared.len() {
+        let item = named(before, "f$at", [0])
+        recompiler.hints.write_leb(mut item, p.types[p.shared[at].to_u64()].to_u64())
+        imports.push(move item)
+    }
+    push_list(mut out, 2, imports)
+    out
+}
+
+/// What tells this build from others, as `index` names it.
+priv fn Plan.short_mark(p: Plan) -> [u8] { p.mark[p.mark.len() - 16..] }
+
+/// A piece, from 1 on: the mark, and for each function its type, its entry in the table, its branch hints without its number, where
+/// calls inside the piece name a function, each as the way from the one before, and the body. The page joins pieces (web/packs.mjs).
+pub fn Linked.piece(l: Linked, module: [u8], p: Plan, number: u32) -> Vec<u8> fails { recompiler.hints.Bad } {
+    let out: Vec<u8> = []
+    out.push_bytes(p.short_mark())
+    recompiler.hints.write_leb(mut out, p.members[number.to_u64()].len())
+    for at in p.members[number.to_u64()] {
+        recompiler.hints.write_leb(mut out, p.types[l.imported.to_u64() + at].to_u64())
+        recompiler.hints.write_leb(mut out, p.slots[at].to_u64())
+        let hints = HintList { functions: 0, bytes: [] }
+        let (body, sites): (Vec<u8>, Vec<u64>) = ([], [])
+        l.write_body(module, p, number, at, 0, mut body, mut hints, mut sites)?
+        // Without the number of the function, one byte here.
+        let marks = if hints.functions == 0 { hints.bytes[..0] } else { hints.bytes[1..] }
+        recompiler.hints.write_leb(mut out, marks.len)
+        out.push_bytes(marks)
+        recompiler.hints.write_leb(mut out, sites.len())
+        let before: u64 = 0
+        for site in sites {
+            recompiler.hints.write_leb(mut out, site - before)
+            before = site
+        }
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn listed(numbers: [u32]) -> str {
+    let words: Vec<str> = []
+    for number in numbers { words.push("$number") }
+    "[${std.text.join(words, ",")}]"
+}
+
+/// What the page has to know: the bytes of each piece in the packs, whose sizes `sizes` has by number, the regions of each, as pairs of a first
+/// number and a count, and the pieces near each. In these lists the first entry is the first file's.
+pub fn Linked.index(l: Linked, module: [u8], p: Plan, sizes: [u32]) -> str fails { recompiler.hints.Bad } {
+    let runs: Vec<Vec<u32>> = Vec.filled(p.members.len(), [])
+    for number in 1..p.homes.len() {
+        let home = p.homes[number].to_u64()
+        if home == 0 { continue }
+        let last = runs[home].len()
+        if last > 0 && runs[home][last - 2] + runs[home][last - 1] == number.to_u32() { runs[home][last - 1] += 1 } else {
+            runs[home].push(number.to_u32())
+            runs[home].push(1)
+        }
+    }
+    let packs: Vec<str> = []
+    for at in 1..p.packs.len() { packs.push(listed(sizes[p.packs[at - 1].to_u64()..p.packs[at].to_u64()])) }
+    let regions: Vec<str> = [listed(own) for own in runs]
+    let near: Vec<str> = [listed(own) for own in p.near]
+    let (packs, regions, near) = (std.text.join(packs, ","), std.text.join(regions, ","), std.text.join(near, ","))
+    "{\"mark\":\"${std.enc.hex_str(p.short_mark())}\",\"head\":\"${std.enc.hex_str(l.head(module, p)?)}\",\"shared\":${p.shared.len()},\"packs\":[$packs],\"regions\":[$regions],\"near\":[$near]}\n"
+}
+
+/// Regions 1 to 4, of which 4 has no direct function. Region 1 calls 2. Region 2 calls 3, 1 and the runtime, and then 3 again. Region 3 calls the runtime.
+priv fn packed_module() -> Vec<u8> {
+    let module: Vec<u8> = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+    push_list(mut module, 1, [[0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f], [0x60, 4, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f]])
+    push_list(mut module, 2, [named([1, 'm'], "f", [0, 1])])
+    push_list(mut module, 3, [[1], [0], [0], [0], [0], [1]])
+    push_list(mut module, 4, [[0x70, 0, 9]])
+    push_list(mut module, 5, [[0, 2]])
+    push_list(mut module, 6, [[0x7f, 0, 0x41, 0x90, 8, 0x0b]])
+    push_list(mut module, 7, [named([], AWAY, [3, 0])])
+    // Only the direct functions of regions, and the function of region 4, at entry 1 on.
+    push_list(mut module, 9, [[0, 0x41, 1, 0x0b, 4, 3, 4, 5, 6]])
+    let bodies: Vec<Vec<u8>> = [
+        [3, 0, 0x00, 0x0b], [3, 0, 0x00, 0x0b]
+        [5, 0, 0x10, 4, 0x1a, 0x0b]
+        // A branch to a rare path behind what gets shorter and longer: a constant of five bytes and a call.
+        [21, 0, 0x41, 0x80, 0x81, 0x80, 0x80, 0, 0x10, 5, 0x04, 0x40, 0x01, 0x00, 0x0b, 0x10, 3, 0x10, 0, 0x12, 5, 0x0b]
+        [4, 0, 0x10, 0, 0x0b]
+        [3, 0, 0x00, 0x0b]
+    ]
+    push_list(mut module, 10, bodies)
+    let data: Vec<u8> = [0, 0x41, 0x80, 8, 0x0b, 21]
+    data.push_bytes([9u8; 16])
+    data.push_bytes([5u8, 0, 0, 0, 0])
+    push_list(mut module, 11, [move data])
+    let names: Vec<Vec<u8>> = [
+        named([1], "rewiind_web_unbound", []), named([2], DIRECT_STAND_IN, []), named([3], "rewiind_play_f1", []), named([4], "rewiind_play_f2", [])
+        named([5], "rewiind_play_f3", []), named([6], "rewiind_shard0_r4::f4", [])
+    ]
+    let list: Vec<u8> = []
+    push_list(mut list, 1, names)
+    push_part(mut module, 0, named([], "name", list))
+    module
+}
+
+/// The functions of a piece: type, entry, hints, sites and body.
+priv fn read_piece(piece: [u8]) -> Vec<(u64, u64, Vec<u8>, Vec<u64>, Vec<u8>)> fails { recompiler.hints.Bad } {
+    let r = recompiler.hints.Reader { bytes: piece, at: 16 }
+    let out: Vec<(u64, u64, Vec<u8>, Vec<u64>, Vec<u8>)> = []
+    for _ in 0..r.leb()? {
+        let (kind, entry) = (r.leb()?, r.leb()?)
+        let marks = r.sized()?
+        let sites: Vec<u64> = []
+        for _ in 0..r.leb()? { sites.push(r.leb()?) }
+        let body = r.sized()?
+        out.push((kind, entry, std.slice.to_vec(piece[marks.from..marks.end]), move sites, std.slice.to_vec(piece[body.from..body.end])))
+    }
+    assert r.at == piece.len
+    out
+}
+
+test "regions come in pieces that call each other through the table" {
+    let module = packed_module()
+    let whole = read(module)?
+    let chosen = [false, true, false, false, false]
+    // One piece for both, and then one for each.
+    let plan = whole.plan(module, chosen, 1000, 1000)?
+    assert plan.count() == 1 && plan.homes == [0u32, 0, 1, 1, 0] && plan.packs == [1u32, 2]
+    let start = read_bodies(whole.first_of(module, plan)?)?
+    let all = read_bodies(module)?
+    // Region 2 is entry 2 of the table.
+    assert start[2] == [0, 0x41, 2, 0x11, 0, 0, 0x1a, 0x0b]
+    assert start[5] == all[5] && start[0] == all[0]
+    assert start[3] == [0, 0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0x20, 5, 0x41, 2, 0x10, 2, 0x0b]
+    let .Some(data) = part_of(whole.first_of(module, plan)?, 11)? else { assert false; return }
+    assert data[data.len() - 5..] == [5u8, 0, 0, 0, 1 << 2 | 1 << 3]
+    let piece = whole.piece(module, plan, 1)?
+    assert piece[..16] == plan.mark[plan.mark.len() - 16..]
+    // Region 3 is the second function of the piece, and the runtime's function the first that it shares.
+    let own = read_piece(piece)?
+    assert own.len() == 2 && own[0].0 == 0 && own[0].1 == 2 && own[1].1 == 3
+    assert own[0].3 == [5u64, 17] && own[0].2 == [1u8, 10, 1, 0]
+    assert own[0].4 == [0, 0x41, 0x80, 1, 0x10, 0x81, 0x80, 0x80, 0x80, 0, 0x04, 0x40, 0x00, 0x0b, 0x41, 1, 0x11, 0, 0, 0x10, 0, 0x12, 0x81, 0x80, 0x80, 0x80, 0, 0x0b]
+    assert own[1].3.is_empty() && own[1].4 == [0, 0x10, 0, 0x0b]
+    let index = whole.index(module, plan, [0, 77])?
+    assert index.contains("\"shared\":1,\"packs\":[[77]],\"regions\":[[],[2,2]],\"near\":[[1],[]]}")
+
+    let plan = whole.plan(module, chosen, 1, 1000)?
+    assert plan.count() == 2 && plan.packs == [1u32, 3]
+    assert whole.plan(module, chosen, 1, 1)?.packs == [1u32, 2, 3]
+    let own = read_piece(whole.piece(module, plan, 1)?)?
+    assert own[0].4 == [0, 0x41, 0x80, 1, 0x41, 3, 0x11, 0, 0, 0x04, 0x40, 0x00, 0x0b, 0x41, 1, 0x11, 0, 0, 0x10, 0, 0x41, 3, 0x13, 0, 0, 0x0b]
+    // The hint of its branch is where the branch is now.
+    assert own[0].2[..2] == [1u8, 9] && own[0].3.is_empty()
+}
+
+test "a region that no file has is refused by its number" {
+    let module = packed_module()
+    // The table counts one region more than there are functions.
+    let .Some(at) = find_bytes(module, [5u8, 0, 0, 0, 0]) else { assert false; return }
+    module[at] = 6
+    let whole = read(packed_module())?
+    let refused = try {
+        let _ = whole.plan(module, [], 1000, 1000)?
+        ""
+    } catch { recompiler.hints.Bad { why } => why }
+    assert refused == "region 5 of the game is in no file"
+}

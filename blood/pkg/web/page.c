@@ -138,5 +138,6 @@ uint64_t rewiind_web_unbound_address(void) { return (uint64_t)(uintptr_t)rewiind
 // Builds with profiled tiers let the page compile the direct functions early.
 extern void warm_direct_regions(void) __attribute__((weak));
 void EXPORT(rewiind_warm_profile)(void) { if (warm_direct_regions) warm_direct_regions(); }
+int EXPORT(rewiind_has_warm_profile)(void) { return warm_direct_regions != 0; }
 
 #endif

@@ -1,16 +1,14 @@
 // Gets the second file of a Play build (docs/web.md), which has all code, while the game runs with the first.
 
 const PAIR = "rewiind.pair";
-const mark = module => {
+/** What only files of the same build share. It stands for the first file, which nobody has to keep for it. */
+export const markOf = module => {
     const [own] = WebAssembly.Module.customSections(module, PAIR);
     return own && new Uint8Array(own).join();
 };
 
-/** Whether the two modules come from the same build. Only then can one go on in the memory of the other. */
-export function samePair(first, code) {
-    const own = mark(first);
-    return own !== undefined && own === mark(code);
-}
+/** Whether `code` is of the build with this mark. Only then can it go on in the memory of that build's first file. */
+export const samePair = (mark, code) => mark !== undefined && mark === markOf(code);
 
 // A download may take this long, and as much longer as its bytes need on a slow connection of 1 Mbit/s.
 const LIMITS = { retry: 3000, wait: 60_000, bytesPerMs: 125 };
@@ -30,7 +28,7 @@ export class CodeLoader {
         this.#limits = limits;
     }
 
-    /** The module at `url` that belongs to `first`. All who ask meanwhile wait for the same one. A failure is not kept. */
+    /** The module at `url` of the build with the mark `first`. All who ask meanwhile wait for the same one. A failure is not kept. */
     get(url, first) {
         if (this.module && samePair(first, this.module)) return Promise.resolve(this.module);
         this.module = undefined;

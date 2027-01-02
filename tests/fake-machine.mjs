@@ -12,6 +12,8 @@ export async function instantiate(module, source, options, host) {
     const machine = {
         step: () => { cycles += 1000; return !stopped; },
         complete: async code => { fake.completed?.push([machine, code]); },
+        wanted: () => fake.wanted?.splice(0) ?? [],
+        bring: packs => { fake.brought?.push([machine, packs.map(pack => pack.regions), cycles]); },
         finish() {}, save() { if (fake.card) host.send(6, fake.card); }, report() {}, record() {},
         saveState: () => host.send(15, fake.state()),
         saveStateNow: () => host.send(15, fake.state()),
@@ -19,8 +21,8 @@ export async function instantiate(module, source, options, host) {
             if (fake.refuse) throw new Error("refused");
             fake.loaded.push(bytes.slice());
         },
-        displayAspect() {}, calibrate() {}, observe() {}, memoryBytes: () => 0,
-        metric: index => index === 4 ? 1000 : index === 0 ? cycles : 0,
+        displayAspect() {}, calibrate() {}, observe() {}, memoryBytes: () => 0, warms: () => !!fake.warms,
+        metric: index => [cycles, 0, 0, fake.fields ?? 0, 1000, Number(!!fake.fields)][index] ?? 0,
         realRemote: () => 0, realPoll() {},
     };
     fake.machines?.push(machine);

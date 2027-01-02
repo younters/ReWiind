@@ -418,7 +418,8 @@ function fakeWorkers(t) {
     const before = globalThis.Worker;
     globalThis.Worker = class {
         constructor() { made.push(this); }
-        postMessage() {}
+        posted = [];
+        postMessage(message) { this.posted.push(message); }
         terminate() { this.ended = true; }
     };
     t.after(() => { globalThis.Worker = before; });
@@ -430,22 +431,98 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     const made = fakeWorkers(t);
     const page = await launch(root, { manifest: twoFiles });
     Object.assign(page.fake, { machines: [], completed: [] });
+    let fetched = 0;
+    const get = globalThis.fetch;
+    globalThis.fetch = (...asked) => { fetched++; return get(...asked); };
     await page.start();
     await page.send({ type: "reset" });
     page.pause();
+    assert.equal(fetched, 0);
     assert.equal(page.fake.machines.length, 2);
     assert.equal(made.length, 1);
     const code = new WebAssembly.Module(moduleBytes);
     made[0].onmessage({ data: { module: code } });
     await until(() => page.messages.some(own => own.type === "complete"));
     assert.deepEqual(page.fake.completed, [[page.fake.machines[1], code]]);
-    // From now on a run starts with it.
+    // From now on a run starts with it. The first file is not kept, so a new start gets it from the browser's cache.
     await page.send({ type: "reset" });
     page.pause();
     await until(() => page.fake.completed.length === 2);
     assert.equal(page.fake.completed[1][0], page.fake.machines[2]);
     assert.equal(made.length, 1);
+    assert.equal(fetched, 1);
     await page.close();
+});
+
+test("packs come as the game gets to them, and a new start has them all before its first step", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: { ...build, playStart: "first", playPacks: "index", site: true } });
+    Object.assign(page.fake, { machines: [], brought: [], wanted: [4, 7], fields: 1 });
+    await page.start();
+    const [{ posted }] = made;
+    await until(() => posted.some(own => own.ahead));
+    assert.deepEqual(posted, [
+        { folder: "https://example.invalid/titles/demo/packs/", key: "index" }, { mark: "7" }, { want: [4, 7] }, { ahead: true },
+    ]);
+    for (const regions of [[4, 1], [7, 2]]) made[0].onmessage({ data: { module: {}, regions } });
+    await until(() => page.fake.brought.length);
+    await page.send({ type: "reset" });
+    await until(() => page.fake.brought.length === 2);
+    const [first, second] = page.fake.brought;
+    assert.deepEqual(first.slice(0, 2), [page.fake.machines[0], [[4, 1], [7, 2]]]);
+    assert.deepEqual(second, [page.fake.machines[1], [[4, 1], [7, 2]], 0]);
+    assert.equal(made.length, 1);
+    made[0].onmessage({ data: { late: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /on its way/);
+    // After a rebuild nothing more of this one comes, and a new start gets the files of the other one.
+    made[0].onmessage({ data: { failed: "built again", otherBuild: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /didn't load.*built again/);
+    assert.ok(made[0].ended);
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(made.length, 2);
+    await page.close();
+});
+
+test("a run goes on when a new start cannot get the first file again", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: twoFiles });
+    Object.assign(page.fake, { machines: [], completed: [] });
+    await page.start();
+    made[0].onmessage({ data: { module: new WebAssembly.Module(moduleBytes) } });
+    await until(() => page.messages.some(own => own.type === "complete"));
+    const get = globalThis.fetch;
+    globalThis.fetch = async () => new Response("", { status: 503 });
+    const before = page.messages.findLast(own => own.type === "settings").settings;
+    for (const asked of [{ type: "reset" }, { type: "settings", settings: { widescreen: true } }]) {
+        page.messages.length = 0;
+        await page.send(asked);
+        assert.match(page.messages.find(own => own.type === "notice").message, /goes on as before.*HTTP 503/);
+        assert.ok(!page.messages.some(own => own.type === "error"));
+        assert.equal(page.fake.machines.length, 1);
+    }
+    assert.deepEqual(page.messages.findLast(own => own.type === "settings").settings, before);
+    globalThis.fetch = get;
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(page.fake.machines.length, 2);
+    await page.close();
+});
+
+test("only a build with a profile has a worker warm its code", async t => {
+    for (const warms of [false, true]) {
+        const { root } = await open();
+        const made = fakeWorkers(t);
+        const page = await launch(root, { manifest: { ...build, playModule: "play", site: true } });
+        Object.assign(page.fake, { warms, fields: 2150 });
+        await page.start();
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        page.pause();
+        assert.equal(made.length, Number(warms));
+        await page.close();
+    }
 });
 
 test("the game goes on without the rest of its code and says so", async t => {
