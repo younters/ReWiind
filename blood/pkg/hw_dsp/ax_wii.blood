@@ -117,7 +117,7 @@ priv struct Mix {
 }
 
 /// Main memory as sample memory. When a pending frame copy covers a read, `blocked` is one more
-/// than its address: finish that copy and decode again.
+/// than its address: `settle_sample` tells whether to decode again.
 priv struct MainSamples<M> {
     cx: view Context<M>
     any_pending: bool
@@ -128,7 +128,7 @@ impl<M: Machine> accelerator.Memory for MainSamples<M> {
     @inline
     fn read_byte(samples: MainSamples<M>, address: u32) -> u8 {
         let .Some(bytes) = samples.cx.memory.read(address, 1) else { return 0 }
-        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, 1, .Lines)
+        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, 1, .Bytes)
             && samples.blocked.load(.Relaxed) == 0 {
             samples.blocked.store(address.to_u64() + 1, .Relaxed)
         }
@@ -138,11 +138,18 @@ impl<M: Machine> accelerator.Memory for MainSamples<M> {
     /// Where a copy is pending, the first byte that needs it has to be found.
     @inline
     fn read_run(samples: MainSamples<M>, address: u32, count: u64) -> Option<[u8]> {
-        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, count, .Lines) { return .None }
+        if samples.any_pending && Machine.frame_copy_pending(samples.cx.machine, samples.cx.memory, address, count, .Bytes) { return .None }
         samples.cx.memory.read(address, count)
     }
 
     fn write_byte(mut samples: MainSamples<M>, address: u32, value: u8) {}
+}
+
+/// Finishes the frame copy over a sample. Returns whether reads may still look for copies: a renderer that doesn't give
+/// this one now won't before the samples are decoded, and then they are what memory has, as for the processor.
+fn Context.settle_sample<M: Machine>(mut cx: Context<M>, address: u32) -> bool {
+    cx.resolve_copies(address, 1)
+    Machine.any_frame_copy_pending(cx.machine) && !Machine.frame_copy_pending(cx.machine, cx.memory, address, 1, .Bytes)
 }
 
 @inline
@@ -187,6 +194,7 @@ priv fn decode_wii_voice<M: Machine>(
 ) fails { Refused } {
     if voice[8] > 1 || voice[4] > 2 || voice[60] > 1 || pair_at(voice, 88) > 16 << 16 { fail refuse("voice source or converter") }
     let source: [u16; 98] = [0; 98]
+    let any_pending = Machine.any_frame_copy_pending(cx.machine)
     loop {
         for i in 0..2u64 {
             source[4 + i] = voice[4 + i]
@@ -197,7 +205,7 @@ priv fn decode_wii_voice<M: Machine>(
         for i in 0..38u64 { source[0x37 + i] = voice[60 + i] }
         let memory: MainSamples<M> = MainSamples {
             cx,
-            any_pending: Machine.any_frame_copy_pending(cx.machine),
+            any_pending,
             blocked: std.sync.Atomic.new(0u64),
         }
         let timing = SliceTiming {}
@@ -206,7 +214,7 @@ priv fn decode_wii_voice<M: Machine>(
         }
         let blocked = memory.blocked.load(.Relaxed)
         if blocked == 0 { break }
-        cx.prepare_read((blocked - 1).to_u32(), 1)
+        any_pending = cx.settle_sample((blocked - 1).to_u32())
     }
     voice[8] = source[7]
     for i in 0..2u64 { voice[58 + i] = source[0x32 + i] }
@@ -587,5 +595,61 @@ test "a stream keeps its last samples at the loop, and a sound takes those of th
         let samples: [i16; 32] = [0; 32]
         try { decode_wii_voice(mut voice, mut cx, [], mut samples)? } catch { Refused { .. } => assert false }
         for i in 0..32u64 { assert samples[i] == (if i < 10 { 8192i16 } else { after }) }
+    }
+}
+
+/// A renderer that owes main memory one picture, in rows with other things between them. It gives up the picture, or
+/// has lost it.
+priv struct Rows {
+    lost: bool
+    owes: bool = true
+    questions: u64 = 0
+}
+
+const ROWS: u64 = 0x200
+const ROW_BYTES: u64 = 0x20
+const ROW_STEP: u64 = 0x40
+const ROW_COUNT: u64 = 4
+
+/// Whether the byte is the picture's.
+priv fn in_row(at: u64) -> bool { at >= ROWS && at < ROWS + ROW_COUNT * ROW_STEP && (at - ROWS) % ROW_STEP < ROW_BYTES }
+
+priv fn Rows.covers(rows: Rows, address: u32, len: u64) -> bool {
+    for at in address.to_u64()..address.to_u64() + len { if in_row(at) { return rows.owes } }
+    false
+}
+
+impl Machine for Rows {
+    /// All of this memory is in one line.
+    fn frame_copy_pending(machine: Rows, memory: Memory, address: u32, len: u64, reach: Reach) -> bool {
+        machine.owes && (reach == .Lines || machine.covers(address, len))
+    }
+
+    fn any_frame_copy_pending(machine: Rows) -> bool { machine.owes }
+
+    fn finish_frame_copies(mut machine: Rows, mut memory: Memory, time: u64, range: Option<(u32, u64)>, overwrite: bool) {
+        machine.questions += 1
+        assert machine.questions < 10
+        if machine.lost || range is .Some(r) && !machine.covers(r.0, r.1) { return }
+        machine.owes = false
+        for row in 0..ROW_COUNT { memory.write_copy((ROWS + row * ROW_STEP).to_u32(), std.Vec.filled(ROW_BYTES, 7u8)) }
+    }
+}
+
+test "a voice beside a pending picture leaves it pending, and one over it has its bytes unless they are lost" {
+    // The first byte and how many samples of two bytes; whether that meets the picture.
+    for (first, count, meets) in [(0x100u64, 96u64, false), (0x220, 16, false), (0x260, 8, false), (0x300, 96, false), (0x1f0, 32, true), (0x240, 1, true)] {
+        for lost in [false, true] {
+            let counted = counted_samples()
+            let cx: Context<Rows> = Context { time: 0, hz: 1_000_000, profile: .Wii, memory: move counted.memory, machine: Rows { lost } }
+            let voice = streamed_voice((first / 2).to_u32(), 0x7ff, 0, 0)
+            let samples = std.Vec.filled(count, 0i16)
+            try { decode_wii_voice(mut voice, mut cx, [], mut samples)? } catch { Refused { .. } => assert false }
+            for i in 0..count {
+                let at = first + i * 2
+                assert samples[i].to_u64() == (if !lost && in_row(at) { 0x0707 } else { at / 2 })
+            }
+            assert cx.machine.owes == (lost || !meets) && cx.machine.questions == (if meets { 1u64 } else { 0 })
+        }
     }
 }
