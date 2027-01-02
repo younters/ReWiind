@@ -151,7 +151,7 @@ Playing together is tested with two copies on one Mac, between a Mac and a Raspb
 
 If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host. The same happens when a computer gets another network address in the middle of a game, for example by changing from Wi‑Fi to a cable.
 
-Save states, **Reset** and syncing a new Remote don’t work while you play together. Neither does MotionPlus.
+Save states, **Reset** and syncing a new Remote don’t work while you play together. Neither does MotionPlus. Opening ReWiind’s HOME menu in the app pauses the game for everybody.
 
 ## Display settings
 
