@@ -38,7 +38,7 @@ If you’re playing on the phone or tablet itself, hold it upright to see touch 
 
 ## Play together
 
-Open a game’s page in the library and choose **Play together**. Send the link to up to three friends, who each need their own copy of the game on this site or in the [desktop app](install.md#play-together). They open the link, and you start the game once they’re there. Keep the tab visible while you play, because browsers slow hidden tabs down and everybody waits for the slowest player.
+Right-click a game to open its page and choose **Play together**. Send the link to up to three friends, who each need their own copy of the game on this site or in the [desktop app](install.md#play-together). They open the link, and you start the game once they’re there. Keep the tab visible while you play, because browsers slow hidden tabs down and everybody waits for the slowest player.
 
 The [installation guide](install.md#play-together) explains whose saves the game uses and what the players can see of each other.
 

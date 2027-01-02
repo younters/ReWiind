@@ -128,7 +128,7 @@ ReWiind asks the desktop to keep the display awake during active play. Pausing t
 
 You can play a game with up to three friends over the internet. Everybody needs ReWiind, or the [web demo](https://rewiind.pages.dev/), and their own copy of the same disc. All players need the same version of ReWiind.
 
-1. Select the game in the library, choose **Play together** and then **Start**.
+1. Right-click the game in the library to open its page. Choose **Play together**, then **Start**.
 2. Choose **Copy link** and send the link to your friends. Keep it between you, since whoever has it can join.
 3. Friends with the app copy the link, open **Play together** on any game and choose **Join**. In a browser, they open the link.
 4. Once everybody is there, choose **Start**. The host is player 1, and the others follow in the order they joined.
