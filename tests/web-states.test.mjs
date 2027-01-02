@@ -157,11 +157,11 @@ Object.assign(globalThis, {
 let instances = 0;
 // Each worker's tick channel, closed with its page so that the test process can end.
 const channels = [];
-globalThis.MessageChannel = class extends MessageChannel {
-    constructor() {
-        super();
-        channels.push(this);
-    }
+// Node's own takes up to a thousand messages in a row, and with a tick each no timer gets its turn for seconds.
+globalThis.MessageChannel = class {
+    port1 = { close: () => { this.closed = true; } };
+    port2 = { postMessage: data => setImmediate(() => { if (!this.closed) this.port1.onmessage?.({ data }); }) };
+    constructor() { channels.push(this); }
 };
 
 // An empty module with the mark of a Play build.
