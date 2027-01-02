@@ -1,6 +1,6 @@
 # Wii U in Blood
 
-This branch inspects Wii U titles, runs them without a window for a report, and plays them in one. It compiles the title's code while it runs, and the GPU draws in the window. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
+ReWiind inspects Wii U titles, runs them without a window for a report, and plays them in one. It compiles the title's code while it runs, and the GPU draws in the window. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
 
 ## Build and run
 
