@@ -42,7 +42,7 @@ Compatibility and performance vary by game. The screenshots use sample games.
 
 ## Development
 
-This branch also includes an experimental [Wii U interpreter and loader](docs/wii-u.md) in Blood. It runs titles from the library or the command line, in a window on macOS or Linux, or without a window.
+Support for the [Wii U](docs/wii-u.md) is experimental. ReWiind runs its titles from the library or the command line, in a window on macOS or Linux, or without a window.
 
 I use LLMs for almost all of the development on ReWiind, performed with strict clean room rules. I wanted games to run in the browser and on desktops, including the Raspberry Pi. I’ve been testing popular games and a few that are particularly hard to get right. I don’t have a compatibility list yet. If you hit a problem, [open an issue](https://github.com/younters/ReWiind/issues) with the game, your system and what happened. If I can get the disc, I’ll try to reproduce it.
 
