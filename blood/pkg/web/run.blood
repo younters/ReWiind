@@ -14,12 +14,13 @@ priv const STATE_WAIT: u64 = 400
 /// What a `Change.Keep` calls the memory card (spec 06e section 7).
 priv const CARD_FILE: str = "memory-card"
 /// Megabits of a card that the page does not have yet.
-priv const NEW_CARD: u32 = 16
+const NEW_CARD: u32 = 16
+const MEGABIT: u64 = 131_072
 /// Working memory to take at the start, for the renderer's packets, disc data and captures.
 priv const RESERVE: u64 = 100663296
 
-priv const OPTION_NAMES: [str; 19] = [
-    "script", "directory", "channel", "site", "launched", "max_cycles", "frames", "frame_hashes", "capture", "live", "card", "gpu"
+priv const OPTION_NAMES: [str; 20] = [
+    "together", "script", "directory", "channel", "site", "launched", "max_cycles", "frames", "frame_hashes", "capture", "live", "card", "gpu"
     "render_scale", "display_aspect", "title_aspect", "settings", "pointer_calibrations", "remote_extensions", "compare_lists"
 ]
 
@@ -46,6 +47,10 @@ struct RunOptions {
     fits: gui.json.Value = .Null
     /// For `check-web-stream.mjs`: display lists are not followed, so the renderer is told the numbers that Rust's is.
     compare_lists: bool = false
+    /// Play together over a network. When the game begins, the accessories and the cards (in megabits) are the host's.
+    together: Option<Wish> = .None
+    seats: Option<[RemoteSeat; 4]> = .None
+    cards: [Option<u32>; 2] = [.None, .None]
 }
 
 priv fn refuse<T>(reason: str) -> T fails { Failed } { fail Failed { reason: reason.clone() } }
@@ -95,6 +100,7 @@ fn RunOptions.parse(text: [u8]) -> RunOptions fails { Failed } {
     if o.get("remote_extensions") is .Some(own) && own.as_list() is .Some(names) {
         for i in 0..std.num.min(names.len(), 4) { options.accessories[i] = accessory_named(names[i])? }
     }
+    if o.get("together") is .Some(own) { options.together = .Some(wish_of(own)?) }
     options
 }
 
@@ -112,6 +118,18 @@ struct Run {
     /// A state is to be saved at the end of the field. Counts the slices since.
     pending_state: Option<u64> = .None
     fields: u64 = 0
+    /// In a session over the network: the next field still needs everybody's input.
+    due: bool = true
+}
+
+/// What a slice came to.
+@derive(Copy, Eq)
+enum Pace {
+    GoesOn, Over
+    /// Nothing ran, as the input of somebody else is late.
+    Waits
+    /// The session ended, and with it the run.
+    Parted
 }
 
 const RUN: std.hot.BoxKey<Vec<Run>> = std.hot.box_key<Vec<Run>>()
@@ -154,6 +172,7 @@ fn connect_page(options: RunOptions, loaded: machine.Game) -> u64 needs { Page }
     let script = script_of(options)?
     let kinds = options.accessories
     if script is .Some(own) { for i in 0..4u64 { if own.extensions[i] is .Some(kind) { kinds[i] = kind } } }
+    if options.seats is .Some(own) { for i in 0..4u64 { kinds[i] = own[i].kind } }
     let recorder = desktop.InputRecorder.new(.None)
     recorder.boot_extensions(kinds)
     let live = Live {
@@ -212,8 +231,11 @@ fn reserve_memory() {
     room.push(0)
 }
 
-/// Starts the title. `hw.Host` is the page over `host`.
-fn Run.start(move options: RunOptions, move title: disc.Disc, move loaded: machine.Game, host: u64, unbound: u64) -> Run
+/// The storage as the page has it.
+fn page_storage() -> Vec<wii.storage.Change> needs { Page } fails { Failed } { if Page.size(WII_RECORDS) > 0 { unpack_storage(contents(WII_RECORDS)?)? } else { storage_of(contents(WII_STORAGE)?)? } }
+
+/// Starts the title. `hw.Host` is the page over `host`, and `shared` is what the host of a session gave.
+fn Run.start(move options: RunOptions, shared: [netplay.StartFile], move title: disc.Disc, move loaded: machine.Game, host: u64, unbound: u64) -> Run
     needs { Running, std.sys.Stdio } fails { Failed }
 {
     if options.site && !options.capture && disc.Banner.read(mut title, options.settings.language) is .Some(banner) {
@@ -226,7 +248,7 @@ fn Run.start(move options: RunOptions, move title: disc.Disc, move loaded: machi
     let setup = boot.Setup {
         hardware: settings.console(loaded.config.pal), play: settings.fast.play, silent_dsp: settings.dsp_silent
         home_region: settings.console_region, language: settings.language, widescreen: settings.widescreen, title_aspect: options.title_aspect
-        storage: if Page.size(WII_RECORDS) > 0 { unpack_storage(contents(WII_RECORDS)?)? } else { storage_of(contents(WII_STORAGE)?)? }
+        storage: if options.together is .Some(_) { shared_storage(shared, boot.title_of(title))? } else { page_storage()? }
         sets_progressive: settings.chose_progressive()
     }
     let stream = desktop.CommandStream.new(PagePort.new(host), desktop.StreamOptions {
@@ -241,36 +263,44 @@ fn Run.start(move options: RunOptions, move title: disc.Disc, move loaded: machi
     record.own.host = host
     let game = identity_of(loaded)
     let run = Run { record: move record, disc: move title, options: move options, game }
-    run.put_title(setup, move loaded, host, unbound)?
+    run.put_title(setup, shared, move loaded, host, unbound)?
     // The page keeps the renderer's reset from the start until the old game is gone, so it must have it now.
     deliver(host)
     reserve_memory()
     run
 }
 
+priv fn new_card(slot: u64, megabits: u32) -> Vec<u8> fails { Failed } {
+    card.format(card.flash_identifier(if slot == 0 { .A } else { .B }, megabits), megabits) ?? { fail Failed { reason: "invalid memory card size" } }
+}
+
 /// Puts the title, its Remotes, its card and its code in the machine.
-priv fn Run.put_title(mut run: Run, setup: boot.Setup, move loaded: machine.Game, host: u64, unbound: u64) needs { Running } fails { Failed } {
+priv fn Run.put_title(mut run: Run, setup: boot.Setup, shared: [netplay.StartFile], move loaded: machine.Game, host: u64, unbound: u64) needs { Running } fails { Failed } {
     let kinds = on_live(host) { mut l => l[0].extensions }
     let (launched, fast) = (run.options.launched, run.options.settings.fast)
     let (searches, captures) = (run.options.display_aspect, run.options.capture)
     let follows = !run.options.compare_lists
-    let image: Option<Vec<u8>> = .None
+    let images: [Option<Vec<u8>>; 2] = [.None, .None]
     if run.options.card {
         let own = contents(CARD_A)?
         if own.is_empty() {
             run.first_card_write = true
-            let .Some(made) = card.format(card.flash_identifier(.A, NEW_CARD), NEW_CARD) else { fail Failed { reason: "invalid memory card size" } }
-            own = made
+            own = new_card(0, NEW_CARD)?
         }
-        image = .Some(move own)
+        images[0] = .Some(move own)
     }
+    for slot in 0..2u64 { if run.options.cards[slot] is .Some(size) {
+        images[slot] = .Some(new_card(slot, size)?)
+        for file in shared { if file.name == desktop.start_card(slot) { images[slot] = .Some(file.bytes.clone()) } }
+    } }
+    let seats = run.options.seats
     let problem: str = machine.on_loan(mut run.record, KEY) { mut held, mut record =>
         try {
             boot.boot(mut held[0], mut record, mut run.disc, setup)?
             configure(mut held[0], mut record, fast, launched, loaded)
             held[0].enable_report(false)
-            for i in 0..4u64 { held[0].devices.plug_extension(i, kinds[i] ?? .Nunchuk, false) }
-            if image is .Some(own) && !held[0].devices.insert_card(0, own.clone()) { fail boot.Refused { reason: "no memory card has an image of this size" } }
+            for i in 0..4u64 { held[0].devices.plug_extension(i, kinds[i] ?? .Nunchuk, if seats is .Some(own) { own[i].motion_plus } else { false }) }
+            for slot in 0..2u64 { if images[slot] is .Some(own) && !held[0].devices.insert_card(slot, own.clone()) { fail boot.Refused { reason: "no memory card has an image of this size" } } }
             held[0].devices_changed()
             find_places(mut held[0])?
             held[0].install(record.cpu, loaded.interface, std.mem.take(mut loaded.sections))?
@@ -345,15 +375,24 @@ fn Run.settle_arrived(mut run: Run) needs { machine.Addresses } {
     }
 }
 
-/// Runs a slice. False when the run is over.
-fn Run.step(mut run: Run, host: u64) -> bool needs { Running } fails { Failed } {
-    if run.options.frames is .Some(most) && most <= on_live(host, { mut l => l[0].fields }) { return false }
+/// Runs a slice.
+fn Run.step(mut run: Run, host: u64) -> Pace needs { Running } fails { Failed } {
+    if run.options.frames is .Some(most) && most <= on_live(host, { mut l => l[0].fields }) { return .Over }
     let budget = std.num.min(run.options.max_cycles.saturating_sub(run.record.time), SLICE)
     if budget == 0 {
         if run.options.frames.is_some() { fail Failed { reason: "guest reached the cycle limit (${run.options.max_cycles})" } }
-        return false
+        return .Over
     }
     if run.options.live && run.options.script.is_none() { run.follow_remotes(host) }
+    if run.due {
+        match run.take_turn(host) {
+            .Late(_) => return .Waits
+            .Ended(_) => return .Parted
+            .Alone | .Go(_) => run.due = false
+        }
+    }
+    // The renderer keeps the picture of a field unless somebody asks for it, so the fields are counted.
+    let shown = on_live(host) { mut l => l[0].fields }
     let stop = machine.run(mut run.record, KEY, budget)
     deliver(host)
     if run.options.live { send_rumble(host) }
@@ -365,10 +404,10 @@ fn Run.step(mut run: Run, host: u64) -> bool needs { Running } fails { Failed } 
         .Budget => {}
         .Halted(value) => fail Failed { reason: "guest halted before capture completed ($value)" }
         .Fatal(reason) => fail Failed { reason }
-        .Stm(_, _) | .FormatRefused(_) | .LaunchDisc(_) => return false
+        .Stm(_, _) | .FormatRefused(_) | .LaunchDisc(_) => return .Over
         .Launch(title) => {
             send(SEND_TEXT, std.bytes.of_str(std.text.fmt_hex_u64(title, 16)))?
-            return false
+            return .Over
         }
     }
     machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].diagnostics.clear() }
@@ -376,6 +415,7 @@ fn Run.step(mut run: Run, host: u64) -> bool needs { Running } fails { Failed } 
     if run.pending_state is .Some(slices) { run.pending_state = .Some(slices + 1) }
     let field = on_live(host) { mut l => std.mem.replace(mut l[0].field, .None) }
     let ended = field.is_some()
+    run.due = run.due || on_live(host, { mut l => l[0].fields }) != shown
     if move field is .Some(own) { run.take_field(host, move own) }
     // A state waits for the end of a field, or for about ten fields without one.
     if run.pending_state is .Some(slices) && (ended || slices > STATE_WAIT) {
@@ -385,13 +425,18 @@ fn Run.step(mut run: Run, host: u64) -> bool needs { Running } fails { Failed } 
     if run.options.live && !run.options.capture && run.saving.is_due(run.record.time, run.record.own.clock.core_hz.to_u64()) {
         run.save(false)?
     }
-    true
+    .GoesOn
 }
 
 fn Run.follow_remotes(mut run: Run, host: u64) needs { Page, machine.Addresses, real_remote.Angles } {
     poll_remotes(host)
     let changes = on_live(host) { mut l => l[0].real.topology_changes() }
     if changes.is_empty() { return }
+    if run.options.together is .Some(_) {
+        // The others' consoles must change with this one: it goes with the input.
+        on_live(host) { mut l => for (slot, kind, _) in changes { l[0].extensions[slot] = .Some(kind) } }
+        return
+    }
     machine.on_loan(mut run.record, KEY) { mut held, mut _record =>
         for (slot, kind, motion_plus) in changes { held[0].devices.plug_extension(slot, kind, motion_plus) }
         held[0].devices_changed()
@@ -480,6 +525,13 @@ priv fn Run.card_image(mut run: Run) -> Option<Vec<u8>> needs { machine.Addresse
 fn Run.save(mut run: Run, flush: bool) needs { Page, machine.Addresses } fails { Failed } {
     if run.options.capture { return }
     let changes = machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.storage_changes(flush) }
+    if run.options.together is .Some(wish) {
+        // Guests keep nothing, and the host what belongs to its own saves.
+        run.saving.saved_at = run.record.time
+        if !wish.is_host { return }
+        let title = boot.title_of(run.disc)
+        changes = [change.clone() for change in changes if desktop.is_shared(desktop.changed_path(change), title)]
+    }
     if !changes.is_empty() { send(SEND_STORAGE, desktop.changes_text(changes))? }
     let changed = machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].devices.card_is_changed(0) }
     if changed is .Some(news) && (news || run.first_card_write) {
@@ -576,6 +628,7 @@ fn Run.command(mut run: Run, host: u64, action: u32) needs { Page, hw.Host, mach
         1 => run.save(true)?
         2 => run.report(host)?
         // The input so far, as a script.
+        4 | 5 | 6 | 7 if run.options.together is .Some(_) => fail Failed { reason: "Save states don't work while you play together." }
         3 => send(SEND_TEXT, std.bytes.of_str(on_live(host) { mut l => l[0].recorder.script() }))?
         4 => run.pending_state = .Some(0)
         5 => run.load_state(false)?
@@ -589,7 +642,7 @@ fn Run.command(mut run: Run, host: u64, action: u32) needs { Page, hw.Host, mach
     }
 }
 
-fn Run.metric(mut run: Run, host: u64, which: u32) -> u64 needs { machine.Addresses } {
+fn Run.metric(mut run: Run, host: u64, which: u32) -> u64 needs { Page, machine.Addresses } {
     match which {
         0 => run.record.time
         1 => run.record.translated
@@ -598,6 +651,10 @@ fn Run.metric(mut run: Run, host: u64, which: u32) -> u64 needs { machine.Addres
         4 => run.record.own.clock.core_hz.to_u64()
         // How the page names the run: exact, play, or with other approximations.
         5 => if run.options.settings.fast.play { 1 } else if run.options.settings.fast.is_exact() { 0 } else { 2 }
+        // Nanoseconds by which the run should have been later, for the others of a session.
+        7 => on_meeting({ mut m => m.held }) ?? 0
+        8 => run.options.render_scale.to_u64()
+        9 => if run.options.title_aspect == .Some(true) { 1 } else { 0 }
         6 => machine.on_loan(mut run.record, KEY) { mut held, mut _record => held[0].counts.idle_skipped }
         _ => 0
     }

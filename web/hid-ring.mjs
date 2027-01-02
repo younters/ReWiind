@@ -9,8 +9,8 @@ const HEAD = 0, TAIL = 1;
 const HEADER_BYTES = 8;
 export const HID_RING_BYTES = 64 * 1024;
 
-export function allocateHidRing() {
-    return new SharedArrayBuffer(HEADER_BYTES + HID_RING_BYTES);
+export function allocateHidRing(bytes = HID_RING_BYTES) {
+    return new SharedArrayBuffer(HEADER_BYTES + bytes);
 }
 
 export function hidRing(buffer) {

@@ -1,3 +1,4 @@
+import { joinPackets } from "./together-link.mjs";
 import { homeTitle, siteScope, writeHandover } from "./handover.mjs";
 import {
     APPLY_DISPLAY, PAUSE_DISPLAY, PREPARE_DISPLAY, PREPARE_START, RESET, GraphicsFailure, graphicsRing,
@@ -20,6 +21,9 @@ import {
 
 let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
+// Packets from the other sides of a session of several players, which the page puts there.
+let packetsIn;
+const packet = new Uint8Array(1400);
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
 const warmed = new Set();
@@ -351,6 +355,7 @@ function host(run) {
             },
             receive: bytes => graphics.receive(bytes),
         },
+        meet: run.together && (session => meet(run, session)),
         get wii() { return run.options.capture ? undefined : storage?.wii; },
         get wiiRecords() { return run.options.capture ? undefined : storage?.wiiRecords; },
         get card() { return run.options.capture ? undefined : storage?.card; },
@@ -434,6 +439,20 @@ function host(run) {
                 run.nextTitle = decoder.decode(bytes);
                 return;
             }
+            if (kind === 17) {
+                const packets = bytes.slice();
+                postMessage({ type: "packets", packets }, [packets.buffer]);
+                return 0;
+            }
+            if (kind === 18) {
+                const text = decoder.decode(bytes);
+                if (text === run.together.told) return 0;
+                const view = JSON.parse(run.together.told = text);
+                if (view.apart && !run.together.apart) console.info("together: main memory is not the same everywhere. The graphics hardware may differ, so the game goes on.");
+                run.together.apart = view.apart;
+                postMessage({ type: "together", view });
+                return 0;
+            }
             if (kind === 16) {
                 postMessage({ type: "states-status", status: decoder.decode(bytes) });
                 return 0;
@@ -443,7 +462,9 @@ function host(run) {
                 return 0;
             }
             if (kind === 5 || kind === 6) {
-                if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
+                // What a session saves is the host's, who says at its end whether it stays.
+                if (run.together) run.together.saves.push([kind, bytes.slice()]);
+                else if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
                 else {
                     stopRetrying(run);
                     storeGuest(kind, bytes);
@@ -455,6 +476,82 @@ function host(run) {
             }
         },
     };
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const VIEW_MS = 250;
+
+/** Hands the console the packets that came, and has it send its own. Gives where the session is (web/machine.mjs). */
+function exchange(run, session) {
+    const packets = [];
+    for (;;) {
+        const length = packetsIn.read(packet);
+        if (length < 0) break;
+        if (length > 5 && length <= packet.length) packets.push([packet[1], packet.slice(5, length)]);
+    }
+    const stage = session.exchange(packets.length ? joinPackets(packets) : undefined);
+    const now = performance.now();
+    if (now - run.together.viewed > VIEW_MS || stage !== run.together.stage) {
+        run.together.viewed = now;
+        run.together.stage = stage;
+        session.view();
+    }
+    return stage;
+}
+
+/** Before the game: waits until the others are there with the host's saves, and the host begins. */
+async function meet(run, session) {
+    session.open();
+    run.together.session = session;
+    meeting = run;
+    try {
+        while (!run.together.cancelled) {
+            const stage = exchange(run, session);
+            if (stage === 3) return;
+            if (stage === 4) throw new SessionEnded(JSON.parse(run.together.told ?? "{}").ended ?? "The session ended.");
+            await sleep(5);
+        }
+        session.leave();
+        throw new SessionEnded("");
+    } finally {
+        meeting = undefined;
+    }
+}
+class SessionEnded extends Error {}
+let meeting;
+
+// At any time, also while `launch` waits for the others.
+function together({ op, peer }) {
+    const run = meeting ?? current;
+    if (!run?.together) return;
+    const { session } = run.together;
+    if (op === "begin") session.begin();
+    if (op === "lose") session.lose(peer);
+    if (op === "leave") {
+        run.together.cancelled = true;
+        if (run === current) endSession(run, "");
+    }
+}
+
+/** Ends a session's game. The page asks the host whether the progress stays. */
+function endSession(run, reason) {
+    try { run.together.session.leave(); run.machine.save(); } catch (error) { console.warn("session", error); }
+    run.warmer?.terminate();
+    run.ended = true;
+    run.schedule.reset();
+    if (current === run) current = undefined;
+    finishedSession = run.together;
+    postMessage({ type: "together-ended", reason, progress: run.together.host && run.together.saves.length > 0 });
+}
+let finishedSession;
+
+/** The host's answer. Without one the progress stays. */
+function keepSession(keep) {
+    const saves = finishedSession?.host ? finishedSession.saves : [];
+    finishedSession = undefined;
+    if (!keep) return;
+    for (const [kind, bytes] of saves) storeGuest(kind, bytes);
+    commitProgress(true);
 }
 
 function receivedState(run, bytes) {
@@ -492,7 +589,7 @@ async function keepPicture({ slot, time, bytes }) {
 
 // Keeps where the game was for the next tile launch (spec 06e section 5).
 function saveResume(run) {
-    if (!autoResume || resumeWanted || !resumeWriter || !run) return;
+    if (run?.together || !autoResume || resumeWanted || !resumeWriter || !run) return;
     try {
         run.stateTarget = "resume";
         run.machine.saveStateNow();
@@ -503,6 +600,11 @@ function saveResume(run) {
 
 async function stateCommand({ op, slot }) {
     const run = current;
+    if (run?.together) {
+        // The page closes: what the host played stays.
+        if (op === "quit") stop(run);
+        return reportStates("Save states don't work while you play together.");
+    }
     if (!run) return reportStates("Start the game first.");
     if (op === "save") {
         // The module saves at the end of the field: run the paused guest on to it.
@@ -713,8 +815,11 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     const global = await readGlobalDisplay();
     const display = edit?.effective ?? resolveDisplay(global, settings, identity, options.capability).effective;
     const gpu = display.renderer === "gpu";
+    if (options.together && !gpu) throw new Error("Playing together needs WebGPU.");
+    const { together: wish } = options;
     const run = {
-        options: { ...options, gpu }, canRetry: gpu && !edit && !current,
+        options: { ...options, gpu }, canRetry: gpu && !edit && !current && !wish,
+        together: wish && { host: wish.host, saves: [], viewed: 0, held: 0 },
         started: performance.now(), previousStats: 0, loadedCycles: 0, firstFrame: 0, paceWaitMs: 0,
         boot: { writes: [] },
     };
@@ -742,7 +847,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     run.machine = await instantiate(module, source, {
         render_scale: options.capture ? 1 : display.scale,
         ...machineOptions, pointer_calibrations, remote_extensions, settings: machineSettings(build, emulationSettings), live: true, site,
-        card: !options.capture && console === "GameCube", display_aspect: false,
+        card: !options.capture && console === "GameCube", display_aspect: false, together: wish,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
     startStep("machine made");
@@ -761,6 +866,9 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         if (options.capture) await run.packs.wantAll();
     }
     run.coreHz = run.machine.metric(4);
+    // Everybody's console draws the same picture.
+    const picture = wish && run.machine.picture();
+    if (wish) Object.assign(display, { scale: picture.scale, display_widescreen: picture.wide ? "on" : "off", msaa: 1, anisotropy: 1, frame_pacing: "default" });
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
         prepareGraphics(PREPARE_START, { ...image, hz: run.coreHz });
@@ -790,7 +898,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
     run.spin = display.pacing === "spin";
     // Guest pacing shows fields by the guest's clock from the first one on, which must not run ahead.
-    run.hurrying = gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
+    run.hurrying = !wish && gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
     startStep("runs");
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
@@ -802,7 +910,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         postMessage({ type: "states-status", status: resumeNotice });
         resumeNotice = undefined;
     }
-    if (!options.capture) await resumeOnce(run);
+    if (!options.capture && !wish) await resumeOnce(run);
     schedule();
     if (mode === "play") warmLater(run, module, fileFor(runSettings)[0]);
 }
@@ -851,6 +959,10 @@ function warmProfile(run, module, code, key) {
 }
 
 function stop(run) {
+    if (run.together) {
+        endSession(run, "");
+        return keepSession(true);
+    }
     run.ended = true;
     run.warmer?.terminate();
     run.machine.save();
@@ -870,6 +982,7 @@ async function leave(title) {
     if (!site || leaving) return;
     leaving = true;
     try {
+        if (finishedSession) keepSession(true);
         if (title === homeTitle) saveResume(current);
         if (current) stop(current);
         storage?.commit();
@@ -925,7 +1038,7 @@ function tick(run) {
         const paused = Atomics.load(control, PAUSED) !== 0;
         if (paused) {
             if (!run.paused) {
-                machine.save();
+                if (!run.together) machine.save();
                 commitProgress(true);
                 run.schedule.reset();
                 run.pendingField = undefined;
@@ -936,6 +1049,8 @@ function tick(run) {
             // The HOME screen reads real Remotes while the guest waits.
             machine.realPoll();
             publishRemotes(machine);
+            // The others wait meanwhile, and hear that this side is still there.
+            if (run.together) exchange(run, run.together.session);
             setTimeout(() => tick(run), 16);
             return;
         }
@@ -956,7 +1071,26 @@ function tick(run) {
         const slice = performance.now();
         let cycle, now;
         do {
-            if (!machine.step()) {
+            if (run.together) exchange(run, run.together.session);
+            const token = Atomics.load(control, WAKE);
+            const pace = machine.step();
+            if (pace === 2) {
+                // Somebody's input is late. The page wakes this when a packet comes.
+                Atomics.wait(control, WAKE, token, 3);
+                now = performance.now();
+                run.anchor = now - 1000 * machine.metric(0) / run.coreHz;
+                break;
+            }
+            if (pace === 3) {
+                run.together.session.view();
+                endSession(run, JSON.parse(run.together.told).ended ?? "");
+                return;
+            }
+            if (!pace && run.together) {
+                endSession(run, "The game ended.");
+                return;
+            }
+            if (!pace) {
                 run.warmer?.terminate();
                 run.ended = true;
                 current = undefined;
@@ -975,6 +1109,12 @@ function tick(run) {
             }
             cycle = machine.metric(0);
             now = performance.now();
+            if (run.together) {
+                // This side is ahead of another: it goes a little slower, so that nobody has to wait.
+                const held = machine.metric(7) / 1e6;
+                run.anchor += held - run.together.held;
+                run.together.held = held;
+            }
             if (run.hurrying && (run.sound !== undefined || cycle - run.loadedCycles > HURRY_SECONDS * run.coreHz)) stopHurrying(run);
             if (!options.unpaced && !run.hurrying) {
                 const target = run.anchor + 1000 * cycle / run.coreHz;
@@ -998,7 +1138,7 @@ function tick(run) {
             }
         } while (now - slice < 12 && Atomics.load(control, PAUSED) === 0);
         publishRemotes(machine);
-        commitProgress();
+        if (!run.together) commitProgress();
         if (now - run.previousStats > 500) stats(run, now);
         schedule();
     } catch (error) {
@@ -1048,6 +1188,7 @@ async function handle(data) {
             audio = new Int32Array(data.audio);
             hidIn = hidRing(data.hidIn);
             hidOut = hidRing(data.hidOut);
+            packetsIn = data.packets && hidRing(data.packets);
             build = data.build;
             site = !!build.site;
             titleId = build.title;
@@ -1137,7 +1278,10 @@ async function handle(data) {
             await keepPicture(data);
             break;
         case "start":
-            await start(data.files, data.options, data.disc).catch(runError);
+            await start(data.files, data.options, data.disc).catch(error => {
+                if (!(error instanceof SessionEnded)) runError(error);
+                else if (error.message) postMessage({ type: "together-ended", reason: error.message });
+            });
             break;
         case "reset":
             if (await canRestart()) await start().catch(runError);
@@ -1214,6 +1358,9 @@ async function handle(data) {
                 }
             }
             break;
+        case "together-keep":
+            keepSession(data.keep);
+            break;
         case "export":
             current?.machine.save();
             commitProgress(true);
@@ -1237,6 +1384,10 @@ async function handle(data) {
 
 let busy = false;
 self.onmessage = async ({ data }) => {
+    if (data.type === "together") {
+        try { together(data); } catch (error) { reportError(error); }
+        return;
+    }
     queued.push(data);
     if (busy) return;
     busy = true;

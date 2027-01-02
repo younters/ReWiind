@@ -117,6 +117,10 @@ static uint64_t run;
 uint64_t rewiind_web_run(void) { return run; }
 void rewiind_web_keep_run(uint64_t handle) { run = handle; }
 
+static uint64_t meeting;
+uint64_t rewiind_web_meeting(void) { return meeting; }
+void rewiind_web_keep_meeting(uint64_t handle) { meeting = handle; }
+
 static uint64_t letter;
 uint64_t rewiind_web_letter(void) { return letter; }
 void rewiind_web_keep_letter(uint64_t handle) { letter = handle; }

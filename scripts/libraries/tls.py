@@ -26,14 +26,19 @@ PACKAGE = ROOT / "blood/pkg/server"
 
 
 def fetch(work: pathlib.Path) -> pathlib.Path:
-    source = work / f"mbedtls-mbedtls-{VERSION}"
-    archive = work / f"mbedtls-{VERSION}.tar.gz"
+    return unpack(work, URL, DIGEST, f"mbedtls-mbedtls-{VERSION}", f"mbedtls-{VERSION}.tar.gz")
+
+
+def unpack(work: pathlib.Path, url: str, digest: str, folder: str, name: str) -> pathlib.Path:
+    """The folder of a pinned archive, which is fetched once."""
+    source = work / folder
+    archive = work / name
     if not archive.is_file():
-        with urllib.request.urlopen(URL) as reply:
+        with urllib.request.urlopen(url) as reply:
             archive.write_bytes(reply.read())
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGEST:
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
         archive.unlink()
-        sys.exit("the mbedTLS archive is not the pinned one")
+        sys.exit(f"{name} is not the pinned archive")
     # An earlier folder may be cut short or changed.
     shutil.rmtree(source, ignore_errors=True)
     with tarfile.open(archive) as files:

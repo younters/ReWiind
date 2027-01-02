@@ -8,6 +8,7 @@ import { hasKeptPlace } from "./states.mjs";
 import { collectSite, restoreSite } from "./storage-format.mjs";
 import { mapRemote } from "./dsu-host.mjs";
 import { phoneHost } from "./phone-host.mjs";
+import { sessionCode } from "./together-link.mjs";
 import { menuButtons, POINTER } from "./phone-link.mjs";
 import { remoteCursor } from "./pointer.mjs";
 
@@ -32,8 +33,9 @@ const early = isDemo && navigator.gpu && params.get("shell") !== "0" ? loadShell
 early?.catch(() => {});
 const demo = isDemo ? await import("./demo.mjs") : undefined;
 // A tile launch resumes where the game was left (`resume`), starts `fresh` or goes back to an
-// `earlier` place; a title switch (`launched`) does none of them (spec 06e section 5).
-const entryUrl = (title, how) => new URL(`./titles/${title.key}/index.html?play=1&${how}=1`, home);
+// `earlier` place; a title switch (`launched`) does none of them (spec 06e section 5). `together` has the code of a
+// session, or `host` for a new one.
+const entryUrl = (title, how, value = 1) => new URL(`./titles/${title.key}/index.html?play=1&${how}=${value}`, home);
 function stored(key) {
     try { return localStorage.getItem(key); } catch { return null; }
 }
@@ -366,7 +368,7 @@ async function startRune(titles, pending) {
         if (data.type === "pad" && source === game.pad.contentWindow) game.frame.contentWindow?.postMessage(data, location.origin);
         if (data.type === "to-pad" && source === game.frame.contentWindow) game.pad.contentWindow?.postMessage(data, location.origin);
     });
-    const launch = async (title, how) => {
+    const launch = async (title, how, value) => {
         if (game) return;
         if (demo) {
             if (news.busy) return note("Wait until the new game is ready.");
@@ -393,7 +395,7 @@ async function startRune(titles, pending) {
         closePhones();
         await Promise.all([fade(1), closeRemotes()]);
         const frame = document.createElement("iframe");
-        const url = entryUrl(title, how);
+        const url = entryUrl(title, how, value);
         url.searchParams.set("embed", "1");
         frame.src = url.href;
         frame.id = "game";
@@ -434,6 +436,11 @@ async function startRune(titles, pending) {
             case "playing":
                 clearTimeout(game.timer);
                 game.start.end();
+                fade(0);
+                break;
+            case "lobby":
+                // The page shows something itself before its game does.
+                clearTimeout(game.timer);
                 fade(0);
                 break;
             case "status":
@@ -567,11 +574,11 @@ async function startRune(titles, pending) {
             return out;
         },
         play(key) {
-            const how = ["fresh", "earlier"].find(how => key.startsWith(how + ":")) ?? "resume";
+            const how = ["fresh", "earlier", "together"].find(how => key.startsWith(how + ":")) ?? "resume";
             if (how !== "resume") key = key.slice(how.length + 1);
             const title = titles.find(title => title.key === key);
             if (!title) throw new Error("This game isn't on the site.");
-            launch(title, how);
+            launch(title, how, how === "together" ? "host" : undefined);
         },
         freshStarts: () => true,
         credits(key) {
@@ -652,6 +659,19 @@ async function startRune(titles, pending) {
     openPhones();
     point();
     if (pending) launch(pending, "launched");
+    // A link to a session has its code after the `#`, so no request has it.
+    const join = () => {
+        if (!location.hash.startsWith("#together=")) return;
+        const code = sessionCode(location.hash);
+        history.replaceState(null, "", home);
+        if (game) return note("Close the game first, then open the link again.");
+        if (!code) return note("This link is incomplete. Ask for it again.");
+        const title = titles.find(title => title.code === code.game);
+        if (!title) return note("You need your own copy of this game to join. Add it, then open the link again.");
+        launch(title, "together", `${code.room}.${code.join}`);
+    };
+    window.addEventListener("hashchange", join);
+    join();
     return true;
 }
 

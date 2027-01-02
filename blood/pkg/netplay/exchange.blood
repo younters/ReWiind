@@ -1,0 +1,569 @@
+/// The input of everybody, field by field (lockstep with a delay). Each side sends what its players hold for a field a
+/// little in the future, and no side runs a field before it has all input for it. The host passes on what its guests
+/// send, so a guest has one connection. A packet repeats every field that the other side has not confirmed, so a lost
+/// one needs no answer of its own.
+namespace netplay
+
+/// Fields that are kept at most, far more than any delay.
+priv const KEPT: u64 = 256
+/// Nanoseconds of a field, near enough to estimate with.
+pub const FIELD_NS: u64 = 16_683_000
+/// How often two sides compare who is ahead, in fields.
+priv const WINDOW: u64 = 30
+/// The most that the one ahead waits in a field, which nobody sees.
+priv const HOLD_MOST: i64 = 500_000
+/// A difference that comes from the connection's own unevenness.
+priv const HOLD_LEAST: i64 = 1_000_000
+/// Who says nothing for this long has left.
+pub const SILENCE: u64 = 8_000_000_000
+/// A packet goes again after this long while somebody waits, and otherwise after the second.
+priv const AGAIN_SOON: u64 = 8_000_000
+priv const AGAIN: u64 = 50_000_000
+/// How many fields a packet has checksums of, and how many are remembered. More would take the room of repeated input, which
+/// a slow connection needs.
+priv const CHECKS_SENT: u64 = 2
+priv const CHECKS_KEPT: u64 = 128
+priv const NO_MARGIN: u64 = 0x8000
+
+/// A player's input from one field on.
+priv struct Line { first: u64 = 0, entries: Vec<[u8; 112]> = [], arrived: Vec<u64> = [] }
+
+priv fn Line.end(l: Line) -> u64 { l.first + l.entries.len() }
+priv fn Line.add(mut l: Line, entry: [u8; 112], now: u64) {
+    l.entries.push(entry)
+    l.arrived.push(now)
+}
+/// Forgets the fields before `field`, some at a time.
+priv fn Line.forget(mut l: Line, field: u64) {
+    if field < l.first + 32 { return }
+    let gone = std.num.min(field - l.first, l.entries.len())
+    l.entries = l.entries.slice(gone, l.entries.len())
+    l.arrived = l.arrived.slice(gone, l.arrived.len())
+    l.first += gone
+}
+
+/// The graphics hardware is not known, so it counts as another than everybody's.
+pub const UNKNOWN_GRAPHICS: u64 = 0
+
+/// Checksums of a console before a field.
+@derive(Copy, Eq)
+pub struct Sum {
+    /// Of all that has to be the same everywhere.
+    pub state: u64
+    /// Of a part of the main memory. Programs read pictures back and keep what they make of them, and two kinds of
+    /// graphics hardware round some pixels differently. What the program does with that shows in `state`.
+    pub memory: u64 = 0
+    /// Which part it is.
+    pub part: u64 = 0
+}
+
+@derive(Copy)
+priv struct Check { field: u64, sum: Sum }
+
+/// One connection: a guest as the host sees it, or the host.
+priv struct Link {
+    peer: u8
+    acked: [u64; 4] = [0; 4]
+    heard: u64
+    sent: u64 = 0
+    /// It has not been sent something new.
+    due: bool = true
+    gone: bool = false
+    /// How long before it was needed input came, at least, in the running and in the last window. Less than 0 is late.
+    early: Option<i64> = .None
+    mine: Option<i64> = .None
+    theirs: Option<i64> = .None
+    /// Its checksums of fields that this side has not run yet.
+    checks: Vec<Check> = []
+    graphics: u64 = UNKNOWN_GRAPHICS
+}
+
+/// Why a session cannot go on as one.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// From this field on the copies of the game are no longer the same.
+    Diverged(u64)
+    /// The host is gone.
+    HostLeft
+}
+
+/// A session that plays.
+pub struct Exchange {
+    key: u64
+    /// 0 is the host.
+    peer: u8
+    /// Who holds each player's controller. None: nobody, and nothing is plugged in.
+    owners: [Option<u8>; 4]
+    pub delay: u64
+    lines: Vec<Line>
+    links: Vec<Link>
+    /// The field that runs, and when it was first asked for.
+    field: u64 = 0
+    asked: u64 = 0
+    is_running: bool = false
+    window: u64 = 0
+    hold: u64 = 0
+    checks: Vec<Check> = []
+    /// A number for this side's graphics hardware. Between two sides with the same one the main memory has to match too.
+    pub graphics: u64 = UNKNOWN_GRAPHICS
+    /// The parts of the main memory that were not the same on a side with other graphics hardware, and the first field
+    /// where one was.
+    pub apart: Vec<u64> = []
+    pub apart_since: u64 = 0
+    pub trouble: Option<Trouble> = .None
+    /// Fields that waited for input, and how long all of them did.
+    pub late: u64 = 0
+    pub waited: u64 = 0
+}
+
+/// `guests` are those of a host.
+pub fn Exchange.new(key: u64, peer: u8, owners: [Option<u8>; 4], guests: [u8], delay: u64, now: u64) -> Exchange {
+    let links: Vec<Link> = if peer == 0 { [Link { peer: guest, heard: now } for guest in guests] } else { [Link { peer: 0, heard: now }] }
+    Exchange { key, peer, owners, delay, lines: [Line {} for _ in 0..PLAYERS], links }
+}
+
+/// The fields of delay for a round trip and how much it varies, in nanoseconds. The longest way is from guest to guest.
+pub fn delay_for(round_trip: u64, jitter: u64) -> u64 {
+    let way = round_trip / 2 + jitter
+    std.num.clamp(1 + (way + FIELD_NS - 1) / FIELD_NS + (if round_trip > 80_000_000 { 1u64 } else { 0 }), 2, 15)
+}
+
+pub fn Exchange.owns(x: Exchange, player: u64) -> bool { x.owners[player] == .Some(x.peer) }
+
+/// The next field that this side owes its input for.
+pub fn Exchange.next_own(x: Exchange) -> u64 {
+    for p in 0..PLAYERS { if x.owns(p) { return x.lines[p].end() } }
+    u64.MAX
+}
+
+/// Takes what this side's players hold for the field `next_own`. Only their places count.
+pub fn Exchange.add_own(mut x: Exchange, players: [PlayerInput; 4], now: u64) {
+    for p in 0..PLAYERS {
+        if !x.owns(p) { continue }
+        // The others take nothing that no ReWiind sends, so such a field is one at rest.
+        let entry = players[p].encode()
+        x.lines[p].add(if PlayerInput.decode(entry) is .Some(_) { entry } else { PlayerInput { accessory: players[p].accessory, motion_plus: players[p].motion_plus }.encode() }, now)
+    }
+    for link in mut x.links { link.due = true }
+    x.stand_in(now)
+}
+
+/// The host plays on for who has left, without touching anything. Everybody gets that as any other input.
+priv fn Exchange.stand_in(mut x: Exchange, now: u64) {
+    if x.peer != 0 { return }
+    let end = x.field + x.delay + 1
+    for p in 0..PLAYERS {
+        let gone = x.links.any { link => link.gone && x.owners[p] == .Some(link.peer) }
+        while gone && x.lines[p].end() < end {
+            let last: [u8; 112] = if x.lines[p].entries.is_empty() { PlayerInput {}.encode() } else { at_rest(x.lines[p].entries[x.lines[p].entries.len() - 1]) }
+            x.lines[p].add(last, now)
+            for link in mut x.links { link.due = true }
+        }
+    }
+}
+
+fn nobody() -> [PlayerInput; 4] { [PlayerInput {}, PlayerInput {}, PlayerInput {}, PlayerInput {}] }
+
+/// The players whose input for a field is missing.
+pub fn Exchange.missing(x: Exchange, field: u64) -> [bool; 4] {
+    let out: [bool; 4] = [false; 4]
+    for p in 0..PLAYERS { out[p] = x.owners[p].is_some() && x.lines[p].end() <= field }
+    out
+}
+
+/// Everybody's input for a field, once it is there. Ask for one field after the other.
+pub fn Exchange.take(mut x: Exchange, field: u64, now: u64) -> Option<[PlayerInput; 4]> {
+    if !x.is_running || field > x.field {
+        x.is_running = true
+        x.field = field
+        x.asked = now
+        x.stand_in(now)
+    }
+    if x.missing(field).any({ it => it }) { return .None }
+    let waited = now.saturating_sub(x.asked)
+    if waited > 0 {
+        x.late += 1
+        x.waited += waited
+    }
+    x.measure(field)
+    let out = nobody()
+    for p in 0..PLAYERS {
+        // It was looked at when it came.
+        if x.owners[p].is_some() && field >= x.lines[p].first { out[p] = PlayerInput.decode(x.lines[p].entries[field - x.lines[p].first]) ?? PlayerInput {} }
+    }
+    x.forget()
+    .Some(move out)
+}
+
+/// Notes how early the others' input came, and now and then decides who waits a little so that all come equally early.
+priv fn Exchange.measure(mut x: Exchange, field: u64) {
+    for at in 0..x.links.len() {
+        for p in 0..PLAYERS {
+            let .Some(owner) = x.owners[p] else { continue }
+            if owner == x.peer || x.peer == 0 && owner != x.links[at].peer || field < x.lines[p].first { continue }
+            let early = x.asked.to_i64() - x.lines[p].arrived[field - x.lines[p].first].to_i64()
+            x.links[at].early = .Some(if x.links[at].early is .Some(least) { std.num.min(least, early) } else { early })
+        }
+    }
+    x.window += 1
+    if x.window < WINDOW { return }
+    x.window = 0
+    let most = 0i64
+    for link in mut x.links {
+        link.mine = link.early
+        link.early = .None
+        if !link.gone && link.mine is .Some(mine) && link.theirs is .Some(theirs) { most = std.num.max(most, (theirs - mine) / 2) }
+    }
+    x.hold = if most < HOLD_LEAST { 0 } else { std.num.min(most / WINDOW.to_i64(), HOLD_MOST).to_u64() }
+}
+
+/// How much later than real time the next field is to begin, as this side is ahead of another.
+pub fn Exchange.holds(x: Exchange) -> u64 { x.hold }
+
+/// Forgets input that everybody has and that has run.
+priv fn Exchange.forget(mut x: Exchange) {
+    for p in 0..PLAYERS {
+        let least = x.field.saturating_sub(1)
+        for link in x.links { if !link.gone && x.sends(p, link.peer) { least = std.num.min(least, link.acked[p]) } }
+        x.lines[p].forget(least)
+    }
+}
+
+/// Whether this side tells `peer` of a player.
+priv fn Exchange.sends(x: Exchange, player: u64, peer: u8) -> bool {
+    let .Some(owner) = x.owners[player] else { return false }
+    owner != peer && (x.peer == 0 || owner == x.peer)
+}
+
+/// The checksums of this side's console at a field, in the order of the fields.
+pub fn Exchange.add_check(mut x: Exchange, field: u64, sum: Sum) {
+    if x.checks.len() == CHECKS_KEPT { let _ = x.checks.try_remove(0) }
+    let own = Check { field, sum }
+    x.checks.push(own)
+    for at in 0..x.links.len() {
+        for check in x.links[at].checks.clone() { if check.field == field { x.judge(at, own, check) } }
+        x.links[at].checks = [check for check in x.links[at].checks if check.field > field]
+    }
+}
+
+/// Compares this side's checksums of a field with another side's.
+priv fn Exchange.judge(mut x: Exchange, at: u64, own: Check, theirs: Check) {
+    let is_same_hardware = x.graphics != UNKNOWN_GRAPHICS && x.links[at].graphics == x.graphics
+    if own.sum.state != theirs.sum.state || own.sum.memory != theirs.sum.memory && is_same_hardware { return x.found_difference(own.field) }
+    if own.sum.memory == theirs.sum.memory || x.apart.any({ part => part == own.sum.part }) { return }
+    if x.apart.is_empty() { x.apart_since = own.field }
+    x.apart.push(own.sum.part)
+}
+
+priv fn Exchange.found_difference(mut x: Exchange, field: u64) {
+    if x.trouble is .None { x.trouble = .Some(.Diverged(field)) }
+    for link in mut x.links { link.due = true }
+}
+
+priv fn Exchange.compare(mut x: Exchange, at: u64, check: Check) {
+    let newest = if x.checks.is_empty() { 0u64 } else { x.checks[x.checks.len() - 1].field }
+    if x.checks.is_empty() || check.field > newest {
+        if x.links[at].checks.len() < CHECKS_KEPT && !x.links[at].checks.any({ own => own.field == check.field }) { x.links[at].checks.push(check) }
+        return
+    }
+    for own in x.checks.clone() { if own.field == check.field { x.judge(at, own, check) } }
+}
+
+/// Somebody is gone. The host plays on without them, also where it waits for them just now.
+pub fn Exchange.leave(mut x: Exchange, peer: u8) {
+    for link in mut x.links { if link.peer == peer { link.gone = true } }
+    x.stand_in(x.asked)
+    if x.peer != 0 && x.trouble is .None { x.trouble = .Some(.HostLeft) }
+}
+
+/// How many of the others are still there.
+pub fn Exchange.players_left(x: Exchange) -> u64 { [link.peer for link in x.links if !link.gone].len() }
+
+/// Whether nobody else is there any more.
+pub fn Exchange.is_alone(x: Exchange) -> bool { x.links.all { link => link.gone } }
+
+/// Whether the others have all that this side has to tell.
+pub fn Exchange.is_settled(x: Exchange) -> bool {
+    for link in x.links { for p in 0..PLAYERS { if !link.gone && x.sends(p, link.peer) && link.acked[p] < x.lines[p].end() { return false } } }
+    true
+}
+
+/// The packets to send now, each with who gets it. Call it after every change, and every few milliseconds.
+pub fn Exchange.packets(mut x: Exchange, now: u64) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    for at in 0..x.links.len() {
+        if x.links[at].gone { continue }
+        if now.saturating_sub(x.links[at].heard) > SILENCE {
+            x.leave(x.links[at].peer)
+            continue
+        }
+        let waits = x.is_running && x.missing(x.field).any({ it => it })
+        if !x.links[at].due && now.saturating_sub(x.links[at].sent) < (if waits { AGAIN_SOON } else { AGAIN }) { continue }
+        x.links[at].due = false
+        x.links[at].sent = now
+        out.push((x.links[at].peer, x.write(at)))
+    }
+    out
+}
+
+priv fn Exchange.write(x: Exchange, at: u64) -> Vec<u8> {
+    let out = begin(.Fields, x.key)
+    out.push(x.peer)
+    for p in 0..PLAYERS { put(mut out, x.lines[p].end(), 4) }
+    let link = x.links[at]
+    let margin = if link.mine is .Some(own) { (std.num.clamp(own / 100_000, -30_000, 30_000) & 0xffff).to_u64() } else { NO_MARGIN }
+    put(mut out, margin, 2)
+    put(mut out, x.graphics, 8)
+    let checks = std.num.min(x.checks.len(), CHECKS_SENT)
+    out.push(checks.to_u8())
+    for check in x.checks[x.checks.len() - checks..] {
+        put(mut out, check.field, 4)
+        put(mut out, check.sum.state, 8)
+        put(mut out, check.sum.memory, 8)
+    }
+    put(mut out, if x.trouble is .Some(.Diverged(field)) { field + 1 } else { 0 }, 4)
+    for p in 0..PLAYERS {
+        if !x.sends(p, link.peer) { continue }
+        let first = std.num.max(link.acked[p], x.lines[p].first)
+        // So that each player gets a part of the packet.
+        let room = PACKET_MAX - 8 - (PLAYERS - 1 - p) * 250
+        let part: Vec<u8> = []
+        let (count, before): (u64, [u8; 112]) = (0, [0; 112])
+        while first + count < x.lines[p].end() && count < 255 && out.len() + part.len() + 6 + 130 < room {
+            let entry = x.lines[p].entries[first + count - x.lines[p].first]
+            put_change(mut part, before, entry)
+            before = entry
+            count += 1
+        }
+        if count == 0 { continue }
+        out.push(p.to_u8())
+        put(mut out, first, 4)
+        out.push(count.to_u8())
+        out.append_copy(part)
+    }
+    out
+}
+
+/// What a packet holds, read before anything of it counts.
+priv struct Update { peer: u8, acked: [u64; 4], margin: u64, graphics: u64, checks: Vec<Check>, diverged: u64, lines: Vec<(u64, u64, Vec<[u8; 112]>)> }
+
+priv fn Reader.update(mut r: Reader) -> Option<Update> {
+    let u = Update { peer: r.u8(), acked: [0; 4], margin: 0, graphics: 0, checks: [], diverged: 0, lines: [] }
+    for p in 0..PLAYERS { u.acked[p] = r.number(4) }
+    u.margin = r.number(2)
+    u.graphics = r.number(8)
+    let checks = r.number(1)
+    if checks > CHECKS_SENT { return .None }
+    for _ in 0..checks { u.checks.push(Check { field: r.number(4), sum: Sum { state: r.number(8), memory: r.number(8) } }) }
+    u.diverged = r.number(4)
+    while !r.bad && r.at < r.bytes.len() {
+        let (player, first, count) = (r.number(1), r.number(4), r.number(1))
+        if player >= PLAYERS || u.lines.any({ line => line.0 == player }) { return .None }
+        let entries: Vec<[u8; 112]> = []
+        let before: [u8; 112] = [0; 112]
+        for _ in 0..count {
+            before = r.change(before)
+            if r.bad || PlayerInput.decode(before) is .None { return .None }
+            entries.push(before)
+        }
+        u.lines.push((player, first, move entries))
+    }
+    if r.is_done() { .Some(u) } else { .None }
+}
+
+/// Takes a packet of fields from `peer`, whom the transport knows. False if it is none that a ReWiind sends.
+fn Exchange.receive(mut x: Exchange, peer: u8, move rest: Reader, now: u64) -> bool {
+    let .Some(at) = x.links.find_index({ link => link.peer == peer && !link.gone }) else { return false }
+    let r = move rest
+    let .Some(u) = r.update() else { return false }
+    if u.peer != peer { return false }
+    // Nobody speaks for a player of another.
+    for (player, _, _) in u.lines { if x.owners[player] is .None || x.owns(player) || x.peer == 0 && x.owners[player] != .Some(peer) { return false } }
+    x.links[at].heard = now
+    for p in 0..PLAYERS { x.links[at].acked[p] = std.num.max(x.links[at].acked[p], std.num.min(u.acked[p], x.lines[p].end())) }
+    x.links[at].theirs = if u.margin == NO_MARGIN { .None } else { .Some((if u.margin >= 0x8000 { u.margin.to_i64() - 0x10000 } else { u.margin.to_i64() }) * 100_000) }
+    for (player, first, entries) in u.lines {
+        for i in 0..entries.len() {
+            // One that is already there, or too far ahead to be meant.
+            if first + i != x.lines[player].end() || first + i > x.field + KEPT { continue }
+            x.lines[player].add(entries[i], now)
+            if x.peer == 0 { for link in mut x.links { if link.peer != peer { link.due = true } } }
+        }
+    }
+    x.links[at].graphics = u.graphics
+    for check in u.checks { x.compare(at, check) }
+    if u.diverged != 0 && x.trouble is .None { x.trouble = .Some(.Diverged(u.diverged - 1)) }
+    true
+}
+
+/// A network in a test: each packet is late by a while that varies, or lost.
+struct Net { waiting: Vec<(u64, u8, u8, Vec<u8>)> = [], seed: u64 = 1, way: u64, jitter: u64, loss: u64, lost: u64 = 0 }
+
+fn Net.roll(mut n: Net, most: u64) -> u64 {
+    n.seed = n.seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+    (n.seed >> 33) % most
+}
+
+fn Net.send(mut n: Net, from_peer: u8, packets: Vec<(u8, Vec<u8>)>, now: u64) {
+    for (peer, bytes) in packets {
+        if n.roll(1000) < n.loss {
+            n.lost += 1
+            continue
+        }
+        let late = n.roll(n.jitter + 1)
+        n.waiting.push((now + n.way + late, from_peer, peer, bytes.clone()))
+    }
+}
+
+fn Net.arrived(mut n: Net, now: u64) -> Vec<(u8, u8, Vec<u8>)> {
+    let out = [(from_peer, peer, bytes.clone()) for (at, from_peer, peer, bytes) in n.waiting if at <= now]
+    n.waiting.retain { each => each.0 > now }
+    out
+}
+
+/// What a player holds at a field of a test.
+priv fn held_at(player: u64, field: u64) -> PlayerInput { if field / 7 % 3 == player % 3 { sample_input(field * 4 + player) } else { PlayerInput { pad: .Some(hw.Controller { buttons: (field / 5 % 16).to_u16() }) } } }
+
+/// Plays `fields` fields on all sides at real time. Each side hears of the field that it may run, and has a speed of its own.
+priv fn play_all(mut sides: Vec<Exchange>, mut net: Net, fields: u64, speeds: [u64]) -> Vec<Vec<[PlayerInput; 4]>> {
+    let taken: Vec<Vec<[PlayerInput; 4]>> = [[] for _ in sides]
+    let next: Vec<u64> = [s * 3_000_000 for s in 0..sides.len()]
+    let now = 0u64
+    while taken.any({ own => own.len() < fields }) && now < fields * FIELD_NS * 20 {
+        now += 1_000_000
+        for (from_peer, peer, bytes) in net.arrived(now) {
+            let .Some((_, rest)) = open(bytes, 5) else { continue }
+            let heard = sides[peer.to_u64()].receive(from_peer, rest, now)
+            assert heard || sides[peer.to_u64()].links.any({ link => link.gone })
+        }
+        for s in 0..sides.len() {
+            let field = taken[s].len()
+            if now >= next[s] && field < fields {
+                while sides[s].next_own() <= field + sides[s].delay {
+                    let at = sides[s].next_own()
+                    sides[s].add_own([held_at(0, at), held_at(1, at), held_at(2, at), held_at(3, at)], now)
+                }
+                if sides[s].take(field, now) is .Some(all) {
+                    taken[s].push(all)
+                    sides[s].add_check(field, Sum { state: field * 3 })
+                    next[s] = std.num.max(next[s] + speeds[s] + sides[s].holds(), now)
+                }
+            }
+            net.send(s.to_u8(), sides[s].packets(now), now)
+        }
+    }
+    taken
+}
+
+test "two sides see the same input over bad connections, at the speed of a game" {
+    for (way, jitter, loss, most_late) in [(7_000_000u64, 1_000_000u64, 0u64, 30u64), (20_000_000, 4_000_000, 5, 40), (50_000_000, 6_000_000, 20, 90), (110_000_000, 8_000_000, 20, 90)] {
+        let delay = delay_for(way * 2, jitter)
+        let owners: [Option<u8>; 4] = [.Some(0), .Some(1), .None, .None]
+        let sides: Vec<Exchange> = [Exchange.new(5, 0, owners, [1], delay, 0), Exchange.new(5, 1, owners, [], delay, 0)]
+        let net = Net { way, jitter, loss }
+        let taken = play_all(mut sides, mut net, 1200, [FIELD_NS, FIELD_NS])
+        assert taken[0].len() == 1200 && taken[1].len() == 1200 && net.lost <= loss * 20
+        for field in 0..1200u64 {
+            let same = [held_at(0, field), held_at(1, field), PlayerInput {}, PlayerInput {}]
+            assert taken[0][field] == same && taken[1][field] == same
+        }
+        for side in sides { assert side.trouble is .None && side.late <= most_late && side.lines[0].entries.len() < 100 }
+    }
+}
+
+test "four sides play, one is slower, and one leaves" {
+    let owners: [Option<u8>; 4] = [.Some(0), .Some(1), .Some(2), .Some(3)]
+    let sides: Vec<Exchange> = [Exchange.new(5, 0, owners, [1, 2, 3], 5, 0), Exchange.new(5, 1, owners, [], 5, 0), Exchange.new(5, 2, owners, [], 5, 0), Exchange.new(5, 3, owners, [], 5, 0)]
+    let net = Net { way: 15_000_000, jitter: 3_000_000, loss: 10 }
+    let taken = play_all(mut sides, mut net, 300, [FIELD_NS, FIELD_NS, FIELD_NS * 3 / 2, FIELD_NS])
+    for s in 0..4u64 { assert taken[s].len() == 300 && taken[s] == taken[0] && sides[s].trouble is .None }
+    sides[0].leave(3)
+    let far = 400 * FIELD_NS * 20
+    sides[0].stand_in(far)
+    // What the one who left had sent still counts, and then their controller rests.
+    let end = sides[0].lines[3].end()
+    sides[0].field = end + 3
+    sides[0].stand_in(far)
+    let last = PlayerInput.decode(sides[0].lines[3].entries[end + 3 - sides[0].lines[3].first]) ?? PlayerInput {}
+    assert last.pad == .Some(hw.Controller {}) && !sides[0].is_alone()
+    for peer in 1..3u8 { sides[0].leave(peer) }
+    assert sides[0].is_alone() && sides[0].trouble is .None
+    sides[1].leave(0)
+    assert sides[1].trouble == .Some(.HostLeft)
+}
+
+test "the host plays on when a guest leaves, or falls silent, in the middle of its wait for them" {
+    for is_silent in [false, true] {
+        let host = Exchange.new(5, 0, [.Some(0), .Some(1), .None, .None], [1], 2, 0)
+        for _ in 0..3u64 { host.add_own(nobody(), 0) }
+        assert host.take(0, 1) is .None && host.take(0, 2) is .None
+        if is_silent { assert host.packets(SILENCE + 1).is_empty() } else { host.leave(1) }
+        assert host.take(0, 3) is .Some(_) && host.take(1, 4) is .Some(_) && host.take(2, 5) is .Some(_)
+    }
+}
+
+/// Hands all packets of one side to the other.
+priv fn pass_on(mut a: Exchange, mut b: Exchange, now: u64) { for (_, bytes) in a.packets(now) { let _ = hear(mut b, a.peer, bytes) } }
+
+priv fn hear(mut x: Exchange, peer: u8, bytes: [u8]) -> bool { if open(bytes, 5) is .Some((_, rest)) { x.receive(peer, rest, 2) } else { false } }
+
+test "a console that differs is found by both, and a silent one has left" {
+    let owners: [Option<u8>; 4] = [.Some(0), .Some(1), .None, .None]
+    let (host, guest) = (Exchange.new(5, 0, owners, [1], 3, 0), Exchange.new(5, 1, owners, [], 3, 0))
+    for field in 0..9u64 { host.add_check(field, Sum { state: field }) }
+    pass_on(mut host, mut guest, 1)
+    for field in 0..7u64 { guest.add_check(field, Sum { state: field }) }
+    assert guest.trouble is .None
+    guest.add_check(7, Sum { state: 8 })
+    assert guest.trouble == .Some(.Diverged(7))
+    pass_on(mut guest, mut host, 2)
+    assert host.trouble == .Some(.Diverged(7))
+    let (lone, other) = (Exchange.new(5, 0, owners, [1], 3, 0), Exchange.new(5, 1, owners, [], 3, 0))
+    assert lone.packets(SILENCE).len() == 1 && lone.packets(SILENCE + 1).is_empty() && lone.is_alone()
+    assert other.packets(SILENCE + 1).is_empty() && other.trouble == .Some(.HostLeft)
+}
+
+test "main memory may differ between two kinds of graphics hardware, and the rest may not" {
+    let owners: [Option<u8>; 4] = [.Some(0), .Some(1), .None, .None]
+    for (own, theirs, goes_on) in [(7u64, 7u64, false), (7, 8, true), (UNKNOWN_GRAPHICS, UNKNOWN_GRAPHICS, true)] {
+        let (host, guest) = (Exchange.new(5, 0, owners, [1], 3, 0), Exchange.new(5, 1, owners, [], 3, 0))
+        host.graphics = own
+        guest.graphics = theirs
+        // The host is ahead, and then the guest is.
+        for field in 0..2u64 { host.add_check(field, Sum { state: field, memory: 1, part: field % 2 }) }
+        pass_on(mut host, mut guest, 1)
+        for field in 0..4u64 { guest.add_check(field, Sum { state: field, memory: if field == 0 { 1 } else { 2 }, part: field % 2 }) }
+        pass_on(mut guest, mut host, 2)
+        for field in 2..4u64 { host.add_check(field, Sum { state: field, memory: 1, part: field % 2 }) }
+        if !goes_on {
+            assert host.trouble is .Some(.Diverged(_)) && guest.trouble == .Some(.Diverged(1))
+            continue
+        }
+        assert host.trouble is .None && guest.trouble is .None && guest.apart == [1] && guest.apart_since == 1 && host.apart == [0, 1]
+        // The same part again is nothing new, and the rest ends it.
+        for field in 4..6u64 { host.add_check(field, Sum { state: field, memory: 1, part: 1 }) }
+        for field in 4..6u64 { guest.add_check(field, Sum { state: if field == 5 { 9 } else { field }, memory: 2, part: 1 }) }
+        pass_on(mut host, mut guest, 100_000_000)
+        assert guest.trouble == .Some(.Diverged(5)) && guest.apart == [1]
+    }
+}
+
+test "nobody speaks for another's player, and nonsense changes nothing" {
+    let owners: [Option<u8>; 4] = [.Some(0), .Some(1), .Some(2), .None]
+    let (host, guest, other) = (Exchange.new(5, 0, owners, [1, 2], 2, 0), Exchange.new(5, 1, owners, [], 2, 0), Exchange.new(5, 2, owners, [], 2, 0))
+    guest.add_own([sample_input(1), sample_input(2), sample_input(3), sample_input(4)], 0)
+    let sent = guest.packets(1)[0].1.clone()
+    // From the wrong connection, to another guest, and cut anywhere.
+    assert !hear(mut host, 2, sent) && !hear(mut other, 1, sent)
+    for length in 13..sent.len() { if hear(mut host, 1, sent[..length]) { assert length < 60 } }
+    assert host.lines[1].end() == 0
+    let seed = Net { way: 0, jitter: 0, loss: 0 }
+    for _ in 0..3000u64 {
+        let bad = sent.clone()
+        let at = 13 + seed.roll(bad.len() - 13)
+        bad[at] = seed.roll(256).to_u8()
+        let _ = hear(mut host, 1, bad)
+        assert host.lines[1].entries.len() <= 255 && host.lines[0].end() == 0 && host.lines[2].end() == 0
+    }
+    assert hear(mut host, 1, sent) || host.lines[1].end() > 0
+}

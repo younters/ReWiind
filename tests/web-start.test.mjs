@@ -61,9 +61,9 @@ test("two modules belong together only with the same mark", () => {
 test("the code of another build never takes the place of the first file", async () => {
     const machine = await instantiate(first, {}, {});
     await assert.rejects(machine.complete(other), /another build/);
-    assert.equal(machine.step(), true);
+    assert.equal(machine.step(), 1);
     await machine.complete(second);
-    assert.equal(machine.step(), false);
+    assert.equal(machine.step(), 0);
 });
 
 test("nothing keeps the first file once the second has taken its place", async () => {
@@ -79,13 +79,13 @@ test("nothing keeps the first file once the second has taken its place", async (
     await machine.complete(second);
     await settle();
     assert.equal(kept.deref(), undefined);
-    assert.equal(machine.step(), false);
+    assert.equal(machine.step(), 0);
 });
 
 test("a second file that fails at the hand-over leaves the first at work", async () => {
     const machine = await instantiate(first, {}, {});
     await assert.rejects(machine.complete(module({ mark: 1, step: 0, code: true, traps: true })), WebAssembly.RuntimeError);
-    assert.equal(machine.step(), true);
+    assert.equal(machine.step(), 1);
 });
 
 test("a file of another build is asked for again, past the browser's copy, and then refused", async () => {

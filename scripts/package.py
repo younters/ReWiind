@@ -117,12 +117,15 @@ def notices(folder, system, arch):
     for name in ("LICENSE", "UNICODE-LICENSE.txt", "THIRD-PARTY-NOTICES.md"):
         copy(Path(compiler).resolve().parent / name, folder / "Blood" / name)
     dependencies(folder, {"web": "wasm32-unknown-unknown", "windows": "x86_64-pc-windows-gnu" if arch == "x86_64" else "aarch64-pc-windows-msvc"}.get(system))
-    if system in {"web", "windows"}:
+    if system == "web":
         return
-    tls = list((Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "mbedtls").glob("mbedtls-mbedtls-*/LICENSE"))
-    if len(tls) != 1:
-        sys.exit("Expected one mbedTLS source license in the build directory. Check the TLS build.")
-    copy(tls[0], folder / "LICENSE-mbedTLS.txt")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    for name, place in (("mbedTLS", "mbedtls/mbedtls-mbedtls-*/LICENSE"), ("libdatachannel", "peers/libdatachannel-*/LICENSE"),
+                        ("libjuice", "peers/libjuice-*/LICENSE"), ("plog", "peers/plog-*/LICENSE"), ("usrsctp", "peers/usrsctp-*/LICENSE.md")):
+        found = list(target.glob(place))
+        if len(found) != 1:
+            sys.exit(f"Expected one {name} source license in the build directory. Check scripts/libraries/peers.py.")
+        copy(found[0], folder / f"LICENSE-{name}.txt")
 
 
 def output(*args):

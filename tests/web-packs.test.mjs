@@ -55,12 +55,12 @@ const mark = markOf(firstFile(1));
 test("pieces become a module that puts its functions where the first file has others", async () => {
     const compiled = async (number, pieces) => WebAssembly.compile(joined(await readIndex(index(number), markOf(firstFile(number))), pieces));
     const machine = await instantiate(firstFile(1), {}, {});
-    assert.equal(machine.step(), false);
+    assert.equal(machine.step(), 0);
     const right = await compiled(1, [other, own(1)]), wrong = await compiled(2, [own(2)]);
     assert.throws(() => machine.bring([{ module: wrong, regions: [7, 1] }]), /another build/);
-    assert.equal(machine.step(), false);
+    assert.equal(machine.step(), 0);
     assert.throws(() => machine.bring([{ module: wrong, regions: [7, 1] }, { module: right, regions: [5, 1] }]), /another build/);
-    assert.equal(machine.step(), true);
+    assert.equal(machine.step(), 1);
     // The hint is now that of function 2, after the shared one and the other piece's.
     const [hints] = WebAssembly.Module.customSections(right, "metadata.code.branch_hint");
     assert.deepEqual([...new Uint8Array(hints)], [1, 2, 1, 2, 1, 0]);
@@ -72,7 +72,7 @@ test("a module holds more functions and code than one byte can count", async () 
     const module = await WebAssembly.compile(joined(of, Array(3000).fill(own(1))));
     const machine = await instantiate(firstFile(1), {}, {});
     machine.bring([{ module, regions: [5, 1] }]);
-    assert.equal(machine.step(), true);
+    assert.equal(machine.step(), 1);
 });
 
 test("files are read compressed or not, and only those of the same build", async () => {
