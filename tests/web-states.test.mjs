@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, PAUSED } from "../web/shared.mjs";
+import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED } from "../web/shared.mjs";
 import { allocateHidRing } from "../web/hid-ring.mjs";
 import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
 import { openStorage } from "../web/storage.mjs";
@@ -193,6 +193,8 @@ async function launch(root, { resume = true, earlier = false, autoResume = true,
     const statuses = () => messages.filter(m => m.type === "states-status").map(m => m.status);
     return {
         fake, messages, send, statuses,
+        /** How often the worker has told a closing page that it can go. */
+        left: () => Atomics.load(new Int32Array(control), LEFT),
         pause() { Atomics.store(new Int32Array(control), PAUSED, 1); },
         async start() {
             await send({ type: "start", files: [{ path: "demo.iso", file: new File(["test"], "demo.iso") }], options: { console: "GameCube" } });
@@ -323,6 +325,29 @@ test("quitting stores the game's last save, and no place without it", async () =
     for (const slot of slots) slot.fail = {};
     for (const stop of page.fake.stops) stop();
     await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
+test("a closing page is answered at once, also during a start and after leaving", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root, { manifest: { ...build, site: true } });
+    const quit = () => { page.send({ type: "state", op: "quit" }); };
+    try {
+        const starting = page.start();
+        quit();
+        const answers = page.left();
+        await starting;
+        assert.equal(answers, 1);
+        assert.deepEqual(page.fake.loaded, [state(1)]);
+        quit();
+        assert.equal(page.left(), 2);
+        await page.send({ type: "home" });
+        page.fake.state = () => state(7);
+        quit();
+        assert.equal(page.left(), 3);
+    } finally {
+        await page.close();
+    }
     assert.deepEqual(await bytesOf(states, "resume"), state(9));
 });
 

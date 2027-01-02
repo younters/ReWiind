@@ -528,9 +528,7 @@ async function stateCommand({ op, slot }) {
         // A fresh boot, and then no resume state until the next quit.
         await start().catch(runError);
         if (current && current !== run) clearResume();
-        return;
     }
-    if (op === "quit") saveResume(run);
 }
 
 // The guest's clock is the state's afterwards. Pacing goes on from there, else the game stands
@@ -1136,7 +1134,6 @@ async function handle(data) {
             break;
         case "state":
             await stateCommand(data);
-            if (data.op === "quit") Atomics.add(control, LEFT, 1);
             break;
         case "state-picture":
             await keepPicture(data);
@@ -1242,6 +1239,12 @@ async function handle(data) {
 
 let busy = false;
 self.onmessage = async ({ data }) => {
+    if (data.type === "state" && data.op === "quit") {
+        // The closing page waits for this, so it goes before what is queued. All that `leave` stores is stored before it waits.
+        if (!leaving) saveResume(current);
+        if (control) Atomics.add(control, LEFT, 1);
+        return;
+    }
     queued.push(data);
     if (busy) return;
     busy = true;
