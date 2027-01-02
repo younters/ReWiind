@@ -113,6 +113,8 @@ priv fn region_of(id: Option<u32>) -> Option<u64> {
 priv struct Edges {
     calls: Vec<u64>
     tails: Vec<u64>
+    /// Those of `tails` that are looked up (`Links.by_page`) when they have no direct function.
+    sought: Vec<u64>
 }
 
 /// What the first look at a region says besides its summary.
@@ -168,16 +170,20 @@ priv fn Scan.see_branch(mut x: Scan, branch: ppc.Branch, inside: bool, link: Lin
     } else if !branch.link && !inside && !(branch.target is .Link) {
         // Tail branch or indirect branch out of region. Only a
         // resolved direct target continues without unwinding.
-        x.leaves(link.branch)
+        x.leaves(link.branch, link.by_page)
         // The target is looked up. Any direct function can run behind it and return to this region's caller.
         if branch.target is .Count | .Absolute(_) { x.s.set_conservative() }
     }
 }
 
-priv fn Scan.leaves(mut x: Scan, link: Option<u32>) {
+/// With `by_page` a target without a direct function is looked up when the code runs, as for a branch through CTR.
+priv fn Scan.leaves(mut x: Scan, link: Option<u32>, by_page: bool) {
     x.external_tail = true
     x.s.mark_opaque(WHY_TAIL)
-    if region_of(link) is .Some(callee) && callee < x.total { x.edges.tails.push(callee) }
+    if region_of(link) is .Some(callee) && callee < x.total {
+        x.edges.tails.push(callee)
+        if by_page { x.edges.sought.push(callee) }
+    } else if by_page { x.s.set_conservative() }
 }
 
 priv fn Scan.see_block(mut x: Scan, block: RegionBlock, link: Links, entered: [bool]) {
@@ -217,7 +223,7 @@ priv fn Scan.see_block(mut x: Scan, block: RegionBlock, link: Links, entered: [b
     }
     let count = block.insns.len()
     let goes = count > 0 && block.insns[count - 1].op is .Branch(b) && !b.link && b.options & 20 == 20
-    if block.fallthrough_target is .None && !goes { x.leaves(link.fallthrough) }
+    if block.fallthrough_target is .None && !goes { x.leaves(link.fallthrough, link.by_page) }
 }
 
 priv fn idles(region_: CompiledRegion, links: Vec<Links>) -> bool {
@@ -241,7 +247,7 @@ priv fn scan(region_: CompiledRegion, links: Vec<Links>, total: u64, entered: [b
             ctr_read: locals.ctr_used, ctr_write: locals.ctr_written, xer_read: locals.xer_used
             xer_write: locals.xer_written, insn_count: region_.instruction_count(), ..FuncSummary.default()
         }
-        edges: Edges { calls: [], tails: [] }, slow_block: false, external_tail: false, total
+        edges: Edges { calls: [], tails: [], sought: [] }, slow_block: false, external_tail: false, total
     }
     for i in 0..region_.blocks.len() { x.see_block(region_.blocks[i], links[i], entered) }
     let calls = x.s.has_call
@@ -297,7 +303,8 @@ pub fn summarize(compiled: [CompiledRegion], links: [Vec<Links>], runs_regions: 
         for callee in edges[i].calls {
             if !summaries[callee].direct_callable { summaries[i].mark_opaque(WHY_NONDIRECT) }
         }
-        edges[i] = Edges { calls: callable(edges[i].calls, summaries), tails: callable(edges[i].tails, summaries) }
+        if edges[i].sought.any({ callee => !summaries[callee].direct_callable }) { summaries[i].set_conservative() }
+        edges[i] = Edges { calls: callable(edges[i].calls, summaries), tails: callable(edges[i].tails, summaries), sought: [] }
     }
     // Fixed-point propagation of callee read/write sets into callers.
     let changed = true
@@ -386,6 +393,72 @@ priv fn mark_cycles(edges: Vec<Edges>, mut summaries: Vec<FuncSummary>) {
             if top > 0 {
                 let parent = visits[top - 1].node
                 low[parent] = std.num.min(low[parent], low[v])
+            }
+        }
+    }
+}
+
+priv fn jumping_region(words: [u32]) -> CompiledRegion {
+    let insns: Vec<Instruction> = [Instruction { op: ppc.lower(word), word } for word in words]
+    let block = RegionBlock { split_branch: false, split_fallthrough: false, offset: 0, insns, fast: true, branch_target: .None, fallthrough_target: .None }
+    CompiledRegion { blocks: [block], loops: [], span_bytes: 4 * words.len.to_u32() }
+}
+
+/// What a call of each region may read and change, where the regions are as `places` says: a section, a slot and a region.
+/// Each section is a paged one of its own.
+priv fn paged_summaries(compiled: [CompiledRegion], places: [(u64, u64, u32)], far: Option<(u64, u64)>) -> Vec<FuncSummary> {
+    let bits = PLAY_REGION_BLOCK_BITS
+    let (entries, reach): (Vec<Vec<u32>>, Vec<PageReach>) = ([], [])
+    for section in 0..2u64 {
+        let list: Vec<u32> = Vec.filled(4096, 0)
+        for (at, slot, index) in places { if at == section { list[slot] = (index + 1) << bits } }
+        let address = 0x7f20_0000 + section.to_u32() * 0x10_0000
+        let pages = page_reach(compiled, list, bits, address)
+        if far is .Some((at, slot)) && at == section { pages[slot] = NO_REACH }
+        reach.push(PageReach { address, entries: pages })
+        entries.push(list)
+    }
+    summarize(compiled, region_links(compiled, entries, bits, reach), false)
+}
+
+test "a caller knows what code may do that its callee goes on to in another page" {
+    let back = 0x4e80_0020u32
+    // Each reads r7 and changes something: f1, a condition field, the carry, a quantizer register and r3.
+    for (word, changes) in [
+        (0xc027_0000u32, FuncSummary { fpr_write: 2, ..FuncSummary.default() }) // lfs f1, 0(r7)
+        (0x2c07_0000, FuncSummary { cr_write: true, ..FuncSummary.default() }) // cmpwi r7, 0
+        (0x3007_0001, FuncSummary { xer_write: true, ..FuncSummary.default() }) // addic r0, r7, 1
+        (0x7cf1_e3a6, FuncSummary { writes_gqr: 2, ..FuncSummary.default() }) // mtspr GQR1, r7
+        (0x7ce3_3b78, FuncSummary { gpr_write: 8, ..FuncSummary.default() }) // mr r3, r7
+    ] {
+        let last = jumping_region([word, back])
+        // The first region calls the second at slot 1024, which goes on to the third at slot 2048, by a jump or by running into it.
+        let call = jumping_region([0x4800_1001u32])
+        let after = jumping_region([back]).blocks[0].clone()
+        after.offset = 4
+        call.blocks[0].fallthrough_target = .Some(1)
+        call.blocks.push(after)
+        for jumps in [true, false] {
+            let next = if jumps { jumping_region([0x4800_1000u32]) } else { jumping_region([0x6000_0000u32]) }
+            let near: u64 = if jumps { 2048 } else { 1025 }
+            let compiled = [call.clone(), next, last.clone(), jumping_region([0x6000_0000, back])]
+            // Known, in another section, too long, and with other code behind a second copy.
+            for case in 0..4u32 {
+                let places: Vec<(u64, u64, u32)> = [(0, 0, 0), (0, 1024, 1), (if case == 1 { 1 } else { 0 }, near, 2)]
+                if case == 3 {
+                    places.push((1, 1024, 1))
+                    places.push((1, near, 3))
+                }
+                let far: Option<(u64, u64)> = if case == 2 { .Some((0, near)) } else { .None }
+                let all = paged_summaries(compiled, places, far)
+                assert all[2].direct_callable && !all[2].has_indirect_or_slow
+                for of in [all[1], all[0]] {
+                    assert of.gpr_read & 1 << 7 != 0 && of.fpr_write & changes.fpr_write == changes.fpr_write
+                    assert (of.cr_write || !changes.cr_write) && (of.xer_write || !changes.xer_write)
+                    assert of.writes_gqr & changes.writes_gqr == changes.writes_gqr && of.gpr_write & changes.gpr_write == changes.gpr_write
+                }
+                // Only what is looked up may be anything.
+                assert (all[0].fpr_read == 0xffff_ffff) == (case != 0)
             }
         }
     }
