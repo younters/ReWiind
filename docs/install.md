@@ -18,6 +18,8 @@ Download the Linux `.tar.gz` for your processor. On Arch, install the dependenci
 sudo pacman -S --needed clang lld curl ca-certificates xdg-utils gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
 ```
 
+On ARM64, `clang` and `lld` are optional but recommended. ReWiind compiles and links games itself, and only needs them in the rare case that its own compiler can’t handle part of a game. It tells you when that happens.
+
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
@@ -35,7 +37,7 @@ sudo install -d /usr/local/share/licenses/rewiind
 sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
 ```
 
-On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD too. On Intel and AMD, ReWiind can’t build a game without them. On ARM64, it only needs them in the rare case that its own compiler can’t handle part of a game. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. On Intel and AMD, install Clang and LLD too. ReWiind can’t build a game without them. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
 
 ### Debian and Ubuntu
 
