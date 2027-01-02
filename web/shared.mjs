@@ -28,6 +28,9 @@ export const AUDIO_SLOTS = 4096;
 export const BLOCK_WORDS = 10;
 export const AUDIO_WORDS = 1 + AUDIO_SLOTS * BLOCK_WORDS;
 
+// Each step of a start with the time of day, for the browser's console. The last one tells where a start hangs.
+export const startStep = name => console.info(`Start ${new Date().toISOString().slice(11, 23)}: ${name}`);
+
 // Track the display's refresh period from animation-frame intervals in ms, at
 // any rate from 30 to 240 Hz. Intervals near the estimate refine it and raise
 // the score; a late callback is a poor signal for a rate change, so another

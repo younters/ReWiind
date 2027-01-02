@@ -20,7 +20,7 @@ import {
 import {
     AUDIO_MUTE, AUDIO_VOLUME, AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES,
     INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED, PERIOD_US, REAL_REMOTES, REAL_REMOTE_WORDS, REFRESH_US, RUMBLE, checkFeatures, configuredMode, exactOptions, progressiveScan,
-    refreshTrack, remoteExtensions, setProgressiveScan, wake,
+    refreshTrack, remoteExtensions, setProgressiveScan, startStep, wake,
 } from "./shared.mjs";
 
 const buttons = ["a", "b", "x", "y", "start", "left", "right", "down", "up", "z", "r", "l"];
@@ -1175,7 +1175,9 @@ async function main() {
             ui.capture.disabled = true;
             startTiming();
             say(preparing || "Starting the game…");
+            startStep("waits for the graphics");
             await graphicsReady;
+            startStep("graphics ready");
             if (build.site && ui.home.disabled) return;
             const global = await readGlobalDisplay();
             const { effective } = resolveDisplay(global, displaySettings, displayIdentity(build), graphicsCapability);
