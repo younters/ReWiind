@@ -111,3 +111,150 @@ test "a state has the depths as 16 bits keep them and the plane for those that a
         assert g.unit.output.sink.given[0].depths() == wanted.depths()
     }
 }
+
+/// A FIFO from 0x1000 to the line at 0x1fe0 with three lines of commands that do nothing, and a breakpoint after two.
+priv fn halting() -> (Graphics<Holder>, hw_dsp.Memory) {
+    let g = Graphics.new(.External, Holder {}, MEM1_BYTES, 0)
+    let guest = hw_dsp.Memory { mem1: hw_dsp.Ram.new(MEM1_BYTES), marks: new_marks(), time: 100 }
+    provide { gx.AtOnce } {
+        for (register, value) in [(0x20u32, 0x1000u32), (0x24, 0x1fe0), (0x30, 96), (0x34, 0x1060), (0x38, 0x1000), (0x3c, 0x1040)] {
+            g.write(false, register, 2, value, mut guest)
+            g.write(false, register + 2, 2, 0, mut guest)
+        }
+        g.write(false, 2, 2, 0x23, mut guest)
+    }
+    (move g, move guest)
+}
+
+test "a stop at the breakpoint shows when the lines before it are done" {
+    let (g, guest) = halting()
+    // Two lines of 16 cycles each have been read, and the third waits.
+    assert g.read(false, 0x38, 2, 100) == 0x1040 && g.read(false, 0x30, 2, 100) == 32 && g.deadline() == 132
+    assert g.read(false, 0, 2, 131) & 16 == 0 && g.read(false, 0, 2, 132) & 16 == 16
+    assert g.poll_deadline(false, 0, 2, 100) == .Some(132)
+    g.service(131)
+    assert g.cause() == 0
+
+    // A state keeps the stop that is still to come, and one that has shown.
+    let waiting = loaded(.External, saved_by(mut g))
+    assert waiting.deadline() == 132 && waiting.cause() == 0
+    waiting.service(132)
+    assert waiting.cause() == 1u32 << 11 && waiting.deadline() == u64.MAX
+    let shown = loaded(.External, saved_by(mut waiting))
+    assert shown.cause() == 1u32 << 11 && shown.deadline() == u64.MAX
+
+    // Without the breakpoint it reads on, and a breakpoint after everything is reached after that line.
+    g.service(132)
+    assert g.cause() == 1u32 << 11
+    guest.time = 1000
+    provide { gx.AtOnce } {
+        g.write(false, 2, 2, 1, mut guest)
+        assert g.cause() == 0 && g.deadline() == u64.MAX && g.read(false, 0x30, 2, 1000) == 0
+        g.write(false, 0x3c, 2, 0x1060, mut guest)
+        g.write(false, 2, 2, 0x23, mut guest)
+    }
+    assert g.cause() == 0 && g.deadline() == 1016
+    g.service(1016)
+    assert g.cause() == 1u32 << 11
+}
+
+test "a finish after a draw comes when its vertices are done, also in a state" {
+    let (g, guest) = halting()
+    // In the third line: three vertices without any data, then a finish.
+    let line: [u8; 8] = [0x90, 0, 3, 0x61, 0x45, 0, 0, 2]
+    let _ = std.slice.copy_bytes(mut guest.mem1.slice_mut(0x1040, 0x1048), line)
+    guest.time = 1000
+    provide { gx.AtOnce } {
+        g.write(true, 0x0a, 2, 2, mut guest)
+        g.write(false, 2, 2, 1, mut guest)
+    }
+    let due = 1016 + 3 * VERTEX_CYCLES
+    assert g.deadline() == due
+    g.service(due - 1)
+    assert g.cause() == 0
+
+    let resumed = loaded(.External, saved_by(mut g))
+    assert resumed.deadline() == due
+    g.service(due)
+    resumed.service(due)
+    assert g.cause() == 1u32 << 10 && resumed.cause() == 1u32 << 10
+}
+
+test "blocks for a FIFO that nobody reads yet may wait, and end where stored ones do" {
+    let (base, end, start) = (0x1000u32, 0x1fe0u32, 0x1f00u32)
+    // The control register and the watermarks: not linked, not reading, at a breakpoint, and with interrupts that come or go after four blocks.
+    for (control, high, low, blocks) in [
+        (0x01u32, 0u32, 0u32, 7u64), (0x10, 0, 0, 7), (0x13, 0, 0, 7), (0x1f, 0x80, 0, 4), (0x1f, 0xffe0, 0xa0, 4), (0x1f, 0xffe0, 0x20, 0)
+    ] {
+        let all: Vec<Graphics<Holder>> = []
+        let memory: Vec<hw_dsp.Memory> = []
+        provide { gx.AtOnce } {
+            for _ in 0..2 {
+                let g = Graphics.new(.External, Holder {}, MEM1_BYTES, 0)
+                let guest = hw_dsp.Memory { mem1: hw_dsp.Ram.new(MEM1_BYTES), marks: new_marks() }
+                for (index, address) in [(0u64, base), (1, end), (2, start)] { g.write_pi(index, u32.MAX, address, guest) }
+                for (register, value) in [(0x20u32, base), (0x24, end), (0x28, high), (0x2c, low), (0x34, start), (0x38, start), (0x3c, start)] {
+                    g.write(false, register, 2, value & 0xffff, mut guest)
+                    g.write(false, register + 2, 2, value >> 16, mut guest)
+                }
+                g.write(false, 2, 2, control, mut guest)
+                all.push(move g)
+                memory.push(move guest)
+            }
+            let opening = all[0].queue_opening(memory[0])
+            assert (opening.map({ move found => found.blocks.to_u64() }) ?? 0) == blocks
+            if opening is .Some(found) {
+                let (bytes, times): (Vec<u8>, Vec<u64>) = ([], [])
+                let gather: [u8; 33] = [0; 33]
+                for n in 0..blocks {
+                    // A draw, which would do something if anybody read it.
+                    let block = [0x80u8 + n.to_u8(); 32]
+                    times.push(100 * n)
+                    for byte in block { bytes.push(byte) }
+                    memory[0].store_bytes(found.address + 32 * n.to_u32(), block)
+                    assert found.stream.pass(block)
+                    memory[1].time = 100 * n
+                    let cause = all[1].cause()
+                    assert all[1].append(mut gather, block, mut memory[1]) && all[1].cause() == cause
+                }
+                all[0].exchange_memory(mut memory[0])
+                all[0].pass_queued(bytes, times, .None)
+                all[0].exchange_memory(mut memory[0])
+                let none: [u8; 33] = [0; 33]
+                assert all[0].save(none) == all[1].save(none) && all[0].cause() == all[1].cause()
+                assert memory[0].bytes(start, 32 * blocks) == memory[1].bytes(start, 32 * blocks)
+            }
+        }
+    }
+}
+
+test "a stop that is still to come shows at the same cycle when blocks wait" {
+    let (alone, in_queue) = (halting(), halting())
+    let (waiting, memory) = (move in_queue)
+    let (stored, guest) = (move alone)
+    provide { gx.AtOnce } {
+        for (index, address) in [(0u64, 0x1000u32), (1, 0x1fe0), (2, 0x1060)] {
+            waiting.write_pi(index, u32.MAX, address, memory)
+            stored.write_pi(index, u32.MAX, address, guest)
+        }
+        waiting.write(false, 2, 2, 0x33, mut memory)
+        stored.write(false, 2, 2, 0x33, mut guest)
+        assert waiting.deadline() == 132 && waiting.queue_opening(memory).is_some()
+        let block = [0u8; 32]
+        let gather: [u8; 33] = [0; 33]
+        for time in [110u64, 120] {
+            guest.time = time
+            assert stored.append(mut gather, block, mut guest)
+        }
+        waiting.exchange_memory(mut memory)
+        waiting.pass_queued([0u8; 64], [110u64, 120], .None)
+        waiting.exchange_memory(mut memory)
+    }
+    for (time, cause) in [(131u64, 0u32), (132, 1u32 << 11)] {
+        waiting.service(time)
+        stored.service(time)
+        assert waiting.cause() == cause && stored.cause() == cause && waiting.deadline() == stored.deadline()
+    }
+    let none: [u8; 33] = [0; 33]
+    assert waiting.save(none) == stored.save(none)
+}

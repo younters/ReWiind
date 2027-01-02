@@ -33,7 +33,7 @@ We build Windows x64 on macOS. Install LLVM, LLD, MinGW-w64 and NSIS, then add t
 ```sh
 brew install llvm lld mingw-w64 makensis
 rustup target add x86_64-pc-windows-gnu
-python3 scripts/windows/build.py --package 0.1.7
+python3 scripts/windows/build.py --package 0.1.8
 ```
 
 The [cross-build script](../scripts/windows/build.py) compiles the Blood, C, C++ and Rust sources and links the Twin icon. With `--package`, it makes a [Windows installer and portable ZIP](packaging.md#windows). Both include the game compiler. You can omit `--package` and skip NSIS if you only need the app binary. The app uses DirectWrite for text and Vulkan for graphics.
