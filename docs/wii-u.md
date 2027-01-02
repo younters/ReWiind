@@ -185,6 +185,13 @@ The package `gx2_vulkan` plays the renderer's tape of commands on a Vulkan devic
 (cd blood && blood test --release gx2_vulkan)
 ```
 
+`gpu.py` draws synthetic programs in software and on the GPU, and compares the pictures and the counted samples. It lists the programs that differ and why draws went back to software. `--renderer` is `metal` or `vulkan`, and the headless programs `cafe_metal` and `cafe_vulkan` draw with them. Anisotropic samples with a nearest filter differ on both, as do some edges.
+
+```sh
+(cd blood && blood build cafe_vulkan.main --release -o ../target/wii-u-vulkan)
+python3 scripts/cafe/gpu.py --renderer vulkan
+```
+
 `play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen. The layout `windows` is checked on macOS only. On Linux a compositor without a screen will do, such as `sway` with `WLR_BACKENDS=headless`, and so will `SDL_AUDIO_DRIVER=dummy` without a sound device.
 
 ```sh
