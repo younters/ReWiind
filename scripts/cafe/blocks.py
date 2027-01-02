@@ -200,7 +200,7 @@ def compare(exe, folder, seed, status):
     for limit in [2_000_000, *(dice.randrange(300, 4000) for _ in range(4))]:
         reports = []
         for extra in (["--interpret"], ["--float-status"] if status else []):
-            result = subprocess.run([exe, "run", path, "--application", "--max-cycles", str(limit), *extra], capture_output=True, text=True, timeout=60)
+            result = subprocess.run([exe, *(["wii-u"] if exe.name == "rewiind" else []), "run", path, "--application", "--max-cycles", str(limit), *extra], capture_output=True, text=True, timeout=60)
             assert result.stdout, (seed, limit, result.stderr)
             reports.append(json.loads(result.stdout))
         expected, actual = reports

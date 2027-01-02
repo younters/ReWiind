@@ -114,7 +114,7 @@ def main():
         (folder / "title/code").mkdir(parents=True), (folder / "title/content").mkdir()
         (folder / "title/code/Test.rpx").write_bytes(title(180))
         (folder / "title/code/app.xml").write_text(f"<app><title_id>{ID}</title_id><title_version>0010</title_version></app>")
-        (folder / "config.json").write_text("{}")
+        (folder / "config.json").write_text('{"real_remotes": false}')
         system = folder / "system" / SYSTEM
         system.parent.mkdir(parents=True), system.write_bytes(struct.pack(">I", 1))
         save = folder / "store" / ID / "common.save"
@@ -135,6 +135,8 @@ def main():
         # Where each screen is, by layout.
         places = {"inset": ((0.3, 0.3, TV), (0.9, 0.9, PAD)), "beside": ((0.25, 0.5, TV), (0.75, 0.5, PAD)), "tv": ((0.5, 0.5, TV), (0.95, 0.95, TV)), "gamepad": ((0.5, 0.5, PAD),),
                   "windows": ((0.5, 0.5, TV), (0.95, 0.95, TV))}
+        if sys.platform != "darwin":
+            del places["windows"]  # It needs Metal.
         for run, (layout, points) in enumerate(places.items(), start=1):
             code, text = play("--layout", layout, "--window-png", shot, *(["--system", folder / "system"] if run == 2 else []))
             print(layout, text.strip().splitlines()[-1])
@@ -147,10 +149,11 @@ def main():
                 assert near(pixel(x, y), colour), (layout, x, y, pixel(x, y))
             # Only this layout has a second window, with the GamePad's picture alone.
             assert beside.exists() == (layout == "windows"), layout
-        width, height, pixel = picture(beside)
-        assert abs(width * 480 - height * 854) <= 1000, (width, height)
-        for x, y in ((0.5, 0.5), (0.05, 0.05), (0.95, 0.95)):
-            assert near(pixel(x, y), PAD), (x, y, pixel(x, y))
+        if "windows" in places:
+            width, height, pixel = picture(beside)
+            assert abs(width * 480 - height * 854) <= 1000, (width, height)
+            for x, y in ((0.5, 0.5), (0.05, 0.05), (0.95, 0.95)):
+                assert near(pixel(x, y), PAD), (x, y, pixel(x, y))
         good = save.read_bytes()
         save.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
         broken = save.read_bytes()

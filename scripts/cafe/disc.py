@@ -172,7 +172,7 @@ def program():
 
 
 def run(exe, path, *extra):
-    result = subprocess.run([exe, "run", path, "--application", "--max-cycles", "3000000", *extra], capture_output=True, text=True, timeout=60)
+    result = subprocess.run([exe, *(["wii-u"] if exe.name == "rewiind" else []), "run", path, "--application", "--max-cycles", "3000000", *extra], capture_output=True, text=True, timeout=60)
     return json.loads(result.stdout) if result.stdout else result.stderr
 
 
