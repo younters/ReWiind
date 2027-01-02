@@ -172,6 +172,13 @@ python3 scripts/cafe/check.py --exe target/rewiind
 python3 scripts/cafe/blocks.py
 ```
 
+The package `msl` compiles the GPU renderer's shader text to SPIR-V, for the renderer with Vulkan that is being built. `msl.py` lets `spirv-val` and a Vulkan driver check what it makes, as far as they are installed.
+
+```sh
+(cd blood && blood test --release msl && blood build msl_texts.main --release -o ../target/msl-texts)
+python3 scripts/cafe/msl.py
+```
+
 `play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen. The layout `windows` is checked on macOS only. On Linux a compositor without a screen will do, such as `sway` with `WLR_BACKENDS=headless`, and so will `SDL_AUDIO_DRIVER=dummy` without a sound device.
 
 ```sh
