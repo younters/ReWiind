@@ -1106,6 +1106,7 @@ async function handle(data) {
             if (current) stopRetrying(current);
             break;
         case "graphics-drawn":
+            startStep("first picture");
             if (current?.hurrying) stopHurrying(current);
             break;
         case "graphics-failed":
