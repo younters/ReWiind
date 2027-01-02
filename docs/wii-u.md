@@ -59,7 +59,7 @@ Blocks with hashes are checked as they are read. `python3 scripts/cafe/disc.py` 
 ./target/rewiind wii-u play "/path/to/title.wua"
 ```
 
-This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS and the complete CLI. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
+This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS or Linux and the complete CLI. On Linux the processor draws for now, which is slow. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
 On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
 
@@ -78,7 +78,7 @@ On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
-| `--renderer NAME` | `metal` draws on the GPU and is the default on a Mac. `software` draws slowly on the CPU. |
+| `--renderer NAME` | `metal` draws on the GPU, needs a Mac and is the default there. `software` draws slowly on the CPU and is the default elsewhere. |
 
 A controller's buttons go by their place, and both stick presses count. The keyboard uses the Classic Controller bindings of the Wii settings, by default:
 
@@ -172,7 +172,7 @@ python3 scripts/cafe/check.py --exe target/rewiind
 python3 scripts/cafe/blocks.py
 ```
 
-`play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen.
+`play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen. The layout `windows` is checked on macOS only. On Linux a compositor without a screen will do, such as `sway` with `WLR_BACKENDS=headless`, and so will `SDL_AUDIO_DRIVER=dummy` without a sound device.
 
 ```sh
 python3 scripts/cafe/play.py
