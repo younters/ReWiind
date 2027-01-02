@@ -53,10 +53,15 @@ fn Func.need_pages(mut f: Func, pages: PageSpan, target: str, miss: str) {
 
 /// The entry for a page of an address, and whether `len` bytes from there are in that page.
 priv fn Func.look_in_ready(mut f: Func, address: str, len: i32, store: bool) -> (str, str) {
+    let ready = "%ready"
+    if !f.paged {
+        let table = f.fixed_pointer(f.play_cfg().ready)
+        ready = f.value("inttoptr i64 $table to ptr")
+    }
     let page = f.value("lshr i32 $address, 12")
     let slot = f.value("and i32 $page, ${READY_SLOTS - 1}")
     let slot = f.value("zext i32 $slot to i64")
-    let table = if store { f.value("getelementptr inbounds i8, ptr %ready, i64 ${READY_SLOTS * 8}") } else { "%ready" }
+    let table = if store { f.value("getelementptr inbounds i8, ptr $ready, i64 ${READY_SLOTS * 8}") } else { ready }
     let pointer = f.value("getelementptr inbounds i64, ptr $table, i64 $slot")
     let entry = f.value("load i64, ptr $pointer, ${TBAA_MACHINE}")
     let last = add_imm(mut f, address, len - 1)
@@ -85,8 +90,44 @@ fn Func.ready_path(mut f: Func, address: str, width: i32, store: bool, miss: str
     (hit, offset)
 }
 
+/// Whether accesses of this function go all their usual ways in place, as the title has code for paged memory.
+fn Func.meets_pages(f: Func) -> bool { f.direct_play && !f.compact && f.play is .Some(play) && play.meets_pages }
+
+/// Whether an access that is not where BAT registers map main memory looks in the table next, before it calls a function.
+fn Func.looks_behind(f: Func) -> bool { !f.paged && f.meets_pages() && f.play_cfg().ready != 0 }
+
+/// The block where an access to the locked cache goes on, which the caller begins, with the cache's address and the offset there,
+/// while the runtime lets code use it in place. Else it goes to `miss`. Nobody watches the locked cache.
+fn Func.locked_path(mut f: Func, address: str, width: i32, store: bool, miss: str) -> (str, str, str) {
+    let (look, hit) = (f.label("locked_open"), f.label("locked"))
+    let offset = f.value("sub i32 $address, ${c32(0xe000_0000)}")
+    let inside = f.value("icmp ule i32 $offset, ${0x4000 - width}")
+    f.br_if(inside, look, miss, "")
+    f.at(look)
+    let mask = f.get("i32", "mem_mask")
+    let allowed = f.value("and i32 $mask, ${f.mem_mask_bits(if store { WRITES } else { f.lay.checked_read1 })}")
+    let allowed = f.nonzero(allowed)
+    let cache = f.mload("i64", f.play_cfg().play_lay.locked_stores)
+    let open = f.value("icmp ne i64 $cache, 0")
+    let direct = f.value("and i1 $allowed, $open")
+    let base = f.value("inttoptr i64 $cache to ptr")
+    f.br_if(direct, hit, miss, LIKELY)
+    (hit, base, offset)
+}
+
+/// `ready_path` for that access. Stores to the graphics port come here too, and lose one test: only the lower half of the
+/// addresses is looked for. Titles map their pages there, as BAT registers map the upper half.
+fn Func.ready_behind(mut f: Func, address: str, width: i32, store: bool, miss: str) -> (str, str) {
+    let low = f.value("icmp sgt i32 $address, -1")
+    let look = f.label("behind")
+    f.br_if(low, look, miss, "")
+    f.at(look)
+    f.ready_path(address, width, store, miss)
+}
+
 /// The offset in MEM1 of a hoisted group's span, which the group's own test of the memory mask allows. A span in
 /// more than one page can still be where BAT registers map main memory, as the stack mostly is, which is therefore looked for there first.
+/// So are all spans of code that is not in paged memory itself.
 fn Func.ready_span(mut f: Func, address: str, len: i32, store: bool, root: u64, miss: str) -> str {
     let (ready, other, mapped, join) = (f.label("hg_ready"), f.label("hg_other"), f.label("hg_mapped"), f.label("hg_span"))
     if len > 4096 {
@@ -94,7 +135,7 @@ fn Func.ready_span(mut f: Func, address: str, len: i32, store: bool, root: u64, 
         f.at(mapped)
         return first
     }
-    if root == STACK {
+    if root == STACK || !f.paged {
         let first = f.mapped_offset(address, len, mapped, other, LIKELY)
         f.at(mapped)
         f.br(join)
@@ -132,6 +173,7 @@ test "the looks in the table are code that our own compiler takes, with one star
     let places: Vec<u32> = [(4000 + 8 * i).to_u32() for i in 0..LAYOUT_VALUES]
     let locals = RegionLocals.analyze(CompiledRegion { blocks: [], loops: [], span_bytes: 0 })
     let f = blank_func(Layout.read(places), locals, 2, false, .None)
+    f.paged = true
     f.text.push("define i32 @access(ptr %ready, ptr %mem_mask, i32 %address) {\nstart:\n")
     let miss = f.label("miss")
     let sum = "%address"
@@ -157,4 +199,37 @@ test "the looks in the table are code that our own compiler takes, with one star
         for (name, reason) in codegen.compile("$PRELUDE${f.text}", .MacosArm64)?.rejected { why = "$why$name: $reason\n" }
     } catch { codegen.Refused { why: reason } => { why = reason } }
     assert why == ""
+}
+
+test "only a title with code for paged memory looks in the table behind the ordinary check" {
+    let places: Vec<u32> = [(4000 + 8 * i).to_u32() for i in 0..LAYOUT_VALUES]
+    let play: Vec<u32> = [(9000 + 8 * i).to_u32() for i in 0..19]
+    for (meets_pages, compact, count) in [(false, false, 1u64), (true, false, 2), (true, true, 1)] {
+        for store in [false, true] {
+            let locals = RegionLocals.analyze(CompiledRegion { blocks: [], loops: [], span_bytes: 0 })
+            let config = PlayConfig { play_lay: PlayLayout.read(play), quantized: false, ready: 64, meets_pages }
+            let f = blank_func(Layout.read(places), locals, 2, false, .Some(config))
+            f.compact = compact
+            f.direct_play = true
+            f.text.push("define i32 @access(ptr %m, ptr %mem_mask, i32 %address) {\nstart:\n")
+            let miss = f.label("miss")
+            let paths = f.ram_paths("%address", 4, store, miss)
+            assert paths.len() == count
+            for (hit, _, offset, _) in paths {
+                f.at(hit)
+                f.line("ret i32 $offset")
+            }
+            f.at(miss)
+            f.line("ret i32 0")
+            f.text.push("}\n")
+            // The ordinary check stays first.
+            let (ordinary, behind) = (f.text.split("icmp ule i32"), f.text.split("icmp sgt i32 %address, -1"))
+            assert behind.len() == count && ordinary[0].len() < behind[0].len()
+            let why = ""
+            try {
+                for (name, reason) in codegen.compile("$PRELUDE${f.text}", .MacosArm64)?.rejected { why = "$why$name: $reason\n" }
+            } catch { codegen.Refused { why: reason } => { why = reason } }
+            assert why == ""
+        }
+    }
 }
