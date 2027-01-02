@@ -2,8 +2,8 @@
 //
 // scripts/web/build-host.py links the runtime alone into `base.wasm`, with nothing between `low` and `high` in its
 // memory. A game only adds to that: its functions, types and table entries go behind those of the runtime, and its data
-// goes into the gap. So no index in the runtime changes, and its code is copied as it is, but for the two functions that
-// say where the game's descriptor is. It reads the objects of blood/pkg/wasm_emit/object.blood and no others.
+// goes into the gap. So no index in the runtime changes, and its code is copied as it is, but for the functions
+// that say where the game's descriptor and tables are. It reads the objects of blood/pkg/wasm_emit/object.blood and no others.
 
 const PAGE_ERROR = "This build of the site is damaged";
 const decoder = new TextDecoder();
@@ -11,6 +11,8 @@ const HEADER = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 const UNDEFINED = 0x10, LOCAL = 0x02;
 // The browsers' limit on the functions of a module.
 const MOST_FUNCTIONS = 1_000_000;
+// The regions that a file of the game lacks, and what dispatch calls for them (blood/pkg/recompiler/start_file.blood).
+const AWAY = "rewiind_play_away", UNBOUND = "rewiind_web_unbound";
 
 class Reader {
     constructor(bytes, at = 0, end = bytes.length) {
@@ -72,6 +74,7 @@ function signed(value) {
 }
 
 const vector = bytes => [...number(bytes.length), ...bytes];
+const text = name => vector(new TextEncoder().encode(name));
 
 // Five bytes, as the objects leave for the linker.
 function putFixed(bytes, at, value) {
@@ -131,7 +134,7 @@ function imports(reader) {
 /** What a game needs to know of the runtime. */
 function readBase(bytes) {
     const all = new Map(sections(bytes).filter(section => section.id !== 0).map(section => [section.id, section]));
-    const base = { bytes, all, exports: new Map(), types: types(readerOf(bytes, all.get(1))), constants: [] };
+    const base = { bytes, all, globals: 0, exports: new Map(), types: types(readerOf(bytes, all.get(1))), constants: [] };
     base.imported = imports(readerOf(bytes, all.get(2))).functions.length;
     base.defined = readerOf(bytes, all.get(3)).number();
 
@@ -140,7 +143,9 @@ function readBase(bytes) {
     base.table = table.limits();
 
     const globals = readerOf(bytes, all.get(6));
-    for (let left = globals.number(); left > 0; left--) {
+    const own = globals.number();
+    base.globals = imports(readerOf(bytes, all.get(2))).globals + own;
+    for (let left = own; left > 0; left--) {
         globals.take(2);
         const kind = globals.byte();
         // Addresses are 32-bit constants.
@@ -337,16 +342,17 @@ export function linkGame(baseBytes, { low, high }, objects) {
 
     // The runtime's functions that name the game's data (blood/pkg/web/page.c).
     const answers = new Map();
-    for (const [question, symbol] of [["rewiind_web_game", "rewiind_game"], ["rewiind_web_places", "rewiind_module_places"]]) {
+    for (const [question, symbol] of [["rewiind_web_game", "rewiind_game"], ["rewiind_web_places", "rewiind_module_places"], ["rewiind_web_away", AWAY]]) {
         const address = addresses.get(symbol);
         if (address === undefined) {
-            if (symbol === "rewiind_game") throw new Error("The game has no descriptor.");
+            if (symbol !== "rewiind_module_places") throw new Error(`The game has no ${symbol}.`);
             continue;
         }
         const body = [0, 0x42, ...signed(address), 0x0b];
         answers.set(runtime(question, 0) - base.imported, Uint8Array.from(vector(body)));
     }
 
+    const away = addresses.get(AWAY);
     const section = (id, ...contents) => {
         const length = contents.reduce((sum, piece) => sum + piece.length, 0);
         pieces.push(Uint8Array.of(id, ...number(length)), ...contents.map(piece => piece instanceof Uint8Array ? piece : Uint8Array.from(piece)));
@@ -368,11 +374,12 @@ export function linkGame(baseBytes, { low, high }, objects) {
         else if (id === 4) {
             const { flags, least, most } = base.table;
             section(4, [1, 0x70, flags, ...number(least + entries.size), ...(most === undefined ? [] : number(most + entries.size))]);
-        } else if (id === 7) {
+        } else if (id === 6) longer(6, 1, [0x7f, 0, 0x41, ...signed(away), 0x0b]);
+        else if (id === 7) {
             // Only the linker asked for these.
             const kept = [...base.exports].filter(([name]) => !name.startsWith("pprt_") && !name.startsWith("rewiind_web_")
                 && name !== "rewiind_places_word" && name !== "__stack_pointer");
-            section(7, number(kept.length), ...kept.map(([, own]) => own.entry));
+            section(7, number(kept.length + 1), ...kept.map(([, own]) => own.entry), [...text(AWAY), 3, ...number(base.globals)]);
         } else if (id === 9) {
             if (entries.size) longer(9, 1, [0, 0x41, ...signed(firstEntry), 0x0b, ...number(entries.size)], joined([...entries.keys()].map(number)));
             else if (found) longer(9, 0);
@@ -396,6 +403,11 @@ export function linkGame(baseBytes, { low, high }, objects) {
             longer(11, data.length, ...data.flatMap(({ address, bytes }) => [[0, 0x41, ...signed(address), 0x0b, ...number(bytes.length)], bytes]));
         } else if (found) section(id, baseBytes.subarray(found.start, found.end));
     }
+    // The compiler cuts the module in two by the names of its functions (blood/pkg/recompiler/start_file.blood).
+    const names = [...functions, [UNBOUND, runtime(UNBOUND, 0)]].sort((one, other) => one[1] - other[1]);
+    const list = [number(names.length), ...names.map(([name, index]) => [...number(index), ...text(name)])];
+    const length = list.reduce((sum, piece) => sum + piece.length, 0);
+    section(0, text("name"), [1, ...number(length)], joined(list));
     return pieces;
 }
 

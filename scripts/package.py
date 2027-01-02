@@ -15,6 +15,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from version import require
+
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = ROOT / "docs/brand"
 IDENTIFIER = "io.github.younters.ReWiind"
@@ -320,6 +322,7 @@ def main():
         parser.error("Only Windows packages require --toolchain.")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a numeric version like 0.1.0.")
+    require(args.version)
     if args.system == "macos" and sys.platform != "darwin":
         parser.error("Build the application bundle on macOS with the Xcode command line tools.")
     if args.system in {"macos", "windows"} and not (args.sdl and args.sdl_license):

@@ -138,13 +138,12 @@ def check(exe, compare):
             got = {**actual, "fault": actual["fault"]["kind"] if actual.get("fault") else None}
             assert tuple(got.get(k) for k in keys) == (stop, cycles, status, fault), actual
             if compare:
-                for name in ("original", "hybrid"):
-                    report.unlink(missing_ok=True)
-                    result = subprocess.run([ROOT / "target/cafe-reference" / name, *args,
-                                             "--report", report], capture_output=True, text=True, timeout=10)
-                    assert report.exists(), result
-                    expected = json.loads(report.read_text())["wii_u"]["execution"]
-                    differ(name, actual, expected)
+                report.unlink(missing_ok=True)
+                result = subprocess.run([compare, *args,
+                                         "--report", report], capture_output=True, text=True, timeout=10)
+                assert report.exists(), result
+                expected = json.loads(report.read_text())["wii_u"]["execution"]
+                differ("the reference", actual, expected)
             return actual
 
         path.write_bytes(module([BLR]))
@@ -230,10 +229,9 @@ def check(exe, compare):
         assert invoke("inspect", path, "--verify-archive")["program"] == "Test.rpx"
         assert invoke("run", path)["guest_status"] == 42
         if compare:
-            for name in ("original", "hybrid"):
-                subprocess.run([ROOT / "target/cafe-reference" / name, "run", path,
-                                "--report", report], check=True, timeout=10)
-                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 42
+            subprocess.run([compare, "run", path,
+                            "--report", report], check=True, timeout=10)
+            assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 42
         data[0] ^= 1
         path.write_bytes(data)
         assert "SHA-256" in invoke("inspect", path, "--verify-archive", ok=False)
@@ -249,10 +247,9 @@ def check(exe, compare):
         assert invoke("inspect", path, "--verify-archive")["libraries"] == ["example"]
         assert invoke("run", path)["guest_status"] == 37
         if compare:
-            for name in ("original", "hybrid"):
-                subprocess.run([ROOT / "target/cafe-reference" / name, "run", path,
-                                "--report", report], check=True, timeout=10)
-                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 37
+            subprocess.run([compare, "run", path,
+                            "--report", report], check=True, timeout=10)
+            assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 37
         collection = Path(directory) / "collection"
         for title, number in (("0005000012345600_v0", 1), ("0005000e12345600_v9", 2),
                               ("0005000E12345600_v16", 3), ("0005000e12345700_v80", 4)):
@@ -279,10 +276,9 @@ def check(exe, compare):
         assert invoke("inspect", direct)["title_id"] == "0005000012345600"
         assert invoke("run", direct)["guest_status"] == 4
         if compare:
-            for name in ("original", "hybrid"):
-                subprocess.run([ROOT / "target/cafe-reference" / name, "run", direct,
-                                "--report", report], check=True, timeout=10)
-                assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 4
+            subprocess.run([compare, "run", direct,
+                            "--report", report], check=True, timeout=10)
+            assert json.loads(report.read_text())["wii_u"]["execution"]["guest_status"] == 4
         cos.write_text("<app><argstr>../Test.rpx</argstr></app>")
         assert "basename" in invoke("run", direct, ok=False)
         cos.write_text("<app><argstr/><argstr/></app>")
@@ -303,12 +299,12 @@ def check(exe, compare):
         assert invoke("run", collection, "--title-id", "0005000012345600")["guest_status"] == 25
     if missing:
         print("Report sections still to port:", ", ".join(sorted(missing)))
-    print("Café module and execution checks passed" + (" against both reference builds" if compare else ""))
+    print("Café module and execution checks passed" + (" against the reference build" if compare else ""))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compare", action="store_true")
+    parser.add_argument("--original", type=Path)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u")
     args = parser.parse_args()
-    check(args.exe.resolve(), args.compare)
+    check(args.exe.resolve(), args.original and args.original.resolve())

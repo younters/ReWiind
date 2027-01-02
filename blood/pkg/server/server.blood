@@ -3,7 +3,8 @@ namespace server
 
 pub const MAX_CONNECTIONS: u64 = 32
 pub const MAX_PHONES: u64 = 24
-priv const HEAD_TIMEOUT_NS: u64 = 5_000_000_000
+/// How long the head of a request may take, and then its body.
+priv const PART_TIMEOUT_NS: u64 = 5_000_000_000
 priv const DISC_PREFIX: str = "/__rewiind/disc/"
 /// How much of a disc is read at a time.
 priv const PIECE: u64 = 64 * 1024
@@ -134,15 +135,20 @@ priv fn send_json(socket: std.os.Fd, status: str, body: str) needs { std.sys.Net
     send_text(socket, "HTTP/1.1 $status\r\n${ANSWER_HEADERS}Cache-Control: no-store\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
 }
 
+/// Lets receiving wait until `end`. False once that is over, however much the peer has sent by then.
+fn waits_until(socket: std.os.Fd, end: u64) -> bool needs { System, std.sys.Clock } {
+    let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if left != 0 { let _ = System.timeout(number_of(socket), 0, left.to_u32()) }
+    left != 0
+}
+
 /// The head of a request in the first bytes of `bytes`, and its length. None if there is no whole one, `quiet`
 /// if the peer sent nothing at all.
 priv fn read_head(socket: std.os.Fd, mut bytes: std.bytes.Bytes, mut quiet: bool) -> Option<u64> needs { System, std.sys.Net, std.sys.Clock } {
-    let end = std.sys.Clock.now() + HEAD_TIMEOUT_NS
+    let end = std.sys.Clock.now() + PART_TIMEOUT_NS
     let reader = HeadReader {}
     loop {
-        let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
-        if left == 0 { return .None }
-        let _ = System.timeout(number_of(socket), 0, left.to_u32())
+        if !waits_until(socket, end) { return .None }
         let count = try { std.sys.Net.recv_upto(socket, mut bytes, 4096)? } catch { std.sys.IoError { .. } => return .None }
         if count == 0 {
             quiet = bytes.is_empty()
@@ -157,13 +163,14 @@ priv fn read_head(socket: std.os.Fd, mut bytes: std.bytes.Bytes, mut quiet: bool
 }
 
 /// The body, of which `bytes` has the start.
-priv fn read_body(socket: std.os.Fd, request: Request, start: [u8]) -> Option<Vec<u8>> needs { System, std.sys.Net } {
+priv fn read_body(socket: std.os.Fd, request: Request, start: [u8]) -> Option<Vec<u8>> needs { System, std.sys.Net, std.sys.Clock } {
     let size = request.body_size()?
     if start.len > size { return .None }
     let body = std.bytes.Bytes.new()
     body.push_bytes(start)
-    let _ = System.timeout(number_of(socket), 0, 5000)
+    let end = std.sys.Clock.now() + PART_TIMEOUT_NS
     while body.len() < size {
+        if !waits_until(socket, end) { return .None }
         let count = try { std.sys.Net.recv_upto(socket, mut body, size - body.len())? } catch { std.sys.IoError { .. } => return .None }
         if count == 0 { return .None }
     }
@@ -294,11 +301,12 @@ priv fn Desk.send_asset(d: Desk, socket: std.os.Fd, request: Request, path: str)
     let name = if path == "/" { "index.html" } else { path[1..].clone() }
     if !d.grounds.site.serves(name) { return false }
     let is_module = name.ends_with(".wasm")
+    let keeps = is_module && d.keeps_forever(name, request.target)
     if is_module {
         for (encoding, ending) in request.encodings() {
             match d.grounds.asset("$name.$ending") {
                 .Some(file) => {
-                    send_file(socket, move file, request, name, "Content-Encoding: $encoding\r\n")?
+                    send_file(socket, move file, request, name, "Content-Encoding: $encoding\r\n", keeps)?
                     return true
                 }
                 .None => {}
@@ -307,19 +315,34 @@ priv fn Desk.send_asset(d: Desk, socket: std.os.Fd, request: Request, path: str)
     }
     match d.grounds.asset(name) {
         .Some(file) => {
-            send_file(socket, move file, request, name, "")?
+            send_file(socket, move file, request, name, "", keeps)?
             true
         }
         .None => false
     }
 }
 
-priv fn send_file(socket: std.os.Fd, move file: std.os.Fd, request: Request, name: str, encoding: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+/// A page names the build in the address, so what it gets is good for ever, if the folder still has that build: a page
+/// from before a rebuild gets the new file, and may not keep it under the old name.
+priv fn Desk.keeps_forever(d: Desk, name: str, target: str) -> bool needs { System, std.sys.Fs, std.sys.Stdio } {
+    let parts = std.text.splitn(target, "?v=", 2)
+    if parts.len() != 2 || !is_key(parts[1]) { return false }
+    let slash: Option<u64> = try { .Some(std.text.rfind(name, "/")?) } catch { NotFound { .. } => .None }
+    let manifest = if slash is .Some(at) { "${name[..at]}/build.json" } else { "build.json" }
+    if d.grounds.read(manifest) is .Some(bytes) { lists_build(bytes, parts[1]) } else { false }
+}
+
+fn lists_build(manifest: [u8], key: str) -> bool {
+    let .Some(value) = gui.json.Value.parse(manifest) else { return false }
+    for field in ["module", "playModule", "playStart", "playCode", "graphics"] {
+        if value.get(field) is .Some(own) && own.as_text() == .Some(key) { return true }
+    }
+    false
+}
+
+priv fn send_file(socket: std.os.Fd, move file: std.os.Fd, request: Request, name: str, encoding: str, keeps: bool) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     defer std.sys.Fs.close_quiet(move file)
     let size = std.sys.Fs.size(file)?
-    // A page names the build in the address, so that name never means another file.
-    let parts = std.text.splitn(request.target, "?v=", 2)
-    let keeps = name.ends_with(".wasm") && parts.len() == 2 && is_key(parts[1])
     let cache = if keeps { "public, max-age=31536000, immutable" } else { "no-cache" }
     send_text(socket, "HTTP/1.1 200 OK\r\n${ANSWER_HEADERS}${encoding}Vary: Accept-Encoding\r\nCache-Control: $cache\r\nContent-Type: ${kind_of(name)}\r\nContent-Length: $size\r\n\r\n")?
     if request.method != "GET" { return }
@@ -329,4 +352,11 @@ priv fn send_file(socket: std.os.Fd, move file: std.os.Fd, request: Request, nam
         if count == 0 { return }
         sent += count
     }
+}
+
+test "only what the folder's build names is kept for ever" {
+    let (old, new) = (std.text.repeat("ab", 32), std.text.repeat("cd", 32))
+    let manifest = std.bytes.of_str("{\"playStart\": \"$new\", \"id\": \"$old\"}")
+    assert lists_build(manifest, new) && !lists_build(manifest, old)
+    assert !lists_build(std.bytes.of_str("{"), new)
 }

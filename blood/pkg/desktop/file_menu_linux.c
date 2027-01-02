@@ -23,6 +23,7 @@ static struct {
     bool updating, hidden_cursor, playing;
     MenuGroup main, home;
     bool held[SDL_SCANCODE_COUNT];
+    char version[32];
 } ui;
 
 static void select_item(GtkMenuItem *item, gpointer value) {
@@ -52,6 +53,7 @@ static void information(GtkMenuItem *item, gpointer data) {
         gtk_window_set_transient_for(GTK_WINDOW(about), GTK_WINDOW(ui.window));
         gtk_window_set_destroy_with_parent(GTK_WINDOW(about), TRUE);
         gtk_about_dialog_set_program_name(about, "ReWiind");
+        gtk_about_dialog_set_version(about, ui.version);
         gtk_about_dialog_set_logo(about, gtk_window_get_icon(GTK_WINDOW(ui.window)));
         gtk_about_dialog_set_comments(about, rw_about);
         gtk_about_dialog_set_website(about, rw_site);
@@ -513,6 +515,10 @@ void rewiind_desktop_cursor(bool visible) {
 
 void rewiind_desktop_rename(uint64_t handle, const char *title) {
     gtk_window_set_title(GTK_WINDOW(ui.window), title);
+}
+
+void rewiind_desktop_version(const char *version) {
+    g_strlcpy(ui.version, version, sizeof ui.version);
 }
 
 void rewiind_desktop_hide(uint64_t handle) {

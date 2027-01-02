@@ -5,6 +5,7 @@ import {
 import {
     combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
 } from "./display-settings.mjs";
+import { CodeLoader } from "./code-loader.mjs";
 import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { HID_REPORT, hidRing } from "./hid-ring.mjs";
@@ -20,6 +21,7 @@ let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
+const codes = new Map();
 const warmed = new WeakSet();
 const failedModules = new Set();
 const decoder = new TextDecoder();
@@ -182,11 +184,18 @@ async function compile(key, file, retry) {
     }
 }
 
+const hasPlay = () => build.playStart || build.playModule;
+// A game that was built in the browser has no other build. A small game has all its code in the first file.
+const hasStart = settings => build.playStart && (settings.play === true || build.play);
+const startsSmall = settings => hasStart(settings) && build.playCode;
+
 function moduleFor(settings) {
-    const play = build.playModule && settings.play === true;
-    const key = play ? build.playModule : build.module;
+    // Sites of earlier versions have one file for Play.
+    const [key, file] = hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
+        : build.playModule && settings.play === true ? [build.playModule, "rewiind-game-play.wasm"]
+        : [build.module, "rewiind-game.wasm"];
     if (!modules.has(key)) {
-        const promise = compile(key, play ? "rewiind-game-play.wasm" : "rewiind-game.wasm", failedModules.has(key));
+        const promise = compile(key, file, failedModules.has(key));
         modules.set(key, promise);
         promise.catch(() => {
             failedModules.add(key);
@@ -196,13 +205,78 @@ function moduleFor(settings) {
     return modules.get(key);
 }
 
+// The second file of a Play build, which has all code: got and compiled while the game runs with the first.
+const codeLoader = new CodeLoader(() => new Worker("./code-worker.mjs", { type: "module" }));
+const CODE_LATE_MS = 15_000;
+const codeAddress = () => new URL(`rewiind-game-play-code.wasm?v=${build.playCode}`, self.location.href).href;
+let bringing = false;
+
+/** Gets all code for the run that goes on meanwhile. It is for the run that is there then: this keeps no stopped one. */
+async function bringCode(first) {
+    if (bringing) return;
+    bringing = true;
+    let told = false;
+    const late = setTimeout(() => {
+        if (!current?.small || current.complete) return;
+        told = true;
+        postMessage({ type: "notice", message: "The rest of the game's code is still on its way, so the game runs slowly for now." });
+    }, CODE_LATE_MS);
+    try {
+        await codeLoader.get(codeAddress(), first);
+        if (current && await putCode(current) && told) postMessage({ type: "notice", message: "All of the game's code is here now." });
+    } catch (error) {
+        codeFailed(error);
+    } finally {
+        clearTimeout(late);
+        bringing = false;
+    }
+}
+
+/** Puts all code, if it is here, in the place of what the run started with. Says whether it did. */
+async function putCode(run) {
+    const code = codeLoader.module;
+    if (!run.small || run.complete || run.completing || !code) return false;
+    run.completing = true;
+    const started = performance.now();
+    try {
+        await run.machine.complete(code);
+    } catch (error) {
+        codeLoader.drop();
+        throw error;
+    } finally {
+        run.completing = false;
+    }
+    run.complete = true;
+    if (!run.ended) postMessage({ type: "complete", ms: performance.now() - started });
+    return true;
+}
+
+function codeFailed(error) {
+    if (error.cancelled) return;
+    console.warn("the game's code", error);
+    // The first file may be the one that is not the site's any more, so a new start asks the server for both.
+    if (error.otherBuild) forgetModule(build.playStart);
+    if (current?.small && !current.complete) postMessage({
+        type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${error.message}`,
+    });
+}
+
+function forgetModule(key) {
+    modules.delete(key);
+    failedModules.add(key);
+    moduleStore().then(db => {
+        db.transaction("modules", "readwrite").objectStore("modules").delete(key);
+        db.close();
+    }).catch(() => {});
+}
+
 function storedSettings() {
     const saved = storage.settings;
     if (build.play) return { ...saved, play: true };
     // A site can be republished without its Play binary. Do not apply a
     // persisted Play selection to an exact or standalone fast-float module.
-    if (playPreset(saved)) return build.playModule ? { ...saved, play: true } : { ...saved, ...exactOptions };
-    return build.playModule ? { play: !("fast" in saved), ...saved } : saved;
+    if (playPreset(saved)) return hasPlay() ? { ...saved, play: true } : { ...saved, ...exactOptions };
+    return hasPlay() ? { play: !("fast" in saved), ...saved } : saved;
 }
 
 function reportSettings() {
@@ -252,6 +326,10 @@ function host(run) {
             run.schedule.push(field, cycle, run.coreHz);
         },
         audio(rate, samples) {
+            if (run.hurrying) {
+                if (run.sound === undefined && samples.every(sample => sample === 0)) return;
+                run.sound ??= Atomics.load(audio, 0);
+            }
             writeAudio(audio, rate, samples);
         },
         rumble(mask) {
@@ -404,6 +482,18 @@ function load(run, bytes, resume) {
     const cycles = run.machine.metric(0);
     run.loadedCycles += cycles - before;
     run.anchor = performance.now() - 1000 * cycles / run.coreHz;
+}
+
+// Until a game draws or sounds, there is nothing to wait for. Many take seconds to get there.
+const HURRY_SECONDS = 10;
+function stopHurrying(run) {
+    run.hurrying = false;
+    const now = performance.now(), cycles = run.machine.metric(0);
+    run.anchor = now - 1000 * cycles / run.coreHz;
+    // The speed figure leaves out what this gained.
+    run.loadedCycles += Math.max(0, cycles - run.loadedCycles - (now - run.begin) / 1000 * run.coreHz);
+    Atomics.store(control, AUDIO_START, run.sound ?? Atomics.load(audio, 0));
+    Atomics.add(control, AUDIO_EPOCH, 1);
 }
 
 function clearResume() {
@@ -580,6 +670,15 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         card: !options.capture && console === "GameCube", display_aspect: false,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
+    if (startsSmall(runSettings)) {
+        run.small = true;
+        if (options.capture) {
+            // A capture has to run the same each time.
+            await codeLoader.get(codeAddress(), module);
+            await putCode(run);
+        } else if (codeLoader.module) await putCode(run).catch(error => console.warn("the game's code", error));
+        else bringCode(module);
+    } else codeLoader.cancel();
     run.coreHz = run.machine.metric(4);
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
@@ -601,9 +700,16 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     run.begin = run.anchor = performance.now();
     run.startMemoryBytes = run.machine.memoryBytes();
     current = lastRun = run;
+    // It can have come since then.
+    if (run.small && !run.complete) {
+        if (codeLoader.module) putCode(run).catch(codeFailed);
+        else bringCode(module);
+    }
     const mode = ["exact", "play", "custom"][run.machine.metric(5)];
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
     run.spin = display.pacing === "spin";
+    // Guest pacing shows fields by the guest's clock from the first one on, which must not run ahead.
+    run.hurrying = gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
     if (discardResume) {
@@ -622,17 +728,17 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     if (mode === "play" && !warmed.has(module)) {
         function trigger() {
             if (current !== run) return;
-            if (run.machine.metric(3) < 2150) {
+            if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
                 setTimeout(trigger, 100);
                 return;
             }
-            warmProfile(run, module);
+            warmProfile(run, module, codeLoader.module);
         }
         setTimeout(trigger, 1000);
     }
 }
 
-function warmProfile(run, module) {
+function warmProfile(run, module, code) {
     if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
     let worker;
     try {
@@ -650,7 +756,7 @@ function warmProfile(run, module) {
             event.preventDefault();
             finish();
         };
-        worker.postMessage(module);
+        worker.postMessage({ module, code });
         run.warmer = worker;
     } catch {
         // Nested workers and cloning Wasm modules are optional.
@@ -659,6 +765,7 @@ function warmProfile(run, module) {
 }
 
 function stop(run) {
+    run.ended = true;
     run.warmer?.terminate();
     run.machine.save();
     storage?.commit();
@@ -764,6 +871,7 @@ function tick(run) {
         do {
             if (!machine.step()) {
                 run.warmer?.terminate();
+                run.ended = true;
                 current = undefined;
                 machine.finish();
                 storage?.commit();
@@ -780,7 +888,8 @@ function tick(run) {
             }
             cycle = machine.metric(0);
             now = performance.now();
-            if (!options.unpaced) {
+            if (run.hurrying && (run.sound !== undefined || cycle - run.loadedCycles > HURRY_SECONDS * run.coreHz)) stopHurrying(run);
+            if (!options.unpaced && !run.hurrying) {
                 const target = run.anchor + 1000 * cycle / run.coreHz;
                 if (target < now - 100) run.anchor = now - 1000 * cycle / run.coreHz - 100;
                 // Only shorten an existing sleep. Guest time, catch-up and
@@ -906,6 +1015,9 @@ async function handle(data) {
             // A presentation or a persistent guest write makes an automatic
             // restart unsafe. Leave recovery to the player after that point.
             if (current) stopRetrying(current);
+            break;
+        case "graphics-drawn":
+            if (current?.hurrying) stopHurrying(current);
             break;
         case "graphics-failed":
             graphics = undefined;

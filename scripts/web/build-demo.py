@@ -64,7 +64,7 @@ def main():
     shutil.copy(files / "home.html", out / "index.html")
     for name in ("remote.html", "remote.mjs", "phone-motion.mjs", "phone-touch.mjs", "phone-screen.mjs", "remote-boot.js", "compile-game.mjs", "link-game.mjs"):
         shutil.copy(files / name, out / name)
-    for name in ("demo.mjs", "samples.mjs", "service-worker.js", "404.html"):
+    for name in ("demo.mjs", "built-games.mjs", "samples.mjs", "service-worker.js", "404.html"):
         shutil.copy(web / name, out / name)
     shutil.copytree(host / "shell", out / "shell")
 
@@ -83,7 +83,7 @@ def main():
         shutil.copy(demo / name, compiler / name)
         (compiler / name).chmod(0o644)
     shutil.copy(web / "build-worker.mjs", compiler)
-    parts = [compiler / "compiler.wasm", compiler / "base.wasm", compiler / "build-worker.mjs", out / "compile-game.mjs", out / "link-game.mjs",
+    parts = [compiler / "compiler.wasm", compiler / "base.wasm", compiler / "build-worker.mjs", out / "built-games.mjs", out / "compile-game.mjs", out / "link-game.mjs",
              title / "graphics-bindings_bg.wasm"]
     facts = json.loads((demo / "base.json").read_text())
     facts["graphics"] = digest(title / "graphics-bindings_bg.wasm")

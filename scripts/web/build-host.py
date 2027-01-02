@@ -72,7 +72,8 @@ STACK = 1 << 20
 # this. Memory that nothing writes costs nothing but addresses.
 GAME_ROOM = 128 << 20
 # What a game's objects and web/link-game.mjs name in the runtime, besides the functions that it exports for them.
-FOR_THE_GAME = ["__stack_pointer", "rewiind_places_word", "rewiind_web_game", "rewiind_web_places"]
+FOR_THE_GAME = ["__stack_pointer", "rewiind_places_word", "rewiind_web_game", "rewiind_web_places", "rewiind_web_away",
+                "rewiind_web_unbound"]
 
 
 def run(*command, **options):

@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.6-preview.7).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.7-preview.8).
 
 Already have ReWiind? See [how to update](#updating-rewiind) and [how to keep a separate copy of your saves](#saves-and-recovery).
 
@@ -21,8 +21,8 @@ sudo pacman -S --needed clang lld curl ca-certificates xdg-utils gtk3 sdl3 vulka
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
-tar -xzf ReWiind-0.1.6-linux-arm64.tar.gz
-cd ReWiind-0.1.6-linux-arm64
+tar -xzf ReWiind-0.1.7-linux-arm64.tar.gz
+cd ReWiind-0.1.7-linux-arm64
 ./bin/rewiind home
 ```
 
@@ -35,14 +35,14 @@ sudo install -d /usr/local/share/licenses/rewiind
 sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
 ```
 
-On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD to compile games. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD too. ReWiind can’t build a game without them. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
 
 ### Debian and Ubuntu
 
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.6-1_amd64.deb
+sudo apt install ./rewiind_0.1.7-1_amd64.deb
 ```
 
 ### Fedora
@@ -50,30 +50,30 @@ sudo apt install ./rewiind_0.1.6-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.6-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.7-1.x86_64.rpm
 ```
 
 ## macOS
 
-On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game.
+On an Apple Silicon Mac with macOS 15 or newer, open the `.dmg` and drag **ReWiind** onto **Applications**. Eject the disk image and launch ReWiind from Applications. Install the Xcode command line tools with `xcode-select --install` if you don’t already have them. ReWiind uses them to link each game, so it can’t build a game without them.
 
 The preview has an ad hoc signature and hasn’t been notarized. macOS may block it on first launch.
 
 ## Windows
 
-1. Download [Windows Setup for Preview 7](https://github.com/younters/ReWiind/releases/download/v0.1.6-preview.7/ReWiind-0.1.6-windows-x86_64-setup.exe) and open it. This preview is unsigned, so Windows may show a warning.
+1. Download [Windows Setup for Preview 8](https://github.com/younters/ReWiind/releases/download/v0.1.7-preview.8/ReWiind-0.1.7-windows-x86_64-setup.exe) and open it. This preview is unsigned, so Windows may show a warning.
 2. Choose **Install**, then **Finish**. Leave **Open ReWiind** checked to go straight to the library.
 3. Next time, open **ReWiind** from the Start menu.
 
 Setup installs the app and game compiler in `%LOCALAPPDATA%\Programs\ReWiind` for your Windows account. To uninstall, go to **Settings → Apps → Installed apps → ReWiind**. Your saves, settings and backups stay in `%APPDATA%\ReWiind`.
 
-For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.6-preview.7/ReWiind-0.1.6-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
+For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.7-preview.8/ReWiind-0.1.7-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
 
 Use a recent version of Windows with a Vulkan 1.3 driver. Wii games need Windows 10 version 1803 or newer. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
 
 ## Updating ReWiind
 
-If you have Preview 6 or earlier, download Preview 7 from GitHub. Starting with Preview 7, the envelope at the bottom right of the library shows a badge when there’s a new build for your computer.
+If you have Preview 6 or earlier, download the latest preview from GitHub. Starting with Preview 7, the envelope at the bottom right of the library shows a badge when there’s a new build for your computer.
 
 Open the envelope and choose **View update**. You can read the release notes or open a download in your browser. ReWiind won’t install anything for you.
 
@@ -84,7 +84,7 @@ Open the envelope and choose **View update**. You can read the release notes or 
 Save your game and quit ReWiind before replacing it. Your [user data](#where-data-lives) stays in place.
 
 - **macOS** — Open the new DMG, drag ReWiind into Applications and choose **Replace**.
-- **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. In Preview 7, choose **Release notes** to find Setup on GitHub. The in-app download button offers the ZIP.
+- **Windows** — Run the new **Setup** and open ReWiind from Start. You can switch from the ZIP without moving any saves. To keep using the portable version, extract the new ZIP into a fresh folder. The update notice offers both. Preview 7 itself only offers the ZIP, so choose **Release notes** there to find Setup on GitHub.
 - **Linux** — Use the [same package format](#linux) you installed. For a tarball, extract the new archive. If you installed ReWiind in `/usr/local`, repeat the [launcher steps](#arch-and-others).
 
 The library checks GitHub once a day for releases, including previews. If the check fails, you can still play and read the last notice. ReWiind tries again after an hour. Select **Check for updates** to check now. Set `REWIIND_NO_UPDATE_CHECK=1` before launching to check only when you ask.
@@ -173,6 +173,8 @@ If the player uses a connected Wii Remote, turn on **Use this Remote’s own acc
 
 Open **Motion & pointer** on the **Wii Remotes** tab to set gamepad orientation or mouse swing strength. During a game, this page also shows the calibration controls available for your input device.
 
+Hold **Space** and move the mouse to swing the Remote. If a game asks you to push the Remote toward the screen, hold **Space** and move the mouse up. Move it down to pull the Remote back.
+
 ![Motion and pointer during a game with manual and automatic pointer calibration available](images/rewiind-motion.png)
 
 For a phone running a DSU app, choose **Connect a phone** on the controller screen. To configure a network controller by hand, open **DSU servers**, add a server and choose its slot.
@@ -235,7 +237,7 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 
 When you first open a newer desktop build, ReWiind makes a local copy of your Wii saves, Miis, default GameCube memory card and settings before launching a game. It uses your existing saves as usual. You’ll only get a message if the backup fails.
 
-If an update or a restore went wrong, select the SD card beside the Twin logo in the library and open **Save data → Earlier copies**. Choose **Before restore** to undo a restore. **Before 0.1.6** brings back the saves and settings you had when you first opened 0.1.6. The app version stays the same.
+If an update or a restore went wrong, select the SD card beside the Twin logo in the library and open **Save data → Earlier copies**. Choose **Before restore** to undo a restore. **Before 0.1.7** brings back the saves and settings you had when you first opened 0.1.7. The app version stays the same.
 
 | Save data | Earlier copies |
 | --- | --- |

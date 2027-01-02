@@ -22,8 +22,9 @@ RUN case "$TARGETARCH" in \
 ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
 WORKDIR /work/rewiind
 COPY . .
-RUN ./scripts/build.sh
 ARG VERSION
+RUN python3 scripts/version.py "$VERSION"
+RUN ./scripts/build.sh
 RUN desktop-file-validate scripts/linux/io.github.younters.ReWiind.desktop \
     && python3 scripts/package.py linux "$VERSION" \
     && python3 scripts/linux/installers.py target/packages/ReWiind-*-linux-*.tar.gz \

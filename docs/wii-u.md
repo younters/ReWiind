@@ -12,7 +12,7 @@ Follow the [build guide](build.md) for the complete CLI. Substitute a path to yo
 ./target/rewiind wii-u run "/path/to/Test.rpx"
 ```
 
-For just the Wii U command, put Blood 0.0.20 on PATH and run these commands from the repository root. This executable uses Blood's standard library and the existing PowerPC and machine code packages. It needs neither SDL nor a Porpoise checkout.
+For just the Wii U command, put Blood 0.0.20 on PATH and run these commands from the repository root. This executable uses Blood's standard library and the existing PowerPC and machine code packages. It does not need SDL.
 
 ```sh
 mkdir -p target
@@ -194,13 +194,4 @@ python3 scripts/cafe/home.py
 
 The other scripts in `scripts/cafe` build synthetic programs for one group of system libraries each and compare the complete reports with a reference build. Pass its path with `--original`.
 
-For differential testing, set `PORPOISE` to an existing local Git checkout containing revision `b4344458d91c836fde31f60924d27749e758623a`. The default is a sibling directory named `Porpoise`. The reference harness needs Cargo, Git and tar. It extracts a disposable tree under `target/cafe-reference` and leaves the source checkout alone.
-
-```sh
-python3 scripts/cafe/reference.py
-python3 scripts/cafe/check.py --compare
-```
-
-The harness runs the Café library suite twice. The first build uses the original implementation. The hybrid build uses Blood for CPU reset, interpreter steps and scalar relocation fields. It also checks accepted module headers and decoded archive blocks against Blood. The reference host still supplies the rest of the loader, memory, process and service implementations. Some unit tests call Rust internals directly. Passing this suite alone cannot demonstrate standalone parity.
-
-The separate `--compare` checks run synthetic programs in the standalone executable and both reference builds. They compare stop reasons, cycles, guest status, PC and fault kind on loose modules, plus guest results for archived and extracted titles.
+The reference is the earlier implementation that this one was ported from. It is not public. Without `--original`, `check.py` only checks the results it knows.

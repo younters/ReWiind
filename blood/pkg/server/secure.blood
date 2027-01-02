@@ -3,8 +3,11 @@
 namespace server
 
 priv const DAY_NS: i64 = 86_400_000_000_000
-/// How long a phone may be silent between requests.
-priv const KEEP_ALIVE_MS: u32 = 60_000
+/// How long a phone may take until a request begins, and then until all of it is there.
+priv const KEEP_ALIVE_NS: u64 = 60_000_000_000
+priv const REQUEST_NS: u64 = 10_000_000_000
+/// How long a certificate is good for, in days.
+priv const CERTIFICATE_DAYS: i64 = 397
 
 /// A file of the phone's page.
 pub struct PageFile { pub name: str, pub bytes: Vec<u8> }
@@ -31,24 +34,36 @@ priv fn wrapped_key(key: [u8]) -> Vec<u8> {
 
 priv fn stamp_of(t: i64) -> str { std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: t }, 0), "%Y%m%d%H%M%S") }
 
-/// The certificate and key for the address: those kept in `storage`, or new ones if it changed.
+/// When a certificate runs out, as YYMMDDHHMMSS, from its validity: a sequence of two such times.
+priv fn end_of(certificate: [u8]) -> Option<u64> {
+    for at in 0..certificate.len.saturating_sub(32) {
+        if certificate[at..at + 4] == [0x30u8, 0x1e, 0x17, 0x0d] && certificate[at + 17..at + 19] == [0x17u8, 0x0d] {
+            return digits(std.text.from_utf8_lossy(certificate[at + 19..at + 31]))
+        }
+    }
+    .None
+}
+
+/// The certificate and key for the address: those kept in `storage`, or new ones if it changed or the certificate runs
+/// out within a day.
 priv fn certificate_for(ip: std.sys.IpAddr, storage: str) -> (Vec<u8>, Vec<u8>) needs { Tls, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let folder = std.path.join(storage, "phone")
+    let now = std.sys.Clock.wall().ns
+    let tomorrow = digits(stamp_of(now + DAY_NS)[2..]) ?? 0
     let kept: Option<(Vec<u8>, Vec<u8>)> = try {
         if std.bytes.of_str(ip.text()) == std.sys.Fs.read("$folder/address.txt")? {
             .Some((std.sys.Fs.read("$folder/certificate.der")?, std.sys.Fs.read("$folder/key.pk8")?))
         } else { .None }
     } catch { std.sys.IoError { .. } => .None }
-    if kept is .Some(own) { return own.clone() }
+    if kept is .Some(own) && (end_of(own.0) ?? 0) > tomorrow { return own.clone() }
 
     let address: Vec<u8> = match ip {
         .V4(own) => own.octets()[..].to_vec()
         .V6(own) => own.octets()[..].to_vec()
     }
-    let now = std.sys.Clock.wall().ns
     let certificate: Vec<u8> = Vec.zeroed_u8(2048)
     let key: Vec<u8> = Vec.zeroed_u8(512)
-    let sizes = Tls.certificate(address, std.bytes.of_str(stamp_of(now - DAY_NS)), std.bytes.of_str(stamp_of(now + 397 * DAY_NS)), mut certificate, mut key)
+    let sizes = Tls.certificate(address, std.bytes.of_str(stamp_of(now - DAY_NS)), std.bytes.of_str(stamp_of(now + CERTIFICATE_DAYS * DAY_NS)), mut certificate, mut key)
     if sizes < 0 { fail Refused { reason: "could not make the phone certificate" } }
     let made = (certificate[..(sizes & 0xFFFF).to_u64()].to_vec(), wrapped_key(key[..(sizes >> 16).to_u64()]))
     try {
@@ -60,11 +75,15 @@ priv fn certificate_for(ip: std.sys.IpAddr, storage: str) -> (Vec<u8>, Vec<u8>) 
     made
 }
 
-/// Only for the user's own eyes.
+/// Only for the user's own eyes: always a new file, so that neither the rights of an earlier one nor a link count.
 priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
-    defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.write_all(file, bytes)?
+    let fresh = "$path.new"
+    let _ = try std.sys.Fs.remove(fresh)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 0o600)?
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close_quiet(move file)
+    written?
+    std.sys.Fs.rename(fresh, path)?
 }
 
 /// Where phones connect. The socket and what mbedTLS has are there until the program ends.
@@ -104,8 +123,8 @@ priv fn flush(socket: std.os.Fd, tls: u64) needs { Tls, std.sys.Net } fails { st
     }
 }
 
-/// Puts more of what the phone says at the end of `into`. False once it has nothing more to say.
-priv fn receive(socket: std.os.Fd, tls: u64, mut into: std.bytes.Bytes) -> bool needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+/// Puts more of what the phone says at the end of `into`. False once it has nothing more to say, or at `end`.
+priv fn receive(socket: std.os.Fd, tls: u64, mut into: std.bytes.Bytes, end: u64) -> bool needs { System, Tls, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let plain: Vec<u8> = Vec.zeroed_u8(16 * 1024)
     let raw = std.bytes.Bytes.new()
     loop {
@@ -115,7 +134,7 @@ priv fn receive(socket: std.os.Fd, tls: u64, mut into: std.bytes.Bytes) -> bool 
             into.push_bytes(plain[..count.to_u64()])
             return true
         }
-        if count != -1 { return false }
+        if count != -1 || !waits_until(socket, end) { return false }
         raw.clear()
         if std.sys.Net.recv_upto(socket, mut raw, 16 * 1024)? == 0 || Tls.feed(tls, raw.view_of()) != 0 { return false }
     }
@@ -129,7 +148,6 @@ pub fn serve_phones(jobs: std.sync.Channel<i32>, active: std.sync.Shared<std.syn
         let raw = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let socket = std.os.from_raw(raw)
         if is_from_nearby(socket) {
-            let _ = System.timeout(raw, 0, KEEP_ALIVE_MS)
             let _ = System.timeout(raw, 1, 10_000)
             let line = Tls.open(tls)
             if line != 0 {
@@ -155,15 +173,18 @@ fn is_from_nearby(socket: std.os.Fd) -> bool needs { System } {
 /// A request with its body. One that is not valid has to be the last.
 struct Call { request: Request, body: Vec<u8>, valid: bool }
 
-/// The next request, none once there are no more. `held` keeps what came after it.
-fn next_call(socket: std.os.Fd, tls: u64, mut held: std.bytes.Bytes) -> Option<Call> needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+/// The next request, none once there are no more or the phone takes too long. `held` keeps what came after it.
+fn next_call(socket: std.os.Fd, tls: u64, mut held: std.bytes.Bytes) -> Option<Call> needs { System, Tls, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     // Empty lines before a request are allowed.
     while held.len() >= 2 && held.view_of()[0] == '\r' && held.view_of()[1] == '\n' { held.consume(2) }
     let reader = HeadReader {}
     let end: u64 = 0
+    let begins = std.sys.Clock.now() + KEEP_ALIVE_NS
+    let ends: Option<u64> = .None
     while end == 0 {
+        if ends.is_none() && !held.is_empty() { ends = .Some(std.sys.Clock.now() + REQUEST_NS) }
         match reader.look(held.view_of()) {
-            .More => if !receive(socket, tls, mut held)? { return .None }
+            .More => if !receive(socket, tls, mut held, ends ?? begins)? { return .None }
             .TooLong => return .None
             .Ends(at) => {
                 end = at
@@ -179,7 +200,7 @@ fn next_call(socket: std.os.Fd, tls: u64, mut held: std.bytes.Bytes) -> Option<C
     let size = request.body_size()
     let valid = request.valid && size.is_some()
     let total = end + (if valid { size ?? 0 } else { 0 })
-    while held.len() < total { if !receive(socket, tls, mut held)? { return .None } }
+    while held.len() < total { if !receive(socket, tls, mut held, ends ?? begins)? { return .None } }
     let body = held.view_of()[end..total].to_vec()
     held.consume(total)
     .Some(Call { request, body, valid })
@@ -193,7 +214,7 @@ fn say_to(socket: std.os.Fd, tls: u64, bytes: [u8]) -> bool needs { Tls, std.sys
 }
 
 /// Answers requests until one is not valid or the phone ends the connection.
-priv fn converse(socket: std.os.Fd, tls: u64, phone: Phone, page: [PageFile]) needs { Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn converse(socket: std.os.Fd, tls: u64, phone: Phone, page: [PageFile]) needs { System, Tls, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let held = std.bytes.Bytes.new()
     while next_call(socket, tls, mut held)? is .Some(call) {
         let answer: PhoneAnswer = if call.valid { phone.answer(call.request, call.body) } else { .Said(refused("400 Bad Request", "invalid request")) }
@@ -221,4 +242,72 @@ fn answer_bytes(status: str, mime: str, body: [u8], with_body: bool) -> Vec<u8> 
 priv fn page_file(page: [PageFile], name: str) -> Vec<u8> {
     for file in page { if file.name == name { return file.bytes.clone() } }
     []
+}
+
+priv fn days(count: i64) -> std.time.Duration { std.time.nanos((count * DAY_NS).to_u64()) }
+
+test "a certificate lasts until the day before its end, and its key is always a new file" {
+    provide { Tls, std.sys.SystemFs, std.sys.Clock.Test } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "rewiind-phone")?
+        defer { let _ = try folder.close() }
+        let storage = folder.path()
+        std.sys.Clock.Test.advance(days(400))
+        let ip = std.sys.IpAddr.parse("192.0.2.7")?
+        // A key that everybody can read, and a link where the next one is written.
+        std.sys.Fs.make_dir_all("$storage/phone")?
+        std.sys.Fs.write("$storage/phone/key.pk8", [1])?
+        std.sys.Fs.write("$storage/other", [2])?
+        std.sys.Fs.symlink("$storage/other", "$storage/phone/key.pk8.new")?
+        let first = certificate_for(ip, storage)?
+        let key = std.sys.Fs.stat("$storage/phone/key.pk8")?
+        assert key.mode & 0o777 == 0o600 && std.sys.Fs.read("$storage/phone/key.pk8")? == first.1 && std.sys.Fs.read("$storage/other")? == [2]
+        std.sys.Clock.Test.advance(days(CERTIFICATE_DAYS - 2))
+        assert certificate_for(ip, storage)?.0 == first.0
+        std.sys.Clock.Test.advance(days(1))
+        let second = certificate_for(ip, storage)?
+        assert second.0 != first.0 && second.1 != first.1 && certificate_for(ip, storage)?.0 == second.0
+    }
+}
+
+/// A network that hands over one byte at a time.
+priv layer Dripping: std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, std.num.min(max_bytes, 1))? }
+    ..
+}
+
+/// What is left of 100 bytes from a peer after a handshake that goes on for a byte each second, and after a body of 20
+/// bytes that comes as slowly; and whether only a body that comes in time was taken.
+priv fn slow_peer() -> (u64, u64, bool) needs { System, Tls, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let own = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    let listener = listen_at(.V4 { ip: own, port: 0 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.connect(.V4 { ip: own, port: std.sys.Net.local_port(listener)? }, .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move socket)
+    let (certificate, key) = certificate_for(.V4(own), "/w")?
+    let line = Tls.open(Tls.new(certificate, key))
+    defer Tls.close(line)
+    // The start of a record with more bytes than ever come.
+    let sent: Vec<u8> = [0x16, 3, 1, 1, 0]
+    sent.push_bytes(Vec.filled(95, 1u8))
+    std.sys.Net.send(peer, sent)?
+    std.sys.Clock.Test.set_step(std.time.seconds(1))
+    let into = std.bytes.Bytes.new()
+    let whole = receive(socket, line, mut into, std.sys.Clock.now() + REQUEST_NS)?
+    let after = std.sys.Net.readable(socket)?
+    let request = Request.parse("POST /a HTTP/1.1\r\nContent-Length: 20\r\n\r\n")
+    whole = whole || read_body(socket, request, []).is_some()
+    let last = std.sys.Net.readable(socket)?
+    std.sys.Clock.Test.set_step(std.time.seconds(0))
+    (after, last, !whole && (read_body(socket, request, []) ?? []).len() == 20)
+}
+
+test "a peer that sends a byte now and then does not keep its connection" {
+    provide { System, Tls, std.sys.Net.Live } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, Dripping } {
+            let (after, last, fine) = slow_peer()?
+            assert fine && after >= 88 && after < 100 && last >= after - 6 && last < after
+        }
+    }
 }
