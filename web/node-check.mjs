@@ -2,7 +2,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writ
 import { resolve, sep } from "node:path";
 import { markOf } from "./code-loader.mjs";
 import { instantiate } from "./machine.mjs";
-import { joined, readIndex, readPiece } from "./packs.mjs";
+import { joined, readIndex, readPack } from "./packs.mjs";
 
 const [disc, prefix, ...args] = process.argv.slice(2);
 if (!disc || !prefix || args.length % 2) {
@@ -80,10 +80,10 @@ const pieces = [], homes = new Map(), folder = new URL("packs/", import.meta.url
 let index;
 if (codeAt !== undefined && existsSync(folder)) {
     index = await readIndex(readFileSync(new URL("index.bin", folder)), markOf(module));
-    const packs = index.sizes.map((_, pack) => pack && readFileSync(new URL(`${pack}.bin`, folder)));
+    const packs = await Promise.all(index.sizes.map((_, pack) => pack && readPack(readFileSync(new URL(`${pack}.bin`, folder)), pack, index)));
     for (const [number, own] of index.places.entries()) {
         const regions = index.regions[number];
-        if (own) pieces.push({ regions, piece: await readPiece(packs[own.pack].subarray(own.from, own.end), index) });
+        if (own) pieces.push({ regions, piece: packs[own.pack].subarray(own.from, own.end) });
         for (let i = 0; i < regions.length; i += 2) for (let j = 0; j < regions[i + 1]; j++) homes.set(regions[i] + j, pieces.at(-1));
     }
 }

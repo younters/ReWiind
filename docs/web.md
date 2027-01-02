@@ -62,14 +62,16 @@ If the first file lacks more than 100 MB of code, one file with all of it would 
 
 | File | Contents |
 | --- | --- |
-| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, in pieces of about 32 KB that are compressed one by one |
+| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, in pieces of about 32 KB, compressed with gzip |
 | `packs/index.bin` | Which parts of the game each piece has, where the piece is, and which pieces it calls |
 
-When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets its piece. The worker joins all pieces that are wanted at the same time into one WebAssembly module, which shares the first file’s memory, function table and globals. The player puts the module in between two slices. Once the game is past its start, the worker also downloads the whole packs, two at a time and the nearest first. Their code goes into the game when it gets to a piece or to one that calls it. The worker doesn’t download ahead if the browser is set to save data.
+When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets its pack. The worker joins all pieces that are wanted at the same time into one WebAssembly module, which shares the first file’s memory, function table and globals. The player puts the module in between two slices. Pieces that these call go in as well once their pack is here.
 
-For a single piece, the worker asks for a part of the pack with a `Range` header, which `rewiind serve` answers. A web server without ranges sends the whole pack, and then the game waits longer on a slow connection. The worker checks the length and checksum of each piece and gets a damaged one again.
+Once the game is past its start, the worker also downloads the other packs, the nearest first and up to 64 MB in a visit. A pack that the game waits for goes before these. The worker doesn’t download ahead if the browser is set to save data.
 
-The browser keeps what it downloaded in its storage, so the next visit doesn’t ask for it again. A new build of the game replaces it. Without storage, which needs a secure address or `localhost`, only the browser’s cache has it. Any web server can serve the files as they are, without special headers for the packs, as long as it doesn’t change them.
+The browser keeps the packs in its storage, so the next visit doesn’t ask for them again. A new build of the game replaces them. Without storage, which needs a secure address or `localhost`, or if it’s full, only the browser’s cache has them. Any web server can serve the files as they are, without special headers for the packs.
+
+The code that a game needs for its start and menus comes while it runs them, and by the first scene most of the rest is there. If you resume in the middle of a game and this browser doesn’t have its packs yet, the game first runs slowly until they’re here. On a connection of 10 Mbit/s this can take around 10 seconds.
 
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 

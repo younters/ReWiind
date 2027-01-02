@@ -4,10 +4,10 @@
 import { markOf } from "./code-loader.mjs";
 
 const LIMITS = {
-    /** How many requests for wanted pieces go out at the same time, and how many for packs ahead. */
-    wanted: 8, ahead: 2,
-    /** Wanted pieces of a pack with fewer bytes than this between them come in one request. */
-    gap: 8192,
+    /** How many requests for wanted packs go out at the same time. A browser has six connections to a server, and one stays free of packs ahead. */
+    requests: 6, ahead: 5,
+    /** The bytes that come ahead in one visit. */
+    most: 64e6,
     /** The bytes of code that go into the game before it gets to them, and those in one module. */
     early: 64e6, module: 4e6,
     /** The wait after a third failure, which doubles up to the other one. */
@@ -20,7 +20,7 @@ const fromHex = text => Uint8Array.from(text.match(/../g) ?? [], byte => parseIn
 const shortMark = mark => hex(mark.split(",").slice(-16).map(Number));
 const otherBuild = () => Object.assign(new Error("The game was built again in the meantime."), { otherBuild: true });
 
-/** A piece or the index as the build wrote it, which is compressed if the build could do it. This fails if a byte is wrong: gzip has a sum. */
+/** A pack or the index as the build wrote it, which is compressed if the build could do it. This fails if a byte is wrong: gzip has a sum. */
 export async function unpacked(bytes) {
     if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
@@ -28,7 +28,7 @@ export async function unpacked(bytes) {
 }
 
 /**
- * The index, if it is of the build with this mark. `places[piece]` is `{ pack, from, end }`, the piece's bytes in its pack, and
+ * The index, if it is of the build with this mark. `places[piece]` is `{ pack, from, end }`, the piece's bytes in its unpacked pack, and
  * `regions[piece]` has the game's regions as pairs of a first number and a count. Piece 0 stands for the first file.
  */
 export async function readIndex(bytes, mark) {
@@ -43,11 +43,12 @@ export async function readIndex(bytes, mark) {
     return { ...index, head: fromHex(head), places, sizes };
 }
 
-/** A piece of the build of this index, ready for `joined`. */
-export async function readPiece(bytes, index) {
-    const piece = await unpacked(bytes);
-    if (hex(piece.subarray(0, 16)) !== index.mark) throw otherBuild();
-    return piece;
+/** The pieces of a pack of the build of this index, one after the other. Each begins with the build's mark. */
+export async function readPack(bytes, number, index) {
+    const pack = await unpacked(bytes);
+    if (hex(pack.subarray(0, 16)) !== index.mark) throw otherBuild();
+    if (pack.length !== index.sizes[number]) throw new Error("A pack of the code has a wrong length.");
+    return pack;
 }
 
 const leb = (out, value) => {
@@ -133,8 +134,8 @@ export function joined(index, pieces) {
 
 const ROOM = 1e9;
 /**
- * What the browser keeps for the next visit: packs, and single pieces whose pack has not come. `caches` is missing where the page's
- * address is not a safe one, and then only the browser's own cache has them. `room` gives how many bytes more the site may store.
+ * What the browser keeps for the next visit. `caches` is missing where the page's address is not a safe one, and then only the
+ * browser's own cache has the packs. `room` gives how many bytes more the site may store.
  */
 export class PackStore {
     #cache;
@@ -175,7 +176,6 @@ export class PackStore {
         if (!this.#cache) return;
         try {
             if (this.#writes++ % 64 === 0 && await this.#room() < ROOM) this.#cache = undefined;
-            // An answer of its own: the browser keeps none that is only a part of a file.
             await this.#cache?.put(new URL(name, this.#folder), new Response(bytes));
             if (this.#cache) this.#kept.add(name);
         } catch {
@@ -190,14 +190,13 @@ export class PackStore {
 }
 
 const packName = number => `${number}.bin`;
-const pieceName = number => `${number}.piece`;
 /** Packs as the browser last read them, since a game often wants several pieces of one. */
 const RECENT = 64;
 
 /**
- * `index` is that of `readIndex`. `fetch(name, { high, fresh, from, end })` gets a file from the site, or a part, as
- * `{ bytes, whole }`: a server can give all of the file for a part. `read` checks a piece, `compile` makes a module of some,
- * `saves()` says whether the player asked the browser to save data, and `tell` takes what the machine has to know.
+ * `index` is that of `readIndex`. `fetch(name, { high, fresh })` gets a file's bytes from the site, `read(bytes, pack)` unpacks
+ * and checks them, and `compile` makes a module of some pieces. `saves()` says whether the player asked the browser to save data, and `tell` takes what the
+ * machine has to know.
  */
 export class PackQueue {
     #index;
@@ -212,16 +211,17 @@ export class PackQueue {
     #earlyBytes = 0;
     /** The pieces that are being brought. */
     #under = new Set();
-    #requests = 0;
     #fails = new Map();
-    /** The packs that are on their way as a whole. */
+    /** The packs that are on their way, and how many of them the game waited for from the start. */
     #coming = new Map();
+    #requests = 0;
     /** Those that came in this visit. Without a store the browser's cache has them. */
     #got = new Set();
     #recent = new Map();
     #ready = [];
     #joining = false;
     #ahead = false;
+    #aheadBytes = 0;
     #aheadFails = 0;
     #aheadWaits = false;
     #late;
@@ -274,129 +274,86 @@ export class PackQueue {
     /** Whether the browser has the bytes of a piece. */
     #onHand(number) {
         const { pack } = this.#index.places[number];
-        return this.#recent.has(pack) || this.#from.store.has(packName(pack)) || this.#from.store.has(pieceName(number));
+        return this.#recent.has(pack) || this.#from.store.has(packName(pack));
     }
 
     #pump() {
         if (this.#ended) return;
-        // By pack, those that the browser has apart.
-        const near = new Map();
+        const packs = new Map();
         for (const number of [...this.#wanted, ...this.#early]) {
-            if (this.#under.has(number)) continue;
-            if (this.#onHand(number)) this.#bring([number], () => this.#kept(number));
-            else if (this.#wanted.has(number)) {
-                const { pack } = this.#index.places[number];
-                near.set(pack, [...near.get(pack) ?? [], number]);
-            }
+            if (this.#under.has(number) || !this.#wanted.has(number) && !this.#onHand(number)) continue;
+            const { pack } = this.#index.places[number];
+            packs.set(pack, [...packs.get(pack) ?? [], number]);
         }
-        for (const [pack, numbers] of near) {
-            if (this.#coming.has(pack)) this.#bring(numbers, () => this.#coming.get(pack) ?? this.#whole(pack, { high: true }));
-            else for (const some of this.#groups(numbers)) {
-                if (this.#requests >= this.#limits.wanted) return;
+        for (const [pack, numbers] of packs) {
+            if (this.#onHand(numbers[0])) this.#bring(pack, numbers, this.#kept(pack));
+            else if (this.#coming.has(pack)) this.#bring(pack, numbers, this.#coming.get(pack));
+            else if (this.#requests < this.#limits.requests) {
                 this.#requests++;
-                this.#bring(some, () => this.#part(pack, some).finally(() => { this.#requests--; }));
+                this.#bring(pack, numbers, this.#get(pack, { high: true, fresh: this.#fails.has(pack) }).finally(() => this.#requests--));
             }
         }
-        if (this.#requests || !this.#ahead || this.#aheadWaits) return;
-        while (this.#coming.size < this.#limits.ahead && !this.#from.saves()) {
+        if (!this.#ahead || this.#aheadWaits || this.#from.saves()) return;
+        while (this.#coming.size < this.#limits.ahead && this.#aheadBytes < this.#limits.most) {
             const pack = this.#nearest();
             if (pack === undefined) return;
             this.#getAhead(pack);
         }
     }
 
-    #groups(numbers) {
-        const groups = [];
-        let end = -Infinity;
-        for (const number of numbers.sort((a, b) => a - b)) {
-            const own = this.#index.places[number];
-            if (own.from - end > this.#limits.gap) groups.push([]);
-            groups.at(-1).push(number);
-            ({ end } = own);
-        }
-        return groups;
-    }
-
     #remember(pack, bytes) {
         this.#recent.delete(pack);
-        this.#recent.set(pack, { bytes, from: 0 });
+        this.#recent.set(pack, bytes);
         if (this.#recent.size > RECENT) this.#recent.delete(this.#recent.keys().next().value);
-        return { bytes, from: 0 };
+        return bytes;
     }
 
-    /** The bytes that the browser has, which begin at `from` in the pack. */
-    async #kept(number) {
-        const { pack, from } = this.#index.places[number];
-        const recent = this.#recent.get(pack);
-        if (recent) return recent;
-        const { store } = this.#from;
-        if (store.has(packName(pack))) {
-            const bytes = await store.read(packName(pack));
-            if (bytes) return this.#remember(pack, bytes);
-        }
-        const bytes = await store.read(pieceName(number));
-        if (bytes) return { bytes, from };
-        throw new Error("The browser dropped a piece of the code.");
-    }
-
-    async #part(pack, numbers) {
-        const fails = Math.max(...numbers.map(number => this.#fails.get(number) ?? 0));
-        // A server that changes its answers can still have the whole file right.
-        if (fails > 1) return this.#whole(pack, { high: true, fresh: true });
-        const { from } = this.#index.places[numbers[0]], { end } = this.#index.places[numbers.at(-1)];
-        const { bytes, whole } = await this.#from.fetch(packName(pack), { high: true, fresh: fails > 0, from, end });
-        if (whole) return this.#keep(pack, bytes);
-        if (bytes.length !== end - from) throw new Error("The server gave another part of the file.");
-        for (const number of numbers) {
-            const own = this.#index.places[number];
-            this.#from.store.write(pieceName(number), bytes.slice(own.from - from, own.end - from));
-        }
-        return { bytes, from };
-    }
-
-    async #whole(pack, options) { return this.#keep(pack, (await this.#from.fetch(packName(pack), options)).bytes); }
-
-    async #keep(pack, bytes) {
-        if (bytes.length !== this.#index.sizes[pack]) throw new Error("The server gave another file.");
-        this.#got.add(pack);
-        await this.#from.store.write(packName(pack), bytes);
+    async #kept(pack) {
+        const bytes = this.#recent.get(pack) ?? await this.#from.store.read(packName(pack));
+        if (!bytes) throw new Error("The browser dropped a part of the code.");
         return this.#remember(pack, bytes);
     }
 
-    /** Brings pieces of a pack, whose bytes `get` gives. */
-    async #bring(numbers, get) {
+    #get(pack, options) {
+        const loading = (async () => {
+            const bytes = await this.#from.fetch(packName(pack), options);
+            this.#got.add(pack);
+            // The game does not wait for the browser's storage.
+            this.#from.store.write(packName(pack), bytes);
+            return this.#remember(pack, bytes);
+        })().finally(() => this.#coming.delete(pack));
+        this.#coming.set(pack, loading);
+        return loading;
+    }
+
+    async #bring(pack, numbers, loading) {
         for (const number of numbers) this.#under.add(number);
-        let got, failed;
         try {
-            got = await get();
-        } catch (error) {
-            failed = error;
-        }
-        for (const number of numbers) {
-            try {
-                if (failed) throw failed;
-                const own = this.#index.places[number];
-                this.#ready.push({ number, piece: await this.#from.read(got.bytes.subarray(own.from - got.from, own.end - got.from)) });
-            } catch (error) {
-                await this.#failed(number, error);
+            const bytes = await this.#from.read(await loading, pack);
+            for (const number of numbers) {
+                const { from, end } = this.#index.places[number];
+                this.#ready.push({ number, piece: bytes.subarray(from, end) });
             }
+        } catch (error) {
+            await this.#failed(pack, numbers, error);
         }
         this.#join();
         this.#pump();
     }
 
-    /** A piece that did not come, or is damaged, is got again past what the browser kept, the third time with its whole pack. */
-    async #failed(number, error) {
-        const { pack } = this.#index.places[number], fails = (this.#fails.get(number) ?? 0) + 1;
-        this.#fails.set(number, fails);
+    /** A pack that did not come, or is damaged, comes again past what the browser kept. */
+    async #failed(pack, numbers, error) {
+        const fails = (this.#fails.get(pack) ?? 0) + 1, again = () => {
+            for (const number of numbers) this.#under.delete(number);
+        };
+        this.#fails.set(pack, fails);
         this.#recent.delete(pack);
         this.#got.delete(pack);
         await this.#from.store.drop(packName(pack));
-        await this.#from.store.drop(pieceName(number));
-        if (fails < 3) this.#under.delete(number);
+        if (fails < 3) again();
         else if (error.otherBuild) this.#end(error);
         else setTimeout(() => {
-            this.#under.delete(number);
+            again();
             this.#pump();
         }, Math.min(this.#limits.retry * 2 ** (fails - 3), this.#limits.longest));
     }
@@ -440,14 +397,13 @@ export class PackQueue {
         this.#pump();
     }
 
-    /** What the last pieces call goes into the game with them, if the browser has it: else the game would find it call by call. */
+    /** What the last pieces call goes into the game as soon as the browser has it: else the game would find it call by call. */
     #callAhead(numbers) {
         for (const from of numbers) {
             for (const number of this.#index.near[from]) {
-                if (this.#here.has(number) || this.#wanted.has(number) || this.#early.has(number) || !this.#onHand(number)) continue;
+                if (this.#here.has(number) || this.#wanted.has(number) || this.#early.has(number)) continue;
                 const { from: start, end } = this.#index.places[number];
-                // About what the code has unpacked.
-                this.#earlyBytes += (end - start) * 5;
+                this.#earlyBytes += end - start;
                 if (this.#earlyBytes > this.#limits.early) return;
                 this.#early.add(number);
             }
@@ -456,10 +412,9 @@ export class PackQueue {
 
     /** Only the bytes. */
     async #getAhead(pack) {
-        const loading = this.#whole(pack, { high: false }).finally(() => this.#coming.delete(pack));
-        this.#coming.set(pack, loading);
+        const loading = this.#get(pack, { high: false });
         try {
-            await loading;
+            this.#aheadBytes += (await loading).length;
             this.#aheadFails = 0;
         } catch {
             this.#aheadWaits = true;
