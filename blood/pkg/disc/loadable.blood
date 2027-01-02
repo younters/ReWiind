@@ -3,6 +3,10 @@ namespace disc
 
 // Limits on decoding, so that a disc cannot exhaust memory (spec 05 section 3.1 item 2).
 const EXECUTABLES_LIMIT: u64 = 128 << 20
+/// How many executables besides the main one.
+const PROGRAMS_LIMIT: u64 = 256
+/// How much may be unpacked of what looks like a stream in the data of programs, whether it is one or not.
+priv const TRIED_LIMIT: u64 = 512 << 20
 priv const MODULE_LIMIT: u64 = 64 << 20
 priv const MODULES_LIMIT: u64 = 512 << 20
 priv const DOL_HEADER: u64 = 0x100
@@ -32,6 +36,8 @@ struct Loadable {
     notes: Vec<str> = []
     /// The bytes decoded or kept so far.
     used: u64 = 0
+    /// The bytes that streams in the data of programs gave, also of those that were no use.
+    tried: u64 = 0
     /// Compressed archives without a sign of a module in their directory.
     passed_over: u64 = 0
 }
@@ -68,6 +74,10 @@ pub fn Disc.add_loadable_code(mut d: Disc) -> () needs { Reading } fails { Error
     for executable in executables {
         if std.bytes.starts_with(executable.bytes, d.metadata.dol_bytes)
             || distinct.find_index({ other => other.bytes == executable.bytes }).is_some() { continue }
+        if distinct.len() >= PROGRAMS_LIMIT {
+            found.note_once(TOO_MANY)
+            continue
+        }
         if total + executable.bytes.len() > EXECUTABLES_LIMIT {
             found.notes.push("${executable.name}: executables are over the size limit, ignored")
             continue
@@ -102,27 +112,63 @@ pub fn Disc.add_loadable_code(mut d: Disc) -> () needs { Reading } fails { Error
     for note in found.notes { d.metadata.notes.push(note.clone()) }
 }
 
+priv const TOO_MANY: str = "more than $PROGRAMS_LIMIT executables, the others are ignored"
+priv const TOO_MUCH: str = "too much looks like packed code, the rest is not looked at"
+
+priv fn Loadable.note_once(mut found: Loadable, note: str) { if !found.notes.contains(note) { found.notes.push(note.clone()) } }
+
+/// Takes the programs for paged memory out, for forms that have no way to bind code by pages, with the modules that go with them.
+/// The other modules follow their programs, which are numbered by their places.
+pub fn Metadata.leave_out_paged(mut m: Metadata) {
+    let numbers: Vec<Option<u64>> = [.Some(0)]
+    let next: u64 = 1
+    for program in m.executables {
+        if program.dol.is_paged() { numbers.push(.None) } else {
+            numbers.push(.Some(next))
+            next += 1
+        }
+    }
+    if next == numbers.len() { return }
+    m.executables.retain({ program => !program.dol.is_paged() })
+    m.modules.retain({ module => numbers[module.rel.image()].is_some() })
+    for module in mut m.modules { module.rel.set_image(numbers[module.rel.image()] ?? 0) }
+}
+
 /// Unused bytes that may follow the last section of a packed program.
 priv const PADDING: u64 = 0x100
 
 /// Whether a zlib stream with the usual window could start with these bytes.
 priv fn starts_zlib(a: u8, b: u8) -> bool { a == 0x78 && (a.to_u32() << 8 | b.to_u32()) % 31 == 0 && b & 0x20 == 0 }
 
-/// The first `want` bytes of a zlib stream, or all of a shorter one.
-priv fn stream_start(stream: [u8], want: u64) -> Option<Vec<u8>> {
+/// What a try has cost. How far it came before an error nobody says, so that counts as all that it might have unpacked.
+priv fn cost_of(end: Option<std.compress.deflate.InflatePrefix>, most: u64) -> u64 {
+    match end {
+        .Some(.Complete { written, .. }) => written
+        .Some(.PrefixReached { written, .. }) => written
+        .Some(.NeedInput { written, .. }) => written
+        .None => most
+    }
+}
+
+/// The first `want` bytes of a zlib stream, or all of a shorter one. Adds to `tried` what it unpacked.
+priv fn stream_start(stream: [u8], want: u64, mut tried: u64) -> Option<Vec<u8>> {
     let out: Vec<u8> = []
     let options = std.compress.deflate.Options { max_out: want, size_hint: want }
-    match (try std.compress.deflate.inflate_zlib_prefix_into(stream, options, mut out)).ok() {
+    let end = (try std.compress.deflate.inflate_zlib_prefix_into(stream, options, mut out)).ok()
+    tried += cost_of(end, options.max_out)
+    match end {
         .Some(.Complete { .. }) | .Some(.PrefixReached { .. }) => .Some(out)
         .Some(.NeedInput { .. }) | .None => .None
     }
 }
 
 /// A whole zlib stream with its checksum, and its packed length.
-priv fn whole_stream(stream: [u8], limit: u64, hint: u64) -> Option<(Vec<u8>, u64)> {
+priv fn whole_stream(stream: [u8], limit: u64, hint: u64, mut tried: u64) -> Option<(Vec<u8>, u64)> {
     let out: Vec<u8> = []
     let options = std.compress.deflate.Options { max_out: limit, size_hint: hint }
-    match (try std.compress.deflate.inflate_zlib_prefix_into(stream, options, mut out)).ok() {
+    let end = (try std.compress.deflate.inflate_zlib_prefix_into(stream, options, mut out)).ok()
+    tried += cost_of(end, options.max_out)
+    match end {
         .Some(.Complete { consumed, .. }) => .Some((out, consumed))
         .Some(.PrefixReached { .. }) | .Some(.NeedInput { .. }) | .None => .None
     }
@@ -142,6 +188,10 @@ fn Loadable.look_in_data(
                 at += 1
                 continue
             }
+            if found.tried >= TRIED_LIMIT {
+                found.note_once(TOO_MUCH)
+                return
+            }
             let used = found.take_stream("$name:${section.index}+${hex(at)}", data[at..], console, mut programs, mut total)
             at += if used == 0 { 1 } else { used }
         }
@@ -152,15 +202,19 @@ fn Loadable.look_in_data(
 priv fn Loadable.take_stream(
     mut found: Loadable, name: str, stream: [u8], console: Console, mut programs: Vec<Executable>, mut total: u64,
 ) -> u64 {
-    let head = stream_start(stream, DOL_HEADER) ?? return 0
+    let head = stream_start(stream, DOL_HEADER, mut found.tried) ?? return 0
     let header: Option<Dol> = try { .Some(Dol.header(head, console, true)?) } catch { Error { .. } => .None }
     if header is .Some(dol) && dol.sections.any({ section => section.executable }) {
         let size = dol.file_size()
+        if programs.len() >= PROGRAMS_LIMIT {
+            found.note_once(TOO_MANY)
+            return 0
+        }
         if size > EXECUTABLES_LIMIT || total + size + PADDING > EXECUTABLES_LIMIT {
             found.notes.push("$name: executables are over the size limit, ignored")
             return 0
         }
-        let (bytes, used) = whole_stream(stream, size + PADDING, size) ?? {
+        let (bytes, used) = whole_stream(stream, size + PADDING, size, mut found.tried) ?? {
             found.notes.push("$name: damaged packed program, ignored")
             return 0
         }
@@ -175,7 +229,7 @@ priv fn Loadable.take_stream(
         return used
     }
     if !(FileKind.of(head, MODULE_LIMIT) is (.Rel | .Rso)) { return 0 }
-    let (bytes, used) = whole_stream(stream, MODULE_LIMIT, 0) ?? return 0
+    let (bytes, used) = whole_stream(stream, MODULE_LIMIT, 0, mut found.tried) ?? return 0
     found.look_in(name, bytes, 0)
     used
 }
@@ -501,4 +555,56 @@ test "a damaged packed program is not taken" {
         let (programs, found) = programs_in(std.compress.deflate.deflate_zlib(file))
         assert programs.is_empty() && found.notes.is_empty()
     }
+}
+
+test "the search in the data of programs ends at its limits" {
+    let file = sample_program(0x7f20_0000, 0x3860_0001, std.bytes.of_str("some data"))
+    let dol = try { Dol.parse(sample_program(0x8000_4000, 0x6000_0000, [0u8; 8]), .Wii)? } catch { _ => { assert false; return } }
+    let stream = std.compress.deflate.deflate_zlib(file)
+    // A damaged one counts as well.
+    let wrong = stream.clone()
+    wrong[stream.len() - 1] ^= 1
+    for bytes in [stream.clone(), wrong] { assert programs_in(bytes).1.tried >= file.len() }
+    let data: Vec<u8> = Vec.filled(8, 0)
+    for byte in stream { data.push_byte(byte) }
+    for _ in 0..24 { data.push_byte(0) }
+    let holder = sample_program(0x8000_4000, 0x6000_0000, data)
+    let parsed = try { Dol.parse(holder, .Wii)? } catch { _ => { assert false; return } }
+    for (count, tried, kept, notes) in [(0u64, 0u64, 1u64, 0u64), (PROGRAMS_LIMIT - 1, 0, PROGRAMS_LIMIT, 1), (PROGRAMS_LIMIT, 0, PROGRAMS_LIMIT, 1), (0, TRIED_LIMIT, 0, 1)] {
+        let programs: Vec<Executable> = [Executable { name: "x", dol: dol.clone(), bytes: [] } for _ in 0..count]
+        let found = Loadable { tried }
+        let total: u64 = 0
+        for _ in 0..2 { found.look_in_data("main.dol", parsed, holder, .Wii, mut programs, mut total) }
+        assert programs.len() == kept && found.notes.len() == notes
+    }
+}
+
+test "modules follow their program when those for paged memory are left out" {
+    let file = sample_program(0x8000_4000, 0x6000_0000, [0u8; 8])
+    let packed = sample_program(0x7f20_0000, 0x6000_0000, [0u8; 8])
+    try {
+        let dol = Dol.parse(file, .Wii)?
+        let programs: Vec<Executable> = []
+        for (name, paged) in [("first", false), ("packed", true), ("last", false)] {
+            let own = if paged { Dol.header(packed, .Wii, true)? } else { dol.clone() }
+            programs.push(Executable { name: name.clone(), dol: own, bytes: [] })
+        }
+        let modules: Vec<Module> = []
+        for image in 0..4u64 {
+            let rel = Rel.parse(sample_rel(7 + image.to_u32()))?
+            rel.rso = .Some(Names { exports: [], found: 0, missing: 0, image })
+            modules.push(Module { path: "m$image", rel, bytes: [] })
+        }
+        modules.push(Module { path: "rel", rel: Rel.parse(sample_rel(20))?, bytes: [] })
+        let m = Metadata {
+            identity: Identity { identifier: "TEST01", disc_number: 0, revision: 0, console: .Wii }
+            fst: [], files: [], directories: [], dol, dol_bytes: file, modules, executables: programs, notes: []
+        }
+        for _ in 0..2 {
+            m.leave_out_paged()
+            assert [program.name.clone() for program in m.executables] == ["first", "last"]
+            assert [module.path.clone() for module in m.modules] == ["m0", "m1", "m3", "rel"]
+            assert [module.rel.image() for module in m.modules] == [0, 1, 2, 0]
+        }
+    } catch { Error { .. } => assert false }
 }
