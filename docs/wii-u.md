@@ -59,7 +59,7 @@ Blocks with hashes are checked as they are read. `python3 scripts/cafe/disc.py` 
 ./target/rewiind wii-u play "/path/to/title.wua"
 ```
 
-This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS or Linux and the complete CLI. On Linux the processor draws for now, which is slow. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
+This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS or Linux and the complete CLI. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
 On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
 
@@ -78,7 +78,7 @@ On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file
 | `--seconds N` | End after N seconds, and print the speed, the pictures, the loudest sound and the gaps in it. |
 | `--window-png FILE` | Save the last picture of the window. With the layout `windows`, the GamePad window's picture goes beside it, with `-gamepad` before the suffix. |
 | `--interpret` | Run every instruction in the interpreter. |
-| `--renderer NAME` | `metal` draws on the GPU, needs a Mac and is the default there. `software` draws slowly on the CPU and is the default elsewhere. |
+| `--renderer NAME` | `metal` draws on the GPU of a Mac and `vulkan` on the GPU elsewhere. Each is the default on its system. `software` draws slowly on the CPU, and is used if the GPU cannot. |
 
 A controller's buttons go by their place, and both stick presses count. The keyboard uses the Classic Controller bindings of the Wii settings, by default:
 
@@ -157,7 +157,7 @@ Each title has a folder in the storage folder, named by its title ID, with `user
 - The linker resolves imports to the system libraries or to the title's own, applies the PowerPC relocations, builds far-branch relays, and runs initializers in dependency order. A missing function stops the program only when it is called.
 - The system libraries cover threads and synchronization, heaps, files, saves, temporary folders, foreground changes, controllers, networking without a connection, accounts, the error dialog, add-ons, audio, compression and the GX2 session. Saves last for one `run`, and stay on the disk with `play`.
 - On ARM64, code that runs often is compiled into blocks while the program runs, and the interpreter does the rest. Other processors only have the interpreter. Both give the same report, except for how many instructions were `translated` into blocks.
-- The GPU renderer needs a Mac. It hands draws that it cannot do to the software renderer, and a title that needs many of those is slow. The report lists them under `fallbacks`.
+- The GPU renderer needs Metal on a Mac and Vulkan 1.3 elsewhere. It hands draws that it cannot do to the software renderer, and a title that needs many of those is slow. The report lists them under `fallbacks`.
 - Titles that show Miis read shared face files from the console's own system storage. Without `--system`, ReWiind supplies plain faces of its own and an empty Mii collection. `--system` supplies the files of your own console instead.
 - Recompiling a title ahead of time is not supported yet.
 
@@ -172,7 +172,7 @@ python3 scripts/cafe/check.py --exe target/rewiind
 python3 scripts/cafe/blocks.py
 ```
 
-The package `msl` compiles the GPU renderer's shader text to SPIR-V, for the renderer with Vulkan that is being built. `msl.py` lets `spirv-val` and a Vulkan driver check what it makes, as far as they are installed.
+The package `msl` compiles the GPU renderer's shader text to SPIR-V for `gx2_vulkan`. `msl.py` lets `spirv-val` and a Vulkan driver check what it makes, as far as they are installed.
 
 ```sh
 (cd blood && blood test --release msl && blood build msl_texts.main --release -o ../target/msl-texts)

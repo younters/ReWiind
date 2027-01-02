@@ -107,7 +107,9 @@ def near(a, b):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/rewiind")
-    exe = parser.parse_args().exe.resolve()
+    parser.add_argument("--renderer", choices=("software", "metal", "vulkan"), help="default: the best one here")
+    args = parser.parse_args()
+    exe, renderer = args.exe.resolve(), ["--renderer", args.renderer] if args.renderer else []
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
         folder = Path(folder)
@@ -121,7 +123,7 @@ def main():
 
         def play(*options, seconds=20):
             command = [exe, "wii-u", "play", folder / "title", "--storage", folder / "store", "--config", folder / "config.json",
-                       "--volume", "0.01", "--seconds", str(seconds), *options]
+                       "--volume", "0.01", "--seconds", str(seconds), *renderer, *options]
             result = subprocess.run(command, capture_output=True, text=True, timeout=seconds + 40,
                                     env={**os.environ, "REWIIND_WINDOW_INACTIVE": "1", "REWIIND_TEST_DIRECTORY": str(folder)})
             return result.returncode, result.stderr
@@ -137,9 +139,14 @@ def main():
                   "windows": ((0.5, 0.5, TV), (0.95, 0.95, TV))}
         if sys.platform != "darwin":
             del places["windows"]  # It needs Metal.
+        # The GPU renderer of the other system is refused, and nothing is saved.
+        if not renderer:
+            code, text = play("--renderer", "vulkan" if sys.platform == "darwin" else "metal", seconds=2)
+            assert code == 1 and "needs Metal on a Mac" in text and not save.exists(), text
         for run, (layout, points) in enumerate(places.items(), start=1):
             code, text = play("--layout", layout, "--window-png", shot, *(["--system", folder / "system"] if run == 2 else []))
             print(layout, text.strip().splitlines()[-1])
+            assert renderer or "the processor draws" not in text, text
             assert code == 0 and status(text) == run + (16 if run == 2 else 0), (code, text)
             speed, drawn, peak, gaps = re.search(r"at ([\d.]+) %.* (\d+) pictures, the loudest sound ([\d.e-]+), (\d+) gaps", text).groups()
             assert float(speed) > 97 and float(peak) > 0, text
