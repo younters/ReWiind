@@ -488,7 +488,7 @@ def differences(a, b, width, height, tolerance):
     return out, most
 
 
-def one(exe, case, tolerance, keep):
+def one(exe, drawer, case, tolerance, keep):
     label, p, limit = case
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
         folder = Path(folder) if not keep else keep / label
@@ -496,12 +496,12 @@ def one(exe, case, tolerance, keep):
         path = folder / "Test.rpx"
         path.write_bytes(p.image())
         try:
-            reports = [run(exe, path, name, folder / name, len(p.frames), limit) for name in ("software", "metal")]
+            reports = [run(exe, path, name, folder / name, len(p.frames), limit) for name in ("software", drawer)]
         except (AssertionError, subprocess.TimeoutExpired) as error:
             return label, [], Counter(), str(error)[:300]
         found = []
         for i, form in enumerate(p.frames):
-            files = [folder / name / f"gx2-tv-{i}.png" for name in ("software", "metal")]
+            files = [folder / name / f"gx2-tv-{i}.png" for name in ("software", drawer)]
             if not files[0].exists() and not files[1].exists():
                 continue
             if not all(f.exists() for f in files):
@@ -528,7 +528,8 @@ def one(exe, case, tolerance, keep):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, default=ROOT / "target/wii-u-metal")
+    parser.add_argument("--renderer", choices=("metal", "vulkan"), default="metal" if sys.platform == "darwin" else "vulkan")
+    parser.add_argument("--exe", type=Path, help="target/wii-u-metal or target/wii-u-vulkan")
     parser.add_argument("--only", default="")
     parser.add_argument("--count", type=int, default=30, help="random programs of each kind")
     parser.add_argument("--tolerance", type=int, default=6, help="of 255, in a channel")
@@ -536,6 +537,7 @@ if __name__ == "__main__":
     parser.add_argument("--keep", type=Path, help="keep programs, reports and frames here")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
+    exe = (args.exe or ROOT / f"target/wii-u-{args.renderer}").resolve()
     for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, blended, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
@@ -549,7 +551,7 @@ if __name__ == "__main__":
     total, bad, frames = Counter(), 0, 0
     (ROOT / "target").mkdir(exist_ok=True)
     with ThreadPoolExecutor(args.jobs) as pool:
-        for (label, p, _), (_, found, why, error) in zip(chosen, pool.map(lambda c: one(args.exe.resolve(), c, args.tolerance, args.keep and args.keep.resolve()), chosen)):
+        for (label, p, _), (_, found, why, error) in zip(chosen, pool.map(lambda c: one(exe, args.renderer, c, args.tolerance, args.keep and args.keep.resolve()), chosen)):
             wrong = [f"{i} ({form:x}): {n} of {size}, most {most}" for i, form, n, most, size in found if n > (0 if getattr(p, "exact", False) else max(2, args.share * size))]
             total.update(why)
             frames += max(0, len(found) - 1)
