@@ -19,7 +19,7 @@ import {
 } from "./hid-ring.mjs";
 import {
     AUDIO_MUTE, AUDIO_VOLUME, AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES,
-    INPUT_ENTRY_BYTES, INPUT_SEQUENCE, PAUSED, PERIOD_US, REAL_REMOTES, REAL_REMOTE_WORDS, REFRESH_US, RUMBLE, checkFeatures, configuredMode, exactOptions, progressiveScan,
+    INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED, PERIOD_US, REAL_REMOTES, REAL_REMOTE_WORDS, REFRESH_US, RUMBLE, checkFeatures, configuredMode, exactOptions, progressiveScan,
     refreshTrack, remoteExtensions, setProgressiveScan, wake,
 } from "./shared.mjs";
 
@@ -1867,8 +1867,13 @@ async function main() {
     const clear = () => { held.clear(); cursor = undefined; pointerButtons = 0; sample(); };
     window.addEventListener("blur", clear);
     window.addEventListener("pagehide", event => { if (!event.persisted) phones.close(); });
-    // Best effort: keep where the game was when the tab closes (spec 06e section 5).
-    window.addEventListener("pagehide", () => worker.postMessage({ type: "state", op: "quit" }));
+    // Keep where the game was when the tab closes (spec 06e section 5). The browser takes the worker's
+    // files away once this returns, so this stays until the place is written, mostly a tenth of a second.
+    window.addEventListener("pagehide", () => {
+        const before = Atomics.load(control, LEFT), until = performance.now() + 1000;
+        worker.postMessage({ type: "state", op: "quit" });
+        while (Atomics.load(control, LEFT) === before && performance.now() < until);
+    });
     // Firefox keeps a page for its Back button, with the worker asleep and the saves still open, so that
     // the game could not save when opened again in that tab. It does not keep a page that listens for this.
     window.addEventListener("unload", () => {});

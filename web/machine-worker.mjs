@@ -12,7 +12,7 @@ import { HID_REPORT, hidRing } from "./hid-ring.mjs";
 import { DiscError, instantiate } from "./machine.mjs";
 import { openStorage, temporaryStorage } from "./storage.mjs";
 import {
-    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, PAUSED,
+    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED,
     REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
     exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, writeAudio,
 } from "./shared.mjs";
@@ -1041,6 +1041,7 @@ async function handle(data) {
             break;
         case "state":
             await stateCommand(data);
+            if (data.op === "quit") Atomics.add(control, LEFT, 1);
             break;
         case "state-picture":
             await keepPicture(data);
