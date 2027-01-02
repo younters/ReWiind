@@ -271,16 +271,19 @@ def reused():
         p.surface(other, p.width, p.height, 0x1A, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
         p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
         p.frames.append(0x1A), p.done(f"reused-{name}")
-    # Much later the memory has another use, and most of what the program writes there may be as before.
-    p = Scene(depth=0)
-    p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 4, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("DrawDone")
-    for _ in range(4):
-        p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(0x1A)
-    p.fill(graphics.COLOUR, 0, 0x1000), p.fill(graphics.COLOUR + 0x240, 0xE7, 8)
-    other = SHOWN + 0x400
-    p.surface(other, p.width, p.height, 0x1A, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
-    p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
-    p.frames.append(0x1A), p.done("reused-late")
+    # Much later the memory has another use, and most of what the program writes there may be as before. One ends within a page.
+    for name, height, size, mark in (("late", 24, 0x1000, True), ("end-late", 48, 0x1800, False)):
+        p = Scene(height=height, depth=0)
+        p.gx("QueryBegin", 0, shaders.QUERY), p.gx("DrawEx", 4, 9, 4, 1), p.gx("QueryEnd", 0, shaders.QUERY), p.gx("DrawDone")
+        for _ in range(4):
+            p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync"), p.frames.append(0x1A)
+        p.fill(graphics.COLOUR, 0, size)
+        if mark:
+            p.fill(graphics.COLOUR + 0x240, 0xE7, 8)
+        other = SHOWN + 0x400
+        p.surface(other, p.width, p.height, 0x1A, 1, graphics.COLOUR, usage=2), p.gx("InitColorBufferRegs", other)
+        p.gx("CopyColorBufferToScanBuffer", other, 1), p.gx("SwapScanBuffers"), p.gx("DrawDone"), p.gx("WaitForVsync")
+        p.frames.append(0x1A), p.done(f"reused-{name}")
     # Formats that the GPU keeps in other ones.
     for form in (0x02, 0x08, 0x0A, 0x0B, 0x0C, 0x19):
         p = Scene(form=form, depth=0)
