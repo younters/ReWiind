@@ -1,0 +1,235 @@
+/// Buffers, images, views, samplers and tests, each under a number that no later object gets.
+namespace gx2_vulkan
+
+struct Table<T> { kind: u64, items: Vec<T>, ages: Vec<u32>, vacant: Vec<u64> }
+
+fn Table.new<T>(kind: u64) -> Table<T> { Table { kind, items: Vec.new<T>(), ages: [], vacant: [] } }
+
+/// The kind is in the highest byte, then the age of the place, which tells its tenants apart.
+fn Table.name<T>(t: Table<T>, i: u64) -> u64 { t.kind << 56 | (t.ages[i] & 0xff_ffff).to_u64() << 32 | i + 1 }
+
+fn Table.add<T>(mut t: Table<T>, move item: T) -> u64 {
+    if t.vacant.try_pop() is .Some(i) { t.items[i] = move item; return t.name(i) }
+    t.items.push(move item)
+    t.ages.push(0)
+    t.name(t.items.len() - 1)
+}
+
+/// Where an object is, unless it is gone or of another kind.
+fn Table.find<T>(t: Table<T>, name: u64) -> Option<u64> {
+    let i = (name & 0xffff_ffff).wrapping_sub(1)
+    if i < t.items.len() && t.name(i) == name { .Some(i) } else { .None }
+}
+
+/// The place can have another tenant. What was there has to be let go of first.
+fn Table.leave<T>(mut t: Table<T>, i: u64) {
+    t.ages[i] = t.ages[i].wrapping_add(1)
+    t.vacant.push(i)
+}
+
+@derive(Copy, std.Default)
+struct Buffer { own: vulkan.Buffer = vulkan.Buffer {}, address: u64 = 0 }
+
+/// Some slices and levels of an image in a format. Only the parts of a depth with stencil differ from those of the format.
+@derive(Copy, Eq)
+struct Part { format: Format, kind: Kind = .Plain, first: u32 = 0, count: u32 = 1, level: u32 = 0, levels: u32 = 1, parts: u32 = COLOUR }
+
+@derive(Copy)
+struct Seen { part: Part, handle: u64 }
+
+struct Image { handle: u64, allocation: vulkan.Allocation, shape: ImageShape, seen: Vec<Seen> = [] }
+
+/// `image` is a number of the table.
+@derive(Copy)
+struct View { image: u64, part: Part }
+
+/// An object that goes once two submissions are over: one of the tape, and one of the device that may have work on it.
+@derive(Copy)
+struct Grave { object: u64, serial: u64, own: u64 }
+
+/// Copies, uniforms, storage, indices, arguments of draws and, if there are any, addresses.
+const BUFFER_USES: u32 = 0x173
+const ADDRESSED: u32 = 0x20000
+
+fn Machine.afford(m: Machine, size: u64, what: str) fails { gx2.Unsupported } {
+    m.sound()?
+    if m.core.memory.usage().bytes.saturating_add(size) > m.budget { gx2.no<()>("no memory for $what")? }
+}
+
+fn Machine.new_buffer(mut m: Machine, size: u64) -> u64 needs { vulkan.Vk, std.Unsafe } fails { gx2.Unsupported } {
+    m.afford(size, "a buffer")?
+    let made = try { m.make_buffer(size)? } catch { vulkan.Error { .. } => return gx2.no<u64>("no memory for a buffer")? }
+    m.buffers.add(made)
+}
+
+/// Nobody waits for memory here: software draws meanwhile.
+fn Machine.make_buffer(mut m: Machine, size: u64) -> Buffer needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    let addressed = m.core.device.addresses
+    let own = m.core.buffer_for(size, BUFFER_USES | (if addressed { ADDRESSED } else { 0 }), .Write, false)?
+    let address: u64 = 0
+    if addressed {
+        m.core.scratch.clear()
+        address = vulkan.Vk.address_of(m.procs.address, m.core.device.handle, m.core.scratch.put(vulkan.AddressInfo { buffer: own.handle }))
+    }
+    Buffer { own, address }
+}
+
+fn Machine.drop_buffer(mut m: Machine, i: u64) needs { vulkan.Vk } {
+    let b = m.buffers.items[i]
+    m.buffers.items[i] = Buffer {}
+    m.core.destroy_buffer(b.own)
+}
+
+/// A buffer with at least `size` bytes from `offset` on.
+fn Machine.buffer(m: Machine, name: u64, offset: u64, size: u64) -> Buffer fails { gx2.Unsupported } {
+    let .Some(i) = m.buffers.find(name) else { return gx2.no<Buffer>("a buffer that is gone")? }
+    let b = m.buffers.items[i]
+    if offset > b.own.size || size > b.own.size - offset { gx2.no<()>("bytes after the end of a buffer")? }
+    b
+}
+
+fn Machine.contents(m: Machine, name: u64) -> u64 { if m.buffers.find(name) is .Some(i) { m.buffers.items[i].own.allocation.mapped } else { 0 } }
+
+fn ImageShape.native(s: ImageShape, usage: u32) -> vulkan.ImageCreateInfo {
+    let volume = s.kind is .Volume
+    vulkan.ImageCreateInfo {
+        // Colours can be seen in other formats.
+        flags: if s.format.is_depth() { 0 } else { 8 }
+        ty: if volume { 2 } else { 1 }, format: s.format.native(), levels: s.levels, samples: 1, usage
+        extent: vulkan.Extent3D { width: s.width, height: s.height, depth: if volume { s.depth } else { 1 } }, layers: if volume { 1 } else { s.depth }
+    }
+}
+
+fn Machine.new_image(mut m: Machine, s: ImageShape) -> u64 needs { vulkan.Vk, std.Unsafe } fails { gx2.Unsupported } {
+    m.sound()?
+    let largest = std.num.max(s.width, s.height)
+    if s.width == 0 || s.height == 0 || s.depth == 0 || s.levels == 0 || largest > m.can.limits.image || s.levels > 32 - largest.leading_zeros() { gx2.no<()>("an image of this size")? }
+    if s.kind is .Plain && s.depth != 1 || s.format is .Stencil { gx2.no<()>("an image of this kind")? }
+    let can = m.can.formats[s.format.index()]
+    if !can.sampled || s.target && !can.target { gx2.no<()>("an image of this format")? }
+    let handle: u64 = 0
+    let allocation = vulkan.Allocation {}
+    try {
+        m.core.scratch.clear()
+        let d = m.core.device
+        let usage = vulkan.IMAGE_COPY_SOURCE | vulkan.IMAGE_COPY_DEST | vulkan.IMAGE_SAMPLED | (if !s.target { 0 } else if s.format.is_depth() { vulkan.IMAGE_DEPTH } else { vulkan.IMAGE_COLOUR })
+        handle = d.make(d.procs.create_image, m.core.scratch.put(s.native(usage)))?
+        let (needed, alone) = m.core.requirements(d.procs.image_requirements, 1000146001, handle)
+        m.afford(needed.size, "an image")?
+        allocation = m.core.memory.allocate(d, m.core.scratch, needed, .Image, vulkan.Dedicated { image: if alone { handle } else { 0 } })?
+        d.check(vulkan.Vk.bind_memory(d.procs.bind_image, d.handle, handle, allocation.memory, allocation.offset))?
+    } catch {
+        _ => {
+            let d = m.core.device
+            if handle != 0 { d.destroy(d.procs.destroy_image, handle) }
+            if allocation.memory != 0 { m.core.memory.release(d, allocation) }
+            gx2.no<()>("no memory for an image")?
+        }
+    }
+    let name = m.images.add(Image { handle, allocation, shape: s })
+    m.unordered.push(name)
+    name
+}
+
+fn Machine.drop_image(mut m: Machine, i: u64) needs { vulkan.Vk } {
+    let d = m.core.device
+    let name = m.images.name(i)
+    m.unordered.retain({ n => n != name })
+    m.arrivals.retain({ a => a.image != name })
+    let (handle, allocation) = (m.images.items[i].handle, m.images.items[i].allocation)
+    if handle == 0 { return }
+    for s in m.images.items[i].seen { d.destroy(d.procs.destroy_view, s.handle) }
+    m.images.items[i].seen.clear()
+    m.images.items[i].handle = 0
+    d.destroy(d.procs.destroy_image, handle)
+    m.core.memory.release(d, allocation)
+}
+
+fn Machine.image(m: Machine, name: u64) -> u64 fails { gx2.Unsupported } { m.images.find(name) ?? gx2.no<u64>("an image that is gone")? }
+
+fn Machine.new_view(mut m: Machine, image: u64, format: Format, kind: Kind, first: u32, count: u32) -> u64 needs { vulkan.Vk, std.Unsafe } fails { gx2.Unsupported } {
+    m.sound()?
+    let i = m.image(image)?
+    let s = m.images.items[i].shape
+    let slices: u32 = if s.kind is .Volume { 1 } else { s.depth }
+    if count == 0 || first >= slices || count > slices - first || kind is .Plain && count != 1 || (kind is .Volume) != (s.kind is .Volume) { gx2.no<()>("a view of other slices")? }
+    let other = format != s.format
+    if other && (s.format.is_depth() && !(s.format is .Depth32Stencil && format is .Stencil) || format.is_depth() && !s.format.is_depth() || format.bytes() != s.format.bytes() && !(format is .Stencil)) {
+        gx2.no<()>("a view in another format")?
+    }
+    if !m.can.formats[format.index()].sampled { gx2.no<()>("a view in this format")? }
+    m.views.add(View { image, part: Part { format, kind, first, count, levels: s.levels, parts: if format.is_depth() && !(format is .Stencil) { DEPTH } else { format.parts() } } })
+}
+
+/// What a number on the tape shows: a view, or all of an image. Of a depth with stencil programs see the depth.
+fn Machine.part(m: Machine, name: u64) -> (u64, Part) fails { gx2.Unsupported } {
+    if m.views.find(name) is .Some(v) { let view = m.views.items[v]; return (m.image(view.image)?, view.part) }
+    let i = m.image(name)?
+    let s = m.images.items[i].shape
+    (i, Part { format: s.format, kind: s.kind, count: if s.kind is .Volume { 1 } else { s.depth }, levels: s.levels, parts: if s.format.is_depth() { DEPTH } else { COLOUR } })
+}
+
+/// The handle for a part of image `i`, which lasts as long as the image.
+fn Machine.seen(mut m: Machine, i: u64, part: Part) -> u64 needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    for s in m.images.items[i].seen { if s.part == part { return s.handle } }
+    let d = m.core.device
+    m.core.scratch.clear()
+    let info = m.core.scratch.put(vulkan.ImageViewCreateInfo {
+        image: m.images.items[i].handle, ty: match part.kind { .Plain => 1, .Layers => 5, .Volume => 2 }
+        format: if part.format.is_depth() { m.images.items[i].shape.format.native() } else { part.format.native() }
+        range: vulkan.SubresourceRange { aspect: part.parts, mip: part.level, levels: part.levels, layer: part.first, layers: part.count }
+    })
+    let handle = d.make(d.procs.create_view, info)?
+    m.images.items[i].seen.push(Seen { part, handle })
+    handle
+}
+
+fn Machine.new_sampler(mut m: Machine, s: SamplerShape) -> u64 needs { vulkan.Vk, std.Unsafe } fails { gx2.Unsupported } {
+    m.sound()?
+    let wraps: [u32; 3] = [0; 3]
+    for i in 0..3u64 { if s.wraps[i] is .MirrorOnce { gx2.no<()>("a mirror with a border")? }; wraps[i] = s.wraps[i].index().to_u32() }
+    let taps = std.num.min(s.taps, m.can.limits.taps)
+    m.core.scratch.clear()
+    let info = m.core.scratch.put(vulkan.SamplerCreateInfo {
+        mag: bit(s.magnify), min: bit(s.minify), mipmap: bit(s.mip is .Linear), address_u: wraps[0], address_v: wraps[1], address_w: wraps[2]
+        anisotropy: bit(taps > 1), max_anisotropy: taps.to_f32(), compares: bit(s.compare.is_some()), compare: (s.compare ?? .Never).index().to_u32()
+        // Below a quarter only the first level counts, but the two filters keep their meaning.
+        lod_min: if s.mip is .None { 0.0 } else { s.least }, lod_max: if s.mip is .None { 0.25 } else { std.f32.max(s.most, s.least) }, border: 2 * s.border.index().to_u32()
+    })
+    let d = m.core.device
+    let handle = try { d.make(d.procs.create_sampler, info)? } catch { vulkan.Error { .. } => return gx2.no<u64>("no memory for a sampler")? }
+    m.samplers.add(handle)
+}
+
+fn Machine.new_tests(mut m: Machine, s: TestShape) -> u64 fails { gx2.Unsupported } {
+    m.sound()?
+    m.tests.add(s)
+}
+
+fn Machine.release(mut m: Machine, object: u64, serial: u64) needs { vulkan.Vk, std.Unsafe } {
+    if object == 0 { return }
+    // Work that no submission has yet goes with the next one.
+    m.graves.push(Grave { object, serial, own: m.core.device.submitted() + (if m.open.is_some() { 1 } else { 0 }) })
+    if m.broken.is_none() { m.bury() }
+}
+
+/// Lets go of what nobody uses any more.
+fn Machine.bury(mut m: Machine) needs { vulkan.Vk, std.Unsafe } {
+    let done = m.finished()
+    let own = try { m.core.device.completed()? } catch { vulkan.Error { .. } => return }
+    let k: u64 = 0
+    while k < m.graves.len() {
+        let g = m.graves[k]
+        if g.serial > done || g.own > own { k += 1; continue }
+        let _ = try m.graves.swap_remove(k)
+        if m.buffers.find(g.object) is .Some(i) { m.drop_buffer(i); m.buffers.leave(i) }
+        else if m.images.find(g.object) is .Some(i) { m.drop_image(i); m.images.leave(i) }
+        else if m.views.find(g.object) is .Some(i) { m.views.leave(i) }
+        else if m.tests.find(g.object) is .Some(i) { m.tests.leave(i) }
+        else if m.samplers.find(g.object) is .Some(i) {
+            m.core.device.destroy(m.core.device.procs.destroy_sampler, m.samplers.items[i])
+            m.samplers.items[i] = 0
+            m.samplers.leave(i)
+        } else { m.trouble("an object that was let go of twice") }
+    }
+}

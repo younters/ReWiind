@@ -1,0 +1,230 @@
+/// Command buffers, each with the memory, the sets and the counters that its commands use until the GPU is done.
+namespace gx2_vulkan
+
+struct Frame {
+    pool: u64 = 0
+    command: u64 = 0
+    /// Mapped memory, of which the last in use is full up to `used`.
+    rooms: Vec<vulkan.Buffer> = []
+    room: u64 = 0
+    used: u64 = 0
+    /// Descriptor pools, those before `pool_at` with no set left.
+    pools: Vec<u64> = []
+    pool_at: u64 = 0
+    counters: Vec<u64> = []
+    counted: u64 = 0
+    /// Its last submission on the device.
+    serial: u64 = 0
+}
+
+/// Texels on their way to a part of an image.
+@derive(Copy)
+struct Arrival { image: u64, from: u64, part: vulkan.BufferImageCopy }
+
+/// Bytes in mapped memory.
+@derive(Copy)
+struct Room { buffer: u64, offset: u64, address: u64 }
+
+const ROOM: u64 = 1 << 20
+/// Rooms of this size stay with a frame.
+const ROOMS: u64 = 8
+const SETS: u32 = 256
+const COUNTERS: u64 = 256
+/// Submissions under way before the next one waits.
+const AHEAD: u64 = 16
+
+/// `VkImageLayout`, `VkPipelineStageFlags2` and `VkAccessFlags2` for all uses.
+const GENERAL: u32 = 1
+const EVERYTHING: u64 = 0x10000
+const ANY_ACCESS: u64 = 0x18000
+/// `VkDescriptorType`.
+const STORAGE: u32 = 7
+
+/// The frame that commands go to, begun if there is none.
+fn Machine.frame(mut m: Machine) -> u64 needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    if m.open is .Some(i) { return i }
+    let d = m.core.device
+    let done = d.completed()?
+    let found = m.frames.find_index({ f => f.serial <= done })
+    if found.is_none() && m.frames.len() >= AHEAD {
+        let first: u64 = 0
+        for i in 1..m.frames.len() { if m.frames[i].serial < m.frames[first].serial { first = i } }
+        d.wait(m.frames[first].serial)?
+        found = .Some(first)
+    }
+    let i = found ?? m.frames.len()
+    if found.is_none() {
+        let pool = d.create_command_pool(m.core.scratch, true)?
+        let command = try { d.begin_from_pool(m.core.scratch, pool)? } catch {
+            vulkan.Error { kind, what, code } => { d.destroy(d.procs.destroy_command_pool, pool); fail vulkan.Error { kind, what, code } }
+        }
+        m.frames.push(Frame { pool, command })
+    } else {
+        d.check(vulkan.Vk.reset_pool(d.procs.reset_command_pool, d.handle, m.frames[i].pool, 0))?
+        for pool in m.frames[i].pools { d.check(vulkan.Vk.reset_pool(d.procs.reset_descriptor_pool, d.handle, pool, 0))? }
+        d.begin(m.frames[i].command)?
+        // What one large upload took does not stay.
+        let k: u64 = 0
+        while k < m.frames[i].rooms.len() {
+            if k < ROOMS && m.frames[i].rooms[k].size == ROOM { k += 1; continue }
+            let b = m.frames[i].rooms[k]
+            let _ = try m.frames[i].rooms.swap_remove(k)
+            m.core.destroy_buffer(b)
+        }
+        m.frames[i].room = 0
+        m.frames[i].used = 0
+        m.frames[i].pool_at = 0
+        m.frames[i].counted = 0
+    }
+    m.open = .Some(i)
+    i
+}
+
+fn Machine.close_frame(mut m: Machine, i: u64) needs { vulkan.Vk } {
+    let d = m.core.device
+    d.destroy(d.procs.destroy_command_pool, m.frames[i].pool)
+    for pool in m.frames[i].pools { d.destroy(d.procs.destroy_descriptor_pool, pool) }
+    for pool in m.frames[i].counters { d.destroy(m.procs.destroy_counters, pool) }
+    for k in 0..m.frames[i].rooms.len() { let b = m.frames[i].rooms[k]; m.core.destroy_buffer(b) }
+}
+
+fn Machine.command(m: Machine) -> u64 { if m.open is .Some(i) { m.frames[i].command } else { 0 } }
+
+/// Mapped memory that the commands of this frame can read.
+fn Machine.room(mut m: Machine, size: u64) -> Room needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error, gx2.Unsupported } {
+    let i = m.frame()?
+    let align = std.num.max(m.can.limits.alignment, 16)
+    while m.frames[i].room < m.frames[i].rooms.len() {
+        let b = m.frames[i].rooms[m.frames[i].room]
+        let at = (m.frames[i].used + align - 1) / align * align
+        if at <= b.size && size <= b.size - at {
+            m.frames[i].used = at + size
+            return Room { buffer: b.handle, offset: at, address: b.allocation.mapped + at }
+        }
+        m.frames[i].room += 1
+        m.frames[i].used = 0
+    }
+    let whole = std.num.max(size, ROOM)
+    m.afford(whole, "uniforms")?
+    let b = m.core.buffer_for(whole, BUFFER_USES, .Write, false)?
+    m.frames[i].rooms.push(b)
+    m.frames[i].used = size
+    Room { buffer: b.handle, offset: 0, address: b.allocation.mapped }
+}
+
+fn Machine.new_pool(mut m: Machine) -> u64 needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    m.core.scratch.clear()
+    let sizes = m.core.scratch.put([
+        vulkan.DescriptorPoolSize { ty: vulkan.DESCRIPTOR_UNIFORM, count: 8 * SETS }, vulkan.DescriptorPoolSize { ty: STORAGE, count: 4 * SETS }
+        vulkan.DescriptorPoolSize { ty: vulkan.DESCRIPTOR_IMAGE, count: 8 * SETS }, vulkan.DescriptorPoolSize { ty: vulkan.DESCRIPTOR_SAMPLER, count: 8 * SETS }
+    ])
+    let d = m.core.device
+    d.make(d.procs.create_descriptor_pool, m.core.scratch.put(vulkan.DescriptorPoolCreateInfo { max_sets: SETS, size_count: 4, sizes }))?
+}
+
+/// A set that is free again with the frame.
+fn Machine.set(mut m: Machine, layout: u64) -> u64 needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    let i = m.frame()?
+    let d = m.core.device
+    loop {
+        let fresh = m.frames[i].pool_at == m.frames[i].pools.len()
+        if fresh { let pool = m.new_pool()?; m.frames[i].pools.push(pool) }
+        m.core.scratch.clear()
+        let layouts = m.core.scratch.put(layout)
+        let info = m.core.scratch.put(vulkan.DescriptorSetAllocateInfo { pool: m.frames[i].pools[m.frames[i].pool_at], layouts })
+        let set: u64 = 0
+        let code = vulkan.Vk.allocate(d.procs.allocate_sets, d.handle, info, mut set)
+        if code == vulkan.SUCCESS { return set }
+        if fresh || code != vulkan.OUT_OF_POOL_MEMORY && code != vulkan.FRAGMENTED_POOL { d.check(code)? }
+        m.frames[i].pool_at += 1
+    }
+    0
+}
+
+/// A counter of samples that is at zero. Only between passes.
+fn Machine.counter(mut m: Machine) -> (u64, u32) needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    let i = m.frame()?
+    let (block, at) = (m.frames[i].counted / COUNTERS, (m.frames[i].counted % COUNTERS).to_u32())
+    if block == m.frames[i].counters.len() {
+        m.core.scratch.clear()
+        let info = m.core.scratch.put(vulkan.QueryPoolCreateInfo { count: COUNTERS.to_u32() })
+        let pool = m.core.device.make(m.procs.create_counters, info)?
+        m.frames[i].counters.push(pool)
+    }
+    let pool = m.frames[i].counters[block]
+    if at == 0 { vulkan.Vk.cmd_query_reset(m.procs.reset_counters, m.frames[i].command, pool, 0, COUNTERS.to_u32()) }
+    m.frames[i].counted += 1
+    (pool, at)
+}
+
+/// All that was written before is there for all that comes after. Images without an order get theirs, and then the texels that
+/// wait for them. What draws and what copies never has to ask who used something last.
+fn Machine.settle(mut m: Machine) needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    let _ = m.frame()?
+    let (d, command) = (m.core.device, m.command())
+    loop {
+        m.core.scratch.clear()
+        let count = std.num.min(m.unordered.len(), 64)
+        let all: Vec<vulkan.ImageBarrier> = []
+        for name in m.unordered[..count] {
+            let i = m.images.find(name) ?? continue
+            let s = m.images.items[i].shape
+            all.push(vulkan.ImageBarrier {
+                src_stages: EVERYTHING, src_access: 0, dst_stages: EVERYTHING, dst_access: ANY_ACCESS, old_layout: vulkan.LAYOUT_UNDEFINED, new_layout: GENERAL, image: m.images.items[i].handle
+                range: vulkan.SubresourceRange { aspect: s.format.parts(), mip: 0, levels: s.levels, layers: if s.kind is .Volume { 1 } else { s.depth } }
+            })
+        }
+        for _ in 0..count { let _ = try m.unordered.remove(0) }
+        let images = if all.is_empty() { 0 } else { m.core.scratch.put_all(all) }
+        let memories = m.core.scratch.put(vulkan.MemoryBarrier {})
+        vulkan.Vk.cmd_info(d.procs.barrier, command, m.core.scratch.put(vulkan.DependencyInfo { memory_count: 1, memories, image_count: all.len().to_u32(), images }))
+        if m.unordered.is_empty() { break }
+    }
+    if m.arrivals.is_empty() { return }
+    for a in m.arrivals {
+        let i = m.images.find(a.image) ?? continue
+        vulkan.Vk.cmd_upload(d.procs.copy_buffer_to_image, command, a.from, m.images.items[i].handle, GENERAL, 1, a.part)
+    }
+    m.arrivals.clear()
+    m.order()
+}
+
+fn Machine.order(mut m: Machine) needs { vulkan.Vk, std.Unsafe } { m.tell(vulkan.MemoryBarrier {}) }
+
+fn Machine.tell(mut m: Machine, barrier: vulkan.MemoryBarrier) needs { vulkan.Vk, std.Unsafe } {
+    m.core.scratch.clear()
+    let memories = m.core.scratch.put(barrier)
+    vulkan.Vk.cmd_info(m.core.device.procs.barrier, m.command(), m.core.scratch.put(vulkan.DependencyInfo { memory_count: 1, memories }))
+}
+
+/// Hands the frame to the GPU as the tape's submission `serial`.
+fn Machine.submit(mut m: Machine, serial: u64) needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    m.settle()?
+    // The CPU reads what was written.
+    m.tell(vulkan.MemoryBarrier { dst_stages: 0x4000, dst_access: 0x2000 })
+    let i = m.frame()?
+    m.open = .None
+    m.core.device.end(m.frames[i].command)?
+    let own = m.core.device.submit(m.core.scratch, m.frames[i].command, .None, .None)?
+    m.frames[i].serial = own
+    m.sent.push((serial, own))
+    m.bury()
+}
+
+/// The last submission of the tape that is over. All are once the device is lost, so that nobody waits for it.
+fn Machine.finished(mut m: Machine) -> u64 needs { vulkan.Vk, std.Unsafe } {
+    if m.broken.is_some() { return ~0 }
+    if m.sent.is_empty() { return m.done }
+    let own = try { m.core.device.completed()? } catch { vulkan.Error { kind, what, code } => { m.give_up(vulkan.Error { kind, what, code }); return ~0 } }
+    let over: u64 = 0
+    while over < m.sent.len() && m.sent[over].1 <= own { m.done = m.sent[over].0; over += 1 }
+    for _ in 0..over { let _ = try m.sent.remove(0) }
+    m.done
+}
+
+/// The number on the device of a submission of the tape, or 0 if it is over.
+fn Machine.submission(mut m: Machine, serial: u64) -> u64 needs { vulkan.Vk, std.Unsafe } fails { gx2.Unsupported } {
+    if m.finished() >= serial { m.sound()?; return 0 }
+    for (named, own) in m.sent { if named >= serial { return own } }
+    gx2.no<u64>("a wait for work that was never sent")?
+}
