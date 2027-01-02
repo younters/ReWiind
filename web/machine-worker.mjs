@@ -782,7 +782,7 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     } else codeLoader.cancel();
     run.coreHz = run.machine.metric(4);
     // Everybody's console draws the same picture.
-    const picture = run.machine.picture();
+    const picture = wish && run.machine.picture();
     if (wish) Object.assign(display, { scale: picture.scale, display_widescreen: picture.wide ? "on" : "off", msaa: 1, anisotropy: 1, frame_pacing: "default" });
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
