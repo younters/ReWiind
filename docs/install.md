@@ -137,6 +137,10 @@ Everybody plays with the host’s saves of that game. On the Wii that includes t
 
 Each computer runs the whole game, and only controller input travels. A press takes a little longer to count than usual, and ReWiind shows that delay before you start. If one computer is too slow for the game or a connection stalls, everybody waits for it. Players connect directly where their networks allow it, so they can see each other’s internet address. Otherwise the [room service](web-demo.md#how-the-demo-works) passes the input on, which is slower and has a daily limit.
 
+Each computer also draws the game with its own graphics processor. Some games read back what was drawn and decide with it, for example whether something hides the sun. Different graphics processors round such values differently, so in those games the copies can drift apart. ReWiind compares them while you play, and ends the session with a message if they no longer match.
+
+If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host.
+
 Save states, **Reset** and syncing a new Remote don’t work while you play together. Neither does MotionPlus.
 
 ## Display settings
