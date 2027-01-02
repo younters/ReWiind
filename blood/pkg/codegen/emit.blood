@@ -14,9 +14,15 @@ struct Code {
     relocs: Vec<Reloc>
     counts: Counts
     detached: bool = false
+    /// What the places of `cross` count in: words, or bytes.
+    unit: u32 = 4
+    /// `Machine.shapes`.
+    shapes: Vec<(u32, Shape)> = []
+    /// Registers it has to give back and does not save: what it calls must not change them unseen.
+    leaves: Keep = Keep { ints: 0, floats: 0 }
 }
 
-/// A place in a function's code that holds how far away another is. Both count words.
+/// A place in a function's code that holds how far away another is. Both count words, or bytes (`Code.unit`).
 @derive(Copy)
 struct Cross { at: u32, to: u32, field: Field }
 
@@ -27,7 +33,7 @@ enum Field {
     Jump
     /// 19 bits from bit 5, in words.
     Near
-    /// A word, in bytes, from the start of its table.
+    /// A word, in bytes, from the start of its table, or from any other place that stays with it.
     Entry
 }
 
@@ -91,7 +97,7 @@ struct Emitter {
     saved: Vec<SavedPair>
     wide_saves: bool
     /// What the cold call being written must leave alone.
-    keep: Keep = KEEP_ALL
+    keep: Keep = Keep { ints: 0xff, floats: 0xffff }
     /// What its thunk provides.
     given: Given = Given {}
 }
@@ -285,14 +291,15 @@ fn Emitter.epilogue(mut e: Emitter) {
     }
 }
 
-/// Whether the call puts argument register `to` in place itself.
-priv fn Emitter.places(e: Emitter, to: u8) -> bool { to >= 32 || e.given.what[to.to_u64()] == 0 }
+/// Whether the call puts argument register `to` in place itself, and not the thunk it goes to.
+priv fn Given.leaves(given: Given, to: u8) -> bool { to >= 8 || given.what[to.to_u64()] == 0 }
 
-/// Puts a call's arguments in their registers, all at once.
-fn Emitter.place_arguments(mut e: Emitter, list: [ArgumentMove], allocs: [Allocation]) {
+/// What puts a call's arguments in their registers, all at once.
+fn argument_moves(regs: Registers, list: [ArgumentMove], allocs: [Allocation], given: Given) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
     let left: Vec<(u8, Allocation)> = []
     for move_ in list {
-        if move_.from is .Operand(n) && e.places(move_.to) {
+        if move_.from is .Operand(n) && given.leaves(move_.to) {
             let from = allocs[n.to_u64()]
             if from != .Register(move_.to) { left.push((move_.to, from)) }
         }
@@ -312,19 +319,20 @@ fn Emitter.place_arguments(mut e: Emitter, list: [ArgumentMove], allocs: [Alloca
             let (to, from) = left[free]
             left[free] = left[left.len() - 1]
             left.truncate(left.len() - 1)
-            e.copy_value(from, .Register(to))
+            edits.push(.Move(from, .Register(to)))
             continue
         }
         let to = left[0].0
-        let spare: Allocation = .Register(scratch(register_class(to)))
-        e.copy_value(.Register(to), spare)
+        let spare: Allocation = .Register(regs.scratch(register_class(to)))
+        edits.push(.Move(.Register(to), spare))
         for n in 0..left.len() {
             if left[n].1 == .Register(to) { left[n] = (left[n].0, spare) }
         }
     }
     for move_ in list {
-        if move_.from is .Int(value) && e.places(move_.to) { put_integer(mut e.words, number(move_.to), value) }
+        if move_.from is .Int(value) && given.leaves(move_.to) { edits.push(.Set(value, .Register(move_.to))) }
     }
+    edits
 }
 
 /// The register an operand is in, or the zero register.
@@ -333,7 +341,7 @@ priv fn number_of(allocs: [Allocation], n: u64) -> u32 {
 }
 
 fn Emitter.inst(mut e: Emitter, m: Machine, inst: MInst, allocs: [Allocation]) -> Leave {
-    if inst.moves != NONE { e.place_arguments(m.moves[inst.moves.to_u64()], allocs) }
+    if inst.moves != NONE { for edit in argument_moves(m.regs, m.moves[inst.moves.to_u64()], allocs, e.given) { e.edit(edit) } }
     let first = number_of(allocs, 0)
     let word = inst.word
     for n in 0..std.num.min(allocs.len, 4) {
@@ -355,7 +363,7 @@ fn Emitter.inst(mut e: Emitter, m: Machine, inst: MInst, allocs: [Allocation]) -
                 e.push(word)
             }
         }
-        .Empty => {}
+        .Empty | .X(_, _) | .Choose(_) => {}
         .Int(value) => put_integer(mut e.words, first, value)
         .Float(low, high, wide) => e.float(first, low, high, wide)
         .Address(sym) => {
@@ -480,10 +488,9 @@ priv fn result_registers(m: Machine, out: Allocated) -> u64 {
     set
 }
 
-/// The registers a function must give back, in pairs. `preserves` is whether it restores what its
-/// callers have in use.
-priv fn saved_pairs(m: Machine, out: Allocated, results: u64, preserves: bool) -> Vec<SavedPair> {
-    if m.own { return [] }
+/// The registers a function must give back. `preserves` is whether it restores what its callers have in use.
+priv fn saved_registers(m: Machine, out: Allocated, results: u64, preserves: bool) -> u64 {
+    if m.own { return 0 }
     let touched: u64 = 0
     if m.calls_own { for inst in m.insts { if inst.own { touched |= m.clobbers(inst) } } }
     for a in out.allocs {
@@ -504,11 +511,21 @@ priv fn saved_pairs(m: Machine, out: Allocated, results: u64, preserves: bool) -
             touched |= m.clobbers(inst) & ~m.returned(inst, out.of(i))
         }
     }
+    if !preserves && m.regs.c is .Windows {
+        // Cold calls take arguments in registers that C functions give back there.
+        for inst in m.insts { if inst.kind is .ColdCall(_, _, _) { touched |= m.clobbers(inst) } }
+        // So is the one that passes floats from one instruction to the next.
+        for o in m.operands { if o.vreg.class is .Float { touched |= one(m.regs.spare_float) } }
+        if m.calls_own { touched |= one(m.regs.spare_float) }
+    }
     // The results stay changed.
     touched &= ~results & ~m.free
-    // x19 to x28 and v8 to v15, or all but x16 to x18 and v31, where nothing stays from one
-    // instruction to the next.
-    touched &= if preserves { ~0x8000_0000_0007_0000u64 } else { 0xff00_1ff8_0000 }
+    // Nothing stays in those that pass from one instruction to the next.
+    touched & if preserves { ~m.regs.passing } else { m.regs.costly }
+}
+
+/// The same in pairs.
+priv fn saved_pairs(touched: u64) -> Vec<SavedPair> {
     let saved: Vec<SavedPair> = []
     for class in [INTS, ~INTS] {
         let left = touched & class
@@ -529,11 +546,15 @@ priv fn saved_pairs(m: Machine, out: Allocated, results: u64, preserves: bool) -
 priv fn unsaved(m: Machine, saved: [SavedPair], results: u64) -> Keep {
     let mine = results | m.free | one(vector_register(31))
     for pair in saved { mine |= one(pair.a) | one(pair.b) }
+    m.regs.keep(~mine)
+}
+
+/// v8 to v15, as far as a C function with these `saved` does not save them.
+priv fn left_alone(saved: [SavedPair]) -> Keep {
+    let mine: u64 = 0
+    for pair in saved { mine |= one(pair.a) | one(pair.b) }
     let keep = Keep { ints: 0, floats: 0 }
-    for n in 0..8u32 {
-        if mine >> (2 * n).to_u64() & 3 != 3 { keep.ints |= 1 << n }
-    }
-    for n in 0..16u32 {
+    for n in 4..8u32 {
         if mine >> (32 + 2 * n).to_u64() & 3 != 3 { keep.floats |= 1 << n }
     }
     keep
@@ -553,8 +574,15 @@ priv fn emit(move machine: Machine, preserves: bool, runs: [Run], split: bool, d
     let cold_calls = false
     for inst in m.insts { cold_calls = cold_calls || inst.kind is .ColdCall(_, _, _) }
     let results = result_registers(m, out)
-    let saved = saved_pairs(m, out, results, preserves)
+    let set = saved_registers(m, out, results, preserves)
+    if m.regs.x86 {
+        let code = x86_function(m, out, keeps, set, if preserves { m.regs.keep(~(results | m.free | set)) } else { Keep { ints: 0, floats: 0 } })?
+        code.counts = count_instructions(m, out, set.popcount())
+        return code
+    }
+    let saved = saved_pairs(set)
     let theirs = if preserves { unsaved(m, saved, results) } else { Keep { ints: 0, floats: 0 } }
+    let leaves = if preserves || m.own { Keep { ints: 0, floats: 0 } } else { left_alone(saved) }
     let counts = count_instructions(m, out, saved.len() * 2)
     let save: u32 = if m.calls { 16 } else { 0 }
     for pair in saved { save += if pair.a < 32 || !preserves { 16 } else { 32 } }
@@ -571,6 +599,7 @@ priv fn emit(move machine: Machine, preserves: bool, runs: [Run], split: bool, d
     if detached {
         let code = write_function(m, out, keeps, saved, frame, preserves, [], false, true)?
         code.counts = counts
+        code.leaves = leaves
         return code
     }
     if large && split {
@@ -578,11 +607,13 @@ priv fn emit(move machine: Machine, preserves: bool, runs: [Run], split: bool, d
         let apart: Option<Code> = try { .Some(write_function(m, out, keeps, saved, frame, preserves, runs, false, false)?) } catch { Refused { .. } => .None }
         if apart is .Some(code) && code.bytes.len() <= REACH {
             code.counts = counts
+            code.leaves = leaves
             return code
         }
     }
     let code = write_function(m, out, keeps, saved, frame, preserves, runs, large, false)?
     code.counts = counts
+    code.leaves = leaves
     code
 }
 
@@ -649,7 +680,7 @@ priv fn Emitter.write_blocks(
                 continue
             }
             if inst.kind is .ColdCall(_, _, _) {
-                e.keep = (keeps.lookup(i) ?? KEEP_ALL).with(theirs)
+                e.keep = (keeps.lookup(i) ?? m.regs.keep(ALL)).with(theirs)
             }
             let allocs = out.of(i.to_u64())
             e.given = m.given(inst, allocs)
@@ -1002,7 +1033,8 @@ priv fn branch(check: Check, r: u32, distance: u32) -> u32 {
 priv fn tested_bit(n: u8) -> u32 { (n >> 5).to_u32() << 31 | (n & 31).to_u32() << 19 }
 
 /// A function that is a jump to the address stored at symbol `slot`.
-fn jump_through(slot: u32) -> Code {
+fn jump_through(slot: u32, regs: Registers) -> Code {
+    if regs.x86 { return x86_jump_through(slot) }
     // adrp x16, slot; ldr x16, [x16, slot]; br x16
     Code {
         bytes: bytes_of([0x9000_0010, 0xf940_0210, 0xd61f_0200])

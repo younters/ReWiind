@@ -24,7 +24,7 @@ NATIVE = (
     "desktop/trapped", "desktop/networks_windows", "desktop/file_menu_windows", "desktop/remotes_windows", "jit/code_memory", "vulkan/bitmap_windows",
 )
 LIBRARIES = (
-    "ws2_32 user32 gdi32 kernel32 bcrypt crypt32 psapi dwrite dwmapi uxtheme synchronization "
+    "stdc++ ws2_32 user32 gdi32 kernel32 bcrypt crypt32 psapi dwrite dwmapi uxtheme synchronization "
     "ntdll advapi32 userenv ole32 shell32 comdlg32 comctl32 iphlpapi uuid winmm winpthread"
 )
 
@@ -103,12 +103,17 @@ def build_windows(args, build):
     env = {**os.environ, "CC_x86_64_pc_windows_gnu": f"{PLATFORM}-gcc",
            "CXX_x86_64_pc_windows_gnu": f"{PLATFORM}-g++", "AR_x86_64_pc_windows_gnu": f"{PLATFORM}-ar"}
     run(sys.executable, "scripts/libraries/nod.py", "--target-dir", args.target_dir, "--target", RUST_TARGET, env=env)
+    peers = build / "librewiind_peers.a"
+    tools = f"--target={TARGET} --sysroot={sysroot}"
+    run(sys.executable, "scripts/libraries/peers.py", "--windows", "--output", peers, env={
+        **os.environ, "CC": f"{llvm / 'clang'} {tools}", "CXX": f"{llvm / 'clang++'} {tools}", "AR": str(llvm / "llvm-ar"),
+        "CARGO_TARGET_DIR": str(args.target_dir), "CARGO_BUILD_JOBS": str(args.jobs)})
     native = compile_native(build, sdl, llvm, common)
     blood = compile_blood(build, llvm, common, native, args.jobs)
     exe = args.target_dir / "rewiind.exe"
     run(*compiler, f"-L{gcc_libs}", f"-fuse-ld={linker}", "-static",
         "-Wl,--subsystem,windows,--gc-sections,--exclude-all-symbols,--stack,8388608,--no-insert-timestamp",
-        blood, *native, args.target_dir / RUST_TARGET / "release/librewiind_nod_ffi.a", sdl / "lib/libSDL3.dll.a",
+        blood, *native, peers, args.target_dir / RUST_TARGET / "release/librewiind_nod_ffi.a", sdl / "lib/libSDL3.dll.a",
         *(f"-l{lib}" for lib in LIBRARIES.split()), "-o", build / exe.name)
     run(llvm / "llvm-strip", "-o", exe, build / exe.name)
     shutil.copyfile(sdl / "bin/SDL3.dll", args.target_dir / "SDL3.dll")

@@ -32,5 +32,6 @@ python3 scripts/libraries/nod.py --target-dir target
 mkdir -p blood/pkg/program/lib
 cp target/release/librewiind_nod_ffi.a blood/pkg/program/lib/
 python3 scripts/libraries/tls.py
+python3 scripts/libraries/peers.py
 cd blood
 "$blood" build rewiind.main.main --release --lto thin -o "$root/target/rewiind"

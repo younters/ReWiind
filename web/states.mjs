@@ -44,6 +44,19 @@ function inspectOpen(handle, legacy) {
 /** Which of a state's two files is current, or -1. */
 const newest = found => found[1] && !(found[0]?.generation >= found[1].generation) ? 1 : found[0] ? 0 : -1;
 
+// More than a state needs. Those of Wii games have about 60 MB.
+const STATE_ROOM = 160e6;
+
+/** Whether there is so much space that room for a state takes none from the saves. */
+async function isAmple() {
+    try {
+        const { quota, usage } = await navigator.storage.estimate();
+        return quota - usage > 4 * STATE_ROOM;
+    } catch {
+        return false;
+    }
+}
+
 const stateFiles = name => [`${name}.ppstate`, `${name}.b.ppstate`];
 
 async function find(folder, name) {
@@ -95,8 +108,40 @@ function writeCommitted(handle, bytes, generation) {
 
 const nextGeneration = found => Math.max(Date.now(), (found?.generation ?? 0) + 1);
 
+// What the browsers call a file that another page has open. Safari's name can also mean something else, which waiting doesn't cure.
+const HELD = ["NoModificationAllowedError", "InvalidStateError"];
+
+// After a reload in Chrome, the worker of the page before can hold its files a little longer.
+// Another tab with the game holds them until it closes, so this gives up after some seconds.
+export async function openAlone(file) {
+    for (let left = 100; ; left--) {
+        try {
+            return await file.createSyncAccessHandle();
+        } catch (error) {
+            if (!HELD.includes(error.name) || !left) throw error;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    }
+}
+
+const WEBKIT = /AppleWebKit(?!.*Chrom)/;
+
+/**
+ * In Safari a write that needs more room than its file ever had since it was opened waits for the page. A page that closes waits for
+ * its worker, so what is written then needs its room earlier. The file keeps its contents.
+ */
+export function reserve(handle, size) {
+    const now = handle.getSize();
+    if (size <= now || !WEBKIT.test(navigator.userAgent)) return;
+    try {
+        handle.truncate(size);
+    } catch { /* the disk is nearly full */ } finally {
+        handle.truncate(now);
+    }
+}
+
 async function withHandle(folder, name, use) {
-    const handle = await (await folder.getFileHandle(name, { create: true })).createSyncAccessHandle();
+    const handle = await openAlone(await folder.getFileHandle(name, { create: true }));
     try { return use(handle); } finally { handle.close(); }
 }
 
@@ -383,26 +428,33 @@ export async function openStates(dir, build) {
         // leaves no state.
         async stateWriter(name) {
             const handles = [];
+            const look = () => handles.map((handle, i) => inspectOpen(handle, i === 0));
+            const target = found => handles[newest(found) === 1 ? 0 : 1];
             const close = () => { for (const handle of handles) handle.close(); };
             try {
                 for (const file of stateFiles(name)) {
-                    handles.push(await (await own.getFileHandle(file, { create: true })).createSyncAccessHandle());
+                    handles.push(await openAlone(await own.getFileHandle(file, { create: true })));
                 }
             } catch (error) {
                 close();
                 throw error;
             }
+            const ample = await isAmple();
+            // Never in the current file, and in one that is no state without its trailer if there is none.
+            const makeRoom = found => { if (ample) reserve(target(found), STATE_ROOM); };
+            makeRoom(look());
             const write = bytes => {
-                const found = handles.map((handle, i) => inspectOpen(handle, i === 0));
+                const found = look();
                 const current = newest(found);
                 if (!bytes.length) {
                     for (const i of current === 0 ? [1, 0] : [0, 1]) {
                         handles[i].truncate(0);
                         handles[i].flush();
                     }
+                    makeRoom([]);
                     return;
                 }
-                writeCommitted(handles[current === 1 ? 0 : 1], bytes, nextGeneration(found[current]));
+                writeCommitted(target(found), bytes, nextGeneration(found[current]));
             };
             return { write, close };
         },

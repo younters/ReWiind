@@ -7,7 +7,7 @@ const PING_MS = 30_000, SLOW_MS = 10_000;
 const REFUSED = 4403, REPLACED = 4001, NO_ROOM = 4404, FULL = 4409, BAD = 4400;
 const FINAL = new Set([REFUSED, REPLACED, NO_ROOM, FULL, BAD]);
 // Says a device's address as the internet sees it, for networks that hide the local one.
-const ICE_SERVERS = [{ urls: "stun:stun.cloudflare.com:3478" }];
+export const ICE_SERVERS = [{ urls: "stun:stun.cloudflare.com:3478" }];
 
 const failure = (message, status) => Object.assign(new Error(message), { status });
 
@@ -102,12 +102,14 @@ function connect(room, hello, welcomed) {
     });
 }
 
+const phonePage = (room, join) => `/remote#${room}.${join}`;
+
 /** Opens the room of this tab, or `saved` again. The answer is as `rewiind serve --phone` gives it, with the link. */
-export async function hostRoom(saved) {
+export async function hostRoom(saved, page = phonePage) {
     const kept = isSecret(saved?.room) && isSecret(saved.host) && isSecret(saved.join);
     const room = kept ? saved.room : secret(), host = kept ? saved.host : secret(), join = kept ? saved.join : secret();
     const link = await connect(room, () => ({ role: "host", host, join }), () => {});
-    const url = new URL(`/remote#${room}.${join}`, location.href).href;
+    const url = new URL(page(room, join), location.href).href;
     return { room, host, join, url, qr: qrPicture(url), peers: link.welcome.peers, iceServers: ICE_SERVERS, link };
 }
 

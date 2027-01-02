@@ -1,0 +1,512 @@
+/// Instructions of x86-64 for floats and vectors, with no more than SSE2.
+///
+/// A scalar or a vector of 64 bits is in the low part of a register, and what is above it means nothing.
+namespace codegen
+
+/// The prefix of an arithmetic instruction on one value, or on a vector.
+priv fn lanes_of(ty: Ty) -> u32 {
+    match ty {
+        .F32 => X_F3
+        .F64 => X_F2
+        .V2F64 | .V2I64 => X_66
+        _ => 0
+    }
+}
+
+priv fn Op.arithmetic(op: Op) -> Option<u32> {
+    match op {
+        .Fadd => .Some(X_FADD)
+        .Fsub => .Some(X_FSUB)
+        .Fmul => .Some(X_FMUL)
+        .Fdiv => .Some(X_FDIV)
+        _ => .None
+    }
+}
+
+/// A constant that is no value of the program yet, in a register that the block's readers share.
+fn Select.bits_constant(mut s: Select, low: u64, high: u64) -> VReg {
+    let v = s.f.vconst(.V2I64, low, high)
+    while s.regs.len() < s.f.insts.len() {
+        s.regs.push(NO_REG)
+        s.constants.push(NO_REG)
+        s.readers.push(1)
+    }
+    s.reg(v)
+}
+
+/// The sign bits of a type's lanes, or all others.
+priv fn Select.sign_mask(mut s: Select, ty: Ty, others: bool) -> VReg {
+    let lane: u64 = if ty.lane().bits() == 32 { 0x8000_0000_8000_0000 } else { 1 << 63 }
+    if others { lane = ~lane }
+    s.bits_constant(lane, lane)
+}
+
+priv fn Select.shuffled(mut s: Select, d: VReg, n: VReg, lanes: i32) { s.xi(X_PSHUFD, lanes, [xd(d), xm(n)]) }
+
+fn Select.x86_float(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let (a, b, c) = (i.args[0], i.args[1], i.args[2])
+    let ty = i.ty
+    if i.op.arithmetic() is .Some(form) {
+        let n = s.reg(a)
+        let m = s.reg(b)
+        return s.binary(form | lanes_of(ty), d, n, m)
+    }
+    match i.op {
+        .Fneg | .Fabs => s.signs(i, d)
+        .Fma => {
+            let n = s.reg(a)
+            let m = s.reg(b)
+            let r = s.reg(c)
+            s.multiply_add(ty, d, n, m, r)
+        }
+        .Fpext | .Fptrunc => {
+            let n = s.reg(a)
+            s.unary(X_CVT | if i.op is .Fpext { X_F3 } else { X_F2 }, d, n)
+        }
+        .Sitofp => {
+            let n = s.sreg(a)
+            s.unary(X_CVT_FROM_INT | lanes_of(ty) | wide_form(s.ty(a)), d, n)
+        }
+        .Bitcast => s.vector_in(a, ty, d)
+        .Select => s.x86_choose(i, d)
+        .Lane => {
+            // `root` has taken lane 0.
+            let n = s.reg(a)
+            s.shuffled(d, n, if ty is .F32 { 0x55 } else { 0xee })
+        }
+        .Param => {}
+        _ => s.fail_on("operation", v)
+    }
+}
+
+/// An integer to a vector register, straight from memory if it is loaded for this alone.
+priv fn Select.vector_in(mut s: Select, v: u32, ty: Ty, d: VReg) {
+    let root = s.root(v)
+    if s.lone_load(root, ty.bits()) {
+        s.absorbed.insert(root, .Float(d))
+        return
+    }
+    let n = s.reg(v)
+    s.unary(X_MOVD | if ty.bits() == 64 { X_W } else { 0 }, d, n)
+}
+
+/// Negates, or makes positive.
+priv fn Select.signs(mut s: Select, i: Inst, d: VReg) {
+    let n = s.reg(i.args[0])
+    let mask = s.sign_mask(i.ty, i.op is .Fabs)
+    s.binary(if i.op is .Fabs { X_ANDPS } else { X_XORPS }, d, n, mask)
+}
+
+/// `a * b + c`, rounded once, which only a function of the C library can do on every processor.
+priv fn Select.multiply_add(mut s: Select, ty: Ty, d: VReg, a: VReg, b: VReg, c: VReg) {
+    let sym = s.fused[if ty is .F32 { 0 } else { 1 }]
+    let slots: Vec<Slot> = []
+    let moves: Vec<ArgumentMove> = []
+    for (n, r) in [(0u8, a), (1, b), (2, c)] {
+        moves.push(ArgumentMove { to: vector_register(n), from: .Operand(n.to_u32()) })
+        slots.push(Slot { vreg: r, constraint: .Any })
+    }
+    s.m.moves.push(move moves)
+    let result = s.float()
+    slots.push(def_in(result, vector_register(0)))
+    s.note_shape(sym, Shape { count: 3, floats: 7 })
+    s.push(.ColdCall(sym, .Float, true), 0, slots)
+    s.copy_reg(d, result)
+}
+
+/// One of two by an `I1`. No instruction does this for floats, so a jump skips the move.
+priv fn Select.x86_choose(mut s: Select, i: Inst, d: VReg) {
+    let cond = s.x86_flags(i.args[0])
+    let n = s.reg(i.args[1])
+    let m = s.reg(i.args[2])
+    s.push(.Choose(cond), X_MOVAPS, [hidden(m), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, xm(n)])
+}
+
+/// Compares two floats: the condition that means `cc`. Unordered sets the flags of both less and equal, so less is asked as
+/// greater with the operands exchanged.
+fn Select.x86_float_compare(mut s: Select, cc: Fcc, a: u32, b: u32) -> Cond {
+    let (cond, swap): (Cond, bool) = match cc.bits {
+        1 => (CC_A, true)
+        2 => (CC_EQUAL, false)
+        3 => (CC_AE, true)
+        4 => (CC_A, false)
+        5 => (CC_NE, false)
+        6 => (CC_AE, false)
+        7 => (CC_NP, false)
+        8 => (CC_P, false)
+        9 => (CC_B, false)
+        10 => (CC_E, false)
+        11 => (CC_BE, false)
+        12 => (CC_B, true)
+        13 => (CC_EQUAL.not(), false)
+        _ => (CC_BE, true)
+    }
+    let n = s.reg(if swap { b } else { a })
+    let m = s.reg(if swap { a } else { b })
+    s.x(X_UCOMI | X_FLAGS | if s.ty(a) is .F64 { X_66 } else { 0 }, [xr(n), xm(m)])
+    cond
+}
+
+/// To an integer, held within its limits, and zero for what is no number. The processor's own conversion gives the least integer
+/// for all that does not fit.
+fn Select.to_integer(mut s: Select, i: Inst, d: VReg) {
+    let from = s.ty(i.args[0])
+    let n = s.reg(i.args[0])
+    let form = X_CVTT_TO_INT | wide_form(i.ty)
+    if i.imm == 1 { return s.unary(form | lanes_of(from), d, n) }
+    let x = n
+    if from is .F32 {
+        x = s.float()
+        s.unary(X_CVT | X_F3, x, n)
+    }
+    let (found, zero) = (s.int(), s.integer_constant(0))
+    if i.ty is .I64 {
+        // 2^63 and more.
+        let most = s.integer_constant(0x7fff_ffff_ffff_ffff)
+        let limit = s.bits_constant(0x43e0_0000_0000_0000, 0)
+        let raw = s.int()
+        s.unary(form | X_F2, raw, x)
+        s.x(X_UCOMI | X_66 | X_FLAGS, [xr(x), xm(limit)])
+        s.move_if(X_W, CC_AE, found, most, raw)
+    } else {
+        // Of a pair with something that is no number, this gives the second.
+        let most = s.bits_constant(0x41df_ffff_ffc0_0000, 0)
+        let less = s.float()
+        s.binary(X_FMIN | X_F2, less, most, x)
+        s.unary(form | X_F2, found, less)
+    }
+    s.x(X_UCOMI | X_66 | X_FLAGS, [xr(x), xm(x)])
+    s.move_if(wide_form(i.ty), CC_P, d, zero, found)
+}
+
+/// Whether all lanes of a mask are set, or any.
+fn Select.test_lanes(mut s: Select, mask: u32, all: bool) -> Cond {
+    let n = s.reg(mask)
+    let t = s.int()
+    let two = s.ty(mask).bits() == 128
+    if two { s.x(X_MOVMSKPD, [xd(t), Slot { vreg: n, bit: ROLE_RM }]) } else { s.vector_out(.I64, t, n) }
+    let want: i32 = if !all { 0 } else if two { 3 } else { -1 }
+    s.xi(digit(X_MATH_IMM8, 7) | X_FLAGS | if two { 0 } else { X_W }, want, [xm(t)])
+    if all { CC_E } else { CC_NE }
+}
+
+fn Select.x86_vector(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let (a, b) = (i.args[0], i.args[1])
+    let ty = i.ty
+    let quad = ty.bits() == 128
+    if i.op.arithmetic() is .Some(form) {
+        let n = s.reg(a)
+        let m = s.reg(b)
+        return s.binary(form | lanes_of(ty), d, n, m)
+    }
+    match i.op {
+        .Fneg | .Fabs => s.signs(i, d)
+        .Fma => s.each_multiply_add(i, d)
+        .Fpext | .Fptrunc => {
+            let n = s.reg(a)
+            s.unary(X_CVT | if i.op is .Fpext { 0 } else { X_66 }, d, n)
+        }
+        .Sitofp if s.ty(a) is .V2I32 => {
+            let n = s.reg(a)
+            s.unary(if quad { X_CVT_DQ2PD } else { X_CVT_DQ2PS }, d, n)
+        }
+        .FptosiSat => s.each_to_integer(v, i, d)
+        .And | .Or | .Xor => {
+            let j = s.i(b)
+            let ones = s.f.is_const(j.args[1], std.u64.MAX) && (!quad || s.f.high_bits(j.args[1]) == std.u64.MAX)
+            if i.op is .And && j.op is .Xor && s.once(b) && s.unread(b) && ones {
+                let out = s.reg(j.args[0])
+                let n = s.reg(a)
+                return s.binary(X_ANDNPS, d, out, n)
+            }
+            let (x, y) = s.in_order(a, b)
+            let n = s.reg(x)
+            let m = s.reg(y)
+            s.binary(if i.op is .And { X_ANDPS } else if i.op is .Or { X_ORPS } else { X_XORPS }, d, n, m)
+        }
+        .Add | .Sub => {
+            let (x, y) = if i.op is .Add { s.in_order(a, b) } else { (a, b) }
+            let n = s.reg(x)
+            let m = s.reg(y)
+            s.binary(if i.op is .Add { if quad { X_PADDQ } else { X_PADDD } } else if quad { X_PSUBQ } else { X_PSUBD }, d, n, m)
+        }
+        .Umin | .Umax | .Smin | .Smax if !quad => {
+            let n = s.reg(a)
+            let m = s.reg(b)
+            let mask = s.float()
+            s.greater(ty, i.op is .Umin | .Umax, mask, n, m)
+            if i.op is .Umax | .Smax { s.blend(d, mask, n, m) } else { s.blend(d, mask, m, n) }
+        }
+        .Shl | .Lshr | .Ashr => s.each_shift(v, i, d)
+        .Bswap if !quad => {
+            // Both halves in an integer register, where they also change places.
+            let n = s.reg(a)
+            let (x, y, z) = (s.int(), s.int(), s.int())
+            s.vector_out(.I64, x, n)
+            s.in_place(X_BSWAP | X_W, 0, y, x)
+            s.in_place(digit(X_SHIFT_IMM, 0) | X_W, 32, z, y)
+            s.unary(X_MOVD | X_W, d, z)
+        }
+        .Zext if quad => {
+            let n = s.reg(a)
+            let zero = s.bits_constant(0, 0)
+            s.binary(X_PUNPCKLDQ, d, n, zero)
+        }
+        .Sext if quad => {
+            let n = s.reg(a)
+            let signs = s.float()
+            s.in_place(digit(X_PSHIFT32, 4), 31, signs, n)
+            s.binary(X_PUNPCKLDQ, d, n, signs)
+        }
+        .Trunc => {
+            let n = s.reg(a)
+            s.shuffled(d, n, 0x88)
+        }
+        .Bitcast => s.vector_in(a, ty, d)
+        .Icmp(cc) => s.x86_int_mask(cc, a, b, ty, d)
+        .Fcmp(cc) => s.x86_float_mask(cc, a, b, ty, d)
+        .Select => {
+            if s.ty(i.args[0]) is .I1 { return s.x86_choose(i, d) }
+            let mask = s.reg(i.args[0])
+            let from = s.ty(i.args[0]).bits()
+            if from != ty.bits() {
+                let t = s.float()
+                s.shuffled(t, mask, if from == 128 { 0x88 } else { 0x50 })
+                mask = t
+            }
+            let n = s.reg(b)
+            let m = s.reg(i.args[2])
+            s.blend(d, mask, n, m)
+        }
+        .SetLane | .Splat | .Pack | .Shuffle => s.x86_arrange(v, i, d)
+        .Param => {}
+        _ => s.fail_on("operation", v)
+    }
+}
+
+/// `a` where the mask is set, `b` elsewhere.
+priv fn Select.blend(mut s: Select, d: VReg, mask: VReg, a: VReg, b: VReg) {
+    let (x, y) = (s.float(), s.float())
+    s.binary(X_ANDPS, x, mask, a)
+    s.binary(X_ANDNPS, y, mask, b)
+    s.binary(X_ORPS, d, x, y)
+}
+
+priv fn Select.lane_to(mut s: Select, n: VReg, lane: u64, ty: Ty) -> VReg {
+    if lane == 0 { return n }
+    let t = s.float()
+    s.shuffled(t, n, if ty.bits() == 64 { 0x55 } else { 0xee })
+    t
+}
+
+/// One lane after the other.
+priv fn Select.each_multiply_add(mut s: Select, i: Inst, d: VReg) {
+    let from = [s.reg(i.args[0]), s.reg(i.args[1]), s.reg(i.args[2])]
+    let made = [NO_REG, NO_REG]
+    for lane in 0..2u64 {
+        let x = s.lane_to(from[0], lane, i.ty)
+        let y = s.lane_to(from[1], lane, i.ty)
+        let z = s.lane_to(from[2], lane, i.ty)
+        made[lane] = s.float()
+        s.multiply_add(i.ty.lane(), made[lane], x, y, z)
+    }
+    s.binary(X_UNPCKL | lanes_of(i.ty), d, made[0], made[1])
+}
+
+priv fn Select.each_to_integer(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let from = s.ty(i.args[0])
+    if i.imm != 1 { return s.fail_on("operation", v) }
+    let n = s.reg(i.args[0])
+    if from is .V2F32 && i.ty is .V2I32 { return s.unary(X_CVTT_PS2DQ, d, n) }
+    if !(from is .V2F64) { return s.fail_on("operation", v) }
+    let made = [NO_REG, NO_REG]
+    for lane in 0..2u64 {
+        let x = s.lane_to(n, lane, from)
+        let t = s.int()
+        s.unary(X_CVTT_TO_INT | X_F2 | X_W, t, x)
+        made[lane] = s.float()
+        s.unary(X_MOVD | wide_form(i.ty.lane()), made[lane], t)
+    }
+    s.binary(if i.ty is .V2I64 { X_PUNPCKLQDQ } else { X_PUNPCKLDQ }, d, made[0], made[1])
+}
+
+priv fn Select.each_shift(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let (ty, quad) = (i.ty, i.ty.bits() == 128)
+    let bits = ty.lane().bits()
+    let .Some(amounts) = s.f.as_const(i.args[1]) else {
+        if !quad || i.op is .Ashr { return s.fail_on("operation", v) }
+        // One amount counts for both lanes, so each lane is shifted for itself.
+        let (n, m, second) = (s.reg(i.args[0]), s.reg(i.args[1]), s.float())
+        let (low, high) = (s.float(), s.float())
+        let form = if i.op is .Shl { X_PSLLQ } else { X_PSRLQ }
+        s.binary(form, low, n, m)
+        s.shuffled(second, m, 0xee)
+        s.binary(form, high, n, second)
+        return s.xi(X_SHUFPS | X_66, 2, [hidden(low), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, xm(high)])
+    }
+    let same = if quad { amounts == s.f.high_bits(i.args[1]) } else { amounts >> 32 == amounts & 0xffff_ffff }
+    let by = (amounts & 0xffff_ffff).to_u32()
+    if !same || by >= bits || (i.op is .Ashr && quad) { return s.fail_on("operation", v) }
+    let n = s.reg(i.args[0])
+    let which: u32 = if i.op is .Shl { 6 } else if i.op is .Lshr { 2 } else { 4 }
+    s.in_place(digit(if quad { X_PSHIFT64 } else { X_PSHIFT32 }, which), by.to_i32(), d, n)
+}
+
+/// A mask of where `a` is greater than `b`. The processor compares signed lanes of 32 bits.
+priv fn Select.greater(mut s: Select, ty: Ty, unsigned: bool, d: VReg, a: VReg, b: VReg) {
+    let quad = ty.bits() == 128
+    let (x, y) = (a, b)
+    if unsigned || quad {
+        // Exchanges the halves of what is not signed. The low half of 64 bits never is.
+        let lane: u64 = if unsigned { 0x8000_0000_8000_0000 } else { 0x8000_0000 }
+        let turn = s.bits_constant(lane, if quad { lane } else { 0 })
+        x = s.float()
+        y = s.float()
+        s.binary(X_PXOR, x, a, turn)
+        s.binary(X_PXOR, y, b, turn)
+    }
+    if !quad { return s.binary(X_PCMPGTD, d, x, y) }
+    // The high halves are greater, or equal with greater low ones.
+    let (more, same) = (s.float(), s.float())
+    s.binary(X_PCMPGTD, more, x, y)
+    s.binary(X_PCMPEQD, same, x, y)
+    let (low, high, equal, both) = (s.float(), s.float(), s.float(), s.float())
+    s.shuffled(low, more, 0xa0)
+    s.shuffled(equal, same, 0xf5)
+    s.shuffled(high, more, 0xf5)
+    s.binary(X_PAND, both, equal, low)
+    s.binary(X_POR, d, both, high)
+}
+
+priv fn Select.inverted(mut s: Select, d: VReg, n: VReg) {
+    let ones = s.bits_constant(std.u64.MAX, std.u64.MAX)
+    s.binary(X_PXOR, d, n, ones)
+}
+
+priv fn Select.x86_int_mask(mut s: Select, cc: Cc, a: u32, b: u32, ty: Ty, d: VReg) {
+    let invert = cc is .Ne | .Ule | .Uge | .Sle | .Sge
+    let n = s.reg(a)
+    let m = s.reg(b)
+    let t = if invert { s.float() } else { d }
+    match cc {
+        .Eq | .Ne => {
+            if ty.bits() == 64 { s.binary(X_PCMPEQD, t, n, m) } else {
+                // Both halves.
+                let (each, turned) = (s.float(), s.float())
+                s.binary(X_PCMPEQD, each, n, m)
+                s.shuffled(turned, each, 0xb1)
+                s.binary(X_PAND, t, each, turned)
+            }
+        }
+        .Ugt | .Ule => s.greater(ty, true, t, n, m)
+        .Ult | .Uge => s.greater(ty, true, t, m, n)
+        .Sgt | .Sle => s.greater(ty, false, t, n, m)
+        .Slt | .Sge => s.greater(ty, false, t, m, n)
+    }
+    if invert { s.inverted(d, t) }
+}
+
+/// The comparison that makes a mask by itself, by its number, and whether with its operands exchanged.
+priv fn one_predicate(bits: u8) -> Option<(i32, bool)> {
+    match bits {
+        1 => .Some((1, false))
+        2 => .Some((0, false))
+        3 => .Some((2, false))
+        4 => .Some((1, true))
+        6 => .Some((2, true))
+        7 => .Some((7, false))
+        8 => .Some((3, false))
+        9 => .Some((6, true))
+        11 => .Some((5, true))
+        12 => .Some((6, false))
+        13 => .Some((4, false))
+        14 => .Some((5, false))
+        _ => .None
+    }
+}
+
+priv fn Select.x86_float_mask(mut s: Select, cc: Fcc, a: u32, b: u32, ty: Ty, d: VReg) {
+    let form = X_FCMP | lanes_of(ty)
+    let n = s.reg(a)
+    let m = s.reg(b)
+    if one_predicate(cc.bits) is .Some((number, swap)) { return s.compare_lanes(form, number, d, if swap { m } else { n }, if swap { n } else { m }) }
+    let (x, y) = (s.float(), s.float())
+    match cc.bits {
+        // Equal, or unordered.
+        10 => {
+            s.compare_lanes(form, 0, x, n, m)
+            s.compare_lanes(form, 3, y, n, m)
+            s.binary(X_ORPS, d, x, y)
+        }
+        // Not equal, and ordered.
+        5 => {
+            s.compare_lanes(form, 4, x, n, m)
+            s.compare_lanes(form, 7, y, n, m)
+            s.binary(X_ANDPS, d, x, y)
+        }
+        _ => s.x86_refuse("a comparison that is always the same")
+    }
+}
+
+priv fn Select.compare_lanes(mut s: Select, form: u32, number: i32, d: VReg, a: VReg, b: VReg) {
+    s.xi(form, number, [hidden(a), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, xm(b)])
+}
+
+/// A lane that is an integer, in a vector register.
+priv fn Select.lane_in(mut s: Select, v: u32) -> VReg {
+    let ty = s.ty(v)
+    if !ty.is_int() { return s.reg(v) }
+    let t = s.float()
+    s.vector_in(v, if ty is .I64 { .F64 } else { .F32 }, t)
+    t
+}
+
+/// Puts lanes in their places.
+priv fn Select.x86_arrange(mut s: Select, v: u32, i: Inst, d: VReg) {
+    let (a, b) = (i.args[0], i.args[1])
+    let quad = i.ty.bits() == 128
+    let low = X_UNPCKL | if quad { X_66 } else { 0 }
+    match i.op {
+        .SetLane => {
+            let n = s.lane_in(b)
+            if s.i(a).op is .Undef { return s.shuffled(d, n, if quad { 0x44 } else { 0 }) }
+            let old = s.reg(a)
+            if i.imm == 1 { return s.binary(low, d, old, n) }
+            s.move_low(quad, d, old, n)
+        }
+        .Splat => {
+            let j = s.i(a)
+            let direct = j.op is .Lane && s.unread(a) && !s.ty(a).is_int()
+            let n = if direct { s.reg(j.args[0]) } else { s.lane_in(a) }
+            let second = direct && j.imm == 1
+            s.shuffled(d, n, if quad { if second { 0xee } else { 0x44 } } else if second { 0x55 } else { 0 })
+        }
+        .Pack => {
+            let n = s.lane_in(a)
+            let m = s.lane_in(b)
+            s.binary(low, d, n, m)
+        }
+        .Shuffle => {
+            let n = s.reg(a)
+            let which = i.imm & 3
+            if a == b {
+                let (x, y) = ((which & 1).to_i32(), (which >> 1).to_i32())
+                return s.shuffled(d, n, if quad { x * 10 + y * 160 + 68 } else { x | y << 2 })
+            }
+            let m = s.reg(b)
+            if which == 0 { return s.binary(low, d, n, m) }
+            if quad { return s.xi(X_SHUFPS | X_66, which.to_i32(), [hidden(n), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, xm(m)]) }
+            if which == 2 { return s.move_low(false, d, m, n) }
+            // a0, b0, a1, b1, and two of them.
+            let t = s.float()
+            s.binary(low, t, n, m)
+            s.shuffled(d, t, if which == 3 { 0x0e } else { 0x06 })
+        }
+        _ => s.fail_on("operation", v)
+    }
+}
+
+/// `old` with the low lane of `n`. That may not be memory: a load would clear the rest.
+priv fn Select.move_low(mut s: Select, quad: bool, d: VReg, old: VReg, n: VReg) {
+    s.x(X_MOVUPS | if quad { X_F2 } else { X_F3 }, [hidden(old), Slot { vreg: d, constraint: .Reuse(0), def: true, bit: ROLE_REG }, Slot { vreg: n, bit: ROLE_RM }])
+}

@@ -1,3 +1,4 @@
+import { joinPackets } from "./together-link.mjs";
 import { homeTitle, siteScope, writeHandover } from "./handover.mjs";
 import {
     APPLY_DISPLAY, PAUSE_DISPLAY, PREPARE_DISPLAY, PREPARE_START, RESET, GraphicsFailure, graphicsRing,
@@ -5,24 +6,27 @@ import {
 import {
     combineDisplayEdits, displayIdentity, readGlobalDisplay, resolveDisplay, writeGlobalDisplay,
 } from "./display-settings.mjs";
-import { CodeLoader } from "./code-loader.mjs";
+import { CodeLoader, markOf } from "./code-loader.mjs";
+import { PackLoader } from "./packs.mjs";
 import { DiscCache, SLOW_MS } from "./disc-cache.mjs";
 import { FieldSchedule } from "./field-schedule.mjs";
 import { HID_REPORT, hidRing } from "./hid-ring.mjs";
 import { DiscError, instantiate } from "./machine.mjs";
 import { openStorage, temporaryStorage } from "./storage.mjs";
 import {
-    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, PAUSED,
+    ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED,
     REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
-    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, writeAudio,
+    PageWorker, exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, startStep, writeAudio,
 } from "./shared.mjs";
 
 let control, input, audio, storage, build, current, source, options, lastRun;
 let hidIn, hidOut;
+// Packets from the other sides of a session of several players, which the page puts there.
+let packetsIn;
+const packet = new Uint8Array(1400);
 let settings = {}, scope, site, titleId, leaving = false;
 const modules = new Map();
-const codes = new Map();
-const warmed = new WeakSet();
+const warmed = new Set();
 const failedModules = new Set();
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -45,6 +49,7 @@ function present(run) {
     outstandingField = true;
     if (!run.firstFrame) {
         run.firstFrame = performance.now() - run.started;
+        startStep("first picture");
         postMessage({ type: "first-frame", ms: run.firstFrame });
     }
     // Keep the last raw interlaced field while waiting for the page to paint.
@@ -89,7 +94,7 @@ function filesFor(files) {
 }
 
 function servedDisc(disc) {
-    const worker = new Worker("./disc-reader.mjs", { type: "module" });
+    const worker = new PageWorker("./disc-reader.mjs");
     const failed = message => new DiscError(`Could not read from the served disc. ${message}`);
     const waiting = slow => postMessage({ type: "served-disc-waiting", slow });
     const cache = new DiscCache(disc, message => worker.postMessage(message), waiting);
@@ -188,12 +193,17 @@ const hasPlay = () => build.playStart || build.playModule;
 // A game that was built in the browser has no other build. A small game has all its code in the first file.
 const hasStart = settings => build.playStart && (settings.play === true || build.play);
 const startsSmall = settings => hasStart(settings) && build.playCode;
+const hasPacks = settings => hasStart(settings) && build.playPacks;
 
-function moduleFor(settings) {
+function fileFor(settings) {
     // Sites of earlier versions have one file for Play.
-    const [key, file] = hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
+    return hasStart(settings) ? [build.playStart, "rewiind-game-play-start.wasm"]
         : build.playModule && settings.play === true ? [build.playModule, "rewiind-game-play.wasm"]
         : [build.module, "rewiind-game.wasm"];
+}
+
+function moduleFor(settings) {
+    const [key, file] = fileFor(settings);
     if (!modules.has(key)) {
         const promise = compile(key, file, failedModules.has(key));
         modules.set(key, promise);
@@ -206,7 +216,7 @@ function moduleFor(settings) {
 }
 
 // The second file of a Play build, which has all code: got and compiled while the game runs with the first.
-const codeLoader = new CodeLoader(() => new Worker("./code-worker.mjs", { type: "module" }));
+const codeLoader = new CodeLoader(() => new PageWorker("./code-worker.mjs"));
 const CODE_LATE_MS = 15_000;
 const codeAddress = () => new URL(`rewiind-game-play-code.wasm?v=${build.playCode}`, self.location.href).href;
 let bringing = false;
@@ -247,6 +257,8 @@ async function putCode(run) {
         run.completing = false;
     }
     run.complete = true;
+    // The first file is large, and only a new start needs it again. The browser's own cache has it for that.
+    modules.delete(build.playStart);
     if (!run.ended) postMessage({ type: "complete", ms: performance.now() - started });
     return true;
 }
@@ -261,6 +273,55 @@ function codeFailed(error) {
     });
 }
 
+// A large game has packs of its code in the place of the second file.
+const packFolder = () => new URL("packs/", self.location.href).href;
+const LATE = "Some of the game's code is still on its way, so the game runs slowly for now.";
+let packs;
+
+/** The packs of the build with this mark, or of any as long as no first file said which one it is. */
+function openPacks(mark) {
+    if (packs && (packs.failed || mark !== undefined && packs.mark !== undefined && packs.mark !== mark)) closePacks();
+    packs ??= new PackLoader(() => new PageWorker("./pack-worker.mjs"), { folder: packFolder(), key: build.playPacks }, packNews);
+    if (mark !== undefined) packs.belongTo(mark);
+    return packs;
+}
+
+function closePacks() {
+    packs?.close();
+    packs = undefined;
+}
+
+function packNews({ late, failed, otherBuild }) {
+    if (failed !== undefined) {
+        console.warn("the game's code", failed);
+        if (otherBuild) forgetModule(build.playStart);
+        if (current?.packs) postMessage({
+            type: "notice", message: `The rest of the game's code didn't load, so the game runs slowly. Reload the page to try again. ${failed}`,
+        });
+    } else if (current?.packs) postMessage({ type: "notice", message: late ? LATE : "The game's code is here now." });
+}
+
+/** Before a step: puts in what came, and asks for what the game got to. */
+function exchangePacks(run) {
+    const { arrived } = run.packs;
+    if (run.brought < arrived.length) {
+        const more = arrived.slice(run.brought);
+        run.brought = arrived.length;
+        try {
+            run.machine.bring(more);
+        } catch (error) {
+            console.warn("the game's code", error);
+        }
+    }
+    const wanted = run.machine.wanted();
+    if (wanted.length) run.packs.want(wanted);
+    // Once the game shows its first pictures, there is time for what it does not need yet.
+    if (!run.goesAhead && !run.hurrying && run.machine.metric(3) > 0) {
+        run.goesAhead = true;
+        run.packs.goAhead();
+    }
+}
+
 function forgetModule(key) {
     modules.delete(key);
     failedModules.add(key);
@@ -270,8 +331,7 @@ function forgetModule(key) {
     }).catch(() => {});
 }
 
-function storedSettings() {
-    const saved = storage.settings;
+function storedSettings(saved = storage.settings) {
     if (build.play) return { ...saved, play: true };
     // A site can be republished without its Play binary. Do not apply a
     // persisted Play selection to an exact or standalone fast-float module.
@@ -295,6 +355,7 @@ function host(run) {
             },
             receive: bytes => graphics.receive(bytes),
         },
+        meet: run.together && (session => meet(run, session)),
         get wii() { return run.options.capture ? undefined : storage?.wii; },
         get wiiRecords() { return run.options.capture ? undefined : storage?.wiiRecords; },
         get card() { return run.options.capture ? undefined : storage?.card; },
@@ -345,7 +406,8 @@ function host(run) {
         send(kind, bytes) {
             if (kind === 9) {
                 const [view, items] = JSON.parse(decoder.decode(bytes));
-                if (run.calibration && !["closed", "saved"].includes(run.calibration.stage) && view.stage === "closed") {
+                // The others of a session would wait for ever: the page doesn't pause one, so it doesn't let it go on either.
+                if (!run.together && run.calibration && !["closed", "saved"].includes(run.calibration.stage) && view.stage === "closed") {
                     Atomics.store(control, PAUSED, 1);
                 }
                 run.calibration = view;
@@ -378,6 +440,20 @@ function host(run) {
                 run.nextTitle = decoder.decode(bytes);
                 return;
             }
+            if (kind === 17) {
+                const packets = bytes.slice();
+                postMessage({ type: "packets", packets }, [packets.buffer]);
+                return 0;
+            }
+            if (kind === 18) {
+                const text = decoder.decode(bytes);
+                if (text === run.together.told) return 0;
+                const view = JSON.parse(run.together.told = text);
+                if (view.apart && !run.together.apart) console.info("together: main memory is not the same everywhere. The graphics hardware may differ, so the game goes on.");
+                run.together.apart = view.apart;
+                postMessage({ type: "together", view });
+                return 0;
+            }
             if (kind === 16) {
                 postMessage({ type: "states-status", status: decoder.decode(bytes) });
                 return 0;
@@ -387,7 +463,9 @@ function host(run) {
                 return 0;
             }
             if (kind === 5 || kind === 6) {
-                if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
+                // What a session saves is the host's, who says at its end whether it stays.
+                if (run.together) run.together.saves.push([kind, bytes.slice()]);
+                else if (run.boot) run.boot.writes.push([kind, bytes.slice()]);
                 else {
                     stopRetrying(run);
                     storeGuest(kind, bytes);
@@ -399,6 +477,82 @@ function host(run) {
             }
         },
     };
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const VIEW_MS = 250;
+
+/** Hands the console the packets that came, and has it send its own. Gives where the session is (web/machine.mjs). */
+function exchange(run, session) {
+    const packets = [];
+    for (;;) {
+        const length = packetsIn.read(packet);
+        if (length < 0) break;
+        if (length > 5 && length <= packet.length) packets.push([packet[1], packet.slice(5, length)]);
+    }
+    const stage = session.exchange(packets.length ? joinPackets(packets) : undefined);
+    const now = performance.now();
+    if (now - run.together.viewed > VIEW_MS || stage !== run.together.stage) {
+        run.together.viewed = now;
+        run.together.stage = stage;
+        session.view();
+    }
+    return stage;
+}
+
+/** Before the game: waits until the others are there with the host's saves, and the host begins. */
+async function meet(run, session) {
+    session.open();
+    run.together.session = session;
+    meeting = run;
+    try {
+        while (!run.together.cancelled) {
+            const stage = exchange(run, session);
+            if (stage === 3) return;
+            if (stage === 4) throw new SessionEnded(JSON.parse(run.together.told ?? "{}").ended ?? "The session ended.");
+            await sleep(5);
+        }
+        session.leave();
+        throw new SessionEnded("");
+    } finally {
+        meeting = undefined;
+    }
+}
+class SessionEnded extends Error {}
+let meeting;
+
+// At any time, also while `launch` waits for the others.
+function together({ op, peer }) {
+    const run = meeting ?? current;
+    if (!run?.together) return;
+    const { session } = run.together;
+    if (op === "begin") session.begin();
+    if (op === "lose") session.lose(peer);
+    if (op === "leave") {
+        run.together.cancelled = true;
+        if (run === current) endSession(run, "");
+    }
+}
+
+/** Ends a session's game. The page asks the host whether the progress stays. */
+function endSession(run, reason) {
+    try { run.together.session.leave(); run.machine.save(); } catch (error) { console.warn("session", error); }
+    run.warmer?.terminate();
+    run.ended = true;
+    run.schedule.reset();
+    if (current === run) current = undefined;
+    finishedSession = run.together;
+    postMessage({ type: "together-ended", reason, progress: run.together.host && run.together.saves.length > 0 });
+}
+let finishedSession;
+
+/** The host's answer. Without one the progress stays. */
+function keepSession(keep) {
+    const saves = finishedSession?.host ? finishedSession.saves : [];
+    finishedSession = undefined;
+    if (!keep) return;
+    for (const [kind, bytes] of saves) storeGuest(kind, bytes);
+    commitProgress(true);
 }
 
 function receivedState(run, bytes) {
@@ -434,10 +588,16 @@ async function keepPicture({ slot, time, bytes }) {
     }
 }
 
-// Keeps where the game was for the next tile launch (spec 06e section 5).
+// Keeps where the game was for the next tile launch (spec 06e section 5). The saves go first, and without them the place
+// stays as it was: the game would go on believing that it had saved. A session has no such place, but what its host
+// saved stays, also when the page closes on the question about it.
 function saveResume(run) {
-    if (!autoResume || resumeWanted || !resumeWriter || !run) return;
+    if (run?.together) return stop(run);
+    if (finishedSession) return keepSession(true);
+    if (!run) return commitProgress(true);
     try {
+        run.machine.save();
+        if (!commitProgress(true) || !autoResume || resumeWanted || !resumeWriter) return;
         run.stateTarget = "resume";
         run.machine.saveStateNow();
     } catch (error) {
@@ -447,6 +607,8 @@ function saveResume(run) {
 
 async function stateCommand({ op, slot }) {
     const run = current;
+    if (op === "quit") return saveResume(run);
+    if (run?.together) return reportStates("Save states don't work while you play together.");
     if (!run) return reportStates("Start the game first.");
     if (op === "save") {
         // The module saves at the end of the field: run the paused guest on to it.
@@ -469,9 +631,7 @@ async function stateCommand({ op, slot }) {
         // A fresh boot, and then no resume state until the next quit.
         await start().catch(runError);
         if (current && current !== run) clearResume();
-        return;
     }
-    if (op === "quit") saveResume(run);
 }
 
 // The guest's clock is the state's afterwards. Pacing goes on from there, else the game stands
@@ -498,6 +658,14 @@ function stopHurrying(run) {
 
 function clearResume() {
     try { resumeWriter?.write(new Uint8Array()); } catch (error) { console.warn("resume state", error); }
+}
+
+// For the next page with this game: a browser can keep the one that is left, with this worker asleep.
+function closeFiles() {
+    current = undefined;
+    resumeWriter?.close();
+    storage?.close?.();
+    resumeWriter = storage = undefined;
 }
 
 // The stored resume state could not be copied: nothing writes over it in this session.
@@ -548,6 +716,7 @@ async function resumeOnce(run) {
     }
     try {
         load(run, file.bytes, true);
+        startStep("place loaded");
         // Keep the state in memory only for a possible early graphics retry.
         if (run.canRetry) run.resumed = { bytes: file.bytes, id: file.id, place: file.place };
         postMessage({ type: "states-status", status: "Resumed where you left off." });
@@ -568,13 +737,17 @@ function storeGuest(kind, bytes) {
 
 // A temporary storage failure should not stop the machine or make an export impossible.
 // Explicit handovers still require a successful commit before closing this worker.
+// Whether everything is stored.
 let retrySaveAt = 0;
 function commitProgress(force = false) {
     if (!force && retrySaveAt && performance.now() < retrySaveAt) return;
     try {
         storage?.commit();
+        // Not while the page closes.
+        if (!force) storage?.makeRoom?.();
         if (retrySaveAt) postMessage({ type: "notice", message: "Your progress has been saved." });
         retrySaveAt = 0;
+        return true;
     } catch (error) {
         if (!retrySaveAt) postMessage({
             type: "notice", message: `Couldn't save progress. Free some space or export your saves before closing this page. ${error.message}`,
@@ -607,6 +780,18 @@ function retrySoftware(failed) {
     graphics = undefined;
     postMessage({ type: "notice", message: "WebGPU launch failed. Retrying with software rendering." });
     return start();
+}
+
+/** Gets the module of a new start while the old run goes on. If that fails, the old run stays, and the player reads why. */
+async function canRestart(next = settings) {
+    if (!current) return true;
+    try {
+        await moduleFor(next);
+        return true;
+    } catch (error) {
+        postMessage({ type: "notice", message: `The game could not start again, so it goes on as before. Check your connection and try again. ${error.message}` });
+        return false;
+    }
 }
 
 async function start(nextFiles, nextOptions, nextDisc, edit) {
@@ -644,8 +829,11 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     const global = await readGlobalDisplay();
     const display = edit?.effective ?? resolveDisplay(global, settings, identity, options.capability).effective;
     const gpu = display.renderer === "gpu";
+    if (options.together && !gpu) throw new Error("Playing together needs WebGPU.");
+    const { together: wish } = options;
     const run = {
-        options: { ...options, gpu }, canRetry: gpu && !edit && !current,
+        options: { ...options, gpu }, canRetry: gpu && !edit && !current && !wish,
+        together: wish && { host: wish.host, saves: [], viewed: 0, held: 0 },
         started: performance.now(), previousStats: 0, loadedCycles: 0, firstFrame: 0, paceWaitMs: 0,
         boot: { writes: [] },
     };
@@ -661,25 +849,40 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     for (const key of [...Object.keys(display), "pointer_calibrations", "display_overrides", "display_preferences_migrated", ...pageSettings]) {
         delete emulationSettings[key];
     }
-    const [{ module, ...timing }] = await Promise.all([moduleFor(runSettings), source.ready]);
+    if (hasPacks(runSettings)) openPacks();
+    else closePacks();
+    startStep("waits for the code and the disc");
+    const code = moduleFor(runSettings), disc = source.ready;
+    code.then(() => startStep("code ready"), () => {});
+    disc?.then(() => startStep("disc ready"), () => {});
+    const [{ module, ...timing }] = await Promise.all([code, disc]);
     postMessage({ type: "compiled", ...timing });
     const { capability, console, unpaced, captureSelected, ...machineOptions } = run.options;
     run.machine = await instantiate(module, source, {
         render_scale: options.capture ? 1 : display.scale,
         ...machineOptions, pointer_calibrations, remote_extensions, settings: machineSettings(build, emulationSettings), live: true, site,
-        card: !options.capture && console === "GameCube", display_aspect: false,
+        card: !options.capture && console === "GameCube", display_aspect: false, together: wish,
         title_aspect: options.capture ? undefined : display.display_widescreen === "on",
     }, host(run));
+    startStep("machine made");
     if (startsSmall(runSettings)) {
         run.small = true;
         if (options.capture) {
             // A capture has to run the same each time.
-            await codeLoader.get(codeAddress(), module);
+            await codeLoader.get(codeAddress(), markOf(module));
             await putCode(run);
         } else if (codeLoader.module) await putCode(run).catch(error => console.warn("the game's code", error));
-        else bringCode(module);
+        else bringCode(markOf(module));
     } else codeLoader.cancel();
+    if (hasPacks(runSettings)) {
+        run.packs = openPacks(markOf(module));
+        run.brought = 0;
+        if (options.capture) await run.packs.wantAll();
+    }
     run.coreHz = run.machine.metric(4);
+    // Everybody's console draws the same picture.
+    const picture = wish && run.machine.picture();
+    if (wish) Object.assign(display, { scale: picture.scale, display_widescreen: picture.wide ? "on" : "off", msaa: 1, anisotropy: 1, frame_pacing: "default" });
     if (gpu) {
         const image = options.capture ? { ...display, scale: 1, msaa: 1, anisotropy: 1, display_widescreen: "off", frame_pacing: "default" } : display;
         prepareGraphics(PREPARE_START, { ...image, hz: run.coreHz });
@@ -703,14 +906,15 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
     // It can have come since then.
     if (run.small && !run.complete) {
         if (codeLoader.module) putCode(run).catch(codeFailed);
-        else bringCode(module);
+        else bringCode(markOf(module));
     }
     const mode = ["exact", "play", "custom"][run.machine.metric(5)];
     run.align = mode === "play" && gpu && !options.unpaced && !options.capture;
     run.spin = display.pacing === "spin";
     // Guest pacing shows fields by the guest's clock from the first one on, which must not run ahead.
-    run.hurrying = gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
+    run.hurrying = !wish && gpu && !options.unpaced && !options.capture && display.frame_pacing !== "guest";
     Atomics.store(control, ADVANCE_US, run.align && display.frame_pacing === "default" ? 0 : -1);
+    startStep("runs");
     postMessage({ type: "running", mode, gpu, scale: options.capture ? 1 : display.scale, display });
     if (discardResume) {
         discardResume = false;
@@ -720,35 +924,39 @@ async function launch(nextFiles, nextOptions, nextDisc, edit) {
         postMessage({ type: "states-status", status: resumeNotice });
         resumeNotice = undefined;
     }
-    if (!options.capture) await resumeOnce(run);
+    if (!options.capture && !wish) await resumeOnce(run);
     schedule();
-    // Let the active instance compile its hot code before filling in cold
-    // profile targets. Use guest progress so pauses and load speed do not
-    // advance the warm-up. This delay applies to every profiled Play build.
-    if (mode === "play" && !warmed.has(module)) {
-        function trigger() {
-            if (current !== run) return;
-            if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
-                setTimeout(trigger, 100);
-                return;
-            }
-            warmProfile(run, module, codeLoader.module);
-        }
-        setTimeout(trigger, 1000);
-    }
+    if (mode === "play") warmLater(run, module, fileFor(runSettings)[0]);
 }
 
-function warmProfile(run, module, code) {
-    if (!WebAssembly.Module.exports(module).some(e => e.name === "rewiind_warm_profile")) return;
+// Let the active instance compile its hot code before filling in cold
+// profile targets. Use guest progress so pauses and load speed do not
+// advance the warm-up. This delay applies to every profiled Play build.
+// Only such a one keeps its module for it.
+function warmLater(run, module, key) {
+    // With packs, the code of a profile may not be there.
+    if (run.packs || warmed.has(key) || !run.machine.warms()) return;
+    function trigger() {
+        if (current !== run) return;
+        if (run.machine.metric(3) < 2150 || run.small && !run.complete) {
+            setTimeout(trigger, 100);
+            return;
+        }
+        warmProfile(run, module, codeLoader.module, key);
+    }
+    setTimeout(trigger, 1000);
+}
+
+function warmProfile(run, module, code, key) {
     let worker;
     try {
-        worker = new Worker("./warm-worker.mjs", { type: "module" });
+        worker = new PageWorker("./warm-worker.mjs");
         const finish = () => {
             worker.terminate();
             run.warmer = undefined;
         };
         worker.onmessage = () => {
-            warmed.add(module);
+            warmed.add(key);
             finish();
         };
         worker.onmessageerror = finish;
@@ -765,6 +973,10 @@ function warmProfile(run, module, code) {
 }
 
 function stop(run) {
+    if (run.together) {
+        endSession(run, "");
+        return keepSession(true);
+    }
     run.ended = true;
     run.warmer?.terminate();
     run.machine.save();
@@ -784,6 +996,7 @@ async function leave(title) {
     if (!site || leaving) return;
     leaving = true;
     try {
+        if (finishedSession) keepSession(true);
         if (title === homeTitle) saveResume(current);
         if (current) stop(current);
         storage?.commit();
@@ -839,7 +1052,7 @@ function tick(run) {
         const paused = Atomics.load(control, PAUSED) !== 0;
         if (paused) {
             if (!run.paused) {
-                machine.save();
+                if (!run.together) machine.save();
                 commitProgress(true);
                 run.schedule.reset();
                 run.pendingField = undefined;
@@ -850,6 +1063,8 @@ function tick(run) {
             // The HOME screen reads real Remotes while the guest waits.
             machine.realPoll();
             publishRemotes(machine);
+            // The others wait meanwhile, and hear that this side is still there.
+            if (run.together) exchange(run, run.together.session);
             setTimeout(() => tick(run), 16);
             return;
         }
@@ -866,10 +1081,30 @@ function tick(run) {
             if (run.options.gpu) graphics.submit(APPLY_DISPLAY, new Uint8Array());
             else run.pendingPolicy = display;
         }
+        if (run.packs) exchangePacks(run);
         const slice = performance.now();
         let cycle, now;
         do {
-            if (!machine.step()) {
+            if (run.together) exchange(run, run.together.session);
+            const token = Atomics.load(control, WAKE);
+            const pace = machine.step();
+            if (pace === 2) {
+                // Somebody's input is late. The page wakes this when a packet comes.
+                Atomics.wait(control, WAKE, token, 3);
+                now = performance.now();
+                run.anchor = now - 1000 * machine.metric(0) / run.coreHz;
+                break;
+            }
+            if (pace === 3) {
+                run.together.session.view();
+                endSession(run, JSON.parse(run.together.told).ended ?? "");
+                return;
+            }
+            if (!pace && run.together) {
+                endSession(run, "The game ended.");
+                return;
+            }
+            if (!pace) {
                 run.warmer?.terminate();
                 run.ended = true;
                 current = undefined;
@@ -888,6 +1123,12 @@ function tick(run) {
             }
             cycle = machine.metric(0);
             now = performance.now();
+            if (run.together) {
+                // This side is ahead of another: it goes a little slower, so that nobody has to wait.
+                const held = machine.metric(7) / 1e6;
+                run.anchor += held - run.together.held;
+                run.together.held = held;
+            }
             if (run.hurrying && (run.sound !== undefined || cycle - run.loadedCycles > HURRY_SECONDS * run.coreHz)) stopHurrying(run);
             if (!options.unpaced && !run.hurrying) {
                 const target = run.anchor + 1000 * cycle / run.coreHz;
@@ -911,7 +1152,7 @@ function tick(run) {
             }
         } while (now - slice < 12 && Atomics.load(control, PAUSED) === 0);
         publishRemotes(machine);
-        commitProgress();
+        if (!run.together) commitProgress();
         if (now - run.previousStats > 500) stats(run, now);
         schedule();
     } catch (error) {
@@ -961,6 +1202,7 @@ async function handle(data) {
             audio = new Int32Array(data.audio);
             hidIn = hidRing(data.hidIn);
             hidOut = hidRing(data.hidOut);
+            packetsIn = data.packets && hidRing(data.packets);
             build = data.build;
             site = !!build.site;
             titleId = build.title;
@@ -968,6 +1210,7 @@ async function handle(data) {
             try {
                 if (site) scope = await siteScope(new URL("../../", self.location.href));
                 storageScope ??= scope;
+                startStep("opens the saves");
                 storage = await openStorage(storageScope, build.scope, build);
             } catch (error) {
                 storage = temporaryStorage(storageScope, build.scope);
@@ -1005,6 +1248,7 @@ async function handle(data) {
                 pendingResume = { bytes: earlier, place: true, displaced: pendingResume?.bytes };
                 resumeNotice = undefined;
             }
+            startStep("saves and place read");
             reportStates();
             // Report a compile failure from the start attempt. A failed warmup can be retried.
             moduleFor(settings);
@@ -1017,6 +1261,7 @@ async function handle(data) {
             if (current) stopRetrying(current);
             break;
         case "graphics-drawn":
+            startStep("first picture");
             if (current?.hurrying) stopHurrying(current);
             break;
         case "graphics-failed":
@@ -1046,12 +1291,19 @@ async function handle(data) {
             await keepPicture(data);
             break;
         case "start":
-            await start(data.files, data.options, data.disc).catch(runError);
+            await start(data.files, data.options, data.disc).catch(error => {
+                if (!(error instanceof SessionEnded)) runError(error);
+                else if (error.message) postMessage({ type: "together-ended", reason: error.message });
+            });
             break;
         case "reset":
-            await start().catch(runError);
+            if (await canRestart()) await start().catch(runError);
             break;
         case "settings":
+            if (!await canRestart(storedSettings(data.settings))) {
+                reportSettings();
+                break;
+            }
             if (current) stop(current);
             storage?.setSettings(data.settings);
             storage?.commit();
@@ -1119,6 +1371,9 @@ async function handle(data) {
                 }
             }
             break;
+        case "together-keep":
+            keepSession(data.keep);
+            break;
         case "export":
             current?.machine.save();
             commitProgress(true);
@@ -1129,6 +1384,7 @@ async function handle(data) {
             break;
         case "import":
             if (!storage?.import) throw new Error("Storage import is unavailable.");
+            if (!await canRestart()) break;
             if (current) stop(current);
             storage.import(data.data);
             storage.commit();
@@ -1141,6 +1397,20 @@ async function handle(data) {
 
 let busy = false;
 self.onmessage = async ({ data }) => {
+    if (data.type === "together") {
+        try { together(data); } catch (error) { reportError(error); }
+        return;
+    }
+    if (data.type === "state" && data.op === "quit") {
+        // The closing page waits for this, so it goes before what is queued. All that `leave` stores is stored before it waits.
+        if (!leaving) saveResume(current);
+        if (control) Atomics.add(control, LEFT, 1);
+        // After the answer, since closing a file waits for the page in Safari.
+        closeFiles();
+        return;
+    }
+    // A start that is under way can wait for this.
+    if (data.type === "page-worker") return PageWorker.hear(data);
     queued.push(data);
     if (busy) return;
     busy = true;

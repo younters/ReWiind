@@ -45,6 +45,7 @@ A negative file handle selects one of these buffers. The host supplies it direct
 | −4 | Boot ROM when the machine session requests one |
 | −5 | Save state to load or resume with `rewiind_command(5)` or `rewiind_command(7)` |
 | −6 | Optional Wii storage with raw file contents, used at browser startup |
+| −7 | Packets from other players: for each the side it came from (u8), its length (u16 BE) and the packet |
 
 For handle −6, prefix each part with its length in bytes as an unsigned 32-bit big-endian integer. The first part is the JSON array used for −2, with empty arrays for `File.contents` and `SparseFile.prefix`. Each file or sparse file contributes one more part containing those bytes, in array order. Include a zero-length part for an empty file. Directories have no payload. A host that only implements −2 returns −1 for the size of −6, and the module reads the JSON array instead.
 
@@ -65,6 +66,8 @@ The first argument to `send` identifies the payload.
 | 14 | One diagnostic line | Unused | stderr |
 | 15 | A save slot file (browser session) or a machine state (machine session) | Stores it in host storage | Wraps it in a slot file |
 | 16 | UTF‑8 sentence for the player | Shows it | (browser session only) |
+| 17 | Packets for other players, as in side file −7 with the side they go to | Sends them | (browser session only) |
+| 18 | How the session with other players stands, JSON | Shows it | (browser session only) |
 
 The browser uses `hid_read` and `hid_write` to pass WebHID data to the module’s Wii Remote driver. The desktop runtime drives its own Remotes and sends input through `host_remote`.
 
@@ -104,11 +107,16 @@ The page provides input and requests work through [these exports](../blood/pkg/w
 | Export | Meaning |
 | --- | --- |
 | `rewiind_init() -> i32` | Read options (−1), open and verify the disc, boot. 0 ok, −2 disc unavailable or mismatched, −1 error |
-| `rewiind_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, −1 error |
+| `rewiind_step() -> i32` | One slice of ≤ 200 000 cycles plus disc reads and periodic saves. 1 running, 0 stopped, 2 waiting for other players, 3 their session ended, −1 error |
 | `rewiind_command(action) -> i32` | 0 finish, 1 save now, 2 report, 3 input recording, 4 save state at the end of the field (kind 15), 5 load the state in side file −5, 6 save state now, 7 resume a saved state |
-| `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle cycles skipped |
+| `rewiind_together_open() -> i32` | Before `rewiind_init`, for a game with other players: opens the session that the options ask for. Same results as `rewiind_init` |
+| `rewiind_together_exchange() -> i32` | Takes the packets in side file −7 and sends those that are due (kind 17). 0 waits for the others, 1 gets the host’s saves, 2 ready, 3 playing, 4 over, −1 error |
+| `rewiind_together_view() -> i32` | Sends how the session stands (kind 18) |
+| `rewiind_together_command(action, value) -> i32` | 0 begin the game, 1 leave, 2 the connection to the side `value` is lost |
+| `rewiind_metric(which) -> u64` | 0 time, 1 translated, 2 fallback, 3 fields, 4 core Hz, 5 mode, 6 idle cycles skipped, 8 render scale, 9 whether the game thinks that the television is wide |
 | `rewiind_complete()` | Call it on an instance of the second file, made with the memory of the first, before anything else. The run goes on with all code. If it fails, the first instance can go on |
 | `rewiind_warm_profile()` | Warm the direct regions when the build supplies a profile |
+| `rewiind_has_warm_profile() -> i32` | Whether it does |
 | `rewiind_real_remote`, `rewiind_real_poll`, `rewiind_calibrate`, `rewiind_observe`, `rewiind_display_aspect` | Page menus and calibration |
 
 The page stores eight 53-byte input records. Records 0–3 correspond to GameCube ports and 4–7 to Remotes. `input(index, out)` returns a presence flag and copies the remaining 52 bytes for a connected device. The other browser imports are `frame`, `audio` (eight stereo pairs of 16-bit samples), `rumble`, `observed_pixels`, `hid_read` and `hid_write`.

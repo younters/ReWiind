@@ -67,11 +67,6 @@ pub fn names_section(r: Region, sha256: str, entry: LearnedEntry) -> bool {
 pub fn regions(game: disc.Metadata) -> Vec<Region> fails { disc.Error } {
     let out: Vec<Region> = []
     add_executable(mut out, 0, game.dol, game.dol_bytes)?
-    if out.any({ r => r.section.index >= 7 }) {
-        let image = Image { dol: game.dol, file: game.dol_bytes.view_of(), modules: game.modules.view_of()[..0], regions: out }
-        let ranges = [densest(marks) for marks in discover_image(image, [])?.marks]
-        for i in 0..out.len() { if out[i].section.index >= 7 { out[i].keep(ranges[i]) } }
-    }
     add_modules(mut out, game.modules, 0)?
     for i in 0..game.executables.len() {
         add_executable(mut out, i + 1, game.executables[i].dol, game.executables[i].bytes)?
@@ -112,6 +107,52 @@ priv fn add_modules(mut out: Vec<Region>, modules: [disc.Module], image: u64) fa
 
 /// The bits of an address that name a place in memory, not how it is reached.
 priv const PHYSICAL: u32 = 0x3fff_ffff
+
+/// The targets of the calls in code that lies at `base`.
+priv fn call_targets(code: [u8], base: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for slot in 0..code.len / 4 {
+        let word = std.bytes.load_u32_be(code, slot * 4)
+        if word >> 26 != 18 || word & 1 == 0 { continue }
+        let .Branch(branch) = ppc.lower(word) else { continue }
+        if branch.direct(base.wrapping_add((slot * 4).to_u32())) is .Some(address) { out.push(address) }
+    }
+    out
+}
+
+/// Whether there are only instructions up to the first that always goes elsewhere.
+priv fn leads_to_code(data: [u8]) -> bool {
+    for slot in 0..data.len / 4 {
+        let word = std.bytes.load_u32_be(data, slot * 4)
+        if ppc.lower(word) is .Illegal { return false }
+        // blr, bctr and b.
+        if word == 0x4e80_0020 || word == 0x4e80_0420 || word >> 26 == 18 && word & 1 == 0 { return true }
+    }
+    false
+}
+
+/// The numbers of the data sections that the code of the same executable calls into. Functions written by hand can lie there.
+priv fn called_data(dol: disc.Dol, file: [u8]) -> Vec<u64> fails { disc.Error } {
+    let out: Vec<u64> = []
+    for code in dol.sections {
+        if code.is_data() { continue }
+        for address in call_targets(code.bytes(file)?, code.address ?? 0) {
+            for section in dol.sections {
+                let start = section.address ?? continue
+                if !section.is_data() || address < start || address - start >= section.size || out.contains(section.index) { continue }
+                if leads_to_code(section.bytes(file)?[(address - start).to_u64()..]) { out.push(section.index) }
+            }
+        }
+    }
+    out
+}
+
+/// Leaves only the code of the data sections among the regions from `first` on, which are those of one executable.
+priv fn trim_data(mut out: Vec<Region>, first: u64, dol: disc.Dol, file: [u8]) fails { disc.Error } {
+    if !out[first..].any({ r => r.section.index >= 7 }) { return }
+    let ranges = [densest(marks) for marks in discover_image(Image { dol, file, modules: [], regions: out[first..], callers: [] }, [])?.marks]
+    for at in first..out.len() { if out[at].section.index >= 7 { out[at].keep(ranges[at - first]) } }
+}
 
 /// Leaves only these instructions of an executable's section. Variables share the sections in the data
 /// slots with code (spec 03h section 3.1), and a section whose bytes change is not bound to its
@@ -155,8 +196,10 @@ test "code in a data section ends where its variables begin" {
 }
 
 priv fn add_executable(mut out: Vec<Region>, image: u64, dol: disc.Dol, file: [u8]) fails { disc.Error } {
+    let first = out.len()
+    let called = called_data(dol, file)?
     for section in dol.sections {
-        if !section.executable { continue }
+        if !section.executable && !called.contains(section.index) { continue }
         let bytes = section.bytes(file)?
         // Binding goes by content, so a section two executables share needs one translation.
         if out.any({ r => r.module == 0 && r.section.address == section.address && r.bytes.view_of() == bytes }) {
@@ -169,13 +212,49 @@ priv fn add_executable(mut out: Vec<Region>, image: u64, dol: disc.Dol, file: [u
         out.push(Region {
             image
             module: 0
-            section
+            section: disc.Section { executable: true, ..section }
             bytes: std.slice.to_vec(bytes)
             relocs: []
             unresolved: .None
             entry_points
         })
     }
+    trim_data(mut out, first, dol, file)?
+}
+
+/// The regions of a program with this code at 0x80004000 and this data at 0x80005000.
+priv fn regions_of(code: [u32], data: [u32]) -> Vec<Region> {
+    let file: Vec<u8> = Vec.filled(0x100, 0)
+    let size = (code.len * 4).to_u32()
+    for (at, word) in [(0u64, 0x100u32), (0x48, 0x8000_4000), (0x90, size), (0x1c, 0x100 + size), (0x64, 0x8000_5000), (0xac, (data.len * 4).to_u32()), (0xe0, 0x8000_4000)] {
+        std.bytes.store_u32_be_slice(mut file, at, word)
+    }
+    for word in code { file.push_u32_be(word) }
+    for word in data { file.push_u32_be(word) }
+    (try {
+        let dol = disc.Dol.parse(file, .GameCube)?
+        regions(disc.Metadata {
+            identity: disc.Identity { identifier: "TEST01", disc_number: 0, revision: 0, console: .GameCube }
+            fst: [], files: [], directories: [], dol, dol_bytes: file, modules: [], executables: [], notes: []
+        })?
+    }).ok() ?? []
+}
+
+test "a function in a data section is code when the program calls it" {
+    // Eight variables, a function of six instructions, and eight more variables.
+    let data: Vec<u32> = []
+    for i in 0..8u32 { data.push(i) }
+    for word in [0x3860_0001u32, 0x3880_0002, 0x7c63_2214, 0x3863_0003, 0x3863_0004, 0x4e80_0020] { data.push(word) }
+    for i in 0..8u32 { data.push(i) }
+    // bl 0x80005020, and blr.
+    let found = regions_of([0x4800_1021, 0x4e80_0020], data)
+    assert found.len() == 2 && found[0].section.index == 0 && found[1].section.index == 7
+    assert found[1].base() == 0x8000_5020 && found[1].slots() == 6 && found[1].word(5) == 0x4e80_0020
+    // Not by a branch that is no call, without any, or when the call leads to no code.
+    assert regions_of([0x4800_1020, 0x4e80_0020], data).len() == 1
+    assert regions_of([0x6000_0000, 0x4e80_0020], data).len() == 1
+    assert regions_of([0x4800_1001, 0x4e80_0020], data).len() == 1
+    assert regions_of([0x4800_1021, 0x4e80_0020], [0u32; 22]).len() == 1
 }
 
 @derive(Copy, Eq)
@@ -259,6 +338,8 @@ priv struct Image {
     modules: [disc.Module]
     /// Its part of all sections.
     regions: [Region]
+    /// Where programs on the other side of a page table call to (`calls_between`).
+    callers: [u32]
 }
 
 priv struct Discovery {
@@ -377,6 +458,8 @@ priv fn Discovery.seed(mut d: Discovery, image: Image) fails { disc.Error } {
         let data = section.bytes(image.file)?
         for i in 0..data.len / 4 { d.candidate_address(image, std.bytes.load_u32_be(data, i * 4), POINTER) }
     }
+    // Marked as the calls of the program itself are: a block begins there, whatever comes before.
+    for address in image.callers { d.candidate_address(image, address, BRANCH | CALL) }
 }
 
 priv fn Discovery.relocation_target(d: Discovery, image: Image, rel: disc.Relocation) -> Option<(u64, u64)> {
@@ -691,6 +774,49 @@ priv fn Discovery.sweep(mut d: Discovery, image: Image) {
     }
 }
 
+/// The targets of calls between an executable and those that run beside it from paged memory. An executable for paged memory
+/// has often no entry of its own, and its functions are called from outside.
+priv fn calls_between(regions: [Region], image: u64) -> Vec<u32> {
+    let found: std.Set<u32> = std.Set.new()
+    let out: Vec<u32> = []
+    let paged = regions.any({ r => r.image == image && r.is_paged() })
+    for r in regions {
+        if r.image == image || r.module != 0 || r.is_paged() == paged { continue }
+        for address in call_targets(r.bytes, r.base()) { if found.insert(address) { out.push(address) } }
+    }
+    out
+}
+
+priv fn sample_region(image: u64, address: u32, words: [u32]) -> Region {
+    let bytes: Vec<u8> = []
+    for word in words { bytes.push_u32_be(word) }
+    Region {
+        image, module: 0, bytes, relocs: [], unresolved: .None, entry_points: []
+        section: disc.Section { index: 0, file_offset: 0x100, address: .Some(address), size: (words.len * 4).to_u32(), executable: true }
+    }
+}
+
+test "a call across a page table names a function on the other side" {
+    // bl into the other executable, bl within its own, and b, which is no call.
+    let fixed = sample_region(0, 0x8000_4000, [0x4b00_0000 | (0x7f20_0010u32.wrapping_sub(0x8000_4000) & 0x3ff_fffc) | 1, 0x4800_0009, 0x4800_0010])
+    let paged = sample_region(1, 0x7f20_0000, [0x6000_0000, 0x4800_0000 | (0x8000_4008u32.wrapping_sub(0x7f20_0004) & 0x3ff_fffc) | 1])
+    let other = sample_region(2, 0x8000_4000, [0x4800_0009])
+    let all = [fixed, paged, other]
+    assert calls_between(all, 1) == [0x7f20_0010, 0x8000_400c, 0x8000_4008]
+    assert calls_between(all, 0) == [0x8000_4008]
+    assert calls_between([sample_region(0, 0x8000_4000, [0x4800_0009])], 0) == []
+}
+
+test "a function that only the other side calls has an entry behind a constant" {
+    // 1.0, which also is an instruction, then the function: li r3, 1 and blr.
+    let regions = [sample_region(0, 0x8000_4000, [0x3f80_0000, 0x3860_0001, 0x4e80_0020])]
+    let dol = disc.Dol { entry: 0, bss_address: 0, bss_size: 0, sections: [] }
+    let marks = (try { (discover_image(Image { dol, file: [], modules: [], regions, callers: [0x8000_4004] }, [])?).marks.clone() }).ok() ?? []
+    assert marks.len() == 1
+    let program = lower_regions_play(regions, marks, false, false, false)
+    assert program.regions[0][1] > 2 && program.regions[0][2] <= 2
+}
+
 /// `regions` is what the function of that name gave for the same disc.
 pub fn discover(game: disc.Metadata, regions: [Region], learned: [LearnedEntry]) -> Discovered fails { disc.Error } {
     let all = Discovered { marks: [], report: Report.default() }
@@ -699,14 +825,15 @@ pub fn discover(game: disc.Metadata, regions: [Region], learned: [LearnedEntry])
     for index in 0..=game.executables.len() {
         let end = first
         while end < regions.len && regions[end].image == index { end += 1 }
+        let callers = calls_between(regions, index)
         let found = if index == 0 {
             discover_image(Image {
-                dol: game.dol, file: game.dol_bytes.view_of(), modules: game.modules.view_of(), regions: regions[first..end]
+                dol: game.dol, file: game.dol_bytes.view_of(), modules: game.modules.view_of(), regions: regions[first..end], callers
             }, learned)?
         } else {
             discover_image(Image {
                 dol: game.executables[index - 1].dol, file: game.executables[index - 1].bytes.view_of()
-                modules: game.modules.view_of(), regions: regions[first..end]
+                modules: game.modules.view_of(), regions: regions[first..end], callers
             }, learned)?
         }
         all.report.add(found.report)

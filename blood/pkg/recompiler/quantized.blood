@@ -31,7 +31,7 @@ fn Quantized.limits(q: Quantized, double: bool) -> (i64, i64) {
 
 /// Whether the pair of `register` is at hand, and code may take the ways of this file.
 fn Func.in_place(f: Func, register: u8, single: bool) -> bool {
-    f.play_cfg().quantized && !single && !f.compact && f.fpr_plan.kind[register.to_u64()] != .Unused
+    f.play_cfg().quantized && (!single || f.meets_pages()) && !f.compact && f.fpr_plan.kind[register.to_u64()] != .Unused
 }
 
 /// Goes on in a block for each format; `kind` holds its number in the low bits.
@@ -99,6 +99,63 @@ priv fn Func.quantized_lanes(mut f: Func, register: u8, exponents: str, q: Quant
     if double { f.value("trunc <2 x i64> $lanes to <2 x i32>") } else { lanes }
 }
 
+/// Appends one integer or two to the graphics port and goes to `done`, or on in the block that follows. Four bytes are written
+/// whatever the format, so it takes them only where that leaves the block unfinished.
+fn Func.quantized_to_port(mut f: Func, address: str, register: u8, gqr: u8, single: bool, done: str) {
+    let (known, room, open, join, runtime) = (f.label("psq_port"), f.label("psq_room"), f.label("psq_append"), f.label("psq_appended"), f.label("psq_unported"))
+    let port = f.gather_address(address, 4)
+    let lay = f.play_cfg().play_lay
+    let gather = f.mload("i64", lay.gather)
+    let armed = f.value("icmp ne i64 $gather, 0")
+    let direct = f.value("and i1 $port, $armed")
+    f.br_if(direct, known, runtime, "")
+    f.at(known)
+    let control = f.mload("i32", f.lay.spr + 4 * (912 + gqr.to_u32()))
+    let kind = f.value("and i32 $control, 4")
+    let integers = f.value("icmp ne i32 $kind, 0")
+    f.br_if(integers, room, runtime, LIKELY)
+    f.at(room)
+    let buffer = f.value("getelementptr inbounds i8, ptr %m, i64 $gather")
+    let len_at = f.value("getelementptr inbounds i8, ptr $buffer, i64 ${lay.gather_len}")
+    let len = f.value("load i8, ptr $len_at, ${TBAA_MACHINE}")
+    let fits = f.value("icmp ult i8 $len, 28")
+    f.br_if(fits, open, runtime, LIKELY)
+    f.at(open)
+    let double = f.fpr_plan.kind[register.to_u64()] == .DoublePair
+    let exponents = f.exponents(control, 8, double)
+    let (values, widths): (Vec<str>, Vec<str>) = ([], [])
+    for (at, q) in f.each_format(control) {
+        f.at(at)
+        let lanes = f.quantized_lanes(register, exponents, q)
+        let word = f.value("bitcast <2 x i32> $lanes to i64")
+        let first = f.value("trunc i64 $word to i32")
+        let raw = if q.half { f.value("shl i32 $first, 16") } else { f.value("and i32 $first, 255") }
+        if !single {
+            let up = f.value("lshr i64 $word, 32")
+            let second = f.value("trunc i64 $up to i32")
+            let second = f.value("and i32 $second, ${if q.half { 65535u32 } else { 255 }}")
+            if !q.half { second = f.value("shl i32 $second, 8") }
+            raw = f.value("or i32 $raw, $second")
+        }
+        if q.half { raw = f.value("call i32 @llvm.bswap.i32(i32 $raw)") }
+        values.push("[ $raw, %$at ]")
+        let width = (if q.half { 2u32 } else { 1 }) * (if single { 1u32 } else { 2 })
+        widths.push("[ $width, %$at ]")
+        f.br(join)
+    }
+    f.at(join)
+    let raw = f.value("phi i32 ${std.text.join(values, ", ")}")
+    let width = f.value("phi i8 ${std.text.join(widths, ", ")}")
+    let start = f.value("zext i8 $len to i64")
+    let into = f.value("getelementptr inbounds i8, ptr $buffer, i64 $start")
+    f.line("store i32 $raw, ptr $into, align 1, ${TBAA_MACHINE}")
+    let end = f.value("add i8 $len, $width")
+    let more = f.value("zext i8 $width to i64")
+    f.play_finish_gather(len_at, end, more)
+    f.br(done)
+    f.at(runtime)
+}
+
 /// Stores a pair to the locked cache and goes to `done`, or on in the block that follows.
 fn Func.store_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: str) {
     let (known, open, runtime) = (f.label("psq_cache"), f.label("psq_store"), f.label("psq_call"))
@@ -145,25 +202,40 @@ fn Func.store_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: 
 }
 
 /// Loads a pair from RAM that no screen copy is on its way to, and goes to `done`, or on in the block that follows.
-fn Func.load_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: str) {
+fn Func.load_quantized(mut f: Func, address: str, register: u8, gqr: u8, single: bool, done: str) {
     let (copies, known, runtime) = (f.label("psq_copies"), f.label("psq_ram"), f.label("psq_call"))
+    // Each path looks for copies itself, where one path is one bank.
+    let by_line = f.meets_pages() && !f.reads_view() && (f.paged || !f.wii)
     let control = f.mload("i32", f.lay.spr + 4 * (912 + gqr.to_u32()))
     let kind = f.value("and i32 $control, ${4u32 << 16}")
     let integers = f.value("icmp ne i32 $kind, 0")
-    f.br_if(integers, copies, runtime, LIKELY)
-    f.at(copies)
-    // Unlike other loads of Play, these wait for screen copies: `READ1` is off while one is on its way anywhere.
-    let mask = f.mload("i8", f.lay.fast_mem_mask)
-    let mask = f.value("zext i8 $mask to i32")
-    let read = f.value("and i32 $mask, 1")
-    let settled = f.value("icmp ne i32 $read, 0")
-    f.br_if(settled, known, runtime, LIKELY)
+    f.br_if(integers, if by_line { known } else { copies }, runtime, LIKELY)
+    if !by_line {
+        f.at(copies)
+        // Unlike other loads of Play, these wait for screen copies: `READ1` is off while one is on its way anywhere.
+        let mask = f.mload("i8", f.lay.fast_mem_mask)
+        let mask = f.value("zext i8 $mask to i32")
+        let read = f.value("and i32 $mask, 1")
+        let settled = f.value("icmp ne i32 $read, 0")
+        f.br_if(settled, known, runtime, LIKELY)
+    }
     f.at(known)
     // Two bytes are read as four too: what ends closer to an edge than that goes the other way, as in `psq`.
     let paths: Vec<(str, LoadPath)> = []
     if f.reads_view() { paths.push(f.view_to_last(address, runtime)) } else { paths = f.load_paths(address, 4, "i32", runtime) }
-    for (hit, from) in paths {
+    for n in 0..paths.len() {
+        let (hit, from) = paths[n].clone()
         f.at(hit)
+        // A page with a pending copy is not ready. The first path is the other one, where BAT registers map MEM1.
+        if by_line && !f.paged && n == 0 && from is .At(_, offset) {
+            let whole = f.label("psq_settled")
+            let first = f.pending_copy(offset, .Fixed(false))
+            let last = add_imm(mut f, offset, 3)
+            let last = f.pending_copy(last, .Fixed(false))
+            let pending = f.value("or i1 $first, $last")
+            f.br_if(pending, runtime, whole, UNLIKELY)
+            f.at(whole)
+        }
         let raw = f.path_value(from, "i32")
         let exponents = f.exponents(control, 24, false)
         let factor = f.value("sub <2 x i32> <i32 1065353216, i32 1065353216>, $exponents")
@@ -185,9 +257,51 @@ fn Func.load_quantized(mut f: Func, address: str, register: u8, gqr: u8, done: s
             let lanes = f.value("insertelement <2 x i32> $one, i32 $second, i32 1")
             let floats = f.value("sitofp <2 x i32> $lanes to <2 x float>")
             let scaled = f.value("fmul <2 x float> $floats, $factor")
+            if single { scaled = f.value("insertelement <2 x float> $scaled, float 1.0, i32 1") }
             f.play_write_v2f32_arith(register, scaled)
             f.br(done)
         }
     }
     f.at(runtime)
+}
+
+test "our own compiler takes integers for the graphics port and the locked cache, from either form of a register" {
+    let places: Vec<u32> = [(4000 + 8 * i).to_u32() for i in 0..LAYOUT_VALUES]
+    let play: Vec<u32> = [(9000 + 8 * i).to_u32() for i in 0..19]
+    let lay = Layout.read(places)
+    lay.copy_line_shift = 10
+    for (kind, ty) in [(FprKind.SinglePair, "<2 x float>"), (.DoublePair, "<2 x i64>")] {
+        for single in [false, true] {
+            let locals = RegionLocals.analyze(CompiledRegion { blocks: [], loops: [], span_bytes: 0 })
+            let config = PlayConfig { play_lay: PlayLayout.read(play), quantized: true, ready: 64, meets_pages: true }
+            let f = blank_func(lay, locals, 2, false, .Some(config))
+            f.direct_play = true
+            f.fpr_plan.kind[3] = kind
+            f.text.push("define void @access(ptr %m, i32 %address) {\nstart:\n")
+            f.line("%pf3 = alloca $ty")
+            f.line("%dpf3 = alloca i1")
+            f.line("%mem_mask = alloca i32")
+            f.line("store $ty zeroinitializer, ptr %pf3")
+            f.line("store i32 255, ptr %mem_mask")
+            f.line("%mem1 = getelementptr inbounds i8, ptr %m, i64 8192")
+            f.line("%copy_lines = getelementptr inbounds i8, ptr %m, i64 4096")
+            let done = f.label("done")
+            assert f.in_place(3, single)
+            f.quantized_to_port("%address", 3, 6, single, done)
+            f.load_quantized("%address", 3, 6, single, done)
+            let (hit, base, offset) = f.locked_path("%address", 4, true, done)
+            f.at(hit)
+            let pointer = f.guest_pointer(base, offset)
+            f.line("store i32 0, ptr $pointer, align 1")
+            f.br(done)
+            f.at(done)
+            f.line("ret void")
+            f.text.push("}\n")
+            let why = ""
+            try {
+                for (name, reason) in codegen.compile("$PRELUDE$LANES_MIN${f.text}", .MacosArm64)?.rejected { why = "$why$name: $reason\n" }
+            } catch { codegen.Refused { why: reason } => { why = reason } }
+            assert why == ""
+        }
+    }
 }
