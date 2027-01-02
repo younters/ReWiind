@@ -87,7 +87,7 @@ class Driver:
                 kind = {"Uniform": 6, "Storage": 7, "Texture": 2, "Sampler": 0}.get(use)
                 if kind is not None and (kind < 6) == number: listed.append(struct.pack("@IIIIP", slot + 32 * (use == "Sampler"), kind, 1, 0x7fffffff, 0))
             sets.append(self.create("DescriptorSetLayout", self.record("IPIIP", 32, 0, 0, len(listed), self.address(b"".join(listed)))))
-        return self.create("PipelineLayout", self.record("IPIIPIP", 30, 0, 0, 2, self.address(struct.pack("2Q", *sets)), 0, 0)), sets
+        return self.create("PipelineLayout", self.record("IPIIPIP", 30, 0, 0, 2, self.address(struct.pack("2Q", *sets)), 1, self.address(struct.pack("3I", 0x7fffffff, 0, 8)))), sets
 
     def pipeline(self, stage, words, layout, vertex=0):
         """A pipeline of one module, or of a fragment module after a given vertex module. Answers both and the time."""
@@ -154,6 +154,8 @@ class Driver:
         self.check(self.call("vkBeginCommandBuffer", commands, self.record("IPIP", 42, 0, 1, 0)), "commands")
         self.call("vkCmdBindPipeline", commands, 1, pipeline)
         self.call("vkCmdBindDescriptorSets", commands, 1, layout, 0, 1, ctypes.byref(chosen), 0, None)
+        # A kernel asks how many threads there are and which one is the first.
+        self.call("vkCmdPushConstants", commands, layout, 0x7fffffff, 0, 8, self.address(struct.pack("2I", 1, 0)))
         self.call("vkCmdDispatch", commands, 1, 1, 1)
         self.call("vkCmdPipelineBarrier", commands, 0x800, 0x4000, 0, 1, self.record("IPII", 46, 0, 0x40, 0x2000), 0, None, 0, None)
         self.check(self.call("vkEndCommandBuffer", commands), "commands")
