@@ -144,15 +144,15 @@ const contents = places.sizes.map((_, pack) => Uint8Array.from(places.places.fla
 /** A queue with a site. `answer` can give other bytes or an error. */
 async function site({ answer = (_, bytes) => bytes, store, saves = () => false, limits } = {}) {
     const asked = [], told = [];
-    let now = 0, most = 0;
+    let under = 0, most = 0;
     const queue = new PackQueue(places, {
         store: store ?? await openStore(fakeCaches()), saves, tell: message => told.push(message),
         fetch: async (name, options) => {
             const pack = parseInt(name);
             asked.push({ pack, ...options });
-            most = Math.max(most, ++now);
+            most = Math.max(most, ++under);
             await pause(2);
-            now--;
+            under--;
             const bytes = answer(asked.length, contents[pack]);
             if (bytes instanceof Error) throw bytes;
             return bytes;
@@ -166,7 +166,16 @@ async function site({ answer = (_, bytes) => bytes, store, saves = () => false, 
     }, { requests: 2, ahead: 1, retry: 1, longest: 4, late: 1000, ...limits });
     const got = () => asked.map(({ pack }) => pack);
     const came = () => told.filter(own => own.module).flatMap(own => own.regions.filter((_, at) => at % 2 === 0)).sort();
-    return { queue, asked, got, told, most: () => most, came };
+    /** Until nothing has happened for a while, which is longer than the queue ever waits here. */
+    const idle = async () => {
+        for (let calm = 0, seen; calm < 4; calm++) {
+            await pause(5);
+            const now = asked.length + told.length;
+            if (now !== seen || under) calm = -1;
+            seen = now;
+        }
+    };
+    return { queue, asked, got, told, most: () => most, came, idle };
 }
 
 test("the packs of wanted pieces come at the same time up to a limit, each only once, and only what was wanted goes in", async () => {
@@ -174,21 +183,21 @@ test("the packs of wanted pieces come at the same time up to a limit, each only 
     own.queue.want([12, 15, 12]);
     own.queue.want([15, 11, 14]);
     assert.deepEqual(own.got(), [1, 3]);
-    await pause(20);
+    await own.idle();
     assert.deepEqual(own.got(), [1, 3, 2]);
     assert.equal(own.most(), 2);
     // Piece 14 calls 16, which is here.
     assert.deepEqual(own.came(), [11, 12, 14, 15, 16]);
     assert.ok(own.asked.every(({ high }) => high));
     own.queue.want([13]);
-    await pause(20);
+    await own.idle();
     assert.equal(own.asked.length, 3);
 });
 
 test("the others come ahead, the nearest first, and are not put in", async () => {
     const own = await site();
     own.queue.goAhead();
-    await pause(50);
+    await own.idle();
     assert.deepEqual(own.got(), [2, 3, 1]);
     assert.equal(own.most(), 1);
     assert.deepEqual(own.came(), []);
@@ -199,12 +208,12 @@ test("what a wanted piece calls goes in as soon as it is here, up to a limit", a
     for (const [early, came] of [[8, [14, 16]], [3, [14]]]) {
         const own = await site({ limits: { early } });
         own.queue.want([14]);
-        await pause(20);
+        await own.idle();
         // Nothing is asked for because of that.
         assert.deepEqual(own.got(), [2]);
         assert.deepEqual(own.came(), [14]);
         own.queue.goAhead();
-        await pause(50);
+        await own.idle();
         assert.deepEqual(own.got(), [2, 3, 1]);
         assert.deepEqual(own.came(), came);
     }
@@ -215,7 +224,7 @@ test("a wanted piece goes before the packs ahead, and waits for its pack if that
     own.queue.goAhead();
     own.queue.want([14, 12]);
     assert.deepEqual(own.got(), [2, 1]);
-    await pause(50);
+    await own.idle();
     assert.deepEqual(own.got(), [2, 1, 3]);
     assert.deepEqual(own.came(), [12, 14, 16]);
 });
@@ -234,10 +243,10 @@ test("a wanted pack is asked for at once however many come ahead, and no more co
 test("only so much comes ahead in a visit, and the rest when it is wanted", async () => {
     const own = await site({ limits: { most: 5 } });
     own.queue.goAhead();
-    await pause(50);
+    await own.idle();
     assert.deepEqual(own.got(), [2, 3]);
     own.queue.want([12]);
-    await pause(20);
+    await own.idle();
     assert.deepEqual(own.got(), [2, 3, 1]);
     assert.deepEqual(own.came(), [12]);
 });
@@ -248,7 +257,7 @@ test("the game goes on when the browser refuses to keep a pack", async () => {
     caches.open = async name => ({ ...await open(name), put: async () => { throw new DOMException("full", "QuotaExceededError"); } });
     const own = await site({ store: await openStore(caches) });
     own.queue.all();
-    await pause(50);
+    await own.idle();
     assert.deepEqual(own.came(), [11, 12, 13, 14, 15, 16]);
     assert.deepEqual(own.told.at(-1), { whole: true });
     assert.deepEqual(own.got().sort(), [1, 2, 3]);
@@ -258,7 +267,7 @@ test("nothing comes ahead while the player saves data", async () => {
     const own = await site({ saves: () => true });
     own.queue.goAhead();
     own.queue.want([12]);
-    await pause(20);
+    await own.idle();
     assert.deepEqual(own.got(), [1]);
 });
 
@@ -266,10 +275,10 @@ test("a second visit asks for nothing that the first one got", async () => {
     const caches = fakeCaches();
     const first = await site({ store: await openStore(caches) });
     first.queue.goAhead();
-    await pause(50);
+    await first.idle();
     const second = await site({ store: await openStore(caches) });
     second.queue.all();
-    await pause(20);
+    await second.idle();
     assert.deepEqual(second.got(), []);
     assert.deepEqual(second.came(), [11, 12, 13, 14, 15, 16]);
     assert.deepEqual(second.told.at(-1), { whole: true });
@@ -279,7 +288,7 @@ test("a pack that fails comes again past the browser's copy, later and later, an
     for (const bad of [() => new Error("offline"), bytes => bytes.map(() => 0), bytes => bytes.slice(1)]) {
         const own = await site({ answer: (count, bytes) => count < 4 ? bad(bytes) : bytes, limits: { late: 3 } });
         own.queue.want([12]);
-        await pause(60);
+        await own.idle();
         assert.deepEqual(own.asked.map(({ fresh }) => fresh), [false, true, true, true]);
         assert.deepEqual(own.told.map(({ module, ...rest }) => module ?? rest), [{ late: true }, "module 2", { late: false }]);
     }
@@ -288,7 +297,7 @@ test("a pack that fails comes again past the browser's copy, later and later, an
 test("failures ahead are tried again without a word", async () => {
     const own = await site({ answer: (count, bytes) => count < 4 ? new Error("offline") : bytes });
     own.queue.goAhead();
-    await pause(80);
+    await own.idle();
     assert.deepEqual([...new Set(own.asked.map(({ pack }) => pack))].sort(), [1, 2, 3]);
     assert.deepEqual(own.told, []);
 });
@@ -298,14 +307,14 @@ test("what the browser kept is got again if it is damaged, and another build on 
     await store.write("1.bin", Uint8Array.from([1, 1, 1, 1, 2, 0, 2, 2, 3, 3, 3, 3]));
     const mended = await site({ store });
     mended.queue.want([12]);
-    await pause(20);
+    await mended.idle();
     assert.deepEqual(mended.got(), [1]);
     assert.deepEqual(mended.came(), [12]);
     assert.deepEqual(await store.read("1.bin"), contents[1]);
     const gone = await site({ answer: (_, bytes) => bytes.map(() => 99) });
     gone.queue.goAhead();
     gone.queue.want([12]);
-    await pause(40);
+    await gone.idle();
     assert.deepEqual(gone.told, [{ failed: "built again", otherBuild: true }]);
 });
 
