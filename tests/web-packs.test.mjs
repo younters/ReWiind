@@ -241,13 +241,27 @@ test("a wanted pack is asked for at once however many come ahead, and no more co
 });
 
 test("only so much comes ahead in a visit, and the rest when it is wanted", async () => {
-    const own = await site({ limits: { most: 5 } });
+    for (const [ahead, most, got] of [[1, 5, [2, 3]], [2, 4, [2, 3]]]) {
+        const own = await site({ limits: { ahead, most } });
+        own.queue.goAhead();
+        await own.idle();
+        assert.deepEqual(own.got(), got);
+        own.queue.want([12]);
+        await own.idle();
+        assert.deepEqual(own.got(), [...got, 1]);
+        assert.deepEqual(own.came(), [12]);
+    }
+});
+
+test("what comes ahead waits for the browser's storage, and a wanted pack does not", async () => {
+    const store = await openStore(fakeCaches());
+    store.write = () => new Promise(() => {});
+    const own = await site({ store });
     own.queue.goAhead();
     await own.idle();
-    assert.deepEqual(own.got(), [2, 3]);
+    assert.deepEqual(own.got(), [2]);
     own.queue.want([12]);
     await own.idle();
-    assert.deepEqual(own.got(), [2, 3, 1]);
     assert.deepEqual(own.came(), [12]);
 });
 

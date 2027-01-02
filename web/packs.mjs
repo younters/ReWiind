@@ -231,6 +231,7 @@ export class PackQueue {
     #ready = [];
     #joining = false;
     #ahead = false;
+    #aheadNow = 0;
     #aheadBytes = 0;
     #aheadFails = 0;
     #aheadWaits = false;
@@ -304,7 +305,7 @@ export class PackQueue {
             }
         }
         if (!this.#ahead || this.#aheadWaits || this.#from.saves()) return;
-        while (this.#coming.size < this.#limits.ahead && this.#aheadBytes < this.#limits.most) {
+        while (this.#requests + this.#aheadNow < this.#limits.ahead && this.#aheadBytes < this.#limits.most) {
             const pack = this.#nearest();
             if (pack === undefined) return;
             this.#getAhead(pack);
@@ -328,8 +329,8 @@ export class PackQueue {
         const loading = (async () => {
             const bytes = await this.#from.fetch(packName(pack), options);
             this.#got.add(pack);
-            // The game does not wait for the browser's storage.
-            this.#from.store.write(packName(pack), bytes);
+            // The game does not wait for the browser's storage, but what comes ahead does, or it would keep the storage from it.
+            if (options.high) this.#from.store.write(packName(pack), bytes);
             return this.#remember(pack, bytes);
         })().finally(() => this.#coming.delete(pack));
         this.#coming.set(pack, loading);
@@ -422,10 +423,12 @@ export class PackQueue {
 
     /** Only the bytes. */
     async #getAhead(pack) {
-        const loading = this.#get(pack, { high: false });
+        this.#aheadNow++;
         try {
-            this.#aheadBytes += (await loading).length;
+            const bytes = await this.#get(pack, { high: false });
+            this.#aheadBytes += bytes.length;
             this.#aheadFails = 0;
+            await this.#from.store.write(packName(pack), bytes);
         } catch {
             this.#aheadWaits = true;
             setTimeout(() => {
@@ -433,6 +436,7 @@ export class PackQueue {
                 this.#pump();
             }, Math.min(this.#limits.retry * 2 ** this.#aheadFails++, this.#limits.longest));
         }
+        this.#aheadNow--;
         this.#pump();
     }
 
