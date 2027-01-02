@@ -301,6 +301,31 @@ test("quitting keeps the new place, and the next launch resumes it", async () =>
     await page.close();
 });
 
+test("quitting stores the game's last save, and no place without it", async () => {
+    const { root, dir, states } = await withResume();
+    const saved = async () => decodeStorage("demo", (await dir.getFileHandle("storage-b")).data)?.state.card;
+    let page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(5);
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await saved(), Uint8Array.of(5));
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+
+    page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(6);
+    page.fake.state = () => state(7);
+    const slots = await Promise.all(["storage-a", "storage-b"].map(name => dir.getFileHandle(name)));
+    for (const slot of slots) slot.fail.write = 0;
+    await page.send({ type: "state", op: "quit" });
+    assert.ok(!page.messages.some(m => m.type === "error"));
+    for (const slot of slots) slot.fail = {};
+    for (const stop of page.fake.stops) stop();
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
 test("a state that was loaded and never followed is kept, not loaded again", async () => {
     const { root, states } = await withResume();
     let page = await launch(root);
