@@ -3,8 +3,9 @@
 
 usage: scripts/libraries/peers.py [--windows] [--output FILE]
 
-libdatachannel with its parts libjuice, usrsctp and plog, the mbedTLS of tls.py and the C interface in
-blood/pkg/peers/native/peers.cpp become blood/pkg/peers/lib/librewiind_peers.a, which git ignores. The pinned
+libdatachannel with its parts libjuice, usrsctp and plog, and the C interface in blood/pkg/peers/native/peers.cpp
+become blood/pkg/peers/lib/librewiind_peers.a, which git ignores. It uses the mbedTLS of tls.py: run that first. A
+copy stays beside it, for the linker. Windows has no other use for mbedTLS, so there it is a part of this library. The pinned
 releases are fetched once, and checked and unpacked anew each time, under CARGO_TARGET_DIR (or target).
 CC, CXX and AR choose the tools, with their options. `--windows` says that they build for Windows.
 """
@@ -59,7 +60,7 @@ def commands(system: str, parts: dict[str, pathlib.Path], crypto: pathlib.Path) 
     channel = [*windows, "-DNOMINMAX", *own, *include(data / "include", data / "include/rtc", data / "src", ice / "include", sctp, parts["plog"] / "include"),
                *define("RTC_STATIC", "JUICE_STATIC", "RTC_ENABLE_WEBSOCKET=1", "RTC_ENABLE_MEDIA=0", "USE_NICE=0",
                        "RTC_SYSTEM_JUICE=0", "USE_MBEDTLS=1")]
-    made = [(False, path, ["-std=c99", *own]) for path in (crypto / "library").glob("*.c")]
+    made = [(False, path, ["-std=c99", *own]) for path in (crypto / "library").glob("*.c")] if system == "windows" else []
     made += [(False, path, ["-std=gnu11", *windows, *include(ice / "include/juice", ice / "include"),
                             *define("USE_NETTLE=0", "NO_SERVER", "RELEASE=1", "JUICE_STATIC")])
              for path in (ice / "src").glob("*.c")]
@@ -81,6 +82,9 @@ def main() -> None:
     work, crypto = target / "peers", target / "mbedtls"
     for folder in (work, crypto):
         folder.mkdir(parents=True, exist_ok=True)
+    shared = tls.PACKAGE / "lib/librewiind_tls.a"
+    if system != "windows" and not shared.is_file():
+        sys.exit("Run scripts/libraries/tls.py first.")
     parts, crypto = unpack(work), tls.fetch(crypto)
     objects = work / f"objects-{system}"
     shutil.rmtree(objects, ignore_errors=True)
@@ -105,6 +109,8 @@ def main() -> None:
     args.output.unlink(missing_ok=True)
     subprocess.run([*shlex.split(os.environ.get("AR", "ar")), "rcs", str(args.output), *made], check=True)
     shutil.rmtree(objects)
+    if system != "windows":
+        shutil.copyfile(shared, args.output.with_name(shared.name))
     print(args.output)
 
 
