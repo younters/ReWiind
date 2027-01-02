@@ -406,7 +406,8 @@ function host(run) {
         send(kind, bytes) {
             if (kind === 9) {
                 const [view, items] = JSON.parse(decoder.decode(bytes));
-                if (run.calibration && !["closed", "saved"].includes(run.calibration.stage) && view.stage === "closed") {
+                // The others of a session would wait for ever: the page doesn't pause one, so it doesn't let it go on either.
+                if (!run.together && run.calibration && !["closed", "saved"].includes(run.calibration.stage) && view.stage === "closed") {
                     Atomics.store(control, PAUSED, 1);
                 }
                 run.calibration = view;
