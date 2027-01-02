@@ -71,7 +71,9 @@ Once the game is past its start, the worker also downloads the other packs, the 
 
 The browser keeps the packs in its storage, so the next visit doesn’t ask for them again. A new build of the game replaces them. Without storage, which needs a secure address or `localhost`, or if it’s full, only the browser’s cache has them. Any web server can serve the files as they are, without special headers for the packs.
 
-The code that a game needs for its start and menus comes while it runs them, and by the first scene most of the rest is there. If you resume in the middle of a game and this browser doesn’t have its packs yet, the game first runs slowly until they’re here. On a connection of 10 Mbit/s this can take around 10 seconds.
+The code that a game needs for its start and menus comes while it runs them, and by the first scene most of what that needs is there. If you resume in the middle of a game and this browser doesn’t have its packs yet, the game first runs slowly until they’re here. On a connection of 10 Mbit/s this can take around 10 seconds.
+
+Code that has run stays in memory until you close the page. With the largest game tried, the page took about 1.8 GB after five minutes in Chrome, and the browser’s graphics process another 0.6 GB. A phone or a computer with little memory may not manage such a game.
 
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
