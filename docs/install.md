@@ -139,7 +139,7 @@ Each computer runs the whole game, and only controller input travels. A press ta
 
 Each computer also draws the game with its own graphics processor. Some games read back what was drawn and decide with it, for example whether something hides the sun. Different graphics processors round such values differently, so in those games the copies can drift apart. ReWiind compares them while you play, and ends the session with a message if they no longer match.
 
-If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host.
+If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host. The same happens when a computer gets another network address in the middle of a game, for example by changing from Wi‑Fi to a cable.
 
 Save states, **Reset** and syncing a new Remote don’t work while you play together. Neither does MotionPlus.
 
