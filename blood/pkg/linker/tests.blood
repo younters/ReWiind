@@ -1,0 +1,182 @@
+/// Links objects of small modules, reads the libraries again and runs them.
+namespace linker
+
+extern service Loader {
+    fn dlopen(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(library: u64) -> i32 = "dlclose"
+    @indirect fn call(f: u64, a: u32) -> u32
+}
+
+priv const FIRST: str = "@table = constant [2 x ptr] [ptr @own, ptr @other]\n\ndeclare hidden i32 @other(i32)\n\ndefine internal i32 @own(i32 %a) {\nstart:\n  %r = add i32 %a, 5\n  ret i32 %r\n}\n\ndefine i32 @entry(i32 %a) {\nstart:\n  %r = call i32 @other(i32 %a)\n  %s = add i32 %r, 1\n  ret i32 %s\n}\n"
+priv const SECOND: str = "define hidden i32 @other(i32 %a) {\nstart:\n  %r = mul i32 %a, 3\n  ret i32 %r\n}\n"
+
+priv const MAC: codegen.Target = .MacosArm64
+priv const LINUX: codegen.Target = .LinuxArm64
+
+priv fn compiled(text: str, target: codegen.Target) -> Vec<u8> fails { codegen.Refused } {
+    let out = codegen.compile(text, target)?
+    assert out.complete()
+    out.object
+}
+
+/// Writes the objects to `folder` and links them there.
+priv fn linked(folder: str, objects: [Vec<u8>], exports: [str], limits: Limits) -> str
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Refused, std.sys.IoError }
+{
+    let paths: Vec<str> = []
+    for n in 0..objects.len {
+        let path = "$folder/part$n.o"
+        std.sys.Fs.write(path, objects[n])?
+        paths.push(path)
+    }
+    let output = "$folder/test.dylib"
+    link_within(Request { objects: paths, output: output.clone(), exports: std.slice.to_vec(exports) }, limits)?
+    assert !std.sys.Fs.exists("$output.part")?
+    output
+}
+
+priv fn why_not(folder: str, objects: [Vec<u8>]) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    try { linked(folder, objects, ["entry"], Limits {})? } catch {
+        Refused { why } => return why.clone()
+        _ => ?
+    }
+    ""
+}
+
+/// The result of `entry(a)` in the library, and what the first address in `table` gives for it.
+priv fn run(path: str, a: u32) -> (u32, u32) needs { Loader, std.Unsafe } {
+    let library = provide { std.mem.Arena } { try { Loader.dlopen(std.ffi.CStr.from_str(path)?, 2) } catch { std.Malformed { .. } => 0 } }
+    assert library != 0
+    let (entry, table) = (Loader.dlsym(library, c"entry"), Loader.dlsym(library, c"table"))
+    assert entry != 0 && table != 0
+    let own = std.ffi.Ptr.from_raw<u64>(table).read()
+    (Loader.call(entry, a), Loader.call(own, a))
+}
+
+/// A module of one function that takes more than two kilobytes.
+priv fn long_module() -> str {
+    let out = "define hidden i32 @filler(i32 %a) {\nstart:\n  %v0 = add i32 %a, 1\n"
+    for n in 1..300 {
+        out.push("  %v$n = ${if n % 2 == 0 { "mul" } else { "xor" }} i32 %v${n - 1}, ${n * 7919 + 70001}\n")
+    }
+    out.push("  ret i32 %v299\n}\n")
+    out
+}
+
+priv fn count_words(bytes: [u8], word: u32) -> u64 {
+    let count: u64 = 0
+    for n in 0..bytes.len / 4 { if word_32(bytes, 4 * n) == word { count += 1 } }
+    count
+}
+
+/// Whether the signature has the right hash of every page, and nothing stands behind it.
+priv fn is_signed(bytes: [u8]) -> bool {
+    let at: u64 = 32
+    let last: u64 = 0
+    for _ in 0..word_32(bytes, 16) {
+        last = at
+        at += word_32(bytes, at + 4).to_u64()
+    }
+    if at != 32 + word_32(bytes, 20).to_u64() || word_32(bytes, last) != 0x1d { return false }
+    let (from, size) = (word_32(bytes, last + 8).to_u64(), word_32(bytes, last + 12).to_u64())
+    let hashes = from + 20 + std.bytes.load_u32_be(bytes, from + 36).to_u64()
+    for page in 0..(from + HASHED - 1) / HASHED {
+        let own = std.crypto.sha256(bytes[page * HASHED..std.num.min((page + 1) * HASHED, from)])
+        if bytes[hashes + 32 * page..hashes + 32 * page + 32] != own { return false }
+    }
+    from + size == bytes.len
+}
+
+test "a linked library loads and runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks, std.Unsafe } {
+        provide { Loader } {
+            let folder = std.r#test.TempDir.with_prefix("linker")?
+            defer { let _ = try folder.close() }
+            let path = linked(folder.path(), [compiled(FIRST, MAC)?, compiled(SECOND, MAC)?], ["entry", "table", "absent"], Limits {})?
+            assert is_signed(std.sys.Fs.read(path)?)
+            if std.os.target() is .MacOs { assert run(path, 7) == (22, 12) }
+        }
+    }
+}
+
+test "a call that does not reach goes through a stub" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks, std.Unsafe } {
+        provide { Loader } {
+            let folder = std.r#test.TempDir.with_prefix("linker")?
+            defer { let _ = try folder.close() }
+            let objects: Vec<Vec<u8>> = [compiled(FIRST, MAC)?, compiled(long_module(), MAC)?, compiled(SECOND, MAC)?]
+            let near = std.sys.Fs.read(linked(folder.path(), objects, ["entry", "table"], Limits {})?)?
+            assert count_words(near, 0xd61f_0200) == 0
+            let path = linked(folder.path(), objects, ["entry", "table"], Limits { reach: 1024, group: 256, room: 512 })?
+            let far = std.sys.Fs.read(path)?
+            assert count_words(far, 0xd61f_0200) == 1 && is_signed(far)
+            if std.os.target() is .MacOs { assert run(path, 7) == (22, 12) }
+            // The same objects give the same library.
+            assert std.sys.Fs.read(linked(folder.path(), objects, ["entry", "table"], Limits { reach: 1024, group: 256, room: 512 })?)? == far
+        }
+    }
+}
+
+test "what cannot be linked leaves the library that was there" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("linker")?
+        defer { let _ = try folder.close() }
+        let (first, second) = (compiled(FIRST, MAC)?, compiled(SECOND, MAC)?)
+        let before = std.sys.Fs.read(linked(folder.path(), [first.clone(), second.clone()], ["entry"], Limits {})?)?
+        assert why_not(folder.path(), [first.clone()])? == "part0.o needs other, which no object defines"
+        assert why_not(folder.path(), [first.clone(), second.clone(), second.clone()])? == "other is defined twice, in part1.o and in part2.o"
+        assert why_not(folder.path(), [second[..40].to_vec()])? == "part0.o: $DAMAGED"
+        assert std.sys.Fs.read(folder.join("test.dylib")?)? == before
+        assert !std.sys.Fs.exists(folder.join("test.dylib.part")?)?
+    }
+}
+
+test "an object that is cut off anywhere is refused" {
+    for target in [MAC, LINUX] {
+        let whole = compiled(FIRST, target)?
+        for size in 0..whole.len() {
+            let refused = try { read_object("a", whole[..size])?.parts.is_empty() } catch { Refused { .. } => true }
+            assert refused
+        }
+        assert read_object("a", whole)?.shared.len() == 3
+    }
+}
+
+/// The program headers of an ELF library, as kind, rights, place in the file, address, size in the file and in memory.
+priv fn program_headers(bytes: [u8]) -> Vec<[u64; 6]> {
+    [[
+        word_32(bytes, at).to_u64(), word_32(bytes, at + 4).to_u64(), word_64(bytes, at + 8), word_64(bytes, at + 16)
+        word_64(bytes, at + 32), word_64(bytes, at + 40)
+    ] for at in [word_64(bytes, 32) + 56 * n for n in 0..(word_32(bytes, 56) & 0xffff).to_u64()]]
+}
+
+test "a library for Linux has the parts its loader needs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("linker")?
+        defer { let _ = try folder.close() }
+        let objects: Vec<Vec<u8>> = [compiled(FIRST, LINUX)?, compiled(long_module(), LINUX)?, compiled(SECOND, LINUX)?]
+        let bytes = std.sys.Fs.read(linked(folder.path(), objects, ["entry", "table"], Limits { reach: 1024, group: 256, room: 512 })?)?
+        assert count_words(bytes, 0xd61f_0200) == 1
+        let parts = program_headers(bytes)
+        let loaded = [p for p in parts if p[0] == 1]
+        // Read, run, write, write; each fits every size of page, and no two share one.
+        assert [p[1] for p in loaded] == [4, 5, 6, 6]
+        for n in 1..loaded.len() {
+            assert loaded[n][2] % 0x1_0000 == loaded[n][3] % 0x1_0000
+            assert loaded[n][3] / 0x1_0000 > (loaded[n - 1][3] + loaded[n - 1][5] - 1) / 0x1_0000
+        }
+        // The two addresses of the table are in the list for the loader, and lead into the code.
+        let dynamic = parts[4]
+        let entries: Map<u64, u64> = Map.new()
+        for n in 0..dynamic[4] / 16 { entries.insert(word_64(bytes, dynamic[2] + 16 * n), word_64(bytes, dynamic[2] + 16 * n + 8)) }
+        assert entries.lookup(8) == .Some(48) && entries.lookup(0x6fff_fff9) == .Some(2)
+        for n in 0..2u64 {
+            let at = (entries.lookup(7) ?? 0) + 24 * n
+            let target = word_64(bytes, at + 16)
+            assert word_64(bytes, at + 8) == 1027 && target >= loaded[1][3] && target < loaded[1][3] + loaded[1][5]
+        }
+        // Objects for two systems do not go together.
+        assert why_not(folder.path(), [compiled(FIRST, LINUX)?, compiled(SECOND, MAC)?])? == "part1.o is for another system than part0.o"
+    }
+}
