@@ -15,7 +15,7 @@ SOURCE = ROOT / "blood/pkg/desktop/release.blood"
 
 
 def of_program():
-    """The version, as 0.1.7, and the release tag, as v0.1.7-preview.8 or v0.1.7."""
+    """The version, as 0.1.8, and the release tag, as v0.1.8-preview.9 or v0.1.8."""
     text = SOURCE.read_text(encoding="utf-8")
     version = re.search(r'^pub const VERSION: str = "([0-9]+\.[0-9]+\.[0-9]+)"$', text, re.M)
     tag = re.search(r'^pub fn release_tag\(\) -> str \{ "v\$VERSION(-preview\.[1-9][0-9]*)?" \}$', text, re.M)
