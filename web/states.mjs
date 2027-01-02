@@ -95,6 +95,19 @@ function writeCommitted(handle, bytes, generation) {
 
 const nextGeneration = found => Math.max(Date.now(), (found?.generation ?? 0) + 1);
 
+// After a reload in Chrome, the worker of the page before can hold its files a little longer.
+// Another tab with the game holds them until it closes, so this gives up after some seconds.
+export async function openAlone(file) {
+    for (let left = 100; ; left--) {
+        try {
+            return await file.createSyncAccessHandle();
+        } catch (error) {
+            if (error.name !== "NoModificationAllowedError" || !left) throw error;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    }
+}
+
 async function withHandle(folder, name, use) {
     const handle = await (await folder.getFileHandle(name, { create: true })).createSyncAccessHandle();
     try { return use(handle); } finally { handle.close(); }
@@ -386,7 +399,7 @@ export async function openStates(dir, build) {
             const close = () => { for (const handle of handles) handle.close(); };
             try {
                 for (const file of stateFiles(name)) {
-                    handles.push(await (await own.getFileHandle(file, { create: true })).createSyncAccessHandle());
+                    handles.push(await openAlone(await own.getFileHandle(file, { create: true })));
                 }
             } catch (error) {
                 close();

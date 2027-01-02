@@ -588,13 +588,16 @@ async function keepPicture({ slot, time, bytes }) {
     }
 }
 
-// Keeps where the game was for the next tile launch (spec 06e section 5). A session has no such place, but what its host
+// Keeps where the game was for the next tile launch (spec 06e section 5). The saves go first, and without them the place
+// stays as it was: the game would go on believing that it had saved. A session has no such place, but what its host
 // saved stays, also when the page closes on the question about it.
 function saveResume(run) {
     if (run?.together) return stop(run);
     if (finishedSession) return keepSession(true);
-    if (!autoResume || resumeWanted || !resumeWriter || !run) return;
+    if (!run) return commitProgress(true);
     try {
+        run.machine.save();
+        if (!commitProgress(true) || !autoResume || resumeWanted || !resumeWriter) return;
         run.stateTarget = "resume";
         run.machine.saveStateNow();
     } catch (error) {
@@ -726,6 +729,7 @@ function storeGuest(kind, bytes) {
 
 // A temporary storage failure should not stop the machine or make an export impossible.
 // Explicit handovers still require a successful commit before closing this worker.
+// Whether everything is stored.
 let retrySaveAt = 0;
 function commitProgress(force = false) {
     if (!force && retrySaveAt && performance.now() < retrySaveAt) return;
@@ -733,6 +737,7 @@ function commitProgress(force = false) {
         storage?.commit();
         if (retrySaveAt) postMessage({ type: "notice", message: "Your progress has been saved." });
         retrySaveAt = 0;
+        return true;
     } catch (error) {
         if (!retrySaveAt) postMessage({
             type: "notice", message: `Couldn't save progress. Free some space or export your saves before closing this page. ${error.message}`,
@@ -1271,7 +1276,6 @@ async function handle(data) {
             break;
         case "state":
             await stateCommand(data);
-            if (data.op === "quit") Atomics.add(control, LEFT, 1);
             break;
         case "state-picture":
             await keepPicture(data);
@@ -1385,6 +1389,12 @@ let busy = false;
 self.onmessage = async ({ data }) => {
     if (data.type === "together") {
         try { together(data); } catch (error) { reportError(error); }
+        return;
+    }
+    if (data.type === "state" && data.op === "quit") {
+        // The closing page waits for this, so it goes before what is queued. All that `leave` stores is stored before it waits.
+        if (!leaving) saveResume(current);
+        if (control) Atomics.add(control, LEFT, 1);
         return;
     }
     queued.push(data);

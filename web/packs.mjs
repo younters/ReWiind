@@ -20,19 +20,19 @@ const fromHex = text => Uint8Array.from(text.match(/../g) ?? [], byte => parseIn
 const shortMark = mark => hex(mark.split(",").slice(-16).map(Number));
 const otherBuild = () => Object.assign(new Error("The game was built again in the meantime."), { otherBuild: true });
 
-/** A pack or the index as the build wrote it, which is compressed if the build could do it. This fails if a byte is wrong: gzip has a sum. */
-export async function unpacked(bytes) {
-    if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+/** What was compressed with gzip. This fails if a byte is wrong: gzip has a sum. */
+async function unpacked(bytes) {
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
     return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 /**
- * The index, if it is of the build with this mark. `places[piece]` is `{ pack, from, end }`, the piece's bytes in its unpacked pack, and
+ * The index, if it is of the build with this mark. Its text begins with a bracket, and if it doesn't, it is compressed.
+ * `places[piece]` is `{ pack, from, end }`, the piece's bytes in its unpacked pack, and
  * `regions[piece]` has the game's regions as pairs of a first number and a count. Piece 0 stands for the first file.
  */
 export async function readIndex(bytes, mark) {
-    const { head, packs, ...index } = JSON.parse(new TextDecoder().decode(await unpacked(bytes)));
+    const { head, packs, ...index } = JSON.parse(new TextDecoder().decode(bytes[0] === 0x7b ? bytes : await unpacked(bytes)));
     if (index.mark !== shortMark(mark)) throw otherBuild();
     const places = [undefined], sizes = [0];
     packs.forEach((pieces, at) => {
@@ -45,7 +45,7 @@ export async function readIndex(bytes, mark) {
 
 /** The pieces of a pack of the build of this index, one after the other. Each begins with the build's mark. */
 export async function readPack(bytes, number, index) {
-    const pack = await unpacked(bytes);
+    const pack = index.zipped ? await unpacked(bytes) : bytes;
     if (hex(pack.subarray(0, 16)) !== index.mark) throw otherBuild();
     if (pack.length !== index.sizes[number]) throw new Error("A pack of the code has a wrong length.");
     return pack;

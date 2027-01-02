@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, PAUSED } from "../web/shared.mjs";
+import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED } from "../web/shared.mjs";
 import { allocateHidRing } from "../web/hid-ring.mjs";
 import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
 import { openStorage } from "../web/storage.mjs";
@@ -157,11 +157,11 @@ Object.assign(globalThis, {
 let instances = 0;
 // Each worker's tick channel, closed with its page so that the test process can end.
 const channels = [];
-globalThis.MessageChannel = class extends MessageChannel {
-    constructor() {
-        super();
-        channels.push(this);
-    }
+// Node's own takes up to a thousand messages in a row, and with a tick each no timer gets its turn for seconds.
+globalThis.MessageChannel = class {
+    port1 = { close: () => { this.closed = true; } };
+    port2 = { postMessage: data => setImmediate(() => { if (!this.closed) this.port1.onmessage?.({ data }); }) };
+    constructor() { channels.push(this); }
 };
 
 // An empty module with the mark of a Play build.
@@ -193,6 +193,8 @@ async function launch(root, { resume = true, earlier = false, autoResume = true,
     const statuses = () => messages.filter(m => m.type === "states-status").map(m => m.status);
     return {
         fake, messages, send, statuses,
+        /** How often the worker has told a closing page that it can go. */
+        left: () => Atomics.load(new Int32Array(control), LEFT),
         pause() { Atomics.store(new Int32Array(control), PAUSED, 1); },
         async start() {
             await send({ type: "start", files: [{ path: "demo.iso", file: new File(["test"], "demo.iso") }], options: { console: "GameCube" } });
@@ -299,6 +301,66 @@ test("quitting keeps the new place, and the next launch resumes it", async () =>
     await page.start();
     assert.deepEqual(page.fake.loaded, [state(9)]);
     await page.close();
+});
+
+test("the place's files are waited for when the page before still has them", async () => {
+    const { root, states } = await withResume();
+    const before = await states.stateWriter("resume");
+    setTimeout(() => { before.write(state(5)); before.close(); }, 120);
+    const page = await launch(root, { resume: false });
+    assert.ok(!page.messages.some(m => m.type === "notice"));
+    await page.start();
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
+test("quitting stores the game's last save, and no place without it", async () => {
+    const { root, dir, states } = await withResume();
+    const saved = async () => decodeStorage("demo", (await dir.getFileHandle("storage-b")).data)?.state.card;
+    let page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(5);
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await saved(), Uint8Array.of(5));
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+
+    page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(6);
+    page.fake.state = () => state(7);
+    const slots = await Promise.all(["storage-a", "storage-b"].map(name => dir.getFileHandle(name)));
+    for (const slot of slots) slot.fail.write = 0;
+    await page.send({ type: "state", op: "quit" });
+    assert.ok(!page.messages.some(m => m.type === "error"));
+    for (const slot of slots) slot.fail = {};
+    for (const stop of page.fake.stops) stop();
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
+test("a closing page is answered at once, also during a start and after leaving", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root, { manifest: { ...build, site: true } });
+    const quit = () => { page.send({ type: "state", op: "quit" }); };
+    try {
+        const starting = page.start();
+        quit();
+        const answers = page.left();
+        await starting;
+        assert.equal(answers, 1);
+        assert.deepEqual(page.fake.loaded, [state(1)]);
+        quit();
+        assert.equal(page.left(), 2);
+        await page.send({ type: "home" });
+        page.fake.state = () => state(7);
+        quit();
+        assert.equal(page.left(), 3);
+    } finally {
+        await page.close();
+    }
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
 });
 
 test("a state that was loaded and never followed is kept, not loaded again", async () => {
