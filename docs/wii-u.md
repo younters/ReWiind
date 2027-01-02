@@ -179,6 +179,12 @@ The package `msl` compiles the GPU renderer's shader text to SPIR-V, for the ren
 python3 scripts/cafe/msl.py
 ```
 
+The package `gx2_vulkan` plays the renderer's tape of commands on a Vulkan device: its buffers, images, passes, draws, copies and kernels. Its tests draw without a window and compare the bytes, and they are left out where no device is. The validation layer watches them if it is installed, with synchronization validation.
+
+```sh
+(cd blood && blood test --release gx2_vulkan)
+```
+
 `play.py` plays a synthetic title in real windows for about 20 seconds. It checks the picture of each layout and of both windows, the sound, the speed, the saves and `--system`, and it needs the complete CLI and a screen. The layout `windows` is checked on macOS only. On Linux a compositor without a screen will do, such as `sway` with `WLR_BACKENDS=headless`, and so will `SDL_AUDIO_DRIVER=dummy` without a sound device.
 
 ```sh
