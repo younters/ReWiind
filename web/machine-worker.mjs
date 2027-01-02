@@ -588,9 +588,12 @@ async function keepPicture({ slot, time, bytes }) {
     }
 }
 
-// Keeps where the game was for the next tile launch (spec 06e section 5).
+// Keeps where the game was for the next tile launch (spec 06e section 5). A session has no such place, but what its host
+// saved stays, also when the page closes on the question about it.
 function saveResume(run) {
-    if (run?.together || !autoResume || resumeWanted || !resumeWriter || !run) return;
+    if (run?.together) return stop(run);
+    if (finishedSession) return keepSession(true);
+    if (!autoResume || resumeWanted || !resumeWriter || !run) return;
     try {
         run.stateTarget = "resume";
         run.machine.saveStateNow();
@@ -601,11 +604,8 @@ function saveResume(run) {
 
 async function stateCommand({ op, slot }) {
     const run = current;
-    if (run?.together) {
-        // The page closes: what the host played stays.
-        if (op === "quit") stop(run);
-        return reportStates("Save states don't work while you play together.");
-    }
+    if (op === "quit") return saveResume(run);
+    if (run?.together) return reportStates("Save states don't work while you play together.");
     if (!run) return reportStates("Start the game first.");
     if (op === "save") {
         // The module saves at the end of the field: run the paused guest on to it.
@@ -628,9 +628,7 @@ async function stateCommand({ op, slot }) {
         // A fresh boot, and then no resume state until the next quit.
         await start().catch(runError);
         if (current && current !== run) clearResume();
-        return;
     }
-    if (op === "quit") saveResume(run);
 }
 
 // The guest's clock is the state's afterwards. Pacing goes on from there, else the game stands
