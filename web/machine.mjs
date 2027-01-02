@@ -81,7 +81,7 @@ export async function instantiate(module, files, options, host = {}) {
         if (status < 0) throw new Error(error ?? "Machine stopped");
         return status;
     };
-    // A session of several players (docs/web.md): `exchange` takes the packets that came and has those to send and how it
+    // A session of several players (docs/wasm-host-abi.md): `exchange` takes the packets that came and has those to send and how it
     // stands go out as kinds 17 and 18.
     const together = {
         open: () => checked(exports.rewiind_together_open()),

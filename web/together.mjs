@@ -1,4 +1,4 @@
-// "Play together" on a game's page (docs/web.md): the session's room and connections (together-link.mjs), and what
+// "Play together" on a game's page (docs/install.md): the session's room and connections (together-link.mjs), and what
 // the players see of it. The machine worker has the session itself. This page only passes its packets on.
 import { allocateHidRing, hidRing, HID_REPORT } from "./hid-ring.mjs";
 import { rooms } from "./phone-link.mjs";

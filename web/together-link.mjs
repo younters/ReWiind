@@ -1,4 +1,4 @@
-// How a session of several players connects (docs/web.md, "Play together"). The host's page opens a room of the same
+// How a session of several players connects (docs/install.md, "Play together"). The host's page opens a room of the same
 // service that phones use, and each guest's page joins it with the link. The room passes on what sets up WebRTC; then
 // the game's packets go directly from page to page, over a channel that loses and reorders like the internet itself.
 // The session's own protocol (blood/pkg/netplay) expects that. Where networks allow no direct way the room passes on
