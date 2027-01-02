@@ -26,6 +26,8 @@ def debian(work, cpu, version, revision):
     doc = tree / "usr/share/doc/rewiind"
     doc.mkdir(parents=True)
     shutil.copy(tree / "usr/share/licenses/rewiind/LICENSE", doc / "copyright")
+    # On ARM64 ReWiind compiles and links games itself. Clang only takes the rare function that it can't.
+    required, recommended = ("", "clang, lld, ") if arch == "arm64" else ("clang, lld, ", "")
     (tree / "DEBIAN/control").write_text(f"""Package: rewiind
 Version: {version}-{revision}
 Architecture: {arch}
@@ -33,8 +35,8 @@ Section: games
 Priority: optional
 Maintainer: younters <8783993+younters@users.noreply.github.com>
 Homepage: https://github.com/younters/ReWiind
-Depends: libc6 (>= 2.38), libgcc-s1, clang, lld, curl, ca-certificates, xdg-utils, libgtk-3-0t64, libsdl3-0 (>= 3.2.10), libvulkan1, libwayland-client0, librsvg2-common, hicolor-icon-theme, libfontconfig1, libfreetype6, libharfbuzz0b, liblzma5, zlib1g
-Recommends: bluez
+Depends: libc6 (>= 2.38), libgcc-s1, {required}curl, ca-certificates, xdg-utils, libgtk-3-0t64, libsdl3-0 (>= 3.2.10), libvulkan1, libwayland-client0, librsvg2-common, hicolor-icon-theme, libfontconfig1, libfreetype6, libharfbuzz0b, liblzma5, zlib1g
+Recommends: {recommended}bluez
 Description: GameCube and Wii recompiler
  ReWiind compiles games from your own disc images.
 """, encoding="utf-8")
