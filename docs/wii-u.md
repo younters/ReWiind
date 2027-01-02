@@ -1,6 +1,6 @@
 # Wii U in Blood
 
-This branch inspects Wii U titles, runs them without a window for a report, and plays them in one. It compiles the title's code while it runs, and on a Mac the GPU draws. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
+This branch inspects Wii U titles, runs them without a window for a report, and plays them in one. It compiles the title's code while it runs, and the GPU draws in the window. Every CPU instruction takes one cycle. The Wii U command is independent of the GameCube and Wii storage, UI and recompiler.
 
 ## Build and run
 
@@ -61,7 +61,7 @@ Blocks with hashes are checked as they are read. `python3 scripts/cafe/disc.py` 
 
 This opens a window with both screens, or one window for each, plays their sound, and gives the title a GamePad. It needs macOS or Linux and the complete CLI. The play ends when the title does, with the window or from the [HOME screen](#the-home-screen). A title that is too slow for the computer runs in slow motion, and the sound does not fall behind the picture.
 
-On macOS the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
+On macOS and Linux the library shows `.wua`, `.wux` and `.wud` files as well. Add the file or its folder, and the title appears with its own name and picture. It starts without a build, and the library returns when the play ends. The saves go to `Wii U` in the library's storage folder. A collection of several titles starts with the one that `play` would choose.
 
 `--title-id`, `--update-version`, `--rpx` and `--system` choose the title as above. The other options are:
 
