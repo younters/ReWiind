@@ -1897,17 +1897,23 @@ async function main() {
     document.addEventListener("keyup", event => { if (held.delete(event.code)) sample(); });
     const clear = () => { held.clear(); cursor = undefined; pointerButtons = 0; sample(); };
     window.addEventListener("blur", clear);
-    window.addEventListener("pagehide", event => { if (!event.persisted) phones.close(); });
+    window.addEventListener("pagehide", () => phones.close());
     // Keep where the game was when the tab closes (spec 06e section 5). The browser takes the worker's
     // files away once this returns, so this stays until the place is written, mostly a tenth of a second.
     // Before the first game runs there is nothing to keep, and the worker can be busy for long.
+    let left = false;
     window.addEventListener("pagehide", () => {
+        if (left) return;
+        left = true;
         const before = Atomics.load(control, LEFT), until = performance.now() + (hasRun ? 1000 : 0);
         worker.postMessage({ type: "state", op: "quit" });
         while (Atomics.load(control, LEFT) === before && performance.now() < until);
+        // Also lets go of the files that a start has just opened.
+        worker.terminate();
     });
-    // Firefox keeps a page for its Back button, with the worker asleep and the saves still open, so that
-    // the game could not save when opened again in that tab. It does not keep a page that listens for this.
+    // The Back button can bring this page back without its worker.
+    window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+    // Firefox keeps no page for its Back button that listens for this.
     window.addEventListener("unload", () => {});
     const handlePointer = (type, event) => {
         cursor = [event.clientX, event.clientY];

@@ -660,6 +660,14 @@ function clearResume() {
     try { resumeWriter?.write(new Uint8Array()); } catch (error) { console.warn("resume state", error); }
 }
 
+// For the next page with this game: a browser can keep the one that is left, with this worker asleep.
+function closeFiles() {
+    current = undefined;
+    resumeWriter?.close();
+    storage?.close?.();
+    resumeWriter = storage = undefined;
+}
+
 // The stored resume state could not be copied: nothing writes over it in this session.
 function holdResume() {
     autoResume = false;
@@ -735,6 +743,8 @@ function commitProgress(force = false) {
     if (!force && retrySaveAt && performance.now() < retrySaveAt) return;
     try {
         storage?.commit();
+        // Not while the page closes.
+        if (!force) storage?.makeRoom?.();
         if (retrySaveAt) postMessage({ type: "notice", message: "Your progress has been saved." });
         retrySaveAt = 0;
         return true;
@@ -1395,6 +1405,8 @@ self.onmessage = async ({ data }) => {
         // The closing page waits for this, so it goes before what is queued. All that `leave` stores is stored before it waits.
         if (!leaving) saveResume(current);
         if (control) Atomics.add(control, LEFT, 1);
+        // After the answer, since closing a file waits for the page in Safari.
+        closeFiles();
         return;
     }
     // A start that is under way can wait for this.

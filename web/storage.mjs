@@ -1,5 +1,5 @@
 import { encoder } from "./machine.mjs";
-import { memoryStates, openAlone, openStates } from "./states.mjs";
+import { memoryStates, openAlone, openStates, reserve } from "./states.mjs";
 import {
     applyChanges, changesJson, decodeStorage, emptyState, encodeFrame, encodeSnapshot, maxSlotBytes, packWii, slotNames,
 } from "./storage-format.mjs";
@@ -162,6 +162,14 @@ export async function openStorage(scope, settingsScope, build) {
             console.warn("storage compaction", error);
         }
     };
+    let room = 0;
+    // Room for what comes until the next call, also for a snapshot.
+    const makeRoom = () => {
+        if (end + logSlack <= room) return;
+        room = Math.max(end, state.card?.length ?? 0) + 4 * logSlack;
+        for (const slot of slots) reserve(slot, room);
+    };
+    makeRoom();
     const settingsKey = settingsScope === scope ? null : settingsScope;
     const ownSettings = () => settingsKey === null ? state.settings : state.titleSettings[settingsKey];
     const putSettings = settings => {
@@ -220,6 +228,7 @@ export async function openStorage(scope, settingsScope, build) {
             written();
         },
         commit,
+        makeRoom,
         close() { for (const slot of slots) slot.close(); },
     };
 }

@@ -38,12 +38,18 @@ export class FakeFile {
         if (this.locked) throw new DOMException("locked", "NoModificationAllowedError");
         this.locked = true;
         const file = this;
+        // The most bytes that the file had since it was opened. In Safari more need the page (`pageBusy`).
+        let room = file.data.length;
         const resize = size => {
             if (size === file.data.length) return;
             const next = new Uint8Array(size);
             next.set(file.data.subarray(0, size));
             file.data = next;
             file.time = ++clock;
+            if (size > room) {
+                if (file.pageBusy) throw new Error("this waits for the page");
+                room = size;
+            }
         };
         return {
             getSize: () => file.data.length,
