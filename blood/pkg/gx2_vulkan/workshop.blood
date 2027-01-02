@@ -1,0 +1,273 @@
+/// The tasks beside the title: one plays the tape, and some make functions, pipelines and kernels. All share one machine under a
+/// lock. Only the tape's task and `forget` wait for a job, each at the first need.
+namespace gx2_vulkan
+
+/// Words for the machine, and the submission that ends with them, or 0.
+struct Block { words: Vec<u64>, serial: u64 }
+
+/// A function's text, or the name of a pipeline or kernel whose functions are there.
+struct Job { name: u64, text: str = "", stage: u64 = 0 }
+
+/// Blocks on their way before the title waits.
+const BLOCKS: u64 = 64
+/// Tasks that make functions and pipelines, as many as `serve` begins.
+const MAKERS: u64 = 3
+
+/// What is to do, the oldest first.
+pub struct Desk { blocks: Vec<Block> = [], jobs: Vec<Job> = [] }
+
+/// What the tasks sleep on. A ring stays until somebody listens.
+pub struct Bells {
+    /// As many as there are blocks, and as there is room for more, and jobs.
+    blocks: std.sync.Semaphore
+    room: std.sync.Semaphore
+    jobs: std.sync.Semaphore
+    /// For the title, and for the tape's task.
+    title: std.sync.Semaphore
+    tape: std.sync.Semaphore
+    /// Calls of the title that want the machine now.
+    calls: std.sync.Atomic<u64>
+}
+
+/// What the tasks share.
+@derive(Copy)
+struct Station {
+    machine: view std.sync.Shared<std.sync.Mutex<Vec<Machine>>>
+    desk: view std.sync.Shared<std.sync.Mutex<Desk>>
+    bells: view std.sync.Shared<Bells>
+}
+
+/// What `Vulkan` and the tasks beside it take. There is no machine until a program selects the renderer.
+pub fn hold() -> (std.sync.Shared<std.sync.Mutex<Vec<Machine>>>, std.sync.Shared<std.sync.Mutex<Desk>>, std.sync.Shared<Bells>) {
+    (std.sync.Shared.new_mutex<Vec<Machine>>([]), std.sync.Shared.new_mutex<Desk>(Desk {}), std.sync.Shared.new(Bells {
+        blocks: std.sync.Semaphore.new(0), room: std.sync.Semaphore.new(BLOCKS), jobs: std.sync.Semaphore.new(0)
+        title: std.sync.Semaphore.new(0), tape: std.sync.Semaphore.new(0), calls: std.sync.Atomic.new<u64>(0)
+    }))
+}
+
+/// Ends the tasks. The renderer was stopped before this.
+pub fn leave(bells: std.sync.Shared<Bells>) {
+    bells.with() { b => b.blocks.release(1); b.jobs.release(MAKERS) }
+}
+
+/// The tasks ended before this.
+pub fn release(move machine: std.sync.Shared<std.sync.Mutex<Vec<Machine>>>, move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move bells: std.sync.Shared<Bells>) needs { vulkan.Vk, std.Unsafe } {
+    machine.release_mutex_with() { move all => close_all(move all) }
+    desk.release_mutex()
+    bells.release()
+}
+
+fn close_all(move all: Vec<Machine>) needs { vulkan.Vk, std.Unsafe } { while all.try_pop() is .Some(m) { m.close() } }
+
+/// The next block, or nothing after `leave`.
+fn Station.next_block(s: Station) -> Option<Block> {
+    s.bells.with() { b => b.blocks.acquire(1) }
+    let next = s.desk.with_mutex() { mut d => if d.blocks.is_empty() { .None } else { (try d.blocks.remove(0)).ok() } }
+    s.bells.with() { b => b.room.release(1) }
+    next
+}
+
+fn Station.next_job(s: Station) -> Option<Job> {
+    s.bells.with() { b => b.jobs.acquire(1) }
+    s.desk.with_mutex() { mut d => if d.jobs.is_empty() { .None } else { (try d.jobs.remove(0)).ok() } }
+}
+
+fn Station.add_job(s: Station, move job: Job) {
+    let jobs: Vec<Job> = [move job]
+    s.desk.with_mutex() { mut d => if jobs.try_pop() is .Some(own) { d.jobs.push(move own) } }
+    s.bells.with() { b => b.jobs.release(1) }
+}
+
+fn Station.ring_title(s: Station) { s.bells.with() { b => b.title.release(1) } }
+fn Station.ring_tape(s: Station) { s.bells.with() { b => b.tape.release(1) } }
+fn Station.listen(s: Station) { s.bells.with() { b => b.title.acquire(1) } }
+fn Station.listen_tape(s: Station) { s.bells.with() { b => b.tape.acquire(1) } }
+
+/// A call of the title, to which the tape's task leaves the machine after the command that it plays.
+@inline
+fn Station.called<R: ?Discard>(s: Station, run: || -> R) -> R {
+    s.begin_call()
+    let result = run()
+    s.end_call()
+    result
+}
+
+fn Station.begin_call(s: Station) { s.bells.with() { b => let _ = b.calls.fetch_add(1, .AcqRel) } }
+fn Station.end_call(s: Station) { s.bells.with() { b => let _ = b.calls.fetch_sub(1, .AcqRel) } }
+fn Station.is_called(s: Station) -> bool { s.bells.with() { b => b.calls.load(.Acquire) != 0 } }
+
+/// Does the work of `Vulkan` in tasks of its own until `leave`.
+pub fn serve(machine: std.sync.Shared<std.sync.Mutex<Vec<Machine>>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bells: std.sync.Shared<Bells>) needs { vulkan.Vk, std.Unsafe, std.tasks.Tasks } {
+    scope {
+        let (one, two, three) = (fork { serve_jobs(machine, desk, bells) }, fork { serve_jobs(machine, desk, bells) }, fork { serve_jobs(machine, desk, bells) })
+        let tape = fork { serve_tape(machine, desk, bells) }
+        tape.join_ok()
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+    }
+}
+
+/// Plays the tape.
+fn serve_tape(machine: std.sync.Shared<std.sync.Mutex<Vec<Machine>>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bells: std.sync.Shared<Bells>) needs { vulkan.Vk, std.Unsafe } {
+    let s = Station { machine, desk, bells }
+    while s.next_block() is .Some(block) {
+        let at: u64 = 0
+        loop {
+            let waits = false
+            s.machine.with_mutex() { mut own =>
+                at = own[0].play_until(block.words, at, { => s.is_called() })
+                waits = own[0].waits_at(block.words, at)
+            }
+            if at == block.words.len() { break }
+            if waits { s.listen_tape() }
+            // The title is faster with its call than this task would be with a wait.
+            while s.is_called() {}
+        }
+        s.machine.with_mutex() { mut own =>
+            if block.serial != 0 { own[0].commit(block.serial) }
+            own[0].blocks -= 1
+        }
+        s.ring_title()
+    }
+}
+
+/// Makes what jobs ask for.
+fn serve_jobs(machine: std.sync.Shared<std.sync.Mutex<Vec<Machine>>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bells: std.sync.Shared<Bells>) needs { vulkan.Vk, std.Unsafe } {
+    let s = Station { machine, desk, bells }
+    let scratch = vulkan.Scratch.new()
+    while s.next_job() is .Some(job) {
+        let maker = s.machine.with_mutex() { mut own => own[0].maker(scratch) }
+        if job.text != "" {
+            let made = maker.function(job.text, gx2.NAMES[job.stage], true)
+            s.machine.with_mutex() { mut own => own[0].keep_function(job.name, move made); s.hand_out(mut own[0]) }
+        } else { s.make_state(job.name, maker) }
+        s.ring_title()
+        s.ring_tape()
+    }
+    scratch.close()
+}
+
+/// The device takes its time, so nobody waits for the lock meanwhile.
+fn Station.make_state(s: Station, name: u64, maker: Maker) needs { vulkan.Vk, std.Unsafe } {
+    let (pipeline, kernel, modules): (Option<Pipeline>, Option<Kernel>, [u64; 2]) = (.None, .None, [0; 2])
+    s.machine.with_mutex() { mut own =>
+        if own[0].pipelines.find(name) is .Some(i) {
+            let p = std.mem.replace(mut own[0].pipelines.items[i], Pipeline { shape: PipelineShape { vertex: 0 }, pending: true })
+            own[0].plan_pipeline(mut p)
+            if p.trouble == "" { modules = own[0].modules(p) }
+            pipeline = .Some(move p)
+        } else if own[0].kernels.find(name) is .Some(i) {
+            let k = own[0].plan_kernel(own[0].kernels.items[i].function)
+            if k.trouble == "" { modules[0] = own[0].functions.items[k.function].module }
+            kernel = .Some(move k)
+        }
+    }
+    if move pipeline is .Some(p) {
+        if p.trouble == "" { maker.finish_pipeline(mut p, modules) }
+        p.pending = false
+        s.machine.with_mutex() { mut own => if own[0].pipelines.find(name) is .Some(i) { own[0].pipelines.items[i] = move p }; own[0].jobs -= 1 }
+    }
+    if move kernel is .Some(k) {
+        if k.trouble == "" { maker.finish_kernel(mut k, modules[0]) }
+        s.machine.with_mutex() { mut own => if own[0].kernels.find(name) is .Some(i) { own[0].kernels.items[i] = move k }; own[0].jobs -= 1 }
+    }
+}
+
+/// Sends the parked jobs on whose functions are there.
+fn Station.hand_out(s: Station, mut m: Machine) {
+    let k: u64 = 0
+    while k < m.parked.len() {
+        let name = m.parked[k]
+        if m.lacks(name) { k += 1; continue }
+        let _ = try m.parked.swap_remove(k)
+        s.add_job(Job { name })
+    }
+}
+
+/// Starts to make a function, which has a name at once.
+fn Station.begin_function(s: Station, source: str, stage: u64) -> u64 {
+    let name = s.called() { s.machine.with_mutex() { mut own => own[0].jobs += 1; own[0].functions.add(Function { pending: true }) } }
+    s.add_job(Job { name, text: source.clone(), stage })
+    name
+}
+
+fn Station.begin_pipeline(s: Station, move shape: PipelineShape) -> u64 {
+    let fresh: Vec<Pipeline> = [Pipeline { shape: move shape, pending: true }]
+    s.called() { s.machine.with_mutex() { mut own =>
+        own[0].jobs += 1
+        let name = own[0].pipelines.add(fresh.try_pop() ?? Pipeline { shape: PipelineShape { vertex: 0 } })
+        own[0].parked.push(name)
+        s.hand_out(mut own[0])
+        name
+    } }
+}
+
+fn Station.begin_kernel(s: Station, function: u64) -> u64 {
+    s.called() { s.machine.with_mutex() { mut own =>
+        own[0].jobs += 1
+        // Until it is made, `function` has the name instead of the place.
+        let name = own[0].kernels.add(Kernel { function, pending: true })
+        own[0].parked.push(name)
+        s.hand_out(mut own[0])
+        name
+    } }
+}
+
+/// Hands words to the tape's task, which ends the submission `serial` after them.
+fn Station.send(s: Station, words: [u64], serial: u64) {
+    s.called() { s.machine.with_mutex() { mut own => own[0].blocks += 1; if serial != 0 { own[0].promised = serial } } }
+    s.bells.with() { b => b.room.acquire(1) }
+    s.desk.with_mutex() { mut d => d.blocks.push(Block { words: words.to_vec(), serial }) }
+    s.bells.with() { b => b.blocks.release(1) }
+}
+
+/// Waits until a job is over. These three are only for the title.
+fn Station.wait_for(s: Station, job: u64) {
+    loop {
+        let pending = s.called() { s.machine.with_mutex() { mut own => own[0].is_pending(job) } }
+        if !pending { return }
+        s.listen()
+    }
+}
+
+/// Waits until the tasks have nothing to do.
+fn Station.wait_for_all(s: Station) {
+    loop {
+        let idle = s.called() { s.machine.with_mutex() { mut own => own[0].blocks == 0 && own[0].jobs == 0 } }
+        if idle { return }
+        s.listen()
+    }
+}
+
+/// Waits until a submission is through.
+fn Station.wait(s: Station, serial: u64) needs { vulkan.Vk, std.Unsafe } {
+    while !s.was_sent(serial) { s.listen() }
+    let (device, own) = s.called() { s.machine.with_mutex() { mut own => (own[0].core.device, own[0].submission(serial)) } }
+    try { device.wait(own)? } catch { vulkan.Error { kind, what, code } => s.called() { s.machine.with_mutex() { mut own => own[0].give_up(vulkan.Error { kind, what, code }) } } }
+}
+
+fn Station.was_sent(s: Station, serial: u64) -> bool needs { vulkan.Vk, std.Unsafe } {
+    s.called() { s.machine.with_mutex() { mut own =>
+        if serial > own[0].promised { own[0].trouble("a wait for work that was never sent") }
+        serial > own[0].promised || own[0].finished() >= serial || own[0].submission(serial) != 0
+    } }
+}
+
+fn Machine.keep_function(mut m: Machine, name: u64, move made: Function) {
+    if m.functions.find(name) is .Some(i) { m.functions.items[i] = move made }
+    m.jobs -= 1
+}
+
+fn Machine.is_pending(m: Machine, job: u64) -> bool {
+    if m.jobs == 0 { return false }
+    if m.pipelines.find(job) is .Some(i) { return m.pipelines.items[i].pending }
+    if m.functions.find(job) is .Some(i) { return m.functions.items[i].pending }
+    if m.kernels.find(job) is .Some(i) { m.kernels.items[i].pending } else { false }
+}
+
+/// Whether a pipeline or kernel waits for a function.
+fn Machine.lacks(m: Machine, job: u64) -> bool {
+    if m.pipelines.find(job) is .Some(i) { return m.is_pending(m.pipelines.items[i].shape.vertex) || m.is_pending(m.pipelines.items[i].shape.pixel) }
+    if m.kernels.find(job) is .Some(i) { m.is_pending(m.kernels.items[i].function) } else { false }
+}
