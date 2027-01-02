@@ -1871,8 +1871,9 @@ async function main() {
     window.addEventListener("pagehide", event => { if (!event.persisted) phones.close(); });
     // Keep where the game was when the tab closes (spec 06e section 5). The browser takes the worker's
     // files away once this returns, so this stays until the place is written, mostly a tenth of a second.
+    // Before the first game runs there is nothing to keep, and the worker can be busy for long.
     window.addEventListener("pagehide", () => {
-        const before = Atomics.load(control, LEFT), until = performance.now() + 1000;
+        const before = Atomics.load(control, LEFT), until = performance.now() + (hasRun ? 1000 : 0);
         worker.postMessage({ type: "state", op: "quit" });
         while (Atomics.load(control, LEFT) === before && performance.now() < until);
     });
