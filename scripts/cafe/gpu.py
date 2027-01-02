@@ -377,6 +377,16 @@ def sliced_chains():
         p.done(f"chain-sliced-{name}", limit=100_000_000)
 
 
+def renumbered():
+    """Draw over an image as another kind of number, and look at it as that."""
+    for before, after in ((0x21A, 0x1A), (0x1A, 0x41A), (0x41A, 0x21A), (0x11A, 0x1A)):
+        p = Scene()
+        p.pixel(shaders.export(0, 0, 0), shaders.export(0, 1, 1, end=True), targets=2)
+        for form in (before, after):
+            p.target(1, form), p.shown(("DrawEx", 4, 3, 4 + form % 7, 1))
+        p.done(f"renumbered-{before:x}-{after:x}")
+
+
 def moved():
     """Draw, copy the colours or the depth into another image with one call, and look at that as a texture, again after more draws."""
     other, away, seen = SHOWN + 0x400, graphics.VIDEO + 0x800000, graphics.VIDEO + 0x900000
@@ -538,7 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     exe = (args.exe or ROOT / f"target/wii-u-{args.renderer}").resolve()
-    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, blended, wide, reaching, uneven, reused, read, chains, sliced_chains, moved, sliced):
+    for group in (shaders.indices, shaders.packets, shaders.conditions, shaders.gates, shaders.uniforms, shaders.packed, shaders.geometry, streamed, beyond, copied, cleared, blended, wide, reaching, uneven, reused, read, chains, sliced_chains, renumbered, moved, sliced):
         group()
     plain = Scene.__init__, Scene.gx, Scene.pixel, Scene.write
     tame(), shaders.states(args.count)
