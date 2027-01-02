@@ -17,7 +17,7 @@ python3 -m venv target/packaging-env
 target/packaging-env/bin/python -m pip install dmgbuild==2.0.0
 sdl="$(brew --prefix sdl3)"
 SDL3_LIB="$sdl/lib/libSDL3.dylib" ./scripts/build.sh
-target/packaging-env/bin/python scripts/package.py macos 0.1.7 \
+target/packaging-env/bin/python scripts/package.py macos 0.1.8 \
   --sdl "$sdl/lib/libSDL3.dylib" --sdl-license "$sdl/LICENSE.txt"
 ```
 
@@ -31,32 +31,32 @@ The [container recipe](../scripts/linux/Dockerfile) produces a tarball, a Debian
 
 ```sh
 git archive HEAD | docker build -f scripts/linux/Dockerfile \
-  --build-arg VERSION=0.1.7 --output type=local,dest=target/packages -
+  --build-arg VERSION=0.1.8 --output type=local,dest=target/packages -
 ```
 
 For a [native build](build.md#linux) from the working tree, build with `BLOOD_CPU=generic ./scripts/build.sh` and run these commands. Without `BLOOD_CPU`, the program may need a processor like the one that built it. The [installer script](../scripts/linux/installers.py) uses `dpkg-deb` and `rpmbuild` on the same architecture as the executable. Pass `--format deb` or `--format rpm` to build just one.
 
 ```sh
-python3 scripts/package.py linux 0.1.7
-python3 scripts/linux/installers.py target/packages/ReWiind-0.1.7-linux-arm64.tar.gz
+python3 scripts/package.py linux 0.1.8
+python3 scripts/linux/installers.py target/packages/ReWiind-0.1.8-linux-arm64.tar.gz
 ```
 
 Use `x86_64` in the filename on Intel and AMD machines. Follow the [installation guide](install.md#linux), launch ReWiind from the desktop menu and drag a game onto the library. Check that the ReWiind tray icon and **F10** both open the menu. Verify that **Controllers… → Wii Remotes → Sync Wii Remote** starts a Bluetooth search and that **Back** stops it. Check for `70-rewiind-wii-remote.rules` under `lib/udev/rules.d` in the archive and `/usr/lib/udev/rules.d` in each installed package. Check that the [experimental helper](shared-radio.md) is in `share/rewiind/` under the same prefix as `bin/rewiind`. Normal startup does not require Python.
 
 ## Windows
 
-Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.7` the script checks the [pinned SDL3 and LLVM-MinGW downloads](../scripts/windows/dependencies.py), makes the portable ZIP and packages those same files in Setup. Both include the game compiler, linker, runtime libraries and licenses.
+Follow the [Windows cross-build instructions](build.md#windows). With `--package 0.1.8` the script checks the [pinned SDL3 and LLVM-MinGW downloads](../scripts/windows/dependencies.py), makes the portable ZIP and packages those same files in Setup. Both include the game compiler, linker, runtime libraries and licenses.
 
 To build only the [installer](../scripts/windows/setup.nsi) from an existing ZIP, put NSIS 3 (`makensis`) on your PATH and run this from the repository root.
 
 ```sh
-python3 scripts/windows/installer.py target/packages/ReWiind-0.1.7-windows-x86_64.zip
+python3 scripts/windows/installer.py target/packages/ReWiind-0.1.8-windows-x86_64.zip
 ```
 
 With 7-Zip installed, compare the contents of Setup and the ZIP before copying them to Windows.
 
 ```sh
-python3 tests/windows-installer.py target/packages/ReWiind-0.1.7-windows-x86_64.zip
+python3 tests/windows-installer.py target/packages/ReWiind-0.1.8-windows-x86_64.zip
 ```
 
 Test [both downloads](install.md#windows) in a disposable Windows account. Open the installed copy from Start, then try the extracted ZIP. Drop a disc onto the library with no developer tools on your PATH. The x64 app also runs under emulation on Windows on ARM.
@@ -65,7 +65,7 @@ Run Setup again with ReWiind closed. Check that it repairs a missing program fil
 
 ## Local web builds
 
-To reuse a [browser runtime built from source](web.md#build-the-runtime-from-source) on another machine, run `python3 scripts/package.py web 0.1.7`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
+To reuse a [browser runtime built from source](web.md#build-the-runtime-from-source) on another machine, run `python3 scripts/package.py web 0.1.8`. The script combines the relocatable objects into `runtime.o` and writes a portable `web-host` directory. Test the extracted copy with `REWIIND_WEB_HOST` pointing to that directory and `wasm-ld` on your PATH.
 
 ## Before publishing
 
@@ -75,5 +75,5 @@ Set `VERSION` and the preview number in [release.blood](../blood/pkg/desktop/rel
 2. Set `REWIIND_TEST_DIRECTORY` to an empty directory. Check the app icon, library and both themes. Follow the [display and controller checks](source.md#testing-changes).
 3. Compile a game you own. Test input, audio, saving, quitting and reloading on the target system. Check that the display can sleep after pausing, switching windows or closing a game.
 4. Review the archive and its licenses. Check for personal paths, test files, disc images, saves, keys and generated game code.
-5. Open the new app with a test profile from the previous version. Restore **Save data → Earlier copies → Before 0.1.7** and compare the saves and settings. Reopen the app to check that it kept the first copy.
+5. Open the new app with a test profile from the previous version. Restore **Save data → Earlier copies → Before 0.1.8** and compare the saves and settings. Reopen the app to check that it kept the first copy.
 6. Upload all nine packages to a draft release. Keep the [expected filenames](../blood/pkg/home/releases.blood) and verify every upload before publishing. The Message Board ignores drafts and incomplete uploads. Check the published notice from an older build that supports updates.

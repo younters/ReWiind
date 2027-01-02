@@ -97,4 +97,6 @@ node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 
 For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. With `--code-at wanted`, each piece of a large game comes when the game gets to it. The capture is the same either way, and for every field.
 
+To compare a `--play` build with `rewiind play --play` on the desktop, add `--config FILE` with a file that contains `{"play": true}`. Without it, the check runs the build with Play’s settings off.
+
 For details on how the module talks to JavaScript and the desktop runtime, see the [host interface](wasm-host-abi.md).
