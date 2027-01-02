@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import arithmetic
 import graphics
 import program
 from graphics import OUT, ROOT, VIDEO, PERIOD, cases
@@ -519,6 +520,8 @@ def one(exe, case, tolerance, keep):
         apart = 100 * abs(counts[0] - counts[1]) // max(1, *counts)
         if label != "gates":
             found.append(("samples", 0, abs(counts[0] - counts[1]), apart, max(counts)))
+        if getattr(p, "whole", False) and renderer["fallbacks"]:
+            return label, found, why, "not all of it is drawn on the GPU"
         stops = [r["stop"] for r in reports]
         return label, found, why, "" if stops[0] == stops[1] else f"stops {stops}"
 
@@ -539,12 +542,15 @@ if __name__ == "__main__":
     tame(), shaders.states(args.count)
     Scene.__init__, Scene.gx, Scene.pixel, Scene.write = plain
     shaders.textures(args.count)
+    for group in arithmetic.SCENES:
+        group()
+    arithmetic.programs(args.count)
     chosen = [(label, p, PERIOD * 200) for label, p, _, _, stop in cases if stop == "returned" and args.only in label and getattr(p, "frames", None)]
     total, bad, frames = Counter(), 0, 0
     (ROOT / "target").mkdir(exist_ok=True)
     with ThreadPoolExecutor(args.jobs) as pool:
-        for label, found, why, error in pool.map(lambda c: one(args.exe.resolve(), c, args.tolerance, args.keep and args.keep.resolve()), chosen):
-            wrong = [f"{i} ({form:x}): {n} of {size}, most {most}" for i, form, n, most, size in found if n > max(2, args.share * size)]
+        for (label, p, _), (_, found, why, error) in zip(chosen, pool.map(lambda c: one(args.exe.resolve(), c, args.tolerance, args.keep and args.keep.resolve()), chosen)):
+            wrong = [f"{i} ({form:x}): {n} of {size}, most {most}" for i, form, n, most, size in found if n > (0 if getattr(p, "exact", False) else max(2, args.share * size))]
             total.update(why)
             frames += max(0, len(found) - 1)
             bad += bool(wrong or error)

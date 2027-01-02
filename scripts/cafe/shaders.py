@@ -84,19 +84,19 @@ class Scene(Guest):
         self.write(CORNERS, *[bits(v) for v in rows])
         self.gx("SetAttribBuffer", 0, 64 * 64, 64, CORNERS)
 
-    def vertex(self, *extra, streams=0, control=0, tail=()):
-        body = [CALL, *extra, *[export(2, i, i + 2) for i in range(3)], position(1), *tail]
-        self.write(VERTEX, pairs(*body))
+    def vertex(self, *extra, streams=0, control=0, tail=(), whole=(), at=VERTEX, registers=8):
+        body = [*whole] or [CALL, *extra, *[export(2, i, i + 2) for i in range(3)], position(1), *tail]
+        self.write(at, pairs(*body))
         record = [0] * 77
-        record[0], record[2], record[3:5] = 8, 2 << 1, [1, 0xFF090807]
+        record[0], record[2], record[3:5] = registers, 2 << 1, [1, 0xFF090807]
         record[14], record[15:21] = control, [0xFFFFFFFF, 4, 3, 4, 5, 6]
-        record[49], record[52:55], record[68:73] = streams, [8 * len(body), VERTEX, 0], [1, 16, 16, 16, 16]
+        record[49], record[52:55], record[68:73] = streams, [8 * len(body), at, 0], [1, 16, 16, 16, 16]
         self.write(VS, *record), self.gx("SetVertexShader", VS)
 
-    def pixel(self, *body, inputs=(7, 8, 9), place=0, facing=0, targets=1, control=0, enabled=None, masks=0xFFFFFFFF, read_depth=0):
+    def pixel(self, *body, inputs=(7, 8, 9), place=0, facing=0, targets=1, control=0, enabled=None, masks=0xFFFFFFFF, read_depth=0, registers=8):
         self.write(PIXEL, pairs(*body))
         record = [0] * 58
-        record[0], record[1], record[2:5] = 8, 2 * targets, [len(inputs) | place, facing, len(inputs)]
+        record[0], record[1], record[2:5] = registers, 2 * targets, [len(inputs) | place, facing, len(inputs)]
         record[5:5 + len(inputs)] = inputs
         record[37:41] = masks, (1 << targets) - 1 if enabled is None else enabled, control, read_depth
         record[41:43] = 8 * len(body), PIXEL
