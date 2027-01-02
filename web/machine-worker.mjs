@@ -389,8 +389,12 @@ function host(run) {
                 return 0;
             }
             if (kind === 18) {
-                const view = decoder.decode(bytes);
-                if (view !== run.together.told) postMessage({ type: "together", view: JSON.parse(run.together.told = view) });
+                const text = decoder.decode(bytes);
+                if (text === run.together.told) return 0;
+                const view = JSON.parse(run.together.told = text);
+                if (view.apart && !run.together.apart) console.info("together: main memory is not the same everywhere. The graphics hardware may differ, so the game goes on.");
+                run.together.apart = view.apart;
+                postMessage({ type: "together", view });
                 return 0;
             }
             if (kind === 16) {

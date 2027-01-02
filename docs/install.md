@@ -139,7 +139,13 @@ Everybody plays with the host’s saves of that game. On the Wii that includes t
 
 Each computer runs the whole game, and only controller input travels. A press takes a little longer to count than usual, and ReWiind shows that delay before you start. If one computer is too slow for the game or a connection stalls, everybody waits for it. Players connect directly where their networks allow it, so they can see each other’s internet address. Otherwise the [room service](web-demo.md#how-the-demo-works) passes the input on, which is slower and has a daily limit.
 
-Each computer also draws the game with its own graphics processor. Some games read back what was drawn and decide with it, for example whether something hides the sun. Different graphics processors round such values differently, so in those games the copies can drift apart. ReWiind compares them while you play, and ends the session with a message if they no longer match.
+Each computer also draws the game with its own graphics processor, and different ones round some pixels differently. ReWiind compares the copies while you play:
+
+- The processor’s registers, the console’s time, everybody’s input and the sound memory always have to match. If they don’t, the session ends with a message. That can happen in games that read back pictures and decide with them, for example whether something hides the sun.
+- Main memory has to match between computers with the same graphics processor. Between different ones, and with a browser, a difference there is noted in the log and the game goes on.
+- Memory that a drawn picture was copied to is left out. In the games we tested, that was between 1.3 and 2.7 MB. The most was about a tenth of a GameCube’s main memory.
+
+Playing together is tested with two copies on one Mac, between a Mac and a Raspberry Pi 5, and between the app and Chrome on one Mac. It isn’t tested yet on Windows or on Linux computers with Intel or AMD processors.
 
 If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host. The same happens when a computer gets another network address in the middle of a game, for example by changing from Wi‑Fi to a cable.
 
