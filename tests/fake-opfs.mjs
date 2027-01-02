@@ -1,5 +1,6 @@
 // An in-memory origin private file system for Node tests. `file.fail` injects the errors a full
-// or failing disk gives: { write: bytesStillAccepted, truncate: true, flush: flushesStillGood }.
+// or failing disk gives: { write: bytesStillAccepted, truncate: true, flush: flushesStillGood,
+// grow: true }.
 
 const quota = () => new DOMException("No space left", "QuotaExceededError");
 const missing = () => new DOMException("missing", "NotFoundError");
@@ -11,6 +12,8 @@ export class FakeFile {
     time = ++clock;
     locked = false;
     written = 0;
+    // The largest size that it was asked to have.
+    most = 0;
     fail = {};
     constructor(name) { this.name = name; }
     async getFile() { return new File([this.data.slice()], this.name, { lastModified: this.time }); }
@@ -38,8 +41,15 @@ export class FakeFile {
         if (this.locked) throw new DOMException("locked", "NoModificationAllowedError");
         this.locked = true;
         const file = this;
+        // The most bytes that the file had since it was opened. In Safari more need the page (`pageBusy`).
+        let room = file.data.length;
         const resize = size => {
             if (size === file.data.length) return;
+            if (size > room) {
+                if (file.fail.grow) throw quota();
+                if (file.pageBusy) throw new Error("this waits for the page");
+                room = size;
+            }
             const next = new Uint8Array(size);
             next.set(file.data.subarray(0, size));
             file.data = next;
@@ -63,6 +73,7 @@ export class FakeFile {
                 return count;
             },
             truncate(size) {
+                file.most = Math.max(file.most, size);
                 if (file.fail.truncate) throw quota();
                 resize(size);
             },
@@ -98,7 +109,7 @@ export class FakeFolder {
 export function installOpfs() {
     const root = new FakeFolder();
     Object.defineProperty(globalThis, "navigator", {
-        configurable: true, value: { storage: { getDirectory: async () => root } },
+        configurable: true, value: { storage: { getDirectory: async () => root, estimate: async () => ({ quota: 1e10, usage: 0 }) } },
     });
     return root;
 }

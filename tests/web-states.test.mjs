@@ -3,7 +3,7 @@ import test from "node:test";
 import { BLOCK } from "../web/disc-cache.mjs";
 import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED, pageWorkers } from "../web/shared.mjs";
 import { allocateHidRing } from "../web/hid-ring.mjs";
-import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
+import { hasKeptPlace, memoryStates, openAlone, openStates } from "../web/states.mjs";
 import { openStorage } from "../web/storage.mjs";
 import { decodeStorage } from "../web/storage-format.mjs";
 import { FakeFolder, installOpfs, slotFile } from "./fake-opfs.mjs";
@@ -355,26 +355,35 @@ test("quitting stores the game's last save, and no place without it", async () =
 });
 
 test("a closing page is answered at once, also during a start and after leaving", async () => {
-    const { root, states } = await withResume();
-    const page = await launch(root, { manifest: { ...build, site: true } });
-    const quit = () => { page.send({ type: "state", op: "quit" }); };
+    const launched = async () => {
+        const { root, states } = await withResume();
+        const page = await launch(root, { manifest: { ...build, site: true } });
+        // How often it has answered right after the question.
+        const quit = () => {
+            page.send({ type: "state", op: "quit" });
+            return page.left();
+        };
+        return { page, states, quit };
+    };
+    const early = await launched();
     try {
-        const starting = page.start();
-        quit();
-        const answers = page.left();
-        await starting;
-        assert.equal(answers, 1);
-        assert.deepEqual(page.fake.loaded, [state(1)]);
-        quit();
-        assert.equal(page.left(), 2);
-        await page.send({ type: "home" });
-        page.fake.state = () => state(7);
-        quit();
-        assert.equal(page.left(), 3);
+        early.page.start().catch(() => { /* its files are closed */ });
+        assert.equal(early.quit(), 1);
     } finally {
-        await page.close();
+        await early.page.close();
     }
-    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+    assert.deepEqual(await bytesOf(early.states, "resume"), state(1));
+
+    const late = await launched();
+    try {
+        await late.page.start();
+        await late.page.send({ type: "home" });
+        late.page.fake.state = () => state(7);
+        assert.equal(late.quit(), 1);
+    } finally {
+        await late.page.close();
+    }
+    assert.deepEqual(await bytesOf(late.states, "resume"), state(9));
 });
 
 test("a state that was loaded and never followed is kept, not loaded again", async () => {
@@ -639,4 +648,105 @@ test("a disc whose reader does not start ends the start with a message", async t
         assert.equal(!!reader.ended, !works);
         await page.close();
     }
+});
+
+test("a page that is left closes its files, so that the next one has them at once", async () => {
+    const { root, dir, states, folder } = await open();
+    await states.writeState("resume", state(1));
+    const page = await launch(root);
+    await page.start();
+    page.pause();
+    const files = ["storage-a", "storage-b"].map(name => dir.children.get(name)).concat(["resume.ppstate", "resume.b.ppstate"].map(name => folder.children.get(name)));
+    assert.ok(files.every(file => file.locked));
+    await page.send({ type: "state", op: "quit" });
+    assert.ok(files.every(file => !file.locked));
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+    assert.equal(page.left(), 1);
+    await page.close();
+});
+
+test("in Safari a page that closes needs no more room for its files", async () => {
+    const { root, dir, states, folder } = await open();
+    navigator.userAgent = "Mozilla/5.0 (iPad; CPU OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/604.1";
+    const files = () => ["storage-a", "storage-b"].map(name => dir.children.get(name)).concat(["resume.ppstate", "resume.b.ppstate"].map(name => folder.children.get(name)));
+    // Each time the place goes to the other file.
+    for (const fill of [3, 4, 5]) {
+        const page = await launch(root);
+        page.fake.state = () => state(fill, 2e5);
+        await page.start();
+        page.pause();
+        page.fake.card = new Uint8Array(1e5).fill(fill);
+        for (const file of files()) file.pageBusy = true;
+        await page.send({ type: "state", op: "quit" });
+        for (const file of files()) file.pageBusy = false;
+        await page.close();
+        assert.equal((await bytesOf(states, "resume"))?.at(-1), fill);
+        const storage = await openStorage("demo", "demo", build);
+        assert.equal(storage.card?.at(-1), fill);
+        storage.close();
+    }
+});
+
+test("in Safari little space is left to the saves, and the game goes on without room for a place", async () => {
+    const { root, dir, states, folder } = await open();
+    await states.writeState("resume", state(1));
+    navigator.userAgent = "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/604.1";
+    const ample = navigator.storage.estimate;
+    const files = ["resume.ppstate", "resume.b.ppstate"];
+    for (const [estimate, reserves] of [[async () => ({ quota: 1e9, usage: 9e8 }), false], [async () => { throw new TypeError("none"); }, false], [ample, true]]) {
+        navigator.storage.estimate = estimate;
+        (await states.stateWriter("resume")).close();
+        assert.equal(files.some(name => folder.children.get(name).most > 1e6), reserves);
+    }
+    // The disk is full although the browser says otherwise.
+    for (const name of ["storage-a", "storage-b"]) (await dir.getFileHandle(name, { create: true })).fail.grow = true;
+    for (const name of files) folder.children.get(name).fail.grow = true;
+    const page = await launch(root);
+    await page.start();
+    page.pause();
+    assert.ok(page.messages.some(own => own.type === "running"));
+    assert.ok(!page.messages.some(own => own.type === "notice"));
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(1));
+});
+
+test("a file with room that was left behind is no place, and no end of the saves", async () => {
+    const { root, dir, states, folder } = await open();
+    const room = (file, size) => { const next = new Uint8Array(size); next.set(file.data); file.data = next; };
+    // The process ended between the two steps of reserving: in the file that the writer takes when there is no place.
+    room(await folder.getFileHandle("resume.b.ppstate", { create: true }), 1e5);
+    await folder.getFileHandle("resume.ppstate", { create: true });
+    assert.equal(await states.readState("resume"), undefined);
+    for (const fill of [1, 2, 3]) {
+        await states.writeState("resume", state(fill));
+        const files = ["resume.ppstate", "resume.b.ppstate"].map(name => folder.children.get(name));
+        const other = files.find(file => file.data.at(-30) !== fill);
+        room(other, other.data.length + 1e5);
+        assert.deepEqual(await bytesOf(states, "resume"), state(fill));
+    }
+    for (const fill of [4, 5]) {
+        const storage = await openStorage("demo", "demo", build);
+        assert.equal(storage.card?.at(-1), fill === 4 ? undefined : 4);
+        storage.setCard(new Uint8Array(100).fill(fill));
+        storage.commit();
+        storage.close();
+        for (const name of ["storage-a", "storage-b"]) {
+            const file = dir.children.get(name);
+            if (file.data.length) room(file, file.data.length + 1e5);
+        }
+    }
+    const storage = await openStorage("demo", "demo", build);
+    assert.equal(storage.card.at(-1), 5);
+    storage.close();
+});
+
+test("a file that another page has open is waited for, whatever the browser calls it", async () => {
+    for (const name of ["NoModificationAllowedError", "InvalidStateError"]) {
+        let tries = 0;
+        const handle = {};
+        assert.equal(await openAlone({ createSyncAccessHandle: async () => { if (++tries < 3) throw new DOMException("held", name); return handle; } }), handle);
+        assert.equal(tries, 3);
+    }
+    await assert.rejects(openAlone({ createSyncAccessHandle: async () => { throw new DOMException("gone", "NotFoundError"); } }), { name: "NotFoundError" });
 });
