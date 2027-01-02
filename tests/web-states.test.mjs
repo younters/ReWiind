@@ -303,6 +303,18 @@ test("quitting keeps the new place, and the next launch resumes it", async () =>
     await page.close();
 });
 
+test("the place's files are waited for when the page before still has them", async () => {
+    const { root, states } = await withResume();
+    const before = await states.stateWriter("resume");
+    setTimeout(() => { before.write(state(5)); before.close(); }, 120);
+    const page = await launch(root, { resume: false });
+    assert.ok(!page.messages.some(m => m.type === "notice"));
+    await page.start();
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
 test("quitting stores the game's last save, and no place without it", async () => {
     const { root, dir, states } = await withResume();
     const saved = async () => decodeStorage("demo", (await dir.getFileHandle("storage-b")).data)?.state.card;
