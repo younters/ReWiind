@@ -50,7 +50,9 @@ async function need(job) {
 }
 
 self.onmessage = ({ data }) => {
-    if (data.disc) {
+    if (data.port) {
+        data.port.onmessage = self.onmessage;
+    } else if (data.disc) {
         disc = data.disc;
         shared = views(data.buffer);
     } else if (data.need) {

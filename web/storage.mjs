@@ -1,5 +1,5 @@
 import { encoder } from "./machine.mjs";
-import { memoryStates, openStates } from "./states.mjs";
+import { memoryStates, openAlone, openStates } from "./states.mjs";
 import {
     applyChanges, changesJson, decodeStorage, emptyState, encodeFrame, encodeSnapshot, maxSlotBytes, packWii, slotNames,
 } from "./storage-format.mjs";
@@ -79,7 +79,7 @@ export async function openStorage(scope, settingsScope, build) {
     try {
         for (const [index, name] of slotNames.entries()) {
             const file = await dir.getFileHandle(name, { create: true });
-            const slot = await file.createSyncAccessHandle();
+            const slot = await openAlone(file);
             slots.push(slot);
             const size = slot.getSize();
             if (!size) continue;

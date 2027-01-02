@@ -126,6 +126,33 @@ You can adjust volume, picture size and resolution right on HOME. For other sett
 
 ReWiind asks the desktop to keep the display awake during active play. Pausing the game, switching to another app, minimizing the window or returning to the library lets the desktop’s usual idle timer take over.
 
+## Play together
+
+You can play a game with up to three friends over the internet. Everybody needs ReWiind, or the [web demo](https://rewiind.pages.dev/), and their own copy of the same disc. All players need the same version of ReWiind, and have to build the game again after an update. ReWiind says so before the game starts if something differs.
+
+1. Right-click the game in the library to open its page. Choose **Play together**, then **Start**.
+2. Choose **Copy link** and send the link to your friends. Keep it between you, since whoever has it can join.
+3. Friends with the app copy the link, open **Play together** on any game and choose **Join**. In a browser, they open the link.
+4. Once everybody is there, choose **Start**. The host is player 1, and the others follow in the order they joined.
+
+Everybody plays with the host’s saves. For a Wii game, the friends’ computers get the saves of that game and the host’s Miis with their names. For a GameCube game, they get the host’s whole memory card in Slot A, with the saves of all games on it, and the one in Slot B if there is one. The friends’ own saves stay as they are. The friends keep nothing.
+
+When the host leaves, or the game ends because something went wrong, ReWiind asks the host whether to keep what was saved. If the host closes the window or the browser tab or quits ReWiind instead, it’s kept. Before the host’s saves change, the app makes a copy of them. To go back, open **Save data → Earlier copies** and choose the newest **Before restore**. If the progress can’t be loaded, the host’s saves stay as they were, and a message says which folder has the progress.
+
+Each computer runs the whole game, and only controller input travels. A press takes a little longer to count than usual, and ReWiind shows that delay before you start. If one computer is too slow for the game or a connection stalls, everybody waits for it. Players connect directly where their networks allow it, so they can see each other’s internet address. Otherwise the [room service](web-demo.md#how-the-demo-works) passes the input on, which is slower and has a daily limit.
+
+Each computer also draws the game with its own graphics processor, and different ones round some pixels differently. ReWiind compares the copies while you play:
+
+- The processor’s registers, the console’s time, everybody’s input and the sound memory always have to match. If they don’t, the session ends with a message. That can happen in games that read back pictures and decide with them, for example whether something hides the sun.
+- Main memory has to match between computers with the same graphics processor. Between different ones, and with a browser, a difference there is noted in the log and the game goes on. A browser also keeps some unused results of calculations at other moments, which the console’s system stores.
+- Memory that a drawn picture was copied to is left out. In the games we tested, that was between 1.3 and 2.7 MB. The most was about a tenth of a GameCube’s main memory.
+
+Playing together is tested with two copies on one Mac, between a Mac and a Raspberry Pi 5, and between the app and Chrome on one Mac. It isn’t tested yet on Windows or on Linux computers with Intel or AMD processors.
+
+If a player’s computer or connection drops out, the others wait for a few seconds. Then the game goes on without that player, or ends if it was the host. The same happens when a computer gets another network address in the middle of a game, for example by changing from Wi‑Fi to a cable.
+
+Save states, **Reset** and syncing a new Remote don’t work while you play together. Neither does MotionPlus. Opening ReWiind’s HOME menu in the app pauses the game for everybody.
+
 ## Display settings
 
 Open **Settings → Display** in the library to change the defaults. To adjust one title, launch it from the library, open **HOME → Settings → Display** and choose **This game** under **Save settings for** before changing anything.

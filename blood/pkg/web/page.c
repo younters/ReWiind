@@ -117,6 +117,10 @@ static uint64_t run;
 uint64_t rewiind_web_run(void) { return run; }
 void rewiind_web_keep_run(uint64_t handle) { run = handle; }
 
+static uint64_t meeting;
+uint64_t rewiind_web_meeting(void) { return meeting; }
+void rewiind_web_keep_meeting(uint64_t handle) { meeting = handle; }
+
 static uint64_t letter;
 uint64_t rewiind_web_letter(void) { return letter; }
 void rewiind_web_keep_letter(uint64_t handle) { letter = handle; }
@@ -138,5 +142,6 @@ uint64_t rewiind_web_unbound_address(void) { return (uint64_t)(uintptr_t)rewiind
 // Builds with profiled tiers let the page compile the direct functions early.
 extern void warm_direct_regions(void) __attribute__((weak));
 void EXPORT(rewiind_warm_profile)(void) { if (warm_direct_regions) warm_direct_regions(); }
+int EXPORT(rewiind_has_warm_profile)(void) { return warm_direct_regions != 0; }
 
 #endif

@@ -1,5 +1,5 @@
 // The same imports are used by Node and the dedicated browser worker.
-import { samePair } from "./code-loader.mjs";
+import { markOf, samePair } from "./code-loader.mjs";
 import { INPUT_ENTRY_BYTES } from "./shared.mjs";
 const decode = new TextDecoder();
 export const encoder = new TextEncoder();
@@ -20,6 +20,8 @@ export async function instantiate(module, files, options, host = {}) {
     // Let the module choose one storage representation. Building both can cost
     // hundreds of megabytes for a Wii library.
     const sideFile = id => {
+        // Packets of a session over the network, as they come.
+        if (id === -7) return packets;
         if (!sideFiles.has(id)) {
             if (id === -6) sideFiles.set(id, host.wiiRecords);
             if (id === -2) sideFiles.set(id, host.wii ?? new Uint8Array());
@@ -27,7 +29,7 @@ export async function instantiate(module, files, options, host = {}) {
         return sideFiles.get(id);
     };
     let memory;
-    let error, observation;
+    let error, observation, packets = new Uint8Array();
     const bytes = (address, length) => new Uint8Array(memory.buffer, address >>> 0, length);
     const read = (id, offset, output) => {
         const position = Number(offset);
@@ -72,17 +74,35 @@ export async function instantiate(module, files, options, host = {}) {
             ...machineSessionStubs,
         },
     };
+    const mark = markOf(module);
     let { exports } = await WebAssembly.instantiate(module, imports);
     memory = exports.memory;
+    let shared;
     const checked = status => {
         if (status === -2) throw new DiscError(error ?? "Disc verification failed");
         if (status < 0) throw new Error(error ?? "Machine stopped");
         return status;
     };
+    // A session of several players (docs/wasm-host-abi.md): `exchange` takes the packets that came and has those to send and how it
+    // stands go out as kinds 17 and 18.
+    const together = {
+        open: () => checked(exports.rewiind_together_open()),
+        exchange(bytes = new Uint8Array()) {
+            packets = bytes;
+            try { return checked(exports.rewiind_together_exchange()); } finally { packets = new Uint8Array(); }
+        },
+        view: () => checked(exports.rewiind_together_view()),
+        begin: () => checked(exports.rewiind_together_command(0, 0)),
+        leave: () => checked(exports.rewiind_together_command(1, 0)),
+        lose: peer => checked(exports.rewiind_together_command(2, peer)),
+    };
+    if (host.meet) await host.meet(together);
     checked(exports.rewiind_init());
     sideFiles.clear();
     return {
-        step: () => !!checked(exports.rewiind_step()),
+        /** 0 at the end of the game, 2 while a session waits for the others, and 3 once it ended. */
+        step: () => checked(exports.rewiind_step()),
+        together,
         finish: () => checked(exports.rewiind_command(0)),
         save: () => checked(exports.rewiind_command(1)),
         report: () => checked(exports.rewiind_command(2)),
@@ -112,13 +132,42 @@ export async function instantiate(module, files, options, host = {}) {
             }
         },
         // Goes on with `code`, the second file of a Play build, which has all functions (docs/web.md). Everything of
-        // the run is in the memory. Not during a step. After a failure the run goes on as before.
+        // the run is in the memory, so that nothing here keeps the first file. Not during a step. After a failure the run
+        // goes on as before.
         complete: async code => {
-            if (!samePair(module, code)) throw new Error("The code belongs to another build of the game.");
+            if (!samePair(mark, code)) throw new Error("The code belongs to another build of the game.");
             const all = await WebAssembly.instantiate(code, { rewiind: { ...imports.rewiind, memory } });
             all.exports.rewiind_complete();
             exports = all.exports;
         },
+        // The regions of a large game that it wanted since the last call and that have no function yet.
+        wanted: () => {
+            const regions = [];
+            for (let region; (region = exports.rewiind_wanted());) regions.push(region);
+            return regions;
+        },
+        // Puts packs of a large game's code in, each `{ module, regions }`. Not during a step. What fails stays away,
+        // and the game goes on without it.
+        bring: packs => {
+            shared ??= { memory, ...Object.fromEntries(Object.entries(exports)
+                .filter(([name]) => name.startsWith("pack.")).map(([name, own]) => [name.slice(5), own])) };
+            let failed;
+            for (const { module: pack, regions } of packs) {
+                try {
+                    if (!samePair(mark, pack)) throw new Error("The code belongs to another build of the game.");
+                    new WebAssembly.Instance(pack, { pack: shared });
+                    for (let i = 0; i < regions.length; i += 2) exports.rewiind_arrived(regions[i], regions[i + 1]);
+                } catch (error) {
+                    failed = error;
+                }
+            }
+            exports.rewiind_settle();
+            if (failed) throw failed;
+        },
+        // Whether the build had a profile, whose code a worker can warm.
+        warms: () => !!exports.rewiind_has_warm_profile(),
+        // How large the picture is drawn, and whether the game thinks that the television is wide.
+        picture: () => ({ scale: Number(exports.rewiind_metric(8)), wide: Number(exports.rewiind_metric(9)) === 1 }),
         memoryBytes: () => memory.buffer.byteLength,
         metric: index => Number(exports.rewiind_metric(index)),
         // Real Remotes by player slot for the page's menus (older builds lack the exports).

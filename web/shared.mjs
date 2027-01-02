@@ -16,7 +16,9 @@ export const PERIOD_US = 12;
 // seen), core buttons, pointer x and y in millionths of the picture (the worker writes them).
 export const REAL_REMOTES = 13;
 export const REAL_REMOTE_WORDS = 4;
-export const CONTROL_WORDS = REAL_REMOTES + 4 * REAL_REMOTE_WORDS;
+// Goes up once the worker has done what it does when the page closes.
+export const LEFT = REAL_REMOTES + 4 * REAL_REMOTE_WORDS;
+export const CONTROL_WORDS = LEFT + 1;
 // Spec 06 section 7.1: GameCube ports 1-4, then Wii Remotes 1-4.
 export const INPUT_ENTRY_BYTES = 53;
 export const INPUT_BYTES = 8 * INPUT_ENTRY_BYTES;
@@ -25,6 +27,9 @@ export const AUDIO_SLOTS = 4096;
 // One slot contains a sequence stamp, rate and eight packed guest pairs.
 export const BLOCK_WORDS = 10;
 export const AUDIO_WORDS = 1 + AUDIO_SLOTS * BLOCK_WORDS;
+
+// Each step of a start with the time of day, for the browser's console. The last one tells where a start hangs.
+export const startStep = name => console.info(`Start ${new Date().toISOString().slice(11, 23)}: ${name}`);
 
 // Track the display's refresh period from animation-frame intervals in ms, at
 // any rate from 30 to 240 Hz. Intervals near the estimate refine it and raise
@@ -163,4 +168,72 @@ export const pageSettings = ["remote_extensions", "swing_strength"];
 export function remoteExtensions(settings) {
     const saved = settings.remote_extensions;
     return [1, 2, 3, 4].map(number => saved?.[number] === "none" ? "none" : "nunchuk");
+}
+
+// In Firefox a worker that makes another one can stand still for good, so the page makes the workers that the machine's worker needs.
+// The first message goes with the request, since it can hold shared memory or a module. Later ones go by a port, so that a game that
+// waits for its disc doesn't wait for a busy page. Answers come through the page.
+
+/** In the machine's worker: stands for a worker of its own. */
+export class PageWorker {
+    static #all = new Map();
+    static #last = 0;
+    #id = ++PageWorker.#last;
+    #file;
+    #asked = false;
+    #port;
+
+    constructor(file) {
+        this.#file = file;
+        PageWorker.#all.set(this.#id, this);
+    }
+
+    postMessage(message) {
+        if (!this.#asked) {
+            this.#asked = true;
+            postMessage({ type: "page-worker", id: this.#id, file: this.#file, message });
+            return;
+        }
+        if (!this.#port) {
+            const { port1, port2 } = new MessageChannel();
+            this.#port = port1;
+            postMessage({ type: "page-worker", id: this.#id, port: port2 }, [port2]);
+        }
+        this.#port.postMessage(message);
+    }
+
+    terminate() {
+        if (!PageWorker.#all.delete(this.#id)) return;
+        this.#port?.close();
+        postMessage({ type: "page-worker", id: this.#id, end: true });
+    }
+
+    /** What the page says of one of them. */
+    static hear({ id, event, data }) {
+        PageWorker.#all.get(id)?.[event]?.({ data, message: data, preventDefault() {} });
+    }
+}
+
+/** In the page: takes what the `PageWorker`s of the machine's worker ask for. */
+export function pageWorkers(machine) {
+    const all = new Map();
+    return ({ id, file, message, port, end }) => {
+        if (end) {
+            all.get(id)?.terminate();
+            all.delete(id);
+        } else if (port) {
+            all.get(id)?.postMessage({ port }, [port]);
+        } else {
+            const own = new Worker(new URL(file, import.meta.url), { type: "module" });
+            const tell = (event, data) => machine.postMessage({ type: "page-worker", id, event, data });
+            own.onmessage = ({ data }) => tell("onmessage", data);
+            own.onmessageerror = () => tell("onmessageerror");
+            own.onerror = event => {
+                event.preventDefault?.();
+                tell("onerror", event.message);
+            };
+            all.set(id, own);
+            own.postMessage(message);
+        }
+    };
 }

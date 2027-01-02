@@ -56,7 +56,24 @@ The optimized version of a large game can take seconds to load. So a library has
 | `rewiind-game-play-start.wasm` | The runtime, the game’s tables and up to 32 MB of its code |
 | `rewiind-game-play-code.wasm` | The runtime and all of the game’s code |
 
-The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. Until then, the interpreter runs any code that the first file lacks. Both files have the same mark, and the player refuses a second file from another build. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
+The game starts with the first file while a [worker](../web/code-worker.mjs) loads and compiles the second. The [player](../web/machine.mjs) then switches to it between two slices. Both use the same memory, so the game goes on where it was. The page then lets go of the first file, and a new start gets it from the browser’s cache. Until the switch, the interpreter runs any code that the first file lacks. Both files have the same mark, and the player refuses a second file from another build. If the second file doesn’t load, the game goes on slowly and the page says so. A game with less code has only the first file.
+
+If the first file lacks more than 100 MB of code, one file with all of it would take too much time and memory. Such a game has a `packs` folder in its place.
+
+| File | Contents |
+| --- | --- |
+| `packs/1.bin`, `packs/2.bin` and so on | About 256 KB of the game’s code each, in pieces of about 32 KB, compressed with gzip |
+| `packs/index.bin` | Which parts of the game each piece has, where the piece is, and which pieces it calls |
+
+When the game gets to code that isn’t there, the interpreter runs it while a [worker](../web/pack-worker.mjs) gets its pack. The worker joins all pieces that are wanted at the same time into one WebAssembly module, which shares the first file’s memory, function table and globals. The player puts the module in between two slices. Pieces that these call go in as well once their pack is here.
+
+Once the game is past its start, the worker also downloads the other packs, the nearest first and up to 64 MB in a visit. A pack that the game waits for goes before these. The worker doesn’t download ahead if the browser is set to save data.
+
+The browser keeps the packs in its storage, so the next visit doesn’t ask for them again. A new build of the game replaces them. Without storage, which needs a secure address or `localhost`, or if it’s full, only the browser’s cache has them. Any web server can serve the files as they are, without special headers for the packs.
+
+The code that a game needs for its start and menus comes while it runs them, and by the first scene most of what that needs is there. If you resume in the middle of a game and this browser doesn’t have its packs yet, the game first runs slowly until they’re here. On a connection of 10 Mbit/s this can take around 10 seconds.
+
+Code that has run stays in memory until you close the page. With the largest game tried, the page took about 1.9 GB after five minutes in Chrome, and the browser’s graphics process another 0.6 GB. A phone or a computer with little memory may not manage such a game.
 
 The build [picks the code](../blood/pkg/recompiler/start_order.blood) for the first file by following calls and addresses from the game’s entry point. It doesn’t need to run the game.
 
@@ -78,7 +95,7 @@ Node.js can run the module and save a short capture. The second path is a filena
 node out/web/node-check.mjs "/path/to/disc.iso" out/capture --frames 60
 ```
 
-For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. The capture is the same for every field.
+For the optimized version in a library, run the `node-check.mjs` in the game’s folder with `--code-at FIELD`. It starts with the first file and switches to the second at that field. With `--code-at wanted`, each piece of a large game comes when the game gets to it. The capture is the same either way, and for every field.
 
 To compare a `--play` build with `rewiind play --play` on the desktop, add `--config FILE` with a file that contains `{"play": true}`. Without it, the check runs the build with Play’s settings off.
 

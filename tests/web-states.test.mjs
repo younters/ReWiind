@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, PAUSED } from "../web/shared.mjs";
+import { BLOCK } from "../web/disc-cache.mjs";
+import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED, pageWorkers } from "../web/shared.mjs";
 import { allocateHidRing } from "../web/hid-ring.mjs";
 import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
 import { openStorage } from "../web/storage.mjs";
@@ -157,10 +158,22 @@ Object.assign(globalThis, {
 let instances = 0;
 // Each worker's tick channel, closed with its page so that the test process can end.
 const channels = [];
-globalThis.MessageChannel = class extends MessageChannel {
-    constructor() {
-        super();
-        channels.push(this);
+// Node's own takes up to a thousand messages in a row, and with a tick each no timer gets its turn for seconds.
+globalThis.MessageChannel = class {
+    port1 = { postMessage: data => this.pass("port2", data), close: () => { this.closed = true; } };
+    port2 = { postMessage: data => this.pass("port1", data) };
+    waiting = [];
+    constructor() { channels.push(this); }
+    // As in the browser, what comes before anybody listens is kept.
+    pass(to, data) {
+        this.waiting.push([to, data]);
+        setImmediate(() => {
+            if (this.closed) return;
+            for (const [port, own] of this.waiting.splice(0)) {
+                if (this[port].onmessage) this[port].onmessage({ data: own });
+                else this.waiting.push([port, own]);
+            }
+        });
     }
 };
 
@@ -179,7 +192,8 @@ async function until(condition) {
 async function launch(root, { resume = true, earlier = false, autoResume = true, offline = false, refuse = false, manifest = build } = {}) {
     const messages = [];
     const fake = globalThis.fakeMachine = { stops: [], loaded: [], refuse, state: () => state(9) };
-    globalThis.postMessage = message => messages.push(message);
+    const helpers = pageWorkers({ postMessage: data => globalThis.self.onmessage({ data }) });
+    globalThis.postMessage = message => message.type === "page-worker" ? helpers(message) : messages.push(message);
     globalThis.fetch = async () => offline ? new Response("", { status: 503 })
         : new Response(moduleBytes, { headers: { "content-type": "application/wasm" } });
     await import(`../web/machine-worker.mjs?${++instances}`);
@@ -193,6 +207,8 @@ async function launch(root, { resume = true, earlier = false, autoResume = true,
     const statuses = () => messages.filter(m => m.type === "states-status").map(m => m.status);
     return {
         fake, messages, send, statuses,
+        /** How often the worker has told a closing page that it can go. */
+        left: () => Atomics.load(new Int32Array(control), LEFT),
         pause() { Atomics.store(new Int32Array(control), PAUSED, 1); },
         async start() {
             await send({ type: "start", files: [{ path: "demo.iso", file: new File(["test"], "demo.iso") }], options: { console: "GameCube" } });
@@ -299,6 +315,66 @@ test("quitting keeps the new place, and the next launch resumes it", async () =>
     await page.start();
     assert.deepEqual(page.fake.loaded, [state(9)]);
     await page.close();
+});
+
+test("the place's files are waited for when the page before still has them", async () => {
+    const { root, states } = await withResume();
+    const before = await states.stateWriter("resume");
+    setTimeout(() => { before.write(state(5)); before.close(); }, 120);
+    const page = await launch(root, { resume: false });
+    assert.ok(!page.messages.some(m => m.type === "notice"));
+    await page.start();
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
+test("quitting stores the game's last save, and no place without it", async () => {
+    const { root, dir, states } = await withResume();
+    const saved = async () => decodeStorage("demo", (await dir.getFileHandle("storage-b")).data)?.state.card;
+    let page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(5);
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await saved(), Uint8Array.of(5));
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+
+    page = await launch(root);
+    await page.start();
+    page.fake.card = Uint8Array.of(6);
+    page.fake.state = () => state(7);
+    const slots = await Promise.all(["storage-a", "storage-b"].map(name => dir.getFileHandle(name)));
+    for (const slot of slots) slot.fail.write = 0;
+    await page.send({ type: "state", op: "quit" });
+    assert.ok(!page.messages.some(m => m.type === "error"));
+    for (const slot of slots) slot.fail = {};
+    for (const stop of page.fake.stops) stop();
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
+});
+
+test("a closing page is answered at once, also during a start and after leaving", async () => {
+    const { root, states } = await withResume();
+    const page = await launch(root, { manifest: { ...build, site: true } });
+    const quit = () => { page.send({ type: "state", op: "quit" }); };
+    try {
+        const starting = page.start();
+        quit();
+        const answers = page.left();
+        await starting;
+        assert.equal(answers, 1);
+        assert.deepEqual(page.fake.loaded, [state(1)]);
+        quit();
+        assert.equal(page.left(), 2);
+        await page.send({ type: "home" });
+        page.fake.state = () => state(7);
+        quit();
+        assert.equal(page.left(), 3);
+    } finally {
+        await page.close();
+    }
+    assert.deepEqual(await bytesOf(states, "resume"), state(9));
 });
 
 test("a state that was loaded and never followed is kept, not loaded again", async () => {
@@ -418,7 +494,11 @@ function fakeWorkers(t) {
     const before = globalThis.Worker;
     globalThis.Worker = class {
         constructor() { made.push(this); }
-        postMessage() {}
+        posted = [];
+        postMessage(message) {
+            if (message.port) message.port.onmessage = ({ data }) => this.posted.push(data);
+            else this.posted.push(message);
+        }
         terminate() { this.ended = true; }
     };
     t.after(() => { globalThis.Worker = before; });
@@ -430,22 +510,98 @@ test("all code goes to the run that is there when it comes, not to a stopped one
     const made = fakeWorkers(t);
     const page = await launch(root, { manifest: twoFiles });
     Object.assign(page.fake, { machines: [], completed: [] });
+    let fetched = 0;
+    const get = globalThis.fetch;
+    globalThis.fetch = (...asked) => { fetched++; return get(...asked); };
     await page.start();
     await page.send({ type: "reset" });
     page.pause();
+    assert.equal(fetched, 0);
     assert.equal(page.fake.machines.length, 2);
     assert.equal(made.length, 1);
     const code = new WebAssembly.Module(moduleBytes);
     made[0].onmessage({ data: { module: code } });
     await until(() => page.messages.some(own => own.type === "complete"));
     assert.deepEqual(page.fake.completed, [[page.fake.machines[1], code]]);
-    // From now on a run starts with it.
+    // From now on a run starts with it. The first file is not kept, so a new start gets it from the browser's cache.
     await page.send({ type: "reset" });
     page.pause();
     await until(() => page.fake.completed.length === 2);
     assert.equal(page.fake.completed[1][0], page.fake.machines[2]);
     assert.equal(made.length, 1);
+    assert.equal(fetched, 1);
     await page.close();
+});
+
+test("packs come as the game gets to them, and a new start has them all before its first step", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: { ...build, playStart: "first", playPacks: "index", site: true } });
+    Object.assign(page.fake, { machines: [], brought: [], wanted: [4, 7], fields: 1 });
+    await page.start();
+    const [{ posted }] = made;
+    await until(() => posted.some(own => own.ahead));
+    assert.deepEqual(posted, [
+        { folder: "https://example.invalid/titles/demo/packs/", key: "index" }, { mark: "7" }, { want: [4, 7] }, { ahead: true },
+    ]);
+    for (const regions of [[4, 1], [7, 2]]) made[0].onmessage({ data: { module: {}, regions } });
+    await until(() => page.fake.brought.length);
+    await page.send({ type: "reset" });
+    await until(() => page.fake.brought.length === 2);
+    const [first, second] = page.fake.brought;
+    assert.deepEqual(first.slice(0, 2), [page.fake.machines[0], [[4, 1], [7, 2]]]);
+    assert.deepEqual(second, [page.fake.machines[1], [[4, 1], [7, 2]], 0]);
+    assert.equal(made.length, 1);
+    made[0].onmessage({ data: { late: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /on its way/);
+    // After a rebuild nothing more of this one comes, and a new start gets the files of the other one.
+    made[0].onmessage({ data: { failed: "built again", otherBuild: true } });
+    assert.match(page.messages.findLast(own => own.type === "notice").message, /didn't load.*built again/);
+    assert.ok(made[0].ended);
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(made.length, 2);
+    await page.close();
+});
+
+test("a run goes on when a new start cannot get the first file again", async t => {
+    const { root } = await open();
+    const made = fakeWorkers(t);
+    const page = await launch(root, { manifest: twoFiles });
+    Object.assign(page.fake, { machines: [], completed: [] });
+    await page.start();
+    made[0].onmessage({ data: { module: new WebAssembly.Module(moduleBytes) } });
+    await until(() => page.messages.some(own => own.type === "complete"));
+    const get = globalThis.fetch;
+    globalThis.fetch = async () => new Response("", { status: 503 });
+    const before = page.messages.findLast(own => own.type === "settings").settings;
+    for (const asked of [{ type: "reset" }, { type: "settings", settings: { widescreen: true } }]) {
+        page.messages.length = 0;
+        await page.send(asked);
+        assert.match(page.messages.find(own => own.type === "notice").message, /goes on as before.*HTTP 503/);
+        assert.ok(!page.messages.some(own => own.type === "error"));
+        assert.equal(page.fake.machines.length, 1);
+    }
+    assert.deepEqual(page.messages.findLast(own => own.type === "settings").settings, before);
+    globalThis.fetch = get;
+    await page.send({ type: "reset" });
+    page.pause();
+    assert.equal(page.fake.machines.length, 2);
+    await page.close();
+});
+
+test("only a build with a profile has a worker warm its code", async t => {
+    for (const warms of [false, true]) {
+        const { root } = await open();
+        const made = fakeWorkers(t);
+        const page = await launch(root, { manifest: { ...build, playModule: "play", site: true } });
+        Object.assign(page.fake, { warms, fields: 2150 });
+        await page.start();
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        page.pause();
+        assert.equal(made.length, Number(warms));
+        await page.close();
+    }
 });
 
 test("the game goes on without the rest of its code and says so", async t => {
@@ -463,4 +619,24 @@ test("the game goes on without the rest of its code and says so", async t => {
     assert.equal(page.fake.completed.length, 0);
     assert.ok(made.every(own => own.ended));
     await page.close();
+});
+
+test("a disc whose reader does not start ends the start with a message", async t => {
+    const made = fakeWorkers(t);
+    for (const works of [true, false]) {
+        const { root } = await open();
+        const page = await launch(root);
+        const started = page.send({ type: "start", disc: { url: "https://play.test/disc", length: 4 * BLOCK }, options: { console: "GameCube" } });
+        const reader = made.at(-1);
+        await until(() => reader.posted.length === 2);
+        assert.ok(reader.posted[0].disc && reader.posted[1].need.tell);
+        if (works) reader.onmessage({ data: {} });
+        else reader.onerror({});
+        await started;
+        page.pause();
+        assert.equal(page.messages.some(own => own.type === "running"), works);
+        assert.equal(page.messages.find(own => own.type === "served-disc-error")?.message, works ? undefined : "Could not start the served disc reader.");
+        assert.equal(!!reader.ended, !works);
+        await page.close();
+    }
 });

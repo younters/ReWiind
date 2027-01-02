@@ -36,6 +36,12 @@ Pairing needs an internet connection. The devices can use different Wi-Fi networ
 
 If you’re playing on the phone or tablet itself, hold it upright to see touch controls below the game. These controls work without pairing.
 
+## Play together
+
+Right-click a game to open its page and choose **Play together**. Send the link to up to three friends, who each need their own copy of the game on this site or in the [desktop app](install.md#play-together). They open the link, and you start the game once they’re there. Keep the tab visible while you play, because browsers slow hidden tabs down and everybody waits for the slowest player.
+
+The [installation guide](install.md#play-together) explains whose saves the game uses and what the players can see of each other.
+
 ## How the demo works
 
 The browser needs WebGPU, shared memory, service workers and the origin private file system (OPFS). Some private browsing modes disable storage or service workers.
@@ -53,6 +59,8 @@ The browser needs WebGPU, shared memory, service workers and the origin private 
 The QR code opens `/remote`. Each tab creates a room with a random 128-bit ID and separate secrets for the host and phones. The phone secret goes after the `#` in the link, so the browser leaves it out of the page request. WebRTC uses `stun.cloudflare.com` to discover public addresses.
 
 The `rewiind-rooms` Worker runs each [room](../web/demo/server/rooms/rooms.mjs) as a Cloudflare Durable Object. It forgets a disconnected phone after a minute and removes an empty room after half an hour.
+
+A game with friends meets in a room too. The secret after the `#` in the link is different from a phone’s. The room passes on what the browsers need for a direct WebRTC connection, and the input itself if there is no direct way.
 
 ## Build and deploy
 
