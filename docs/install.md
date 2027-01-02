@@ -1,6 +1,6 @@
 # Installing ReWiind
 
-Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.7-preview.8).
+Choose your system on the [preview downloads page](https://github.com/younters/ReWiind/releases/tag/v0.1.8-preview.9).
 
 Already have ReWiind? See [how to update](#updating-rewiind) and [how to keep a separate copy of your saves](#saves-and-recovery).
 
@@ -18,11 +18,13 @@ Download the Linux `.tar.gz` for your processor. On Arch, install the dependenci
 sudo pacman -S --needed clang lld curl ca-certificates xdg-utils gtk3 sdl3 vulkan-icd-loader wayland librsvg hicolor-icon-theme fontconfig freetype2 harfbuzz xz zlib
 ```
 
+On ARM64, `clang` and `lld` are optional but recommended. ReWiind compiles and links games itself, and only needs them in the rare case that its own compiler can’t handle part of a game. It tells you when that happens.
+
 From the download folder, extract the archive and launch ReWiind. These commands are for ARM64. On Intel or AMD, replace `arm64` with `x86_64`.
 
 ```sh
-tar -xzf ReWiind-0.1.7-linux-arm64.tar.gz
-cd ReWiind-0.1.7-linux-arm64
+tar -xzf ReWiind-0.1.8-linux-arm64.tar.gz
+cd ReWiind-0.1.8-linux-arm64
 ./bin/rewiind home
 ```
 
@@ -35,14 +37,14 @@ sudo install -d /usr/local/share/licenses/rewiind
 sudo cp -R Licenses/. /usr/local/share/licenses/rewiind/
 ```
 
-On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. Install Clang and LLD too. ReWiind can’t build a game without them. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
+On other distributions, the archive uses the system’s libraries. You’ll need glibc 2.38 or newer, GTK 3, SDL 3.2.10 or newer, Wayland client libraries, Vulkan, Fontconfig, FreeType, HarfBuzz, xz and zlib. On Intel and AMD, install Clang and LLD too. ReWiind can’t build a game without them. ReWiind uses `curl` and the system’s CA certificates for cover art and update checks. It opens downloads with `xdg-open`.
 
 ### Debian and Ubuntu
 
 On a recent release that provides SDL3, install the `.deb` with Apt. Use `arm64` in place of `amd64` on ARM.
 
 ```sh
-sudo apt install ./rewiind_0.1.7-1_amd64.deb
+sudo apt install ./rewiind_0.1.8-1_amd64.deb
 ```
 
 ### Fedora
@@ -50,7 +52,7 @@ sudo apt install ./rewiind_0.1.7-1_amd64.deb
 Install the `.rpm` with DNF. Use `aarch64` in place of `x86_64` on ARM.
 
 ```sh
-sudo dnf install ./rewiind-0.1.7-1.x86_64.rpm
+sudo dnf install ./rewiind-0.1.8-1.x86_64.rpm
 ```
 
 ## macOS
@@ -61,13 +63,13 @@ The preview has an ad hoc signature and hasn’t been notarized. macOS may block
 
 ## Windows
 
-1. Download [Windows Setup for Preview 8](https://github.com/younters/ReWiind/releases/download/v0.1.7-preview.8/ReWiind-0.1.7-windows-x86_64-setup.exe) and open it. This preview is unsigned, so Windows may show a warning.
+1. Download [Windows Setup for Preview 9](https://github.com/younters/ReWiind/releases/download/v0.1.8-preview.9/ReWiind-0.1.8-windows-x86_64-setup.exe) and open it. This preview is unsigned, so Windows may show a warning.
 2. Choose **Install**, then **Finish**. Leave **Open ReWiind** checked to go straight to the library.
 3. Next time, open **ReWiind** from the Start menu.
 
 Setup installs the app and game compiler in `%LOCALAPPDATA%\Programs\ReWiind` for your Windows account. To uninstall, go to **Settings → Apps → Installed apps → ReWiind**. Your saves, settings and backups stay in `%APPDATA%\ReWiind`.
 
-For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.7-preview.8/ReWiind-0.1.7-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
+For a portable copy, [download the ZIP](https://github.com/younters/ReWiind/releases/download/v0.1.8-preview.9/ReWiind-0.1.8-windows-x86_64.zip), extract the whole folder and open **ReWiind.exe**. Keep `SDL3.dll` and the `toolchain` directory beside it. Both downloads use the same saves and settings.
 
 Use a recent version of Windows with a Vulkan 1.3 driver. Wii games need Windows 10 version 1803 or newer. Windows on ARM runs the x64 build under emulation. The Windows build can’t host the web or phone controller server. USB Bluetooth adapter passthrough is Linux only.
 
@@ -256,7 +258,7 @@ Run `sudo udevadm control --reload-rules` and reconnect the dongle. The standard
 
 When you first open a newer desktop build, ReWiind makes a local copy of your Wii saves, Miis, default GameCube memory card and settings before launching a game. It uses your existing saves as usual. You’ll only get a message if the backup fails.
 
-If an update or a restore went wrong, select the SD card beside the Twin logo in the library and open **Save data → Earlier copies**. Choose **Before restore** to undo a restore. **Before 0.1.7** brings back the saves and settings you had when you first opened 0.1.7. The app version stays the same.
+If an update or a restore went wrong, select the SD card beside the Twin logo in the library and open **Save data → Earlier copies**. Choose **Before restore** to undo a restore. **Before 0.1.8** brings back the saves and settings you had when you first opened 0.1.8. The app version stays the same.
 
 | Save data | Earlier copies |
 | --- | --- |
