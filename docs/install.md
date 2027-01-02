@@ -142,7 +142,7 @@ Each computer runs the whole game, and only controller input travels. A press ta
 Each computer also draws the game with its own graphics processor, and different ones round some pixels differently. ReWiind compares the copies while you play:
 
 - The processor’s registers, the console’s time, everybody’s input and the sound memory always have to match. If they don’t, the session ends with a message. That can happen in games that read back pictures and decide with them, for example whether something hides the sun.
-- Main memory has to match between computers with the same graphics processor. Between different ones, and with a browser, a difference there is noted in the log and the game goes on.
+- Main memory has to match between computers with the same graphics processor. Between different ones, and with a browser, a difference there is noted in the log and the game goes on. A browser also keeps some unused results of calculations at other moments, which the console’s system stores.
 - Memory that a drawn picture was copied to is left out. In the games we tested, that was between 1.3 and 2.7 MB. The most was about a tenth of a GameCube’s main memory.
 
 Playing together is tested with two copies on one Mac, between a Mac and a Raspberry Pi 5, and between the app and Chrome on one Mac. It isn’t tested yet on Windows or on Linux computers with Intel or AMD processors.
