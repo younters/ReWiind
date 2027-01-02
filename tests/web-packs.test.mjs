@@ -75,10 +75,10 @@ test("a module holds more functions and code than one byte can count", async () 
     assert.equal(machine.step(), true);
 });
 
-test("files are read compressed or not, and only those of the same build", async () => {
+test("files are read as the index says, compressed or not, and only those of the same build", async () => {
     const [one, two] = [own(1), own(2)], [length] = [one.length];
-    for (const way of [bytes => bytes, bytes => new Uint8Array(gzipSync(bytes))]) {
-        const read = await readIndex(way(index(1, { packs: [[length], [3, 4]] })), mark);
+    for (const [zipped, way] of [[false, bytes => bytes], [true, bytes => new Uint8Array(gzipSync(bytes))]]) {
+        const read = await readIndex(way(index(1, { zipped, packs: [[length], [3, 4]] })), mark);
         assert.deepEqual(read.places, [undefined, { pack: 1, from: 0, end: length }, { pack: 2, from: 0, end: 3 }, { pack: 2, from: 3, end: 7 }]);
         assert.deepEqual(read.sizes, [0, length, 7]);
         await assert.rejects(readIndex(way(index(2)), mark), { otherBuild: true });
@@ -88,7 +88,10 @@ test("files are read compressed or not, and only those of the same build", async
     }
     const damaged = new Uint8Array(gzipSync(one));
     damaged[damaged.length - 6] ^= 1;
-    await assert.rejects(readPack(damaged, 1, await readIndex(index(1, { packs: [[length]] }), mark)));
+    await assert.rejects(readPack(damaged, 1, await readIndex(index(1, { zipped: true, packs: [[length]] }), mark)));
+    // A build's mark can begin like a compressed file.
+    const like = Uint8Array.from([0x1f, 0x8b, ...one.subarray(2)]);
+    assert.deepEqual(await readPack(like, 1, { mark: `1f8b${"01".repeat(14)}`, zipped: false, sizes: [0, length] }), like);
 });
 
 /** The browser's storage. */
