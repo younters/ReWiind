@@ -21,7 +21,7 @@ import {
 import {
     AUDIO_MUTE, AUDIO_VOLUME, AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES,
     INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED, PERIOD_US, REAL_REMOTES, REAL_REMOTE_WORDS, REFRESH_US, RUMBLE, checkFeatures, configuredMode, exactOptions, progressiveScan,
-    refreshTrack, remoteExtensions, setProgressiveScan, startStep, wake,
+    pageWorkers, refreshTrack, remoteExtensions, setProgressiveScan, startStep, wake,
 } from "./shared.mjs";
 
 const buttons = ["a", "b", "x", "y", "start", "left", "right", "down", "up", "z", "r", "l"];
@@ -820,6 +820,7 @@ async function main() {
     const discWaiting = "The disc is slow to answer. Waiting for it…";
     let beforeWaiting = "";
     let wantReport = false;
+    const helpers = pageWorkers(worker);
     worker.onmessage = ({ data }) => {
         switch (data.type) {
             case "packets":
@@ -833,6 +834,9 @@ async function main() {
                 holdWake(false);
                 toParent({ type: "lobby" });
                 together.ended(data);
+                break;
+            case "page-worker":
+                helpers(data);
                 break;
             case "served-disc-waiting":
                 // The game stands still until the disc answers.

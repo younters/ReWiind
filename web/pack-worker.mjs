@@ -45,6 +45,10 @@ function take({ want, all, ahead }) {
 }
 
 self.onmessage = async ({ data }) => {
+    if (data.port) {
+        data.port.onmessage = self.onmessage;
+        return;
+    }
     if (data.mark !== undefined) return begin(data.mark);
     if (!data.folder) return queue ? take(data) : messages.push(data);
     try {

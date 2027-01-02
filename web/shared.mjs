@@ -169,3 +169,71 @@ export function remoteExtensions(settings) {
     const saved = settings.remote_extensions;
     return [1, 2, 3, 4].map(number => saved?.[number] === "none" ? "none" : "nunchuk");
 }
+
+// In Firefox a worker that makes another one can stand still for good, so the page makes the workers that the machine's worker needs.
+// The first message goes with the request, since it can hold shared memory or a module. Later ones go by a port, so that a game that
+// waits for its disc doesn't wait for a busy page. Answers come through the page.
+
+/** In the machine's worker: stands for a worker of its own. */
+export class PageWorker {
+    static #all = new Map();
+    static #last = 0;
+    #id = ++PageWorker.#last;
+    #file;
+    #asked = false;
+    #port;
+
+    constructor(file) {
+        this.#file = file;
+        PageWorker.#all.set(this.#id, this);
+    }
+
+    postMessage(message) {
+        if (!this.#asked) {
+            this.#asked = true;
+            postMessage({ type: "page-worker", id: this.#id, file: this.#file, message });
+            return;
+        }
+        if (!this.#port) {
+            const { port1, port2 } = new MessageChannel();
+            this.#port = port1;
+            postMessage({ type: "page-worker", id: this.#id, port: port2 }, [port2]);
+        }
+        this.#port.postMessage(message);
+    }
+
+    terminate() {
+        if (!PageWorker.#all.delete(this.#id)) return;
+        this.#port?.close();
+        postMessage({ type: "page-worker", id: this.#id, end: true });
+    }
+
+    /** What the page says of one of them. */
+    static hear({ id, event, data }) {
+        PageWorker.#all.get(id)?.[event]?.({ data, message: data, preventDefault() {} });
+    }
+}
+
+/** In the page: takes what the `PageWorker`s of the machine's worker ask for. */
+export function pageWorkers(machine) {
+    const all = new Map();
+    return ({ id, file, message, port, end }) => {
+        if (end) {
+            all.get(id)?.terminate();
+            all.delete(id);
+        } else if (port) {
+            all.get(id)?.postMessage({ port }, [port]);
+        } else {
+            const own = new Worker(new URL(file, import.meta.url), { type: "module" });
+            const tell = (event, data) => machine.postMessage({ type: "page-worker", id, event, data });
+            own.onmessage = ({ data }) => tell("onmessage", data);
+            own.onmessageerror = () => tell("onmessageerror");
+            own.onerror = event => {
+                event.preventDefault?.();
+                tell("onerror", event.message);
+            };
+            all.set(id, own);
+            own.postMessage(message);
+        }
+    };
+}

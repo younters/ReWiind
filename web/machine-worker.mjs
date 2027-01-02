@@ -16,7 +16,7 @@ import { openStorage, temporaryStorage } from "./storage.mjs";
 import {
     ADVANCE_US, AUDIO_ACTIVE, AUDIO_EPOCH, AUDIO_FILL, AUDIO_START, INPUT_ENTRY_BYTES, INPUT_SEQUENCE, LEFT, PAUSED,
     REAL_REMOTES, REAL_REMOTE_WORDS, RUMBLE, WAKE,
-    exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, startStep, writeAudio,
+    PageWorker, exactOptions, machineSettings, pageSettings, playPreset, remoteExtensions, startStep, writeAudio,
 } from "./shared.mjs";
 
 let control, input, audio, storage, build, current, source, options, lastRun;
@@ -94,7 +94,7 @@ function filesFor(files) {
 }
 
 function servedDisc(disc) {
-    const worker = new Worker("./disc-reader.mjs", { type: "module" });
+    const worker = new PageWorker("./disc-reader.mjs");
     const failed = message => new DiscError(`Could not read from the served disc. ${message}`);
     const waiting = slow => postMessage({ type: "served-disc-waiting", slow });
     const cache = new DiscCache(disc, message => worker.postMessage(message), waiting);
@@ -216,7 +216,7 @@ function moduleFor(settings) {
 }
 
 // The second file of a Play build, which has all code: got and compiled while the game runs with the first.
-const codeLoader = new CodeLoader(() => new Worker("./code-worker.mjs", { type: "module" }));
+const codeLoader = new CodeLoader(() => new PageWorker("./code-worker.mjs"));
 const CODE_LATE_MS = 15_000;
 const codeAddress = () => new URL(`rewiind-game-play-code.wasm?v=${build.playCode}`, self.location.href).href;
 let bringing = false;
@@ -281,7 +281,7 @@ let packs;
 /** The packs of the build with this mark, or of any as long as no first file said which one it is. */
 function openPacks(mark) {
     if (packs && (packs.failed || mark !== undefined && packs.mark !== undefined && packs.mark !== mark)) closePacks();
-    packs ??= new PackLoader(() => new Worker("./pack-worker.mjs", { type: "module" }), { folder: packFolder(), key: build.playPacks }, packNews);
+    packs ??= new PackLoader(() => new PageWorker("./pack-worker.mjs"), { folder: packFolder(), key: build.playPacks }, packNews);
     if (mark !== undefined) packs.belongTo(mark);
     return packs;
 }
@@ -940,7 +940,7 @@ function warmLater(run, module, key) {
 function warmProfile(run, module, code, key) {
     let worker;
     try {
-        worker = new Worker("./warm-worker.mjs", { type: "module" });
+        worker = new PageWorker("./warm-worker.mjs");
         const finish = () => {
             worker.terminate();
             run.warmer = undefined;
@@ -1397,6 +1397,8 @@ self.onmessage = async ({ data }) => {
         if (control) Atomics.add(control, LEFT, 1);
         return;
     }
+    // A start that is under way can wait for this.
+    if (data.type === "page-worker") return PageWorker.hear(data);
     queued.push(data);
     if (busy) return;
     busy = true;

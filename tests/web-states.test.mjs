@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED } from "../web/shared.mjs";
+import { BLOCK } from "../web/disc-cache.mjs";
+import { AUDIO_WORDS, CONTROL_WORDS, INPUT_BYTES, LEFT, PAUSED, pageWorkers } from "../web/shared.mjs";
 import { allocateHidRing } from "../web/hid-ring.mjs";
 import { hasKeptPlace, memoryStates, openStates } from "../web/states.mjs";
 import { openStorage } from "../web/storage.mjs";
@@ -159,9 +160,21 @@ let instances = 0;
 const channels = [];
 // Node's own takes up to a thousand messages in a row, and with a tick each no timer gets its turn for seconds.
 globalThis.MessageChannel = class {
-    port1 = { close: () => { this.closed = true; } };
-    port2 = { postMessage: data => setImmediate(() => { if (!this.closed) this.port1.onmessage?.({ data }); }) };
+    port1 = { postMessage: data => this.pass("port2", data), close: () => { this.closed = true; } };
+    port2 = { postMessage: data => this.pass("port1", data) };
+    waiting = [];
     constructor() { channels.push(this); }
+    // As in the browser, what comes before anybody listens is kept.
+    pass(to, data) {
+        this.waiting.push([to, data]);
+        setImmediate(() => {
+            if (this.closed) return;
+            for (const [port, own] of this.waiting.splice(0)) {
+                if (this[port].onmessage) this[port].onmessage({ data: own });
+                else this.waiting.push([port, own]);
+            }
+        });
+    }
 };
 
 // An empty module with the mark of a Play build.
@@ -179,7 +192,8 @@ async function until(condition) {
 async function launch(root, { resume = true, earlier = false, autoResume = true, offline = false, refuse = false, manifest = build } = {}) {
     const messages = [];
     const fake = globalThis.fakeMachine = { stops: [], loaded: [], refuse, state: () => state(9) };
-    globalThis.postMessage = message => messages.push(message);
+    const helpers = pageWorkers({ postMessage: data => globalThis.self.onmessage({ data }) });
+    globalThis.postMessage = message => message.type === "page-worker" ? helpers(message) : messages.push(message);
     globalThis.fetch = async () => offline ? new Response("", { status: 503 })
         : new Response(moduleBytes, { headers: { "content-type": "application/wasm" } });
     await import(`../web/machine-worker.mjs?${++instances}`);
@@ -481,7 +495,10 @@ function fakeWorkers(t) {
     globalThis.Worker = class {
         constructor() { made.push(this); }
         posted = [];
-        postMessage(message) { this.posted.push(message); }
+        postMessage(message) {
+            if (message.port) message.port.onmessage = ({ data }) => this.posted.push(data);
+            else this.posted.push(message);
+        }
         terminate() { this.ended = true; }
     };
     t.after(() => { globalThis.Worker = before; });
@@ -602,4 +619,24 @@ test("the game goes on without the rest of its code and says so", async t => {
     assert.equal(page.fake.completed.length, 0);
     assert.ok(made.every(own => own.ended));
     await page.close();
+});
+
+test("a disc whose reader does not start ends the start with a message", async t => {
+    const made = fakeWorkers(t);
+    for (const works of [true, false]) {
+        const { root } = await open();
+        const page = await launch(root);
+        const started = page.send({ type: "start", disc: { url: "https://play.test/disc", length: 4 * BLOCK }, options: { console: "GameCube" } });
+        const reader = made.at(-1);
+        await until(() => reader.posted.length === 2);
+        assert.ok(reader.posted[0].disc && reader.posted[1].need.tell);
+        if (works) reader.onmessage({ data: {} });
+        else reader.onerror({});
+        await started;
+        page.pause();
+        assert.equal(page.messages.some(own => own.type === "running"), works);
+        assert.equal(page.messages.find(own => own.type === "served-disc-error")?.message, works ? undefined : "Could not start the served disc reader.");
+        assert.equal(!!reader.ended, !works);
+        await page.close();
+    }
 });
