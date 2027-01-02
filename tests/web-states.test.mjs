@@ -687,6 +687,60 @@ test("in Safari a page that closes needs no more room for its files", async () =
     }
 });
 
+test("in Safari little space is left to the saves, and the game goes on without room for a place", async () => {
+    const { root, dir, states, folder } = await open();
+    await states.writeState("resume", state(1));
+    navigator.userAgent = "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/604.1";
+    const ample = navigator.storage.estimate;
+    const files = ["resume.ppstate", "resume.b.ppstate"];
+    for (const [estimate, reserves] of [[async () => ({ quota: 1e9, usage: 9e8 }), false], [async () => { throw new TypeError("none"); }, false], [ample, true]]) {
+        navigator.storage.estimate = estimate;
+        (await states.stateWriter("resume")).close();
+        assert.equal(files.some(name => folder.children.get(name).most > 1e6), reserves);
+    }
+    // The disk is full although the browser says otherwise.
+    for (const name of ["storage-a", "storage-b"]) (await dir.getFileHandle(name, { create: true })).fail.grow = true;
+    for (const name of files) folder.children.get(name).fail.grow = true;
+    const page = await launch(root);
+    await page.start();
+    page.pause();
+    assert.ok(page.messages.some(own => own.type === "running"));
+    assert.ok(!page.messages.some(own => own.type === "notice"));
+    await page.send({ type: "state", op: "quit" });
+    await page.close();
+    assert.deepEqual(await bytesOf(states, "resume"), state(1));
+});
+
+test("a file with room that was left behind is no place, and no end of the saves", async () => {
+    const { root, dir, states, folder } = await open();
+    const room = (file, size) => { const next = new Uint8Array(size); next.set(file.data); file.data = next; };
+    // The process ended between the two steps of reserving: in the file that the writer takes when there is no place.
+    room(await folder.getFileHandle("resume.b.ppstate", { create: true }), 1e5);
+    await folder.getFileHandle("resume.ppstate", { create: true });
+    assert.equal(await states.readState("resume"), undefined);
+    for (const fill of [1, 2, 3]) {
+        await states.writeState("resume", state(fill));
+        const files = ["resume.ppstate", "resume.b.ppstate"].map(name => folder.children.get(name));
+        const other = files.find(file => file.data.at(-30) !== fill);
+        room(other, other.data.length + 1e5);
+        assert.deepEqual(await bytesOf(states, "resume"), state(fill));
+    }
+    for (const fill of [4, 5]) {
+        const storage = await openStorage("demo", "demo", build);
+        assert.equal(storage.card?.at(-1), fill === 4 ? undefined : 4);
+        storage.setCard(new Uint8Array(100).fill(fill));
+        storage.commit();
+        storage.close();
+        for (const name of ["storage-a", "storage-b"]) {
+            const file = dir.children.get(name);
+            if (file.data.length) room(file, file.data.length + 1e5);
+        }
+    }
+    const storage = await openStorage("demo", "demo", build);
+    assert.equal(storage.card.at(-1), 5);
+    storage.close();
+});
+
 test("a file that another page has open is waited for, whatever the browser calls it", async () => {
     for (const name of ["NoModificationAllowedError", "InvalidStateError"]) {
         let tries = 0;

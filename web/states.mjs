@@ -47,6 +47,16 @@ const newest = found => found[1] && !(found[0]?.generation >= found[1].generatio
 // More than a state needs. Those of Wii games have about 60 MB.
 const STATE_ROOM = 160e6;
 
+/** Whether there is so much space that room for a state takes none from the saves. */
+async function isAmple() {
+    try {
+        const { quota, usage } = await navigator.storage.estimate();
+        return quota - usage > 4 * STATE_ROOM;
+    } catch {
+        return false;
+    }
+}
+
 const stateFiles = name => [`${name}.ppstate`, `${name}.b.ppstate`];
 
 async function find(folder, name) {
@@ -429,7 +439,10 @@ export async function openStates(dir, build) {
                 close();
                 throw error;
             }
-            reserve(target(look()), STATE_ROOM);
+            const ample = await isAmple();
+            // Never in the current file, and in one that is no state without its trailer if there is none.
+            const makeRoom = found => { if (ample) reserve(target(found), STATE_ROOM); };
+            makeRoom(look());
             const write = bytes => {
                 const found = look();
                 const current = newest(found);
@@ -438,7 +451,7 @@ export async function openStates(dir, build) {
                         handles[i].truncate(0);
                         handles[i].flush();
                     }
-                    reserve(target([]), STATE_ROOM);
+                    makeRoom([]);
                     return;
                 }
                 writeCommitted(target(found), bytes, nextGeneration(found[current]));
